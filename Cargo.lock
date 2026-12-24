@@ -5758,11 +5758,15 @@ name = "sozu-sim"
 version = "2.3.8"
 dependencies = [
  "async-trait",
+ "mio",
  "moonpool-sim",
  "moonpool-walk",
+ "prost",
  "rand 0.10.5",
  "rusty_ulid",
  "serde",
+ "serde_json",
+ "sozu",
  "sozu-command-lib",
  "sozu-lib",
  "tempfile",

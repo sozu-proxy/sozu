@@ -17,6 +17,9 @@ rust-version = "1.98.0"
 publish = false
 
 [dependencies]
+# `Socket` (`src/socket.rs`) registers with mio and is the stream of a `Channel`.
+mio = { workspace = true, features = ["os-poll", "net"] }
+sozu-command-lib = { workspace = true }
 # moonpool-sim drives the seeded runtime / virtual clock / RNG / fault injection.
 moonpool-sim = { workspace = true }
 # moonpool-walk draws random sequences of actions for a core that has no I/O.
@@ -39,9 +42,12 @@ rusty_ulid = { workspace = true }
 # `--workspace` build, which unifies this dev-dependency's features with the
 # other members', links one rustls provider instead of adding ring to aws-lc-rs.
 sozu-lib = { workspace = true, features = ["crypto-aws-lc-rs"] }
-# proto types (QueryMetricsOptions, ResponseContent, ClusterMetrics, ...) and
-# MetricDetailLevel for tests/metrics_lease_sim.rs, which drives sozu-lib's
-# metrics::Aggregator directly and inspects its query() output.
-sozu-command-lib = { workspace = true }
+# The sessions of the main process, for `tests/command_channel_walk.rs`. Neither
+# jemalloc nor a second rustls provider: the harnesses share one build.
+sozu = { workspace = true, features = ["crypto-aws-lc-rs"] }
+# The length of the messages that this harness sends, and the form that a hot
+# upgrade gives to a session.
+prost = { workspace = true }
+serde_json = { workspace = true }
 # Writes the SaveState file `tests/mutable_commands_simulation.rs` replays.
 tempfile = { workspace = true }

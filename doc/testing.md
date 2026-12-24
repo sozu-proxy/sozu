@@ -491,11 +491,13 @@ Each harness is one file of `crates/testing/sim/tests/`, and one campaign:
 | `backend_selection_sim` | `BACKEND_SELECTION` | HTTP backend selection, `Router::backend_from_request` over a seeded `BackendMap`, [#1684](https://github.com/sozu-proxy/sozu/issues/1684) | 64 × 400 |
 | `mutable_commands_simulation` | `MUTABLE_COMMANDS` | the 30 persisted mutation verbs of `ConfigState`: refusals change nothing, and `diff` replays from an empty state | 16 × 100 |
 | `timer_walk` | `TIMER` | the wheel that holds every timeout of a worker, `Timer` | 256 × 600 |
+| `command_channel_walk` | `COMMAND_CHANNEL` | the command channel, `Channel`: the sessions of the main process with a worker, a client, the command line or a reader of events, through hot upgrades | 256 × 1500 |
 
 What they share is the library of the crate, `crates/testing/sim/src/`: the
-variables of §3, the swarm draw, the registry of known seeds, and the verdict. A
-campaign fails when a seed fails, and also when no seed reached a state that the
-harness marks as one it must build.
+variables of §3, the swarm draw, the registry of known seeds, the verdict, and a
+pair of Unix sockets held in memory, `Socket`, which its tests compare with a real
+pair. A campaign fails when a seed fails, and also when no seed reached a state
+that the harness marks as one it must build.
 
 `mutable_commands_simulation` instantiates no worker, socket or TLS provider. It
 does not prove main-to-worker fan-out, mixed worker acknowledgements or an
@@ -517,7 +519,9 @@ spent on that stream while frame headers straddle reads.
   time that is only an argument. The harness implements `Model`: a list of
   weighted actions, how each one changes both the core and its model, and what
   must hold after every step. The rest (the seed, the swarm, the log, the
-  replay) is the engine's. `timer_walk.rs` is the example.
+  replay) is the engine's. `timer_walk.rs` is the example. Code that reads and
+  writes a stream it is given fits too: `command_channel_walk.rs` gives it a
+  `Socket`, and plays the poller.
 - **`moonpool-sim`** as soon as the code under test needs a network, a clock
   that moves by itself or `async` code. The harness implements `Workload`.
   `udp_simulation.rs`, below, is the example.
@@ -733,8 +737,8 @@ selects at `Instant::now()` and draws its backoff jitter from `rand::rng()`.
 The mux's own seam into selection is `router::BackendSelector`, which
 `Router::backend_from_request` borrows for one call. A selector answers a
 `BackendId` and never a socket (#1684): the embedder dials, so a simulator can
-implement one without an OS socket type, and `crates/testing/sim/Cargo.toml` still carries
-no `mio`. Such a selector numbers its backends itself and mints their ids with
+implement one without an OS socket type. Such a selector numbers its backends
+itself and mints their ids with
 `BackendId::new(slot, backend_id, address)`; the worker's mux mints through
 the session's `BackendRegistry` instead. Whatever implements it must keep the
 reservation rule of `mux/LIFECYCLE.md` §9 invariant 14: selecting counts the

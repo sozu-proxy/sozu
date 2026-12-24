@@ -8,7 +8,8 @@
 //!   and gives the command that runs a failing one again;
 //! - [`Grammar`] and [`SwarmConfig`] draw the actions a seed may use;
 //! - `seeds/known-failing.toml` keeps the seeds that failed once
-//!   ([`KnownSeed`]), and every sweep runs them again.
+//!   ([`KnownSeed`]), and every sweep runs them again;
+//! - [`Socket`] is one end of a pair of Unix sockets held in memory.
 //!
 //! Nothing links this crate: moonpool and tokio must never enter `sozu-lib`
 //! (no `async fn` in `crates/lib/`). `doc/testing.md` says how to add a
@@ -16,10 +17,12 @@
 
 mod campaign;
 mod registry;
+mod socket;
 mod swarm;
 
 pub use campaign::{Campaign, Run, run_seeds};
 pub use registry::KnownSeed;
+pub use socket::{Kernel, Socket};
 pub use swarm::{Grammar, SwarmConfig, inclusive_seed, swarm_enabled};
 
 /// Environment variable naming the first seed of every harness's sweep,
