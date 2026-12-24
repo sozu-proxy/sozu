@@ -175,6 +175,12 @@
 
 - `sozu state load` undoes a removal that no worker accepted, as Sōzu does for a removal that a client sends. A file saved by Sōzu holds no removal, but one that another tool writes may. The frontend that such a file removed was missing from the configuration of the main process while the workers still served it. When older orders on the same frontend had got no answer either, their undo did not know of the removal: it could put the frontend back although the workers had dropped it, or leave it on a worker that had started in the meantime.
 
+<!-- changelog-slot:hash-of-udp-frontends -->
+
+### Fixed
+
+- `sozu cluster list` marks a cluster as desynchronized when a worker has other UDP frontends for it than the main process. The hashes that it compares left these frontends out, so a difference stayed hidden. A worker that still runs an older version leaves them out: until it is upgraded too, every cluster with a UDP frontend is marked.
+
 <!-- changelog-slot:last-worker-responses -->
 
 ### Fixed

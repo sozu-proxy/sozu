@@ -112,11 +112,11 @@ use crate::command::{
 /// on `ConfigState`. That no-op property is NOT the one `worker_request`'s
 /// `state_hash_before` check already asserted: `ConfigState::hash_state`
 /// folds only `self.clusters`, `self.backends`, `self.tcp_fronts`,
-/// `self.http_fronts` and `self.https_fronts` — never `self.certificates` —
-/// so that check could not see a certificate-map corruption before this fix
-/// and still cannot see one after it. Nothing in either debug or release
-/// builds covered `self.certificates` before this changeset; that is
-/// precisely why #1404 could ship and sit there undetected.
+/// `self.udp_fronts`, `self.http_fronts` and `self.https_fronts` — never
+/// `self.certificates` — so that check could not see a certificate-map
+/// corruption before this fix and still cannot see one after it. Nothing in
+/// either debug or release builds covered `self.certificates` before this
+/// changeset; that is precisely why #1404 could ship and sit there undetected.
 /// `ConfigState::check_invariants` (the OTHER debug-only postcondition,
 /// run inside `dispatch` itself) gained the missing coverage in the same
 /// changeset instead: every `self.certificates[address]` bucket must be

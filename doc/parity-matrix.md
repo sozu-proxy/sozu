@@ -17,7 +17,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 |---|--:|--:|--:|--:|--:|
 | [Configuration file](#configuration-file) | 20 | 157 | 9 |  |  |
 | [Command protocol](#command-protocol) | 16 | 141 | 3 |  | 1 |
-| [Configuration state](#configuration-state) | 14 | 176 | 12 | 6 | 3 |
+| [Configuration state](#configuration-state) | 15 | 176 | 12 | 6 | 4 |
 | [Protected health-check headers](#protected-health-check-headers) | 9 | 180 | 3 |  |  |
 | [Main process](#main-process) | 27 | 232 | 32 |  | 7 |
 | [Hot upgrade](#hot-upgrade) | 9 | 106 | 40 |  | 2 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 53 | 45 | 75 |  | 15 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1318 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1319 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -138,6 +138,7 @@ What travels on the command socket and between the main process and its workers.
 | A listener patch changes the fields it names and preserves the others<br><sub>`sozu_command_lib::state::tests::update_*`</sub> | 32 |  |  |  |
 | A saved state replays to the same state<br><sub>`sozu_command_lib::state::tests::serialize`</sub><br><sub>`sozu_command_lib::state::tests::*survive*`</sub><br><sub>`sozu_command_lib::state::tests::*round*trip*`</sub><br><sub>`sozu_command_lib::state::tests::a_saved_state_*`</sub><br><sub>`sozu_command_lib::state::tests::a_removed_cluster_leaves_nothing_*`</sub><br><sub>`sozu_command_lib::state::tests::generate_requests_replay_*`</sub><br><sub>`sozu_command_lib::state::tests::a_mark_down_cluster_keeps_its_health_check`</sub><br><sub>`sozu_command_lib::state::tests::a_configuration_file_adds_*`</sub><br><sub>`sozu_command_lib::state::tests::an_answer_frontend_is_validated_replayed_*`</sub><br><sub>`sozu_command_lib::state::tests::https_listener_requests_carry_client_auth_*`</sub><br><sub>`mutable_commands_simulation::*`</sub> | 20 |  | 6 |  |
 | A cluster that lost its last backend or frontend hashes like one that never had any<br><sub>**Gap:** The initial state kept an empty list, and `sozu cluster list` then marked the cluster as desynchronized once a worker had been replaced. `a_cluster_that_lost_its_objects_is_one_that_never_had_any` came with the fix, and the simulation `main_process_simulation` after it.</sub> |  |  |  |  |
+| The hash of a cluster covers its UDP frontends too<br><sub>**Gap:** The initial state left them out, so `sozu cluster list` did not show that a worker had other ones. `the_hash_of_a_cluster_covers_its_udp_frontends` came with the fix, and the simulation `main_process_simulation` compares the hashes since.</sub> |  |  |  |  |
 | Rules are replayed in the order they were added, regex host names included<br><sub>`sozu_command_lib::state::tests::*regex*`</sub><br><sub>`sozu_command_lib::state::tests::*_replayed_*order*`</sub><br><sub>`sozu_command_lib::state::tests::a_removal_leaves_no_arrival_number_behind`</sub><br><sub>`sozu_command_lib::state::tests::a_state_without_its_counter_*`</sub><br><sub>`sozu_command_lib::state::tests::between_hostnames_*`</sub><br><sub>`sozu_command_lib::state::tests::removing_a_cluster_forgets_*`</sub><br><sub>`sozu_command_lib::state::tests::the_arrival_numbers_*`</sub><br><sub>`sozu_e2e::tests::state_replay_*`</sub> | 19 | 6 |  |  |
 | For a replay as for the router, all the spellings of an internationalized host name are one host name<br><sub>**Gap:** The initial state replayed each spelling apart, as its documentation said. `the_spellings_of_one_hostname_*` came with the fix, and the simulation `router_walk` after it.</sub> |  |  |  |  |
 | The diff between two states is the smallest set of orders that leads from one to the other<br><sub>`sozu_command_lib::state::tests::diff*`</sub><br><sub>`sozu_command_lib::state::tests::listener_diff*`</sub><br><sub>`sozu_command_lib::state::tests::header_predicates_are_part_*`</sub><br><sub>`sozu_command_lib::state::tests::reload_adding_an_interface_*`</sub><br><sub>`sozu_command_lib::state::tests::a_reload_refreshes_*`</sub><br><sub>`sozu_command_lib::state::tests::rollback_keys_*`</sub><br><sub>`sozu_command_lib::state::tests::activation_rollback_*`</sub> | 19 |  |  |  |

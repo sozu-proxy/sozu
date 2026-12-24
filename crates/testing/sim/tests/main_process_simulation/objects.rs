@@ -198,8 +198,7 @@ pub fn whole(name: &str) -> &str {
     name.trim_start_matches("activity of the ")
 }
 
-/// The clusters among `objects`, each with what its hash stands for. The hash leaves
-/// the UDP frontends out.
+/// The clusters among `objects`, each with what its hash stands for.
 pub fn clusters(objects: &Objects) -> BTreeMap<&str, Vec<&RequestType>> {
     let mut clusters: BTreeMap<&str, Vec<&RequestType>> = BTreeMap::new();
     for request in objects.values() {
@@ -208,6 +207,7 @@ pub fn clusters(objects: &Objects) -> BTreeMap<&str, Vec<&RequestType>> {
             RequestType::AddBackend(backend) => Some(&backend.cluster_id),
             RequestType::AddHttpFrontend(front) => front.cluster_id.as_ref(),
             RequestType::AddTcpFrontend(front) => Some(&front.cluster_id),
+            RequestType::AddUdpFrontend(front) => Some(&front.cluster_id),
             _ => None,
         };
         if let Some(cluster) = cluster {
