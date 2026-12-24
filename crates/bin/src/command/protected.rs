@@ -1122,7 +1122,7 @@ pub(crate) fn begin_protected_health_check(
     let origin = Origin::Order(Box::new(OrderAudit {
         author: client.identity.clone(),
         cluster_id: order.cluster_id.to_owned(),
-        started_at: Instant::now(),
+        started_at: server.now(),
         cause: AuditErrorCode::DispatchError,
     }));
     begin_change(server, &mut Some(client), Some(token), order, origin);

@@ -143,6 +143,14 @@ no clock, no socket and no process: the loop gives it the time and runs the
 callbacks. Two sweeps with the same tasks and the same answers therefore end
 the same tasks in the same order, the oldest first.
 
+The `Server` asks the operating system for the time, for the one wait of the
+loop and for the life of its worker processes (launch, exit handle, `SIGKILL`,
+wait status) through the `System` trait (`crates/bin/src/command/system.rs`).
+`Kernel` is the implementation Sōzu runs on, and `CommandHub::with_system`
+takes another one in a test. The handshake of a main upgrade (`upgrade_main`,
+`crates/bin/src/command/upgrade.rs`) does not go through it: it blocks on
+another process and reads the clock itself.
+
 ### 1.3 Shutdown and re-exec
 
 Soft / hard stops are dispatched from `requests.rs::stop`

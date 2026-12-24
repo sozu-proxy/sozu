@@ -17,6 +17,7 @@ mod requests;
 mod rollback;
 pub mod server;
 pub mod sessions;
+pub mod system;
 mod tasks;
 pub mod upgrade;
 

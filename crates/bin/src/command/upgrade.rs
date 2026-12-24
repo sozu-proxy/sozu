@@ -1043,7 +1043,7 @@ impl UpgradeWorkerTask {
         abort: String,
     ) {
         let deadline =
-            Instant::now() + Duration::from_secs(server.config.worker_timeout.max(1) as u64);
+            server.now() + Duration::from_secs(server.config.worker_timeout.max(1) as u64);
         Self::finish_replacement_fence(client_token, server, client, workers, deadline, abort);
     }
 
@@ -1077,7 +1077,7 @@ impl UpgradeWorkerTask {
             } else {
                 Self::abort_keeping_old_worker(client_token, server, client, old_worker_id, abort);
             }
-        } else if Instant::now() < deadline {
+        } else if server.now() < deadline {
             server.new_task(
                 Self::job(
                     client_token,

@@ -19,24 +19,24 @@ use std::{
         unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     },
     path::Path,
+    rc::Rc,
     sync::atomic::{AtomicI32, Ordering},
     time::{Duration, Instant, SystemTime},
 };
 
 use libc::pid_t;
 use mio::{
-    Events, Interest, Poll, Token,
+    Interest, Poll, Token,
     net::{UnixListener, UnixStream},
     unix::SourceFd,
 };
 use nix::{
     errno::Errno,
     sys::{
-        signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, kill, sigaction},
+        signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction},
         socket::{Shutdown as SocketShutdown, shutdown},
-        wait::{WaitPidFlag, WaitStatus, waitpid},
+        wait::WaitStatus,
     },
-    unistd::Pid,
 };
 use sozu_command_lib::{
     channel::Channel,
@@ -64,7 +64,7 @@ pub use super::tasks::{
 };
 use super::upgrade::{
     LegacyUpgradeData, ListenerHandoffReplacement, UpgradeDataError, UpgradeServerState,
-    UpgradeSnapshot, monotonic_nanos,
+    UpgradeSnapshot,
 };
 use crate::{
     command::{
@@ -78,17 +78,15 @@ use crate::{
             WorkerResult, WorkerSession, display_or_unknown, display_sanitized_kv_or_unknown,
             wants_to_tick,
         },
+        system::{Kernel, LaunchedWorker, System, WorkerLaunch},
         tasks::{
             GatheringTask, Route, TaskContainer, TaskContainerSnapshot, TaskRestoreTiming,
             TaskSnapshot, TaskSnapshotTiming, TaskTable, TaskVerdict, scatter_request_id,
         },
         upgrade::{UpgradeData, upgrade_main},
     },
-    util::{
-        UtilError, disable_close_on_exec, enable_close_on_exec, get_executable_path,
-        kill_and_reap_child,
-    },
-    worker::{ListenerBootstrap, OwnedListeners, WorkerError, fork_main_into_worker},
+    util::{UtilError, disable_close_on_exec, enable_close_on_exec, get_executable_path},
+    worker::{OwnedListeners, WorkerError},
 };
 
 /// Token of the read end of the `SIGTERM` self-pipe. `Token(0)` is the
@@ -900,6 +898,23 @@ impl CommandHub {
         config: Config,
         executable_path: String,
     ) -> Result<Self, HubError> {
+        Self::with_system(
+            Rc::new(Kernel::default()),
+            unix_listener,
+            events_listener,
+            config,
+            executable_path,
+        )
+    }
+
+    /// [`Self::new`] on the operating system `system`.
+    pub fn with_system(
+        system: Rc<dyn System>,
+        unix_listener: UnixListener,
+        events_listener: Option<UnixListener>,
+        config: Config,
+        executable_path: String,
+    ) -> Result<Self, HubError> {
         let command_socket_path: std::sync::Arc<str> = config
             .command_socket_path()
             .unwrap_or_else(|_| "unknown".to_owned())
@@ -911,7 +926,7 @@ impl CommandHub {
             .unwrap_or_else(|| "unknown".to_owned())
             .into();
         let mut hub = Self {
-            server: Server::new(unix_listener, config, executable_path)
+            server: Server::with_system(system, unix_listener, config, executable_path)
                 .map_err(HubError::CreateServer)?,
             clients: HashMap::new(),
             command_socket_path,
@@ -1518,7 +1533,7 @@ impl CommandHub {
     }
 
     #[cfg(target_os = "linux")]
-    fn validate_worker_exit_handle(handle: &OwnedFd) -> Result<(), HubError> {
+    pub(super) fn validate_worker_exit_handle(handle: &OwnedFd) -> Result<(), HubError> {
         // Linux checks the descriptor type before checking for a waitable
         // child. ECHILD is expected for an inherited worker or a reaped child.
         // SAFETY: `handle` keeps the fd open. The Linux syscall accepts null
@@ -1552,6 +1567,21 @@ impl CommandHub {
     /// configuration names exactly what it holds. Protocol 2 and the legacy
     /// reader carry none and start from an empty runtime.
     pub fn prepare_from_upgrade_data(
+        upgrade_data: UpgradeData,
+        protected: Option<ProtectedTransfer>,
+        exit_handles: Vec<OwnedFd>,
+    ) -> Result<PausedCommandHub, HubError> {
+        Self::prepare_with_system(
+            Rc::new(Kernel::default()),
+            upgrade_data,
+            protected,
+            exit_handles,
+        )
+    }
+
+    /// [`Self::prepare_from_upgrade_data`] on the operating system `system`.
+    pub fn prepare_with_system(
+        system: Rc<dyn System>,
         upgrade_data: UpgradeData,
         protected: Option<ProtectedTransfer>,
         exit_handles: Vec<OwnedFd>,
@@ -1602,16 +1632,15 @@ impl CommandHub {
                 exit_handles.len()
             )));
         }
-        #[cfg(target_os = "linux")]
         for handle in &exit_handles {
-            Self::validate_worker_exit_handle(handle)?;
+            system.check_exit_handle(handle)?;
         }
-        let restored_monotonic_nanos = monotonic_nanos()?;
+        let restored_monotonic_nanos = system.monotonic_nanos()?;
         let handoff_nanos = restored_monotonic_nanos
             .checked_sub(captured_monotonic_nanos)
             .ok_or(UpgradeDataError::MonotonicClockWentBackwards)?;
         let restore_timing = TaskRestoreTiming {
-            now: Instant::now(),
+            now: system.now(),
             handoff_elapsed: Duration::from_nanos(handoff_nanos),
         };
 
@@ -1701,8 +1730,8 @@ impl CommandHub {
             None => bind_events_listener(&config)?,
         };
 
-        let mut server =
-            Server::new(unix_listener, config, executable_path).map_err(HubError::CreateServer)?;
+        let mut server = Server::with_system(system, unix_listener, config, executable_path)
+            .map_err(HubError::CreateServer)?;
 
         if let Some(transfer) = protected {
             server.protected = ProtectedRuntime::import_from_upgrade(transfer, &state)
@@ -1929,7 +1958,6 @@ impl CommandHub {
     /// (`SoftStop` / `HardStop`). The bin entry-point uses the
     /// distinction to decide whether to emit `STOPPING=1` to systemd.
     pub fn run(&mut self) -> bool {
-        let mut events = Events::with_capacity(100);
         debug!("running the command hub: {:?}", self);
         // The instant clients that still hold unflushed bytes stop being
         // waited for once the main is `Stopping`; set when the loop first sees
@@ -1937,7 +1965,7 @@ impl CommandHub {
         let mut stopping_flush_deadline: Option<Instant> = None;
 
         loop {
-            let now = Instant::now();
+            let now = self.now();
 
             self.finish_ready_tasks(now);
             let run_state = self.run_state;
@@ -2047,7 +2075,7 @@ impl CommandHub {
             }));
             let sessions_to_tick = tick_tokens
                 .into_iter()
-                .map(|token| (token, Ready::EMPTY, None))
+                .map(|token| (token, Ready::EMPTY))
                 .collect::<Vec<_>>();
 
             let (workers_to_spawn, spawn_retry_wait) = self.paced_workers_to_spawn(now);
@@ -2063,25 +2091,23 @@ impl CommandHub {
                 poll_timeout = Some(Duration::default());
             }
 
-            events.clear();
             trace!("Tasks: count={}", self.server.task_table.tasks.len());
             trace!("Sessions to tick: {:?}", sessions_to_tick);
             trace!("Polling timeout: {:?}", poll_timeout);
-            match self.poll.poll(&mut events, poll_timeout) {
-                Ok(()) => {}
+            let server = &mut self.server;
+            let events = match server.system.wait(&mut server.poll, poll_timeout) {
+                Ok(events) => events,
                 // a signal, `SIGTERM` included, interrupts the wait
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => error!("Error while polling: {:?}", error),
-            }
+                Err(error) if error.kind() == ErrorKind::Interrupted => Vec::new(),
+                Err(error) => {
+                    error!("Error while polling: {:?}", error);
+                    Vec::new()
+                }
+            };
 
             self.automatic_worker_spawn(workers_to_spawn);
 
-            let events = sessions_to_tick.into_iter().chain(
-                events
-                    .into_iter()
-                    .map(|event| (event.token(), Ready::from(event), Some(event))),
-            );
-            for (token, ready, event) in events {
+            for (token, ready) in sessions_to_tick.into_iter().chain(events) {
                 match token {
                     Token(0) => {
                         if run_state == ServerState::Stopping {
@@ -2116,7 +2142,7 @@ impl CommandHub {
                     }
                     SIGTERM_TOKEN => self.on_sigterm(),
                     token => {
-                        trace!("{:?} got event: {:?}", token, event);
+                        trace!("{:?} is ready: {:?}", token, ready);
                         let mut upgrade_requested = false;
                         let mut handled_request = false;
                         if let Some((server, client)) = self.get_client_mut(&token) {
@@ -2233,7 +2259,7 @@ impl CommandHub {
     /// Run one bounded send per writable transfer, then return to command
     /// dispatch. A successful short write stays runnable; EAGAIN waits for mio.
     fn advance_listener_forwards(&mut self) -> bool {
-        let now = Instant::now();
+        let now = self.now();
         let running = self.server.run_state == ServerState::Running;
         let mut finished = Vec::new();
         let server = &mut self.server;
@@ -2543,6 +2569,9 @@ pub struct Server {
     pub(super) events_sequence: u64,
     /// path to the executable binary of Sōzu (for upgrading)
     pub executable_path: String,
+    /// gives the time, waits for the sockets, starts and ends the worker
+    /// processes
+    system: Rc<dyn System>,
     /// keep track of the tasks, and of the answers the workers owe them
     task_table: TaskTable,
     next_client_id: ClientId,
@@ -2799,6 +2828,20 @@ impl GatheringTask for WorkerReadinessTask {
 
 impl Server {
     fn new(
+        unix_listener: UnixListener,
+        config: Config,
+        executable_path: String,
+    ) -> Result<Self, ServerError> {
+        Self::with_system(
+            Rc::new(Kernel::default()),
+            unix_listener,
+            config,
+            executable_path,
+        )
+    }
+
+    fn with_system(
+        system: Rc<dyn System>,
         mut unix_listener: UnixListener,
         config: Config,
         executable_path: String,
@@ -2844,6 +2887,7 @@ impl Server {
             event_subscribers: HashSet::new(),
             events_sequence: 0,
             executable_path,
+            system,
             task_table: TaskTable::default(),
             next_client_id: 0,
             next_session_id: 1, // 0 is reserved for the UnixListener
@@ -2872,6 +2916,11 @@ impl Server {
             bootstrapping_workers: HashSet::new(),
             spawn_retry_at: None,
         })
+    }
+
+    /// The current time, from the clock of the main process.
+    pub(crate) fn now(&self) -> Instant {
+        self.system.now()
     }
 
     /// Append a fully rendered audit line to the dedicated sink if one is
@@ -3011,26 +3060,24 @@ impl Server {
             }
             None => (Some(listeners), None),
         };
-        let (worker_pid, main_to_worker_channel, main_to_worker_scm) = fork_main_into_worker(
-            &worker_id.to_string(),
-            &self.config,
-            self.executable_path.clone(),
-            &self.state,
-            listeners,
-            ListenerBootstrap {
+        let LaunchedWorker {
+            pid,
+            channel,
+            scm_socket,
+        } = self
+            .system
+            .launch_worker(WorkerLaunch {
+                id: worker_id,
+                config: &self.config,
+                executable_path: &self.executable_path,
+                state: &self.state,
+                listeners,
                 paused_transfer: paused_listener_handoff.map(|(_, transfer_id)| transfer_id),
-                ..ListenerBootstrap::default()
-            },
-        )
-        .map_err(ServerError::ForkMain)?;
+            })
+            .map_err(ServerError::ForkMain)?;
 
         let token = self
-            .register_worker(
-                worker_id,
-                worker_pid,
-                main_to_worker_channel,
-                main_to_worker_scm,
-            )?
+            .register_worker(worker_id, pid, channel, scm_socket)?
             .token;
 
         self.start_worker_initialization(token, forwarding, make_task(worker_id))?;
@@ -3117,7 +3164,7 @@ impl Server {
         };
 
         let deadline =
-            Instant::now() + Duration::from_secs(u64::from(self.config.worker_timeout.max(1)));
+            self.now() + Duration::from_secs(u64::from(self.config.worker_timeout.max(1)));
         let scm_token = self.next_session_token();
         let scm_fd = self.workers[&token]
             .scm_fd()
@@ -3465,31 +3512,22 @@ impl Server {
                 );
             }
             if pid > 0 {
-                kill_and_reap_child(pid, "unregistered worker");
+                self.system.kill_and_reap_worker(pid, "unregistered worker");
             }
             return Err(error);
         }
         let mut worker = WorkerSession::new(channel, worker_id, pid, token, scm_socket);
-        #[cfg(target_os = "linux")]
-        let exit_handle = if pid > 0 {
+        if pid > 0 {
             // Registration follows fork with SIGCHLD waitable. This main has
             // not waited on the child, so the PID still names that process.
-            match crate::util::open_pidfd(pid) {
-                Ok(handle) => Some(handle),
-                Err(error) => {
-                    warn!(
-                        "could not open exit handle for worker {}: {}",
-                        worker_id, error
-                    );
-                    None
-                }
+            match self.system.open_exit_handle(pid) {
+                Ok(handle) => worker.exit_handle = handle,
+                Err(error) => warn!(
+                    "could not open exit handle for worker {}: {}",
+                    worker_id, error
+                ),
             }
-        } else {
-            None
-        };
-        #[cfg(not(target_os = "linux"))]
-        let exit_handle = None;
-        worker.exit_handle = exit_handle;
+        }
         self.workers.insert(token, worker);
         // INVARIANT: exactly one worker session was added, and it is the one
         // keyed by `token` carrying the id/pid we just registered. This is the
@@ -3520,7 +3558,7 @@ impl Server {
             Timeout::Default => Some(Duration::from_secs(self.config.worker_timeout as u64)),
             Timeout::Custom(duration) => Some(duration),
         }
-        .map(|duration| Instant::now() + duration)
+        .map(|duration| self.now() + duration)
     }
 
     /// sozu#1313: re-arm the deadline of a task that is still queued.
@@ -3685,7 +3723,9 @@ impl Server {
         {
             return false;
         }
-        if !worker.exit_is_confirmed() && !Self::observe_owned_worker_exit(worker, retry_kill) {
+        if !worker.exit_is_confirmed()
+            && !Self::observe_owned_worker_exit(&*self.system, worker, retry_kill)
+        {
             return false;
         }
         self.startup_workers.remove(&worker_id);
@@ -3710,7 +3750,7 @@ impl Server {
             let exited = if inherited {
                 Self::observe_worker_pidfd_exit(worker)
             } else {
-                Self::observe_owned_worker_exit(worker, false)
+                Self::observe_owned_worker_exit(&*self.system, worker, false)
             };
             if exited {
                 exited_workers.push(worker.id);
@@ -3731,8 +3771,12 @@ impl Server {
 
     /// Observe local children through waitpid so exit proof also consumes the
     /// wait status. Fall back to the original pidfd if wait ownership was lost.
-    fn observe_owned_worker_exit(worker: &mut WorkerSession, retry_kill: bool) -> bool {
-        (worker.pid > 0 && Self::try_reap_worker(worker, retry_kill))
+    fn observe_owned_worker_exit(
+        system: &dyn System,
+        worker: &mut WorkerSession,
+        retry_kill: bool,
+    ) -> bool {
+        (worker.pid > 0 && Self::try_reap_worker(system, worker, retry_kill))
             || (worker.pid == 0 && Self::observe_worker_pidfd_exit(worker))
     }
 
@@ -3760,10 +3804,10 @@ impl Server {
     }
 
     /// `worker` must be a child whose wait status this main alone owns.
-    fn try_reap_worker(worker: &mut WorkerSession, retry_kill: bool) -> bool {
+    fn try_reap_worker(system: &dyn System, worker: &mut WorkerSession, retry_kill: bool) -> bool {
         debug_assert!(worker.pid > 0);
         debug_assert!(!worker.process_stop_proven);
-        let killed = match waitpid(Pid::from_raw(worker.pid), Some(WaitPidFlag::WNOHANG)) {
+        let killed = match system.reap_worker(worker.pid) {
             Ok(WaitStatus::Exited(..)) => false,
             Ok(WaitStatus::Signaled(_, signal, _)) => signal == Signal::SIGKILL,
             Ok(WaitStatus::StillAlive) if retry_kill && !worker.kill_requested => {
@@ -3771,7 +3815,7 @@ impl Server {
                 // This single-threaded supervisor owns the wait status, so
                 // even if the child exits now, its PID cannot be reused
                 // between waitpid and kill.
-                match kill_worker_process(worker.pid) {
+                match system.kill_worker(worker.pid) {
                     Ok(()) => {
                         worker.kill_requested = true;
                         worker.run_state = RunState::Stopped;
@@ -4125,7 +4169,7 @@ impl Server {
                     "could not launch new worker: {}; retrying in {:?}",
                     err, SPAWN_RETRY_INTERVAL
                 );
-                self.spawn_retry_at = Some(Instant::now() + SPAWN_RETRY_INTERVAL);
+                self.spawn_retry_at = Some(self.now() + SPAWN_RETRY_INTERVAL);
                 return;
             }
             self.spawn_retry_at = None;
@@ -4137,7 +4181,8 @@ impl Server {
     /// The bootstrap membership of the worker survives a termination that is
     /// not proven ([`WorkerTermination::is_proven`]).
     pub fn close_worker(&mut self, token: &Token) -> WorkerTermination {
-        self.close_worker_with(token, kill_worker_process)
+        let system = Rc::clone(&self.system);
+        self.close_worker_with(token, |pid| system.kill_worker(pid))
     }
 
     pub(crate) fn close_worker_with(
@@ -4180,7 +4225,9 @@ impl Server {
                     worker.kill_requested = true;
                     WorkerTermination::KillRequested
                 }
-                Err(Errno::ESRCH) if Self::observe_owned_worker_exit(worker, false) => {
+                Err(Errno::ESRCH)
+                    if Self::observe_owned_worker_exit(&*self.system, worker, false) =>
+                {
                     WorkerTermination::AlreadyGone
                 }
                 Err(errno) => {
@@ -4245,29 +4292,7 @@ impl WorkerTermination {
     }
 }
 
-/// `SIGKILL` exactly the process `pid`. A pid that is not strictly positive
-/// names a process group (`0`, `-n`) or every process (`-1`) to `kill(2)`, so
-/// it is refused without signalling anything.
-fn kill_worker_process(pid: pid_t) -> Result<(), Errno> {
-    #[cfg(test)]
-    if DENIED_WORKER_KILL.with(|denied| denied.get() == Some(pid)) {
-        return Err(Errno::EPERM);
-    }
-    kill(signal_target(pid)?, Signal::SIGKILL)
-}
-
 #[cfg(test)]
-thread_local! {
-    static DENIED_WORKER_KILL: std::cell::Cell<Option<pid_t>> = const { std::cell::Cell::new(None) };
-}
-
-fn signal_target(pid: pid_t) -> Result<Pid, Errno> {
-    if pid <= 0 {
-        return Err(Errno::EINVAL);
-    }
-    Ok(Pid::from_raw(pid))
-}
-
 impl TaskSnapshotTiming {
     /// Sample the clock for one snapshot of the tasks.
     pub(crate) fn now() -> Self {
@@ -4396,8 +4421,10 @@ impl CommandHub {
         // that time back by extending deadlines and shortening audit elapsed
         // time. The tiny sampling gap is deliberately charged to the handoff,
         // which is conservative for both contracts.
-        let captured_monotonic_nanos = monotonic_nanos()?;
-        let timing = TaskSnapshotTiming::now();
+        let captured_monotonic_nanos = self.server.system.monotonic_nanos()?;
+        let timing = TaskSnapshotTiming {
+            now: self.server.now(),
+        };
         let task_table = &self.server.task_table;
         let tasks = task_table
             .tasks
@@ -4670,7 +4697,21 @@ impl Debug for Server {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command::tasks::{ElapsedSnapshot, duration_nanos};
+    use crate::{
+        command::{
+            system::{DENIED_WORKER_KILL, signal_target},
+            tasks::{ElapsedSnapshot, duration_nanos},
+        },
+        util::kill_and_reap_child,
+        worker::ListenerBootstrap,
+    };
+    use nix::{
+        sys::{
+            signal::kill,
+            wait::{WaitPidFlag, waitpid},
+        },
+        unistd::Pid,
+    };
     use sozu_command_lib::{
         config::{
             Config, DEFAULT_COMMAND_BUFFER_SIZE, DEFAULT_MAX_COMMAND_BUFFER_SIZE,
@@ -10995,6 +11036,7 @@ mod tests {
 
             let deadline = Instant::now() + Duration::from_secs(3);
             while !Server::try_reap_worker(
+                &Kernel::default(),
                 hub.server.workers.get_mut(&worker.token).unwrap(),
                 false,
             ) {

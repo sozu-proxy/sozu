@@ -1178,11 +1178,10 @@ pub fn list_frontend_command(
 /// (`crates/bin/src/command/refusals.rs`) decides which ones write a line.
 fn refuse_uid(server: &mut Server, client: &mut ClientSession, request_type: &RequestType) {
     let (verb, counter) = audit_verb!("request_refused");
-    let told = server.refusals.refuse(
-        client.actor_uid,
-        std::mem::discriminant(request_type),
-        Instant::now(),
-    );
+    let now = server.now();
+    let told = server
+        .refusals
+        .refuse(client.actor_uid, std::mem::discriminant(request_type), now);
     match told {
         Some(refusals) => {
             let order = format_request_type(request_type);
@@ -1631,7 +1630,7 @@ pub struct CloseSessionsTask {
 /// main process state: the request acts on live sessions only, so it is
 /// neither saved nor replayed by `load_state` or an upgrade.
 pub fn close_sessions(server: &mut Server, client: &mut ClientSession, request: CloseSessions) {
-    let started_at = Instant::now();
+    let started_at = server.now();
     info!(
         "closing the sessions of cluster {} (backend id {:?}, address {:?})",
         request.cluster_id, request.backend_id, request.address
@@ -1692,7 +1691,7 @@ impl GatheringTask for CloseSessionsTask {
     ) {
         if let (Some(author), Some(mut entry)) = (author_of(self.author, client), self.audit) {
             let answers = worker_answers(&self.gatherer.responses);
-            let elapsed_ms = elapsed_ms(self.started_at);
+            let elapsed_ms = elapsed_ms(server, self.started_at);
             let result = entry
                 .extras
                 .complete(elapsed_ms, &self.gatherer, timed_out, &answers);
@@ -2134,14 +2133,19 @@ impl ReloadAudit {
     /// worker applied them.
     fn orders_ended(
         &mut self,
+        server: &Server,
         gatherer: &DefaultGatherer,
         timed_out: bool,
         refusals: &[String],
         reverted: usize,
     ) {
         self.target.push_str(&format!(" reverted:{reverted}"));
-        self.extras
-            .complete(elapsed_ms(self.started_at), gatherer, timed_out, refusals);
+        self.extras.complete(
+            elapsed_ms(server, self.started_at),
+            gatherer,
+            timed_out,
+            refusals,
+        );
     }
 
     /// The workers applied the orders, and what came after them failed.
@@ -2153,7 +2157,7 @@ impl ReloadAudit {
     /// Write the line. It raises no event: the first line of the reload did,
     /// and an event does not say how a reload ended.
     pub(crate) fn write(mut self, server: &mut Server) {
-        self.extras.elapsed_ms = Some(elapsed_ms(self.started_at));
+        self.extras.elapsed_ms = Some(elapsed_ms(server, self.started_at));
         let result = match self.extras.error_code {
             None => AuditResult::Ok,
             Some(_) => AuditResult::Err,
@@ -2280,7 +2284,7 @@ pub fn load_static_config(
     mut client: OptionalClient,
     path: Option<&str>,
 ) -> bool {
-    let started_at = Instant::now();
+    let started_at = server.now();
     let new_config;
 
     let config = match path {
@@ -2614,7 +2618,7 @@ impl GatheringTask for LoadStaticConfigTask {
         );
         let mut audit = self.audit.take();
         if let Some(audit) = audit.as_mut() {
-            audit.orders_ended(&self.gatherer.inner, timed_out, &refusals, reverted);
+            audit.orders_ended(server, &self.gatherer.inner, timed_out, &refusals, reverted);
         }
 
         // A timeout is a failure, never a success: some workers were never
@@ -3577,7 +3581,7 @@ pub(crate) fn audit_protected_health_check(
     let target = format!("cluster:{cluster_id}");
     let mut entry = AuditEntry::without_event(audit_verb!("protected_health_check_set"), target);
     entry.cluster_id = Some(cluster_id.to_owned());
-    entry.extras.elapsed_ms = Some(elapsed_ms(started_at));
+    entry.extras.elapsed_ms = Some(elapsed_ms(server, started_at));
     let result = match outcome {
         Ok(()) => AuditResult::Ok,
         Err((error_code, reason)) => {
@@ -4754,7 +4758,7 @@ pub fn worker_request(
     // emit even when `state.dispatch` rejects the request AND so the
     // completion handler can re-emit with fanout + elapsed_ms.
     let audit = audit_entry_for(&request_content, &server.state);
-    let started_at = Instant::now();
+    let started_at = server.now();
 
     // Special-case ConfigureMetrics — the proto payload is an i32 enum (no
     // dedicated message), so we synthesise the audit entry inline. The
@@ -4935,7 +4939,7 @@ pub fn worker_request(
         if let Some(mut entry) = audit {
             entry.extras.error_code = Some(error_code);
             entry.extras.reason = Some(reason.clone());
-            entry.extras.elapsed_ms = Some(elapsed_ms(started_at));
+            entry.extras.elapsed_ms = Some(elapsed_ms(server, started_at));
             entry.extras.request_sha256 = Some(request_sha256.clone());
             audit_emit(server, client, entry, AuditResult::Err);
         } else if let Some(target) = metrics_target {
@@ -4949,7 +4953,7 @@ pub fn worker_request(
                 target,
                 AuditResult::Err,
                 AuditExtras {
-                    elapsed_ms: Some(elapsed_ms(started_at)),
+                    elapsed_ms: Some(elapsed_ms(server, started_at)),
                     error_code: Some(error_code),
                     reason: Some(reason.clone()),
                     ..Default::default()
@@ -4959,7 +4963,7 @@ pub fn worker_request(
             let (verb, counter) = audit_verb!("metric_detail_changed");
             let target = fields.target.clone();
             let mut extras = fields.into_extras();
-            extras.elapsed_ms = Some(elapsed_ms(started_at));
+            extras.elapsed_ms = Some(elapsed_ms(server, started_at));
             extras.error_code = Some(error_code);
             extras.reason = Some(reason.clone());
             audit_emit_inline(
@@ -4991,7 +4995,7 @@ pub fn worker_request(
         );
         if let Some(mut entry) = audit {
             entry.extras.reason = Some(reason);
-            entry.extras.elapsed_ms = Some(elapsed_ms(started_at));
+            entry.extras.elapsed_ms = Some(elapsed_ms(server, started_at));
             entry.extras.request_sha256 = Some(request_sha256);
             audit_emit(server, client, entry, AuditResult::Ok);
         }
@@ -5199,7 +5203,7 @@ impl GatheringTask for WorkerTask {
         // line alone says `ok` of an order the workers refused. Skip when the
         // verb is not audited.
         let author = author_of(self.author, client);
-        let elapsed_ms = elapsed_ms(self.started_at);
+        let elapsed_ms = elapsed_ms(server, self.started_at);
         if let (Some(author), Some(mut entry)) = (&author, self.audit) {
             let result = entry
                 .extras
@@ -5307,8 +5311,9 @@ fn worker_answers(responses: &[(WorkerId, WorkerResponse)]) -> Vec<String> {
 }
 
 /// Elapsed milliseconds since `started_at`, saturating on overflow.
-fn elapsed_ms(started_at: Instant) -> u64 {
-    u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+fn elapsed_ms(server: &Server, started_at: Instant) -> u64 {
+    let elapsed = server.now().saturating_duration_since(started_at);
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// SHA-256 of the proto `Request` wire-encoding, hex-truncated to 16 chars
@@ -5496,7 +5501,7 @@ pub fn set_metric_detail_request(
         "SetMetricDetail must be TTL-validated before fan-out"
     );
 
-    let started_at = Instant::now();
+    let started_at = server.now();
     // Snapshot the cluster-hash so we can confirm SetMetricDetail is a
     // ConfigState no-op (it is runtime-only — `ConfigState::dispatch`
     // returns `Ok(())` without touching persisted state; see its
@@ -5520,7 +5525,7 @@ pub fn set_metric_detail_request(
         let (verb, counter) = audit_verb!("metric_detail_changed");
         let target = metric_detail_audit.target.clone();
         let mut extras = metric_detail_audit.into_extras();
-        extras.elapsed_ms = Some(elapsed_ms(started_at));
+        extras.elapsed_ms = Some(elapsed_ms(server, started_at));
         extras.error_code = Some(AuditErrorCode::DispatchError);
         extras.reason = Some(reason.clone());
         audit_emit_inline(
@@ -5697,7 +5702,7 @@ impl GatheringTask for SetMetricDetailTask {
                 .iter()
                 .map(|(id, response)| format!("{id}: {}", sanitize_for_audit_kv(&response.message)))
                 .collect();
-            let elapsed_ms = elapsed_ms(self.started_at);
+            let elapsed_ms = elapsed_ms(server, self.started_at);
             let result = extras.complete(elapsed_ms, &self.gatherer, timed_out, &messages);
             audit_emit_inline(
                 server,
@@ -6562,7 +6567,7 @@ impl GatheringTask for StopTask {
             .take()
             .expect("stop task owns the pending stop");
         debug_assert_eq!(stop.hard, self.hardness);
-        let now = Instant::now();
+        let now = server.now();
         let starting_exit_check = self.exit_check.is_none();
         let exit_check = self.exit_check.take().unwrap_or_else(|| StopExitCheck {
             deadline: now + Duration::from_secs(u64::from(server.config.worker_timeout.max(1))),

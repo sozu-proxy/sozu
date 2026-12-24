@@ -83,7 +83,7 @@ pub enum WorkerError {
     SetupLogging(LogError),
     /// `exec` of the worker failed in the forked child. The child logs this
     /// error as its last line and ends; it never returns it, because that
-    /// process is a copy of the main process (see [`fork_main_into_worker`]).
+    /// process is a copy of the main process (see `fork_main_into_worker`).
     #[error("could not spawn child process: {0}")]
     SpawnChild(std::io::Error),
 }
