@@ -213,7 +213,8 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   `ConnectionH1::handle_write` tests `closing` before it handles a 101, so the
   client would be switched to a connection that closes at once. Covered by
   `a_shutting_down_request_announces_only_the_close` and
-  `a_shutting_down_request_does_not_upgrade` (unit, in `editor.rs`). The
+  `a_shutting_down_request_does_not_upgrade` (unit, in `editor.rs`), and
+  `a_drain_refuses_an_upgrade` for the 101 (unit, in `mux/h1.rs`). The
   request-side shutdown branch is unreachable today, and the response-side
   one is not reached by any known sequence: `Mux::shutting_down_inner`
   (`crates/lib/src/protocol/mux/mod.rs`) sets `closing` only on an `Unlinked`,

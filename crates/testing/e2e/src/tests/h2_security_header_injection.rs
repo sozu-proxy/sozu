@@ -1573,6 +1573,53 @@ fn drain_client(client: &mut TcpStream) -> String {
     String::from_utf8_lossy(&received).into_owned()
 }
 
+/// An H2 backend ends a response with an empty DATA frame, a little after the
+/// content. The client has its `content-length` octets by then, and has sent
+/// its next request: it is served too. Sōzu never read it, and closed the
+/// connection at `front_timeout`.
+fn try_a_request_sent_before_the_end_of_an_h2_response_is_served() -> State {
+    let (mut worker, backend, _other, front) = setup_h1_front_with_raw_h2_backend("H2-LATE-END");
+    backend.push_header("content-length", "4");
+    backend.set_body_with_delay("late", Duration::ZERO);
+    backend.set_late_end(Duration::from_millis(500));
+    // Its close must not be what wakes the session up.
+    backend.set_hold(Duration::from_secs(3));
+
+    let mut client = TcpStream::connect(front).expect("could not connect");
+    client
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let mut answers = Vec::new();
+    for host in ["localhost", "other"] {
+        client
+            .write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+            .unwrap();
+        answers.push(drain_client(&mut client));
+    }
+    drop(client);
+    worker.hard_stop();
+    worker.wait_for_server_stop();
+
+    if answers[0].ends_with("late") && answers[1].ends_with("pong") {
+        State::Success
+    } else {
+        println!("a late end: {answers:?}");
+        State::Fail
+    }
+}
+
+#[test]
+fn test_a_request_sent_before_the_end_of_an_h2_response_is_served() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "H1->H2: a request sent before the last, empty DATA frame of the response",
+            try_a_request_sent_before_the_end_of_an_h2_response_is_served
+        ),
+        State::Success
+    );
+}
+
 /// An H2 backend answers a `method` request with `:status` `status` and no
 /// `content-length`, then ends the stream with a trailer HEADERS frame; a
 /// second request on the same keep-alive H1 client connection, routed to an

@@ -69,13 +69,16 @@ serde_json = { workspace = true }
 # The buffer pool that `tests/pool_walk.rs` walks.
 poule = { workspace = true }
 # Holds the buffers of the HTTP sessions in `tests/checkout_walk.rs`, and
-# parses what `tests/kawa_h1_walk.rs` writes. With the features that `sozu-lib`
-# picks: Cargo builds it once for both.
+# parses and converts what `tests/kawa_{h1,h2,hpack}_walk.rs` write. With the
+# features that `sozu-lib` picks: Cargo builds it once for both.
 kawa = { workspace = true, features = ["rc-alloc"] }
+# The errors of the frame parser that `tests/kawa_h2_walk.rs` drives.
+nom = { workspace = true }
 # Writes the SaveState file `tests/mutable_commands_simulation.rs` replays.
 tempfile = { workspace = true }
 
 [features]
-# `tests/kawa_h1_walk.rs` over the HTTP/1.1 parser that also takes the bytes
-# 0xA0 to 0xFF, a choice made at compile time. Off by default, as in Sōzu.
+# `tests/kawa_h1_walk.rs` and `tests/kawa_h2_walk.rs` over the HTTP/1.1 parser that
+# also takes the bytes 0xA0 to 0xFF, a choice made at compile time. Off by default,
+# as in Sōzu.
 tolerant-http1-parser = ["sozu-lib/tolerant-http1-parser"]

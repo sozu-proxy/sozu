@@ -888,6 +888,15 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
         // fails after routing.
         let retried = stream.attempts > 0;
         stream.attempts += 1;
+        // A copy of the request belongs to the attempt that armed it
+        // (`ConnectionH1::start_stream`). A pooled connection lost before it
+        // took a byte leaves its copy armed and empty, and a dialled one
+        // copies nothing: past this point
+        // `Stream::can_replay_on_fresh_upstream` would take that copy for the
+        // bytes the dialled connection was sent, and replay an empty request.
+        // A replay has already taken its copy
+        // (`Stream::queue_upstream_replay`).
+        stream.forget_upstream_replay();
 
         // Borrow front mutably (so route_from_request can rewrite the request
         // line authority/path and inject request-side header edits before we
@@ -922,7 +931,9 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
         // injected headers at. Whatever the next `prepare` did emit would land
         // BEHIND the replayed bytes, because `Kawa::prepare` appends to `out`
         // while `Stream::queue_upstream_replay` prepends — a second, partial
-        // copy of the request trailing the first on the same connection.
+        // copy of the request trailing the first on the same connection. A
+        // replay whose dial then failed is a retry, over a front kawa as
+        // drained as that.
         //
         // So a retry or a replay whose routing decision did not survive is
         // refused outright rather than re-routed: 502 is what the stream
@@ -992,21 +1003,29 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
             })
             .unwrap_or((false, false, false, None, None, None));
 
-        // A replay carries H1 wire bytes in `front.out` (the H1 write path is
-        // the only one that captures), so its cluster must still resolve to
-        // H1 or the H2 converter would frame raw H1 text as a DATA payload.
-        // It is expected to: `clusters()` is owned by the worker's command
-        // loop, and a replay is drained from `pending_links` inside the very
-        // `ready()` pass that queued it, so no cluster update should
-        // interleave. That argument is not load-bearing here — the cost of it
-        // being wrong is silent protocol corruption on the wire, which is not
-        // a thing to leave to an assertion that compiles out of every release
-        // build. Refuse the replay instead and let the caller answer 502.
-        if replaying && h2 {
+        // A request that went through an H1 backend connection carries H1 wire
+        // bytes in `front.out`: a replay all of it (the H1 write path is the
+        // only one that captures), a retry whatever that connection had
+        // serialized and not sent. Its cluster must still resolve to H1 or the
+        // H2 converter would frame raw H1 text as a DATA payload. A replay
+        // that comes straight from its stale upstream is drained from
+        // `pending_links` inside the very `ready()` pass that queued it, but
+        // one whose dial then failed waited for that dial, and `clusters()`
+        // may have changed since. Refuse it and let the caller answer 502:
+        // the alternative is silent protocol corruption on the wire. A first
+        // attempt has nothing in `front.out`, which only a backend connection
+        // fills.
+        if h2 && !stream.front.out.is_empty() {
             return Err(BackendConnectionError::ReplayRefused(
                 "the cluster switched to HTTP/2 between attempts",
             ));
         }
+        // No byte of this attempt has left: what a replay sends is whole again
+        // in `front.out` (`Stream::queue_upstream_replay`). Left set, the flag
+        // told `end_stream_decision` that the backend being dialled had the
+        // request, and a refused connection answered 502 where any other
+        // request goes to the next backend.
+        stream.front.consumed = false;
 
         // ── Legacy `cluster.https_redirect` short-circuit ──
         //
@@ -5207,6 +5226,7 @@ mod backend_selection_order_tests {
                 h2::H2ConnectionConfig,
                 h2_flood_detector::H2FloodConfig,
                 router::{ConnectPlan, ConnectStep, IpGateVerdict, RoutingView},
+                shared::{EndStreamAction, end_stream_decision},
             },
         },
         socket::SessionTcpStream,
@@ -7280,6 +7300,245 @@ mod backend_selection_order_tests {
                 inserted,
                 vec![VALUE.as_bytes().to_vec()],
                 "attempt {attempt}: the operator's `{KEY}` request header must reach the backend once"
+            );
+        }
+    }
+
+    /// A request on its first attempt, attached by [`Router::plan_connect`] to
+    /// the one pooled HTTP/1.1 connection of the router.
+    fn attached_to_a_pooled_connection(
+        fixture: &RoutingFixture,
+    ) -> (Router, Context<HttpListener>, usize, std::net::TcpStream) {
+        let mut context = Context::new(
+            Ulid::generate(),
+            Rc::downgrade(&fixture.pool),
+            fixture.listener.clone(),
+            None,
+            "127.0.0.1:80"
+                .parse()
+                .expect("test public address must parse"),
+        );
+        let stream_id = context
+            .create_stream(Ulid::generate(), 65_535)
+            .expect("the test pool must hand out a stream");
+        {
+            let stream = &mut context.streams[stream_id];
+            stream.state = StreamState::Link;
+            stream.context.authority = Some(H1_AUTHORITY.to_owned());
+            stream.context.path = Some("/".to_owned());
+            stream.context.method = Some(Method::Get);
+        }
+        let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
+        let (connection, peer) = staged_backend(
+            &fixture.pool,
+            &Staged::KeepAliveH1,
+            &mut BackendRegistry::default(),
+        );
+        router.backends.insert(Token(LOWEST_TOKEN), connection);
+        let plan = plan_again(&mut router, &mut context, stream_id, fixture)
+            .expect("the first attempt must be planned");
+        assert!(
+            matches!(plan, ConnectPlan::Attached),
+            "premise: the pooled connection must be reused, got {plan:?}"
+        );
+        assert!(
+            context.streams[stream_id].retry_buffer.is_some(),
+            "premise: a request on a pooled connection is copied for a replay"
+        );
+        (router, context, stream_id, peer)
+    }
+
+    /// Plan one more attempt for `stream_id`, under the clusters of the proxy.
+    fn plan_again(
+        router: &mut Router,
+        context: &mut Context<HttpListener>,
+        stream_id: usize,
+        fixture: &RoutingFixture,
+    ) -> Result<ConnectPlan, BackendConnectionError> {
+        let proxy = fixture.proxy.borrow();
+        let view = RoutingView::new(proxy.clusters(), proxy.kind());
+        router.plan_connect(stream_id, context, &view).map(decided)
+    }
+
+    /// The pooled connection of [`attached_to_a_pooled_connection`] closes
+    /// without a response: put the stream back in `Link`, as
+    /// `ConnectionH1::end_stream` does, and return what it decided. The bytes
+    /// the connection took, `sent`, were copied before
+    /// (`ConnectionH1::capture_request`).
+    fn lose_the_pooled_connection(
+        router: &mut Router,
+        context: &mut Context<HttpListener>,
+        stream_id: usize,
+        sent: &[u8],
+    ) -> EndStreamAction {
+        assert!(router.backends.remove(&Token(LOWEST_TOKEN)).is_some());
+        context.unlink_stream(stream_id);
+        let stream = &mut context.streams[stream_id];
+        if !sent.is_empty() {
+            stream
+                .retry_buffer
+                .as_mut()
+                .expect("the pooled connection copies what it takes")
+                .extend_from_slice(sent);
+            stream.front.consumed = true;
+        }
+        let action = end_stream_decision(stream);
+        if action == EndStreamAction::ReplayOnFreshBackend {
+            assert_eq!(stream.queue_upstream_replay(), Some(sent.len()));
+        }
+        stream.state = StreamState::Link;
+        action
+    }
+
+    /// The copy of a request that a pooled connection keeps belongs to that
+    /// attempt. When the connection is lost before it took a byte, the copy is
+    /// empty and the request, untouched, is dialled elsewhere; a dialled
+    /// connection copies nothing (`ConnectionH1::capture_request`).
+    ///
+    /// The dialled backend then takes the request and closes without a
+    /// response: this is a `502`. The copy of the first attempt, still there,
+    /// made it a replay of that empty copy: a third backend was sent nothing,
+    /// and the client waited for its response until a timeout.
+    ///
+    /// To SEE THIS RED: remove `stream.forget_upstream_replay()` from
+    /// `Router::plan_connect`.
+    #[test]
+    fn a_copy_kept_for_a_replay_does_not_outlive_its_attempt() {
+        let fixture = routing_fixture();
+        let (mut router, mut context, stream_id, _peer) = attached_to_a_pooled_connection(&fixture);
+        assert_eq!(
+            lose_the_pooled_connection(&mut router, &mut context, stream_id, b""),
+            EndStreamAction::Reconnect,
+            "premise: a request that no backend took is linked to another one"
+        );
+
+        let plan = plan_again(&mut router, &mut context, stream_id, &fixture);
+        assert!(
+            matches!(plan, Ok(ConnectPlan::Dial { h2: false, .. })),
+            "premise: no connection is pooled any more, got {plan:?}"
+        );
+        let stream = &mut context.streams[stream_id];
+        assert!(
+            stream.retry_buffer.is_none(),
+            "a dialled connection copies nothing: no copy may be left from the attempt before"
+        );
+
+        // The dialled backend takes the request, then closes.
+        stream.front.consumed = true;
+        assert_eq!(
+            end_stream_decision(stream),
+            EndStreamAction::SendDefault(502),
+            "a request lost on a dialled connection is not replayed"
+        );
+    }
+
+    /// The bytes the tests below replay.
+    const REPLAYED: &[u8] = b"GET / HTTP/1.1\r\nHost: h1.backend-order.example.com\r\n\r\n";
+
+    /// A replay is a request that no backend has taken: when the backend it is
+    /// dialled to refuses the connection, it goes to the next one, like any
+    /// other request, and not to a `502`.
+    ///
+    /// To SEE THIS RED: remove `stream.front.consumed = false;` from
+    /// `Router::plan_connect`. The replay still counts as sent, to a backend
+    /// that never accepted a connection.
+    #[test]
+    fn a_replay_whose_dial_is_refused_goes_to_the_next_backend() {
+        let fixture = routing_fixture();
+        let (mut router, mut context, stream_id, _peer) = attached_to_a_pooled_connection(&fixture);
+        assert_eq!(
+            lose_the_pooled_connection(&mut router, &mut context, stream_id, REPLAYED),
+            EndStreamAction::ReplayOnFreshBackend,
+            "premise: a request lost on a pooled connection is replayed"
+        );
+
+        for refused in 1..=2 {
+            let plan = plan_again(&mut router, &mut context, stream_id, &fixture);
+            assert!(
+                matches!(plan, Ok(ConnectPlan::Dial { h2: false, .. })),
+                "premise: no connection is pooled any more, got {plan:?}"
+            );
+            // The dial fails: the stream is where the plan left it, `Link`,
+            // and its request where the replay queued it.
+            let stream = &context.streams[stream_id];
+            assert_eq!(
+                end_stream_decision(stream),
+                EndStreamAction::Reconnect,
+                "refused dial {refused}: a replay that no backend took must go to another one"
+            );
+            assert!(
+                stream.front.blocks.is_empty(),
+                "refused dial {refused}: a request already serialized must not be routed again"
+            );
+            let buffer = stream.front.storage.buffer();
+            let queued: Vec<u8> = stream
+                .front
+                .out
+                .iter()
+                .flat_map(|block| match block {
+                    kawa::OutBlock::Store(store) => store.data(buffer).to_vec(),
+                    kawa::OutBlock::Delimiter => Vec::new(),
+                })
+                .collect();
+            assert_eq!(
+                queued, REPLAYED,
+                "refused dial {refused}: the next backend must be sent the request, once"
+            );
+        }
+
+        // The third backend takes the replay and closes without a response.
+        let stream = &mut context.streams[stream_id];
+        stream.front.consumed = true;
+        assert_eq!(
+            end_stream_decision(stream),
+            EndStreamAction::SendDefault(502),
+            "a replay lost on a dialled connection is not replayed again"
+        );
+    }
+
+    /// A replay is HTTP/1.1 on the wire already. A cluster that became
+    /// HTTP/2 since cannot be sent it, whether the replay is on its way from
+    /// its stale upstream or waited for a dial that failed meanwhile.
+    ///
+    /// To SEE THIS RED: in `Router::plan_connect`, replace the condition
+    /// `h2 && !stream.front.out.is_empty()` with `h2 && replaying`: the replay
+    /// whose dial failed is then dialled over HTTP/2.
+    #[test]
+    fn a_replay_is_refused_when_its_cluster_became_http2() {
+        for dial_failed in [false, true] {
+            let fixture = routing_fixture();
+            let (mut router, mut context, stream_id, _peer) =
+                attached_to_a_pooled_connection(&fixture);
+            assert_eq!(
+                lose_the_pooled_connection(&mut router, &mut context, stream_id, REPLAYED),
+                EndStreamAction::ReplayOnFreshBackend,
+                "premise: a request lost on a pooled connection is replayed"
+            );
+            if dial_failed {
+                let plan = plan_again(&mut router, &mut context, stream_id, &fixture);
+                assert!(
+                    matches!(plan, Ok(ConnectPlan::Dial { h2: false, .. })),
+                    "premise: the cluster speaks HTTP/1.1 at first, got {plan:?}"
+                );
+            }
+
+            let mut clusters = HashMap::new();
+            clusters.insert(
+                H1_CLUSTER.into(),
+                Cluster {
+                    cluster_id: H1_CLUSTER.to_owned(),
+                    http2: Some(true),
+                    ..Default::default()
+                },
+            );
+            let view = RoutingView::new(&clusters, ListenerType::Http);
+            let plan = router
+                .plan_connect(stream_id, &mut context, &view)
+                .map(decided);
+            assert!(
+                matches!(plan, Err(BackendConnectionError::ReplayRefused(_))),
+                "dial_failed={dial_failed}: HTTP/1.1 bytes must not go to an HTTP/2 backend, \
+                 got {plan:?}"
             );
         }
     }

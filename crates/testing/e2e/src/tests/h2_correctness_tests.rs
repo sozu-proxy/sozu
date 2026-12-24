@@ -28,7 +28,7 @@
 //!   `expect_write`/`expect_read` referencing the evicted gid.
 
 use std::{
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::{Shutdown, SocketAddr},
     thread,
     time::{Duration, Instant},
@@ -948,6 +948,83 @@ fn test_h2_window_stall_silent_reaped() {
             2,
             "H2 correctness: fully-silent window-stall reaped via connection-timeout reaper",
             try_h2_window_stall_silent_reaped
+        ),
+        State::Success
+    );
+}
+
+/// The client half-closes while its closed window holds the body of a response
+/// back. No WINDOW_UPDATE can follow its FIN, so it has all it will ever get:
+/// sozu ends the connection at once (`close_notify`, then FIN), and does not
+/// keep it, its buffers and its backend connection until the frontend timeout,
+/// 60 s here.
+fn try_h2_half_close_behind_a_closed_window() -> State {
+    let (worker, backends, front_port) = setup_h2_test("H2-COR-HALF-CLOSE-WINDOW", 1);
+    let front_address = SocketAddr::from(([127, 0, 0, 1], front_port));
+    let mut tls = raw_h2_connection(front_address);
+    h2_handshake_with_initial_window(&mut tls, 0);
+    // GET https://localhost/
+    let mut request = vec![0x82, 0x84, 0x87, 0x41, 0x09];
+    request.extend_from_slice(b"localhost");
+    tls.write_all(&H2Frame::headers(1, request, true, true).encode())
+        .expect("send the request");
+    tls.flush().expect("flush the request");
+
+    let mut received = Vec::new();
+    let mut half_closed_at = None;
+    let mut ending = String::from("still open");
+    let mut buffer = [0u8; 16384];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match tls.read(&mut buffer) {
+            Ok(0) => {
+                ending = "closed".to_owned();
+                break;
+            }
+            Ok(size) => received.extend_from_slice(&buffer[..size]),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(e) => {
+                ending = format!("error: {e}");
+                break;
+            }
+        }
+        if half_closed_at.is_none() && contains_headers_response(&parse_h2_frames(&received)) {
+            tls.sock
+                .shutdown(Shutdown::Write)
+                .expect("the client must be able to half-close");
+            half_closed_at = Some(Instant::now());
+        }
+    }
+    let kept_for = half_closed_at.map(|at| at.elapsed());
+    let body_waited = !contains_data_frame(&parse_h2_frames(&received));
+
+    let infra_ok = teardown(tls, front_port, worker, backends);
+    println!(
+        "Half-close behind a closed window: body_waited={body_waited} ending={ending} \
+         kept_for={kept_for:?} infra_ok={infra_ok}"
+    );
+    if body_waited
+        && ending == "closed"
+        && kept_for.is_some_and(|kept_for| kept_for < Duration::from_secs(2))
+        && infra_ok
+    {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+/// TO SEE THIS RED: in `Mux::frontend_exchange_in_flight`
+/// (`crates/lib/src/protocol/mux/mod.rs`), drop
+/// `!self.frontend.waits_for_window(stream)`. The connection is still open ten
+/// seconds later.
+#[test]
+fn test_h2_half_close_behind_a_closed_window_closes_at_once() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "H2 correctness: a half-close behind a closed window ends the connection",
+            try_h2_half_close_behind_a_closed_window
         ),
         State::Success
     );

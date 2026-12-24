@@ -496,10 +496,12 @@ pub trait ProxySession {
     /// although no socket event will arrive to trigger one.
     ///
     /// Asked by `Server::timeout` after a timeout that left the session open.
-    /// A backend whose connect timed out is the case: the timer is the only
+    /// A backend whose connect timed out is one case: the timer is the only
     /// signal a blackholed dial ever produces, and failing it over to another
     /// backend (dialling, registering the new socket) needs the `ready` path
-    /// (sozu-proxy/sozu#1800).
+    /// (sozu-proxy/sozu#1800). The other is an upload the timeout answered
+    /// while its full buffer kept an HTTP/2 connection from being read: the
+    /// frames behind it have been in the socket for long.
     fn needs_ready_pass(&self) -> bool {
         false
     }
@@ -533,7 +535,8 @@ pub trait ProxySession {
     /// takes these sessions, oldest first, before any other to make room for a new
     /// connection: they hold a connection slot, and a plain HTTP or TCP one
     /// two pool buffers, without having asked for anything
-    /// (sozu-proxy/sozu#1960).
+    /// (sozu-proxy/sozu#1960). With `evict_on_queue_full`, a few that were just
+    /// accepted keep their place.
     fn silent_since(&self) -> Option<Instant> {
         None
     }

@@ -744,7 +744,7 @@ the free function directly rather than through the `&mut self` wrapper — a
 spelling choice, not a constraint, since the wrapper would credit the same
 shares at this site:
 
-```rust crates/lib/src/protocol/mux/h2.rs:5164-5177
+```rust crates/lib/src/protocol/mux/h2.rs:5257-5270
 let stream_bytes = (
     stream.metrics.bin + stream.metrics.backend_bin,
     stream.metrics.bout + stream.metrics.backend_bout,
@@ -770,7 +770,7 @@ This one keeps a line rather than a symbol: `generate_access_log` has four call
 sites in `h2.rs` and the paragraph below is about this call's arguments, not the
 method.
 
-```rust crates/lib/src/protocol/mux/h2.rs:5215-5221
+```rust crates/lib/src/protocol/mux/h2.rs:5308-5314
 let events = stream.generate_access_log(
     false,
     Some("H2::Complete"),
@@ -810,7 +810,7 @@ taken at the top of `H2WritePhase::Flush`'s post-flush tail
 (`ConnectionH2::poll_write_target`, `crates/lib/src/protocol/mux/h2.rs`) and passes `stream.linked_token()` straight
 out of it:
 
-```rust crates/lib/src/protocol/mux/h2.rs:3851-3852
+```rust crates/lib/src/protocol/mux/h2.rs:3903-3904
                         let (client_rtt, server_rtt) =
                             self.snapshot_rtts(endpoint, stream.linked_token());
 ```
@@ -1184,7 +1184,7 @@ frontend reads go away.
 
 ### readable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:9724-9728
+```rust crates/lib/src/protocol/mux/h2.rs:9878-9882
 pub fn readable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1373,7 +1373,7 @@ each CONTINUATION frame's payload has actually been read, not derived from a
 
 ### writable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:9906-9910
+```rust crates/lib/src/protocol/mux/h2.rs:10060-10064
 pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1559,6 +1559,12 @@ The HPACK tables are kept by a separate mechanism: an unsent header block was
 already encoded, so dropping it resets the encoder's table (see "A dropped
 header block resets both tables" below,
 [#1627](https://github.com/sozu-proxy/sozu/issues/1627)).
+
+A SETTINGS frame that arrives while the socket is full makes one more copy. The
+peer holds what it reads behind the acknowledgement to the new values (RFC 9113
+§6.5.3), so `ConnectionH2::queue_parked_frames` first has the queue adopt every
+frame the parked stream had encoded under the old ones. The acknowledgement
+then leaves behind them, as it does in HAProxy's ring.
 
 The copy is bounded by one frame or one header block and happens only on a
 partial write. HAProxy owns its in-flight bytes by copying every frame into
@@ -1873,7 +1879,7 @@ invariant 26 for why the trailing urgency buckets are the ones that suffer.
 
 ### flush_output_to_socket()
 
-```rust crates/lib/src/protocol/mux/h2.rs:9214
+```rust crates/lib/src/protocol/mux/h2.rs:9368
 fn flush_output_to_socket(&mut self) -> bool {
 ```
 
@@ -1901,8 +1907,9 @@ H2 stream state, GOAWAY sequencing, and rustls buffering interact:
 
 - `Mux::delay_close_for_frontend_flush()` turns an immediate session close into
   a final writable phase when the frontend still has TLS data or GOAWAY bytes
-  buffered, unless the client is gone (`Mux::client_is_gone`). On TLS frontends
-  it first asks rustls to generate `close_notify`.
+  buffered, unless the client is gone (`Mux::client_is_gone`) or the frontend
+  lingers, its write side shut. On TLS frontends it first asks rustls to
+  generate `close_notify`.
 - `Mux::drive_frontend_shutdown_io()` actively runs both `readable()` and
   `writable()` during worker drain. This matters because graceful H2 shutdown
   may require one more read to observe peer EOF / END_STREAM and one more write
@@ -2122,7 +2129,7 @@ SETTINGS are acknowledged:
 
 On receiving a SETTINGS ACK from the peer:
 
-```rust crates/lib/src/protocol/mux/h2.rs:7727-7729
+```rust crates/lib/src/protocol/mux/h2.rs:7879-7881
 self.hpack.set_decoder_max_allowed_table_size(
     self.local_settings.settings_header_table_size as usize,
 );
@@ -2130,7 +2137,7 @@ self.hpack.set_decoder_max_allowed_table_size(
 
 On receiving the peer's own SETTINGS, in the `SETTINGS_HEADER_TABLE_SIZE` arm:
 
-```rust crates/lib/src/protocol/mux/h2.rs:7741-7747
+```rust crates/lib/src/protocol/mux/h2.rs:7893-7899
 parser::SETTINGS_HEADER_TABLE_SIZE => {
 // Cap to the configured maximum — a malicious peer can
 // advertise up to 4 GB to inflate HPACK encoder memory.

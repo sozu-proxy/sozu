@@ -27,8 +27,9 @@ use sozu_command_lib::{
 
 use super::{
     h2_utils::{
-        H2_CLIENT_PREFACE, H2_FRAME_DATA, H2Frame, connect_with_small_receive_buffer,
-        contains_rst_stream, h2_handshake, parse_h2_frames, raw_h2_connection,
+        H2_CLIENT_PREFACE, H2_FLAG_ACK, H2_FRAME_DATA, H2_FRAME_GOAWAY, H2_FRAME_SETTINGS, H2Frame,
+        connect_with_small_receive_buffer, contains_rst_stream, extract_rst_streams,
+        grow_receive_buffer, h2_handshake, parse_h2_frames, raw_h2_connection,
         setup_h2_listener_only, setup_h2_listener_with, stream_status_matches,
     },
     tests::create_local_address,
@@ -917,6 +918,131 @@ fn test_a_drain_lets_a_slow_h2_upload_finish() {
             2,
             "H2->H1: a soft stop in the middle of an upload",
             try_a_drain_lets_a_slow_h2_upload_finish
+        ),
+        State::Success
+    );
+}
+
+/// A soft stop does not wait for the rest of an upload its backend has already
+/// answered. The client is told to keep it with RST_STREAM(NO_ERROR), which
+/// leaves it the response (RFC 9113 §8.1). An error code there, and a client
+/// such as curl reports a failure instead of the page that refuses its upload.
+/// The connection serves its other request, then ends.
+fn try_a_drain_refuses_the_rest_of_an_answered_h2_upload() -> State {
+    const REFUSAL: &str = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 4\r\n\r\npong";
+    const RESPONSE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nother";
+
+    let (mut worker, mut backend, front) = setup("ANSWERED-UPLOAD-DRAIN");
+    let mut tls = raw_h2_connection(front);
+    h2_handshake(&mut tls);
+    let write = |tls: &mut TlsStream, frame: H2Frame| {
+        tls.write_all(&frame.encode()).unwrap();
+        tls.flush().unwrap();
+    };
+    write(
+        &mut tls,
+        H2Frame::headers(1, request(POST, "/upload"), true, false),
+    );
+    write(&mut tls, H2Frame::data(1, b"first".to_vec(), false));
+    let started = accept(&mut backend, 0) && receive(&mut backend, 0, "first", BUDGET);
+    send(&mut backend, 0, REFUSAL);
+    let answer = frames_until(&mut tls, &|frames| body_of(frames, 1) == "pong");
+    write(
+        &mut tls,
+        H2Frame::headers(3, request(GET, "/other"), true, true),
+    );
+    let in_flight = accept(&mut backend, 1) && receive(&mut backend, 1, "/other", BUDGET);
+
+    worker.soft_stop();
+    // The client reads the frames of the drain late, and goes on uploading.
+    for _ in 0..5 {
+        write(&mut tls, H2Frame::data(1, b"second".to_vec(), false));
+        thread::sleep(Duration::from_millis(100));
+    }
+    send(&mut backend, 1, RESPONSE);
+    // The final GOAWAY names the last stream; the one that announces the
+    // drain names none.
+    let is_over = |frames: &[RawFrame]| {
+        frames.iter().any(|(kind, _, _, payload)| {
+            *kind == H2_FRAME_GOAWAY && payload.starts_with(&3u32.to_be_bytes())
+        })
+    };
+    let frames = frames_until(&mut tls, &is_over);
+    let resets = extract_rst_streams(&frames);
+    println!("resets of the drain: {resets:?}");
+    drop(tls);
+    finish_stopped(
+        worker,
+        "an answered upload during a drain",
+        &[
+            ("the backend got the start of the body", started),
+            (
+                "the client got the response",
+                body_of(&answer, 1) == "pong" && !contains_rst_stream(&answer),
+            ),
+            ("the backend got the other request", in_flight),
+            ("the upload ends without error", resets == [(1, 0)]),
+            (
+                "the client got the other response",
+                body_of(&frames, 3) == "other",
+            ),
+            ("the drain ends", is_over(&frames)),
+        ],
+    )
+}
+
+#[test]
+fn test_a_drain_refuses_the_rest_of_an_answered_h2_upload() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "H2->H1: a soft stop behind the response to an unfinished upload",
+            try_a_drain_refuses_the_rest_of_an_answered_h2_upload
+        ),
+        State::Success
+    );
+}
+
+/// The client closes its windows while it is not reading. It holds Sōzu to
+/// them from the acknowledgement on (RFC 9113 §6.5.3): the DATA that Sōzu had
+/// already cut to the old windows comes before it, and none comes behind.
+fn try_no_data_follows_the_acknowledgement_of_closed_windows() -> State {
+    let (worker, mut backend, front) = setup("SETTINGS-ACK-ORDER");
+    let mut client = StalledClient::new(front, &mut backend, "/large");
+    client.write(H2Frame::settings(&[(SETTINGS_INITIAL_WINDOW_SIZE, 0)]));
+    grow_receive_buffer(&client.tls.sock);
+
+    let ends_with_an_acknowledgement = |frames: &[RawFrame]| {
+        frames
+            .last()
+            .is_some_and(|(kind, flags, ..)| *kind == H2_FRAME_SETTINGS && flags & H2_FLAG_ACK != 0)
+    };
+    let frames = frames_until(&mut client.tls, &ends_with_an_acknowledgement);
+    println!(
+        "{} octets of the file, last frame: {:?}",
+        body_of(&frames, 1).len(),
+        frames.last().map(|(kind, flags, id, _)| (kind, flags, id))
+    );
+    finish(
+        worker,
+        "closed windows",
+        &[
+            ("DATA was waiting", !body_of(&frames, 1).is_empty()),
+            (
+                "nothing follows the acknowledgement",
+                ends_with_an_acknowledgement(&frames),
+            ),
+        ],
+    )
+}
+
+#[test]
+fn test_no_data_follows_the_acknowledgement_of_closed_windows() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H2: the windows are closed while DATA waits for the socket",
+            try_no_data_follows_the_acknowledgement_of_closed_windows
         ),
         State::Success
     );

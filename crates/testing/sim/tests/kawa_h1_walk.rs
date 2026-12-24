@@ -33,7 +33,6 @@
 use std::{
     collections::BTreeSet,
     convert::Infallible,
-    fmt,
     io::{Read as _, Write as _},
     mem,
     ops::Range,
@@ -47,7 +46,7 @@ use kawa::{
 };
 use moonpool_walk::{Cx, Model, Phase, Rng, Walk, sometimes};
 use sozu_sim::{
-    Campaign,
+    Campaign, Text,
     http1::{self, Body, End, Kind, Message, StartLine, Why},
 };
 
@@ -152,35 +151,6 @@ enum Event {
     Next(usize),
     Tunnel,
     Closed,
-}
-
-/// Bytes, shown as text.
-#[derive(Clone, PartialEq, Eq)]
-struct Text(Vec<u8>);
-
-impl Text {
-    /// Whether it is this name, in any case.
-    fn is(&self, name: &str) -> bool {
-        self.0.eq_ignore_ascii_case(name.as_bytes())
-    }
-}
-
-impl From<&[u8]> for Text {
-    fn from(bytes: &[u8]) -> Self {
-        Text(bytes.to_owned())
-    }
-}
-
-impl From<&str> for Text {
-    fn from(text: &str) -> Self {
-        text.as_bytes().into()
-    }
-}
-
-impl fmt::Debug for Text {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "\"{}\"", self.0.escape_ascii())
-    }
 }
 
 /// What one [`Block`] says. Two blocks of data in a row say the same as one.

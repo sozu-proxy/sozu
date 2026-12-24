@@ -32,6 +32,7 @@ use super::{
     h1::{H1Shell, UnsolicitedInput},
     h2::{self, H2Shell, H2StreamId},
     h2_flood_detector, memoized_rtt,
+    stream::Stream,
 };
 use crate::metrics::names;
 use crate::{
@@ -522,7 +523,7 @@ impl<Front: transport::Transport> Connection<Front> {
         }
     }
 
-    /// True while an H2 peer's HEADERS block is still being reassembled.
+    /// True while a field block of an H2 peer is still arriving.
     /// H1 has no such state. See
     /// [`h2::ConnectionH2::peer_header_block_in_progress`].
     pub(super) fn peer_header_block_in_progress(&self) -> bool {
@@ -584,6 +585,31 @@ impl<Front: transport::Transport> Connection<Front> {
                 c.core.readiness.filter_interest().is_readable() || c.core.parked_on_buffer_pressure
             }
             Connection::H2(_) => self.readiness().event.is_readable(),
+        }
+    }
+
+    /// Whether an HTTP/2 connection still has RST_STREAM frames to send.
+    pub(super) fn has_pending_control_write(&self) -> bool {
+        match self {
+            Connection::H1(_) => false,
+            Connection::H2(c) => c.core.has_pending_control_write(),
+        }
+    }
+
+    /// [`h2::ConnectionH2::refuse_the_rest_of_answered_requests`]. An
+    /// HTTP/1.1 connection closes instead, with a linger.
+    pub(super) fn refuse_the_rest_of_answered_requests(&mut self, streams: &[Stream]) {
+        if let Connection::H2(c) = self {
+            c.core.refuse_the_rest_of_answered_requests(streams);
+        }
+    }
+
+    /// Whether the response of `stream` waits for the client to open an
+    /// HTTP/2 window ([`h2::ConnectionH2::waits_for_window`]).
+    pub(super) fn waits_for_window(&self, stream: &Stream) -> bool {
+        match self {
+            Connection::H1(_) => false,
+            Connection::H2(c) => c.core.waits_for_window(stream),
         }
     }
 

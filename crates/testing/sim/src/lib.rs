@@ -11,7 +11,9 @@
 //!   ([`KnownSeed`]), and every sweep runs them again;
 //! - [`Socket`] is one end of a pair of Unix sockets held in memory;
 //! - [`http1`] reads a whole HTTP/1.1 message as RFC 9112 says, to compare a
-//!   parser with;
+//!   parser with, [`http2`] the frames of an HTTP/2 connection as RFC 9113 says,
+//!   and [`hpack`] their field blocks as RFC 7541 says; [`message`] is what the
+//!   first two have in common, and [`draft`] draws some for either;
 //! - [`net`] is a network whose sockets and epoll answer like Linux's, for a core
 //!   that holds its connections;
 //! - [`event_loop`] drives whole sessions over that network, as a worker does;
@@ -24,13 +26,18 @@
 //! harness.
 
 mod campaign;
+pub mod draft;
 pub mod event_loop;
+pub mod hpack;
 pub mod http1;
+pub mod http2;
+pub mod message;
 pub mod net;
 mod registry;
 mod socket;
 mod speech;
 mod swarm;
+mod text;
 pub mod tls;
 
 pub use campaign::{Campaign, Run, run_seeds};
@@ -38,6 +45,7 @@ pub use registry::KnownSeed;
 pub use socket::{Kernel, Socket};
 pub use speech::Speech;
 pub use swarm::{Grammar, SwarmConfig, inclusive_seed, swarm_enabled};
+pub use text::Text;
 
 /// Environment variable naming the first seed of every harness's sweep,
 /// decimal or `0x`-hex. Unset, a sweep runs the historical `0..n` campaign.

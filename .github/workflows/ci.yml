@@ -1352,7 +1352,9 @@ jobs:
       # `kawa` holds one HTTP/1 parser of two, chosen when it is compiled: the
       # step above walks the one that Sōzu ships.
       - name: The HTTP/1 of kawa with its tolerant parser
-        run: cargo test -p sozu-sim --locked --features tolerant-http1-parser --test kawa_h1_walk
+        run: |
+          cargo test -p sozu-sim --locked --features tolerant-http1-parser \
+            --test kawa_h1_walk --test kawa_h2_walk
 
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group C⁗ — in-tree connectors                                 │
