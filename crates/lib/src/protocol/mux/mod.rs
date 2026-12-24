@@ -4953,8 +4953,11 @@ impl<
                     StreamState::Linked(back_token) => {
                         // The frontend timed out while a stream is linked to a backend.
                         // The backend timeout should handle this, but in case the backend
-                        // is also stalled, send a 504 and terminate the stream.
-                        if !self.context.streams[stream_id].back.consumed {
+                        // is also stalled, send a 504 and terminate the stream. Not in the
+                        // place of a whole response: that one waits for the client, which
+                        // may still be taking the response before it.
+                        let response = &self.context.streams[stream_id].back;
+                        if !response.consumed && !holds_whole_response(response) {
                             // The backend still holds the request: end its
                             // stream before the answer replaces the response,
                             // as the backend-timeout branch below does for the
@@ -9613,6 +9616,47 @@ mod tests {
                 !survives_its_front_timeout(&mut mux),
                 "kept a client that takes nothing any more, tls: {tls}"
             );
+        }
+    }
+
+    /// A client that pipelines gets its responses one behind the other, so one of
+    /// them can be whole here while the client still takes the one before.
+    /// `front_timeout` leaves it as it is, and the client gets it, for as long as it
+    /// keeps reading. A `504` used to take its place.
+    ///
+    /// TO SEE THIS RED: drop `holds_whole_response` from the first arm of
+    /// `StreamState::Linked` in the frontend branch of `Mux::timeout_inner`.
+    #[test]
+    fn a_whole_response_waits_for_a_client_that_takes_the_one_before() {
+        for tls in [false, true] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, _peer) = h1_mux_holding_a_page(&pool, tls, false);
+            let (mut backend, _backend_peer) =
+                test_backend_connection(&mut mux, STAGED_BACK_TIMEOUT);
+            let Connection::H1(h1) = &mut backend else {
+                unreachable!("new_h1_client builds an H1 connection")
+            };
+            h1.stream = Some(0);
+            mark_connected(h1);
+            mux.router.backends.insert(Token(1), backend);
+            mux.context.link_stream(0, Token(1));
+            mux.context.streams[0].back.consumed = false;
+            let interest = &mut mux.frontend.readiness_mut().interest;
+            interest.insert(Ready::WRITABLE);
+
+            front_timeout_elapsed(&mut mux);
+            // It took a byte of the response before since then.
+            mux.frontend.socket_handler_mut().sent += 1;
+            assert!(survives_its_front_timeout(&mut mux), "tls: {tls}");
+            let stream = &mux.context.streams[0];
+            assert_eq!(stream.context.access_log_message, None, "tls: {tls}");
+
+            let socket = mux.frontend.socket_handler_mut();
+            socket.room = 10_000;
+            let before = socket.sent;
+            pass(&mut mux, Token(0), Ready::WRITABLE);
+            let page = mux.frontend.socket_handler_mut().sent - before;
+            assert_eq!(page, 1000, "another response took its place, tls: {tls}");
         }
     }
 

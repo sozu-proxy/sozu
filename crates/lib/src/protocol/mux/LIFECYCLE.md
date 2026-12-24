@@ -1481,7 +1481,10 @@ re-validates every delivery and puts an early one back — §7.6.
   acknowledgement-only pass arms nothing.
 - Handling: `Mux::timeout` inspects each stream's state (`Mux::timeout_inner`) and
   either writes a default 408/503/504 answer, forcefully terminates, or keeps
-  draining.
+  draining. A whole response stays, also when the client has taken none of it:
+  a client that pipelines may still be reading the one before, and a 504 used to
+  take the place of the next one. Pinned by
+  `a_whole_response_waits_for_a_client_that_takes_the_one_before` (`mod.rs`).
 - The head of an H1 request has one deadline, and none of its bytes moves it
   (`ConnectionH1::awaits_head`, `h1.rs`). That of the first
   request is `request_timeout` after its connection was built

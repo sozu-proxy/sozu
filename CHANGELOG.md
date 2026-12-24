@@ -509,6 +509,12 @@
 
 - The requests that an HTTP/2 backend has no room for go to another connection. A backend says how many requests it takes at once in its first frame (`SETTINGS_MAX_CONCURRENT_STREAMS`), and Sōzu had already given up to 100 of them to the new connection: the backend refused those past its limit, and the client got a 502 for each. So it was when a backend lowered its limit later.
 
+<!-- changelog-slot:whole-response-behind-a-slow-client -->
+
+### Fixed
+
+- A client that is slow to read keeps the responses that wait for it. When `front_timeout` passed while Sōzu held a whole response of which the client had taken nothing yet, a 504 took the place of that response. A client that sends several requests at once met it when it read the first responses slowly.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added
