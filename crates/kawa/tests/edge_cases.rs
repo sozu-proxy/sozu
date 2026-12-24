@@ -907,6 +907,45 @@ fn a_request_without_host_is_written_without_host() {
 }
 
 #[test]
+fn a_cookie_line_goes_with_its_last_crumb() {
+    // A proxy elides the crumbs that are its own. The line used to stay when
+    // they were the only ones, as a `Cookie: ` with nothing behind it.
+    fn written_without(elided: &[&str]) -> String {
+        const REQUEST: &[u8] =
+            b"GET / HTTP/1.1\r\nHost: a\r\nCookie: a=1; b=2\r\nVia: c\r\nCookie: d=4\r\n\r\n";
+        let mut buffer = vec![0; 4096];
+        let mut req = Kawa::new(Kind::Request, Buffer::new(SliceBuffer(&mut buffer[..])));
+        req.storage.write_all(REQUEST).expect("write");
+        h1::parse(&mut req, &mut h1::NoCallbacks);
+        for crumb in &mut req.detached.jar {
+            let key = from_utf8(crumb.key.data(req.storage.buffer())).expect("ASCII");
+            if elided.contains(&key) {
+                crumb.elide();
+            }
+        }
+        req.prepare(&mut h1::BlockConverter);
+        let written = req
+            .as_io_slice()
+            .iter()
+            .flat_map(|slice| slice.iter().copied())
+            .collect();
+        String::from_utf8(written).expect("ASCII")
+    }
+    for (elided, cookies) in [
+        (&[][..], "Cookie: a=1; b=2; d=4\r\n"),
+        (&["a"][..], "Cookie: b=2; d=4\r\n"),
+        (&["b", "d"][..], "Cookie: a=1\r\n"),
+        (&["a", "b", "d"][..], ""),
+    ] {
+        assert_eq!(
+            written_without(elided),
+            format!("GET / HTTP/1.1\r\nHost: a\r\n{cookies}Via: c\r\n\r\n"),
+            "without {elided:?}"
+        );
+    }
+}
+
+#[test]
 fn malformed_cookies_separator() {
     const REQUEST: &[u8] = b"\
 GET /cookies HTTP/1.1\r\n\

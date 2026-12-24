@@ -7359,6 +7359,32 @@ mod tests {
         assert!(connection_lines(&wire).is_empty(), "got {wire:?}");
     }
 
+    /// A client may carry no other cookie than the session cookie Sōzu gave
+    /// it. That one leaves the jar, and the `Cookie` line goes with it: an
+    /// HTTP/1 backend used to receive a `Cookie: ` with nothing behind it.
+    ///
+    /// TO SEE THIS RED, let the `Block::Cookies` arm of `H1BlockConverter`
+    /// (`crates/kawa/src/protocol/h1/converter.rs`) write its line whether a
+    /// crumb is left or not.
+    #[test]
+    fn a_lone_session_cookie_leaves_no_cookie_line() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        let (mut kawa, ctx) = parse_request(
+            &mut pool,
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nCookie: SERVERID=abc\r\n\r\n",
+        );
+        assert_eq!(
+            ctx.sticky_session_found.as_deref(),
+            Some("abc"),
+            "the sticky session is read"
+        );
+        let wire = serialized_request(&mut kawa);
+        assert!(
+            !has_field(&head_lines(&wire), "cookie"),
+            "no Cookie line is forwarded, got {wire:?}"
+        );
+    }
+
     /// The mirror on the response: a field the backend's `Connection`
     /// nominates is not forwarded and the line keeps only Sōzu's own
     /// options, so a proxy between Sōzu and the client cannot be told to
