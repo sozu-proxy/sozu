@@ -999,7 +999,7 @@ impl Worker {
                     if backend.is_over() {
                         let took_no_header = back.written < backend.header;
                         assert!(
-                            backend.reset || responded || peer.is_over() || took_no_header,
+                            responded || peer.is_over() || took_no_header,
                             "client {client} got {} of the {} bytes of a backend that ended",
                             front.written,
                             backend.sent

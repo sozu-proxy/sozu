@@ -793,6 +793,23 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         SessionResult::Continue
     }
 
+    /// Shared tail of `backend_writable` and `splice_backend_writable`: the backend
+    /// takes no more bytes, because it closed its connection or reset it. Nobody can
+    /// take the rest of the request, so the session closes once the client has what
+    /// the backend sent before that.
+    ///
+    /// A server that refuses an upload answers and closes without reading the rest of
+    /// it, so its kernel sends a RST. The answer came first and the kernel of Sōzu
+    /// still holds it: a RST does not take back what a socket already received.
+    fn close_backend_write_side(&mut self, metrics: &mut SessionMetrics) -> SessionResult {
+        self.frontend_readiness.interest.remove(Ready::READABLE);
+        self.backend_readiness.interest.remove(Ready::WRITABLE);
+        // The event that announces the answer may be behind this one in the same
+        // `epoll_wait` result, and `backend_hup` closes at once without it.
+        self.backend_readiness.event.insert(Ready::READABLE);
+        self.backend_hup(metrics)
+    }
+
     // Read content from the session
     pub fn readable(&mut self, metrics: &mut SessionMetrics) -> SessionResult {
         // Inherited preread bytes (e.g. SNI ClientHello replay) sit in
@@ -1176,11 +1193,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
                 self.log_request_error(metrics, "back socket write error");
                 return SessionResult::Close;
             }
-            SocketResult::Closed => {
-                self.reset_readiness_for_close();
-                self.log_request_success(metrics);
-                return SessionResult::Close;
-            }
+            SocketResult::Closed => return self.close_backend_write_side(metrics),
             SocketResult::WouldBlock => {
                 self.backend_readiness.event.remove(Ready::WRITABLE);
             }
@@ -1631,15 +1644,9 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         );
 
         match socket_res {
-            SocketResult::Error => {
-                self.reset_readiness_for_close();
-                self.log_request_error(metrics, "splice back socket write error");
-                return SessionResult::Close;
-            }
-            SocketResult::Closed => {
-                self.reset_readiness_for_close();
-                self.log_request_success(metrics);
-                return SessionResult::Close;
+            // `splice_out` does not tell a peer that is gone from another error.
+            SocketResult::Error | SocketResult::Closed => {
+                return self.close_backend_write_side(metrics);
             }
             SocketResult::WouldBlock => {
                 self.backend_readiness.event.remove(Ready::WRITABLE);
@@ -3797,21 +3804,35 @@ mod tests {
         frontend_socket: StdTcpStream,
         backend_socket: StdTcpStream,
     ) -> Pipe<TcpStream, TestListener> {
+        pipe_between(
+            pool,
+            Protocol::HTTP,
+            TcpStream::from_std(frontend_socket),
+            TcpStream::from_std(backend_socket),
+        )
+    }
+
+    fn pipe_between<Front: transport::Transport, Back: transport::Transport>(
+        pool: &mut Pool,
+        protocol: Protocol,
+        frontend: Front,
+        backend: Back,
+    ) -> Pipe<Front, TestListener, Back> {
         let address = "127.0.0.1:0".parse().expect("test address");
         let listener = Rc::new(RefCell::new(TestListener { address }));
         let mut pipe = Pipe::new(
             pool.checkout().expect("backend buffer"),
             None,
-            Some(TcpStream::from_std(backend_socket)),
+            Some(backend),
             None,
             None,
             None,
             None,
             pool.checkout().expect("frontend buffer"),
             Token(0),
-            TcpStream::from_std(frontend_socket),
+            frontend,
             listener,
-            Protocol::HTTP,
+            protocol,
             Ulid::generate(),
             Ulid::generate(),
             None,
@@ -3819,6 +3840,145 @@ mod tests {
         );
         pipe.set_back_token(Token(1));
         pipe
+    }
+
+    /// A backend refuses an upload: it answers, and closes without reading the rest,
+    /// so its kernel sends a RST behind the answer. The client gets the answer, as it
+    /// would from the backend itself, although the write that finds the backend gone
+    /// comes before the read that finds the answer. The session then closes, and that
+    /// is no error.
+    ///
+    /// To SEE THIS RED: return `Close` from the `SocketResult::Closed` arm of
+    /// `backend_writable`, or from that of `splice_backend_writable` in a build with
+    /// `splice`. The client then receives nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_answer_of_a_backend_that_refuses_an_upload_reaches_the_client() {
+        use std::{io::Read, os::fd::AsRawFd};
+
+        use crate::socket::tests::proxy_count;
+
+        const ANSWER: &[u8] = b"no more of this, please";
+
+        // `epoll_wait` gives the event of the backend with the one of the client, or on
+        // the next turn.
+        let gone = Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR;
+        for event in [gone, Ready::EMPTY] {
+            // `Protocol::TCP` takes the `splice` path in a build that has it.
+            for protocol in [Protocol::HTTP, Protocol::TCP] {
+                let (mut client, frontend_socket) = connected_pair();
+                let (mut backend, backend_socket) = connected_pair();
+                let backend_fd = backend_socket.as_raw_fd();
+                let mut pool = Pool::with_capacity(2, 2, 4096);
+                let mut pipe = pipe_between(
+                    &mut pool,
+                    protocol,
+                    TcpStream::from_std(frontend_socket),
+                    TcpStream::from_std(backend_socket),
+                );
+                let mut metrics = SessionMetrics::new(Some(Duration::ZERO));
+
+                client
+                    .write_all(b"a first piece")
+                    .expect("the client uploads");
+                pipe.update_readiness(Token(0), Ready::READABLE | Ready::WRITABLE);
+                pipe.update_readiness(Token(1), Ready::WRITABLE);
+                let (session, proxy) = unused_handles();
+                let result = pipe.ready(session, proxy, &mut metrics);
+                assert_eq!(result, SessionResult::Continue);
+                let mut first = [0; 1];
+                while backend.read(&mut first).is_err() {}
+
+                backend.write_all(ANSWER).expect("the backend answers");
+                drop(backend);
+                let revents = poll_revents(backend_fd, 0, Duration::from_secs(5));
+                assert_ne!(
+                    revents & libc::POLLERR,
+                    0,
+                    "premise: the backend sent a RST"
+                );
+
+                client
+                    .write_all(b"a second one")
+                    .expect("the client goes on");
+                pipe.update_readiness(Token(0), Ready::READABLE);
+                pipe.update_readiness(Token(1), event);
+                let (session, proxy) = unused_handles();
+                let result = pipe.ready(session, proxy, &mut metrics);
+                assert_eq!(result, SessionResult::Close, "nothing is left to wait for");
+                drop(pipe);
+
+                client.set_nonblocking(false).expect("a blocking client");
+                let mut received = Vec::new();
+                client
+                    .read_to_end(&mut received)
+                    .expect("the stream of the client ends");
+                assert_eq!(
+                    String::from_utf8_lossy(&received),
+                    String::from_utf8_lossy(ANSWER),
+                    "{protocol:?}, with the event {event:?}"
+                );
+                assert_eq!(proxy_count(names::pipe::ERRORS), 0);
+            }
+        }
+    }
+
+    /// The same when the answer is longer than a buffer and the client slow to read: it
+    /// gets all of it, and a pass that finds no room for it ends there. What more the
+    /// client has to say is not read: nobody would take it.
+    #[test]
+    fn a_slow_client_gets_the_whole_answer_of_a_backend_that_refuses_its_upload() {
+        use crate::socket::tests::proxy_count;
+
+        const UPLOAD: &[u8] = b"an upload";
+        let answer: Vec<u8> = (0..10_000).map(|index| index as u8).collect();
+        let mut pool = Pool::with_capacity(2, 2, 4096);
+        let client = transport::MemoryTransport {
+            arrived: UPLOAD.to_vec(),
+            ..Default::default()
+        };
+        let backend = transport::MemoryTransport {
+            arrived: answer.clone(),
+            error: std::cell::Cell::new(Some(std::io::ErrorKind::ConnectionReset)),
+            ended: true,
+            reset: true,
+            ..Default::default()
+        };
+        let mut pipe = pipe_between(&mut pool, Protocol::HTTP, client, backend);
+        let mut metrics = SessionMetrics::new(Some(Duration::ZERO));
+        pipe.update_readiness(Token(0), Ready::READABLE | Ready::WRITABLE);
+
+        let mut passes = 0;
+        loop {
+            let (session, proxy) = unused_handles();
+            if pipe.ready(session, proxy, &mut metrics) == SessionResult::Close {
+                break;
+            }
+            assert!(
+                pipe.frontend.sent.len() < answer.len(),
+                "the session outlives the answer"
+            );
+            if passes == 0 {
+                // The first pass writes to the backend before it hears of the RST.
+                pipe.update_readiness(
+                    Token(1),
+                    Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+                );
+            }
+            passes += 1;
+            pipe.frontend.arrived.extend_from_slice(b", and its rest");
+            pipe.frontend.room += 999;
+            pipe.update_readiness(Token(0), Ready::READABLE | Ready::WRITABLE);
+        }
+        assert_eq!(pipe.frontend.sent.len(), answer.len(), "in {passes} passes");
+        assert_eq!(pipe.frontend.sent, answer);
+        assert_eq!(
+            (metrics.bin, metrics.backend_bout),
+            (UPLOAD.len(), 0),
+            "the client is read once, before the backend refuses its upload"
+        );
+        assert_eq!(proxy_count(names::http::INFINITE_LOOP_ERROR), 0);
+        assert_eq!(proxy_count(names::pipe::ERRORS), 0);
     }
 
     /// The client's last WebSocket frame is on the wire together with its FIN

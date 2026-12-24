@@ -127,6 +127,12 @@
 
 - An order that fails because a worker did not answer in time says so. The failure only told what the other workers had answered, `0: OK` for example, or was empty when there was none. It now ends with the number of workers that did not answer: `0: OK, 1 of 2 workers did not answer in time`.
 
+<!-- changelog-slot:pipe-refused-upload -->
+
+### Fixed
+
+- Through a TCP listener or a WebSocket, a client gets the answer of a backend that refuses its upload. A server that refuses an upload often answers, then closes without reading the rest. A session that still had bytes of the client for that backend closed as soon as it could not write them: the answer, which Sōzu had already received, was dropped, the client got an empty stream or the start of the answer, and the access log showed a success. HTTP requests are not concerned. The session now stops reading the client, hands over everything the backend sent, then closes. The simulation `tcp_session_walk` covers it.
+
 <!-- changelog-slot:last-worker-responses -->
 
 ### Fixed
