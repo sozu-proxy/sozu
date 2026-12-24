@@ -15,14 +15,16 @@ use mio::{
     Token,
     net::{UnixListener, UnixStream},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use sozu_command_lib::{
     channel::Channel,
     config::Config,
     proto::command::{
-        Cluster, Event, MetricDetail, RequestHttpFrontend, ResponseStatus, RunState,
-        SetMetricDetail, SocketAddress, Status, WorkerRequest, WorkerResponse, filtered_metrics,
-        request::RequestType,
+        AddBackend, CloseSessions, Cluster, Event, HealthCheckConfig, MetricDetail,
+        QueryClustersHashes, QueryHealthChecks, QueryMaxConnectionsPerIp,
+        QueryMaxConnectionsPerSubnet, RemoveBackend, RequestHttpFrontend, ResponseStatus, RunState,
+        SetHealthCheck, SetMetricDetail, SocketAddress, Status, WorkerRequest, WorkerResponse,
+        filtered_metrics, request::RequestType,
     },
     ready::Ready,
     scm_socket::ScmSocket,
@@ -204,6 +206,81 @@ fn add_frontend() -> RequestType {
     })
 }
 
+fn close_sessions(backend_id: Option<&str>, address: Option<SocketAddress>) -> RequestType {
+    RequestType::CloseSessions(CloseSessions {
+        cluster_id: SERVED.to_owned(),
+        backend_id: backend_id.map(ToOwned::to_owned),
+        address,
+    })
+}
+
+/// The orders that go to the workers and raise no event, with the verb, the
+/// target, the cluster and the backend that their lines name.
+fn orders_without_event() -> [(RequestType, Value); 7] {
+    let health_check = SetHealthCheck {
+        cluster_id: SERVED.to_owned(),
+        config: HealthCheckConfig {
+            uri: "/".to_owned(),
+            interval: 10,
+            timeout: 5,
+            healthy_threshold: 3,
+            unhealthy_threshold: 3,
+            ..HealthCheckConfig::default()
+        },
+    };
+    let address = SocketAddress::new_v4(127, 0, 0, 1, 1026);
+    [
+        (
+            RequestType::SetHealthCheck(health_check),
+            json!(["health_check_set", "cluster:served", SERVED, null]),
+        ),
+        (
+            RequestType::RemoveHealthCheck(SERVED.to_owned()),
+            json!(["health_check_removed", "cluster:served", SERVED, null]),
+        ),
+        (
+            RequestType::SetMaxConnectionsPerIp(10),
+            json!([
+                "max_connections_per_ip_changed",
+                "max_connections_per_ip:10",
+                null,
+                null
+            ]),
+        ),
+        (
+            RequestType::SetMaxConnectionsPerSubnet(20),
+            json!([
+                "max_connections_per_subnet_changed",
+                "max_connections_per_subnet:20",
+                null,
+                null
+            ]),
+        ),
+        (
+            RequestType::SetMaxConnectionAttempts(3),
+            json!([
+                "max_connection_attempts_changed",
+                "max_connection_attempts:3",
+                null,
+                null
+            ]),
+        ),
+        (
+            close_sessions(None, None),
+            json!(["sessions_closed", "cluster:served", SERVED, null]),
+        ),
+        (
+            close_sessions(Some("served-0"), Some(address)),
+            json!([
+                "sessions_closed",
+                "cluster:served backend:served-0 address:127.0.0.1:1026",
+                SERVED,
+                "served-0"
+            ]),
+        ),
+    ]
+}
+
 fn set_metric_detail() -> RequestType {
     RequestType::SetMetricDetail(SetMetricDetail {
         client_id: "top:1:cafe".to_owned(),
@@ -319,6 +396,80 @@ fn the_trail_of_an_order_is_the_same_whether_its_author_waits_or_leaves() {
     }
 }
 
+/// An order that raises no event has its two lines all the same, and both
+/// carry the fingerprint of the request, so they can be put together.
+///
+/// TO SEE THIS RED: have `audit_entry_for`
+/// (`crates/bin/src/command/requests.rs`) answer `None` for one of them.
+#[test]
+fn an_order_without_an_event_is_on_the_trail() {
+    let ends = [
+        (Some(ResponseStatus::Ok), "ok", "ok"),
+        (
+            Some(ResponseStatus::Failure),
+            "err worker_failure 0: no? result?ok",
+            "partial",
+        ),
+        (None, "err worker_timeout", "timeout"),
+    ];
+    for (order, names) in orders_without_event() {
+        for (answer, end, fanout) in ends {
+            let [waited, left] = [true, false].map(|waits| trail_of(&order, answer, waits));
+            assert_eq!(left, waited);
+            let (lines, events) = waited;
+            assert!(events.is_empty(), "{events:?}");
+            let verb = names[0].as_str().expect("a verb");
+            assert_eq!(
+                outcomes(&lines),
+                [format!("{verb} ok"), format!("{verb} {end}")]
+            );
+            for line in &lines {
+                let keys = ["verb", "target", "cluster_id", "backend_id"];
+                assert_eq!(json!(keys.map(|key| &line[key])), names);
+            }
+            let [first, last] = [0, 1].map(|line| &lines[line]["extras"]);
+            assert_eq!(last["fanout"]["status"], fanout);
+            assert_eq!(last["elapsed_ms"], "measured");
+            assert!(first["request_sha256"].is_string(), "{first}");
+            assert_eq!(first["request_sha256"], last["request_sha256"]);
+        }
+    }
+}
+
+/// Reading leaves nothing on the trail. The orders on backends are the only
+/// changes that leave nothing either (`doc/observability.md`, "Changes without
+/// a line").
+#[test]
+fn what_leaves_no_line() {
+    let backend = AddBackend {
+        cluster_id: SERVED.to_owned(),
+        backend_id: "served-0".to_owned(),
+        address: SocketAddress::new_v4(127, 0, 0, 1, 1026),
+        ..AddBackend::default()
+    };
+    let removal = RemoveBackend {
+        cluster_id: backend.cluster_id.to_owned(),
+        backend_id: backend.backend_id.to_owned(),
+        address: backend.address,
+    };
+    let mut rig = Rig::new();
+    let client = rig.connect();
+    for order in [
+        RequestType::Status(Status {}),
+        RequestType::QueryClustersHashes(QueryClustersHashes {}),
+        RequestType::QueryHealthChecks(QueryHealthChecks::default()),
+        RequestType::QueryMaxConnectionsPerIp(QueryMaxConnectionsPerIp {}),
+        RequestType::QueryMaxConnectionsPerSubnet(QueryMaxConnectionsPerSubnet {}),
+        RequestType::AddBackend(backend),
+        RequestType::RemoveBackend(removal),
+    ] {
+        rig.send(&client, order);
+        rig.answer(ResponseStatus::Ok);
+        rig.end();
+    }
+    assert_eq!(rig.lines(), Vec::<Value>::new());
+}
+
 /// A main upgrade hands over who sent the orders in flight, so the new main
 /// process signs their last line with their author, there or not. The main
 /// processes before this one kept no author: a client that is still there
@@ -329,11 +480,13 @@ fn the_trail_of_an_order_is_the_same_whether_its_author_waits_or_leaves() {
 #[test]
 fn a_new_main_process_signs_the_end_of_an_order_with_its_author() {
     let dir = tempfile::tempdir().expect("a temporary directory");
-    for order in [
+    let orders = [
         load_state(dir.path()),
         add_cluster("new"),
         set_metric_detail(),
-    ] {
+    ];
+    let without_event = orders_without_event().map(|(order, _)| order);
+    for order in orders.into_iter().chain(without_event) {
         let mut old = Rig::new();
         let client = old.connect();
         old.send(&client, order);
@@ -385,6 +538,38 @@ fn a_new_main_process_signs_the_end_of_an_order_with_its_author() {
         assert_ne!(line["session_ulid"], expected["session_ulid"]);
         assert_eq!(outcomes(&[line]), outcomes(&[expected]));
     }
+}
+
+/// The main processes before this one wrote nothing about `CloseSessions`: its
+/// end alone would be a line without the first one.
+#[test]
+fn a_close_that_began_without_a_line_ends_without_one() {
+    let mut old = Rig::new();
+    let client = old.connect();
+    old.send(&client, close_sessions(None, None));
+    let snapshot = old.hub.task_snapshot_results().pop().expect("a task");
+    let snapshot = snapshot.expect("its snapshot");
+    let mut handed =
+        serde_json::to_value(snapshot).expect("the snapshot on the wire")["job"].take();
+    let fields = handed["Request"]["CloseSessions"]
+        .as_object_mut()
+        .expect("its fields");
+    for field in ["started_at", "audit", "author"] {
+        assert!(fields.remove(field).is_some(), "the snapshot has {field}");
+    }
+
+    let mut new = Rig::new();
+    let client = new.connect();
+    let (server, client) = new.hub.get_client_mut(&client).expect("the client");
+    serde_json::from_value::<TaskSnapshot>(handed)
+        .expect("the snapshot of the old main process")
+        .restore(TaskRestoreTiming {
+            now: Instant::now(),
+            handoff_elapsed: Duration::ZERO,
+        })
+        .expect("the task of the old main process")
+        .on_finish(server, &mut Some(client), true);
+    assert_eq!(new.lines(), Vec::<Value>::new());
 }
 
 /// A request from a UID that `command_allowed_uids` does not list is on the

@@ -124,6 +124,12 @@ task_audit_tags! {
     ListenerRemoved => "listener_removed",
     MetricsConfigured => "metrics_configured",
     MetricDetailChanged => "metric_detail_changed",
+    HealthCheckSet => "health_check_set",
+    HealthCheckRemoved => "health_check_removed",
+    MaxConnectionsPerIpChanged => "max_connections_per_ip_changed",
+    MaxConnectionsPerSubnetChanged => "max_connections_per_subnet_changed",
+    MaxConnectionAttemptsChanged => "max_connection_attempts_changed",
+    SessionsClosed => "sessions_closed",
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -203,6 +209,14 @@ pub(crate) enum RequestTaskSnapshot {
     CloseSessions {
         client_token: usize,
         gatherer: DefaultGatherer,
+        /// Absent, like the two fields below, from the snapshot of a main
+        /// process that did not audit this order.
+        #[serde(default)]
+        started_at: Option<ElapsedSnapshot>,
+        #[serde(default)]
+        audit: Option<AuditEntrySnapshot>,
+        #[serde(default)]
+        author: Option<ClientIdentity>,
     },
     LoadStaticConfig {
         gatherer: PerEntryGatherer,
@@ -291,9 +305,18 @@ impl RequestTaskSnapshot {
             Self::CloseSessions {
                 client_token,
                 gatherer,
+                started_at,
+                audit,
+                author,
             } => Box::new(CloseSessionsTask {
                 client_token: Token(client_token),
+                author,
                 gatherer,
+                started_at: match started_at {
+                    Some(started_at) => started_at.restore(timing)?,
+                    None => timing.now,
+                },
+                audit: audit.map(AuditEntrySnapshot::restore),
             }),
             Self::LoadStaticConfig {
                 gatherer,
@@ -1581,24 +1604,41 @@ impl GatheringTask for QueryClustersTask {
 #[derive(Debug)]
 pub struct CloseSessionsTask {
     pub client_token: Token,
+    /// Who signs the completion audit line: see [`author_of`].
+    author: Option<ClientIdentity>,
     pub gatherer: DefaultGatherer,
+    started_at: Instant,
+    /// The entry of the completion audit line. `None` when the task comes from
+    /// a main process that did not audit this order.
+    audit: Option<AuditEntry>,
 }
 
 /// Fan a `CloseSessions` request out to every worker. Nothing touches the
 /// main process state: the request acts on live sessions only, so it is
 /// neither saved nor replayed by `load_state` or an upgrade.
 pub fn close_sessions(server: &mut Server, client: &mut ClientSession, request: CloseSessions) {
+    let started_at = Instant::now();
     info!(
         "closing the sessions of cluster {} (backend id {:?}, address {:?})",
         request.cluster_id, request.backend_id, request.address
     );
+    let request = RequestType::CloseSessions(request);
+    let mut audit = audit_entry_for(&request, &server.state);
+    let request = Request::from(request);
+    if let Some(entry) = &mut audit {
+        entry.extras.request_sha256 = Some(compute_request_sha256(&request));
+        audit_emit(server, client, clone_entry(entry), AuditResult::Ok);
+    }
     client.return_processing("Closing sessions...");
 
     server.scatter(
-        RequestType::CloseSessions(request).into(),
+        request,
         Box::new(CloseSessionsTask {
             client_token: client.token,
+            author: Some(client.identity.clone()),
             gatherer: DefaultGatherer::default(),
+            started_at,
+            audit,
         }),
         Timeout::Default,
         None,
@@ -1614,21 +1654,36 @@ impl GatheringTask for CloseSessionsTask {
         &mut self.gatherer
     }
 
-    fn snapshot(&self, _timing: TaskSnapshotTiming) -> Result<TaskSnapshot, TaskSnapshotError> {
+    fn snapshot(&self, timing: TaskSnapshotTiming) -> Result<TaskSnapshot, TaskSnapshotError> {
         Ok(TaskSnapshot::Request(Box::new(
             RequestTaskSnapshot::CloseSessions {
                 client_token: self.client_token.0,
                 gatherer: self.gatherer.clone(),
+                started_at: Some(ElapsedSnapshot::capture(self.started_at, timing)?),
+                audit: self
+                    .audit
+                    .as_ref()
+                    .map(AuditEntrySnapshot::capture)
+                    .transpose()?,
+                author: self.author.clone(),
             },
         )))
     }
 
     fn on_finish(
         self: Box<Self>,
-        _server: &mut Server,
+        server: &mut Server,
         client: &mut OptionalClient,
         timed_out: bool,
     ) {
+        if let (Some(author), Some(mut entry)) = (author_of(self.author, client), self.audit) {
+            let answers = worker_answers(&self.gatherer.responses);
+            let elapsed_ms = elapsed_ms(self.started_at);
+            let result = entry
+                .extras
+                .complete(elapsed_ms, &self.gatherer, timed_out, &answers);
+            audit_emit(server, &author, entry, result);
+        }
         match close_sessions_outcome(self.gatherer.responses, timed_out) {
             Ok(worker_responses) => client.finish_ok_with_content(
                 ContentType::WorkerResponses(WorkerResponses {
@@ -2584,6 +2639,35 @@ pub(crate) struct FanoutSummary {
     workers_expected: u32,
 }
 
+impl FanoutSummary {
+    fn of(gatherer: &DefaultGatherer, timed_out: bool) -> Self {
+        let (ok, errors) = (gatherer.ok, gatherer.errors);
+        let expected = gatherer.expected_responses;
+        let status = if timed_out {
+            FanoutStatus::Timeout
+        } else if errors > 0 {
+            FanoutStatus::Partial
+        } else if expected == 0 {
+            FanoutStatus::LocalOnly
+        } else {
+            FanoutStatus::Ok
+        };
+        // INVARIANT: `LocalOnly` means no worker was scattered to, so there
+        // can be no per-worker tallies. If a worker answered while the status
+        // says local-only, the expected-count accounting drifted.
+        debug_assert!(
+            !matches!(status, FanoutStatus::LocalOnly) || (ok == 0 && errors == 0),
+            "LocalOnly fanout must have zero worker ok/err tallies"
+        );
+        Self {
+            status,
+            workers_ok: u32::try_from(ok).unwrap_or(u32::MAX),
+            workers_err: u32::try_from(errors).unwrap_or(u32::MAX),
+            workers_expected: u32::try_from(expected).unwrap_or(u32::MAX),
+        }
+    }
+}
+
 /// Optional audit-line fields populated at completion time or when a
 /// failure reason is known. Defaulted to all-`None` at `AuditEntry`
 /// construction so the existing build sites don't all need to set them;
@@ -2615,6 +2699,36 @@ pub(crate) struct AuditExtras {
     /// Sanitised via [`sanitize_for_audit_kv`] (control bytes + `,` + `=`
     /// stripped) and truncated to [`AUDIT_REASON_MAX_CHARS`].
     pub(crate) metric_detail_reason: Option<String>,
+}
+
+impl AuditExtras {
+    /// Fill in the fields of a completion-time line, which says how the order
+    /// ended on the workers, and return its result. `answers` is what they
+    /// said, the reason of a failure.
+    fn complete(
+        &mut self,
+        elapsed_ms: u64,
+        gatherer: &DefaultGatherer,
+        timed_out: bool,
+        answers: &[String],
+    ) -> AuditResult {
+        let fanout = FanoutSummary::of(gatherer, timed_out);
+        let error_code = match fanout.status {
+            FanoutStatus::Ok | FanoutStatus::LocalOnly => None,
+            FanoutStatus::Partial => Some(AuditErrorCode::WorkerFailure),
+            FanoutStatus::Timeout => Some(AuditErrorCode::WorkerTimeout),
+        };
+        self.elapsed_ms = Some(elapsed_ms);
+        self.fanout = Some(fanout);
+        self.error_code = error_code;
+        match error_code {
+            None => AuditResult::Ok,
+            Some(_) => {
+                self.reason = Some(answers.join(", "));
+                AuditResult::Err
+            }
+        }
+    }
 }
 
 /// A control-plane mutation, broken down into the pieces the audit trail
@@ -2752,8 +2866,9 @@ fn sole_listener_at<V>(
     first
 }
 
-/// Build the [AuditEntry] for a control-plane request, or `None` for
-/// non-mutating verbs (the caller skips them — they have no audit footprint).
+/// Build the [AuditEntry] for a control-plane request, or `None` for a request
+/// that has no line, or whose handler writes its own. Every request is named
+/// here, so a new one does not compile until someone decides.
 ///
 /// `state` is used to snapshot the pre-change listener config for
 /// `UpdateHttp/Https/TcpListener` so the audit line can show
@@ -3134,10 +3249,87 @@ fn audit_entry_for(
                 extras: AuditExtras::default(),
             })
         }
+        RequestType::SetHealthCheck(set) => Some(AuditEntry {
+            cluster_id: Some(set.cluster_id.to_owned()),
+            ..AuditEntry::without_event(
+                audit_verb!("health_check_set"),
+                format!("cluster:{}", set.cluster_id),
+            )
+        }),
+        RequestType::RemoveHealthCheck(cluster_id) => Some(AuditEntry {
+            cluster_id: Some(cluster_id.to_owned()),
+            ..AuditEntry::without_event(
+                audit_verb!("health_check_removed"),
+                format!("cluster:{cluster_id}"),
+            )
+        }),
+        RequestType::SetMaxConnectionsPerIp(limit) => Some(AuditEntry::without_event(
+            audit_verb!("max_connections_per_ip_changed"),
+            format!("max_connections_per_ip:{limit}"),
+        )),
+        RequestType::SetMaxConnectionsPerSubnet(limit) => Some(AuditEntry::without_event(
+            audit_verb!("max_connections_per_subnet_changed"),
+            format!("max_connections_per_subnet:{limit}"),
+        )),
+        RequestType::SetMaxConnectionAttempts(limit) => Some(AuditEntry::without_event(
+            audit_verb!("max_connection_attempts_changed"),
+            format!("max_connection_attempts:{limit}"),
+        )),
+        RequestType::CloseSessions(close) => {
+            let mut target = format!("cluster:{}", close.cluster_id);
+            if let Some(backend_id) = &close.backend_id {
+                target.push_str(&format!(" backend:{backend_id}"));
+            }
+            if let Some(address) = &close.address {
+                target.push_str(&format!(" address:{address}"));
+            }
+            Some(AuditEntry {
+                cluster_id: Some(close.cluster_id.to_owned()),
+                backend_id: close.backend_id.clone(),
+                address: close.address,
+                ..AuditEntry::without_event(audit_verb!("sessions_closed"), target)
+            })
+        }
         // AddBackend / RemoveBackend are intentionally not audited via this
         // taxonomy — they are already covered by the BACKEND_DOWN / BACKEND_UP
         // events emitted by the workers when traffic reaches them.
-        _ => None,
+        RequestType::AddBackend(_)
+        | RequestType::AddUnixBackend(_)
+        | RequestType::RemoveBackend(_) => None,
+        // The handlers of these verbs write their lines.
+        RequestType::SaveState(_)
+        | RequestType::LoadState(_)
+        | RequestType::ReloadConfiguration(_)
+        | RequestType::UpgradeMain(_)
+        | RequestType::UpgradeWorker(_)
+        | RequestType::SubscribeEvents(_)
+        | RequestType::SoftStop(_)
+        | RequestType::HardStop(_)
+        | RequestType::Logging(_)
+        | RequestType::ConfigureMetrics(_)
+        | RequestType::SetMetricDetail(_)
+        | RequestType::SetProtectedHealthCheck(_) => None,
+        // These read, and change nothing.
+        RequestType::ListWorkers(_)
+        | RequestType::ListFrontends(_)
+        | RequestType::ListListeners(_)
+        | RequestType::Status(_)
+        | RequestType::CountRequests(_)
+        | RequestType::QueryClusterById(_)
+        | RequestType::QueryClustersByDomain(_)
+        | RequestType::QueryClustersHashes(_)
+        | RequestType::QueryMetrics(_)
+        | RequestType::QueryCertificatesFromTheState(_)
+        | RequestType::QueryCertificatesFromWorkers(_)
+        | RequestType::QueryHealthChecks(_)
+        | RequestType::QueryMaxConnectionsPerIp(_)
+        | RequestType::QueryMaxConnectionsPerSubnet(_)
+        | RequestType::QueryProtectedHealthCheckSupport(_) => None,
+        // The main process does nothing for a client that sends these.
+        RequestType::LaunchWorker(_)
+        | RequestType::ReturnListenSockets(_)
+        | RequestType::ListenerHandoff(_)
+        | RequestType::ProtectedHealthCheckOrder(_) => None,
     }
 }
 
@@ -3203,6 +3395,34 @@ fn audit_emit(
         // `MetricDetailTransition` comments.
         metric_detail: None,
     });
+}
+
+/// Write the line of a `SetProtectedHealthCheck` order, once it is decided:
+/// nothing changed before, so there is no attempt-time line.
+///
+/// It carries no `request_sha256`, unlike that of any other order. This request
+/// holds clear header values, and its fingerprint would let whoever reads the
+/// trail check a guess at one of them.
+pub(crate) fn audit_protected_health_check(
+    server: &mut Server,
+    author: &ClientIdentity,
+    cluster_id: &str,
+    started_at: Instant,
+    outcome: Result<(), (AuditErrorCode, &str)>,
+) {
+    let target = format!("cluster:{cluster_id}");
+    let mut entry = AuditEntry::without_event(audit_verb!("protected_health_check_set"), target);
+    entry.cluster_id = Some(cluster_id.to_owned());
+    entry.extras.elapsed_ms = Some(elapsed_ms(started_at));
+    let result = match outcome {
+        Ok(()) => AuditResult::Ok,
+        Err((error_code, reason)) => {
+            entry.extras.error_code = Some(error_code);
+            entry.extras.reason = Some(reason.to_owned());
+            AuditResult::Err
+        }
+    };
+    audit_emit(server, author, entry, result);
 }
 
 /// Audit a worker-local `METRIC_DETAIL_CHANGED` transition. Workers emit
@@ -4803,71 +5023,11 @@ impl GatheringTask for WorkerTask {
             "responses log must hold at least one entry per accounted ok/err"
         );
 
-        let mut messages = vec![];
-
-        for (worker_id, response) in self.gatherer.responses {
-            match ResponseStatus::try_from(response.status) {
-                Ok(ResponseStatus::Ok) => messages.push(format!("{worker_id}: OK")),
-                Ok(ResponseStatus::Failure) | Ok(ResponseStatus::Processing) | Err(_) => {
-                    // Worker error strings are partially operator-
-                    // influenced (request-derived fields, IPC payloads).
-                    // Run them through the column-boundary-aware
-                    // sanitiser before joining into `extras.reason` so
-                    // a `,` / `=` inside one worker's message cannot
-                    // forge an additional audit-row column when a SIEM
-                    // splits on `, ` / `=`. The strict variant also
-                    // strips the bidi class so a Trojan-Source-flavoured
-                    // payload cannot visually reorder the reason field.
-                    messages.push(format!(
-                        "{worker_id}: {}",
-                        sanitize_for_audit_kv(&response.message)
-                    ))
-                }
-            }
-        }
+        let messages = worker_answers(&self.gatherer.responses);
 
         let errors = self.gatherer.errors;
         let ok = self.gatherer.ok;
         let expected = self.gatherer.expected_responses;
-        let result = if errors > 0 || timed_out {
-            AuditResult::Err
-        } else {
-            AuditResult::Ok
-        };
-
-        let fanout_status = if timed_out {
-            FanoutStatus::Timeout
-        } else if errors > 0 {
-            FanoutStatus::Partial
-        } else if expected == 0 {
-            FanoutStatus::LocalOnly
-        } else {
-            FanoutStatus::Ok
-        };
-        let fanout_summary = FanoutSummary {
-            status: fanout_status,
-            workers_ok: u32::try_from(ok).unwrap_or(u32::MAX),
-            workers_err: u32::try_from(errors).unwrap_or(u32::MAX),
-            workers_expected: u32::try_from(expected).unwrap_or(u32::MAX),
-        };
-
-        // INVARIANT: the audit result mirrors the fanout status. A row tagged
-        // `result=ok` must never carry a Timeout/Partial fanout, and an
-        // `result=err` row must never claim a clean Ok/LocalOnly fanout —
-        // a SIEM correlating the two columns would otherwise see a row that
-        // contradicts itself.
-        debug_assert_eq!(
-            matches!(result, AuditResult::Err),
-            matches!(fanout_status, FanoutStatus::Timeout | FanoutStatus::Partial),
-            "AuditResult and FanoutStatus must agree on success vs failure"
-        );
-        // INVARIANT: `LocalOnly` means no worker was scattered to, so there
-        // can be no per-worker tallies. If a worker answered while the status
-        // says local-only, the expected-count accounting drifted.
-        debug_assert!(
-            !matches!(fanout_status, FanoutStatus::LocalOnly) || (ok == 0 && errors == 0),
-            "LocalOnly fanout must have zero worker ok/err tallies"
-        );
 
         // Completion-time audit: attributes the same verb as the attempt-time
         // line but with fanout / worker counts / elapsed_ms filled in. It is
@@ -4875,17 +5035,11 @@ impl GatheringTask for WorkerTask {
         // line alone says `ok` of an order the workers refused. Skip when the
         // verb is not audited.
         let author = author_of(self.author, client);
+        let elapsed_ms = elapsed_ms(self.started_at);
         if let (Some(author), Some(mut entry)) = (&author, self.audit) {
-            entry.extras.elapsed_ms = Some(elapsed_ms(self.started_at));
-            entry.extras.fanout = Some(fanout_summary);
-            if matches!(result, AuditResult::Err) {
-                entry.extras.error_code = Some(if timed_out {
-                    AuditErrorCode::WorkerTimeout
-                } else {
-                    AuditErrorCode::WorkerFailure
-                });
-                entry.extras.reason = Some(messages.join(", "));
-            }
+            let result = entry
+                .extras
+                .complete(elapsed_ms, &self.gatherer, timed_out, &messages);
             audit_emit(server, author, entry, result);
         } else if let (Some(author), Some(inline)) = (&author, self.inline_audit) {
             // Completion-time inline audit for ConfigureMetrics +
@@ -4900,16 +5054,7 @@ impl GatheringTask for WorkerTask {
                 .metric_detail_audit
                 .map(MetricDetailAuditFields::into_extras)
                 .unwrap_or_default();
-            extras.elapsed_ms = Some(elapsed_ms(self.started_at));
-            extras.fanout = Some(fanout_summary);
-            if matches!(result, AuditResult::Err) {
-                extras.error_code = Some(if timed_out {
-                    AuditErrorCode::WorkerTimeout
-                } else {
-                    AuditErrorCode::WorkerFailure
-                });
-                extras.reason = Some(messages.join(", "));
-            }
+            let result = extras.complete(elapsed_ms, &self.gatherer, timed_out, &messages);
             audit_emit_inline(
                 server,
                 author,
@@ -4972,6 +5117,29 @@ impl GatheringTask for WorkerTask {
 
         server.update_counts();
     }
+}
+
+/// What each worker answered, as a line of the audit trail can hold it.
+fn worker_answers(responses: &[(WorkerId, WorkerResponse)]) -> Vec<String> {
+    responses
+        .iter()
+        .map(
+            |(worker_id, response)| match ResponseStatus::try_from(response.status) {
+                Ok(ResponseStatus::Ok) => format!("{worker_id}: OK"),
+                // Worker error strings are partially operator-influenced
+                // (request-derived fields, IPC payloads). Run them through the
+                // column-boundary-aware sanitiser before they are joined into
+                // `AuditExtras::reason` so a `,` / `=` inside one worker's
+                // message cannot forge an additional audit-row column when a
+                // SIEM splits on `, ` / `=`. The strict variant also strips the
+                // bidi class so a Trojan-Source-flavoured payload cannot
+                // visually reorder the reason field.
+                Ok(ResponseStatus::Failure) | Ok(ResponseStatus::Processing) | Err(_) => {
+                    format!("{worker_id}: {}", sanitize_for_audit_kv(&response.message))
+                }
+            },
+        )
+        .collect()
 }
 
 /// Elapsed milliseconds since `started_at`, saturating on overflow.
@@ -5345,27 +5513,6 @@ impl GatheringTask for SetMetricDetailTask {
         // fan-out summary on top.
         let errors = self.gatherer.errors;
         let ok = self.gatherer.ok;
-        let expected = self.gatherer.expected_responses;
-        let result = if errors > 0 || timed_out {
-            AuditResult::Err
-        } else {
-            AuditResult::Ok
-        };
-        let fanout_status = if timed_out {
-            FanoutStatus::Timeout
-        } else if errors > 0 {
-            FanoutStatus::Partial
-        } else if expected == 0 {
-            FanoutStatus::LocalOnly
-        } else {
-            FanoutStatus::Ok
-        };
-        let fanout_summary = FanoutSummary {
-            status: fanout_status,
-            workers_ok: u32::try_from(ok).unwrap_or(u32::MAX),
-            workers_err: u32::try_from(errors).unwrap_or(u32::MAX),
-            workers_expected: u32::try_from(expected).unwrap_or(u32::MAX),
-        };
         // INVARIANT: the per-worker status map holds only successfully-ACK'd
         // workers (the loop above skips non-Ok responses), so it can never be
         // larger than the OK tally. A larger map would mean a non-Ok worker
@@ -5374,38 +5521,20 @@ impl GatheringTask for SetMetricDetailTask {
             status.workers.len() <= ok,
             "MetricDetailStatus.workers must not exceed the OK worker tally"
         );
-        // INVARIANT: audit result agrees with fanout status (same as the
-        // generic WorkerTask path).
-        debug_assert_eq!(
-            matches!(result, AuditResult::Err),
-            matches!(fanout_status, FanoutStatus::Timeout | FanoutStatus::Partial),
-            "AuditResult and FanoutStatus must agree on success vs failure"
-        );
         if let Some(author) = author_of(self.author, client) {
             let mut extras = self.metric_detail_audit.into_extras();
-            extras.elapsed_ms = Some(elapsed_ms(self.started_at));
-            extras.fanout = Some(fanout_summary);
-            if matches!(result, AuditResult::Err) {
-                extras.error_code = Some(if timed_out {
-                    AuditErrorCode::WorkerTimeout
-                } else {
-                    AuditErrorCode::WorkerFailure
-                });
-                let mut msgs = Vec::new();
-                for (worker_id, response) in &self.gatherer.responses {
-                    // Same column-boundary sanitisation as
-                    // `WorkerTask::on_finish` above.
-                    // `SetMetricDetail` is itself the
-                    // operator-controlled verb most likely to be probed
-                    // for SIEM column smuggling, so this site is the
-                    // higher-leverage of the two reason-join paths.
-                    msgs.push(format!(
-                        "{worker_id}: {}",
-                        sanitize_for_audit_kv(&response.message)
-                    ));
-                }
-                extras.reason = Some(msgs.join(", "));
-            }
+            // Same column-boundary sanitisation as `worker_answers`.
+            // `SetMetricDetail` is itself the operator-controlled verb most
+            // likely to be probed for SIEM column smuggling, so this site is
+            // the higher-leverage of the two reason-join paths.
+            let messages: Vec<_> = self
+                .gatherer
+                .responses
+                .iter()
+                .map(|(id, response)| format!("{id}: {}", sanitize_for_audit_kv(&response.message)))
+                .collect();
+            let elapsed_ms = elapsed_ms(self.started_at);
+            let result = extras.complete(elapsed_ms, &self.gatherer, timed_out, &messages);
             audit_emit_inline(
                 server,
                 &author,

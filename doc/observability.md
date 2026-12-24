@@ -756,11 +756,16 @@ behind a new feature flag rather than expanding the scope of `opentelemetry`.
 
 Every privileged mutation on the unix command socket (`AddCluster`,
 `RemoveCertificate`, `ActivateListener`, …) goes through three observability
-surfaces:
+surfaces. The orders on backends are the exception
+([changes without a line](#changes-without-a-line)).
 
 1. An `Event` of the matching `EventKind` is published on the
    `SubscribeEvents` bus. The 14 mutation variants are enumerated in
-   `crates/command/src/command.proto::EventKind`.
+   `crates/command/src/command.proto::EventKind`. Some verbs have no
+   `EventKind` and skip this surface: `health_check_set`,
+   `health_check_removed`, `protected_health_check_set`,
+   `max_connections_per_ip_changed`, `max_connections_per_subnet_changed`,
+   `max_connection_attempts_changed` and `sessions_closed`.
 2. An `incr!("config.<verb>")` counter is bumped (e.g.
    `config.cluster_added`).
 3. A structured audit log line is emitted at `info!` level in the MUX-family
@@ -825,7 +830,8 @@ surfaces:
      `fanout`.
    - `request_sha256` — truncated (64-bit, 16 hex chars) SHA-256 of the
      proto `Request` wire-encoding. Set for verbs that flow through
-     `worker_request`. Useful for dedupe / replay detection.
+     `worker_request`, and for `CloseSessions`. Useful for dedupe / replay
+     detection.
 
    ### Dedicated sink: `audit_logs_target`
 
@@ -909,7 +915,8 @@ surfaces:
    ### Two lines per worker-fanning verb
 
    Verbs that fan out to every worker (AddCluster, RemoveHttpFrontend,
-   UpdateHttpsListener, AddCertificate, …) emit **two** audit lines:
+   UpdateHttpsListener, AddCertificate, SetHealthCheck, CloseSessions, …) emit
+   **two** audit lines:
 
    - **Attempt-time**: `result=ok` means "accepted by the main process
      state". Fires immediately after `state.dispatch` succeeds. No fanout /
@@ -937,6 +944,28 @@ surfaces:
    carries `error_code=worker_timeout` when the replay hit its bounded
    deadline, `worker_failure` when workers rejected entries.
 
+   ### Protected health checks
+
+   `SetProtectedHealthCheck` emits a single line,
+   `verb=protected_health_check_set`, once every worker has applied the change
+   or the change has failed: nothing changed before that. `error_code` is
+   `invalid_input` or `dispatch_error` when the main process refused the order,
+   `worker_failure` when it went to the workers. The line has no
+   `request_sha256`. The request holds the values of the headers, so its digest
+   would let a reader of the trail check a guess at one of them.
+
+   ### Changes without a line
+
+   `AddBackend`, `AddUnixBackend` and `RemoveBackend` emit neither a line nor a
+   counter. The workers publish `BACKEND_DOWN` and `BACKEND_UP` when they lose
+   a backend and when they reach it again, which does not say who added or
+   removed it.
+
+   An order that the main process turns away because another operation holds
+   what it would change, such as a protected health check or the upgrade of a
+   worker, has no line either. It changed nothing, and its client is told to
+   try again.
+
    ### Refused requests
 
    A request from a UID that `command_allowed_uids` does not list, a read
@@ -961,18 +990,19 @@ syscalls or non-Linux builds collapse to `actor_uid=unknown` rather than
 panicking. This satisfies PCI-DSS 10.2 / ISO 27001 A.8.15 / SOC 2 audit-trail
 requirements without an external audit shim.
 
-To add a new audited verb:
+To add a new audited verb, in `crates/bin/src/command/requests.rs`:
 
-1. Add the `EventKind` variant to the proto (preserve existing tags).
-2. Update `Display for Event` in `crates/command/src/proto/display.rs`.
-3. In the `crates/bin/src/command/requests.rs` handler:
-   - Push the `Event` to the bus (find an existing `EventKind::CLUSTER_ADDED`
-     emit site to copy from).
-   - Emit `incr!("config.<verb>")`.
-   - Emit the audit line via the `audit_log_context!` macro in
-     `crates/bin/src/command/requests.rs` — it renders the verb into the MUX
-     `Session(verb=..., actor_uid=..., client_id=..., target=..., result=...)`
-     block automatically.
+1. Give it an `AuditEntry` in `audit_entry_for`. This function names every
+   request of the command socket, so a new one does not compile without a
+   decision. `audit_emit` turns the entry into the `config.<verb>` counter, the
+   audit line and the event.
+2. If the workers answer the request, add the verb to `task_audit_tags!`. A
+   main upgrade hands over the orders in flight by these tags, and is refused
+   while an order whose tag it does not know is running.
+3. If subscribers must hear of it, add the `EventKind` variant to the proto
+   (preserve existing tags) and update `Display for Event` in
+   `crates/command/src/proto/display.rs`. Otherwise build the entry with
+   `AuditEntry::without_event`.
 
 ## Extension checklist
 
@@ -994,9 +1024,9 @@ Before merging an instrumentation change:
 - [ ] New access-log fields land on `RequestRecord`, `ProtobufAccessLog`
   (new tag), all four emit sites, and `RequestRecord::duplicate()`.
 - [ ] [`configure.md`](configure.md) is updated in the same changeset.
-- [ ] Privileged control-plane verbs land an `EventKind` + `config.<verb>`
-  counter + audit log line (MUX `Session(...)` layout, `info!` level,
-  routed via the `audit_log_context!` macro).
+- [ ] Privileged control-plane verbs land a `config.<verb>` counter + audit
+  log line (`Command(...)` layout, `info!` level, both from `audit_emit`),
+  and an `EventKind` when subscribers must hear of them.
 
 ## See also
 

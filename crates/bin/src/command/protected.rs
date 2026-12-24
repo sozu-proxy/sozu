@@ -34,6 +34,7 @@ use std::{
     fmt,
     fs::File,
     path::Path,
+    time::Instant,
 };
 
 use mio::Token;
@@ -58,11 +59,12 @@ use sozu_command_lib::{
 };
 
 use crate::command::{
+    requests::{AuditErrorCode, audit_protected_health_check},
     server::{
         Gatherer, GatheringTask, MessageClient, Server, TaskId, TaskSnapshot, TaskSnapshotError,
         TaskSnapshotTiming, Timeout, UNCONFIRMED_WORKER_EXIT, WorkerId,
     },
-    sessions::{ClientSession, OptionalClient},
+    sessions::{ClientIdentity, ClientSession, OptionalClient},
 };
 
 /// Whether the public `SetProtectedHealthCheck` and
@@ -505,9 +507,7 @@ struct ProtectedHealthCheckTask {
     capability_refused: bool,
     /// The latest decision the transaction reached from the answers.
     step: Option<Step>,
-    /// The configuration reload this change belongs to: its remaining clusters
-    /// follow once this one is decided, and its client hears one answer.
-    reload: Option<Box<ReloadProtected>>,
+    origin: Origin,
 }
 
 impl fmt::Debug for ProtectedHealthCheckTask {
@@ -527,6 +527,7 @@ impl ProtectedHealthCheckTask {
         stage: Stage,
         config: HealthCheckConfig,
         txn: Transaction,
+        origin: Origin,
     ) -> Self {
         Self {
             client_token,
@@ -539,7 +540,7 @@ impl ProtectedHealthCheckTask {
             capable: BTreeSet::new(),
             capability_refused: false,
             step: None,
-            reload: None,
+            origin,
         }
     }
 
@@ -673,7 +674,7 @@ impl GatheringTask for ProtectedHealthCheckTask {
                     .journal
                     .reject(&self.cluster_id, self.txn.version());
                 server.protected.active.remove(&self.cluster_id);
-                conclude_err(server, client, self.reload.take(), UNSUPPORTED);
+                conclude_err(server, client, self.origin, UNSUPPORTED);
                 return;
             }
             advance(server, client, *self, Step::Wait, true);
@@ -801,7 +802,7 @@ fn abort_without_decision(
         Step::Send(Order::Abort, _) => {
             let workers = task.txn.workers();
             let Some(request) = order_request(server, &task, Stage::Abort) else {
-                conclude_err(server, client, task.reload.take(), FAILED);
+                conclude_err(server, client, task.origin, FAILED);
                 return;
             };
             task.stage = Stage::Abort;
@@ -812,7 +813,7 @@ fn abort_without_decision(
         }
         _ => {
             server.protected.active.remove(&task.cluster_id);
-            conclude_err(server, client, task.reload.take(), FAILED);
+            conclude_err(server, client, task.origin, FAILED);
         }
     }
 }
@@ -820,7 +821,7 @@ fn abort_without_decision(
 fn finalize(
     server: &mut Server,
     client: &mut OptionalClient,
-    mut task: ProtectedHealthCheckTask,
+    task: ProtectedHealthCheckTask,
     outcome: Outcome,
 ) {
     match outcome {
@@ -840,7 +841,7 @@ fn finalize(
                     error
                 );
                 let reason = fence_all(server, &task.cluster_id, task.txn.workers());
-                conclude_err(server, client, task.reload.take(), reason);
+                conclude_err(server, client, task.origin, reason);
                 return;
             }
             server.protected.active.remove(&task.cluster_id);
@@ -862,15 +863,15 @@ fn finalize(
                 "protected health check applied on {} worker(s)",
                 workers.len()
             );
-            conclude_ok(server, client, task.reload.take(), message);
+            conclude_ok(server, client, task.origin, message);
         }
         Outcome::Aborted => {
             server.protected.active.remove(&task.cluster_id);
-            conclude_err(server, client, task.reload.take(), FAILED);
+            conclude_err(server, client, task.origin, FAILED);
         }
         Outcome::Incoherent(workers) => {
             let reason = fence_all(server, &task.cluster_id, workers);
-            conclude_err(server, client, task.reload.take(), reason);
+            conclude_err(server, client, task.origin, reason);
         }
     }
 }
@@ -1066,6 +1067,47 @@ pub(crate) fn begin_capability_query(server: &mut Server, client: &mut ClientSes
     );
 }
 
+/// Who ordered a protected change, and so where its end is told.
+enum Origin {
+    /// A client, for this change alone: the client, if it is still there, and
+    /// the audit trail in any case.
+    Order(Box<OrderAudit>),
+    /// A configuration reload: its remaining clusters follow once this one is
+    /// decided, and its client hears one answer.
+    Reload(Box<ReloadProtected>),
+}
+
+impl Origin {
+    /// Put a failure that comes from now on down to `cause`.
+    fn blame(&mut self, cause: AuditErrorCode) {
+        if let Self::Order(order) = self {
+            order.cause = cause;
+        }
+    }
+}
+
+/// What the audit line of a client's order needs, kept until it is decided.
+struct OrderAudit {
+    author: ClientIdentity,
+    cluster_id: String,
+    started_at: Instant,
+    /// What a failure is put down to: the main process, then the workers once
+    /// they were asked.
+    cause: AuditErrorCode,
+}
+
+impl OrderAudit {
+    fn write(&self, server: &mut Server, outcome: Result<(), &str>) {
+        audit_protected_health_check(
+            server,
+            &self.author,
+            &self.cluster_id,
+            self.started_at,
+            outcome.map_err(|reason| (self.cause, reason)),
+        );
+    }
+}
+
 /// Start a protected change: validate, fingerprint, propose in the journal and
 /// ask every worker whether it supports the protocol. Nothing reaches a worker
 /// but that query until all of them answered it.
@@ -1075,7 +1117,13 @@ pub(crate) fn begin_protected_health_check(
     order: SetProtectedHealthCheck,
 ) {
     let token = client.token;
-    begin_change(server, &mut Some(client), Some(token), order, None);
+    let origin = Origin::Order(Box::new(OrderAudit {
+        author: client.identity.clone(),
+        cluster_id: order.cluster_id.to_owned(),
+        started_at: Instant::now(),
+        cause: AuditErrorCode::DispatchError,
+    }));
+    begin_change(server, &mut Some(client), Some(token), order, origin);
 }
 
 /// [`begin_protected_health_check`] for a client that may be gone, optionally
@@ -1087,29 +1135,29 @@ fn begin_change(
     client: &mut OptionalClient,
     client_token: Option<Token>,
     mut order: SetProtectedHealthCheck,
-    reload: Option<Box<ReloadProtected>>,
+    mut origin: Origin,
 ) {
     let cluster = order.cluster_id.to_owned();
     if !server.state.clusters.contains_key(cluster.as_str()) {
-        conclude_err(server, client, reload, "the cluster does not exist");
+        conclude_err(server, client, origin, "the cluster does not exist");
         return;
     }
     if server.protected.is_active(&cluster) {
-        conclude_err(server, client, reload, BUSY);
+        conclude_err(server, client, origin, BUSY);
         return;
     }
     // A reload admitted before the handoff can start a later protected
     // change from a task callback, outside client request admission.
     if server.listener_handoff_has_fanout_gap() {
-        conclude_err(server, client, reload, REPLACEMENT_FANOUT_INCOMPLETE);
+        conclude_err(server, client, origin, REPLACEMENT_FANOUT_INCOMPLETE);
         return;
     }
     if server.worker_bootstrap_in_flight() {
-        conclude_err(server, client, reload, BOOTSTRAPPING);
+        conclude_err(server, client, origin, BOOTSTRAPPING);
         return;
     }
     if server.unresolved_stopped_workers().next().is_some() {
-        conclude_err(server, client, reload, UNCONFIRMED_WORKER_EXIT);
+        conclude_err(server, client, origin, UNCONFIRMED_WORKER_EXIT);
         return;
     }
     let metadata = RequestType::SetHealthCheck(SetHealthCheck {
@@ -1117,7 +1165,7 @@ fn begin_change(
         config: order.config.to_owned(),
     });
     if let Some(reason) = server.state.health_check_port_unix_conflict(&metadata) {
-        conclude_err(server, client, reload, reason);
+        conclude_err(server, client, origin, reason);
         return;
     }
     if server.protected.key.is_none() {
@@ -1127,7 +1175,7 @@ fn begin_change(
                 conclude_err(
                     server,
                     client,
-                    reload,
+                    origin,
                     "could not generate the fingerprint key",
                 );
                 return;
@@ -1138,7 +1186,7 @@ fn begin_change(
         conclude_err(
             server,
             client,
-            reload,
+            origin,
             "could not generate the fingerprint key",
         );
         return;
@@ -1146,7 +1194,8 @@ fn begin_change(
     let protected = match ProtectedHealthCheck::from_ingress(key, &mut order) {
         Ok(protected) => protected,
         Err(error) => {
-            conclude_err(server, client, reload, error.to_string());
+            origin.blame(AuditErrorCode::InvalidInput);
+            conclude_err(server, client, origin, error.to_string());
             return;
         }
     };
@@ -1166,7 +1215,7 @@ fn begin_change(
     ) {
         Ok(txn) => txn,
         Err(error) => {
-            conclude_err(server, client, reload, error.to_string());
+            conclude_err(server, client, origin, error.to_string());
             return;
         }
     };
@@ -1175,9 +1224,9 @@ fn begin_change(
     if let Some(client) = client.as_deref_mut() {
         client.return_processing("Checking that every worker supports protected health checks...");
     }
+    origin.blame(AuditErrorCode::WorkerFailure);
     let targets = txn.workers();
-    let mut task = ProtectedHealthCheckTask::new(client_token, Stage::Capability, config, txn);
-    task.reload = reload;
+    let task = ProtectedHealthCheckTask::new(client_token, Stage::Capability, config, txn, origin);
     server.scatter_to(
         RequestType::QueryProtectedHealthCheckSupport(QueryProtectedHealthCheckSupport {}).into(),
         Box::new(task),
@@ -1442,27 +1491,23 @@ fn next_reload_step(
         Some(order) => {
             let token = reload.client_token;
             reload.current_cluster = Some(order.cluster_id.to_owned());
-            begin_change(server, client, token, order, Some(reload));
+            begin_change(server, client, token, order, Origin::Reload(reload));
         }
         None => reload.finish(server, client, Ok(())),
     }
 }
 
 /// A protected change ended well: the reload moves to its next cluster, or a
-/// direct change answers its client.
-fn conclude_ok(
-    server: &mut Server,
-    client: &mut OptionalClient,
-    reload: Option<Box<ReloadProtected>>,
-    message: String,
-) {
-    match reload {
-        None => {
+/// direct change is written on the audit trail and answers its client.
+fn conclude_ok(server: &mut Server, client: &mut OptionalClient, origin: Origin, message: String) {
+    match origin {
+        Origin::Order(order) => {
+            order.write(server, Ok(()));
             if let Some(client) = client.as_deref_mut() {
                 client.finish_ok(message);
             }
         }
-        Some(mut reload) => {
+        Origin::Reload(mut reload) => {
             if let Some(cluster) = reload.current_cluster.take() {
                 reload.applied.push(cluster);
             }
@@ -1472,21 +1517,22 @@ fn conclude_ok(
 }
 
 /// A protected change ended badly: a reload stops there and answers once; a
-/// direct change answers its client.
+/// direct change is written on the audit trail and answers its client.
 fn conclude_err(
     server: &mut Server,
     client: &mut OptionalClient,
-    reload: Option<Box<ReloadProtected>>,
+    origin: Origin,
     reason: impl Into<String>,
 ) {
     let reason = reason.into();
-    match reload {
-        None => {
+    match origin {
+        Origin::Order(order) => {
+            order.write(server, Err(&reason));
             if let Some(client) = client.as_deref_mut() {
                 client.finish_failure(reason);
             }
         }
-        Some(reload) => reload.finish(server, client, Err(reason)),
+        Origin::Reload(reload) => reload.finish(server, client, Err(reason)),
     }
 }
 
@@ -1783,6 +1829,7 @@ pub(crate) fn refuse_worker_bootstrap(
 #[cfg(test)]
 mod tests {
     use std::{
+        cell::RefCell,
         os::fd::AsRawFd,
         time::{Duration, Instant},
     };
@@ -3407,6 +3454,82 @@ mod tests {
         assert!(!rig.hub.server.protected.is_active(CLUSTER));
         assert_eq!(rig.hub.live_task_count(), 0);
         assert!(!rig.observable().contains(SECRET));
+    }
+
+    /// The audit trail says who set the headers of which cluster and how it
+    /// ended, whether they waited for it or left. It has one line for that,
+    /// which holds neither a value nor a digest that a guess of one could be
+    /// checked against.
+    ///
+    /// TO SEE THIS RED: drop `OrderAudit::write` from `conclude_ok` or from
+    /// `conclude_err`.
+    #[test]
+    fn a_protected_change_is_on_the_audit_trail_without_its_values() {
+        type Break = fn(&mut Rig, &mut SetProtectedHealthCheck);
+        let cases: [(Break, Option<&str>); 6] = [
+            (|_, _| {}, None),
+            (
+                |rig, _| {
+                    rig.workers[1].refuses =
+                        Some(ProtectedHealthCheckPhase::ProtectedHealthCheckPrepare)
+                },
+                Some("worker_failure"),
+            ),
+            (
+                |rig, _| {
+                    rig.workers[1].refuses =
+                        Some(ProtectedHealthCheckPhase::ProtectedHealthCheckCommit)
+                },
+                Some("worker_failure"),
+            ),
+            (
+                |rig, _| rig.workers[1].predates_protocol = true,
+                Some("worker_failure"),
+            ),
+            (
+                |_, order| order.cluster_id = "unknown".to_owned(),
+                Some("dispatch_error"),
+            ),
+            (
+                |_, order| order.values[0].value.push(b'\n'),
+                Some("invalid_input"),
+            ),
+        ];
+        for (break_order, error_code) in cases {
+            for waits in [true, false] {
+                let mut rig = rig(2);
+                let trail = rig._dir.path().join("audit.jsonl");
+                let file = File::create(&trail).expect("the audit trail");
+                rig.hub.server.audit_log_json_writer = Some(RefCell::new(file));
+                let client = rig.client;
+                let (_, session) = rig.hub.get_client_mut(&client).expect("the client");
+                let author = session.session_ulid.to_string();
+                let mut order = order(&[("Authorization", SECRET)]);
+                break_order(&mut rig, &mut order);
+                let target = format!("cluster:{}", order.cluster_id);
+
+                public(&mut rig, RequestType::SetProtectedHealthCheck(order));
+                if !waits {
+                    rig.hub.forget_client(&client);
+                }
+                rig.pump();
+                rig.expire();
+
+                let trail = std::fs::read_to_string(&trail).expect("the audit trail");
+                assert_eq!(trail.lines().count(), 1, "{trail}");
+                assert!(!trail.contains(SECRET), "{trail}");
+                let line: serde_json::Value = serde_json::from_str(&trail).expect("a record");
+                assert_eq!(line["verb"], "protected_health_check_set");
+                assert_eq!(line["session_ulid"], author);
+                assert_eq!(line["target"], target);
+                let result = if error_code.is_none() { "ok" } else { "err" };
+                assert_eq!(line["result"], result, "{trail}");
+                assert_eq!(line["extras"]["error_code"].as_str(), error_code);
+                assert_eq!(line["extras"]["reason"].is_string(), error_code.is_some());
+                assert_eq!(line["extras"].get("request_sha256"), None);
+                assert!(rig.hub.server.pending_audit_events.is_empty());
+            }
+        }
     }
 
     /// Tag 74 through the socket route is positive only once every worker has

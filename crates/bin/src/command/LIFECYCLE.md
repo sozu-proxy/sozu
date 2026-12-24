@@ -860,6 +860,10 @@ machinery:
   operators can grep `AUDIT` alongside data-plane lines.
 - `AuditEntry` / `AuditExtras` (`requests.rs`) — the typed payload
   built before the macro is invoked.
+- `audit_entry_for` (`requests.rs`) — the entry of a request that goes to the
+  workers. It names every request of the command socket, so a new one does not
+  compile until it has an entry, or a reason to have none. `AddBackend`,
+  `AddUnixBackend` and `RemoveBackend` are the only changes without a line.
 - `audit_emit` (`requests.rs`) — text sink (the `info!`-driven log
   drain).
 - `audit_record_to_json` (`requests.rs`) — JSON sink. Every free-form
@@ -873,9 +877,13 @@ machinery:
   scrubber that replaces ASCII control bytes (`\x00..=\x1f`, `\x7f`) with
   `?`. Cheap (no allocation when the input is already clean).
 - `author_of` (`requests.rs`) — who signs the line that says how an order
-  ended: the `ClientIdentity` that `WorkerTask`, `SetMetricDetailTask` and
-  `LoadStateTask` kept when they were created, and hand over in their
-  snapshot at a main upgrade.
+  ended: the `ClientIdentity` that `WorkerTask`, `SetMetricDetailTask`,
+  `CloseSessionsTask` and `LoadStateTask` kept when they were created, and
+  hand over in their snapshot at a main upgrade.
+- `audit_protected_health_check` (`requests.rs`) — the only line of a
+  `SetProtectedHealthCheck`, written when the change is decided. Its author
+  waits in the `Origin` of the change (`protected.rs`), and the line has no
+  digest of a request that holds clear header values.
 
 The two helpers `display_or_unknown` (`sessions.rs`) and
 `display_sanitized_or_unknown` (`sessions.rs`) collapse the per-field
