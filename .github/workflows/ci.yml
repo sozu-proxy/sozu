@@ -995,17 +995,21 @@ jobs:
       # cache (run 29088526469 was cancelled at 30:16 mid-last-target),
       # hence the 45-min job timeout. cargo-fuzz writes crash artefacts
       # to `crates/testing/fuzz/artifacts/<target>/`, picked up by the upload step.
+      #
+      # `-close_fd_mask=1` drops what the targets print on stdout: the code of
+      # the proxy logs there each input it refuses, 2.1 GB per run for the
+      # frame parser alone. libFuzzer and a panic write on stderr.
       - name: Fuzz fuzz_frame_parser (300s)
-        run: cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_frame_parser -- -max_total_time=300
+        run: cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_frame_parser -- -close_fd_mask=1 -max_total_time=300
 
       - name: Fuzz fuzz_hpack_decoder (300s)
-        run: cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_hpack_decoder -- -max_total_time=300
+        run: cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_hpack_decoder -- -close_fd_mask=1 -max_total_time=300
 
       - name: Fuzz fuzz_udp_flow (300s)
-        run: cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_udp_flow -- -max_total_time=300
+        run: cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_udp_flow -- -close_fd_mask=1 -max_total_time=300
 
       - name: Fuzz fuzz_tcp_clienthello (300s)
-        run: cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_tcp_clienthello -- -max_total_time=300
+        run: cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_tcp_clienthello -- -close_fd_mask=1 -max_total_time=300
 
       - name: Upload fuzz crashes
         if: failure()

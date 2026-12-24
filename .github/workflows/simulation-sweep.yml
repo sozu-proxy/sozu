@@ -271,7 +271,8 @@ jobs:
       - name: Fuzz ${{ matrix.target }}
         env:
           TARGET: ${{ matrix.target }}
-        run: cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz "$TARGET" -- -max_total_time="$FUZZ_SECONDS"
+        # `-close_fd_mask=1`: see the `fuzz` job of `ci.yml`.
+        run: cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz "$TARGET" -- -close_fd_mask=1 -max_total_time="$FUZZ_SECONDS"
 
       - name: Upload fuzz crashes
         if: failure()
