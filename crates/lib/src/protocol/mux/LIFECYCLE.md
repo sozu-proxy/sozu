@@ -386,8 +386,9 @@ from `Mux::ready`. Termination may be triggered by:
   received whole is open — the session serves the exchange and closes once
   the response is complete
   ([#1779](https://github.com/sozu-proxy/sozu/issues/1779)). A request left
-  incomplete at the client's EOF holds nothing, and a full hang-up is never in
-  flight: ERROR, or WRITE_CLOSED (mio's
+  incomplete at the client's EOF holds nothing, and a full hang-up
+  (`Mux::client_is_gone`) is never in flight, nor does the close then wait for
+  a flush: ERROR, or WRITE_CLOSED (mio's
   `is_write_closed`, `EPOLLHUP` or `EPOLLERR`, which a half-close never
   raises), except on a lingering frontend whose write side sozu shut itself.
   ERROR alone is not enough: a reset whose error sozu's own `read` or `write`
@@ -3171,7 +3172,11 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
 11. **Frontend HUP defers close when output is pending.**
     `delay_close_for_frontend_flush` (`mod.rs`) must be consulted before
     returning `SessionResult::Close` so that unflushed TLS/GOAWAY records are
-    not lost. Neither HUP check of `Mux::ready_inner` consults it while
+    not lost. It never delays the close for a client that is gone
+    (`Mux::client_is_gone`): nothing is written of what the client's
+    flow-control window holds back, so no failed write would end the wait, and
+    the inner loop spun to its budget on the bytes still pending.
+    Neither HUP check of `Mux::ready_inner` consults it while
     `Mux::frontend_exchange_in_flight` holds: it queues `close_notify` on its
     first line, and a half-closed client (RFC 9293 §3.6) is still owed the
     whole response ([#1779](https://github.com/sozu-proxy/sozu/issues/1779)).

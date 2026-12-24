@@ -207,7 +207,7 @@ fn open_active_connection(address: SocketAddr) -> Option<TcpStream> {
 /// Read one proxy-level metric of the worker. `Some(0)` for a counter never
 /// incremented (the local drain has no row for it), `None` when the query
 /// failed or the metric has another type.
-fn query_metric(worker: &mut Worker, name: &str) -> Option<u64> {
+pub(super) fn query_metric(worker: &mut Worker, name: &str) -> Option<u64> {
     worker.send_proxy_request_type(RequestType::QueryMetrics(QueryMetricsOptions {
         list: false,
         cluster_ids: vec![],

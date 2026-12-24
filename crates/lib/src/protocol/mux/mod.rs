@@ -2507,6 +2507,20 @@ impl<
         }
     }
 
+    /// Whether the client hung up for good: it will read nothing more.
+    ///
+    /// That is ERROR (`EPOLLERR`, a reset) or WRITE_CLOSED (mio's
+    /// `is_write_closed`: `EPOLLHUP` or `EPOLLERR`). ERROR alone is not
+    /// enough: a reset whose error sozu's own `read` or `write` consumed
+    /// first is reported as `EPOLLHUP` without `EPOLLERR`, which only
+    /// WRITE_CLOSED tells from a half-close. A lingering frontend is the one
+    /// exception: sozu shut its write side itself, so `EPOLLHUP` follows the
+    /// client's FIN, and its drain still reads to that EOF.
+    fn client_is_gone(&self) -> bool {
+        let event = self.frontend.readiness().event;
+        event.is_error() || (event.is_write_closed() && !self.frontend.is_lingering())
+    }
+
     /// Whether a frontend HUP still leaves an exchange to serve.
     ///
     /// The frontend HUP is not always a hang-up: `Ready::from(&Event)`
@@ -2523,17 +2537,9 @@ impl<
     /// incomplete can never complete, and the session closes as on a hang-up
     /// instead of waiting for its backend.
     ///
-    /// A full hang-up is never in flight: the client will read nothing more.
-    /// It is ERROR (`EPOLLERR`, a reset) or WRITE_CLOSED (mio's
-    /// `is_write_closed`: `EPOLLHUP` or `EPOLLERR`). ERROR alone is not
-    /// enough: a reset whose error sozu's own `read` or `write` consumed
-    /// first is reported as `EPOLLHUP` without `EPOLLERR`, which only
-    /// WRITE_CLOSED tells from a half-close. A lingering frontend is the one
-    /// exception: sozu shut its write side itself, so `EPOLLHUP` follows the
-    /// client's FIN, and its drain still reads to that EOF.
+    /// A full hang-up is never in flight ([`Self::client_is_gone`]).
     fn frontend_exchange_in_flight(&self) -> bool {
-        let event = self.frontend.readiness().event;
-        if event.is_error() || (event.is_write_closed() && !self.frontend.is_lingering()) {
+        if self.client_is_gone() {
             return false;
         }
         self.frontend.has_unread_input()
@@ -2544,7 +2550,17 @@ impl<
                 .any(|stream| stream.state.is_open() && stream.front.is_terminated())
     }
 
+    /// Whether the close waits until what is left for the client is written.
+    ///
+    /// Never for a client that is gone. A write to it would fail and end the
+    /// wait, but there may be none: what the client's flow-control window holds
+    /// back is not written, and nothing opens that window any more. The inner
+    /// loop of `Mux::ready_inner` then found the same bytes pending until it
+    /// reached `MAX_LOOP_ITERATIONS`.
     fn delay_close_for_frontend_flush(&mut self, reason: &'static str) -> bool {
+        if self.client_is_gone() {
+            return false;
+        }
         let _ = self.frontend.initiate_close_notify();
         // LIFECYCLE §9 invariant 16: consult per-stream back-buffers in
         // addition to the connection-level pending-write predicate so
@@ -6637,6 +6653,76 @@ mod tests {
             SessionResult::Close,
             "a client whose refused stream's field block is still in flight must \
              keep its connection"
+        );
+    }
+
+    /// A client that resets its connection while a response waits for its
+    /// flow-control window is gone, and the pass that learns it closes the
+    /// session.
+    ///
+    /// Nothing is written to that client, so no failed write ends the wait for
+    /// the flush. The pass used to run to `MAX_LOOP_ITERATIONS`, then to leave
+    /// the session open, with its buffers and its backend connections. An
+    /// iteration walks all of them: with a hundred responses left behind, one
+    /// client held the worker for some 40 ms.
+    ///
+    /// TO SEE THIS RED: in `Mux::delay_close_for_frontend_flush`, drop the
+    /// `Mux::client_is_gone` check. The pass reaches the limit and answers
+    /// `Continue`.
+    #[test]
+    fn a_client_that_resets_behind_its_closed_window_closes_the_session_at_once() {
+        /// SETTINGS_INITIAL_WINDOW_SIZE = 0.
+        const NO_WINDOW: [u8; 15] = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0];
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody";
+        const BACKEND: Token = Token(1);
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut client) = h2_mux_past_preface(&pool);
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let mut frames = NO_WINDOW.to_vec();
+        frames.extend(h2_get_frame(&mut encoder, 1, b"/held"));
+        let slots = read_h2_requests(&mut mux, &mut client, &frames, 1);
+        let mut backend = link_to_new_h1_backend(&mut mux, slots[0], BACKEND);
+        backend_reads_request(&mut mux, &mut backend, "/held");
+        deliver_to_backend(&mut mux, BACKEND, &mut backend, RESPONSE);
+        mux.update_readiness(Token(0), Ready::WRITABLE);
+        ready_pass(&mut mux);
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !h2_frames(&received).iter().any(|frame| frame.0 == 1) {
+            assert!(
+                Instant::now() < deadline,
+                "premise: the client must receive the head of the response"
+            );
+            drain_into(&mut client, &mut received);
+        }
+        assert!(
+            mux.frontend
+                .has_pending_write_including_streams(&mux.context)
+                && h2_stream_data(&received, 1).is_empty(),
+            "premise: the body waits for the window of the client"
+        );
+
+        socket2::SockRef::from(&client)
+            .set_linger(Some(Duration::ZERO))
+            .expect("the client must be able to reset its connection");
+        drop(client);
+        // What epoll reports for a reset.
+        mux.update_readiness(
+            Token(0),
+            Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR | Ready::WRITE_CLOSED,
+        );
+        let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
+        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+        let mut metrics = SessionMetrics::new(None);
+        LOOP_LIMIT_HITS.with(|hits| hits.set(0));
+        let result = mux.ready(session, proxy, &mut metrics);
+        let hits = LOOP_LIMIT_HITS.with(|hits| hits.get());
+
+        assert_eq!(
+            (result, hits),
+            (SessionResult::Close, 0),
+            "the session of a client that is gone must close at once, not wait for a flush"
         );
     }
 
