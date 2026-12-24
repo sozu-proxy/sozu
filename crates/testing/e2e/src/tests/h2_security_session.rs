@@ -124,8 +124,9 @@ fn minimal_get_headers(authority: &str) -> Vec<u8> {
 // ============================================================================
 
 /// Setup a cluster whose backend speaks H2 so that the
-/// `Connection::new_h2_client` path is taken.
-fn setup_h2_backend_cluster(name: &str) -> (Worker, H2Backend, u16) {
+/// `Connection::new_h2_client` path is taken. Returns the address of that
+/// backend last.
+fn setup_h2_backend_cluster(name: &str) -> (Worker, H2Backend, u16, SocketAddr) {
     let front_port = provide_port();
     let front_address = SocketAddress::new_v4(127, 0, 0, 1, front_port);
 
@@ -176,16 +177,17 @@ fn setup_h2_backend_cluster(name: &str) -> (Worker, H2Backend, u16) {
 
     worker.read_to_last();
     thread::sleep(Duration::from_millis(100));
-    (worker, backend, front_port)
+    (worker, backend, front_port, back_address)
 }
 
 fn try_e2e_session_router_connect_failure_no_leak() -> State {
-    let (mut worker, mut backend, front_port) = setup_h2_backend_cluster("E2E-SESSION-FIX18");
+    let (mut worker, mut backend, front_port, back_address) =
+        setup_h2_backend_cluster("E2E-SESSION-FIX18");
 
-    // Arm the injection: the NEXT call to Connection::new_h2_client inside
-    // the worker will return None, driving Mux::dial_backend into its
+    // Arm the injection: the NEXT call to Connection::new_h2_client for this
+    // backend will return None, driving Mux::dial_backend into its
     // MaxBuffers error path.
-    let _prev = __test_force_h2_client_failure(true);
+    let _prev = __test_force_h2_client_failure(back_address, true);
 
     let client = build_h2_client();
     let uri: Uri = format!("https://localhost:{front_port}/api")
@@ -201,7 +203,7 @@ fn try_e2e_session_router_connect_failure_no_leak() -> State {
 
     // Disarm the hook so the rest of the session (including teardown /
     // soft-stop) can proceed normally.
-    let _ = __test_force_h2_client_failure(false);
+    let _ = __test_force_h2_client_failure(back_address, false);
     pump_worker(&mut worker);
 
     let sozu_ok = verify_sozu_alive(front_port);
@@ -231,13 +233,7 @@ fn try_e2e_session_router_connect_failure_no_leak() -> State {
     }
 }
 
-// Serialised against `e2e_session_stream_id_exhaustion_graceful` (FIX-22)
-// — both touch the global `FORCE_NEW_H2_CLIENT_FAILURE` injection in
-// `lib::protocol::mux::connection::test_hooks` and would otherwise race
-// each other under `cargo test`'s default parallel scheduler. Other
-// tests run in parallel as usual.
 #[test]
-#[serial_test::serial(force_h2_client_failure)]
 fn e2e_session_router_connect_failure_no_leak() {
     assert_eq!(
         repeat_until_error_or(
@@ -580,7 +576,7 @@ fn e2e_session_tls_client_fin_not_truncated() {
 // deferred to a white-box unit test inside `crates/lib/src/protocol/mux/h2.rs`.
 
 fn try_e2e_session_stream_id_exhaustion_graceful() -> State {
-    let (mut worker, mut backend, front_port) = setup_h2_backend_cluster("E2E-SESSION-FIX22");
+    let (mut worker, mut backend, front_port, _) = setup_h2_backend_cluster("E2E-SESSION-FIX22");
 
     // Smoke: a single H2 -> H2 request succeeds end-to-end. The full
     // exhaustion assertion (backend transitions to `Disconnecting`,
@@ -610,15 +606,7 @@ fn try_e2e_session_stream_id_exhaustion_graceful() -> State {
     }
 }
 
-// Serialised against `e2e_session_router_connect_failure_no_leak` (FIX-18)
-// — see that test's `#[serial]` rationale. Even though FIX-22 itself does
-// NOT arm `FORCE_NEW_H2_CLIENT_FAILURE`, it can race the FIX-18 inject:
-// FIX-22's `new_h2_client` call consumes the flag FIX-18 set on a
-// neighbouring iteration, leaving FIX-22 with a 503 and FIX-18 with a
-// 200. Sharing the same `serial(force_h2_client_failure)` group avoids
-// the cross-test interference.
 #[test]
-#[serial_test::serial(force_h2_client_failure)]
 fn e2e_session_stream_id_exhaustion_graceful() {
     // NOTE: full exhaustion assertion requires a white-box unit test — see
     // module docstring. This E2E is a narrow smoke that a single H2→H2

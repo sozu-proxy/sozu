@@ -55,13 +55,10 @@ Mock backends live in `crates/testing/e2e/src/mock/`: `sync_backend.rs`,
 in assertions so single-shot `read()` race conditions cannot mask a real
 truncation regression.
 
-Tests that toggle the process-wide `e2e-hooks` `AtomicBool` injection
-points (the canonical group is in
-`crates/testing/e2e/src/tests/h2_security_session.rs:239, 622`) MUST be marked
-`#[serial_test::serial(force_h2_client_failure)]` so they do not race
-against each other through the shared atomic. This serialisation is
-narrow — generic `AtomicBool` helpers that do not gate the shared
-injection state do not need it.
+The tests run in parallel in one process, each with its own worker thread. An
+`e2e-hooks` injection is global to that process, so it names its target:
+`__test_force_h2_client_failure` (`crates/lib/src/protocol/mux/connection.rs`)
+takes the address of the backend whose next connection fails.
 
 # How to run
 

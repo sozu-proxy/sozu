@@ -198,15 +198,14 @@ impl<Front: SocketHandler> Connection<Front> {
         stream_idle_timeout: std::time::Duration,
         graceful_shutdown_deadline: Option<std::time::Duration>,
     ) -> Option<Connection<Front>> {
-        // Test-only injection point: when set via
+        // Test-only injection point: when armed for this backend with
         // [`__test_force_h2_client_failure`], pretend the pool was exhausted
         // and return `None`. This mirrors the buffer-pool-exhaustion branch
         // inside [`ConnectionH2::new`] deterministically so E2E tests can
         // exercise `Mux::attach_dialed`'s rollback path (FIX-18) without having
         // to starve the pool in-process.
         #[cfg(any(test, feature = "e2e-hooks"))]
-        if test_hooks::FORCE_NEW_H2_CLIENT_FAILURE.swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
+        if test_hooks::take_forced_h2_client_failure(backend.address) {
             return None;
         }
         Some(Connection::H2(H2Shell::new(
@@ -934,19 +933,69 @@ impl Endpoint for EndpointClient<'_> {
 /// having to reproduce the underlying resource starvation in-process.
 #[cfg(any(test, feature = "e2e-hooks"))]
 pub mod test_hooks {
-    use std::sync::atomic::AtomicBool;
+    use std::{
+        net::SocketAddr,
+        sync::{Mutex, MutexGuard, PoisonError},
+    };
 
-    /// When `true`, the next call to [`super::Connection::new_h2_client`]
-    /// returns `None` as if the buffer pool were exhausted. The flag is
-    /// consumed (reset to `false`) by that call so each opt-in is scoped
-    /// to exactly one attempted backend attach.
-    pub static FORCE_NEW_H2_CLIENT_FAILURE: AtomicBool = AtomicBool::new(false);
+    /// The backends whose next [`super::Connection::new_h2_client`] returns
+    /// `None`, as if the buffer pool were exhausted.
+    ///
+    /// The end-to-end tests of one process run in parallel, each with its own
+    /// worker thread, so a failure must name the backend it is meant for: a
+    /// flag that the next dial of any worker consumed hit another test, and
+    /// left the one that armed it without its failure.
+    static FORCED_H2_CLIENT_FAILURES: Mutex<Vec<SocketAddr>> = Mutex::new(Vec::new());
 
-    /// Arm or disarm the `new_h2_client` failure injection. Returns the
-    /// previous value so tests can stack-save/restore if they run in
-    /// parallel (`cargo test` defaults to serial for this crate because
-    /// of global registries, but keep the API honest).
-    pub fn __test_force_h2_client_failure(on: bool) -> bool {
-        FORCE_NEW_H2_CLIENT_FAILURE.swap(on, std::sync::atomic::Ordering::SeqCst)
+    fn forced_failures() -> MutexGuard<'static, Vec<SocketAddr>> {
+        FORCED_H2_CLIENT_FAILURES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Arm (`on`) or disarm the failure of the next HTTP/2 connection to
+    /// `backend`. Returns whether it was armed, so a test can tell that the
+    /// failure it armed was never consumed.
+    pub fn __test_force_h2_client_failure(backend: SocketAddr, on: bool) -> bool {
+        let mut armed = forced_failures();
+        let before = armed.len();
+        armed.retain(|address| *address != backend);
+        let was_armed = armed.len() < before;
+        if on {
+            armed.push(backend);
+        }
+        was_armed
+    }
+
+    /// Whether this connection to `backend` must fail. Disarms the failure:
+    /// one arming is one failed connection.
+    pub(super) fn take_forced_h2_client_failure(backend: SocketAddr) -> bool {
+        __test_force_h2_client_failure(backend, false)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_forced_failure_hits_its_own_backend_once() {
+            let [backend, other]: [SocketAddr; 2] =
+                ["192.0.2.1:1", "192.0.2.1:2"].map(|address| address.parse().expect("an address"));
+
+            assert!(!__test_force_h2_client_failure(backend, true));
+            assert!(!take_forced_h2_client_failure(other));
+            assert!(take_forced_h2_client_failure(backend));
+            assert!(
+                !take_forced_h2_client_failure(backend),
+                "one arming, one failure"
+            );
+
+            __test_force_h2_client_failure(backend, true);
+            assert!(
+                __test_force_h2_client_failure(backend, false),
+                "still armed: nothing connected to it"
+            );
+            assert!(!take_forced_h2_client_failure(backend));
+        }
     }
 }

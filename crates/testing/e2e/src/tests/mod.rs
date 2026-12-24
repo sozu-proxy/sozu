@@ -1,12 +1,12 @@
 //! End-to-end test surface.
 //!
-//! Tests that toggle the process-wide `e2e-hooks` AtomicBools (e.g.
-//! `force_h2_client_failure`) MUST carry
-//! `#[serial_test::serial(force_h2_client_failure)]` to avoid cross-test
-//! interference. Canonical group:
-//! `e2e_session_router_connect_failure_no_leak` and
-//! `e2e_session_stream_id_exhaustion_graceful`
-//! (`crates/testing/e2e/src/tests/h2_security_session.rs`).
+//! The tests of this crate run in parallel in one process, each with its own
+//! worker thread, and the `e2e-hooks` injections of `sozu-lib` are global to
+//! that process. An injection must therefore name its target, such as the
+//! address of the backend whose connection fails
+//! (`__test_force_h2_client_failure`,
+//! `crates/lib/src/protocol/mux/connection.rs`): any other test can reach it
+//! first otherwise.
 
 #![allow(clippy::clone_on_copy)]
 #![allow(clippy::explicit_counter_loop)]
