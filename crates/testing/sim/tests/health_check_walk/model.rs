@@ -13,7 +13,7 @@ use std::{
 use moonpool_walk::sometimes;
 use sozu_command_lib::proto::command::{
     self as proto, Event, EventKind, HealthCheckConfig, HealthCheckHeader, HealthCheckMode,
-    UdpHealthConfig, UdpHealthMode,
+    OnError, UdpHealthConfig, UdpHealthMode,
 };
 use sozu_lib::metrics::names::{backend, cluster, health_check, udp};
 
@@ -44,6 +44,8 @@ pub const SITES: &[&str] = &[
     BACK,
     REPLIES,
     REINSTATED,
+    HELD,
+    FORGIVEN,
     REPLACED,
     OUTLIVED,
     SLOW,
@@ -62,6 +64,8 @@ pub const SITES: &[&str] = &[
 const BACK: &str = "a backend that was down passes often enough to come back";
 const REPLIES: &str = "a backend comes back because it replies to datagrams";
 const REINSTATED: &str = "the check lifts the mark that failed requests put on a backend";
+const HELD: &str = "a backend passes its checks again, and failed connections keep it out";
+const FORGIVEN: &str = "a new limit forgives failed connections, and the check keeps a backend out";
 const REPLACED: &str = "a probe ends after its backend was replaced by a twin";
 const OUTLIVED: &str = "a probe ends after the check of its cluster was replaced";
 const SLOW: &str = "a probe runs out of time in the middle of an answer";
@@ -91,7 +95,7 @@ pub enum Prober {
 enum Fact {
     Passed,
     Failed,
-    /// It failed too many requests (`on_error = mark_down`).
+    /// Too many connections to it failed (`on_error = mark_down`).
     Marked,
 }
 
@@ -108,10 +112,15 @@ pub struct Backend {
     up: bool,
     marked: bool,
     facts: Vec<Fact>,
-    /// What its retry policy says, which the model takes from the worker: it
-    /// is the subject of another simulation (`backend_selection_sim.rs`).
-    waits: bool,
+    /// How many connections to it failed in a row, up to the limit of its
+    /// cluster.
+    failures: u32,
+    /// They reached the limit.
     gave_up: bool,
+    /// Its retry policy says not to try it for now. The model takes it from the
+    /// worker: it is the subject of another simulation
+    /// (`backend_selection_sim.rs`).
+    waits: bool,
 }
 
 impl Backend {
@@ -129,7 +138,17 @@ impl Backend {
     }
 
     fn is_available(&self) -> bool {
-        self.up && !self.marked && !self.gave_up
+        self.up && !self.gave_up
+    }
+
+    /// Hold its failed connections against the limit of its cluster.
+    fn settle(&mut self, cluster: &Limits) {
+        self.failures = self.failures.min(cluster.error_limit);
+        self.gave_up = self.failures == cluster.error_limit;
+        if self.gave_up && cluster.marks_down && !self.marked {
+            self.marked = true;
+            self.facts.push(Fact::Marked);
+        }
     }
 
     /// How many times in a row it passed.
@@ -156,10 +175,20 @@ pub struct Secret {
     pub value: String,
 }
 
+/// What a cluster makes of the connections that its backends fail.
+#[derive(Clone, Copy, Debug, Default)]
+struct Limits {
+    /// How many in a row put a backend out of the selection.
+    error_limit: u32,
+    /// Whether only its check brings it back.
+    marks_down: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Cluster {
     http2: bool,
     fail_open: bool,
+    limits: Limits,
     pub check: Option<HealthCheckConfig>,
     /// `udp.health`, unless it is off.
     udp: Option<UdpHealthConfig>,
@@ -188,9 +217,19 @@ impl Cluster {
         let udp_fail_open = udp.as_ref().and_then(|health| health.fail_open);
         self.http2 = config.http2.unwrap_or(false);
         self.fail_open = config.fail_open.or(udp_fail_open).unwrap_or(true);
+        self.limits = Limits {
+            error_limit: config.error_limit.unwrap_or(6),
+            marks_down: config.on_error == Some(OnError::MarkDown.into()),
+        };
         self.check = config.health_check;
         // Without a mode, it is on.
         self.udp = udp.filter(|health| health.mode != Some(UdpHealthMode::HealthOff.into()));
+    }
+
+    /// Whether the worker must refuse to remove its check, for want of another
+    /// way to bring its backends back.
+    pub fn keeps_check(&self) -> bool {
+        self.limits.marks_down
     }
 
     /// `None` when that prober leaves the cluster alone.
@@ -443,10 +482,47 @@ impl Model {
         let id = config.cluster_id.to_owned();
         let cluster = self.clusters.entry(id.to_owned()).or_default();
         cluster.configure(config);
-        if cluster.policy(Prober::Udp).is_none() {
+        let is_probed = cluster.policy(Prober::Udp).is_some();
+        self.set_limits(&id);
+        if !is_probed {
             self.stop(&id, Prober::Udp);
         }
         self.set_check(&id);
+    }
+
+    /// The limits of a cluster were replaced: they apply to the failures that its
+    /// backends already have.
+    fn set_limits(&mut self, id: &str) {
+        let cluster = self.clusters.get_mut(id).expect("a cluster");
+        let limits = cluster.limits;
+        let (mut moved, mut is_marked) = (Vec::new(), false);
+        for backend in &mut cluster.backends {
+            let (gave_up, marked) = (backend.gave_up, backend.marked);
+            backend.marked &= limits.marks_down;
+            if backend.marked {
+                // Only its check lifts a mark.
+                backend.failures = limits.error_limit;
+            }
+            backend.settle(&limits);
+            is_marked |= backend.marked && !marked;
+            if backend.gave_up != gave_up {
+                sometimes!(gave_up && !backend.up, FORGIVEN);
+                let kind = if gave_up {
+                    EventKind::BackendUp
+                } else {
+                    EventKind::BackendDown
+                };
+                self.notices
+                    .push((kind, id.to_owned(), backend.id.to_owned(), backend.address));
+                moved.push((backend.id.to_owned(), backend.is_available()));
+            }
+        }
+        if is_marked || !moved.is_empty() {
+            self.look(id);
+        }
+        for (backend, available) in moved {
+            self.gauge_available(id, &backend, available);
+        }
     }
 
     /// `RemoveCluster`.
@@ -479,24 +555,13 @@ impl Model {
         }
         let mut back = Vec::new();
         for backend in &mut cluster.backends {
-            if backend.marked {
-                self.notices.push((
-                    EventKind::BackendUp,
-                    id.to_owned(),
-                    backend.id.to_owned(),
-                    backend.address,
-                ));
+            if !std::mem::replace(&mut backend.up, true) {
+                back.push((backend.id.to_owned(), backend.is_available()));
             }
-            if backend.marked || (!backend.up && !backend.gave_up) {
-                back.push(backend.id.to_owned());
-            }
-            backend.gave_up &= !backend.marked;
-            backend.up = true;
-            backend.marked = false;
             backend.facts.clear();
         }
-        for backend in back {
-            self.gauge_available(id, &backend, true);
+        for (backend, available) in back {
+            self.gauge_available(id, &backend, available);
         }
         self.look(id);
     }
@@ -551,8 +616,9 @@ impl Model {
                 up: true,
                 marked: false,
                 facts: Vec::new(),
-                waits: false,
+                failures: 0,
                 gave_up: false,
+                waits: false,
             });
         }
         self.look(id);
@@ -754,10 +820,12 @@ impl Model {
         sometimes!(changed && backend.up && probe.is_ping(), REPLIES);
         sometimes!(reinstated, REINSTATED);
         if reinstated {
-            // Its failures are forgotten too.
-            (backend.marked, backend.gave_up) = (false, false);
+            // Its failed connections are forgotten too.
+            (backend.marked, backend.gave_up, backend.failures) = (false, false, 0);
         }
-        let (up, identity) = (backend.up, (backend.id.to_owned(), backend.address));
+        sometimes!(changed && backend.up && backend.gave_up, HELD);
+        let (up, available) = (backend.up, backend.is_available());
+        let identity = (backend.id.to_owned(), backend.address);
         let mut notice = |kind| {
             let (backend, address) = identity.to_owned();
             self.notices.push((kind, id.to_owned(), backend, address));
@@ -772,9 +840,6 @@ impl Model {
             }
             if reinstated {
                 notice(EventKind::BackendUp);
-            }
-            if changed || reinstated {
-                self.gauge_available(&id, &identity.0, up);
             }
             if changed {
                 self.count(if up {
@@ -793,6 +858,9 @@ impl Model {
             self.gauge(&id, health_check::HEALTHY_BACKENDS, healthy);
         } else if changed {
             self.count(udp::BACKEND_HEALTH);
+        }
+        if changed || reinstated {
+            self.gauge_available(&id, &identity.0, available);
         }
         self.look(&id);
     }
@@ -840,23 +908,19 @@ impl Model {
         }
     }
 
-    /// The last failed connection to a backend marks it down.
-    pub fn mark(&mut self, id: &str, marked: &Choice) {
+    /// The connection to a chosen backend was accepted, or it failed. No metric
+    /// says so: that is up to the session it is for, and there is none here.
+    pub fn connect(&mut self, id: &str, to: &Choice, accepted: bool) {
         let cluster = self.clusters.get_mut(id).expect("a cluster");
-        let is_marked = |one: &&mut Backend| one.id == marked.id && one.address == marked.address;
-        let backend = cluster.backends.iter_mut().find(is_marked);
-        let backend = backend.expect("a backend");
-        backend.marked = true;
-        backend.facts.push(Fact::Marked);
-    }
-
-    /// Traffic went to the backends of a cluster: take what the worker says of
-    /// their retry policies.
-    pub fn trust(&mut self, id: &str, held: &[Held]) {
-        let cluster = self.clusters.get_mut(id).expect("a cluster");
-        for (backend, held) in cluster.backends.iter_mut().zip(held) {
-            backend.gave_up = held.gave_up;
+        let is_chosen = |one: &&mut Backend| one.id == to.id && one.address == to.address;
+        let backend = cluster.backends.iter_mut().find(is_chosen);
+        let backend = backend.expect("a chosen backend");
+        if !accepted {
+            backend.failures += 1;
+        } else if !backend.marked {
+            backend.failures = 0;
         }
+        backend.settle(&cluster.limits);
     }
 
     /// Compare the backends of a cluster with those that the worker holds.

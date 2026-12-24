@@ -21,7 +21,9 @@
 //!    them. None leaves while the worker lacks these values.
 //! 7. Traffic only goes to the backends that are up, unless there is none: it
 //!    then goes to all of them, or nowhere if the cluster wants it so.
-//! 8. The events, the counters and the gauges tell just that.
+//! 8. The events, the counters and the gauges tell just that. A backend that
+//!    failed connections keep out as well is only available once both reasons
+//!    are gone.
 //! 9. Once the backends stop changing, each ends up where its probes say.
 //!
 //! # How it is driven
@@ -120,8 +122,6 @@ struct Site {
     /// Its probes may carry headers. Only one cluster does: the metric that
     /// counts the missing values does not say which cluster lacks them.
     headers: bool,
-    on_error: OnError,
-    error_limit: Option<u32>,
 }
 
 /// A change of a check that comes with header values. The main process sends
@@ -174,8 +174,14 @@ struct Checks {
 fn describe(order: &RequestType) -> String {
     match order {
         RequestType::AddCluster(cluster) => format!(
-            "AddCluster({}, http2: {:?}, fail_open: {:?}, {:?}, {:?})",
-            cluster.cluster_id, cluster.http2, cluster.fail_open, cluster.health_check, cluster.udp
+            "AddCluster({}, http2: {:?}, fail_open: {:?}, error_limit: {:?}, {:?}, {:?}, {:?})",
+            cluster.cluster_id,
+            cluster.http2,
+            cluster.fail_open,
+            cluster.error_limit,
+            cluster.on_error(),
+            cluster.health_check,
+            cluster.udp
         ),
         RequestType::RemoveCluster(id) => format!("RemoveCluster({id})"),
         RequestType::SetHealthCheck(set) => format!("{set:?}"),
@@ -338,15 +344,15 @@ impl Checks {
             cluster_id: site.id.to_owned(),
             http2: pick(rng, &[None, Some(true), Some(true), Some(false)]),
             fail_open: pick(rng, &[None, Some(true), Some(false)]),
-            on_error: Some(site.on_error.into()),
-            error_limit: site.error_limit,
+            error_limit: pick(rng, &[None, Some(1), Some(1), Some(2)]),
             udp: site.udp.then(|| draw_udp(rng)),
             ..Default::default()
         };
+        cluster.set_on_error(pick(rng, &[OnError::Backoff, OnError::MarkDown]));
         // A cluster whose probes carry headers often begins without a check, so
         // that its first one comes with their values.
         let checked = if site.headers { 1 } else { 2 };
-        if site.on_error == OnError::MarkDown || rng.chance(checked, 3) {
+        if cluster.on_error() == OnError::MarkDown || rng.chance(checked, 3) {
             cluster.health_check = Some(self.draw_named_check(site, rng));
         }
         cluster
@@ -540,11 +546,8 @@ impl Checks {
             behaviour => behaviour.is_some_and(Behaviour::accepts) && cx.rng().chance(2, 3),
         };
         cx.record(Entry::Connected(accepted));
-        if self.worker.connected(&site.id, &chosen, accepted, self.now) {
-            self.model.mark(&site.id, &chosen);
-        }
-        let held = self.worker.held(&site.id, self.now);
-        self.model.trust(&site.id, &held);
+        self.worker.connected(&site.id, &chosen, accepted, self.now);
+        self.model.connect(&site.id, &chosen, accepted);
     }
 
     /// Let some time go by. The nanoseconds count the calls, so that the clock
@@ -640,11 +643,6 @@ impl Walked for Checks {
             id: format!("cluster-{index}-{}", rng.below(1000)),
             udp: rng.chance(1, 3),
             headers: index == 0,
-            on_error: pick(
-                rng,
-                &[OnError::Backoff, OnError::MarkDown, OnError::MarkDown],
-            ),
-            error_limit: pick(rng, &[None, Some(1), Some(1), Some(2)]),
         };
         let sites: Vec<Site> = (0..count).map(&mut site).collect();
         let network = Network::new(rng.fork());
@@ -817,12 +815,13 @@ impl Walked for Checks {
                 }
             }
             Action::RemoveCheck => {
-                let site = self.pick_cluster(cx.rng());
-                let site = site.map(|site| self.sites[site].to_owned());
-                if let Some(site) = site.filter(|site| site.on_error != OnError::MarkDown) {
-                    let order = RequestType::RemoveHealthCheck(site.id.to_owned());
-                    self.order(order, false, cx);
-                    self.model.replace_check(&site.id, None);
+                if let Some(site) = self.pick_cluster(cx.rng()) {
+                    let id = self.sites[site].id.to_owned();
+                    let refused = self.model.clusters[&id].keeps_check();
+                    let order = RequestType::RemoveHealthCheck(id.to_owned());
+                    if self.order(order, refused, cx) {
+                        self.model.replace_check(&id, None);
+                    }
                 }
             }
             Action::Protect => {

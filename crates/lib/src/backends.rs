@@ -309,7 +309,38 @@ impl From<PassiveTransition> for PassiveOutcome {
     }
 }
 
-/// Publish a [`PassiveOutcome`] of `backend_id` in `cluster_id`: the
+/// Publish the `backend.available` gauge of `backend`, whose health or retry
+/// policy just moved. It reads `1` only when [`Backend::is_available`] holds:
+/// a backend that comes back for one of the two stays at `0` as long as the
+/// other keeps it out.
+///
+/// A backend that left its cluster publishes nothing: the row of its id went
+/// with it, or belongs to the backend that took its id.
+///
+/// `incarnation` is the one of [`publish_passive_outcome`].
+pub(crate) fn publish_availability(
+    backend: &Backend,
+    cluster_id: Option<&str>,
+    incarnation: Option<crate::metrics::ClusterMetricsCapture>,
+) {
+    if backend.status != BackendStatus::Normal {
+        return;
+    }
+    let available = backend.is_available();
+    let backend_id = Some(backend.backend_id.as_str());
+    match incarnation {
+        Some(incarnation) => gauge!(
+            names::backend::AVAILABLE,
+            available,
+            cluster_id,
+            backend_id,
+            incarnation
+        ),
+        None => gauge!(names::backend::AVAILABLE, available, cluster_id, backend_id),
+    }
+}
+
+/// Publish a [`PassiveOutcome`] of `backend` in `cluster_id`: the
 /// `backend.passive.errors.<kind>` counter of a counted failure, then for its
 /// transition the `backend.down` / `backend.up` counters, the
 /// `backend.available` gauge, `backend.passive.marked_down`, and the
@@ -323,23 +354,15 @@ impl From<PassiveTransition> for PassiveOutcome {
 pub(crate) fn publish_passive_outcome(
     outcome: PassiveOutcome,
     cluster_id: Option<&str>,
-    backend_id: &str,
-    address: SocketAddr,
+    backend: &Backend,
     incarnation: Option<crate::metrics::ClusterMetricsCapture>,
 ) {
+    let (backend_id, address) = (backend.backend_id.as_str(), backend.address);
     macro_rules! labelled {
         (incr, $key:expr) => {
             match incarnation {
                 Some(incarnation) => incr!($key, cluster_id, Some(backend_id), incarnation),
                 None => incr!($key, cluster_id, Some(backend_id)),
-            }
-        };
-        (gauge, $key:expr, $value:expr) => {
-            match incarnation {
-                Some(incarnation) => {
-                    gauge!($key, $value, cluster_id, Some(backend_id), incarnation)
-                }
-                None => gauge!($key, $value, cluster_id, Some(backend_id)),
             }
         };
     }
@@ -367,7 +390,7 @@ pub(crate) fn publish_passive_outcome(
     }
     if newly_down {
         labelled!(incr, names::backend::DOWN);
-        labelled!(gauge, names::backend::AVAILABLE, 0);
+        publish_availability(backend, cluster_id, incarnation);
         push_event(Event {
             kind: EventKind::BackendDown as i32,
             backend_id: Some(backend_id.to_owned()),
@@ -378,7 +401,7 @@ pub(crate) fn publish_passive_outcome(
     }
     if up {
         labelled!(incr, names::backend::UP);
-        labelled!(gauge, names::backend::AVAILABLE, 1);
+        publish_availability(backend, cluster_id, incarnation);
         push_event(Event {
             kind: EventKind::BackendUp as i32,
             backend_id: Some(backend_id.to_owned()),
@@ -1517,13 +1540,16 @@ impl BackendMap {
                 // cluster without a health check, so this is the defensive
                 // path of an aborted protected health check.
                 if backend.release_mark(now) {
-                    let (backend_id, address) = (backend.backend_id.to_owned(), backend.address);
-                    log_passive_transition(PassiveTransition::Up, cluster_id, &backend_id, address);
+                    log_passive_transition(
+                        PassiveTransition::Up,
+                        cluster_id,
+                        &backend.backend_id,
+                        backend.address,
+                    );
                     publish_passive_outcome(
                         PassiveTransition::Up.into(),
                         Some(cluster_id),
-                        &backend_id,
-                        address,
+                        &backend,
                         None,
                     );
                     continue;
@@ -1532,15 +1558,10 @@ impl BackendMap {
                 // `backend.available = 0` and no probe will ever flip
                 // it back: a backend the reset made routable again
                 // must say so. One that is still unavailable (retry
-                // policy down, retired) keeps its 0, and one that was
-                // never marked DOWN holds no stale value.
-                if !was_healthy && backend.is_available() {
-                    gauge!(
-                        names::backend::AVAILABLE,
-                        1,
-                        Some(cluster_id),
-                        Some(backend.backend_id.as_str())
-                    );
+                // policy down) keeps its 0, and one that was never
+                // marked DOWN holds no stale value.
+                if !was_healthy {
+                    publish_availability(&backend, Some(cluster_id), None);
                 }
             }
         }
@@ -1713,13 +1734,7 @@ impl BackendMap {
                     &borrowed_backend.backend_id,
                     borrowed_backend.address,
                 );
-                publish_passive_outcome(
-                    outcome,
-                    Some(cluster_id),
-                    &borrowed_backend.backend_id,
-                    borrowed_backend.address,
-                    None,
-                );
+                publish_passive_outcome(outcome, Some(cluster_id), &borrowed_backend, None);
             }
             connected.map_err(|backend_error| BackendError::ConnectionFailures {
                 cluster_id: cluster_id.to_owned(),
@@ -2098,13 +2113,7 @@ impl BackendMap {
                     &backend.backend_id,
                     backend.address,
                 );
-                publish_passive_outcome(
-                    transition.into(),
-                    Some(cluster_id),
-                    &backend.backend_id,
-                    backend.address,
-                    None,
-                );
+                publish_passive_outcome(transition.into(), Some(cluster_id), &backend, None);
             }
         }
         debug_assert!(
@@ -4586,6 +4595,85 @@ mod backends_test {
             None,
             backend_available_gauge(cluster_id, "never-down"),
             "a backend never marked DOWN holds no gauge for the reset to refresh"
+        );
+    }
+
+    /// `backend.available` reads `1` only for a backend that takes requests:
+    /// one that its health check and its failed connections both keep out stays
+    /// at `0` until both let it back, whichever does so first.
+    ///
+    /// To SEE THIS RED: publish the health alone, or the retry policy alone, in
+    /// `publish_availability`.
+    #[test]
+    fn backend_available_waits_for_all_that_keeps_a_backend_out() {
+        crate::metrics::METRICS.with(|m| {
+            m.borrow_mut()
+                .set_up_detail(sozu_command::config::MetricDetailLevel::Backend);
+        });
+        let cluster_id = "c-two-reasons";
+        let now = Instant::now();
+        for check_first in [true, false] {
+            let mut backend = unhealthy_backend("b1", 9805);
+            backend.set_passive_detection(PassiveDetection {
+                error_limit: 1,
+                ..Default::default()
+            });
+            let outcome = backend.record_connect_failure(now, &mut StdRng::seed_from_u64(0));
+            assert_eq!(PassiveTransition::Down, outcome.transition);
+            publish_passive_outcome(outcome, Some(cluster_id), &backend, None);
+            assert_eq!(Some(0), backend_available_gauge(cluster_id, "b1"));
+
+            // What lets the backend back, in turn, and what the gauge reads then.
+            for (is_check, available) in [(check_first, 0), (!check_first, 1)] {
+                if is_check {
+                    assert!(backend.health.record_success(1), "one success is enough");
+                    publish_availability(&backend, Some(cluster_id), None);
+                } else {
+                    let transition = backend.record_connect_success(now);
+                    assert_eq!(PassiveTransition::Up, transition);
+                    publish_passive_outcome(transition.into(), Some(cluster_id), &backend, None);
+                }
+                assert_eq!(
+                    Some(available),
+                    backend_available_gauge(cluster_id, "b1"),
+                    "the check passes first: {check_first}, just now: {is_check}"
+                );
+            }
+        }
+    }
+
+    /// A session can hold a backend that left its cluster, and report what
+    /// becomes of its connection. The gauge of its id went with it, or belongs
+    /// to the backend that took the id since: the removed one leaves it alone.
+    ///
+    /// To SEE THIS RED: drop the check of the status in `publish_availability`.
+    #[test]
+    fn a_removed_backend_leaves_the_gauge_of_its_id_alone() {
+        crate::metrics::METRICS.with(|m| {
+            m.borrow_mut()
+                .set_up_detail(sozu_command::config::MetricDetailLevel::Backend);
+        });
+        let cluster_id = "c-removed-backend";
+        let mut map = BackendMap::new();
+        map.add_backend(cluster_id, unhealthy_backend("b1", 9806));
+        let removed = map.backends[cluster_id].backends[0].to_owned();
+        let address = removed.borrow().address;
+        assert!(map.remove_backend(cluster_id, "b1", &address));
+
+        publish_availability(&removed.borrow(), Some(cluster_id), None);
+        assert_eq!(
+            None,
+            backend_available_gauge(cluster_id, "b1"),
+            "no backend has this id any more"
+        );
+
+        let replacement = Backend::new("b1", "127.0.0.1:9807".parse().unwrap(), None, None, None);
+        publish_availability(&replacement, Some(cluster_id), None);
+        publish_availability(&removed.borrow(), Some(cluster_id), None);
+        assert_eq!(
+            Some(1),
+            backend_available_gauge(cluster_id, "b1"),
+            "the gauge says that the replacement is up"
         );
     }
 

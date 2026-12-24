@@ -23,7 +23,7 @@ use sozu_command_lib::{
 };
 use sozu_lib::{
     Token,
-    backends::{Backend, BackendMap, PassiveDetection, PassiveTransition},
+    backends::{Backend, BackendMap, PassiveDetection},
     health_check::HealthChecker,
     metrics::METRICS,
     protected_health_check::ProtectedWorker,
@@ -202,21 +202,19 @@ impl Worker {
         })
     }
 
-    /// Whether the connection to a selected backend was accepted. Returns
-    /// whether the failure marks the backend down.
-    pub fn connected(&mut self, cluster: &str, to: &Choice, accepted: bool, now: Duration) -> bool {
+    /// Whether the connection to a selected backend was accepted.
+    pub fn connected(&mut self, cluster: &str, to: &Choice, accepted: bool, now: Duration) {
         let (backends, now) = (&mut *self.backends.borrow_mut(), self.start + now);
         let list = &backends.backends[cluster];
         let backend = list.find_backend_by_identity(&to.id, &to.address);
         let backend = backend.cloned().expect("a selected backend");
         let mut backend = backend.borrow_mut();
-        let transition = if accepted {
+        if accepted {
             backend.dec_connections();
-            backend.record_connect_success(now)
+            backend.record_connect_success(now);
         } else {
-            backend.release_failed_dial(now, backends.rng()).transition
-        };
-        matches!(transition, PassiveTransition::MarkedDown { .. })
+            backend.release_failed_dial(now, backends.rng());
+        }
     }
 
     /// The backends of `cluster`, in order.

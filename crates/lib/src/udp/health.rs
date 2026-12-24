@@ -54,7 +54,7 @@ use sozu_command::{
     state::ClusterId,
 };
 
-use crate::backends::{Backend, BackendMap};
+use crate::backends::{Backend, BackendMap, publish_availability};
 use crate::metrics::names;
 use crate::transport::{Network, Transport};
 use crate::{Interest, Token};
@@ -621,6 +621,7 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
                     cluster_id
                 );
                 incr!(names::udp::BACKEND_HEALTH);
+                publish_availability(&backend, Some(cluster_id), None);
             }
         } else if backend.health.record_failure(fall) {
             warn!(
@@ -631,6 +632,7 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
                 cluster_id
             );
             incr!(names::udp::BACKEND_HEALTH);
+            publish_availability(&backend, Some(cluster_id), None);
         }
         drop(backend);
         backend_map.record_cluster_availability(cluster_id);

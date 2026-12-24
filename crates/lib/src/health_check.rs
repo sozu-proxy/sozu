@@ -38,7 +38,9 @@ use sozu_command::{
 use crate::metrics::names;
 use crate::{
     Interest, Token,
-    backends::{Backend, BackendMap, PassiveTransition, publish_passive_outcome},
+    backends::{
+        Backend, BackendMap, PassiveTransition, publish_availability, publish_passive_outcome,
+    },
     protected_health_check::ProtectedWorker,
     protocol::mux::{
         hpack::Representation,
@@ -783,12 +785,7 @@ impl<N: Network> HealthChecker<N> {
                     cluster_id
                 );
                 incr!(names::health_check::UP);
-                gauge!(
-                    names::backend::AVAILABLE,
-                    1,
-                    Some(cluster_id),
-                    Some(backend_id)
-                );
+                publish_availability(&backend, Some(cluster_id), None);
                 push_event(Event {
                     kind: EventKind::HealthCheckHealthy as i32,
                     cluster_id: Some(cluster_id.to_owned()),
@@ -818,8 +815,7 @@ impl<N: Network> HealthChecker<N> {
                 publish_passive_outcome(
                     PassiveTransition::Up.into(),
                     Some(cluster_id),
-                    backend_id,
-                    address,
+                    &backend,
                     None,
                 );
             }
@@ -864,12 +860,7 @@ impl<N: Network> HealthChecker<N> {
                     cluster_id
                 );
                 incr!(names::health_check::DOWN);
-                gauge!(
-                    names::backend::AVAILABLE,
-                    0,
-                    Some(cluster_id),
-                    Some(backend_id)
-                );
+                publish_availability(&backend, Some(cluster_id), None);
                 push_event(Event {
                     kind: EventKind::HealthCheckUnhealthy as i32,
                     cluster_id: Some(cluster_id.to_owned()),

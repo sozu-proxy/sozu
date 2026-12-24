@@ -1228,8 +1228,7 @@ impl<N: Network> TcpSession<N> {
             publish_passive_outcome(
                 outcome,
                 self.cluster_id.as_deref(),
-                &backend.backend_id,
-                backend.address,
+                backend,
                 Some(self.cluster_metrics_incarnation),
             );
         }

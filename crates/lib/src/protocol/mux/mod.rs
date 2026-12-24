@@ -827,13 +827,7 @@ impl BackendRegistry {
                 what
             ),
         }
-        publish_passive_outcome(
-            outcome,
-            cluster_id,
-            &backend.backend_id,
-            backend.address,
-            None,
-        );
+        publish_passive_outcome(outcome, cluster_id, backend, None);
     }
 }
 
@@ -3853,7 +3847,6 @@ impl<
                                 );
                                 let transition =
                                     backend_borrow.record_connect_success(self.context.now);
-                                drop(backend_borrow);
                                 if let Some((_, what)) = transition.describe() {
                                     info!(
                                         "{} backend server {} at {} {}",
@@ -3865,11 +3858,11 @@ impl<
                                     publish_passive_outcome(
                                         transition.into(),
                                         Some(cluster_id),
-                                        &backend.backend_id,
-                                        backend.address,
+                                        &backend_borrow,
                                         Some(backend.metric_incarnation()),
                                     );
                                 }
+                                drop(backend_borrow);
 
                                 // These streams linked while the connection
                                 // was still `Connecting`, so
@@ -4015,8 +4008,7 @@ impl<
                                 publish_passive_outcome(
                                     outcome,
                                     Some(cluster_id),
-                                    &backend.backend_id,
-                                    backend.address,
+                                    &handle.borrow(),
                                     Some(backend.metric_incarnation()),
                                 );
                                 // Every stream this dial carried failed to
