@@ -55,3 +55,8 @@ tests = ["health_check_header_cli_e2e::*"]
 [[behaviour]]
 name = "The main process accepts the arguments an older or newer one starts it with"
 tests = ["sozu::cli::tests::main_upgrade_accepts_*"]
+
+[[behaviour]]
+name = "`sozu cluster list` shows under each worker what it has, and marks a cluster that one of them lacks"
+tests = []
+gap = "The initial state left the cell out when a worker had nothing, so the next ones moved to the left, and it compared only the workers that had the cluster. `a_worker_without_a_cluster_keeps_its_column_and_marks_the_row` and `a_frontend_is_marked_under_the_workers_that_have_it` came with the fix."

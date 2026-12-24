@@ -30,7 +30,7 @@ use crate::{
         Event, Host, LAUNCH_PACE, LONGEST_PAUSE, LOOK_PACE, Machine, Sleep, Stage, TICK,
         is_inheritable,
     },
-    objects::{active_listeners, assert_same, clusters, hashes, label, object, whole},
+    objects::{active_listeners, assert_same, clusters, hashes, label, object, rules, whole},
     worker::{Exit, read_all},
 };
 
@@ -90,6 +90,10 @@ pub struct Stop {
     /// What the workers were told, in [`History::orders`]. The last order decides, and
     /// what went wrong with the ones before counts too.
     orders: Vec<usize>,
+    /// The workers that the main process had killed, and that it counts as failures: it
+    /// sent them the stop before it read that they had ended, or knew that they had when a
+    /// hard stop took over from this one, which was soft.
+    lost: BTreeSet<WorkerId>,
     /// The main process stayed, because a worker may still be there.
     pub is_given_up: bool,
 }
@@ -129,6 +133,9 @@ pub struct World {
     /// The orders of its own that the main process sent to its workers since then.
     upkeep: BTreeSet<String>,
     pub stop: Option<Stop>,
+    /// The workers that the main process had killed before it woke up, and whose end comes
+    /// behind what it reads now.
+    dying: BTreeSet<WorkerId>,
     /// Until when the main process launches no worker by itself.
     pause: Option<Duration>,
     /// How many pauses in a row are due to workers that could not start.
@@ -189,6 +196,7 @@ impl World {
             tasks: BTreeMap::new(),
             next_task: 0,
             stop: None,
+            dying: BTreeSet::new(),
             pause: None,
             false_starts: 0,
             were_there: BTreeSet::new(),
@@ -289,8 +297,10 @@ impl World {
         self.has_moved |= self.history.conclude(began, &self.machine);
         let successor = (flow == ControlFlow::Break(true)).then(|| self.replace_main());
         for fd in self.machine.handed_over.take() {
-            assert!(
-                !is_inheritable(fd),
+            // It is closed when its client has left since.
+            assert_ne!(
+                is_inheritable(fd),
+                Some(true),
                 "the next worker inherits descriptor {fd}"
             );
         }
@@ -389,8 +399,13 @@ impl World {
         }
         let woke_at = self.machine.woke_at.get();
         let mut now = woke_at.expect("the main process waited");
+        self.dying = self.killed_before(&reported, now);
         for token in reported {
-            if token == Token(0) || self.hub.workers.contains_key(&token) {
+            if let Some(session) = self.hub.workers.get(&token) {
+                self.dying.remove(&session.id);
+                continue;
+            }
+            if token == Token(0) {
                 continue;
             }
             if token == SIGTERM {
@@ -407,6 +422,16 @@ impl World {
             });
             self.main_reads_client(client, successor == Some(token), &mut now);
         }
+    }
+
+    /// The workers among `reported` that the main process had already killed at the time
+    /// `now`: this is the end of their link.
+    fn killed_before(&self, reported: &[Token], now: Duration) -> BTreeSet<WorkerId> {
+        let workers = self.machine.workers.borrow();
+        let sessions = reported.iter().map(|token| self.hub.workers.get(token));
+        let ids = sessions.flatten().map(|session| session.id);
+        ids.filter(|id| workers[&self.machine.number(*id)].was_killed_before(now))
+            .collect()
     }
 
     /// The main process reads the request of a client, which `is_replaced` says
@@ -517,13 +542,17 @@ impl World {
                 self.stop = Some(stop);
                 return;
             }
-            Some(stop) => {
+            Some(mut stop) => {
                 self.history.give_up(*stop.orders.last().expect("an order"));
+                let workers = self.machine.workers.borrow();
+                let gone = workers.values().filter(|w| w.is_killed && w.is_reaped);
+                stop.lost.extend(gone.map(|worker| worker.id));
                 stop
             }
             None => Stop {
                 is_hard,
                 orders: Vec::new(),
+                lost: BTreeSet::new(),
                 is_given_up: false,
             },
         };
@@ -534,6 +563,7 @@ impl World {
         };
         let order = self.push(Kind::Stop { is_hard }, vec![request.into()], now);
         stop.is_hard = is_hard;
+        stop.lost.extend(&self.dying);
         stop.orders.push(order);
         self.stop = Some(stop);
         // It interrupts the replacements of workers.
@@ -764,6 +794,11 @@ impl World {
         }
         let expected = &self.history.state;
         assert_same("the saved state", expected, &saved, &BTreeSet::new());
+        assert_eq!(
+            rules(&saved),
+            rules(expected),
+            "the order of the saved rules"
+        );
     }
 
     /// The main process stays although it was told to stop, if a worker has not ended
@@ -780,6 +815,21 @@ impl World {
             let worker = &workers[&self.machine.number(session.id)];
             session.run_state == RunState::Stopped && worker.exit != Exit::Done
         })
+    }
+
+    /// Whether the main process may cut its link with a worker that still runs: when the
+    /// time of a hard stop is over, and the worker `number` did not answer.
+    fn may_cut(&self, number: u32) -> bool {
+        let Some(stop) = self.stop.as_ref().filter(|stop| stop.is_hard) else {
+            return false;
+        };
+        let order = &self.history.orders[*stop.orders.last().expect("an order")];
+        let told = &self.history.entries[order.entries.clone()];
+        order.tally.is_some_and(|tally| !tally.is_complete)
+            && told.iter().any(|entry| {
+                let reception = entry.asked.get(&number);
+                reception.is_some_and(|reception| reception.heard().is_none())
+            })
     }
 
     /// The main process stays, and says so to those who asked it to stop.
@@ -844,7 +894,7 @@ impl World {
     /// What a client is told of the stop that is over.
     fn end_of_stop(&self, message: &str) -> ResponseStatus {
         let stop = self.stop.as_ref().expect("a stop");
-        let has_killed = !self.killed(message).is_empty();
+        let killed = self.killed(message);
         let tallies: Vec<_> = stop
             .orders
             .iter()
@@ -854,8 +904,10 @@ impl World {
                     .expect("a stop that is over")
             })
             .collect();
-        // The sessions of a worker that had to be killed did not finish.
-        let is_success = (stop.is_hard || !has_killed)
+        // The sessions of a worker that had to be killed did not finish. That is the
+        // failure of a soft stop, and of a hard one only if it counts that worker as lost.
+        let is_lost = |worker: &WorkerId| !stop.is_hard || stop.lost.contains(worker);
+        let is_success = !killed.iter().any(is_lost)
             && tallies.iter().all(|tally| tally.errors == 0)
             && tallies.last().is_some_and(|tally| tally.is_complete);
         if !is_success {
@@ -963,7 +1015,8 @@ impl World {
     fn collect(&mut self) {
         let mut replaced = Vec::new();
         for (number, worker) in self.machine.workers.borrow_mut().iter_mut() {
-            for order in worker.read().0 {
+            let (orders, is_cut) = worker.read();
+            for order in orders {
                 let request = order.content.request_type.expect("an order");
                 let (id, task, index) = parts_of(&order.id);
                 assert_eq!(id, worker.id, "worker {} gets {}", worker.id, order.id);
@@ -990,6 +1043,10 @@ impl World {
                     }
                     Task::Upkeep => {}
                 }
+            }
+            if is_cut && self.may_cut(*number) {
+                // What it had not been sent yet is lost.
+                worker.due.clear();
             }
         }
         for worker in replaced {
@@ -1146,6 +1203,7 @@ impl World {
         if std::mem::take(&mut self.has_moved) {
             let (expected, actual) = (&self.history.state, &self.hub.state);
             assert_same("the main process", expected, actual, &BTreeSet::new());
+            assert_eq!(rules(actual), rules(expected), "the order of the rules");
         }
         assert_ne!(self.hub.run_state, ServerState::Stopping, "it stops");
         for (id, client) in &self.clients {

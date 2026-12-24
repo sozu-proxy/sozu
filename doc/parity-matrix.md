@@ -21,7 +21,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [Protected health-check headers](#protected-health-check-headers) | 9 | 180 | 3 |  |  |
 | [Main process](#main-process) | 30 | 232 | 32 |  | 10 |
 | [Hot upgrade](#hot-upgrade) | 10 | 106 | 40 |  | 3 |
-| [Command line](#command-line) | 9 | 49 | 13 |  |  |
+| [Command line](#command-line) | 10 | 49 | 13 |  | 1 |
 | [`sozu top`](#sozu-top) | 9 | 52 | 2 |  |  |
 | [`sozu-client`](#sozu-client) | 11 | 16 |  |  | 6 |
 | [Connectors](#connectors) | 8 | 45 |  |  | 1 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 53 | 45 | 75 |  | 15 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1324 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1325 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -140,7 +140,7 @@ What travels on the command socket and between the main process and its workers.
 | A cluster that lost its last backend or frontend hashes like one that never had any<br><sub>**Gap:** The initial state kept an empty list, and `sozu cluster list` then marked the cluster as desynchronized once a worker had been replaced. `a_cluster_that_lost_its_objects_is_one_that_never_had_any` came with the fix, and the simulation `main_process_simulation` after it.</sub> |  |  |  |  |
 | The hash of a cluster covers its UDP frontends too<br><sub>**Gap:** The initial state left them out, so `sozu cluster list` did not show that a worker had other ones. `the_hash_of_a_cluster_covers_its_udp_frontends` came with the fix, and the simulation `main_process_simulation` compares the hashes since.</sub> |  |  |  |  |
 | Rules are replayed in the order they were added, regex host names included<br><sub>`sozu_command_lib::state::tests::*regex*`</sub><br><sub>`sozu_command_lib::state::tests::*_replayed_*order*`</sub><br><sub>`sozu_command_lib::state::tests::a_removal_leaves_no_arrival_number_behind`</sub><br><sub>`sozu_command_lib::state::tests::a_state_without_its_counter_*`</sub><br><sub>`sozu_command_lib::state::tests::between_hostnames_*`</sub><br><sub>`sozu_command_lib::state::tests::removing_a_cluster_forgets_*`</sub><br><sub>`sozu_command_lib::state::tests::the_arrival_numbers_*`</sub><br><sub>`sozu_e2e::tests::state_replay_*`</sub> | 19 | 6 |  |  |
-| A frontend whose removal every worker refuses, or none answers, keeps its place among the rules<br><sub>**Gap:** The initial state put it back behind the others, as its documentation said under `Still open`. `a_frontend_whose_removal_is_taken_back_keeps_its_place` came with the fix, and the simulation `router_walk` covers it since.</sub> |  |  |  |  |
+| A frontend whose removal every worker refuses, or none answers, keeps its place among the rules<br><sub>**Gap:** The initial state put it back behind the others, as its documentation said under `Still open`. `a_frontend_whose_removal_is_taken_back_keeps_its_place` came with the fix, and the simulations `router_walk` and `main_process_simulation` cover it since.</sub> |  |  |  |  |
 | For a replay as for the router, all the spellings of an internationalized host name are one host name<br><sub>**Gap:** The initial state replayed each spelling apart, as its documentation said. `the_spellings_of_one_hostname_*` came with the fix, and the simulation `router_walk` after it.</sub> |  |  |  |  |
 | The diff between two states is the smallest set of orders that leads from one to the other<br><sub>`sozu_command_lib::state::tests::diff*`</sub><br><sub>`sozu_command_lib::state::tests::listener_diff*`</sub><br><sub>`sozu_command_lib::state::tests::header_predicates_are_part_*`</sub><br><sub>`sozu_command_lib::state::tests::reload_adding_an_interface_*`</sub><br><sub>`sozu_command_lib::state::tests::a_reload_refreshes_*`</sub><br><sub>`sozu_command_lib::state::tests::rollback_keys_*`</sub><br><sub>`sozu_command_lib::state::tests::activation_rollback_*`</sub> | 19 |  |  |  |
 | Certificates keep their order, expiration and names through replacement, diff and replay<br><sub>`sozu_command_lib::state::tests::*certificate*`</sub><br><sub>`sozu_command_lib::state::tests::*legacy*metadata*`</sub><br><sub>`sozu_command_lib::state::tests::replacing_with_an_existing_*`</sub> | 19 |  |  |  |
@@ -235,6 +235,7 @@ The arguments of `sozu`, and the requests they build. Every argument is also fol
 | `--timeout` bounds the wait for an answer, and zero disables it<br><sub>`sozu::ctl::tests::*timeout*`</sub> | 2 |  |  |  |
 | A header value file is opened only after every worker confirmed the feature, and never printed<br><sub>`health_check_header_cli_e2e::*`</sub> |  | 12 |  |  |
 | The main process accepts the arguments an older or newer one starts it with<br><sub>`sozu::cli::tests::main_upgrade_accepts_*`</sub> | 1 |  |  |  |
+| `sozu cluster list` shows under each worker what it has, and marks a cluster that one of them lacks<br><sub>**Gap:** The initial state left the cell out when a worker had nothing, so the next ones moved to the left, and it compared only the workers that had the cluster. `a_worker_without_a_cluster_keeps_its_column_and_marks_the_row` and `a_frontend_is_marked_under_the_workers_that_have_it` came with the fix.</sub> |  |  |  |  |
 
 ## `sozu top`
 

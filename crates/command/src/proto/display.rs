@@ -1,10 +1,10 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::{self, Display, Formatter},
     net::SocketAddr,
 };
 
-use prettytable::{Row, Table, cell, row};
+use prettytable::{Cell, Row, Table, cell, row};
 use time::format_description;
 use x509_parser::time::ASN1Time;
 
@@ -645,15 +645,7 @@ fn cluster_http_frontends_table(
         row.push(cell!(key.hostname));
         row.push(cell!(key.path));
         row.push(cell!(key.header_predicates.len()));
-
-        for val in values.iter() {
-            if worker_responses.map.contains_key(val) {
-                row.push(cell!("X"));
-            } else {
-                row.push(cell!(""));
-            }
-        }
-
+        row.extend(holder_cells(worker_responses, values));
         table.add_row(Row::new(row));
     }
     table
@@ -880,8 +872,6 @@ fn print_cluster_infos(worker_responses: &WorkerResponses) -> Result<(), Display
         &worker_responses.map,
     );
 
-    let worker_ids: HashSet<&String> = worker_responses.map.keys().collect();
-
     let mut cluster_infos = BTreeMap::new();
     let mut http_frontends = BTreeMap::new();
     let mut https_frontends = BTreeMap::new();
@@ -977,14 +967,10 @@ fn print_cluster_infos(worker_responses: &WorkerResponses) -> Result<(), Display
             ),
         ];
 
-        for worker in workers_the_cluster_is_present_on {
-            if worker_ids.contains(worker) {
-                row.push(cell!("X"));
-            } else {
-                row.push(cell!(""));
-            }
-        }
-
+        row.extend(holder_cells(
+            worker_responses,
+            workers_the_cluster_is_present_on,
+        ));
         cluster_table.add_row(Row::new(row));
     }
 
@@ -1002,15 +988,7 @@ fn print_cluster_infos(worker_responses: &WorkerResponses) -> Result<(), Display
 
     for (key, values) in tcp_frontends.iter() {
         let mut row = vec![cell!(key.cluster_id), cell!(format!("{}", key.address))];
-
-        for val in values.iter() {
-            if worker_ids.contains(val) {
-                row.push(cell!(String::from("X")));
-            } else {
-                row.push(cell!(String::from("")));
-            }
-        }
-
+        row.extend(holder_cells(worker_responses, values));
         tcp_frontend_table.add_row(Row::new(row));
     }
 
@@ -1020,15 +998,7 @@ fn print_cluster_infos(worker_responses: &WorkerResponses) -> Result<(), Display
 
     for (key, values) in udp_frontends.iter() {
         let mut row = vec![cell!(key.cluster_id), cell!(format!("{}", key.address))];
-
-        for val in values.iter() {
-            if worker_ids.contains(val) {
-                row.push(cell!(String::from("X")));
-            } else {
-                row.push(cell!(String::from("")));
-            }
-        }
-
+        row.extend(holder_cells(worker_responses, values));
         udp_frontend_table.add_row(Row::new(row));
     }
 
@@ -1047,15 +1017,7 @@ fn print_cluster_infos(worker_responses: &WorkerResponses) -> Result<(), Display
             ),
             cell!(backend_cap_label(key.max_connections)),
         ];
-
-        for val in values {
-            if worker_ids.contains(&val) {
-                row.push(cell!("X"));
-            } else {
-                row.push(cell!(""));
-            }
-        }
-
+        row.extend(holder_cells(worker_responses, values));
         backend_table.add_row(Row::new(row));
     }
 
@@ -1066,46 +1028,42 @@ fn print_cluster_infos(worker_responses: &WorkerResponses) -> Result<(), Display
 
 /// display all clusters in a simplified table showing their hashes
 fn print_cluster_hashes(worker_responses: &WorkerResponses) -> Result<(), DisplayError> {
-    let mut clusters_table = Table::new();
-    clusters_table.set_format(*prettytable::format::consts::FORMAT_BOX_CHARS);
+    cluster_hashes_table(worker_responses).printstd();
+    Ok(())
+}
+
+/// The hash of each cluster on each worker, and an `X` at the end of the row when they are
+/// not all the same. The cell of a worker that does not have the cluster is empty.
+fn cluster_hashes_table(worker_responses: &WorkerResponses) -> Table {
+    let mut table = Table::new();
+    table.set_format(*prettytable::format::consts::FORMAT_BOX_CHARS);
     let mut header = vec![cell!("cluster id")];
-    for worker_id in worker_responses.map.keys() {
-        header.push(cell!(format!("worker {}", worker_id)));
+    let mut on_workers = Vec::new();
+    for (worker_id, response) in &worker_responses.map {
+        header.push(cell!(format!("worker {worker_id}")));
+        on_workers.push(match &response.content_type {
+            Some(ContentType::ClusterHashes(hashes)) => Some(&hashes.map),
+            _ => None,
+        });
     }
     header.push(cell!("desynchronized"));
-    clusters_table.add_row(Row::new(header));
+    table.add_row(Row::new(header));
 
-    let mut cluster_hashes = HashMap::new();
-
-    for response_content in worker_responses.map.values() {
-        if let Some(ContentType::ClusterHashes(hashes)) = &response_content.content_type {
-            for (cluster_id, hash) in hashes.map.iter() {
-                cluster_hashes
-                    .entry(cluster_id)
-                    .or_insert(Vec::new())
-                    .push(hash);
-            }
-        }
-    }
-
-    for (cluster_id, hashes) in cluster_hashes.iter() {
+    let clusters = on_workers.iter().flatten().flat_map(|hashes| hashes.keys());
+    for cluster_id in clusters.collect::<BTreeSet<_>>() {
+        let hashes = on_workers
+            .iter()
+            .map(|hashes| hashes.as_ref()?.get(cluster_id));
         let mut row = vec![cell!(cluster_id)];
-        for val in hashes.iter() {
-            row.push(cell!(format!("{val}")));
-        }
-
-        let hs: HashSet<&u64> = hashes.iter().cloned().collect();
-        if hs.len() > 1 {
-            row.push(cell!("X"));
-        } else {
-            row.push(cell!(""));
-        }
-
-        clusters_table.add_row(Row::new(row));
+        row.extend(hashes.clone().map(|hash| match hash {
+            Some(hash) => cell!(hash),
+            None => cell!(""),
+        }));
+        let is_desynchronized = hashes.collect::<HashSet<_>>().len() > 1;
+        row.push(cell!(if is_desynchronized { "X" } else { "" }));
+        table.add_row(Row::new(row));
     }
-
-    clusters_table.printstd();
-    Ok(())
+    table
 }
 
 fn print_responses_by_worker(
@@ -1411,6 +1369,15 @@ fn create_cluster_table(headers: Vec<&str>, data: &BTreeMap<String, ResponseCont
     }
     table.add_row(Row::new(row_header));
     table
+}
+
+/// The cells of a row under the workers of [`create_cluster_table`]: an `X` for each one
+/// among `holders`.
+fn holder_cells(worker_responses: &WorkerResponses, holders: &[String]) -> Vec<Cell> {
+    let workers = worker_responses.map.keys();
+    workers
+        .map(|worker_id| cell!(if holders.contains(worker_id) { "X" } else { "" }))
+        .collect()
 }
 
 impl Display for SocketAddress {
@@ -1814,13 +1781,19 @@ impl Display for Event {
 mod tests {
     use std::collections::BTreeMap;
 
+    use prettytable::Table;
+
     use crate::proto::command::{
-        ClientAuthMode, ClusterMetrics, FilteredMetrics, HeaderMatchKind, HeaderPredicate,
-        HttpsListenerConfig, PathRule, RequestHttpFrontend, ResponseContent, SocketAddress,
-        WorkerMetrics, WorkerResponses, filtered_metrics::Inner,
+        ClientAuthMode, ClusterHashes, ClusterMetrics, FilteredMetrics, HeaderMatchKind,
+        HeaderPredicate, HttpsListenerConfig, PathRule, RequestHttpFrontend, ResponseContent,
+        SocketAddress, WorkerMetrics, WorkerResponses, filtered_metrics::Inner,
+        response_content::ContentType,
     };
 
-    use super::{cluster_http_frontends_table, http_frontends_table, worker_has_metrics};
+    use super::{
+        cluster_hashes_table, cluster_http_frontends_table, http_frontends_table,
+        worker_has_metrics,
+    };
 
     const CA_PEM_SENTINEL: &str = "CLIENT_CA_PEM_BODY_SENTINEL";
     const CRL_PEM_SENTINEL: &str = "CLIENT_CRL_PEM_BODY_SENTINEL";
@@ -2052,5 +2025,67 @@ mod tests {
             assert!(!rendered.contains(VALUE_SENTINEL), "{rendered}");
             assert!(!rendered.to_lowercase().contains("x-other"), "{rendered}");
         }
+    }
+
+    /// The cells of each row of `table`, without its header.
+    fn cells(table: &Table) -> Vec<Vec<String>> {
+        let rows = table.row_iter().skip(1);
+        rows.map(|row| row.iter().map(|cell| cell.get_content()).collect())
+            .collect()
+    }
+
+    /// A hash is under the worker that gave it, and a cluster that one of them lacks is
+    /// marked like one that differs.
+    ///
+    /// To SEE THIS RED: in `cluster_hashes_table`, leave out the cells without a hash. The
+    /// hash of the main process then goes under worker 1.
+    #[test]
+    fn a_worker_without_a_cluster_keeps_its_column_and_marks_the_row() {
+        let hashes = |hashes: &[(&str, u64)]| {
+            let map = hashes.iter().map(|(id, hash)| ((*id).to_owned(), *hash));
+            let hashes = ClusterHashes { map: map.collect() };
+            ResponseContent::from(ContentType::ClusterHashes(hashes))
+        };
+        let mut worker_responses = WorkerResponses::default();
+        for (worker_id, content) in [
+            ("0", hashes(&[("same", 1), ("other", 2), ("lacking", 3)])),
+            ("1", hashes(&[("same", 1), ("other", 4)])),
+            ("main", hashes(&[("same", 1), ("other", 2), ("lacking", 3)])),
+        ] {
+            worker_responses.map.insert(worker_id.to_owned(), content);
+        }
+        assert_eq!(
+            cells(&cluster_hashes_table(&worker_responses)),
+            [
+                ["lacking", "3", "", "3", "X"],
+                ["other", "2", "4", "2", "X"],
+                ["same", "1", "1", "1", ""],
+            ]
+        );
+    }
+
+    /// The mark of a worker is under this worker, also when the ones before it do not have
+    /// the frontend.
+    #[test]
+    fn a_frontend_is_marked_under_the_workers_that_have_it() {
+        let front = |hostname: &str| RequestHttpFrontend {
+            hostname: hostname.to_owned(),
+            ..Default::default()
+        };
+        let mut worker_responses = WorkerResponses::default();
+        for worker_id in ["0", "1", "main"] {
+            let content = ResponseContent::default();
+            worker_responses.map.insert(worker_id.to_owned(), content);
+        }
+        let (last, first) = (front("a.test"), front("b.test"));
+        let frontends = BTreeMap::from([
+            (&last, vec!["main".to_owned()]),
+            (&first, vec!["0".to_owned()]),
+        ]);
+        let marks: Vec<_> = cells(&cluster_http_frontends_table(&frontends, &worker_responses))
+            .into_iter()
+            .map(|row| row[4..].to_vec())
+            .collect();
+        assert_eq!(marks, [["", "", "X"], ["X", "", ""]]);
     }
 }

@@ -496,7 +496,11 @@ impl Host {
         )
         .expect("the new main process restores what the old one sent");
         for fd in numbers {
-            assert!(!is_inheritable(fd), "its first worker inherits {fd}");
+            assert_eq!(
+                is_inheritable(fd),
+                Some(false),
+                "the new main process keeps {fd} to itself"
+            );
         }
         new_main
     }
@@ -530,12 +534,11 @@ fn number(fd: &Value) -> RawFd {
     fd.expect("a descriptor")
 }
 
-/// Whether a process that this one executes gets `fd`.
-pub fn is_inheritable(fd: RawFd) -> bool {
+/// Whether a process that this one executes gets `fd`, if it is open.
+pub fn is_inheritable(fd: RawFd) -> Option<bool> {
     // SAFETY: `F_GETFD` only reads the flags of a descriptor, open or not.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    assert!(flags >= 0, "descriptor {fd} is not open");
-    flags & libc::FD_CLOEXEC == 0
+    (flags >= 0).then_some(flags & libc::FD_CLOEXEC == 0)
 }
 
 /// What a new process gets of the descriptor `fd` of its parent, and that its own
@@ -793,7 +796,7 @@ impl System for Host {
             .map(|fd| number(fd))
             .collect();
         for fd in &numbers {
-            assert!(is_inheritable(*fd), "the new process does not get {fd}");
+            assert_eq!(is_inheritable(*fd), Some(true), "the new process gets {fd}");
         }
         machine.handed_over.replace(numbers.to_owned());
         if machine.mishap.get() == Some(Mishap::NotLaunched) {

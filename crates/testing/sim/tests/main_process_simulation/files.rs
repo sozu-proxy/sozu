@@ -12,7 +12,7 @@ use sozu_command_lib::{
     proto::command::{
         ActivateListener, AddBackend, Cluster, DeactivateListener, HttpListenerConfig,
         ListenerType, PathRule, RemoveBackend, RemoveListener, Request, RequestHttpFrontend,
-        RequestTcpFrontend, RequestUdpFrontend, SocketAddress, TcpListenerConfig,
+        RequestTcpFrontend, RequestUdpFrontend, RulePosition, SocketAddress, TcpListenerConfig,
         UdpListenerConfig, UpdateHttpListenerConfig, UpdateTcpListenerConfig,
         UpdateUdpListenerConfig, WorkerRequest, request::RequestType,
     },
@@ -84,7 +84,7 @@ pub fn write_configuration(machine: &Machine, name: &str, rng: &mut Rng, may_be_
         let (protocol, route) = match kind {
             ListenerType::Http => {
                 let hostname = rng.pick(&HOSTNAMES).expect("not empty");
-                let path = r#"path = "/", path_type = "PREFIX""#;
+                let path = r#"path = "/", path_type = "PREFIX", position = "PRE""#;
                 ("http", format!(", hostname = {hostname:?}, {path}"))
             }
             _ => ("tcp", String::new()),
@@ -151,6 +151,8 @@ pub fn draw_change(rng: &mut Rng) -> RequestType {
         address: address(1).into(),
         hostname: (*rng.pick(&HOSTNAMES).expect("not empty")).to_owned(),
         path: PathRule::prefix("/".to_owned()),
+        // The order of the frontends matters: the first `PRE` rule that matches answers.
+        position: RulePosition::Pre.into(),
         ..Default::default()
     };
     let tcp_front = RequestTcpFrontend {
