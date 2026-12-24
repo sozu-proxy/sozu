@@ -345,8 +345,8 @@ Structured prefixes via per-protocol `log_context!` / `log_module_context!` /
   when there is none: `log_socket_module_prefix` (`crates/lib/src/socket.rs`), which
   every plaintext frontend and every backend socket reaches through
   `SessionTcpStream`, always did; `log_socket_context!` (`crates/lib/src/socket.rs`),
-  whose only caller is `impl SocketHandler for FrontRustls` and therefore
-  every TLS frontend, now does too. So the two consequences described
+  whose only callers are the logs of a `FrontRustls` over a socket and
+  therefore every TLS frontend, now does too. So the two consequences described
   above for `MUX-H2` hold for `SOCKET` as well, and on a PROXY-protocol
   TLS frontend the `SOCKET` and `MUX-H2` lines of one connection name the
   same host. They did not before: `SOCKET` named the load balancer while
