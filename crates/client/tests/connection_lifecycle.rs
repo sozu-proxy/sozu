@@ -497,6 +497,46 @@ fn test_a_connection_in_error_does_not_return_to_the_pool() {
     server.join().expect("server must exit cleanly");
 }
 
+/// A reset says that Sōzu closed before it had read the whole request, and it answers
+/// none before that. So a message that comes with the reset answers something else.
+#[test]
+fn test_a_message_that_comes_with_a_reset_is_not_the_answer() {
+    let (received_tx, received_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let (closed_tx, closed_rx) = mpsc::channel();
+    let (_directory, path, server) = sozu(move |listener| {
+        let mut stream = accept(&listener);
+        receive_one_byte(&mut stream);
+        received_tx.send(()).expect("test must see the request");
+        go_rx.recv_timeout(PATIENCE).expect("test must let go");
+        stream
+            .write_all(&frame(&ok("not an answer")))
+            .expect("message must be sent");
+        drop(stream);
+        closed_tx.send(()).expect("test must wait for the close");
+    });
+
+    let error = runtime().block_on(async {
+        let client = Client::try_new(properties(&path))
+            .await
+            .expect("client must be created");
+        let request = tokio::spawn(async move { client.send(status()).await });
+        seen(received_rx).await;
+        stop_the_client_until(go_tx, closed_rx);
+        request
+            .await
+            .expect("request task must finish")
+            .expect_err("Sōzu has not read the request")
+    });
+    server.join().expect("server must exit cleanly");
+
+    assert!(
+        matches!(&error, Error::Receive(ChannelError::Read(error))
+            if error.kind() == ErrorKind::ConnectionReset),
+        "got {error:?}"
+    );
+}
+
 /// How many times the runtime polls the call that sends `request`, until it ends at
 /// its deadline. Sōzu does `serve` with the connection, then nothing more.
 fn polls_before_the_deadline(

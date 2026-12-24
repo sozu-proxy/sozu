@@ -137,6 +137,7 @@ impl<T: Transport> Connection<T> {
 
             match read {
                 Ok(_) => {}
+                // Sōzu may answer, then close: the answer is in the buffer.
                 Err(ChannelError::NoByteToRead) => {
                     return match self.io.channel_mut().read_message() {
                         Ok(response) => Ok(response),
@@ -144,6 +145,9 @@ impl<T: Transport> Connection<T> {
                         Err(error) => Err(error),
                     };
                 }
+                // A reset says that Sōzu closed before it had read the whole request,
+                // and it answers none before that. So a message in the buffer is not
+                // the answer.
                 Err(error) => return Err(error),
             }
         }
