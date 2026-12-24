@@ -278,53 +278,66 @@ impl DerefMut for LoggerBuffer {
 }
 
 impl LoggerBuffer {
-    fn fmt<F: FnOnce(&[u8]) -> Result<usize, IoError>>(
+    /// Hold the record that `args` format, in place of the previous one.
+    fn fill(&mut self, args: Arguments) -> Result<(), IoError> {
+        self.clear();
+        self.write_fmt(args)
+    }
+
+    /// Format a record, keep it on one line, and hand it whole to `flush`.
+    fn fmt<T, F: FnOnce(&[u8]) -> Result<T, IoError>>(
         &mut self,
         args: Arguments,
         flush: F,
     ) -> Result<(), IoError> {
-        self.clear();
-        self.write_fmt(args)?;
+        self.fill(args)?;
+        self.keep_one_line();
         flush(self.as_slice())?;
         Ok(())
     }
+
+    /// Write out what would cut the record in two, all but the line break that
+    /// ends it.
+    ///
+    /// A record quotes what others chose: a cluster id, a path, the answer of
+    /// a worker. With a line break in it, the rest of the value would begin a
+    /// line that nothing tells from one Sōzu wrote. A NUL ends a line for
+    /// journald, and a carriage return has a terminal write over the line.
+    fn keep_one_line(&mut self) {
+        let end = self.len() - usize::from(self.ends_with(b"\n"));
+        let Some(first) = memchr::memchr3(b'\n', b'\r', 0, &self[..end]) else {
+            return;
+        };
+        let tail = self.split_off(first);
+        let (message, line_end) = tail.split_at(end - first);
+        for &byte in message {
+            match byte {
+                b'\n' => self.extend_from_slice(b"\\n"),
+                b'\r' => self.extend_from_slice(b"\\r"),
+                0 => self.extend_from_slice(b"\\0"),
+                _ => self.push(byte),
+            }
+        }
+        self.extend_from_slice(line_end);
+        debug_assert!(
+            memchr::memchr3_iter(b'\n', b'\r', 0, self).all(|index| index + 1 == self.len()),
+            "a record is one line"
+        );
+        debug_assert_eq!(
+            self.len(),
+            first + tail.len() + memchr::memchr3_iter(b'\n', b'\r', 0, message).count(),
+            "each of the three bytes takes two, and nothing else changes"
+        );
+    }
 }
 
+/// Write one record on one line, whatever it quotes.
 fn log_arguments(
     args: Arguments,
     backend: &mut LoggerBackend,
     buffer: &mut LoggerBuffer,
 ) -> Result<(), IoError> {
-    match backend {
-        LoggerBackend::Stdout(stdout) => {
-            let _ = buffer.fmt(args, |bytes| {
-                write_stdout_record(stdout, bytes).map(|()| bytes.len())
-            });
-            Ok(())
-        }
-        // `Tcp` is the one backend with NO buffering of its own, so
-        // `write_fmt` sent every fragment of the formatter as its own syscall:
-        // measured on a loopback sink, one 360-byte access-log line cost 81.7
-        // `send(2)` calls, 822 of the 1634 in a 20-request run being a single
-        // byte. Formatting into the reused buffer first makes it one call, and
-        // allocates nothing per record.
-        //
-        // Unlike the datagram arms below, a stream may accept FEWER bytes than
-        // offered, so the record needs `write_all`: discarding the count here
-        // would silently truncate a log line.
-        LoggerBackend::Tcp(socket) => {
-            buffer.fmt(args, |bytes| socket.write_all(bytes).map(|()| bytes.len()))
-        }
-        // `File` is a `MultiLineWriter`: it gathers the fragments itself, and
-        // the lines with them.
-        LoggerBackend::File(file) => file.write_fmt(args),
-        // Datagram sinks must hand the kernel one contiguous record: there is no
-        // incremental `write_str` that yields a single datagram. This is why the
-        // buffer exists at all -- it replaced the per-record `String` these two
-        // arms used to allocate.
-        LoggerBackend::Unix(socket) => buffer.fmt(args, |bytes| socket.send(bytes)),
-        LoggerBackend::Udp(sock, addr) => buffer.fmt(args, |b| sock.send_to(b, *addr)),
-    }
+    buffer.fmt(args, |record| backend.send(record))
 }
 
 /// Frame one protobuf access log into `buffer`: the prost length delimiter,
@@ -378,8 +391,7 @@ fn write_stdout_record(stdout: &Stdout, record: &[u8]) -> Result<(), IoError> {
 ///
 /// A stream may accept FEWER bytes than offered: discarding the count of a
 /// bare `write` would truncate the record and desynchronise the framing of
-/// every record after it, so the record goes through `write_all`, as the
-/// ASCII `Tcp` arm of [`log_arguments`] does.
+/// every record after it, so the record goes through `write_all`.
 fn write_stream_record<W: Write>(stream: &mut W, bytes: &[u8]) -> Result<(), IoError> {
     stream.write_all(bytes)
 }
@@ -408,8 +420,19 @@ impl InnerLogger {
         }
     }
 
-    pub fn log(&mut self, args: Arguments) {
-        if let Err(e) = log_arguments(args, &mut self.backend, &mut self.buffer) {
+    /// Write a message to the log, on one line.
+    ///
+    /// A `trace!` keeps its line breaks: many are dumps to read over several
+    /// lines, and a release build has none unless it asks for `logs-trace`.
+    pub fn log(&mut self, level: LogLevel, args: Arguments) {
+        let written = match level {
+            LogLevel::Trace => self
+                .buffer
+                .fill(args)
+                .and_then(|()| self.backend.send(&self.buffer)),
+            _ => log_arguments(args, &mut self.backend, &mut self.buffer),
+        };
+        if let Err(e) = written {
             print_line(format_args!(
                 "Could not write log to {}: {e:?}",
                 self.backend.as_ref()
@@ -426,24 +449,8 @@ impl InnerLogger {
         let io_result = match self.access_format {
             AccessLogFormat::Protobuf => {
                 let binary_log = log.into_binary_access_log();
-                if let Err(e) = encode_protobuf_access_log(&binary_log, &mut self.buffer) {
-                    Err(e)
-                } else {
-                    let bytes = &self.buffer;
-                    match backend {
-                        LoggerBackend::Stdout(stdout) => {
-                            let _ = write_stdout_record(stdout, bytes);
-                            return true;
-                        }
-                        LoggerBackend::Tcp(socket) => {
-                            write_stream_record(socket, bytes).map(|()| bytes.len())
-                        }
-                        LoggerBackend::File(file) => file.write_record(bytes).map(|()| bytes.len()),
-                        LoggerBackend::Unix(socket) => socket.send(bytes),
-                        LoggerBackend::Udp(socket, address) => socket.send_to(bytes, *address),
-                    }
-                    .map(|_| ())
-                }
+                encode_protobuf_access_log(&binary_log, &mut self.buffer)
+                    .and_then(|()| backend.send(&self.buffer))
             }
             AccessLogFormat::Ascii => crate::_prompt_log! {
                 logger: |args| log_arguments(args, backend, &mut self.buffer),
@@ -537,6 +544,25 @@ impl LoggerBackend {
     fn revive(&mut self, log_target: &str) -> Result<(), LogError> {
         *self = target_to_backend(log_target)?;
         Ok(())
+    }
+
+    /// Hand one complete record to the target, whole.
+    ///
+    /// A datagram holds one record. The other targets are streams, and each
+    /// goes through the function that never cuts a record there.
+    fn send(&mut self, record: &[u8]) -> Result<(), IoError> {
+        match self {
+            // A record that the standard output refuses is dropped, as in
+            // `print_line`.
+            LoggerBackend::Stdout(stdout) => {
+                let _ = write_stdout_record(stdout, record);
+                Ok(())
+            }
+            LoggerBackend::Tcp(socket) => write_stream_record(socket, record),
+            LoggerBackend::File(file) => file.write_record(record),
+            LoggerBackend::Unix(socket) => socket.send(record).map(drop),
+            LoggerBackend::Udp(socket, address) => socket.send_to(record, *address).map(drop),
+        }
     }
 
     /// Write out whatever this backend still holds in user space.
@@ -1127,7 +1153,7 @@ macro_rules! _log {
             let (now, precise_time) = $crate::logging::now();
 
             $crate::_prompt_log!{
-                logger: |args| inner.log(args),
+                logger: |args| inner.log($lvl, args),
                 is_access: false,
                 condition: inner.colored,
                 prompt: [now, precise_time, pid, $lvl, tag],
@@ -1291,12 +1317,13 @@ impl log::Log for CompatLogger {
             }
             let (pid, tag, inner) = logger.split();
             let (now, precise_time) = now();
+            let level = LogLevel::from(record.level());
             crate::_prompt_log! {
-                logger: |args| inner.log(args),
+                logger: |args| inner.log(level, args),
                 is_access: false,
                 condition: inner.colored,
                 prompt: [
-                    now, precise_time, pid, LogLevel::from(record.level()), tag
+                    now, precise_time, pid, level, tag
                 ],
                 standard: {
                     formats: ["{}\n"],
@@ -1352,19 +1379,18 @@ mod tests {
     //! The property the `tcp://` access-log backend depends on: a record is
     //! handed to the sink in ONE call, whatever its formatter fragment count.
     //!
-    //! To SEE THESE RED (regression proof), restore the pre-fix `Tcp` arm of
-    //! [`super::log_arguments`] — `LoggerBackend::Tcp(socket) =>
-    //! socket.write_fmt(args)` — and change the two `buffer.fmt(...)` calls
-    //! below to `sink.write_fmt(...)`, which is what that arm does. Both
-    //! one-call expectations then fail with the fragment count in the message
-    //! (`39`, not `1`), and `a_short_write_does_not_truncate_a_record` reports a
-    //! truncated record. 39 is a FLOOR for the live record: this fixture omits
-    //! the tag map and the OpenTelemetry field, and the proxy was measured at 82
-    //! fragments per record.
+    //! To SEE THESE RED (regression proof), change the two `buffer.fmt(...)`
+    //! calls below to `sink.write_fmt(...)`, which is what the logger did for a
+    //! `tcp://` target before the fix. Both one-call expectations then fail with
+    //! the fragment count in the message (`39`, not `1`), and
+    //! `a_short_write_does_not_truncate_a_record` reports a truncated record. 39
+    //! is a FLOOR for the live record: this fixture omits the tag map and the
+    //! OpenTelemetry field, and the proxy was measured at 82 fragments per
+    //! record.
     //!
     //! `short_writes_keep_consecutive_protobuf_records_framed` covers the
-    //! protobuf `Tcp` arm of [`super::InnerLogger::log_access`], which goes
-    //! through [`super::write_stream_record`]. To see it red, make that helper
+    //! protobuf records of a `tcp://` target, which go through
+    //! [`super::write_stream_record`]. To see it red, make that helper
     //! `stream.write(bytes).map(|_| ())`, the pre-fix arm: the first record is
     //! truncated after `limit` bytes and decoding reports `BufferUnderflow`.
     //!
@@ -1600,6 +1626,35 @@ mod tests {
             sink.calls > 1,
             "the fixture must actually exercise the short-write path"
         );
+    }
+
+    /// Only the last byte of a record can be a line break, and nothing in it
+    /// ends a line for a terminal or for journald.
+    ///
+    /// TO SEE THIS RED: in `LoggerBuffer::fmt`, remove `keep_one_line`.
+    #[test]
+    fn a_record_is_one_line_whatever_it_quotes() {
+        let mut buffer = LoggerBuffer(Vec::new());
+        for (quoted, expected) in [
+            ("", ""),
+            ("caf\u{e9} \t \\n", "caf\u{e9} \t \\n"),
+            ("two\nlines", "two\\nlines"),
+            ("carriage\rreturn", "carriage\\rreturn"),
+            ("nul\0byte", "nul\\0byte"),
+            ("its own end\n", "its own end\\n"),
+            ("\r\n\0\n", "\\r\\n\\0\\n"),
+        ] {
+            let mut sink = CountingSink::default();
+            buffer
+                .fmt(format_args!("{quoted}\n"), |record| sink.write(record))
+                .expect("the record is written");
+            assert_eq!(
+                String::from_utf8_lossy(&sink.bytes),
+                format!("{expected}\n"),
+                "{quoted:?}"
+            );
+            assert_eq!(sink.calls, 1);
+        }
     }
 
     /// A protobuf access log whose `tag` and `bytes_in` tell records apart.

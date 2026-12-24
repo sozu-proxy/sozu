@@ -502,11 +502,10 @@ via `Pipe::set_tls_metadata` called from `https.rs::upgrade_mux`.
 ### The cost of one access-log line
 
 An ASCII access-log line costs **no heap allocation in steady state**, on
-every target. Every `RequestRecord` field is a borrow, `file://` formats
-straight into its own line buffer, and the other targets format into the one
-`LoggerBuffer` the logger reuses for every record. What is left to keep free is
-the rendering of the fields themselves, and each one that used to build a
-`String` now writes into the formatter
+every target. Every `RequestRecord` field is a borrow, and the line is
+formatted in the one `LoggerBuffer` that the logger reuses for every record.
+What is left to keep free is the rendering of the fields themselves, and each
+one that used to build a `String` now writes into the formatter
 (`crates/command/src/logging/display.rs`):
 
 | Field | Rendered by | Replaced |
@@ -525,9 +524,9 @@ through the same encoder, every main-log line that carries a
 Two tests in `crates/command/tests/access_log_allocations.rs` hold the contract under
 a counting global allocator: `a_file_access_log_line_does_not_allocate` and
 `a_udp_access_log_line_does_not_allocate` emit a record that exercises every
-field above and require 64 lines after warm-up to allocate nothing. The two
-targets are the two rendering paths, the `MultiLineWriter` and the reused
-buffer. Before this change each line allocated 10 times. On a release worker
+field above and require 64 lines after warm-up to allocate nothing. The first
+target batches its lines in a `MultiLineWriter`, the second sends each one at
+once. Before this change each line allocated 10 times. On a release worker
 serving 20 sequential HTTP/1.1 requests to a `file://` target, the worker's
 `malloc` plus `realloc` count fell from 83.8 to 73.7 per request, and the
 backtraces of the remaining allocations no longer name the logging module.
@@ -598,6 +597,34 @@ every Unicode scalar value, and
 `crates/command/tests/access_log_allocations.rs`, whose record holds values that need
 escaping, and end to end by `test_access_log_client_values_stay_in_their_column`
 (`crates/testing/e2e/src/tests/access_log_tests.rs`).
+
+### A message is one line
+
+The other values that a line quotes come from the command socket, from a worker
+or from the system: a cluster id, a tag, a path, the text of an error. A line
+break in one of them would begin a line that nothing tells from a message of
+Sōzu. So the logger looks at each message once it is formatted
+(`LoggerBuffer::keep_one_line`, `crates/command/src/logging/logs.rs`), and writes
+as two characters what ends a line for one of its readers:
+
+| In the message | Written | Why it is not copied |
+|---|---|---|
+| a line feed | `\n` | it ends the line |
+| a carriage return | `\r` | a terminal writes the rest over the line |
+| a NUL | `\0` | journald ends the line there |
+
+The rule holds on every target, for the messages of the main log and for the
+ASCII access logs. It keeps the lines apart and does not make a value decodable:
+a value that held a backslash and an `n` reads the same.
+
+Only a `trace!` keeps its line breaks. Many are dumps to read over several
+lines, and a release build has none unless it asks for `logs-trace`. Write any
+other message on one line, since its own line breaks read `\n` too.
+
+The search of these three bytes costs about 20 ns per message, and nothing is
+copied when there is none. Covered by `crates/command/tests/logger_lines.rs`
+and `a_record_is_one_line_whatever_it_quotes`
+(`crates/command/src/logging/logs.rs`).
 
 ### Where a frontend's `--tags` come from
 

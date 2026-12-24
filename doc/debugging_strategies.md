@@ -47,6 +47,10 @@ or of a protobuf record: the line of another worker would come there, and the re
 would read as a line of its own. On a pipe, the kernel keeps this promise up to 4096 bytes
 (`PIPE_BUF`): it can cut a longer line when the pipe is full.
 
+A message takes one line on every target: a line break in a value that it quotes is written `\n`, as
+two characters ([observability.md](observability.md#a-message-is-one-line)). Only a `trace!` can take
+several lines.
+
 `file://` trades durability for those syscalls: a record sits in the buffer until a later record
 fills it. A worker drains that buffer on its way out, before it closes its channel to the main
 process — the main process answers that channel closing with `SIGKILL` (`Server::close_worker`) —

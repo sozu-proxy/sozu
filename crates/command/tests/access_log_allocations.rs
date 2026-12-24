@@ -12,9 +12,8 @@
 //! avoid: both socket addresses, both ULIDs of the context, a frontend tag map
 //! followed by a user agent that needs escaping, an authority and a path that
 //! need escaping too, an HTTP status, and an OpenTelemetry context. Two
-//! targets are measured, because they render through different paths:
-//! `file://` formats straight into its
-//! `MultiLineWriter`, `udp://` formats into the reused `LoggerBuffer` first.
+//! targets are measured, because a record leaves the `LoggerBuffer` in two
+//! ways: `file://` copies it into its `MultiLineWriter`, `udp://` sends it.
 //!
 //! To SEE THIS RED, render the socket addresses with the public
 //! `AsString::as_string_or` again in `InnerLogger::log_access`: each line then

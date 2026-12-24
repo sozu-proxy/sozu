@@ -2887,18 +2887,14 @@ impl<
         // the bracketed Session(...) block instead, mirroring the second
         // `error!` in this function.
         error!(
-            "\
-{} Session(Mux)
-\tFrontend:
-\t\ttoken: {:?}\treadiness: {:?}
-\tBackend(s):",
+            "{} Session(Mux) frontend: token: {:?}, readiness: {:?}",
             log_context!(self),
             self.frontend_token,
             self.frontend.readiness()
         );
         for (backend_token, backend) in &self.router.backends {
             error!(
-                "{} \t\ttoken: {:?}\treadiness: {:?}",
+                "{} Session(Mux) backend: token: {:?}, readiness: {:?}",
                 log_context!(self),
                 backend_token,
                 backend.readiness()

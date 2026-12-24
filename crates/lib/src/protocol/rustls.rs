@@ -707,7 +707,7 @@ impl SessionState for TlsHandshake {
 
     fn print_state(&self, context: &str) {
         error!(
-            "{} Session(Handshake)\n\tFrontend:\n\t\ttoken: {:?}\treadiness: {:?}",
+            "{} Session(Handshake) frontend: token: {:?}, readiness: {:?}",
             context, self.frontend_token, self.frontend_readiness
         );
     }

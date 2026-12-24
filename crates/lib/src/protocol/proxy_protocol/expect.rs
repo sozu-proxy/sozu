@@ -9,7 +9,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use mio::{net::TcpStream, *};
-use nom::{Err, HexDisplay};
+use nom::Err;
 use rusty_ulid::Ulid;
 use sozu_command::{
     config::MAX_LOOP_ITERATIONS,
@@ -289,9 +289,9 @@ impl<Front: Transport> ExpectProxyProtocol<Front> {
             }
             Err(Err::Error(e)) | Err(Err::Failure(e)) => {
                 error!(
-                    "{} parse error, closing the connection:\n{}",
+                    "{} parse error, closing the connection: \"{}\"",
                     log_context!(self),
-                    e.input.to_hex(16)
+                    e.input.escape_ascii()
                 );
                 incr!(names::proxy_protocol::ERRORS);
                 self.frontend_readiness.reset();
@@ -472,7 +472,7 @@ impl<Front: Transport> SessionState for ExpectProxyProtocol<Front> {
 
     fn print_state(&self, context: &str) {
         error!(
-            "{} {} Session(Expect)\n\tFrontend:\n\t\ttoken: {:?}\treadiness: {:?}",
+            "{} {} Session(Expect) frontend: token: {:?}, readiness: {:?}",
             log_context!(self),
             context,
             self.frontend_token,

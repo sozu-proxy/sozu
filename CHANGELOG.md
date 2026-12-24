@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:one-message-one-line -->
+
+### Changed
+
+- A message of the log takes one line. A line break, a carriage return or a NUL in a value that the message quotes, such as a cluster id or the answer of a worker, is written `\n`, `\r` or `\0`, as two characters: the rest of the value no longer reads as another message. The messages of Sōzu that took several lines, such as the state of a session closed because it no longer moved, take one too. Only a `trace!` keeps its lines, and release builds have none. See [`doc/observability.md`](doc/observability.md#a-message-is-one-line).
+- A line of a log file (`file://`) takes a third less processor time: 1.5 µs instead of 2.3 µs for an access log, 0.7 µs instead of 1.0 µs for a message.
+
 <!-- changelog-slot:log-line-in-pieces -->
 
 ### Security

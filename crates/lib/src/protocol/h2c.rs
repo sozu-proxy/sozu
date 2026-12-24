@@ -288,7 +288,7 @@ impl SessionState for H2cPrefaceSniff {
 
     fn print_state(&self, context: &str) {
         error!(
-            "{} {} Session(H2cPrefaceSniff)\n\tFrontend:\n\t\ttoken: {:?}\treadiness: {:?}\tverdict: {:?}",
+            "{} {} Session(H2cPrefaceSniff) frontend: token: {:?}, readiness: {:?}, verdict: {:?}",
             log_context!(self),
             context,
             self.frontend_token,

@@ -153,8 +153,10 @@ request**. The buffer is reused, so the change costs no allocation.
 **The other targets were measured and left as they are.** `file://` writes
 through a `MultiLineWriter` that flushes whole records when its 4 KiB buffer
 fills, measured at 0.10 `write(2)` per request — ten times better than one per
-line; routing it through the per-record buffer would have been a tenfold
-regression. `unix://` costs one call per record, which a datagram sink needs
+line. Since then its records are formatted in the per-record buffer as well, and
+copied whole into the `MultiLineWriter`, which still decides when to write: that
+copy costs less than formatting into it piece by piece (2.3 → 1.5 µs per line).
+`unix://` costs one call per record, which a datagram sink needs
 for framing, and `stdout` one per record too, more for a long line (a
 2 764-byte line left in three writes). `stdout` goes through the per-record
 buffer since: the workers share it, so a line in three writes could have the

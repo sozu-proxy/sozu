@@ -2011,12 +2011,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
 
     fn print_state(&self, context: &str) {
         error!(
-            "\
-{} {} Session(Pipe)
-\tFrontend:
-\t\ttoken: {:?}\treadiness: {:?}
-\tBackend:
-\t\ttoken: {:?}\treadiness: {:?}",
+            "{} {} Session(Pipe) frontend: token: {:?}, readiness: {:?}, backend: token: {:?}, readiness: {:?}",
             log_context!(self),
             context,
             self.frontend_token,

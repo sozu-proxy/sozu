@@ -336,7 +336,7 @@ pub fn setup<O: Into<String>>(
     let metrics_socket = udp_bind()?;
 
     debug!(
-        "setting up metrics: local address = {:#?}",
+        "setting up metrics: local address = {:?}",
         metrics_socket.local_addr()
     );
 

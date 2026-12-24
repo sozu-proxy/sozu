@@ -6,8 +6,8 @@
 //! `write(2)` holds is one datagram, and the reader sees where each one ends.
 //!
 //! To SEE THIS RED, change `crates/command/src/logging/logs.rs`. For the lines,
-//! give `args` to `Stdout` again in `log_arguments`: `stdout.write_fmt(args)`.
-//! It holds 1024 bytes, so every line but the first comes in pieces. For the
+//! have `log_arguments` give `args` to `Stdout`, `stdout.write_fmt(args)`: it
+//! holds 1024 bytes, so every line but the first comes in pieces. For the
 //! records, use `stdout.write_all(record)` in `write_stdout_record`: each one
 //! comes without its end.
 //!

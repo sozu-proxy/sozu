@@ -2456,12 +2456,7 @@ impl<N: Network> ProxySession for TcpSession<N> {
         };
 
         error!(
-            "\
-{} Session ({:?})
-\tFrontend:
-\t\ttoken: {:?}\treadiness: {:?}
-\tBackend:
-\t\ttoken: {:?}\treadiness: {:?}\tstatus: {:?}\tcluster id: {:?}",
+            "{} Session ({:?}) frontend: token: {:?}, readiness: {:?}, backend: token: {:?}, readiness: {:?}, status: {:?}, cluster id: {:?}",
             log_context!(self),
             state,
             self.frontend_token,
