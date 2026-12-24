@@ -1880,9 +1880,9 @@ impl HttpContext {
         // response (`ConnectionH1::handle_write`, `crates/lib/src/protocol/mux/h1.rs`),
         // so the request announces the close too. Only Sōzu's own options
         // are left to merge with it (`strip_connection_nominated_fields`,
-        // above). It refuses a protocol upgrade: `handle_write` tests
-        // `closing` before it handles a 101, so an upgrade would switch the
-        // client to a connection that closes at once. Dropping the `upgrade`
+        // above). It refuses a protocol upgrade, which would begin a tunnel
+        // in a worker that stops: at once, or after what is left of the
+        // listener's `drain_timeout_seconds`. Dropping the `upgrade`
         // option with its `Upgrade` field lets the backend answer in
         // HTTP/1.1, which it always may (RFC 9110 §7.8), and the client
         // retry the upgrade on a new connection.
@@ -6833,11 +6833,10 @@ mod tests {
         }
     }
 
-    /// A shutting-down Sōzu refuses a protocol upgrade: it closes the client
-    /// connection as soon as the response is written
-    /// (`ConnectionH1::handle_write`, `crates/lib/src/protocol/mux/h1.rs`, tests
-    /// `closing` before it handles a 101), so a 101 would hand the client a
-    /// switched protocol on a connection that is already closing. The
+    /// A shutting-down Sōzu refuses a protocol upgrade: the tunnel would begin
+    /// in a worker that stops, which closes it at once or after what is left of
+    /// the listener's `drain_timeout_seconds` (`SoftStopDrain::for_pipe`,
+    /// `crates/lib/src/lib.rs`). The
     /// `upgrade` option is dropped with the `Upgrade` field it nominates
     /// (RFC 9110 §7.6.1), so the backend answers in HTTP/1.1, which it may
     /// always do (RFC 9110 §7.8), and the client retries the upgrade on a

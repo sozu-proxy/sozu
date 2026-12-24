@@ -175,6 +175,12 @@
 
 - A WebSocket (`ws` or `wss`) begins also when its client is slow to take the `101`. When the client had no room for all of it yet, Sōzu let the backend go if it left in the meantime, if its `back_timeout` elapsed, or if the `front_timeout` of the client did while it went on reading. The client then got a whole `101` with nobody behind it: its connection closed, and what the backend had said was lost. The simulation of a WebSocket session found it.
 
+<!-- changelog-slot:websocket-late-drain -->
+
+### Fixed
+
+- `drain_timeout_seconds` also applies to a WebSocket session whose upgrade is under way when the soft stop comes, as `doc/configure.md` says. When the backend sent its `101` after the soft stop, or when the client had no room for it yet, the client got the `101` and its connection closed at once. No release has the key.
+
 <!-- changelog-slot:orders-of-a-stopping-main -->
 
 ### Fixed

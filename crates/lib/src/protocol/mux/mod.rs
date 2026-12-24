@@ -2773,9 +2773,17 @@ impl<
     /// on `WouldBlock`. An idle draining session therefore never cleared it,
     /// and every `shut_down_sessions()` tick spun `MAX_LOOP_ITERATIONS` empty
     /// `writable()` calls per draining H2 session.
+    ///
+    /// The `101` of an upgrade is left alone. Its last byte begins a tunnel, which
+    /// `Mux::ready` and a timer can hand over, and this pass cannot. The kernel
+    /// refused that head to a client without room, so it announces the room.
     fn drive_frontend_shutdown_io(&mut self) -> SessionIsToBeClosed {
         let force_h2_read = matches!(self.frontend, Connection::H2(_));
         let force_h2_write = matches!(self.frontend, Connection::H2(_));
+        let mut streams = self.context.streams.iter();
+        if !force_h2_write && streams.any(|stream| holds_protocol_switch(&stream.back)) {
+            return false;
+        }
         let readiness = self.frontend.readiness().clone();
         if !force_h2_read
             && !force_h2_write
@@ -9803,6 +9811,34 @@ mod tests {
             let stream = &mux.context.streams[0];
             assert_eq!(stream.state, StreamState::Linked(Token(1)), "tls: {tls}");
             assert_eq!(stream.back.storage.unparsed_data(), b"hello", "tls: {tls}");
+        }
+    }
+
+    /// A session that is told to end keeps the upgrade under way: the tunnel drains
+    /// under its own rule (`SoftStopDrain::for_pipe`), and is counted from its first
+    /// pass on. The pass of the drain writes nothing of the `101`, since it could not
+    /// hand the tunnel over.
+    ///
+    /// TO SEE THIS RED: take the `closing-context` exit of
+    /// `ConnectionH1::handle_write` whenever the stream is closing, or drop
+    /// `holds_protocol_switch` from `Mux::drive_frontend_shutdown_io`.
+    #[test]
+    fn a_soft_stop_waits_for_the_tunnel_of_an_upgrade_under_way() {
+        for tls in [false, true] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, _peers) = h1_mux_holding_a_switch(&pool, tls);
+            assert!(!mux.shutting_down(), "the client has no room, tls: {tls}");
+            mux.frontend.socket_handler_mut().room = 1_000;
+            assert!(
+                !mux.shutting_down(),
+                "nobody announced its room, tls: {tls}"
+            );
+
+            assert_eq!(
+                pass(&mut mux, Token(0), Ready::WRITABLE),
+                SessionResult::Upgrade,
+                "tls: {tls}"
+            );
         }
     }
 

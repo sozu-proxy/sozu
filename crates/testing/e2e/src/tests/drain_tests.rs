@@ -32,7 +32,7 @@ use sozu_command_lib::{
         filtered_metrics, request::RequestType, response_content::ContentType,
     },
 };
-use sozu_lib::metrics::names::server::{DRAIN_TCP_SESSIONS, DRAIN_WEBSOCKET_SESSIONS};
+use sozu_lib::metrics::names::server::{DRAIN_TCP_SESSIONS, DRAIN_WEBSOCKET_SESSIONS, LIVE};
 
 use crate::{
     mock::{client::Client, https_client::Verifier, sync_backend::Backend as SyncBackend},
@@ -681,6 +681,57 @@ fn test_drain_keeps_a_websocket_session_until_the_backend_closes() {
             "drain_timeout_seconds patched on an HTTP listener: a WebSocket session forwards \
              both ways after a soft stop, and the worker stops once the backend closes it",
             try_websocket_drain_until_the_backend_closes,
+        ),
+        State::Success,
+    );
+}
+
+fn try_websocket_upgraded_during_the_drain() -> State {
+    let (mut worker, mut backend, front_address, patched) =
+        websocket_worker("DRAIN-WS-LATE-101", Some(LONG_DRAIN));
+    let mut client = Client::new("WEBSOCKET", front_address, UPGRADE_REQUEST);
+    client.connect();
+    client.send();
+    let asked = backend.accept(0) && {
+        let back = backend.clients.get_mut(&0).expect("the backend accepted");
+        read_until_contains(back, "\r\n\r\n", BUDGET)
+    };
+    if !patched || !asked {
+        reap(worker);
+        return State::Undecided;
+    }
+
+    // The worker sets `server.live` at the end of a turn, then asks its sessions.
+    worker.soft_stop();
+    let stopping = gauge_reaches(&mut worker, LIVE, 0);
+    let back = backend.clients.get_mut(&0).expect("the backend accepted");
+    let front = client.stream.as_mut().expect("the client is connected");
+    let upgraded = back.write_all(UPGRADE_RESPONSE.as_bytes()).is_ok()
+        && read_until_contains(front, "101 Switching Protocols", BUDGET);
+    let counted = gauge_reaches(&mut worker, DRAIN_WEBSOCKET_SESSIONS, 1);
+    let forwards = forwards_both_ways(front, back, "draining-1")
+        && forwards_both_ways(front, back, "draining-2");
+
+    backend.close(0);
+    let front = client.stream.as_mut().expect("the client is connected");
+    let closed = closed_within(front, BUDGET).is_some();
+    let stopped = stops_within(&worker, STOP_BUDGET);
+    let joined = reap(worker);
+    println!(
+        "stopping: {stopping}, upgraded: {upgraded}, counted: {counted}, forwards: {forwards}, \
+         closed: {closed}, stopped: {stopped}, joined: {joined}"
+    );
+    verdict(stopping && upgraded && counted && forwards && closed && stopped && joined)
+}
+
+#[test]
+fn test_drain_keeps_a_websocket_session_upgraded_after_the_soft_stop() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "drain_timeout_seconds: an upgrade asked for before a soft stop, and agreed to \
+             after it, gives a WebSocket session that forwards both ways",
+            try_websocket_upgraded_during_the_drain,
         ),
         State::Success,
     );

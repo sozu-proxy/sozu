@@ -2023,11 +2023,26 @@ socket once a third of its buffer is free and takes bytes well before that.
 `Mux::timeout_inner` then answers `StateResult::Upgrade`, as `Mux::ready_inner`
 does. The session begins its `Pipe` there (`HttpSession::timeout`,
 `HttpsSession::timeout`) and asks to run at once (`ProxySession::needs_ready_pass`),
-because no event announces again what the peers already sent. Pinned by `the_backend_of_a_101_is_kept_until_the_client_has_it`
-and `a_timer_that_ends_a_101_hands_over_what_came_behind_it`
+because no event announces again what the peers already sent. Pinned by
+`the_backend_of_a_101_is_kept_until_the_client_has_it` and
+`a_timer_that_ends_a_101_hands_over_what_came_behind_it`
 (`crates/lib/src/protocol/mux/mod.rs`), by `a_timer_that_ends_a_101_begins_the_tunnel`
 (`crates/lib/src/http.rs`, and its twin in `crates/lib/src/https.rs`), and by the
 simulation `crates/testing/sim/tests/websocket_pipe_walk.rs`.
+
+A drain, for a soft stop or for `sozu cluster close-sessions`, waits for that last
+byte as for the end of any response, and the tunnel begins there although the
+stream is marked closing: it ends under its own rule, at once or when the
+listener's `drain_timeout_seconds` elapse (`SoftStopDrain::for_pipe`,
+`crates/lib/src/lib.rs`). `ConnectionH1::handle_write` used to close behind the 101,
+so a client that asked for its upgrade just before the soft stop never got the
+time that the listener leaves it. The pass of the drain itself writes nothing of a
+101 that waits for room (`Mux::drive_frontend_shutdown_io`), because it cannot
+hand the tunnel over: the kernel refused that head, so it announces the room to
+`Mux::ready`. Pinned by `a_soft_stop_waits_for_the_tunnel_of_an_upgrade_under_way`
+(`crates/lib/src/protocol/mux/mod.rs`), by
+`test_drain_keeps_a_websocket_session_upgraded_after_the_soft_stop`
+(`crates/testing/e2e/src/tests/drain_tests.rs`) and by the same simulation.
 
 A backend may answer its 101 before it took the whole request. The client uses the
 new protocol once its request is sent, so the end of that request goes through the
@@ -2801,8 +2816,8 @@ The response of a drained stream takes this branch, which keeps no connection
 then, and lingers when its request is incomplete. Taken for it, the exit closed
 at once, and the reset destroyed what an uploading client had not read of its
 response; it also left the request to `Mux::close`, which logged it as a
-`session close`. Only a 101 still takes it during a drain, since it cannot be
-handed to a `Pipe`. Each close for an
+`session close`. The 101 of a drained stream does not take it either: its tunnel
+begins (§7.7). Each close for an
 incomplete request increments `http.close.request_incomplete`. Pinned by the
 e2e `test_h1_early_response_mid_content_length_upload`,
 `test_h1_early_response_mid_chunked_upload`,
@@ -2811,7 +2826,7 @@ e2e `test_h1_early_response_mid_content_length_upload`,
 `a_backend_that_answered_before_the_whole_request_is_not_pooled`,
 `a_deferred_tls_close_completes_the_response_once`,
 `a_drained_response_is_completed_once`,
-`a_drain_refuses_an_upgrade`,
+`a_drain_lets_an_upgrade_begin`,
 `a_drain_lingers_behind_an_early_response`,
 `a_lingering_close_half_closes_then_drains_to_the_client_eof`,
 `a_lingering_close_stops_at_its_byte_budget_and_its_deadline`,
