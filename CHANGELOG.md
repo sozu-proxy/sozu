@@ -68,6 +68,12 @@
 
 - An HTTP/2 pseudo-header with capitals in its name, `:Method` for `:method`, is refused with `PROTOCOL_ERROR` like any other field with capitals (RFC 9113 §8.2.1). Sōzu took it for the one in lower case, from 2.0.0 to 2.3.8.
 
+<!-- changelog-slot:h2-host-without-authority -->
+
+### Fixed
+
+- An HTTP/2 request without `:authority` but with a `host` is accepted, and `host` says where it goes (RFC 9113 §8.3.1). Sōzu refused it with `PROTOCOL_ERROR`, from 2.0.0 to 2.3.8. HAProxy sends such a request over HTTP/2 for each one that it gets over HTTP/1.1, so behind it none of these reached a backend.
+
 <!-- changelog-slot:pulsar-connector-deadline -->
 
 ### Fixed

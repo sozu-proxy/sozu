@@ -19,7 +19,8 @@
 //!   `test_h2_content_length_format_fuzzing` (FIX-5 — commit `c3f9e090`).
 //! * `host` vs `:authority` — mismatch → PROTOCOL_ERROR; case-insensitive
 //!   match → deduplicated to a single `Host:` line on the H1 wire
-//!   (FIX-6 — commit `4b8fbd3a`).
+//!   (FIX-6 — commit `4b8fbd3a`). A `host` alone takes the place of
+//!   `:authority`.
 //! * Request trailers — the fields of `editor::TRAILER_FORBIDDEN_FIELDS`
 //!   are elided from an H2 trailer block before an H1 or an H2 backend
 //!   receives it (sozu-proxy/sozu#1714).
@@ -376,6 +377,69 @@ fn test_h2_host_authority_match_deduplicated() {
             3,
             "H2 security: :authority/host match — exactly one Host line (FIX-6 4b8fbd3a)",
             try_h2_host_authority_match_deduplicated
+        ),
+        State::Success
+    );
+}
+
+/// Case C — `host localhost` and no `:authority`, as HAProxy forwards a request
+/// that came to it over HTTP/1.1. RFC 7540 §8.1.2.3 had intermediaries leave
+/// `:authority` out, and RFC 9113 §8.3.1 does not ask for it: `host` then says
+/// where the request goes.
+///
+/// TO SEE THIS RED: in `read_head` (`crates/kawa/src/protocol/h2/headers.rs`),
+/// ask for `:authority` as for the three other pseudo-headers. The stream is
+/// reset with PROTOCOL_ERROR.
+fn try_h2_host_without_authority_is_forwarded() -> State {
+    let (mut worker, mut backend, front_port) = setup_h2_with_sync_backend("H2-HOST-ALONE");
+    let mut tls = raw_h2_connection(SocketAddr::from(([127, 0, 0, 1], front_port)));
+    h2_handshake(&mut tls);
+
+    // The method, the path and the scheme.
+    let mut block = request_prefix_localhost()[..3].to_vec();
+    push_literal(&mut block, b"host", b"localhost");
+    let frame = H2Frame::headers(1, block, true, true);
+    tls.write_all(&frame.encode()).unwrap();
+    tls.flush().unwrap();
+
+    let accepted = (0..200).any(|_| {
+        backend.accept(0) || {
+            thread::sleep(Duration::from_millis(10));
+            false
+        }
+    });
+    let received = match accepted {
+        true => backend.receive(0).unwrap_or_default(),
+        false => String::new(),
+    };
+    backend.send(0);
+    let frames = collect_response_frames(&mut tls, 300, 2, 300);
+    log_frames("host without :authority", &frames);
+    println!("host alone — the backend read {received:?}");
+
+    let mut lines = received.lines();
+    let is_forwarded = lines.next() == Some("GET / HTTP/1.1")
+        && lines.next() == Some("Host: localhost")
+        && !lines.any(|line| line.to_ascii_lowercase().starts_with("host:"));
+    let is_answered = stream_status_matches(&frames, 1, 200);
+
+    backend.disconnect();
+    drop(tls);
+    worker.soft_stop();
+    if worker.wait_for_server_stop() && is_forwarded && is_answered {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_h2_host_without_authority_is_forwarded() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H2: a host says where a request without :authority goes",
+            try_h2_host_without_authority_is_forwarded
         ),
         State::Success
     );
