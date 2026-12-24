@@ -296,7 +296,8 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   `ConnectionH1::terminate_close_delimited` (`crates/lib/src/protocol/mux/h1.rs`),
   where only a body with neither `Content-Length` nor chunked coding ends
   cleanly: a body the close cut short ends in `ParsingPhase::Error`,
-  RST_STREAM to an H2 client and a closed connection to an H1 one
+  RST_STREAM to an H2 client and a closed connection to an H1 one. So does any
+  body when the backend resets its connection (`ConnectionH1::cut_response`)
   (`crates/lib/src/protocol/mux/LIFECYCLE.md` §8.4). It is also what closes an H1
   client connection after the response, cleanly ended or not:
   `ConnectionH1::handle_write` keeps the connection only while both
@@ -1266,7 +1267,14 @@ a wedged session, or a security regression.
    previous request's tags. Pinned by
    `a_keep_alive_request_refused_before_routing_does_not_log_the_previous_requests_tags`
    (`crates/lib/src/protocol/mux/h1.rs`) and `test_reset_clears_request_response_state`
-   (`editor.rs`). So are `HttpContext::upgrade_requested` and
+   (`editor.rs`). So are the cluster and the backend (`HttpContext::cluster_id`,
+   `HttpContext::backend_id`, `HttpContext::backend_address`), which the router
+   writes as well: the 404 of an unknown host was logged and counted as an
+   answer of the backend that served the request before it. Pinned by
+   `reset_forgets_where_the_previous_request_went` (`editor.rs`) and
+   `test_access_log_of_a_404_names_no_backend`
+   (`crates/testing/e2e/src/tests/access_log_tests.rs`). So are
+   `HttpContext::upgrade_requested` and
    `HttpContext::upgrade_offer` (§2.4): a stale value would let the next
    request's backend switch the connection with a 101 that request never
    asked for, or to a protocol only the previous request offered. `reset`

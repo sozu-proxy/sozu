@@ -125,15 +125,15 @@ pub fn drop_bodiless_response_framing<T: AsBuffer>(kawa: &mut Kawa<T>) -> bool {
     dropped_trailers
 }
 
-/// End the message in `kawa` where its connection closed, and return whether
-/// that is where it ends.
+/// End the message in `kawa` where its peer ended the connection, and return
+/// whether that is where it ends.
 ///
 /// Only a body with neither `Content-Length` nor chunked coding
 /// ([`BodySize::Empty`]) is delimited by the close (RFC 9112 §6.3 rule 8): the
 /// message is terminated. Any other is truncated, a length still short of bytes
 /// or a chunked body without its last chunk and the empty line after it (§6.3
-/// rule 5, §7.1): it goes to [`ParsingPhase::Error`], never to a silent end.
-/// What was read of it stays queued.
+/// rule 5, §7.1), and [`cut`]. A connection that broke delimits nothing: call
+/// [`cut`] then.
 ///
 /// Only for a message whose head was read and whose end was not: ending one
 /// twice would write its end twice.
@@ -143,10 +143,7 @@ pub fn end_at_close<T: AsBuffer>(kawa: &mut Kawa<T>) -> bool {
         "a close only ends a message in its body phase"
     );
     if kawa.body_size != BodySize::Empty {
-        kawa.parsing_phase.error(ParsingErrorKind::Processing {
-            message: "INTERNAL_ERROR",
-        });
-        debug_assert!(kawa.is_error(), "a truncated message ends in error");
+        cut(kawa);
         return false;
     }
     kawa.push_block(Block::Flags(Flags {
@@ -157,6 +154,17 @@ pub fn end_at_close<T: AsBuffer>(kawa: &mut Kawa<T>) -> bool {
     }));
     kawa.parsing_phase = ParsingPhase::Terminated;
     true
+}
+
+/// The rest of the message in `kawa` will not come: it goes to
+/// [`ParsingPhase::Error`], never to a silent end. What was read of it stays
+/// queued.
+pub fn cut<T: AsBuffer>(kawa: &mut Kawa<T>) {
+    debug_assert!(!kawa.is_terminated(), "a whole message cannot be cut");
+    kawa.parsing_phase.error(ParsingErrorKind::Processing {
+        message: "INTERNAL_ERROR",
+    });
+    debug_assert!(kawa.is_error(), "a message that was cut ends in error");
 }
 
 #[cfg(test)]
@@ -364,6 +372,28 @@ mod tests {
                     }))
                 ));
             }
+            assert_eq!(written(&mut kawa), wire);
+        }
+    }
+
+    /// A connection that breaks ends no message, even one without framing. What
+    /// was read of it stays queued.
+    #[test]
+    fn a_cut_ends_no_message_whatever_its_framing() {
+        for (framing, body) in [
+            ("", ""),
+            ("", "hello"),
+            ("Content-Length: 5\r\n", "hell"),
+            ("Transfer-Encoding: chunked\r\n", "5\r\nhello\r\n"),
+        ] {
+            let mut buf = [0; 256];
+            let mut kawa = make_kawa(Kind::Response, &mut buf);
+            let wire = format!("HTTP/1.1 200 OK\r\n{framing}\r\n{body}");
+            parse_into(&mut kawa, &wire);
+            let queued = kawa.blocks.len();
+            cut(&mut kawa);
+            assert!(kawa.is_error() && !kawa.is_terminated(), "{wire}");
+            assert_eq!(kawa.blocks.len(), queued, "{wire}");
             assert_eq!(written(&mut kawa), wire);
         }
     }

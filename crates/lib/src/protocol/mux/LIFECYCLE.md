@@ -524,7 +524,8 @@ handshake facts and are frozen for the same reason — see §1.2.
   matched it in `HttpContext::tags`. `HttpContext::reset` (`editor.rs`) clears
   `tags` between the requests of an H1 connection, so a keep-alive request
   refused before routing falls back to this lookup instead of logging the
-  previous request's tags. Resolving it needs the request authority,
+  previous request's tags. It clears the cluster and the backend too, for the
+  log and the metrics of such a request. Resolving it needs the request authority,
   which does not exist yet at the capture point, and snapshotting the listener's
   whole authority-keyed map per request would cost more than the observability
   it buys.
@@ -1347,6 +1348,29 @@ Pinned by `a_frame_behind_an_answered_upload_is_read`,
 `test_h2_window_update_behind_an_upload_that_timed_out_is_read`
 (`crates/testing/e2e/src/tests/h2_window_update_tests.rs`).
 
+### 5.6 A response without room holds its backend back
+
+One buffer also holds what a backend answers on a stream until the client takes
+it. When it has no room left, the backend connection stops reading. An HTTP/1.1
+one drops its READABLE event (`parked_on_buffer_pressure`), which the kernel
+does not raise again for bytes that are in the socket already. An HTTP/2 one
+drops its READABLE interest when the next frame does not fit, `expect_read`
+naming the stream, and its other streams wait with it.
+
+No event says that the client took a part of the response, so
+`Mux::resume_backends` asks every backend whether it has room now
+(`Connection::try_resume_reading`). `Mux::ready_inner` does so after each of its
+writes to the client, and at the start of each pass for the writes made outside
+of one, by a timeout (`Mux::timeout_inner`) or by a drain
+(`Mux::drive_frontend_shutdown_io`, §8.3). The event that let the client's socket
+take these brings that pass, but the pass has nothing left to write, and the
+backend slept behind it: a slow HTTP/2 download stood still in the middle of a
+soft stop, until the forced close cut it.
+
+Pinned by `a_backend_reads_on_behind_what_a_drain_wrote` (`mod.rs`), and end to
+end by `test_a_download_goes_on_while_its_worker_stops`
+(`crates/testing/e2e/src/tests/h2_drain_tests.rs`).
+
 ---
 
 ## 6. `shrink_trailing_recycle` (mod.rs)
@@ -1493,9 +1517,10 @@ re-validates every delivery and puts an early one back — §7.6.
   take the place of the next one. Pinned by
   `a_whole_response_waits_for_a_client_that_takes_the_one_before` (`mod.rs`).
 - The head of an H1 request has one deadline, and none of its bytes moves it
-  (`ConnectionH1::awaits_head`, `h1.rs`). That of the first
-  request is `request_timeout` after its connection was built
-  (`Connection::new_h1_server`). That of a later one is `request_timeout` after
+  (`ConnectionH1::awaits_head`, `h1.rs`). That of the first request is
+  `request_timeout` after its client connected, or ended its TLS handshake: a
+  PROXY protocol header and the look for an HTTP/2 preface take from that time
+  (`MuxSetup::build`, `mod.rs`). That of a later one is `request_timeout` after
   its first byte (`ConnectionH1::arm_head_timeout`), or after the end of the
   response before it when it had started behind the request just answered;
   until then the connection is idle, and keeps the deadline armed when that
@@ -1735,7 +1760,7 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
    client. A dead backend the check keeps for the bytes it still has to
    deliver, or for the tunnel behind a 101 (`Connection::has_buffer_pressure`),
    is not work: it waits for the client to drain the stream buffer, which
-   `Connection::try_resume_reading` signals, or to take that 101 (§7.7).
+   `Connection::try_resume_reading` signals (§5.6), or to take that 101 (§7.7).
    Counting its HUP spun the loop to the budget whenever a slow
    client downloaded a response its backend had already sent whole and
    closed ([#1819](https://github.com/sozu-proxy/sozu/issues/1819)). Reaching
@@ -2507,7 +2532,8 @@ shutdown or listener reload. It:
    Unlike the event loop, the pass also reads an H1 client whose request is
    whole. What it finds starts a request that will never be served, but left
    unread it would turn the close into a reset, and the client would lose the
-   end of the response in flight.
+   end of the response in flight. What the pass writes makes room for the
+   backend, which the next `Mux::ready` pass wakes (§5.6).
 3. Checks the graceful-shutdown forced-close deadline: when
    `ConnectionH2::graceful_shutdown_deadline_elapsed` (`h2.rs`) returns
    `true` (i.e. `drain.started_at + drain.graceful_shutdown_deadline <=
@@ -2622,21 +2648,29 @@ complete response. Only a body with neither
 close (RFC 9112 §6.3 rule 8) and ends `Terminated`. A `Content-Length` body
 still expecting bytes (rule 5) or a chunked body without its terminating zero
 chunk (§7.1) is truncated: `warn!`,
-`h1.backend_eof_before_message_complete`, and the kawa goes to `Error`. When
-the backend goes away without that read path ending the body (a socket error,
-a backend timeout), the `CloseDelimited` arm of `ConnectionH2::end_stream`
-applies the same `body_size != BodySize::Empty` test, with the same `warn!`
-and metric, and ends the stream in `Error`. The `CloseDelimited` arm of
-`ConnectionH1::end_stream` ends the response the same way, by calling
-`ConnectionH1::terminate_close_delimited` itself (a socket error such as
-`ETIMEDOUT` is read as `SocketResult::Error`, which `ConnectionH1::handle_read`
-deliberately does not turn into an end of message, and the sweep of the dead
-backend then reaches the arm). It used to unlink the stream and arm the write
-and nothing else, which left the response neither terminated nor errored:
-`H1Shell::writable` has no exit for such a response, so the client waited
-for the frontend timeout before the connection closed: a delayed end for a
-close-delimited body, and for a length-framed one a truncation that left no
-`warn!` and no `h1.backend_eof_before_message_complete` count.
+`h1.backend_eof_before_message_complete`, and the kawa goes to `Error`.
+
+Only an EOF ends a close-delimited body. RFC 9112 §8 has it complete "unless an
+error was indicated by the underlying connection", so a backend that resets its
+connection, or that is lost without an EOF, truncates it as it does any other
+body: `ConnectionH1::cut_response`, with the same `warn!` and metric. A reset
+reads as `SocketResult::Closed`, as an EOF does, and
+`SocketHandler::was_reset` (`crates/lib/src/socket.rs`) tells them apart. The
+kernel gives what came before a reset first, and reports it once, to a read or
+to a write. A backend lost to another socket error, such as `ETIMEDOUT`, which
+`ConnectionH1::handle_read` does not turn into an end of message, reaches the
+`CloseDelimited` arm of `ConnectionH2::end_stream` or of
+`ConnectionH1::end_stream` through the sweep of the dead backend. An HTTP/2
+client then gets a RST_STREAM(INTERNAL_ERROR), where it got the END_STREAM of a
+whole response. An HTTP/1.1 client is told nothing: such a body ends with the
+connection for it too, and Sōzu shuts the connection down as usual. The access
+log and the metric say it. Pinned by
+`a_reset_cuts_a_body_that_only_the_end_of_the_stream_delimits` (`h1.rs`),
+`an_unframed_response_whose_backend_is_lost_ends_with_a_reset` (`h2.rs`),
+`a_session_stream_tells_a_reset_from_an_end_of_stream`
+(`crates/lib/src/socket.rs`) and
+`test_h2_close_delimited_body_cut_by_a_reset_rsts`
+(`crates/testing/e2e/src/tests/h2_correctness_tests.rs`).
 
 A response in `Error` then ends in error on both frontends, never with a
 substitute answer once part of it left: `end_stream_decision` answers
@@ -4430,9 +4464,9 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
       trailer still arriving and drop it. A block that the next queued flags
       do not close was cut short: it is dropped unencoded rather than waited
       on, and `ConnectionH2::end_stream`'s close-delimited arm ends a chunked
-      response its backend closed mid-body (trailers included), like a
-      `Content-Length` one short of its length, with RST_STREAM, as
-      `ConnectionH1::terminate_close_delimited` does (§8.4), so no
+      response its backend closed mid-body (trailers included), like any
+      other one that no EOF ended, with RST_STREAM, as
+      `ConnectionH1::cut_response` does (§8.4), so no
       stream waits forever on trailers. A frame header that fails to serialise
       (it cannot: 9-byte buffer, length < 2^24) also resets the table.
       `Encoder::reset_table` empties the table and records the
@@ -4625,14 +4659,15 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     end by `stalled_client_tests.rs`.
 
 35. **The bytes of an H1 request head move no deadline.** That deadline is set
-    once: when the connection is built for its first request, at the first byte
-    for a later one (§7.1). A frontend that awaits a head and arms its timeout
-    all the same, on a read or on a write pass, brings back a connection that
-    lasts as long as its client sends a byte now and then. Pinned by
-    `the_bytes_of_a_first_request_head_do_not_move_its_deadline`,
+    once: when the client connects, or ends its TLS handshake, for its first
+    request, at the first byte for a later one (§7.1). A frontend that awaits a
+    head and arms its timeout all the same, on a read or on a write pass, brings
+    back a connection that lasts as long as its client sends a byte now and
+    then. Pinned by `the_bytes_of_a_first_request_head_do_not_move_its_deadline`,
     `a_later_request_head_has_request_timeout_from_its_first_byte` and
-    `a_response_that_ends_gives_the_next_request_its_deadline` (`mod.rs`), and
-    end to end by `slow_request_tests.rs`.
+    `a_response_that_ends_gives_the_next_request_its_deadline` (`mod.rs`), by
+    `what_comes_before_a_request_takes_from_its_time` (`crates/lib/src/http.rs`),
+    and end to end by `slow_request_tests.rs`.
 
 ---
 

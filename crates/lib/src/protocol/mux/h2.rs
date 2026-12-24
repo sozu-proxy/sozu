@@ -9050,37 +9050,28 @@ impl ConnectionH2 {
                         context.debug.set_interesting(true);
                     }
                     EndStreamAction::CloseDelimited => {
-                        // Logged as the close found it, before its end is queued.
-                        if stream.back.body_size == kawa::BodySize::Empty {
-                            debug!(
-                                "{} CLOSE DELIMITED H2 STREAM {} {:?}",
-                                log_context!(self),
-                                stream_gid,
-                                stream
-                            );
-                        }
-                        if !framing::end_at_close(&mut stream.back) {
-                            // A `Content-Length` body short of its length, or a chunked body cut
-                            // before its `0\r\n\r\n` or in its trailers, is truncated
-                            // (sozu-proxy/sozu#1633): RST_STREAM, never END_STREAM, as does
-                            // `ConnectionH1::terminate_close_delimited`. The blocks not yet
-                            // encoded go with it, among them a trailer block still waiting for
-                            // its closing flags, which the converter would otherwise
-                            // wait on forever; none of them touched the HPACK table
-                            // (sozu-proxy/sozu#1627).
-                            warn!(
-                                "{} H1 backend closed a {:?} response mid-body on H2 stream {}: emitting RST_STREAM",
-                                log_context!(self),
-                                stream.back.body_size,
-                                stream_gid
-                            );
-                            incr!(names::h1::BACKEND_EOF_BEFORE_MESSAGE_COMPLETE);
-                            stream.back.blocks.clear();
-                            debug_assert!(
-                                stream.back.is_error() && stream.back.blocks.is_empty(),
-                                "a truncated response ends in Error with nothing left to encode"
-                            );
-                        }
+                        // The backend is gone, and `ConnectionH1::handle_read` read no EOF, which
+                        // alone ends a body with neither `Content-Length` nor chunked coding
+                        // (RFC 9112 §8): whatever its framing, the body is truncated
+                        // (sozu-proxy/sozu#1633). RST_STREAM, never END_STREAM, as does
+                        // `ConnectionH1::cut_response`. The blocks not yet
+                        // encoded go with it, among them a trailer block still waiting for
+                        // its closing flags, which the converter would otherwise
+                        // wait on forever; none of them touched the HPACK table
+                        // (sozu-proxy/sozu#1627).
+                        warn!(
+                            "{} H1 backend lost in the middle of a {:?} response on H2 stream {}: emitting RST_STREAM",
+                            log_context!(self),
+                            stream.back.body_size,
+                            stream_gid
+                        );
+                        incr!(names::h1::BACKEND_EOF_BEFORE_MESSAGE_COMPLETE);
+                        framing::cut(&mut stream.back);
+                        stream.back.blocks.clear();
+                        debug_assert!(
+                            stream.back.is_error() && stream.back.blocks.is_empty(),
+                            "a truncated response ends in Error with nothing left to encode"
+                        );
                         stream.state = StreamState::Unlinked;
                         self.readiness.arm_writable();
                         context.debug.set_interesting(true);
@@ -15710,6 +15701,53 @@ pub(super) mod tests {
             !frames.iter().any(|(_, end_stream)| *end_stream != 0),
             "a truncated Content-Length body never ends cleanly: {frames:?}"
         );
+    }
+
+    /// The same for a body with neither `Content-Length` nor chunked coding.
+    /// The EOF of its backend ends it, and the read that meets that EOF does
+    /// (`ConnectionH1::handle_read`, `crates/lib/src/protocol/mux/h1.rs`): a
+    /// backend that is lost without one leaves it truncated (RFC 9112 §8).
+    ///
+    /// TO SEE THIS RED: in the `EndStreamAction::CloseDelimited` arm of
+    /// `ConnectionH2::end_stream`, call `framing::end_at_close` in place of
+    /// `framing::cut`. Stream 1 ends with DATA carrying END_STREAM.
+    #[test]
+    fn an_unframed_response_whose_backend_is_lost_ends_with_a_reset() {
+        let (_pool, mut connection, mut context, mut router, _peer) = two_requests_read(usize::MAX);
+        let first = connection.core.stream_table.get(1).expect("it is open");
+        let stream = &mut context.streams[first];
+        stream.context.keep_alive_backend = false;
+        let bytes: &[u8] = b"HTTP/1.1 200 OK\r\n\r\nabcd";
+        stream.back.storage.space()[..bytes.len()].copy_from_slice(bytes);
+        stream.back.storage.fill(bytes.len());
+        kawa::h1::parse(&mut stream.back, &mut kawa::h1::NoCallbacks);
+        assert!(
+            stream.back.is_main_phase() && stream.back.body_size == kawa::BodySize::Empty,
+            "premise: only the close ends this body, {:?}",
+            stream.back.parsing_phase
+        );
+        stream.state = StreamState::Unlinked;
+        connection.core.readiness.arm_writable();
+        drive_both_ways(&mut connection, &mut context, &mut router);
+        connection.core.end_stream(first, &mut context);
+        drive_both_ways(&mut connection, &mut context, &mut router);
+
+        assert_eq!(
+            frames_of_stream(&connection.socket.wire, 1),
+            [(1, false), (0, false), (3, false)],
+            "HEADERS, the DATA that came, then RST_STREAM: nothing ends the stream cleanly"
+        );
+    }
+
+    /// The type of each frame that `wire` carries on `stream_id`, and whether it
+    /// ends the stream (END_STREAM).
+    fn frames_of_stream(wire: &[u8], stream_id: u32) -> Vec<(u8, bool)> {
+        peer_frames(wire)
+            .expect("whole frames")
+            .iter()
+            .filter(|&&(_, _, id, _)| id == stream_id)
+            .map(|&(kind, flags, ..)| (kind, flags & parser::FLAG_END_STREAM != 0))
+            .collect()
     }
 
     /// The same block dropped while its stream stays parked:

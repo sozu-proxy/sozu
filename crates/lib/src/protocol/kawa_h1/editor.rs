@@ -2598,6 +2598,13 @@ impl HttpContext {
         // frontend that does not stick the previous request's cookie.
         self.sticky_session = None;
         self.affinity_key = None;
+        // Where the previous request went is not where this one goes. It may
+        // go nowhere: Sōzu answers it (a 400, a 404, a 408) before the router
+        // writes these again, and would log and count that answer under a
+        // cluster and a backend that never saw it.
+        self.cluster_id = None;
+        self.backend_id = None;
+        self.backend_address = None;
         self.cluster_metrics_incarnation = Default::default();
         self.method = None;
         self.authority = None;
@@ -2645,6 +2652,9 @@ impl HttpContext {
         // would leak across pipelined requests on the same connection).
         debug_assert!(
             self.method.is_none()
+                && self.cluster_id.is_none()
+                && self.backend_id.is_none()
+                && self.backend_address.is_none()
                 && self.sticky_session.is_none()
                 && self.authority.is_none()
                 && self.path.is_none()
@@ -2998,14 +3008,33 @@ mod tests {
 
         // Connection-level state is preserved
         assert!(ctx.closing);
-        assert_eq!(ctx.cluster_id.as_deref(), Some("cluster-1"));
-        assert_eq!(ctx.backend_id.as_deref(), Some("backend-1"));
-        // The request id is request-scoped: a keep-alive connection's next
-        // request must not inherit the previous one's.
+        // The cluster, the backend and the id are request-scoped: a keep-alive
+        // connection's next request must not inherit the previous one's.
+        assert_eq!(ctx.cluster_id, None);
+        assert_eq!(ctx.backend_id, None);
         assert_ne!(ctx.id, original_id);
         assert_eq!(ctx.id, next_id);
         assert_eq!(ctx.protocol, original_protocol);
         assert_eq!(ctx.public_address, original_public_address);
+    }
+
+    /// A request that Sōzu answers before it routes it (a 400, a 404, a 408)
+    /// has neither cluster nor backend. The logs and the metrics of that answer
+    /// named the ones of the request before it on the connection.
+    ///
+    /// TO SEE THIS RED: keep one of the three in `HttpContext::reset`.
+    #[test]
+    fn reset_forgets_where_the_previous_request_went() {
+        let mut ctx = make_context();
+        ctx.cluster_id = Some("cluster-1".into());
+        ctx.backend_id = Some("backend-1".into());
+        ctx.backend_address = Some("127.0.0.1:1026".parse().expect("a socket address"));
+
+        ctx.reset(Ulid::generate());
+
+        let logged = ctx.log_context();
+        assert_eq!((logged.cluster_id, logged.backend_id), (None, None));
+        assert_eq!(ctx.backend_address, None);
     }
 
     /// The response a context's editor builds for `bytes`, serialised.

@@ -146,6 +146,12 @@ pub trait SocketHandler {
     /// [`Self::socket_wants_write`] reports nothing to flush. Nothing to do
     /// for a handler that keeps nothing back.
     fn discard_pending(&mut self) {}
+    /// Whether a read or a write found that the peer reset the connection.
+    /// Both then answer [`SocketResult::Closed`], as they do once the peer
+    /// ended its stream. `false` for a handler that does not tell them apart.
+    fn was_reset(&self) -> bool {
+        false
+    }
 }
 
 /// Format the socket-layer log prefix `[<session_ulid_or_->]\tSOCKET\tSession(
@@ -284,8 +290,9 @@ fn log_socket_module_prefix(
 /// A read the kernel interrupted (`EINTR`) is retried at once, as
 /// [`flush_tls`] does for writes: it says nothing about the socket.
 ///
-/// The returned error, when there is one, is a transport failure the caller
-/// logs with its socket context; the result is then [`SocketResult::Error`].
+/// The returned error, when there is one, is a reset, whose result is
+/// [`SocketResult::Closed`], or a transport failure the caller logs with its
+/// socket context; the result is then [`SocketResult::Error`].
 pub(crate) fn plain_socket_read<R: Read>(
     stream: &mut R,
     buf: &mut [u8],
@@ -332,7 +339,7 @@ pub(crate) fn plain_socket_read<R: Read>(
             // later writes `EPIPE`, so each reset is counted once.
             ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => {
                 incr!(names::tcp::READ_RESET);
-                (0, SocketResult::Closed, None)
+                (0, SocketResult::Closed, Some(e))
             }
             ErrorKind::BrokenPipe | ErrorKind::ConnectionRefused => (0, SocketResult::Closed, None),
             _ => (0, SocketResult::Error, Some(e)),
@@ -354,9 +361,23 @@ fn tcp_socket_read(
     session_ulid: Option<Ulid>,
     configured_peer: Option<SocketAddr>,
 ) -> (usize, SocketResult) {
+    session_socket_read(stream, buf, session_ulid, configured_peer, &mut false)
+}
+
+/// [`tcp_socket_read`], which also sets `reset` when the peer reset the
+/// connection.
+fn session_socket_read(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    session_ulid: Option<Ulid>,
+    configured_peer: Option<SocketAddr>,
+    reset: &mut bool,
+) -> (usize, SocketResult) {
     let (size, result, fault) = plain_socket_read(stream, buf);
     if let Some(e) = fault {
         match e.kind() {
+            // Counted already, and not an error of the proxy.
+            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => *reset = true,
             // Noisy-expected transport failures: backend unreachable,
             // TCP_USER_TIMEOUT expiry, post-close reads. Keep a log line
             // so operators can still trend the rate, but `warn!` — this
@@ -391,6 +412,9 @@ fn tcp_socket_read(
 pub(crate) enum PlainWriteFault {
     /// The write loop ran [`MAX_LOOP_ITERATIONS`] times without settling.
     LoopLimit,
+    /// The peer reset the connection. This is the only fault of a write that
+    /// answers [`SocketResult::Closed`], and nothing logs it.
+    Reset,
     /// The socket failed with something other than `WouldBlock`, a reset, a
     /// broken pipe, a refused connection or an interruption.
     Io(std::io::Error),
@@ -405,7 +429,7 @@ fn plain_write_error(e: std::io::Error) -> (SocketResult, Option<PlainWriteFault
         ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => {
             incr!(names::tcp::WRITE_RESET);
             incr!(names::tcp::WRITE_ERROR);
-            (SocketResult::Closed, None)
+            (SocketResult::Closed, Some(PlainWriteFault::Reset))
         }
         ErrorKind::BrokenPipe | ErrorKind::ConnectionRefused => {
             incr!(names::tcp::WRITE_ERROR);
@@ -506,6 +530,7 @@ fn log_plain_write_fault(
     fault: PlainWriteFault,
 ) {
     match fault {
+        PlainWriteFault::Reset => {}
         PlainWriteFault::LoopLimit => error!(
             "{} MAX_LOOP_ITERATION reached in TcpStream::socket_write",
             log_socket_module_prefix(stream, session_ulid, configured_peer)
@@ -537,9 +562,11 @@ fn tcp_socket_write(
     buf: &[u8],
     session_ulid: Option<Ulid>,
     configured_peer: Option<SocketAddr>,
+    reset: &mut bool,
 ) -> (usize, SocketResult) {
     let (size, result, fault) = plain_socket_write(stream, buf);
     if let Some(fault) = fault {
+        *reset |= matches!(fault, PlainWriteFault::Reset);
         log_plain_write_fault(stream, session_ulid, configured_peer, fault);
     }
     (size, result)
@@ -550,9 +577,11 @@ fn tcp_socket_write_vectored(
     bufs: &[std::io::IoSlice],
     session_ulid: Option<Ulid>,
     configured_peer: Option<SocketAddr>,
+    reset: &mut bool,
 ) -> (usize, SocketResult) {
     let (size, result, fault) = plain_socket_write_vectored(stream, bufs);
     if let Some(fault) = fault {
+        *reset |= matches!(fault, PlainWriteFault::Reset);
         log_plain_write_fault(stream, session_ulid, configured_peer, fault);
     }
     (size, result)
@@ -564,11 +593,11 @@ impl SocketHandler for TcpStream {
     }
 
     fn socket_write(&mut self, buf: &[u8]) -> (usize, SocketResult) {
-        tcp_socket_write(self, buf, None, None)
+        tcp_socket_write(self, buf, None, None, &mut false)
     }
 
     fn socket_write_vectored(&mut self, bufs: &[std::io::IoSlice]) -> (usize, SocketResult) {
-        tcp_socket_write_vectored(self, bufs, None, None)
+        tcp_socket_write_vectored(self, bufs, None, None, &mut false)
     }
 
     fn socket_ref(&self) -> &TcpStream {
@@ -627,6 +656,9 @@ pub struct SessionTcpStream {
     /// Bytes the kernel has taken from this handler (wrapping). See
     /// [`SocketHandler::bytes_sent`].
     bytes_sent: usize,
+    /// See [`SocketHandler::was_reset`]. The kernel says it once, to the first
+    /// call that follows.
+    reset: bool,
 }
 
 /// The socket alone, for a [`Pipe`](crate::protocol::Pipe), whose own log lines name
@@ -668,17 +700,19 @@ impl SessionTcpStream {
             session_ulid,
             configured_peer,
             bytes_sent: 0,
+            reset: false,
         }
     }
 }
 
 impl SocketHandler for SessionTcpStream {
     fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult) {
-        tcp_socket_read(
+        session_socket_read(
             &mut self.stream,
             buf,
             Some(self.session_ulid),
             self.configured_peer,
+            &mut self.reset,
         )
     }
 
@@ -688,6 +722,7 @@ impl SocketHandler for SessionTcpStream {
             buf,
             Some(self.session_ulid),
             self.configured_peer,
+            &mut self.reset,
         );
         self.bytes_sent = self.bytes_sent.wrapping_add(size);
         (size, result)
@@ -699,6 +734,7 @@ impl SocketHandler for SessionTcpStream {
             bufs,
             Some(self.session_ulid),
             self.configured_peer,
+            &mut self.reset,
         );
         self.bytes_sent = self.bytes_sent.wrapping_add(size);
         (size, result)
@@ -739,6 +775,10 @@ impl SocketHandler for SessionTcpStream {
 
     fn bytes_sent(&self) -> Option<usize> {
         Some(self.bytes_sent)
+    }
+
+    fn was_reset(&self) -> bool {
+        self.reset
     }
 }
 
@@ -3007,6 +3047,58 @@ pub(crate) mod tests {
             stream.socket_write_vectored(&[std::io::IoSlice::new(b"after the reset")]);
         assert_eq!((size, result), (0, SocketResult::Closed));
         assert_eq!(proxy_count(names::tcp::WRITE_RESET) - before, 1);
+    }
+
+    /// A nonblocking loopback stream whose peer closed it: its FIN is there.
+    fn ended_stream() -> TcpStream {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("test listener must bind to a loopback port");
+        let address = listener
+            .local_addr()
+            .expect("test listener must report its local address");
+        let stream = std::net::TcpStream::connect(address).expect("loopback connect must complete");
+        drop(listener.accept().expect("loopback accept must complete"));
+        let read = stream
+            .peek(&mut [0; 1])
+            .expect("the peer must end its stream");
+        assert_eq!(read, 0, "premise: the peer sent nothing");
+        stream
+            .set_nonblocking(true)
+            .expect("mio requires a nonblocking stream");
+        TcpStream::from_std(stream)
+    }
+
+    /// `Closed` answers a reset as it does the end of the peer's stream, and
+    /// `was_reset` tells the two apart. The kernel reports a reset once, to the
+    /// first call that follows, a read or a write.
+    ///
+    /// TO SEE THIS RED: let `session_socket_read`, `tcp_socket_write` or
+    /// `tcp_socket_write_vectored` leave its `reset` as it is.
+    #[test]
+    fn a_session_stream_tells_a_reset_from_an_end_of_stream() {
+        type Call = fn(&mut SessionTcpStream) -> (usize, SocketResult);
+        let read: Call = |stream| stream.socket_read(&mut [0; 8]);
+        let write: Call = |stream| stream.socket_write(b"late");
+        let write_vectored: Call =
+            |stream| stream.socket_write_vectored(&[std::io::IoSlice::new(b"late")]);
+        let session = |stream| SessionTcpStream::new(stream, Ulid::generate(), None);
+
+        for (name, call) in [
+            ("read", read),
+            ("write", write),
+            ("vectored write", write_vectored),
+        ] {
+            let mut stream = session(reset_stream());
+            assert!(!stream.was_reset(), "{name}: nothing was asked yet");
+            assert_eq!(call(&mut stream), (0, SocketResult::Closed), "{name}");
+            assert!(stream.was_reset(), "{name}: the peer reset the connection");
+            assert_eq!(read(&mut stream), (0, SocketResult::Closed), "{name}");
+            assert!(stream.was_reset(), "{name}: the next EOF changes nothing");
+        }
+
+        let mut stream = session(ended_stream());
+        assert_eq!(read(&mut stream), (0, SocketResult::Closed));
+        assert!(!stream.was_reset(), "the peer ended its stream");
     }
 }
 

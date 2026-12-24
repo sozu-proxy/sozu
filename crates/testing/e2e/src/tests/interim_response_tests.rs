@@ -29,7 +29,7 @@ use super::{
     h2_utils::{
         H2_CLIENT_PREFACE, H2_FLAG_ACK, H2_FRAME_DATA, H2_FRAME_GOAWAY, H2_FRAME_SETTINGS, H2Frame,
         connect_with_small_receive_buffer, contains_rst_stream, extract_rst_streams,
-        grow_receive_buffer, h2_handshake, parse_h2_frames, raw_h2_connection,
+        grow_receive_buffer, h2_handshake, parse_h2_frames, raw_h2_connection, set_socket_buffer,
         setup_h2_listener_only, setup_h2_listener_with, stream_status_matches,
     },
     tests::create_local_address,
@@ -610,19 +610,7 @@ fn test_a_head_uses_the_room_of_the_message_before_it() {
 /// Make the sockets `listener` accepts hold a few kilobytes of what Sōzu
 /// writes, where the kernel would let them grow to megabytes.
 pub(super) fn shrink_send_buffer(listener: RawFd) {
-    let size: libc::c_int = 4096;
-    // SAFETY: `size` is a valid `c_int` for `SO_SNDBUF` and outlives the
-    // call. A `listener` that is not open makes it fail, which is checked.
-    let rc = unsafe {
-        libc::setsockopt(
-            listener,
-            libc::SOL_SOCKET,
-            libc::SO_SNDBUF,
-            &size as *const _ as *const libc::c_void,
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    assert_eq!(rc, 0, "SO_SNDBUF: {}", std::io::Error::last_os_error());
+    set_socket_buffer(listener, libc::SO_SNDBUF, 4096);
 }
 
 /// The backend dies in the middle of its response while the client is not

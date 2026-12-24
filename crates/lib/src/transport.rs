@@ -185,6 +185,13 @@ pub trait Transport {
     /// [`Self::socket_wants_write`] answers `false` from then on.
     fn discard_pending(&mut self) {}
 
+    /// Whether a read or a write found that the peer reset the connection. Both
+    /// answer `Closed` then, as they do once it ended its stream. `false` when
+    /// nothing tells the two apart.
+    fn was_reset(&self) -> bool {
+        false
+    }
+
     /// Queue the end of the outgoing stream behind the bytes already taken: the
     /// `close_notify` of TLS. The connection itself stays open. To be called once.
     fn socket_close(&mut self) {}
@@ -277,6 +284,10 @@ impl<S: SocketHandler> Transport for S {
 
     fn discard_pending(&mut self) {
         SocketHandler::discard_pending(self)
+    }
+
+    fn was_reset(&self) -> bool {
+        SocketHandler::was_reset(self)
     }
 
     fn socket_close(&mut self) {

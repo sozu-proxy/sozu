@@ -199,6 +199,12 @@
 
 - A client whose TLS handshake Sōzu refuses reads why. Sōzu closed the connection without sending the alert that rustls had ready, so the client could only report an unexpected end of stream, whether it had offered an old version of TLS, no cipher, group or ALPN protocol that the listener takes, or a certificate that the listener does not trust. RFC 8446 asks for this alert, and RFC 7301 requires it for ALPN.
 
+<!-- changelog-slot:first-request-timeout -->
+
+### Fixed
+
+- A client has `request_timeout` for its first request since it connected, as the documentation says, behind a PROXY protocol header (`expect_proxy`) and on an HTTP listener that looks for HTTP/2 (`h2c_prior_knowledge`) too. There, that time began again once the header was read, or once the first bytes told HTTP/1.1 from HTTP/2, so a slow client could take up to twice what the listener gives.
+
 <!-- changelog-slot:websocket-late-drain -->
 
 ### Fixed
@@ -534,6 +540,24 @@
 ### Fixed
 
 - A client that is slow to read keeps the responses that wait for it. When `front_timeout` passed while Sōzu held a whole response of which the client had taken nothing yet, a 504 took the place of that response. A client that sends several requests at once met it when it read the first responses slowly.
+
+<!-- changelog-slot:place-of-the-previous-request -->
+
+### Fixed
+
+- The answer that Sōzu gives to a request before it knows its cluster, such as the 404 of an unknown host, is no longer logged and counted under the cluster and the backend of the request before it on the same HTTP/1.1 connection. Their error counts included answers that they never gave.
+
+<!-- changelog-slot:body-cut-by-a-reset -->
+
+### Fixed
+
+- A response that its backend cut short with a reset no longer passes for a whole one. A body without `Content-Length` nor chunked encoding ends when the backend closes its connection, but not when that connection breaks (RFC 9112 §8), and Sōzu took the one for the other. An HTTP/2 client now gets `RST_STREAM(INTERNAL_ERROR)` in place of the end of the response, and `h1.backend_eof_before_message_complete` counts it. For an HTTP/1.1 client the connection closes, as it does behind a whole body of that kind: the protocol has no other word for it.
+
+<!-- changelog-slot:download-during-a-soft-stop -->
+
+### Fixed
+
+- An HTTP/2 client that downloads while its worker stops, an upgrade included, gets the whole response. When the client took it more slowly than the backend gave it, the download could stand still in the middle, although client and backend were both ready to go on, until the worker cut it after `h2_graceful_shutdown_deadline_seconds`, 5 s by default. HTTP/1.1 clients are not concerned.
 
 <!-- changelog-slot:passive-detection -->
 

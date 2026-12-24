@@ -2133,8 +2133,9 @@ pub struct MuxSetup<L: ListenerHandler + L7ListenerHandler> {
     pub frontend_token: Token,
     /// Without any stream yet. It names the session and holds its listener.
     pub context: Context<L>,
-    /// Armed when the client connected, and carried into the session rather than
-    /// armed again: the time given to the first request runs from there.
+    /// Armed when the client connected, or ended its TLS handshake, and carried into
+    /// the session rather than armed again: the time given to the first request runs
+    /// from there.
     pub timeout: TimeoutContainer,
     /// The backends of the worker. `HttpProxy` and `HttpsProxy` never replace
     /// theirs, so this is the one that every dial of the session would find.
@@ -2186,11 +2187,13 @@ impl<L: ListenerHandler + L7ListenerHandler> MuxSetup<L> {
         Some(self.build(frontend))
     }
 
-    fn build<Front, Back>(self, frontend: Connection<Front>) -> Mux<Front, L, Back>
+    fn build<Front, Back>(self, mut frontend: Connection<Front>) -> Mux<Front, L, Back>
     where
         Front: transport::Transport,
         Back: transport::Transport + std::fmt::Debug,
     {
+        // What the stages before this one left of that time, and not all of it again.
+        frontend.set_deadline(self.timeout.deadline());
         Mux {
             configured_frontend_timeout: self.configured_frontend_timeout,
             frontend_token: self.frontend_token,
@@ -2337,6 +2340,27 @@ impl<
         request.out.clear();
         request.storage.clear();
         self.frontend.try_resume_reading(&self.context);
+    }
+
+    /// Wake the backends whose reads wait for room in the buffer of a response
+    /// ([`Connection::try_resume_reading`]). The answer is whether one of them
+    /// has work for the inner loop of `Mux::ready_inner`.
+    ///
+    /// No event announces that room: it comes when the client takes what the
+    /// buffer held. `Mux::ready_inner` asks after each of its own writes, and
+    /// at the start of each pass for the writes made outside of one, by a
+    /// timeout (`Mux::timeout_inner`) or by a drain
+    /// (`Mux::drive_frontend_shutdown_io`). The event that let the client's
+    /// socket take those brings that pass, but the pass has nothing left to
+    /// write: the backend slept until its timeout, or was closed with the rest
+    /// of its response unread if it had closed behind it.
+    fn resume_backends(&mut self) -> bool {
+        let context = &self.context;
+        let mut has_work = false;
+        for backend in self.router.backends.values_mut() {
+            has_work |= backend.try_resume_reading(context) || backend.has_loop_work(context);
+        }
+        has_work
     }
 
     /// Whether the client has closed its side of the frontend connection, the
@@ -3781,6 +3805,10 @@ impl<
             return SessionResult::Close;
         }
 
+        // What a timeout or a drain wrote to the client since the last pass left
+        // room to a backend that waits for it.
+        self.resume_backends();
+
         // Start service timers on all active streams after the HUP check.
         // This mirrors session-level service_start/service_stop in Http(s)Session::ready()
         // to measure only CPU processing time, excluding epoll wait between cycles.
@@ -4317,11 +4345,8 @@ impl<
                     // backend's readiness now: a stale `true` would exit the
                     // loop with a backend armed and no socket event left to
                     // bring it back.
-                    let context = &mut self.context;
-                    for backend in self.router.backends.values_mut() {
-                        if backend.try_resume_reading(context) || backend.has_loop_work(context) {
-                            all_backends_readiness_are_empty = false;
-                        }
+                    if self.resume_backends() {
+                        all_backends_readiness_are_empty = false;
                     }
                 }
 
@@ -13475,6 +13500,114 @@ mod tests {
             "the first pass must wait for the client, not close"
         );
         assert_eq!(received, expected, "the client must receive the whole body");
+    }
+
+    /// How many bytes of a response an HTTP/2 client that reads slowly gets, and
+    /// whether the response ended. Its HTTP/1.1 backend has sent all of it, and
+    /// closed behind it if `closed`. If `drained`, the session is asked to stop
+    /// before each pass, as at every turn of a worker that stops: that writes to
+    /// the client too.
+    fn slow_h2_client_of_an_h1_backend(closed: bool, drained: bool) -> (usize, bool) {
+        /// SETTINGS_INITIAL_WINDOW_SIZE = 1 MiB, then a WINDOW_UPDATE of 1 MiB for
+        /// the connection: only the socket holds this client back.
+        const WIDE_WINDOWS: [u8; 28] = [
+            0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 16, 0, 0, // SETTINGS
+            0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 16, 0, 0, // WINDOW_UPDATE
+        ];
+        const BACKEND: Token = Token(1);
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut client) = h2_mux_past_preface(&pool);
+        socket2::SockRef::from(&client)
+            .set_recv_buffer_size(16 * 1024)
+            .expect("the client receive buffer must be settable");
+        socket2::SockRef::from(mux.frontend.socket())
+            .set_send_buffer_size(4096)
+            .expect("the frontend send buffer must be settable");
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let request = h2_get_frame(&mut encoder, 1, b"/large");
+        let frames = [&WIDE_WINDOWS[..], &request[..]].concat();
+        let slots = read_h2_requests(&mut mux, &mut client, &frames, 1);
+
+        // Room in the kernel for the whole response, so the backend can write
+        // all of it and close before sozu reads it.
+        let mut backend = link_to_new_h1_backend(&mut mux, slots[0], BACKEND);
+        let connection = mux.router.backends.get(&BACKEND).expect("linked above");
+        socket2::SockRef::from(connection.socket())
+            .set_recv_buffer_size(1 << 20)
+            .expect("the backend receive buffer must be settable");
+        socket2::SockRef::from(&backend)
+            .set_send_buffer_size(1 << 20)
+            .expect("the backend peer send buffer must be settable");
+        backend_reads_request(&mut mux, &mut backend, "/large");
+        let mut response =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {SLOW_BODY}\r\n\r\n").into_bytes();
+        response.resize(response.len() + SLOW_BODY, b'r');
+        deliver_to_backend(&mut mux, BACKEND, &mut backend, &response);
+        if closed {
+            backend
+                .shutdown(std::net::Shutdown::Write)
+                .expect("the backend peer must send its FIN");
+            std::thread::sleep(Duration::from_millis(20));
+            let connection = mux.router.backends.get_mut(&BACKEND).expect("linked above");
+            connection.readiness_mut().event.insert(Ready::HUP);
+        }
+        ready_pass(&mut mux);
+        assert!(
+            matches!(mux.router.backends.get(&BACKEND), Some(Connection::H1(h1))
+                if h1.parked_on_buffer_pressure),
+            "premise: the backend waits for room in the buffer of the response"
+        );
+
+        let mut received = Vec::new();
+        let mut last_read = Instant::now();
+        while !h2_stream_ended(&received, 1) && last_read.elapsed() < Duration::from_secs(1) {
+            let before = received.len();
+            drain_into(&mut client, &mut received);
+            std::thread::sleep(Duration::from_millis(1));
+            if drained {
+                assert!(
+                    !mux.shutting_down(),
+                    "a response in flight keeps the session"
+                );
+            }
+            // The kernel announces the room that the client just made, whoever
+            // has filled it since.
+            mux.frontend.readiness_mut().event.insert(Ready::WRITABLE);
+            ready_pass(&mut mux);
+            drain_into(&mut client, &mut received);
+            if received.len() > before {
+                last_read = Instant::now();
+            }
+        }
+        (
+            h2_stream_data(&received, 1).len(),
+            h2_stream_ended(&received, 1),
+        )
+    }
+
+    /// The body that [`slow_h2_client_of_an_h1_backend`] waits for: ten times what
+    /// the buffer of a response holds.
+    const SLOW_BODY: usize = 160 * 1024;
+
+    /// A drain writes to the client between two passes, and leaves room to a
+    /// backend that waits for it. The backend must read on. The client got what
+    /// the buffer held then, and nothing more, or the end of the stream if the
+    /// backend had closed.
+    ///
+    /// TO SEE THIS RED: remove the `resume_backends` at the start of
+    /// `Mux::ready_inner`.
+    #[test]
+    fn a_backend_reads_on_behind_what_a_drain_wrote() {
+        for closed in [false, true] {
+            for drained in [false, true] {
+                assert_eq!(
+                    slow_h2_client_of_an_h1_backend(closed, drained),
+                    (SLOW_BODY, true),
+                    "closed={closed} drained={drained}"
+                );
+            }
+        }
     }
 
     /// The loop budget yields only on real progress: at least one stream byte
