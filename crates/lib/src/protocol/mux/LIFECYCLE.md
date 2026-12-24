@@ -390,7 +390,16 @@ from `Mux::ready`. Termination may be triggered by:
   octets wait for a flow-control window (`ConnectionH2::waits_for_window`,
   `h2.rs`): no WINDOW_UPDATE follows the EOF, so those octets can never leave,
   and the close does not wait for them either
-  (`ConnectionH2::holds_stream_output`, `h2.rs`). A full hang-up
+  (`ConnectionH2::holds_stream_output`, `h2.rs`). Once the EOF is read
+  (`ConnectionH2::input_ended`), later edges come from the output, and the
+  READABLE that comes with them is no input any more: taken for some, it kept
+  the session, and the last octets of an answer, until a timeout. Pinned by
+  `an_edge_behind_the_end_of_a_client_brings_no_input` (`mod.rs`). A timeout
+  can end the last exchange of such a client, and no event follows to close the
+  session on: `Mux::needs_ready_pass` asks for the pass that does. Pinned by
+  `a_timeout_that_answers_a_half_closed_client_asks_for_the_pass_that_closes`
+  (`mod.rs`) and `test_a_504_ends_the_connection_of_a_half_closed_client`
+  (`crates/testing/e2e/src/tests/session_end_tests.rs`). A full hang-up
   (`Mux::client_is_gone`) is never in flight, nor does the close then wait for
   a flush: ERROR, or WRITE_CLOSED (mio's
   `is_write_closed`, `EPOLLHUP` or `EPOLLERR`, which a half-close never
@@ -672,6 +681,17 @@ StreamState:     Idle  → Link → Linked(Token) → Unlinked → Recycle
   second connection. Pinned by
   `a_full_pooled_h2_connection_is_not_reused_connected_or_connecting`
   (`router.rs`).
+
+  The backend's SETTINGS can say later that it takes fewer streams than that.
+  `ConnectionH2::relink_excess_streams` (`h2.rs`) then gives the requests past
+  the limit back to the router, the last ones first, for another connection.
+  Sent, they would come back refused (RFC 9113 §5.1.2) and be answered 502. A
+  request that has a frame on this connection, sent or ready to leave, stays.
+  Such a relink takes nothing from `max_connection_attempts`, since the backend
+  serves that many streams on each connection, unless it takes none at all.
+  Pinned by `the_requests_past_the_stream_limit_of_a_backend_go_elsewhere`
+  (`h2.rs`) and `test_requests_past_the_stream_limit_of_a_backend_go_elsewhere`
+  (`crates/testing/e2e/src/tests/h2_backend_stream_limit_tests.rs`).
 
   The pool scan matches a connection by the cluster id in its
   `Position::Client`, and skips one whose backend has left the configuration.
@@ -1461,7 +1481,10 @@ re-validates every delivery and puts an early one back — §7.6.
   acknowledgement-only pass arms nothing.
 - Handling: `Mux::timeout` inspects each stream's state (`Mux::timeout_inner`) and
   either writes a default 408/503/504 answer, forcefully terminates, or keeps
-  draining.
+  draining. A whole response stays, also when the client has taken none of it:
+  a client that pipelines may still be reading the one before, and a 504 used to
+  take the place of the next one. Pinned by
+  `a_whole_response_waits_for_a_client_that_takes_the_one_before` (`mod.rs`).
 - The head of an H1 request has one deadline, and none of its bytes moves it
   (`ConnectionH1::awaits_head`, `h1.rs`). That of the first
   request is `request_timeout` after its connection was built
@@ -2820,6 +2843,12 @@ terminated but started — part of the head or of the body arrived — it sets
 a backend `Connection: close` response mid-upload, and the answers sozu
 generates itself to a partly received request (400, 401, 413, 503, 504, or a
 408 after part of a head): each lingers, bounded by `request_timeout`. A
+whole request with another one behind it lingers too, whether the bytes of the
+next one are read already or wait in the socket: a client is not read while its
+request is in flight, but the READABLE event stays. Closed on those bytes, a
+client that pipelined behind a `Connection: close` lost the end of a large
+response. The next request may also come after the close, and then the reset
+still cuts what the client has not read. A
 request of which no byte arrived (the 408 `client_timeout` to a silent client,
 whose `stream.front` is still at `StatusLine` with empty storage) has nothing
 in flight to drain and closes at once, as before. The branch ends the linked
@@ -2847,8 +2876,11 @@ that EOF rather than close at once — on a socket error, after `LINGER_MAX_BYTE
 deadline: the listener's `request_timeout` from the response's completion,
 which `Mux::timeout_inner` enforces before any per-stream timeout handling.
 Nothing is allocated for the drain, and `Mux::shutting_down_inner` leaves a
-lingering session to its own deadline. Past either bound the close may still
-reset; the bounds cap what one client can make sozu read after its response.
+session that waits for the rest of a request to its own deadline. Behind a
+request that came whole it closes once what came is read: nobody will serve
+another one, and a worker would stop up to `request_timeout` later for it. Past
+either bound the close may still reset; the bounds cap what one client can make
+sozu read after its response.
 The close sets `stream.context.closing`, as every close this branch takes does:
 a TLS close is deferred until `close_notify` is flushed and `writable` runs
 again, and that pass then takes the `closing-context` exit instead of
@@ -2865,8 +2897,10 @@ begins (§7.7). Each close for an
 incomplete request increments `http.close.request_incomplete`. Pinned by the
 e2e `test_h1_early_response_mid_content_length_upload`,
 `test_h1_early_response_mid_chunked_upload`,
-`test_h1_early_response_survives_the_rest_of_the_upload` and
-`test_h1_early_response_survives_the_rest_of_the_upload_during_a_soft_stop`, and the unit
+`test_h1_early_response_survives_the_rest_of_the_upload`,
+`test_h1_early_response_survives_the_rest_of_the_upload_during_a_soft_stop` and
+`test_a_request_behind_the_last_one_does_not_cut_its_response`, and the units
+`a_close_lingers_when_another_request_waits_behind_the_answered_one` (`mod.rs`),
 `a_backend_that_answered_before_the_whole_request_is_not_pooled`,
 `a_deferred_tls_close_completes_the_response_once`,
 `a_drained_response_is_completed_once`,

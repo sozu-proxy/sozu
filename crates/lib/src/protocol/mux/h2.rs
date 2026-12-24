@@ -1030,6 +1030,9 @@ pub struct ConnectionH2 {
     /// connection closes after its final GOAWAY. See
     /// [`super::shared::Linger`].
     pub(super) linger: Linger,
+    /// Whether a read met the end of the peer's stream: nothing is left to read,
+    /// though epoll says READABLE again with every later edge of the socket.
+    pub(super) input_ended: bool,
     /// Whether the final GOAWAY this connection queued carried `NO_ERROR`.
     /// Selects the lingering close's bounds ([`Self::linger_budget`]): one
     /// that answers a protocol error or a flood lingers only briefly.
@@ -1893,10 +1896,9 @@ impl ConnectionH2 {
     /// What waits for a window cannot, once the client's end of input was
     /// read: no WINDOW_UPDATE follows it.
     fn holds_stream_output(&self, streams: &[Stream]) -> bool {
-        let input_ended = self.readiness.event.is_hup() && !self.readiness.event.is_readable();
         any_stream_id_matches(self.stream_table.streams(), |gid| {
             streams.get(gid).is_some_and(|stream| {
-                has_pending_back(stream) && !(input_ended && self.waits_for_window(stream))
+                has_pending_back(stream) && !(self.input_ended && self.waits_for_window(stream))
             })
         })
     }
@@ -2142,6 +2144,7 @@ impl ConnectionH2 {
             timeout_deadline: now.checked_add(timeout_duration),
             linger_timeout: timeout_duration,
             linger: Linger::Off,
+            input_ended: false,
             graceful_goaway: false,
             flow_control: h2_flow_control::H2FlowControl::new(DEFAULT_INITIAL_WINDOW_SIZE as i32),
             pending_table_size_update: None,
@@ -2962,6 +2965,7 @@ impl ConnectionH2 {
                 let event = self.position.bytes_in_event(size);
                 self.metric_events.push(event);
                 self.bytes.zero_bytes_read += size;
+                self.input_ended |= matches!(status, SocketResult::Closed | SocketResult::Error);
                 if update_readiness_after_read(size, status, &mut self.readiness) {
                     if matches!(self.position, Position::Server)
                         && self.drain.draining()
@@ -8034,11 +8038,105 @@ impl ConnectionH2 {
             // Our send window is only updated by WINDOW_UPDATEs we receive
             // from the peer (RFC 9113 §6.9).
         }
+        if self.position.is_client() {
+            self.relink_excess_streams(context);
+        }
 
         self.queue_parked_frames(context);
         self.output.push(&serializer::SETTINGS_ACKNOWLEDGEMENT);
         self.queue_output();
         MuxResult::Continue
+    }
+
+    /// Find another connection for the requests that this backend has no stream
+    /// for. The router gives a connection its requests before the backend's
+    /// SETTINGS say how many it takes at once, and a later SETTINGS frame may
+    /// lower that. A stream past the limit is refused (RFC 9113 §5.1.2), and the
+    /// client got a 502 for it.
+    ///
+    /// The last ones go, those that wait: a request the backend has a part of
+    /// stays, and so does one whose frames are ready to leave.
+    fn relink_excess_streams<L>(&mut self, context: &mut Context<L>)
+    where
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        let limit = self.peer_settings.settings_max_concurrent_streams as usize;
+        let excess = self.stream_table.len().saturating_sub(limit);
+        if excess == 0 {
+            return;
+        }
+        let streams = self.stream_table.streams().iter().rev();
+        let waiting: Vec<(StreamId, GlobalStreamId)> = streams
+            .map(|(&stream_id, &gid)| (stream_id, gid))
+            .filter(|&(_, gid)| {
+                let stream = &context.streams[gid];
+                !stream.front.consumed && !stream.front_bound_to_backend
+            })
+            .take(excess)
+            .collect();
+        debug!(
+            "{} the backend takes {} streams at once: {} requests go to another connection",
+            log_context!(self),
+            limit,
+            waiting.len()
+        );
+        // Back in the order of their arrival.
+        for (stream_id, gid) in waiting.into_iter().rev() {
+            if limit > 0 {
+                // Nothing failed: the backend serves that many on each
+                // connection. `max_connection_attempts` is for one that takes
+                // none. The first attempt stays, since it routed the request
+                // (`Router::plan_connect`).
+                let stream = &mut context.streams[gid];
+                stream.attempts = stream.attempts.saturating_sub(1).max(1);
+            }
+            self.relink_stream(stream_id, gid, context);
+        }
+    }
+
+    /// Give a request of which this backend has nothing back to the router,
+    /// which finds it another connection.
+    fn relink_stream<L>(
+        &mut self,
+        stream_id: StreamId,
+        gid: GlobalStreamId,
+        context: &mut Context<L>,
+    ) where
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        let stream = &mut context.streams[gid];
+        // Pre: it carries no frame of this connection (sozu-proxy/sozu#1632).
+        debug_assert!(
+            stream.front.out.is_empty() && !stream.front.consumed,
+            "a request that is sent elsewhere holds no frame encoded for this connection"
+        );
+        // Remove from reverse index before transitioning away from Linked.
+        if let StreamState::Linked(token) = stream.state {
+            remove_backend_stream(&mut context.backend_streams, token, gid);
+        }
+        stream.state = StreamState::Link;
+        context.pending_links.push_back(gid);
+        self.retire_backend_stream(stream_id, gid, context);
+    }
+
+    /// Forget a stream of a backend connection that goes on without it.
+    ///
+    /// It does not go through `Connection::end_stream`, so
+    /// `Backend.active_requests` is decremented here to keep load metrics honest.
+    fn retire_backend_stream<L>(
+        &mut self,
+        stream_id: StreamId,
+        gid: GlobalStreamId,
+        context: &mut Context<L>,
+    ) where
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        if let Position::Client(_, backend, BackendStatus::Connected) = &self.position {
+            context.record_backend_delta(backend, BackendChange::StreamsEnded(1));
+        }
+        // Retire from streams/prioriser/stream_last_activity_at and
+        // invalidate expect_write/expect_read if they reference this gid.
+        self.remove_dead_stream(stream_id, gid);
     }
 
     /// Hand the frame just queued in [`Self::output`] to the write side.
@@ -8197,6 +8295,11 @@ impl ConnectionH2 {
                 matches!(self.position, Position::Client(..)),
                 "only a backend connection retires streams on a received GOAWAY"
             );
+            let stream = &context.streams[*global_stream_id];
+            if !stream.front.consumed && !stream.front_bound_to_backend {
+                self.relink_stream(*stream_id, *global_stream_id, context);
+                continue;
+            }
             // Remove from reverse index before transitioning away from Linked.
             if let StreamState::Linked(token) = context.streams[*global_stream_id].state {
                 remove_backend_stream(&mut context.backend_streams, token, *global_stream_id);
@@ -8228,7 +8331,7 @@ impl ConnectionH2 {
                         stream_id
                     );
                 }
-            } else if stream.front_bound_to_backend {
+            } else {
                 // Encoded for this backend, not sent, not processed: answered
                 // with a whole 503 response rather than an error-terminated
                 // one. `forcefully_terminate_answer` leaves an empty response
@@ -8259,25 +8362,8 @@ impl ConnectionH2 {
                         stream_id
                     );
                 }
-            } else {
-                // Pre: a stream re-linked here carries no frame of this
-                // connection (sozu-proxy/sozu#1632).
-                debug_assert!(
-                    stream.front.out.is_empty(),
-                    "a stream re-linked after GOAWAY holds no frame encoded for this connection"
-                );
-                stream.state = StreamState::Link;
-                context.pending_links.push_back(*global_stream_id);
             }
-            // Both retry (!consumed) and terminated (consumed) paths remove the
-            // stream from self.streams without going through Connection::end_stream,
-            // so decrement Backend.active_requests here to keep load metrics honest.
-            if let Position::Client(_, backend, BackendStatus::Connected) = &self.position {
-                context.record_backend_delta(backend, BackendChange::StreamsEnded(1));
-            }
-            // Retire from streams/prioriser/stream_last_activity_at and
-            // invalidate expect_write/expect_read if they reference this gid.
-            self.remove_dead_stream(*stream_id, *global_stream_id);
+            self.retire_backend_stream(*stream_id, *global_stream_id, context);
         }
 
         // If no active streams remain, close immediately
@@ -26502,6 +26588,85 @@ pub(super) mod tests {
             0,
             "applying the ledger must return active_requests to zero"
         );
+    }
+
+    /// A backend says how many streams it takes at once after the router gave
+    /// its connection some: in its first SETTINGS, or later when it lowers the
+    /// limit. The requests past that limit of which it has nothing go back to
+    /// the router, in their order, and are charged to it no more. It used to be
+    /// sent them all, refused the last ones (RFC 9113 §5.1.2), and their clients
+    /// got a 502.
+    ///
+    /// The backend failed none of them, so they lose no attempt, except the
+    /// first one, which tells that a request was routed. A backend that takes
+    /// none at all is one that fails: `max_connection_attempts` ends that.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::handle_settings_frame`, do not call
+    /// `relink_excess_streams`. For the attempts, drop its `limit > 0`, or the
+    /// `max(1)` behind it.
+    #[test]
+    fn the_requests_past_the_stream_limit_of_a_backend_go_elsewhere() {
+        for (limit, kept, attempts) in [
+            (4, vec![0, 1, 2, 3], [1, 2, 1, 2]),
+            (2, vec![0, 1], [1, 2, 1, 1]),
+            // The second one has left: it stays, whatever its rank.
+            (1, vec![1], [1, 2, 1, 1]),
+            (0, vec![1], [1, 2, 1, 2]),
+        ] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 20, 16_384)));
+            let mut context = test_context(&pool);
+            let mut fixture = ledger_fixture(&pool);
+            let gids = open_streams(&mut fixture, &mut context, 4);
+            for (nth, &gid) in gids.iter().enumerate() {
+                context.link_stream(gid, mio::Token(1));
+                context.streams[gid].attempts = [1, 2][nth % 2];
+            }
+            context.streams[gids[1]].front.consumed = true;
+            let Connection::H2(shell) = &mut fixture.connection else {
+                unreachable!("the fixture was built as H2");
+            };
+
+            let settings = parser::Settings {
+                settings: vec![parser::Setting {
+                    identifier: parser::SETTINGS_MAX_CONCURRENT_STREAMS,
+                    value: limit,
+                }],
+                ack: false,
+            };
+            let result = shell.core.handle_settings_frame(settings, &mut context);
+
+            assert!(matches!(result, MuxResult::Continue), "limit {limit}");
+            let went: Vec<GlobalStreamId> = (0..gids.len())
+                .filter(|nth| !kept.contains(nth))
+                .map(|nth| gids[nth])
+                .collect();
+            assert_eq!(
+                Vec::from(context.pending_links.clone()),
+                went,
+                "limit {limit}"
+            );
+            for (nth, &gid) in gids.iter().enumerate() {
+                let state = if kept.contains(&nth) {
+                    StreamState::Linked(mio::Token(1))
+                } else {
+                    StreamState::Link
+                };
+                assert_eq!(context.streams[gid].state, state, "limit {limit}, {nth}");
+            }
+            assert_eq!(shell.core.stream_table.len(), kept.len(), "limit {limit}");
+            assert_eq!(
+                gids.iter()
+                    .map(|&gid| context.streams[gid].attempts)
+                    .collect::<Vec<_>>(),
+                attempts,
+                "limit {limit}"
+            );
+            assert_eq!(
+                reconcile(&context.backend_deltas),
+                (kept.len() as i64, 0),
+                "limit {limit}: the backend is charged with what it keeps"
+            );
+        }
     }
 
     /// A refused `start_stream` must charge nothing at all — not charge and

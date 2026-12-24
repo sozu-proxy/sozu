@@ -497,6 +497,30 @@
 
 - An HTTP/2 client that is in the middle of a DATA frame when its worker stops gets the final GOAWAY in every case. When Sōzu was dropping that frame, because the request was answered or cancelled, it closed the connection without waiting for the rest: the client did not learn which of its requests it could send again.
 
+<!-- changelog-slot:last-answer-of-a-half-closed-client -->
+
+### Fixed
+
+- The connection of a client that has ended its side closes behind the last answer it waits for. When that answer was the 504 of a backend that says nothing, or when an HTTP/2 client had been slow to take the end of it, Sōzu kept the connection and its buffers until `front_timeout`, 60 s by default.
+
+<!-- changelog-slot:request-behind-the-last-one -->
+
+### Fixed
+
+- An HTTP/1.1 client that sends one request more behind one that ends its connection, with `Connection: close` for example, gets the whole response to the latter. Sōzu closed the connection on the bytes of the request that it would not serve. The system then answers with a reset, which destroys what the client has not received yet: a large response could lose its end. Sōzu now closes its side only, and reads what is left for `request_timeout` at most.
+
+<!-- changelog-slot:stream-limit-of-a-backend -->
+
+### Fixed
+
+- The requests that an HTTP/2 backend has no room for go to another connection. A backend says how many requests it takes at once in its first frame (`SETTINGS_MAX_CONCURRENT_STREAMS`), and Sōzu had already given up to 100 of them to the new connection: the backend refused those past its limit, and the client got a 502 for each. So it was when a backend lowered its limit later.
+
+<!-- changelog-slot:whole-response-behind-a-slow-client -->
+
+### Fixed
+
+- A client that is slow to read keeps the responses that wait for it. When `front_timeout` passed while Sōzu held a whole response of which the client had taken nothing yet, a 504 took the place of that response. A client that sends several requests at once met it when it read the first responses slowly.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added
