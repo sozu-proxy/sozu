@@ -34,6 +34,13 @@ At each `interval`, the connector sends Sōzu the certificates that were added,
 renewed or deleted in the pki directory since the last check. A request that
 Sōzu refuses is sent again at the next one.
 
+A certificate is deleted when its directory is removed, or holds neither the
+`.crt` nor the `.key` any more. A directory that has one of them and cannot be
+loaded, because a file is missing, cannot be read or is not a certificate, keeps
+in Sōzu the certificate it had: a renewal may be writing it. The connector logs
+an error with the path and the cause at each check until it can load it, and
+goes on with the other directories.
+
 When Sōzu restarted since the last check, the connector sends it every
 certificate again, because a Sōzu without a saved state has lost them, and
 removes the ones deleted from the directory in the meantime. Until that check,

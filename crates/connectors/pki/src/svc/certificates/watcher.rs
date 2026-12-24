@@ -21,7 +21,7 @@ use sozu_command_lib::{
     proto::{command::request::RequestType, display::format_request_type},
 };
 use tokio::time::{interval, timeout};
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, error, info, trace};
 
 use crate::svc::{
     certificates::{self, Metadata, message},
@@ -56,8 +56,6 @@ static CERTIFICATE_REQUEST_EMITTED_ERROR: LazyLock<IntCounterVec> = LazyLock::ne
 pub enum Error {
     #[error("failed to find certificates at '{0}', {1}")]
     FindCertificates(PathBuf, certificates::Error),
-    #[error("failed to compute metadata from certificate '{0}', {1}")]
-    ComputeMetadata(PathBuf, certificates::Error),
     #[error("failed to compute message, {0}")]
     ComputeMessage(message::Error),
     #[error("failed to send request to update Sōzu certificate, {0}")]
@@ -131,10 +129,10 @@ pub struct Watcher {
     lifeline: Option<Lifeline>,
     /// Certificates that the running Sōzu accepted
     metadata: HashMap<PathBuf, Metadata>,
-    /// Certificates that a previous run of Sōzu accepted, and where they were
-    /// on disk. The current run holds them too if it loaded a saved state, so
-    /// those that left the disk have to be removed from it.
-    inherited: HashMap<Fingerprint, PathBuf>,
+    /// Certificates that a previous run of Sōzu accepted, and the directories
+    /// where they were on disk. The current run holds them too if it loaded a
+    /// saved state, so those that left the disk have to be removed from it.
+    inherited: HashMap<Fingerprint, HashSet<PathBuf>>,
 }
 
 impl Watcher {
@@ -200,11 +198,12 @@ impl Watcher {
                 number = self.metadata.len(),
                 "Sōzu restarted, send every certificate again"
             );
-            self.inherited.extend(
-                self.metadata
-                    .drain()
-                    .map(|(path, meta)| (meta.fingerprint, path)),
-            );
+            for (path, meta) in self.metadata.drain() {
+                self.inherited
+                    .entry(meta.fingerprint)
+                    .or_default()
+                    .insert(path);
+            }
         }
 
         Ok(())
@@ -255,26 +254,43 @@ impl Watcher {
             "Load pki from disk"
         );
 
-        let pki = certificates::find(&self.config.sozu.pki)
+        let certificates::Pki {
+            certificates,
+            mut metadata,
+            unusable,
+        } = certificates::find(&self.config.sozu.pki)
             .await
             .map_err(|err| Error::FindCertificates(self.config.sozu.pki.to_owned(), err))?;
 
-        info!(number = pki.len(), "Compute metadata for pki");
-        let mut metadata = HashMap::new();
-        for (path, certificate_and_key) in &pki {
-            metadata.insert(
-                path.to_owned(),
-                certificates::metadata(path.to_owned(), certificate_and_key)
-                    .await
-                    .map_err(|err| Error::ComputeMetadata(self.config.sozu.pki.to_owned(), err))?,
+        info!(number = certificates.len(), "Loaded pki from disk");
+
+        // A directory that is being renewed, or whose rights were changed by
+        // mistake, says nothing against the certificate that Sōzu serves. It
+        // counts as unchanged, so that nothing is sent for it.
+        for (path, err) in &unusable {
+            let accepted = self.metadata.get(path);
+            error!(
+                error = err.to_string(),
+                path = path.display().to_string(),
+                kept = accepted.is_some(),
+                "Could not load the certificate of a directory"
             );
+
+            if let Some(accepted) = accepted {
+                metadata.insert(path.to_owned(), accepted.to_owned());
+            }
         }
 
         // -----------------------------------------------------------------------------
         // Create messages to update Sōzu and send them
         debug!("Create diff and messages to send to the proxy");
-        let requests = message::create(self.config.sozu.listener, &self.metadata, &metadata, &pki)
-            .map_err(Error::ComputeMessage)?;
+        let requests = message::create(
+            self.config.sozu.listener,
+            &self.metadata,
+            &metadata,
+            &certificates,
+        )
+        .map_err(Error::ComputeMessage)?;
 
         let len = requests.len();
         debug!(number = len, "Number of requests to send to the proxy");
@@ -315,24 +331,35 @@ impl Watcher {
             info!(number = len, "Sent certificates requests to the proxy");
         }
 
-        self.remove_inherited(&metadata).await
+        self.remove_inherited(&metadata, &unusable).await
     }
 
     /// Remove from Sōzu the certificates of its previous run that left the
     /// disk since. Sōzu answers a removal it has nothing to do for with a
     /// success, and one that it refuses is sent again by the next lookup.
+    ///
+    /// A certificate that came from an `unusable` directory waits: whether it
+    /// left the disk is not known until the directory can be read again.
     #[tracing::instrument(skip_all)]
     async fn remove_inherited(
         &mut self,
         on_disk: &HashMap<PathBuf, Metadata>,
+        unusable: &HashMap<PathBuf, certificates::Error>,
     ) -> Result<(), Error> {
         let wanted: HashSet<_> = on_disk.values().map(|meta| &meta.fingerprint).collect();
         self.inherited
             .retain(|fingerprint, _| !wanted.contains(fingerprint));
 
-        for (fingerprint, path) in self.inherited.clone() {
+        for (fingerprint, paths) in self.inherited.clone() {
+            if paths.iter().any(|path| unusable.contains_key(path)) {
+                continue;
+            }
+            let Some(path) = paths.iter().next() else {
+                continue;
+            };
+
             let request = message::remove(self.config.sozu.listener, &fingerprint);
-            if self.send(&path, request).await? {
+            if self.send(path, request).await? {
                 self.inherited.remove(&fingerprint);
             }
         }
@@ -353,7 +380,7 @@ pub async fn lookup_every(config: Arc<ConnectorConfiguration>) -> Result<(), Err
 
     loop {
         if let Err(err) = watcher.lookup().await {
-            warn!(
+            error!(
                 error = err.to_string(),
                 "Could not lookup into pki directory and send updates to Sōzu"
             );
@@ -379,7 +406,7 @@ mod tests {
     use std::{
         fs,
         net::Shutdown,
-        os::unix::net::UnixListener,
+        os::unix::{fs::symlink, net::UnixListener},
         sync::{Mutex, MutexGuard},
         thread,
     };
@@ -390,9 +417,10 @@ mod tests {
         state::ConfigState,
     };
     use tempfile::TempDir;
+    use tokio::time::sleep;
 
     use super::*;
-    use crate::svc::config::Sozu;
+    use crate::svc::{config::Sozu, logging::capture};
 
     const LISTENER: &str = "127.0.0.1:8443";
 
@@ -518,11 +546,25 @@ mod tests {
         }
 
         fn write(&self, name: &str, (certificate, key): Pair) {
+            fs::create_dir_all(self.directory.path().join("pki").join(name))
+                .expect("to create a certificate directory");
+            fs::write(self.file(name, "crt"), certificate).expect("to write a certificate");
+            fs::write(self.file(name, "key"), key).expect("to write a key");
+        }
+
+        /// The certificate or the key of the directory `name`.
+        fn file(&self, name: &str, extension: &str) -> PathBuf {
             let directory = self.directory.path().join("pki").join(name);
-            fs::create_dir_all(&directory).expect("to create a certificate directory");
-            fs::write(directory.join(format!("{name}.crt")), certificate)
-                .expect("to write a certificate");
-            fs::write(directory.join(format!("{name}.key")), key).expect("to write a key");
+            directory.join(format!("{name}.{extension}"))
+        }
+
+        fn write_options(&self, name: &str, options: &str) {
+            let directory = self.directory.path().join("pki").join(name);
+            fs::write(directory.join("options.json"), options).expect("to write the options");
+        }
+
+        fn remove(&self, name: &str, extension: &str) {
+            fs::remove_file(self.file(name, extension)).expect("to remove a file");
         }
 
         fn delete(&self, name: &str) {
@@ -775,5 +817,178 @@ mod tests {
         bench.delete("copy");
         bench.lookup().await;
         assert_eq!(bench.held(), HashSet::from([fingerprint(RENEWED)]));
+    }
+
+    /// Something that is wrong with the directory "first", and how it gets so.
+    type Break = (&'static str, fn(&Bench));
+
+    /// What a renewal in progress or a mistake leaves in a directory.
+    const BREAKS: [Break; 6] = [
+        ("no key", |bench| bench.remove("first", "key")),
+        ("no certificate", |bench| bench.remove("first", "crt")),
+        ("an empty certificate", |bench| {
+            fs::write(bench.file("first", "crt"), "").expect("to write");
+        }),
+        ("half a certificate", |bench| {
+            fs::write(bench.file("first", "crt"), &FIRST.0[..200]).expect("to write");
+        }),
+        ("a broken chain", |bench| {
+            fs::write(bench.file("first", "crt"), broken_chain(FIRST)).expect("to write");
+        }),
+        ("links to nothing", |bench| {
+            for extension in ["crt", "key"] {
+                bench.remove("first", extension);
+                symlink("/nonexistent/file", bench.file("first", extension)).expect("to link");
+            }
+        }),
+    ];
+
+    /// The certificate, then an authority that is not base64.
+    fn broken_chain((certificate, _): Pair) -> String {
+        format!("{certificate}\n-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n")
+    }
+
+    /// Sōzu was told to remove a certificate that was still valid.
+    #[tokio::test]
+    async fn a_directory_that_cannot_be_loaded_keeps_its_certificate() {
+        capture::start();
+
+        for (what, make) in BREAKS {
+            let mut bench = Bench::start(&[("first", FIRST), ("second", SECOND)]).await;
+            bench.requests();
+
+            make(&bench);
+            for _ in 0..2 {
+                bench.lookup().await;
+                assert_eq!(bench.requests(), [], "nothing to say with {what}");
+            }
+
+            let path = bench.directory.path().join("pki").join("first");
+            let logged = capture::logged();
+            let errors: Vec<_> = logged
+                .lines()
+                .filter(|line| line.contains("ERROR") && line.contains(&format!("{path:?}")))
+                .collect();
+            assert_eq!(errors.len(), 2, "one error for each lookup with {what}");
+            assert!(errors[0].contains("kept=true"), "got {errors:?}");
+
+            bench.delete("first");
+            bench.write("first", RENEWED);
+            bench.lookup().await;
+            assert_eq!(
+                bench.requests(),
+                accepted(&["ReplaceCertificate"]),
+                "the renewal that follows {what}"
+            );
+            assert_eq!(
+                bench.held(),
+                HashSet::from([fingerprint(RENEWED), fingerprint(SECOND)])
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_emptied_directory_has_its_certificate_removed() {
+        let mut bench = Bench::start(&[("first", FIRST), ("second", SECOND)]).await;
+        bench.requests();
+        bench.write_options("first", "[]");
+
+        for extension in ["crt", "key"] {
+            assert_eq!(bench.held().len(), 2);
+            bench.remove("first", extension);
+            bench.lookup().await;
+        }
+
+        assert_eq!(bench.requests(), accepted(&["RemoveCertificate"]));
+        assert_eq!(bench.held(), HashSet::from([fingerprint(SECOND)]));
+    }
+
+    /// The error of one directory ended the lookup, for all the others too.
+    #[tokio::test]
+    async fn a_broken_chain_stops_no_other_certificate() {
+        let mut bench = Bench::start(&[]).await;
+
+        bench.write("first", FIRST);
+        fs::write(bench.file("first", "crt"), broken_chain(FIRST)).expect("to write");
+        bench.write("second", SECOND);
+        bench.lookup().await;
+        assert_eq!(bench.held(), HashSet::from([fingerprint(SECOND)]));
+
+        bench.write("first", FIRST);
+        bench.lookup().await;
+        assert_eq!(
+            bench.held(),
+            HashSet::from([fingerprint(FIRST), fingerprint(SECOND)])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_directory_that_cannot_be_loaded_keeps_its_certificate_across_a_restart() {
+        // "copy" goes while "first", which has the same certificate, cannot be
+        // read: Sōzu knows both under one fingerprint.
+        let mut bench = Bench::start(&[("second", SECOND)]).await;
+        bench.write("first", FIRST);
+        bench.write("copy", FIRST);
+        bench.lookup().await;
+
+        bench.restart(ConfigState::to_owned);
+        bench.remove("first", "key");
+        bench.delete("copy");
+        for _ in 0..2 {
+            bench.lookup().await;
+            assert_eq!(
+                bench.held(),
+                HashSet::from([fingerprint(FIRST), fingerprint(SECOND)])
+            );
+        }
+
+        // It goes with its directory, once that is known.
+        bench.delete("first");
+        bench.lookup().await;
+        assert_eq!(bench.held(), HashSet::from([fingerprint(SECOND)]));
+
+        // A Sōzu without a saved state gets it when it can be read.
+        bench.write("first", FIRST);
+        bench.lookup().await;
+        bench.restart(|_| ConfigState::new());
+        bench.remove("first", "key");
+        bench.lookup().await;
+        assert_eq!(bench.held(), HashSet::from([fingerprint(SECOND)]));
+        bench.write("first", FIRST);
+        bench.lookup().await;
+        assert_eq!(
+            bench.held(),
+            HashSet::from([fingerprint(FIRST), fingerprint(SECOND)])
+        );
+    }
+
+    /// The packaged unit passes no `-v`, which leaves the errors alone.
+    #[tokio::test]
+    async fn a_failed_lookup_is_an_error_in_the_log() {
+        capture::start();
+        let bench = Bench::start(&[]).await;
+        fs::remove_dir(bench.directory.path().join("pki")).expect("to remove the pki");
+
+        const FAILED: &str = "Could not lookup into pki directory";
+        let failed = async {
+            while !capture::logged().contains(FAILED) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            ended = lookup_every(bench.watcher.config.to_owned()) => {
+                panic!("the connector must try again, got {ended:?}")
+            }
+            failed = timeout(Duration::from_secs(10), failed) => {
+                failed.expect("the failure to be logged");
+            }
+        }
+
+        let logged = capture::logged();
+        let error = logged.lines().find(|line| line.contains(FAILED));
+        assert!(
+            error.is_some_and(|line| line.contains("ERROR")),
+            "got {error:?}"
+        );
     }
 }

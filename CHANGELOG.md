@@ -507,6 +507,9 @@
 - `sozu exporter pulsar` says when it cannot connect to the events socket, with a warning when it starts to wait and a line when it is connected. It waited for as long as it took without a word, whether Sōzu was stopped or had no `events_socket`.
 - The Prometheus, Pulsar and PKI connectors no longer write the headers of an HTTP request in the spans of their server, nor, for the Prometheus one, their configuration with the DSN of Sentry. A span goes to Sentry with its fields, and to the log with each line written inside it: a scrape that failed wrote both, an `Authorization` header included.
 - The three connectors stop with an error that names the `dsn` of `[sentry]` when Sentry cannot read it, as with the `https://...` of their `example.config.toml`. It was a panic.
+- `sozu-pki-connector` no longer removes from Sōzu a certificate whose directory it cannot load. A check that fell while a renewal was writing the files, or after a wrong `chmod`, sent `RemoveCertificate` for a certificate that was still valid, and the clients of its names were served the default one until the next good check. The certificate now stays until its directory can be loaded, is removed, or holds neither the `.crt` nor the `.key` any more.
+- `sozu-pki-connector` skips the directory that has an invalid certificate in its chain. That one directory stopped every check, so that no certificate at all was added, renewed or removed until it was repaired, and the log named the pki directory, not the faulty one.
+- `sozu-pki-connector` logs as errors a directory that it cannot load, with its path and the cause, and a check that failed as a whole, because Sōzu does not answer for instance. They were warnings, which the packaged systemd unit does not show.
 
 <!-- changelog-slot:vendored-crates-ci -->
 

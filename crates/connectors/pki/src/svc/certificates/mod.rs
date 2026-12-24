@@ -4,8 +4,8 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    io,
-    path::PathBuf,
+    io::{self, ErrorKind},
+    path::{Path, PathBuf},
 };
 
 use sozu_command_lib::{
@@ -19,7 +19,7 @@ use tokio::{
     fs,
     task::{JoinError, spawn_blocking as blocking},
 };
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 pub mod diff;
 pub mod message;
@@ -38,6 +38,8 @@ pub enum Error {
     DirectoryName(PathBuf),
     #[error("failed to read path '{0}', {1}")]
     Read(PathBuf, io::Error),
+    #[error("there is no certificate in '{0}'")]
+    NoCertificate(PathBuf),
     #[error("failed to parse pem, '{0}'")]
     ParsePem(CertificateError),
     #[error("failed to parse x509 from pem, '{0}'")]
@@ -83,61 +85,99 @@ impl Metadata {
 }
 
 // -------------------------------------------------------------------------------------
+// Pki
+
+/// What the directories of the pki hold.
+#[derive(Default, Debug)]
+pub struct Pki {
+    /// The certificates that can be sent to Sōzu
+    pub certificates: HashMap<PathBuf, CertificateAndKey>,
+    /// What tells a certificate of `certificates` from the one that was there
+    /// before, under the same paths
+    pub metadata: HashMap<PathBuf, Metadata>,
+    /// The directories that hold a certificate or a key which cannot be used,
+    /// for now at least: a renewal may be writing it
+    pub unusable: HashMap<PathBuf, Error>,
+}
+
+// -------------------------------------------------------------------------------------
 // Helpers
 
+/// Read every directory of the pki at `path`.
 #[tracing::instrument]
-pub async fn find(path: &PathBuf) -> Result<HashMap<PathBuf, CertificateAndKey>, Error> {
+pub async fn find(path: &Path) -> Result<Pki, Error> {
     let mut scanner = fs::read_dir(path)
         .await
         .map_err(|err| Error::ReadDir(path.to_owned(), err))?;
 
-    let mut acc = HashMap::new();
+    let mut pki = Pki::default();
     while let Some(entry) = scanner.next_entry().await.map_err(Error::ReadEntry)? {
         let path = entry.path();
 
-        if path.is_dir() {
-            debug!(
-                path = path.display().to_string(),
-                "Found certificate directory"
-            );
+        match fs::metadata(&path).await {
+            Ok(entry) if entry.is_dir() => {}
+            // Not there: removed since the directory was listed, or a link to
+            // nothing.
+            Err(err) if err.kind() != ErrorKind::NotFound => {
+                pki.unusable.insert(path.to_owned(), Error::Read(path, err));
+                continue;
+            }
+            _ => {
+                warn!(
+                    path = path.display().to_string(),
+                    "Found a path in certificate directory which is not a directory"
+                );
+                continue;
+            }
+        }
 
-            // Read certificates and key from path
-            let certificate_and_key = match read(path.to_owned()).await {
-                Ok(Some(certificate_and_key)) => certificate_and_key,
-                Ok(None) => {
-                    warn!(
-                        path = path.display().to_string(),
-                        "Could not read certificates and key"
-                    );
+        debug!(
+            path = path.display().to_string(),
+            "Found certificate directory"
+        );
 
-                    continue;
-                }
-                Err(err) => {
-                    warn!(
-                        error = err.to_string(),
-                        path = path.display().to_string(),
-                        "Could not read certificates and key"
-                    );
-
-                    continue;
-                }
-            };
-
-            // Compute there metadata
-            acc.insert(path, certificate_and_key);
-        } else {
-            warn!(
-                path = path.display().to_string(),
-                "Found a path in certificate directory which is not a directory"
-            );
+        match load(&path).await {
+            Ok(Some((certificate_and_key, metadata))) => {
+                pki.certificates
+                    .insert(path.to_owned(), certificate_and_key);
+                pki.metadata.insert(path, metadata);
+            }
+            Ok(None) => {
+                warn!(
+                    path = path.display().to_string(),
+                    "Found a directory that holds neither a certificate nor a key"
+                );
+            }
+            Err(err) => {
+                pki.unusable.insert(path, err);
+            }
         }
     }
 
-    Ok(acc)
+    debug_assert!(
+        pki.certificates
+            .keys()
+            .all(|path| pki.metadata.contains_key(path) && !pki.unusable.contains_key(path)),
+        "a directory is either loaded, with its metadata, or unusable"
+    );
+
+    Ok(pki)
 }
 
+/// Read the certificate of one directory, and what tells it from another.
+async fn load(path: &Path) -> Result<Option<(CertificateAndKey, Metadata)>, Error> {
+    let Some(certificate_and_key) = read(path).await? else {
+        return Ok(None);
+    };
+    let metadata = metadata(path.to_owned(), &certificate_and_key)?;
+
+    Ok(Some((certificate_and_key, metadata)))
+}
+
+/// Read the certificate, the key and the options of one directory. `None` when
+/// it holds neither the first nor the second.
 #[tracing::instrument]
-pub async fn read(path: PathBuf) -> Result<Option<CertificateAndKey>, Error> {
+pub async fn read(path: &Path) -> Result<Option<CertificateAndKey>, Error> {
     // ---------------------------------------------------------------------------------
     // Retrieve name of the current directory
     let name = path
@@ -153,51 +193,39 @@ pub async fn read(path: PathBuf) -> Result<Option<CertificateAndKey>, Error> {
 
     // ---------------------------------------------------------------------------------
     // Load certificates, key and optional options
-    let certificates = split_certificate_chain(
-        fs::read_to_string(&certificates_path)
-            .await
-            .map_err(|err| Error::Read(certificates_path, err))?,
-    );
-
-    // Skip if there is no certificate
-    let (certificate, certificate_chain) = match certificates.len() {
-        0 => {
-            warn!(
-                error = "there is no certificate",
-                path = path.display().to_string(),
-                "Could not parse certificates"
-            );
-
+    let certificates = match fs::read_to_string(&certificates_path).await {
+        Ok(certificates) => split_certificate_chain(certificates),
+        Err(_) if is_absent(&certificates_path).await && is_absent(&key_path).await => {
             return Ok(None);
         }
-        1 => (certificates[0].to_string(), vec![]),
-        _ => (certificates[0].to_string(), certificates[1..].to_vec()),
+        Err(err) => return Err(Error::Read(certificates_path, err)),
+    };
+
+    let (certificate, certificate_chain) = match certificates.split_first() {
+        Some((certificate, chain)) => (certificate.to_owned(), chain.to_vec()),
+        None => return Err(Error::NoCertificate(certificates_path)),
     };
 
     let key = fs::read_to_string(&key_path)
         .await
         .map_err(|err| Error::Read(key_path, err))?;
 
-    // Check if the path exists, see [std::path::Path::exists] method
-    let mut versions = vec![];
-    if fs::metadata(&tls_path).await.is_ok() {
-        let options = fs::read_to_string(&tls_path)
-            .await
-            .map_err(|err| Error::Read(tls_path.to_owned(), err))?;
-
-        match blocking(move || serde_json::from_str(&options)).await? {
-            Ok(options) => {
-                versions = options;
-            }
+    let versions = match fs::read_to_string(&tls_path).await {
+        Ok(options) => match blocking(move || serde_json::from_str(&options)).await? {
+            Ok(versions) => versions,
             Err(err) => {
-                warn!(
+                error!(
                     error = err.to_string(),
                     path = tls_path.display().to_string(),
                     "Could not deserialize TLS versions, skip it.."
                 );
+
+                vec![]
             }
-        }
-    }
+        },
+        Err(err) if err.kind() == ErrorKind::NotFound => vec![],
+        Err(err) => return Err(Error::Read(tls_path, err)),
+    };
 
     // ---------------------------------------------------------------------------------
     // Parse certificate to retrieve SAN and CN attributes from pem
@@ -214,11 +242,16 @@ pub async fn read(path: PathBuf) -> Result<Option<CertificateAndKey>, Error> {
     }))
 }
 
+/// Whether nothing has this name: neither a file that cannot be read, nor a link
+/// to nothing.
+async fn is_absent(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .await
+        .is_err_and(|err| err.kind() == ErrorKind::NotFound)
+}
+
 #[tracing::instrument(skip(certificate_and_key))]
-pub async fn metadata(
-    path: PathBuf,
-    certificate_and_key: &CertificateAndKey,
-) -> Result<Metadata, Error> {
+pub fn metadata(path: PathBuf, certificate_and_key: &CertificateAndKey) -> Result<Metadata, Error> {
     let names = certificate_and_key.names.iter().cloned().collect();
 
     // ---------------------------------------------------------------------------------
@@ -295,22 +328,16 @@ mod tests {
         let mut versions = Vec::new();
         let mut logs = Vec::new();
         for _ in 0..2 {
-            let pki = find(&directory.path().to_owned())
-                .await
-                .expect("the pki is read");
-            let on_disk = metadata(app.to_owned(), &pki[&app])
-                .await
-                .expect("the metadata of the certificate");
-            let on_disk = HashMap::from([(app.to_owned(), on_disk)]);
-            for (_, request) in
-                message::create(listener, &known, &on_disk, &pki).expect("the requests")
+            let pki = find(directory.path()).await.expect("the pki is read");
+            for (_, request) in message::create(listener, &known, &pki.metadata, &pki.certificates)
+                .expect("the requests")
             {
                 let RequestType::AddCertificate(add) = request else {
                     panic!("the certificate is new, got {request:?}");
                 };
                 versions.extend(add.certificate.versions);
             }
-            known = on_disk;
+            known = pki.metadata;
             let logged = std::mem::take(&mut *lines.0.lock().expect("the captured lines"));
             logs.push(String::from_utf8(logged).expect("text"));
         }
