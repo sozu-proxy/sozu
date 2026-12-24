@@ -28,6 +28,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use sozu_command_lib::proto::command::{
+    SocketAddress, UpdateHttpsListenerConfig, request::RequestType,
+};
 use sozu_lib::protocol::mux::hpack::{
     Decoder, DecoderError, Encoder, Representation, encode_integer,
 };
@@ -590,6 +593,86 @@ fn test_h2_hpack_header_list_at_the_limit() {
             3,
             "HPACK: a header list past the limit is refused and the decoder stays in step",
             try_h2_hpack_header_list_at_the_limit,
+        ),
+        State::Success,
+    );
+}
+
+/// A listener whose `h2_max_header_list_size` is lowered at runtime announces
+/// the new limit in the SETTINGS of the next connection, and refuses the
+/// request that passes it. The connection opened before the update was told
+/// 65536, the default.
+///
+/// TO SEE THIS RED: delete `settings_max_header_list_size` from the
+/// `local_settings` of `ConnectionH2::new`
+/// (`crates/lib/src/protocol/mux/h2.rs`): both connections then read 65536.
+fn try_h2_hpack_header_list_limit_is_announced() -> State {
+    const LOWERED: u32 = 4096;
+    let (mut worker, backends, front_port) = setup_h2_test("H2-HPACK-ANNOUNCED", 1);
+    let mut before = raw_h2_connection(front_addr(front_port));
+    let default_limit = h2_handshake(&mut before).max_header_list_size;
+    drop(before);
+
+    worker.send_proxy_request_type(RequestType::UpdateHttpsListener(
+        UpdateHttpsListenerConfig {
+            address: SocketAddress::new_v4(127, 0, 0, 1, front_port),
+            h2_max_header_list_size: Some(LOWERED),
+            ..Default::default()
+        },
+    ));
+    worker.read_to_last();
+
+    let mut tls = raw_h2_connection(front_addr(front_port));
+    let lowered_limit = h2_handshake(&mut tls).max_header_list_size;
+    let mut encoder = Encoder::new();
+    let under = vec![b'b'; 3000];
+    let over = vec![b'b'; LOWERED as usize];
+    let too_large = request_block(
+        &mut encoder,
+        Representation::WithoutIndexing,
+        false,
+        &[(b"x-big", &over)],
+    );
+    let fits = request_block(
+        &mut encoder,
+        Representation::WithoutIndexing,
+        false,
+        &[(b"x-big", &under)],
+    );
+    let sent =
+        send_block(&mut tls, 1, &too_large, 16_000) && send_block(&mut tls, 3, &fits, 16_000);
+    // The refusal of stream 1 leaves before the response of stream 3.
+    let frames = read_until_done(&mut tls, &[3], Duration::from_secs(5));
+    log_frames("HPACK announced limit", &frames);
+    let refused = contains_rst_stream_with_error(&frames, 1, H2_ERROR_ENHANCE_YOUR_CALM);
+    let mut decoder = Decoder::new();
+    let served = matches!(&decode_responses(&mut decoder, &frames), Ok(responses) if all_ok(responses, &[3]));
+
+    let infra_ok = teardown(tls, front_port, worker, backends);
+    println!(
+        "HPACK announced limit - default={default_limit:?} lowered={lowered_limit:?} sent={sent} \
+         served={served} refused={refused}"
+    );
+    if infra_ok
+        && default_limit == Some(MAX_HEADER_LIST_SIZE as u32)
+        && lowered_limit == Some(LOWERED)
+        && sent
+        && served
+        && refused
+    {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_h2_hpack_header_list_limit_is_announced() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "HPACK: the configured limit of a header list is announced in SETTINGS",
+            try_h2_hpack_header_list_limit_is_announced,
         ),
         State::Success,
     );

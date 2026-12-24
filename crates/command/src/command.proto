@@ -465,7 +465,8 @@ message UpdateHttpListenerConfig {
     optional uint64 h2_max_rst_stream_abusive_lifetime   = 30;
     // Floor of the cap on peer-provoked RST_STREAM frames the server emits (CVE-2025-8671)
     optional uint64 h2_max_rst_stream_emitted_lifetime   = 31;
-    // Maximum HPACK-decoded header list size per request (RFC 9113 §6.5.2)
+    // Maximum HPACK-decoded header list size per request, announced to the
+    // peer in SETTINGS and enforced (RFC 9113 §6.5.2)
     optional uint32 h2_max_header_list_size          = 32;
     // Maximum HPACK dynamic table size accepted from the peer
     optional uint32 h2_max_header_table_size         = 33;
@@ -579,7 +580,8 @@ message UpdateHttpsListenerConfig {
     optional uint64 h2_max_rst_stream_abusive_lifetime   = 30;
     // Floor of the cap on peer-provoked RST_STREAM frames the server emits (CVE-2025-8671)
     optional uint64 h2_max_rst_stream_emitted_lifetime   = 31;
-    // Maximum HPACK-decoded header list size per request (RFC 9113 §6.5.2)
+    // Maximum HPACK-decoded header list size per request, announced to the
+    // peer in SETTINGS and enforced (RFC 9113 §6.5.2)
     optional uint32 h2_max_header_list_size          = 32;
     // Maximum HPACK dynamic table size accepted from the peer
     optional uint32 h2_max_header_table_size         = 33;
@@ -775,8 +777,9 @@ message HttpListenerConfig {
     // backend-failure INTERNAL_ERROR) and `NoError` resets are not counted.
     // Default: 10000.
     optional uint64 h2_max_rst_stream_emitted_lifetime = 27;
-    // Maximum accumulated HPACK-decoded header list size per request
-    // (SETTINGS_MAX_HEADER_LIST_SIZE, RFC 9113 §6.5.2). Default: 65536.
+    // Maximum accumulated HPACK-decoded header list size per request. Sōzu
+    // announces it to the peer (SETTINGS_MAX_HEADER_LIST_SIZE, RFC 9113
+    // §6.5.2) and enforces it. Default: 65536.
     optional uint32 h2_max_header_list_size = 24;
     // Per-stream idle timeout, in seconds. An open H2 stream that receives
     // no meaningful application data (non-empty DATA or HEADERS frames) for
@@ -972,8 +975,9 @@ message HttpsListenerConfig {
     // backend-failure INTERNAL_ERROR) and `NoError` resets are not counted.
     // Default: 10000.
     optional uint64 h2_max_rst_stream_emitted_lifetime = 39;
-    // Maximum accumulated HPACK-decoded header list size per request
-    // (SETTINGS_MAX_HEADER_LIST_SIZE, RFC 9113 §6.5.2). Default: 65536.
+    // Maximum accumulated HPACK-decoded header list size per request. Sōzu
+    // announces it to the peer (SETTINGS_MAX_HEADER_LIST_SIZE, RFC 9113
+    // §6.5.2) and enforces it. Default: 65536.
     optional uint32 h2_max_header_list_size = 34;
     // When true, every HTTP request served on this listener must have its
     // `:authority` / `Host` host exact-match the TLS SNI that was negotiated

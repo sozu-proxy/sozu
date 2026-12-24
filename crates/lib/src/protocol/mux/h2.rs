@@ -2112,6 +2112,9 @@ impl ConnectionH2 {
         let buffer = buffers.checkout()?;
         let local_settings = H2Settings {
             settings_max_concurrent_streams: connection_config.max_concurrent_streams,
+            // The limit that `flood_config` enforces on a header block, so that the
+            // peer can keep under it (RFC 9113 §6.5.2).
+            settings_max_header_list_size: flood_config.max_header_list_size(),
             ..H2Settings::default()
         };
         // RFC 7541 §4.2: enforce SETTINGS_HEADER_TABLE_SIZE as the upper bound
@@ -28278,6 +28281,83 @@ pub(super) mod tests {
             &serializer::SETTINGS_ACKNOWLEDGEMENT,
             "the ACK of the client's SETTINGS must close the preface"
         );
+    }
+
+    /// `h2_max_header_list_size` is enforced on every header block, and the
+    /// client reads the same number in the SETTINGS of the preface: it can then
+    /// keep under the limit rather than be refused (RFC 9113 §6.5.2).
+    ///
+    /// TO SEE THIS RED: delete `settings_max_header_list_size` from the
+    /// `local_settings` of `ConnectionH2::new`. The first SETTINGS then says
+    /// 65536 for a listener that refuses past 4096.
+    #[test]
+    fn the_header_list_limit_of_the_listener_is_announced_in_settings() {
+        use std::io::Read as _;
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        for (configured, announced) in [(None, MAX_HEADER_LIST_SIZE as u32), (Some(4096), 4096)] {
+            let flood_config = H2FloodConfig::from_optional(
+                None, None, None, None, None, None, None, None, None, None, configured, None, None,
+                None,
+            );
+            assert_eq!(
+                flood_config.max_header_list_size(),
+                announced,
+                "premise: this is the limit the connection enforces"
+            );
+            let (socket, mut peer) = connected_socket();
+            let mut connection = H2Shell::new(
+                Ulid::generate(),
+                BackpressuredTlsSocket::new(socket, 0, 0),
+                Position::Server,
+                &mut PoolBufferSource::new(Rc::downgrade(&pool)),
+                flood_config,
+                H2ConnectionConfig::default(),
+                Duration::from_secs(30),
+                None,
+                Duration::from_secs(30),
+                Some((H2StreamId::Zero, CLIENT_PREFACE_SIZE)),
+                Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+                Instant::now(),
+            )
+            .expect("a pool with free buffers must yield an H2 connection");
+            let mut context = test_context(&pool);
+            let mut router = Router::new(Duration::from_secs(30), Duration::from_secs(30));
+
+            let mut preface = serializer::H2_PRI.as_bytes().to_vec();
+            preface.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+            let now = connection.core.now;
+            liveness_read(
+                &mut connection,
+                &mut context,
+                &mut router,
+                &mut peer,
+                now,
+                &preface,
+            );
+            liveness_write(&mut connection, &mut context, &mut router);
+
+            let entry = parser::SETTINGS_ENTRY_SIZE as usize;
+            let mut wire =
+                vec![0u8; parser::FRAME_HEADER_SIZE + entry * parser::SETTINGS_COUNT as usize];
+            peer.set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("loopback read timeout must be settable");
+            peer.read_exact(&mut wire)
+                .expect("the peer must receive the SETTINGS of the preface");
+            assert_eq!(wire[3], 4, "the first frame must be SETTINGS");
+            let limits: Vec<u32> = wire[parser::FRAME_HEADER_SIZE..]
+                .chunks_exact(entry)
+                .filter(|setting| {
+                    setting[..2] == parser::SETTINGS_MAX_HEADER_LIST_SIZE.to_be_bytes()
+                })
+                .map(|setting| u32::from_be_bytes(setting[2..].try_into().unwrap()))
+                .collect();
+            assert_eq!(
+                limits,
+                [announced],
+                "h2_max_header_list_size {configured:?}"
+            );
+        }
     }
 
     /// A backend that sends SETTINGS again, without granting any connection

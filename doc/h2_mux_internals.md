@@ -285,7 +285,7 @@ Configurable thresholds with safe compile-time defaults:
 | `max_empty_data_per_window` | 2000 | CVE-2019-9518 | Empty Frames Attack |
 | `max_window_update_stream0_per_window` | 2000 | (rate cap) | Unsolicited stream-0 WINDOW_UPDATE CPU-burn (two per DATA frame sent are credited) |
 | `max_continuation_frames` | 20 | CVE-2024-27316 | CONTINUATION Flood (per-block frame count) |
-| `max_header_list_size` | 65536 (64 KiB) | CVE-2024-27316 | CONTINUATION Flood (per-block accumulated size) |
+| `max_header_list_size` | 65536 (64 KiB) | CVE-2024-27316 | CONTINUATION Flood (per-block accumulated size); announced to the peer in `SETTINGS_MAX_HEADER_LIST_SIZE` |
 | `max_header_table_size` | 65536 (64 KiB) | (HPACK memory) | Peer-advertised dynamic table size cap |
 | `max_header_fields` | 128 | (HPACK memory) | Indexed-reference "header bomb" |
 | `max_glitch_count` | 2000 | (cumulative) | General protocol abuse |
@@ -744,7 +744,7 @@ the free function directly rather than through the `&mut self` wrapper — a
 spelling choice, not a constraint, since the wrapper would credit the same
 shares at this site:
 
-```rust crates/lib/src/protocol/mux/h2.rs:5325-5338
+```rust crates/lib/src/protocol/mux/h2.rs:5328-5341
 let stream_bytes = (
     stream.metrics.bin + stream.metrics.backend_bin,
     stream.metrics.bout + stream.metrics.backend_bout,
@@ -770,7 +770,7 @@ This one keeps a line rather than a symbol: `generate_access_log` has four call
 sites in `h2.rs` and the paragraph below is about this call's arguments, not the
 method.
 
-```rust crates/lib/src/protocol/mux/h2.rs:5376-5382
+```rust crates/lib/src/protocol/mux/h2.rs:5379-5385
 let events = stream.generate_access_log(
     false,
     Some("H2::Complete"),
@@ -810,7 +810,7 @@ taken at the top of `H2WritePhase::Flush`'s post-flush tail
 (`ConnectionH2::poll_write_target`, `crates/lib/src/protocol/mux/h2.rs`) and passes `stream.linked_token()` straight
 out of it:
 
-```rust crates/lib/src/protocol/mux/h2.rs:3932-3933
+```rust crates/lib/src/protocol/mux/h2.rs:3935-3936
                         let (client_rtt, server_rtt) =
                             self.snapshot_rtts(endpoint, stream.linked_token());
 ```
@@ -1184,7 +1184,7 @@ frontend reads go away.
 
 ### readable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:10080-10084
+```rust crates/lib/src/protocol/mux/h2.rs:10083-10087
 pub fn readable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1374,7 +1374,7 @@ each CONTINUATION frame's payload has actually been read, not derived from a
 
 ### writable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:10266-10270
+```rust crates/lib/src/protocol/mux/h2.rs:10269-10273
 pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1883,7 +1883,7 @@ invariant 26 for why the trailing urgency buckets are the ones that suffer.
 
 ### flush_output_to_socket()
 
-```rust crates/lib/src/protocol/mux/h2.rs:9570
+```rust crates/lib/src/protocol/mux/h2.rs:9573
 fn flush_output_to_socket(&mut self) -> bool {
 ```
 
@@ -2134,7 +2134,7 @@ SETTINGS are acknowledged:
 
 On receiving a SETTINGS ACK from the peer:
 
-```rust crates/lib/src/protocol/mux/h2.rs:8011-8013
+```rust crates/lib/src/protocol/mux/h2.rs:8014-8016
 self.hpack.set_decoder_max_allowed_table_size(
     self.local_settings.settings_header_table_size as usize,
 );
@@ -2142,7 +2142,7 @@ self.hpack.set_decoder_max_allowed_table_size(
 
 On receiving the peer's own SETTINGS, in the `SETTINGS_HEADER_TABLE_SIZE` arm:
 
-```rust crates/lib/src/protocol/mux/h2.rs:8025-8031
+```rust crates/lib/src/protocol/mux/h2.rs:8028-8034
 parser::SETTINGS_HEADER_TABLE_SIZE => {
 // Cap to the configured maximum — a malicious peer can
 // advertise up to 4 GB to inflate HPACK encoder memory.

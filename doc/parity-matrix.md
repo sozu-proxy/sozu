@@ -47,7 +47,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/1, reused connections](#http1-reused-connections) | 30 | 31 | 24 |  | 1 |
 | [HTTP/1, timeouts and closing](#http1-timeouts-and-closing) | 65 | 58 | 40 |  | 1 |
 | [HTTP/2, frames and preface](#http2-frames-and-preface) | 36 | 60 | 20 | 5 | 1 |
-| [HTTP/2, settings](#http2-settings) | 9 | 11 | 4 |  | 2 |
+| [HTTP/2, settings](#http2-settings) | 10 | 11 | 4 |  | 3 |
 | [HPACK](#hpack) | 25 | 47 | 8 | 1 |  |
 | [HTTP/2, reading headers](#http2-reading-headers) | 50 | 74 | 31 | 1 | 5 |
 | [HTTP/2, bodies](#http2-bodies) | 22 | 16 | 32 |  | 1 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 54 | 45 | 75 |  | 16 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1333 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1335 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -853,6 +853,7 @@ What each side announces, and when it applies.
 |---|--:|--:|--:|--:|
 | HTTP/2 connection settings left unset take their defaults, and the ones that are set replace them<br><sub>`sozu_lib::protocol::mux::h2::tests::test_h2_connection_config_defaults`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::test_h2_connection_config_from_optional_overrides`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::test_h2_connection_config_from_optional_uses_defaults`</sub> | 3 |  |  |  |
 | A configured maximum of concurrent streams below one, or stream shrink ratio below two, is raised to that minimum<br><sub>`sozu_lib::protocol::mux::h2::tests::test_h2_connection_config_clamp_concurrent_streams`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::test_h2_connection_config_clamp_shrink_ratio`</sub> | 2 |  |  |  |
+| The limit a listener sets on the size of a header list is announced to the client in SETTINGS, and enforced<br><sub>**Gap:** The initial state enforced the configured limit and announced 65536 whatever it was. `the_header_list_limit_of_the_listener_is_announced_in_settings` and `test_h2_hpack_header_list_limit_is_announced` came with the fix.</sub> |  |  |  |  |
 | A SETTINGS frame is read as its list of settings, in order<br><sub>`sozu_lib::protocol::mux::parser::tests::test_parse_settings_frame_with_values`</sub> | 1 |  |  |  |
 | SETTINGS a client sends in the middle of a connection are acknowledged, and the connection goes on serving requests<br><sub>`sozu_e2e::tests::h2_tests::test_h2_settings_change_mid_connection`</sub> |  | 1 |  |  |
 | A SETTINGS acknowledgement is accepted when empty, and ends the connection with GOAWAY(FRAME_SIZE_ERROR) when it carries a payload<br><sub>`sozu_e2e::tests::h2_tests::test_h2_settings_ack_with_payload_rejected`</sub><br><sub>`sozu_lib::protocol::mux::parser::tests::test_settings_ack_empty_accepted`</sub><br><sub>`sozu_lib::protocol::mux::parser::tests::test_settings_ack_with_payload_rejected`</sub> | 2 | 1 |  |  |

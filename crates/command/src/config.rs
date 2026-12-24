@@ -1207,7 +1207,9 @@ pub struct ListenerBuilder {
     /// Default: 10000.
     pub h2_max_rst_stream_emitted_lifetime: Option<u64>,
     /// H2 flood detection: maximum accumulated HPACK-decoded header list
-    /// size per request (SETTINGS_MAX_HEADER_LIST_SIZE, RFC 9113 §6.5.2).
+    /// size per request. Sōzu announces it to the peer
+    /// (SETTINGS_MAX_HEADER_LIST_SIZE, RFC 9113 §6.5.2) and enforces it. The
+    /// head of a request must also fit in `buffer_size`.
     /// Default: 65536.
     pub h2_max_header_list_size: Option<u32>,
     /// Maximum HPACK dynamic table size (SETTINGS_HEADER_TABLE_SIZE) accepted

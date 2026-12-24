@@ -1602,7 +1602,7 @@ pub enum HttpListenerCmd {
         h2_max_rst_stream_emitted_lifetime: Option<u64>,
         #[clap(
             long,
-            help = "Maximum HPACK-decoded header list size per request (RFC 9113 §6.5.2)"
+            help = "Maximum HPACK-decoded header list size per request, announced in SETTINGS and enforced (RFC 9113 §6.5.2)"
         )]
         h2_max_header_list_size: Option<u32>,
         #[clap(long, help = "Maximum HPACK dynamic table size accepted from the peer")]
@@ -1957,7 +1957,7 @@ pub enum HttpsListenerCmd {
         h2_max_rst_stream_emitted_lifetime: Option<u64>,
         #[clap(
             long,
-            help = "Maximum HPACK-decoded header list size per request (RFC 9113 §6.5.2)"
+            help = "Maximum HPACK-decoded header list size per request, announced in SETTINGS and enforced (RFC 9113 §6.5.2)"
         )]
         h2_max_header_list_size: Option<u32>,
         #[clap(long, help = "Maximum HPACK dynamic table size accepted from the peer")]
