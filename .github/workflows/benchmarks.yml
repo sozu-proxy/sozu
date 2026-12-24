@@ -1,0 +1,354 @@
+---
+name: Benchmarks
+
+# The benchmarks of `main` and of the tags. No number they print is compared
+# with a threshold, so nothing waits for them: a pull request and the merge
+# queue run `ci.yml` without them. Their results are the log of each job and
+# the `criterion-<provider>` artifacts.
+on:
+  push:
+    branches: [main]
+    tags: ['**']
+
+# One run at a time on `main`, and the next one measures the latest commit: a
+# group keeps the run in progress and one that waits, and a newer push takes the
+# place of the one that waits. The run of the commit in between ends as
+# `cancelled`, unmeasured.
+#
+# A run takes about 40 minutes, and 206 machine minutes of the 32 machines that
+# also test the next merges. While every merge had its own, up to three ran side
+# by side on 2026-12-24, and the merge queue waited up to 10 minutes for a
+# machine.
+#
+# To measure every merge again, add `${{ github.sha }}` to the group. A tag has
+# a group of its own, since its ref is in the name.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The debug-info budget of `ci.yml`, whose comment gives the reasons and the
+  # measures. Both lines are needed here, though nothing below compiles the dev
+  # profile: the `CARGO_*` variables are part of the key of a cargo cache, and in
+  # the merge queue `build-sozu` looks for the cache that the one below saves.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+
+# Every job runs on the self-hosted machines (label `clever-sozu`), so that two
+# runs are measured on the same hardware. The comment above `jobs` in `ci.yml`
+# describes them, and the steps under `if: runner.environment ==
+# 'github-hosted'` are for a job sent back to `ubuntu-latest`. Each job has a
+# time limit: the next run waits for the end of this one, and GitHub would let a
+# stuck job run for six hours.
+jobs:
+  # ┌──────────────────────────────────────────────────────────────┐
+  # │ Criterion benches, one job per crypto provider                │
+  # └──────────────────────────────────────────────────────────────┘
+  # Every `[[bench]]` of `crates/lib/Cargo.toml`. The full set runs per provider
+  # so handshake / pseudo-header / cert-load regressions show up in any
+  # direction: 36 to 40 min per provider on 2026-12-24, about 7 of them for the
+  # release build and 31 for 189 benchmarks.
+  criterion:
+    name: Criterion (${{ matrix.provider }})
+    runs-on: clever-sozu
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        provider:
+          - crypto-ring
+          - crypto-aws-lc-rs
+          - crypto-openssl
+          - fips
+    steps:
+      - name: Install system dependencies
+        if: runner.environment == 'github-hosted'
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler cmake
+
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Install rust 1.98.0
+        uses: dtolnay/rust-toolchain@1.98.0
+
+      # Swatinem/rust-cache keys on the job id but not on the matrix, so the
+      # provider is part of the prefix to give each cell its own entry.
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          prefix-key: ci-${{ matrix.provider }}-${{ runner.environment }}
+
+      - name: Bench (Criterion)
+        run: cargo bench -p sozu-lib --locked --no-default-features --features ${{ matrix.provider }},opentelemetry,splice,simd
+
+      - name: Upload Criterion report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: criterion-${{ matrix.provider }}
+          path: target/criterion
+          retention-days: 14
+
+  # ┌──────────────────────────────────────────────────────────────┐
+  # │ Bombardier load benches                                       │
+  # └──────────────────────────────────────────────────────────────┘
+  build-bombardier:
+    name: Build bombardier
+    runs-on: clever-sozu
+    timeout-minutes: 30
+    steps:
+      - name: Clone bombardier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: codesenberg/bombardier
+          path: .
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.24'
+          check-latest: false
+
+      - name: Build bombardier
+        run: go build -o bombardier
+
+      - name: Upload bombardier
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: bombardier
+          path: bombardier
+
+  build-lagging_server:
+    name: Build lagging_server
+    runs-on: clever-sozu
+    timeout-minutes: 30
+    steps:
+      - name: Install rust 1.98.0
+        uses: dtolnay/rust-toolchain@1.98.0
+
+      - name: Clone lagging_server
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: CleverCloud/lagging_server
+          path: .
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          prefix-key: lagging_server-${{ runner.environment }}
+
+      - name: Build lagging_server
+        run: cargo build --release
+
+      - name: Upload lagging_server
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: lagging_server
+          path: target/release/lagging_server
+
+  build-bench-logger:
+    name: Build bench_logger
+    runs-on: clever-sozu
+    timeout-minutes: 30
+    steps:
+      - name: Install system dependencies
+        if: runner.environment == 'github-hosted'
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Install rust 1.98.0
+        uses: dtolnay/rust-toolchain@1.98.0
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      # This job's own cache: Swatinem/rust-cache puts `GITHUB_JOB` in the key unless `shared-key`
+      # is set (`add-job-id-key` defaults to true), so the `ci-crypto-ring` prefix shares nothing
+      # with the crypto-ring jobs.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          prefix-key: ci-crypto-ring-${{ runner.environment }}
+
+      - name: Build bench_logger
+        run: cargo build --release --example bench_logger
+
+      - name: Upload bench_logger
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: bench_logger
+          path: target/release/examples/bench_logger
+
+  # Each provider's release `sozu` is compiled once here and handed to
+  # `bench-bombardier` as an artifact. `build-sozu` in `ci.yml` links the same
+  # four configurations as a check, before the merge: keep the `run:` line
+  # identical, and change both together.
+  build-sozu:
+    name: Build sozu (${{ matrix.provider }})
+    runs-on: clever-sozu
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        provider:
+          - crypto-ring
+          - crypto-aws-lc-rs
+          - crypto-openssl
+          - fips
+    steps:
+      - name: Install system dependencies
+        if: runner.environment == 'github-hosted'
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler cmake
+
+      - name: Install rust 1.98.0
+        uses: dtolnay/rust-toolchain@1.98.0
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      # In the merge queue, the `build-sozu` of `ci.yml` looks for the cache
+      # saved here: keep the job id, the prefix and the `CARGO_*` variables as
+      # they are there. The key also holds the toolchains installed on the
+      # machine, which are not the same on all of them, so it often finds none.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          prefix-key: ci-release-${{ matrix.provider }}-${{ runner.environment }}
+
+      - name: Build sozu (release, ${{ matrix.provider }})
+        run: cargo build --release -p sozu --no-default-features --features jemallocator,${{ matrix.provider }}
+
+      - name: Upload sozu
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: sozu-${{ matrix.provider }}
+          path: target/release/sozu
+
+  bench-bombardier:
+    name: Bombardier bench (${{ matrix.provider }})
+    runs-on: clever-sozu
+    timeout-minutes: 30
+    needs: [build-sozu, build-bombardier, build-lagging_server]
+    strategy:
+      fail-fast: false
+      matrix:
+        provider:
+          - crypto-ring
+          - crypto-aws-lc-rs
+          - crypto-openssl
+          - fips
+    # No Rust toolchain and no cargo cache here: `build-sozu` above compiles this
+    # provider's release binary, and this job downloads it.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Download sozu
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: sozu-${{ matrix.provider }}
+          path: ci/bench
+
+      - name: Download bombardier
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: bombardier
+          path: ci/bench
+
+      - name: Download lagging_server
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: lagging_server
+          path: ci/bench
+
+      - name: Host mapping sozu.io domains
+        if: runner.environment == 'github-hosted'
+        run: |
+          sudo echo "0.0.0.0 sozu.io" | sudo tee -a /etc/hosts
+          sudo echo "0.0.0.0 rsa-2048.sozu.io" | sudo tee -a /etc/hosts
+          sudo echo "0.0.0.0 rsa-4096.sozu.io" | sudo tee -a /etc/hosts
+          sudo echo "0.0.0.0 ecdsa.sozu.io" | sudo tee -a /etc/hosts
+
+      - name: Generate TLS key rsa 2048
+        working-directory: ci/bench
+        run: |
+          openssl req -newkey rsa:2048 -nodes -keyout rsa-2048.key -out rsa-2048.csr -config rsa-2048.cnf
+          openssl x509 -req -days 365 -in rsa-2048.csr -signkey rsa-2048.key -out rsa-2048.pem -extensions req_ext -extfile rsa-2048.cnf
+          openssl x509 -in rsa-2048.pem -noout -checkhost rsa-2048.sozu.io
+
+      - name: Generate TLS key rsa 4096
+        working-directory: ci/bench
+        run: |
+          openssl req -newkey rsa:4096 -nodes -keyout rsa-4096.key -out rsa-4096.csr -config rsa-4096.cnf
+          openssl x509 -req -days 365 -in rsa-4096.csr -signkey rsa-4096.key -out rsa-4096.pem -extensions req_ext -extfile rsa-4096.cnf
+          openssl x509 -in rsa-4096.pem -noout -checkhost rsa-4096.sozu.io
+
+      - name: Generate TLS key ecdsa
+        working-directory: ci/bench
+        run: |
+          openssl ecparam -name prime256v1 -genkey -out ecdsa.key
+          openssl req -new -key ecdsa.key -out ecdsa.csr -config ecdsa.cnf
+          openssl x509 -req -days 365 -in ecdsa.csr -signkey ecdsa.key -out ecdsa.pem -extensions req_ext -extfile ecdsa.cnf
+          openssl x509 -in ecdsa.pem -noout -checkhost ecdsa.sozu.io
+
+      # Trust the three self-signed certs above via SSL_CERT_FILE (Go's crypto/x509 honors it on
+      # Linux) instead of installing them into the system CA store. Each cert is self-signed (its
+      # own CA), so bundling the three leaf certs together is sufficient.
+      - name: Build local CA bundle for bombardier
+        working-directory: ci/bench
+        run: cat rsa-2048.pem rsa-4096.pem ecdsa.pem > sozu-bench-ca-bundle.pem
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: 3.12
+
+      - name: Fix rights
+        working-directory: ci/bench
+        run: |
+          chmod +x bombardier
+          chmod +x lagging_server
+          chmod +x sozu
+
+      - name: Launch bench
+        working-directory: ci/bench
+        env:
+          SSL_CERT_FILE: ${{ github.workspace }}/ci/bench/sozu-bench-ca-bundle.pem
+        run: python bench.py
+
+  bench-logs:
+    name: Bench logger
+    runs-on: clever-sozu
+    timeout-minutes: 30
+    needs: [build-bench-logger]
+    # No Rust toolchain, no cargo cache and no `sozu` build in this job, deliberately.
+    # `bench_logs.py` runs `./bench_logger` and nothing else, and `crates/command/examples/bench_logger.rs`
+    # only calls `sozu_command_lib::logging::setup_logging` — it never spawns, execs or connects to
+    # a proxy. A release `sozu` built here would cost 402 s of compiling plus 79 s of cache upload for
+    # a 5 s benchmark (measured on run 35923383722).
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Download bench_logger
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: bench_logger
+          path: ci/bench
+
+      - name: Fix rights
+        working-directory: ci/bench
+        run: chmod +x bench_logger
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: 3.12
+
+      - name: Bench logs
+        working-directory: ci/bench
+        run: python bench_logs.py
+...
