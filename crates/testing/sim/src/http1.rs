@@ -109,6 +109,8 @@ pub struct Chunk {
     pub size: Range<usize>,
     /// It may end past the bytes that came.
     pub data: Range<usize>,
+    /// Whether the line end behind the data came.
+    pub is_ended: bool,
 }
 
 /// Where a message ends. More bytes only change the answer of `Later`.
@@ -119,8 +121,9 @@ pub enum End {
     /// With the connection.
     Close,
     /// In bytes that did not come. The element that misses them starts at
-    /// `element`: the head as a whole, the line of a chunk or of a trailer. The
-    /// data of a body is taken as it comes, so nothing of it waits.
+    /// `element`: the head as a whole, the line of a chunk or of a trailer, the
+    /// line end behind a chunk. The data of a body is taken as it comes, so
+    /// nothing of it waits.
     Later { element: usize },
     /// Nowhere: the element that starts at `element` is wrong.
     Refused { element: usize, why: Why },
@@ -476,7 +479,8 @@ impl Reader<'_> {
         Ok(data)
     }
 
-    /// §7.1: `chunked-body = *chunk last-chunk trailer-section CRLF`.
+    /// §7.1: `chunked-body = *chunk last-chunk trailer-section CRLF`, where
+    /// `chunk = chunk-size [ chunk-ext ] CRLF chunk-data CRLF`.
     fn chunked(
         &mut self,
         chunks: &mut Vec<Chunk>,
@@ -485,15 +489,22 @@ impl Reader<'_> {
     ) -> Result<(), End> {
         while !*last {
             let element = self.at;
-            let line = self.chunk_line(chunks.is_empty());
-            let (size, length) = line.map_err(|stop| stop.of(element))?;
+            let (size, length) = self.chunk_line().map_err(|stop| stop.of(element))?;
             if length == 0 {
                 *last = true;
                 break;
             }
             let data = self.at..self.at.saturating_add(length);
-            chunks.push(Chunk { size, data });
+            chunks.push(Chunk {
+                size,
+                data,
+                is_ended: false,
+            });
             self.skip(length)?;
+            let element = self.at;
+            let line_end = self.exactly(b"\r\n", Why::ChunkEnd);
+            line_end.map_err(|stop| stop.of(element))?;
+            chunks.last_mut().expect("the one pushed above").is_ended = true;
         }
         loop {
             let element = self.at;
@@ -504,12 +515,8 @@ impl Reader<'_> {
         }
     }
 
-    /// §7.1: `chunk = chunk-size [ chunk-ext ] CRLF chunk-data CRLF`. The CRLF
-    /// that ends a chunk is read with the line of the next one.
-    fn chunk_line(&mut self, first: bool) -> Result<(Range<usize>, usize), Stop> {
-        if !first {
-            self.exactly(b"\r\n", Why::ChunkEnd)?;
-        }
+    /// The line in front of the data of a chunk, or the last chunk.
+    fn chunk_line(&mut self) -> Result<(Range<usize>, usize), Stop> {
         let size = self.run(|byte| byte.is_ascii_hexdigit())?;
         let length = number(&self.wire[size.clone()], 16).ok_or(Stop::Wrong(Why::Size))?;
         self.exactly(b"\r\n", Why::Size)?;
@@ -769,6 +776,16 @@ mod tests {
                 format!("{chunked}1\r\na0"),
                 chunked.len() + 4,
                 Why::ChunkEnd,
+            ),
+            (
+                format!("{chunked}1\r\na\r0"),
+                chunked.len() + 4,
+                Why::ChunkEnd,
+            ),
+            (
+                format!("{chunked}1\r\na\r\ng"),
+                chunked.len() + 6,
+                Why::Size,
             ),
             (
                 format!("{chunked}0\r\nA: b\r\n "),

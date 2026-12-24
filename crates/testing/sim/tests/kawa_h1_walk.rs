@@ -13,7 +13,10 @@
 //! 2. What was written, with what waits to be, is what `kawa` writes of the
 //!    same bytes when they come at once and nothing moves in the buffer. So
 //!    every [`Store`] still names the bytes it was made for.
-//! 3. A message that was written reads back as the one that came, edited.
+//! 3. A message that was written reads back as the one that came, edited. It
+//!    does too when the proxy stops parsing in its body, and forwards what is
+//!    left as it is: a server may agree to an upgrade before it has the whole
+//!    request (RFC 9110 §7.8).
 //! 4. A message stops for good in one case only: one of its elements is larger
 //!    than the buffer.
 //! 5. The buffer keeps what a [`Store`] names and what is not parsed yet. It
@@ -591,7 +594,8 @@ fn body_of(message: &Message, end: End, closed: bool, wire: &[u8]) -> Vec<Part> 
         } => {
             for chunk in chunks {
                 parts.push(Part::ChunkSize(text(&chunk.size)));
-                if data(&mut parts, chunk.data.clone()) {
+                data(&mut parts, chunk.data.clone());
+                if chunk.is_ended {
                     parts.push(Part::EndChunk);
                 }
             }
@@ -607,6 +611,22 @@ fn body_of(message: &Message, end: End, closed: bool, wire: &[u8]) -> Vec<Part> 
         }
     }
     parts
+}
+
+/// The same end, with places counted from the end of `wire`.
+fn from_the_end(end: End, wire: &[u8]) -> End {
+    let left = |at| wire.len() - at;
+    match end {
+        End::At(at) => End::At(left(at)),
+        End::Close => End::Close,
+        End::Later { element } => End::Later {
+            element: left(element),
+        },
+        End::Refused { element, why } => End::Refused {
+            element: left(element),
+            why,
+        },
+    }
 }
 
 /// How `kawa` says that the body of `message` ends, and how many bytes it waits
@@ -816,6 +836,7 @@ impl Proxy {
                 close(&mut kawa);
             }
             let (body_size, expects) = framing(&message, came);
+            let waiting = kawa.storage.unparsed_data().len();
             let output = rest(kawa);
 
             let (copy, copy_end) = http1::read(self.kind, &output, *TOLERANT);
@@ -832,6 +853,7 @@ impl Proxy {
                 End::Later { .. } | End::Refused { .. } => matches!(copy_end, End::Later { .. }),
             };
             assert!(is_end, "{end:?} is written as {copy_end:?}");
+            self.hand_over(&output, waiting);
 
             Head {
                 parts,
@@ -845,6 +867,26 @@ impl Proxy {
             trailers,
             head,
         };
+    }
+
+    /// Stop parsing here: `output` was written, and the `waiting` bytes that are
+    /// not parsed leave as they are, with those that did not come yet.
+    fn hand_over(&self, output: &[u8], waiting: usize) {
+        let whole = &self.wire[self.from..];
+        let handed = [output, &self.wire[self.to - waiting..]].concat();
+        let [sent, got] = [whole, &handed].map(|wire| {
+            let (message, end) = http1::read(self.kind, wire, *TOLERANT);
+            let message = message.expect("a message with its whole head");
+            let body = body_of(&message, end, self.closed, wire);
+            (head_of(&message, wire), body, from_the_end(end, wire))
+        });
+        let (mut head, body, end) = sent;
+        forward(&mut head, &self.edits);
+        assert_eq!(
+            got,
+            (head, body, end),
+            "a message whose end is forwarded as it is"
+        );
     }
 
     fn read(&mut self, most: usize, cx: &mut Cx<'_, Self>) {

@@ -472,6 +472,8 @@ pub fn chunk_size(i: &[u8]) -> IResult<&[u8], (&[u8], usize)> {
     }
 }
 
+/// Unless the chunk is the `first` one, read the line end of the chunk before it too.
+/// [`super::parse`] reads that one apart, as soon as it comes.
 #[inline]
 pub fn parse_chunk_header(first: bool, i: &[u8]) -> IResult<&[u8], (&[u8], usize)> {
     if first {

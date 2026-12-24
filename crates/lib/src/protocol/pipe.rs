@@ -2574,9 +2574,11 @@ mod tests {
                         );
                         assert!(!buffer.empty() || buffer.available_space() > 0);
                     }
-                    if rest.starts_with("Content-Length") {
-                        assert_eq!(expected, sent[..arrived], "premise");
-                    }
+                    assert_eq!(
+                        String::from_utf8_lossy(&expected),
+                        String::from_utf8_lossy(&sent[..arrived]),
+                        "the backend gets what came, and each byte of it once"
+                    );
                 }
             }
         }

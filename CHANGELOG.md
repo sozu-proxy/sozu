@@ -80,6 +80,12 @@
 
 - A request whose headers are too large for HTTP/2 no longer costs the other requests of its client. Sōzu writes at most 64 KiB of encoded headers for a message, its own included, and gives the message up beyond that. For a request it then sent `RST_STREAM` for a stream that the backend had never seen: a backend that follows RFC 9113 §5.1 closes the connection on that, and with it every request of the same client connection; with a more lenient one, the client waited for a timeout. The backend now hears nothing of such a request, and the client gets a 502 at once. Only a `buffer_size` of about 64 KiB or more lets a request that large in; the default is 16,393. From 2.0.0 to 2.3.8. Covered by `a_request_too_large_to_be_sent_is_answered_and_spares_its_connection`.
 
+<!-- changelog-slot:chunk-line-end -->
+
+### Fixed
+
+- A backend that answers `101` between two chunks of a request body gets the rest of that body as the client sent it. Sōzu wrote the `\r\n` that ends a chunk as soon as it had the data, before the one of the client came. The rest of the request then went through the tunnel as it was, so the backend got this `\r\n` twice, and a reader of chunks stops at an empty line where it expects a size. Sōzu now writes the end of a chunk once it came, and leaves a chunk open when its sender wrote something else behind the data. Covered by `test_upgrade_agreed_between_two_chunks_of_the_request_body`.
+
 <!-- changelog-slot:pulsar-connector-deadline -->
 
 ### Fixed

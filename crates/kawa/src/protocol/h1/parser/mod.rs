@@ -397,9 +397,29 @@ pub fn parse<T: AsBuffer, C: ParserCallbacks<T>>(kawa: &mut Kawa<T>, callbacks: 
                     unparsed_buf = &unparsed_buf[taken..];
                 }
                 ParsingPhase::Chunks { ref mut first } => {
-                    if kawa.expects == 0 {
-                        let (i, (size_hexa, size)) = match parse_chunk_header(*first, unparsed_buf)
-                        {
+                    if kawa.expects == 0 && !*first {
+                        // Its line end belongs to the chunk, not to the one behind it: it is
+                        // written once it came, and it leaves the buffer with the chunk.
+                        // Whoever forwards what follows without parsing it, as a tunnel does,
+                        // goes on from the right byte.
+                        match crlf(unparsed_buf) {
+                            Ok((i, _)) => {
+                                *first = true;
+                                unparsed_buf = i;
+                            }
+                            Err(error) => {
+                                kawa.parsing_phase = handle_error(kawa, error);
+                                break;
+                            }
+                        }
+                        kawa.blocks.push_back(Block::Flags(Flags {
+                            end_body: false,
+                            end_chunk: true,
+                            end_header: false,
+                            end_stream: false,
+                        }));
+                    } else if kawa.expects == 0 {
+                        let (i, (size_hexa, size)) = match parse_chunk_header(true, unparsed_buf) {
                             Ok(ok) => {
                                 *first = false;
                                 ok
@@ -431,14 +451,6 @@ pub fn parse<T: AsBuffer, C: ParserCallbacks<T>>(kawa: &mut Kawa<T>, callbacks: 
                         kawa.blocks.push_back(Block::Chunk(Chunk {
                             data: Store::new_slice(buf, &unparsed_buf[..taken]),
                         }));
-                        if kawa.expects == 0 {
-                            kawa.blocks.push_back(Block::Flags(Flags {
-                                end_body: false,
-                                end_chunk: true,
-                                end_header: false,
-                                end_stream: false,
-                            }));
-                        }
                         unparsed_buf = &unparsed_buf[taken..];
                     }
                 }

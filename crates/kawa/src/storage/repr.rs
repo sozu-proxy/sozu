@@ -426,8 +426,9 @@ pub enum ParsingPhase {
         first: bool,
     },
     Body,
-    /// The "first" field is not directly used by Kawa, it is intended for parsers, mainly H1
-    /// parsers that can benefit from distinguishing the start of the first chunk from the others.
+    /// The "first" field is not directly used by Kawa, it is intended for parsers. The H1 parser
+    /// clears it once it has the header of a chunk, and sets it again once it has the line end
+    /// behind the data: the header of a chunk comes next, be it the first one or not.
     Chunks {
         first: bool,
     },

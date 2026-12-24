@@ -1028,6 +1028,53 @@ fn a_cookie_line_goes_with_its_last_crumb() {
     }
 }
 
+/// What a converter writes of the start of a request, then the bytes that are not parsed.
+fn written_and_unparsed(came: &str) -> [String; 2] {
+    let mut buffer = vec![0; 4096];
+    let mut kawa = Kawa::new(Kind::Request, Buffer::new(SliceBuffer(&mut buffer[..])));
+    kawa.storage.write_all(came.as_bytes()).expect("write");
+    h1::parse(&mut kawa, &mut h1::NoCallbacks);
+    kawa.prepare(&mut h1::BlockConverter);
+    let mut written = Vec::new();
+    for part in kawa.as_io_slice() {
+        written.extend_from_slice(&part);
+    }
+    [&written, kawa.storage.unparsed_data()].map(|part| from_utf8(part).expect("UTF-8").to_owned())
+}
+
+/// A server may agree to an upgrade before it has the whole request, and what comes next goes
+/// through a tunnel as it is (RFC 9110 §7.8). So what was written and what is not parsed make up
+/// what came, wherever the body is cut.
+///
+/// TO SEE THIS RED: in `h1::parse`, write the line end of a chunk once its data is complete, and
+/// read it with the header of the next one. The two of them then make an empty line.
+#[test]
+fn a_chunked_body_is_handed_over_from_any_byte() {
+    let head = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let message = format!("{head}5\r\nhello\r\n1\r\n-\r\n0\r\nA: b\r\n\r\nthe next protocol");
+    for came in head.len()..=message.len() {
+        let handed_over = written_and_unparsed(&message[..came]).concat();
+        assert_eq!(handed_over, message[..came], "{came} bytes came");
+    }
+}
+
+/// The reader of a chunk without its line end must not take it for a whole one.
+///
+/// TO SEE THIS RED: as for the test above.
+#[test]
+fn a_chunk_is_not_ended_for_its_sender() {
+    let head = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
+    for wrong in ["0\r\n\r\n", "\r0\r\n\r\n", "\n0\r\n\r\n"] {
+        let came = format!("{head}5\r\nhello{wrong}");
+        let expected = [format!("{head}5\r\nhello"), wrong.to_owned()];
+        assert_eq!(written_and_unparsed(&came), expected);
+        assert!(is_error_in(
+            phase_after(Kind::Request, came.as_bytes()),
+            ParsingPhaseMarker::Chunks
+        ));
+    }
+}
+
 #[test]
 fn malformed_cookies_separator() {
     const REQUEST: &[u8] = b"\
