@@ -57,6 +57,10 @@ fn main() {
         // polish crates were linked in (it materially changes the binary
         // size and dep graph).
         ("TUI", "tui"),
+        // The Pulsar subcommands: `sozu exporter pulsar` and `sozu connector
+        // pulsar`.
+        ("EXPORTER_PULSAR", "exporter-pulsar"),
+        ("CONNECTOR_PULSAR", "connector-pulsar"),
     ];
 
     // Crypto-provider features follow the runtime precedence chain

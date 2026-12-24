@@ -3402,6 +3402,34 @@ mod tests {
         }
     }
 
+    /// `sozu --version` says of each feature of `Cargo.toml` whether it is in the
+    /// binary. `crates/bin/build.rs` has the list of those it names.
+    #[test]
+    fn the_version_names_every_cargo_feature() {
+        let (_, section) = include_str!("../Cargo.toml")
+            .split_once("\n[features]\n")
+            .expect("the manifest has features");
+        let features: Vec<&str> = section
+            .lines()
+            .take_while(|line| !line.starts_with('['))
+            .filter_map(|line| line.split_once(" = ["))
+            .map(|(name, _)| name)
+            .filter(|name| *name != "default" && !name.starts_with('#'))
+            .collect();
+        assert!(features.contains(&"tui"), "{features:?}");
+
+        let named: Vec<&str> = env!("SOZU_BUILD_FEATURES")
+            .split(' ')
+            .map(|flag| flag.trim_start_matches(['+', '-']))
+            .collect();
+        for feature in features {
+            assert!(
+                named.contains(&feature),
+                "`{feature}` is not in the output of `sozu --version`: {named:?}"
+            );
+        }
+    }
+
     /// `sozu backend add --max-connections` and `sozu cluster add
     /// --max-connections-per-backend` reach their parsed command, and both
     /// stay unset when not given, so a backend inherits the cluster default
