@@ -327,10 +327,12 @@ pub enum SubCmd {
         #[clap(long = "lease-ttl-seconds", default_value_t = 60)]
         lease_ttl_seconds: u32,
         /// Render N frames to stdout and exit (test affordance, no terminal
-        /// control). Mutually exclusive with interactive mode.
+        /// control). The first frame waits for metrics, and the command fails
+        /// when none come within 5 seconds and a poll interval.
         #[clap(long = "snapshot")]
         snapshot: Option<u32>,
-        /// Drive one data tick + one render tick and exit (test affordance).
+        /// Draw one frame with the first metrics and exit (test affordance).
+        /// Fails like `--snapshot` when none come.
         #[clap(long = "tick-once")]
         tick_once: bool,
         /// Force a glyph mode; auto-detect by default

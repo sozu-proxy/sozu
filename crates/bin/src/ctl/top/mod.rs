@@ -156,6 +156,8 @@ impl CommandManager {
             mouse: !args.no_mouse,
             tick_once: args.tick_once,
             snapshot_frames: args.snapshot,
+            first_snapshot_timeout: transport::POLL_READ_TIMEOUT
+                + std::time::Duration::from_millis(args.refresh_ms),
             skin: args.skin.clone(),
             glyphs: args.glyphs,
             startup_notes,

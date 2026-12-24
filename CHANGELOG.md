@@ -469,6 +469,7 @@
 - The function-key bar of `sozu top` names the sort column of the pane on the screen. It always named the one of CLUSTERS, also on BACKENDS, which sorts by another key, and on the panes that do not sort. It is visible from 80 columns on, instead of about 125.
 - The title and the arrow of the CLUSTERS and BACKENDS tables of `sozu top` say in which direction the rows are sorted. They said `desc` and `▼` for the columns that begin with the smallest value: the ids, and the number of available backends.
 - `sozu top` leaves when the main process does not answer. With such a main process and a `--refresh-ms` below 5000, the default included, `q`, `Ctrl-C` and `--snapshot` gave the terminal back but the command never ended: a poll then lasts longer than the interval, and the thread that polls looked for the end of the command only while it waited for the next one.
+- `sozu top --tick-once` and `--snapshot N` draw their first frame once they have metrics, and exit with a status other than 0 when none come within 5 seconds and one `--refresh-ms`. The first frame could be an empty dashboard that says `no snapshot yet`, with a status of 0.
 
 <!-- changelog-slot:crates-directory -->
 

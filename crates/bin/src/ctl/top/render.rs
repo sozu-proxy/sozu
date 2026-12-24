@@ -88,6 +88,9 @@ pub struct RenderConfig {
     pub mouse: bool,
     pub tick_once: bool,
     pub snapshot_frames: Option<u32>,
+    /// How long `tick_once` and `snapshot_frames` wait for the first metrics
+    /// before they give up.
+    pub first_snapshot_timeout: Duration,
     /// Optional `--skin <name>` override, threaded through from clap so
     /// the renderer can call `Skin::resolve` once at startup. `None`
     /// resolves to the built-in default unless `SOZU_TOP_SKIN` overrides.
@@ -107,8 +110,32 @@ pub struct RenderConfig {
     pub lease_status: crate::ctl::top::cardinality::StatusSlot,
 }
 
+/// Whether a frame can be drawn. `--snapshot` and `--tick-once` (`scripted`)
+/// draw a given number of frames and leave: a frame without data would count
+/// and say nothing. An interactive session shows its frame at once.
+fn ready_to_draw(app: &App, scripted: bool) -> bool {
+    !scripted || app.last_snapshot_at.is_some()
+}
+
+/// The end of a scripted run that has waited `waited` for its first metrics
+/// and got none within `limit`, with what the status bar would have said.
+fn check_first_snapshot(app: &App, waited: Duration, limit: Duration) -> io::Result<()> {
+    if app.last_snapshot_at.is_some() || waited < limit {
+        return Ok(());
+    }
+    let why = app
+        .notice()
+        .map(|notice| format!(": {notice}"))
+        .unwrap_or_default();
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("no metrics from the main process within {limit:?}{why}"),
+    ))
+}
+
 /// Drive the TUI to completion. Returns when the user quits, the data
-/// channels close, or `tick_once` / `snapshot_frames` exhausts.
+/// channels close, or `tick_once` / `snapshot_frames` exhausts. The last two
+/// only count the frames that show metrics, and fail when none come.
 pub fn run(
     cfg: RenderConfig,
     snapshots: Receiver<Snapshot>,
@@ -205,6 +232,8 @@ pub fn run(
     let mut frame_clock = FrameClock::new(Instant::now());
     let mut frames_drawn: u32 = 0;
     let snapshot_frames_target = cfg.snapshot_frames;
+    let scripted = cfg.tick_once || snapshot_frames_target.is_some();
+    let started = Instant::now();
 
     loop {
         if signal_quit.load(Ordering::SeqCst) || app.should_quit {
@@ -232,6 +261,10 @@ pub fn run(
         // of the wiped alt-screen.
         if let Some(msg) = crate::ctl::top::cardinality::take_status(&cfg.lease_status) {
             app.set_status(msg);
+        }
+
+        if scripted {
+            check_first_snapshot(&app, started.elapsed(), cfg.first_snapshot_timeout)?;
         }
 
         // Poll for input or sleep until the next frame is due, which also
@@ -270,7 +303,7 @@ pub fn run(
             // Dirty-gate: skip the synchronized-update + draw when nothing
             // visible changed. `take_dirty` is read-and-clear so the flag
             // won't strand for the next frame.
-            if !app.take_dirty() {
+            if !ready_to_draw(&app, scripted) || !app.take_dirty() {
                 continue;
             }
             if sync_output {
@@ -902,6 +935,31 @@ mod tests {
             passes += 1;
         }
         assert!((29..=32).contains(&passes), "{passes} passes");
+    }
+
+    /// `sozu top --tick-once` used to count the empty frame it drew before the
+    /// first poll had answered.
+    #[test]
+    fn a_scripted_run_waits_for_its_first_metrics() {
+        let mut app = settled_app();
+        assert!(ready_to_draw(&app, false), "a session draws at once");
+        assert!(!ready_to_draw(&app, true));
+
+        let limit = Duration::from_secs(6);
+        assert!(check_first_snapshot(&app, Duration::from_secs(5), limit).is_ok());
+        app.set_status("snapshot poll error: closed".to_owned());
+        let error = check_first_snapshot(&app, limit, limit).expect_err("it took too long");
+        assert_eq!(
+            error.to_string(),
+            "no metrics from the main process within 6s: snapshot poll error: closed"
+        );
+
+        app.ingest_snapshot(&Snapshot {
+            metrics: Default::default(),
+            received_at: Instant::now(),
+        });
+        assert!(ready_to_draw(&app, true));
+        assert!(check_first_snapshot(&app, limit, limit).is_ok());
     }
 
     #[test]

@@ -332,8 +332,25 @@ fn sozu_top_sleeps_between_two_snapshots() {
     );
 }
 
+/// The frame of `--snapshot 1` shows metrics. It used to be drawn whether or not
+/// the first poll had answered.
+#[test]
+#[ignore = "process-level: spawns a real main process and a worker; run from the dedicated CI step or with --ignored (see module docs)"]
+fn sozu_top_draws_its_first_frame_with_metrics() {
+    let main = RunningMain::start();
+    let output = main
+        .top(&["--snapshot", "1"])
+        .output()
+        .expect("spawn sozu top");
+    let frame = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(frame.contains("sōzu top · live"), "{frame}");
+    assert!(!frame.contains("no snapshot yet"), "{frame}");
+}
+
 /// `sozu top` leaves when it is asked to, also when the main process does not
-/// answer: its collectors, which it waits for, used to poll for ever.
+/// answer: its collectors, which it waits for, used to poll for ever. Without
+/// metrics to draw, `--snapshot` draws nothing and fails.
 #[test]
 #[ignore = "process-level: spawns a real main process and a worker; run from the dedicated CI step or with --ignored (see module docs)"]
 fn sozu_top_leaves_a_main_process_that_does_not_answer() {
@@ -358,4 +375,14 @@ fn sozu_top_leaves_a_main_process_that_does_not_answer() {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+
+    let output = top.wait_with_output().expect("the output of sozu top");
+    assert!(!output.status.success(), "{output:?}");
+    let frame = String::from_utf8_lossy(&output.stdout);
+    assert!(!frame.contains("sōzu top"), "{frame}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("no metrics from the main process within"),
+        "{error}"
+    );
 }

@@ -147,6 +147,9 @@ const EVENTS_CAP: usize = 64;
 /// (the master is event-pace; quiet seconds are the common case).
 const EVENTS_READ_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// How long a collector waits for each message of an answer.
+pub(super) const POLL_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// `Snapshot` channel capacity. 1 with publish-or-skip on backpressure is
 /// intentional: while the UI is rendering a frame, a fresh snapshot is
 /// dropped rather than queueing behind the stale one. The next poll
@@ -272,7 +275,7 @@ fn poll_metrics(
     // `crates/bin/src/ctl/command.rs::get_metrics` loop.
     loop {
         let resp = channel
-            .read_message_blocking_timeout(Some(Duration::from_secs(5)))
+            .read_message_blocking_timeout(Some(POLL_READ_TIMEOUT))
             .map_err(|e| format!("read QueryMetrics response: {e}"))?;
         match resp.status() {
             ResponseStatus::Processing => continue,
@@ -346,7 +349,7 @@ fn poll_listeners(
         .map_err(|e| format!("write ListListeners: {e}"))?;
     loop {
         let resp = channel
-            .read_message_blocking_timeout(Some(Duration::from_secs(5)))
+            .read_message_blocking_timeout(Some(POLL_READ_TIMEOUT))
             .map_err(|e| format!("read ListListeners response: {e}"))?;
         match resp.status() {
             ResponseStatus::Processing => continue,
@@ -412,7 +415,7 @@ fn poll_certs(
         .map_err(|e| format!("write QueryCertificatesFromTheState: {e}"))?;
     loop {
         let resp = channel
-            .read_message_blocking_timeout(Some(Duration::from_secs(5)))
+            .read_message_blocking_timeout(Some(POLL_READ_TIMEOUT))
             .map_err(|e| format!("read QueryCertificatesFromTheState response: {e}"))?;
         match resp.status() {
             ResponseStatus::Processing => continue,
