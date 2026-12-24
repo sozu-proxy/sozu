@@ -361,6 +361,7 @@ pub mod tls;
 pub(crate) mod splice;
 
 pub mod server;
+pub mod session_slab;
 pub mod tcp;
 pub mod udp;
 

@@ -90,6 +90,7 @@ mod real_services_tcp;
 mod real_services_udp;
 mod redirect_rewrite_auth_tests;
 mod remove_cluster_tests;
+mod reused_token_tests;
 mod rewrite_host_absolute_form_tests;
 mod rewrite_host_validation_tests;
 mod rewrite_path_validation_tests;

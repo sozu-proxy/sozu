@@ -1799,8 +1799,8 @@ impl TcpSession {
         // takes it out of the epoll set, and it comes before the next
         // `epoll_wait`, so no later result carries the freed token for it.
         // The result being dispatched may still hold one of its events, and
-        // another session can take the freed key before that event's turn:
-        // `Server::ready_if_still_owned` (`crates/lib/src/server.rs`) drops it.
+        // another socket can take the freed key before that event's turn:
+        // `Server::ready_if_same_socket` (`crates/lib/src/server.rs`) drops it.
         // From `close()`, the server drops the session right after. From
         // `ready_inner`'s retry, `connect_to_backend` either replaces the
         // socket (`set_back_socket` drops the old one) or fails, and every
@@ -6097,7 +6097,10 @@ mod sni_routing_tests {
             Duration::from_millis(0),
         )));
         let proxy_session: Rc<RefCell<dyn ProxySession>> = session.clone();
-        sessions.borrow_mut().slab[frontend_token.0] = proxy_session.clone();
+        sessions
+            .borrow_mut()
+            .slab
+            .replace(frontend_token.0, proxy_session.clone());
 
         assert!(
             matches!(
@@ -6955,7 +6958,10 @@ mod sni_routing_tests {
             frontend_peer,
         )));
         let proxy_session: Rc<RefCell<dyn ProxySession>> = session.clone();
-        sessions.borrow_mut().slab[frontend_token.0] = proxy_session.clone();
+        sessions
+            .borrow_mut()
+            .slab
+            .replace(frontend_token.0, proxy_session.clone());
 
         DialFixture {
             session,
