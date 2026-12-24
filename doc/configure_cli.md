@@ -93,8 +93,19 @@ sozu --config /etc/sozu/config.toml cluster add --id <my_cluster_id> --load-bala
 sozu --config /etc/sozu/config.toml backend add --address 127.0.0.1:3001 --backend-id <my_backend_id> --id <my_cluster_id> --max-connections 16
 ```
 
-Re-sending `backend add` for the same id and address replaces the backend's
-cap in place, and re-sending `cluster add` replaces the cluster default: a
+`--weight <n>`, from `0` to `255`, is the share of the traffic of the backend
+against the other backends of its cluster. Without the option it is `100`, as for
+a backend of the configuration file that sets no `weight` (see "load balancing
+policies" in `doc/configure.md`).
+
+A command line without this option sent a weight of `0`. A backend that it added
+keeps it, also in the saved state, and one of weight `100` beside it gets nearly all
+the traffic of the cluster. Before you add a backend to such a cluster, send the
+`backend add` of the earlier ones again, or give the new one `--weight 0` too.
+
+Re-sending `backend add` for the same id and address replaces the whole backend
+in place, with its weight, sticky id, backup flag, socket path and cap: give again
+every option it needs. Re-sending `cluster add` replaces the cluster default: a
 `cluster add` without `--max-connections-per-backend` leaves the backends
 without a cap of their own unlimited.
 

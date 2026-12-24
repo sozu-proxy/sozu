@@ -12,8 +12,8 @@ use sozu_command_lib::{
         decode_fingerprint, get_fingerprint_from_certificate_path, load_full_certificate,
     },
     config::{
-        ForwardedHeadersMode, HEALTH_CHECK_MAX_HEADER_BYTES, ListenerBuilder,
-        parse_http_status_range, parse_redirect_policy, parse_redirect_scheme,
+        DEFAULT_BACKEND_WEIGHT, ForwardedHeadersMode, HEALTH_CHECK_MAX_HEADER_BYTES,
+        ListenerBuilder, parse_http_status_range, parse_redirect_policy, parse_redirect_scheme,
         validate_health_check_config, validate_health_check_header_values,
     },
     logging::eprint_line,
@@ -46,6 +46,44 @@ use crate::{
     },
     ctl::CommandManager,
 };
+
+/// The order of a `sozu backend` command.
+fn backend_order(cmd: BackendCmd) -> RequestType {
+    match cmd {
+        BackendCmd::Add {
+            id,
+            backend_id,
+            address,
+            sticky_id,
+            backup,
+            unix_path,
+            max_connections,
+            weight,
+        } => RequestType::add_backend(AddBackend {
+            cluster_id: id,
+            address: address.into(),
+            backend_id,
+            // Spelled out when it is the default, as for a backend of the
+            // configuration file: the two are then one and the same backend.
+            load_balancing_parameters: Some(LoadBalancingParams {
+                weight: weight.unwrap_or(DEFAULT_BACKEND_WEIGHT).into(),
+            }),
+            sticky_id,
+            backup,
+            unix_path,
+            max_connections,
+        }),
+        BackendCmd::Remove {
+            id,
+            backend_id,
+            address,
+        } => RequestType::RemoveBackend(RemoveBackend {
+            cluster_id: id,
+            address: address.into(),
+            backend_id,
+        }),
+    }
+}
 
 /// Where the value of one `--header-file NAME=PATH` is read from.
 enum HeaderSource {
@@ -328,41 +366,7 @@ impl CommandManager {
     }
 
     pub fn backend_command(&mut self, cmd: BackendCmd) -> Result<(), CtlError> {
-        match cmd {
-            BackendCmd::Add {
-                id,
-                backend_id,
-                address,
-                sticky_id,
-                backup,
-                unix_path,
-                max_connections,
-            } => self.send_request(
-                RequestType::add_backend(AddBackend {
-                    cluster_id: id,
-                    address: address.into(),
-                    backend_id,
-                    load_balancing_parameters: Some(LoadBalancingParams::default()),
-                    sticky_id,
-                    backup,
-                    unix_path,
-                    max_connections,
-                })
-                .into(),
-            ),
-            BackendCmd::Remove {
-                id,
-                backend_id,
-                address,
-            } => self.send_request(
-                RequestType::RemoveBackend(RemoveBackend {
-                    cluster_id: id,
-                    address: address.into(),
-                    backend_id,
-                })
-                .into(),
-            ),
-        }
+        self.send_request(backend_order(cmd).into())
     }
 
     pub fn cluster_command(&mut self, cmd: ClusterCmd) -> Result<(), CtlError> {
@@ -2843,6 +2847,54 @@ mod path_tests {
         let latin1 = Path::new(OsStr::from_bytes(b"/srv/caf\xe9"));
         let error = join_path(latin1, "state.json").expect_err("the path is not UTF-8");
         assert!(error.to_string().contains("is not UTF-8"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod backend_order_tests {
+    use clap::Parser;
+
+    use super::*;
+    use crate::cli::{Args, SubCmd};
+
+    fn add(options: &[&str]) -> Result<AddBackend, clap::Error> {
+        let mut argv = vec!["sozu", "backend", "add", "--id", "app"];
+        argv.extend(["--backend-id", "app-0", "--address", "127.0.0.1:8080"]);
+        argv.extend(options);
+        let SubCmd::Backend { cmd } = Args::try_parse_from(argv)?.cmd else {
+            panic!("`backend add` is another command");
+        };
+        match backend_order(cmd) {
+            RequestType::AddBackend(order) => Ok(order),
+            other => panic!("`backend add` sends {other:?}"),
+        }
+    }
+
+    /// A backend added without `--weight` weighs as much as one of the
+    /// configuration file without `weight`, and the option sets any weight a
+    /// file can.
+    ///
+    /// TO SEE THIS RED: send `LoadBalancingParams::default()` in
+    /// `backend_order`, as before.
+    #[test]
+    fn backend_add_sends_the_weight_of_its_option_or_the_one_of_a_file() {
+        for (options, weight) in [
+            (&[][..], 100),
+            (&["--weight", "30"], 30),
+            (&["--weight", "0"], 0),
+            (&["--weight", "255"], 255),
+        ] {
+            assert_eq!(
+                add(options)
+                    .expect("a valid command")
+                    .load_balancing_parameters,
+                Some(LoadBalancingParams { weight }),
+                "{options:?}"
+            );
+        }
+        for refused in ["256", "-1", "heavy"] {
+            assert!(add(&["--weight", refused]).is_err(), "--weight {refused}");
+        }
     }
 }
 

@@ -336,3 +336,31 @@ fn a_replaced_worker_keeps_cluster_metrics_off() {
         );
     }
 }
+
+/// A backend added with `sozu backend add` takes the same share of the traffic as
+/// one of the configuration file, or the share its `--weight` gives.
+///
+/// TO SEE THIS RED: send `LoadBalancingParams::default()`, of weight 0, in
+/// `backend_order` (`crates/bin/src/ctl/request_builder.rs`). Every backend of
+/// weight 0 counts as 1 against the 100 of the configuration file, so the added
+/// one receives none of the twenty requests.
+#[test]
+#[ignore = "spawns the sozu binary with a worker"]
+fn a_backend_added_by_the_command_line_shares_the_traffic_with_those_of_the_file() {
+    let sozu = Sozu::start("");
+    let added = HttpBackend::start("added backend");
+    let address = added.address.to_string();
+    let mut add = vec!["backend", "add", "--id", CLUSTER, "--backend-id", "added"];
+    add.extend(["--address", &address]);
+
+    for (weight, share) in [(None, 10), (Some("25"), 4)] {
+        if let Some(weight) = weight {
+            add.extend(["--weight", weight]);
+        }
+        sozu.cli_ok(&add);
+        let served = (0..20)
+            .filter(|_| sozu.request() == "added backend")
+            .count();
+        assert_eq!(served, share, "of 20 requests, --weight {weight:?}");
+    }
+}

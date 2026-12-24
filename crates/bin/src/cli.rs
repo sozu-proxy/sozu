@@ -986,6 +986,11 @@ pub enum BackendCmd {
             help = "Cap on the connections each worker keeps open to this backend. At its cap the backend takes no new connection until one closes. Unset: inherit the cluster's max_connections_per_backend; 0: unlimited."
         )]
         max_connections: Option<u32>,
+        #[clap(
+            long = "weight",
+            help = "Share of the traffic, against the weights of the other backends of the cluster: 0 to 255. Default: 100"
+        )]
+        weight: Option<u8>,
     },
 }
 

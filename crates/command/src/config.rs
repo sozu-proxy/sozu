@@ -363,6 +363,10 @@ pub const DEFAULT_RETRY_AFTER: u32 = 60;
 /// (sozu-proxy/sozu#1270). Both gates are consulted and both must admit.
 pub const DEFAULT_MAX_CONNECTIONS_PER_SUBNET: u64 = 0;
 
+/// Weight of a backend that sets none, in the configuration file and on the
+/// command line.
+pub const DEFAULT_BACKEND_WEIGHT: u8 = 100;
+
 /// Default backend connection attempt budget of a request: how many backend
 /// connections it may try, the first included, before it is answered `503`
 /// (HTTP) or closed (TCP). Every failed connection counts — refused, timed
@@ -5117,7 +5121,7 @@ impl HttpClusterConfig {
 
         for (backend_count, backend) in self.backends.iter().enumerate() {
             let load_balancing_parameters = Some(LoadBalancingParams {
-                weight: backend.weight.unwrap_or(100) as i32,
+                weight: backend.weight.unwrap_or(DEFAULT_BACKEND_WEIGHT).into(),
             });
 
             v.push(
@@ -5340,7 +5344,7 @@ impl TcpClusterConfig {
 
         for (backend_count, backend) in self.backends.iter().enumerate() {
             let load_balancing_parameters = Some(LoadBalancingParams {
-                weight: backend.weight.unwrap_or(100) as i32,
+                weight: backend.weight.unwrap_or(DEFAULT_BACKEND_WEIGHT).into(),
             });
 
             v.push(
