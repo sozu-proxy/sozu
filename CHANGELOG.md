@@ -79,6 +79,11 @@
 ### Fixed
 
 - On a TCP listener that routes on the server name and expects the PROXY protocol, a client is disconnected at once when its PROXY header is too short for the addresses that it announces, and `tcp.sni_preread.rejected.proxy_header_invalid` counts it. The header was complete, and nothing that came later could mend it, but Sōzu waited for the rest until `sni_preread_timeout`, then counted `tcp.sni_preread.rejected.fragmented`. The simulation `tcp_session_walk` found it.
+<!-- changelog-slot:cluster-empty-lists -->
+
+### Fixed
+
+- `sozu cluster list` no longer marks a cluster as desynchronized once its last backend, or its last TCP frontend, was removed and another worker started since. The two workers had the same configuration, but the older one kept an empty list where the newer one had none, and the comparison counted that list.
 
 <!-- changelog-slot:last-worker-responses -->
 

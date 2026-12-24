@@ -3234,6 +3234,10 @@ impl ConfigState {
             )),
             "remove_tcp_frontend must leave no frontend matching the removed (address, sni, alpn)"
         );
+        // A cluster that lost its last frontend is one that never had any.
+        if after == 0 {
+            self.tcp_fronts.remove(front_to_remove.cluster_id.as_str());
+        }
         Ok(())
     }
 
@@ -3390,6 +3394,10 @@ impl ConfigState {
             !udp_frontends.iter().any(matches_removal),
             "remove_udp_frontend must leave no frontend matching the removed (address, tags)"
         );
+        // A cluster that lost its last frontend is one that never had any.
+        if after == 0 {
+            self.udp_fronts.remove(front_to_remove.cluster_id.as_str());
+        }
         Ok(())
     }
 
@@ -3618,6 +3626,10 @@ impl ConfigState {
                 .any(|b| b.backend_id == backend.backend_id && b.address == remove_address),
             "remove_backend must leave no backend matching (backend_id, address)"
         );
+        // A cluster that lost its last backend is one that never had any.
+        if after == 0 {
+            self.backends.remove(backend.cluster_id.as_str());
+        }
         Ok(())
     }
 
@@ -3727,7 +3739,8 @@ impl ConfigState {
         // empty `ConfigState` must reconstruct `self`'s maps exactly. This is
         // the property SaveState/LoadState and worker bootstrap depend on. We
         // compare the business maps only (not `request_counts`, which is
-        // bookkeeping mutated by `dispatch`).
+        // bookkeeping mutated by `dispatch`), without their empty lists
+        // (`non_empty`).
         #[cfg(debug_assertions)]
         {
             let mut replayed = ConfigState::new();
@@ -3739,13 +3752,15 @@ impl ConfigState {
             }
             debug_assert!(
                 replayed.clusters == self.clusters
-                    && replayed.backends == self.backends
+                    && non_empty(&replayed.backends) == non_empty(&self.backends)
                     && replayed.http_listeners == self.http_listeners
                     && replayed.https_listeners == self.https_listeners
                     && replayed.tcp_listeners == self.tcp_listeners
+                    && replayed.udp_listeners == self.udp_listeners
                     && replayed.http_fronts == self.http_fronts
                     && replayed.https_fronts == self.https_fronts
-                    && replayed.tcp_fronts == self.tcp_fronts
+                    && non_empty(&replayed.tcp_fronts) == non_empty(&self.tcp_fronts)
+                    && non_empty(&replayed.udp_fronts) == non_empty(&self.udp_fronts)
                     && replayed.certificates == self.certificates
                     && replayed.certificate_metadata == self.normalized_certificate_metadata(),
                 "replaying generate_requests into a fresh state must reproduce self"
@@ -4700,10 +4715,9 @@ impl ConfigState {
         // `dispatch`'s own invariant sweep runs on every step.
         //
         // Deliberate normalizations. Empty buckets: `backends`/`tcp_fronts` are
-        // compared after dropping them. `remove_backend`/`remove_tcp_frontend`
-        // leave an empty `Vec` under a cluster key, whereas `other` may have no
-        // key at all. An empty bucket emits no requests and is semantically
-        // equivalent to an absent one, so we normalize it away before comparing.
+        // compared after dropping them (`non_empty`). An empty bucket emits no
+        // requests and is semantically equivalent to an absent one, so we
+        // normalize it away before comparing.
         #[cfg(debug_assertions)]
         {
             let mut replayed = self.clone();
@@ -4714,12 +4728,6 @@ impl ConfigState {
                     "every request emitted by diff must replay cleanly onto self"
                 );
             }
-            let nonempty = |m: &BTreeMap<ClusterId, Vec<Backend>>| {
-                m.iter()
-                    .filter(|(_, v)| !v.is_empty())
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect::<BTreeMap<_, _>>()
-            };
             // TCP diff equality is set equality of complete `TcpFrontend` records, so a
             // pure permutation of one bucket emits no orders. Project each non-empty
             // bucket to a set of full records for this postcondition only; storage and
@@ -4737,7 +4745,7 @@ impl ConfigState {
             };
             debug_assert!(
                 replayed.clusters == other.clusters
-                    && nonempty(&replayed.backends) == nonempty(&other.backends)
+                    && non_empty(&replayed.backends) == non_empty(&other.backends)
                     && replayed.http_fronts == other.http_fronts
                     && replayed.https_fronts == other.https_fronts
                     && nonempty_tcp(&replayed.tcp_fronts) == nonempty_tcp(&other.tcp_fronts)
@@ -4766,10 +4774,14 @@ impl ConfigState {
             .map(|cluster_id| {
                 let mut hasher = DefaultHasher::new();
                 self.clusters.get(cluster_id).hash(&mut hasher);
-                if let Some(backends) = self.backends.get(cluster_id) {
+                // The state of an older main process can hold an empty list
+                // (`non_empty`), which the workers it starts do not have.
+                let backends = self.backends.get(cluster_id);
+                if let Some(backends) = backends.filter(|list| !list.is_empty()) {
                     backends.iter().collect::<BTreeSet<_>>().hash(&mut hasher)
                 }
-                if let Some(tcp_fronts) = self.tcp_fronts.get(cluster_id) {
+                let tcp_fronts = self.tcp_fronts.get(cluster_id);
+                if let Some(tcp_fronts) = tcp_fronts.filter(|list| !list.is_empty()) {
                     tcp_fronts.iter().collect::<BTreeSet<_>>().hash(&mut hasher)
                 }
                 (cluster_id.to_owned(), hasher)
@@ -5579,6 +5591,19 @@ fn is_zero(value: &u64) -> bool {
 /// trie 1, `POST` 2), the rank of the trie group ([`trie_group_ranks`]), and
 /// the arrival number.
 type ReplayRank = (u8, usize, Option<u64>);
+
+/// The lists of `buckets` that hold something. Up to 2.3, the removal of the last
+/// backend or frontend of a cluster left an empty one, and a hot upgrade hands it
+/// over. It stands for nothing: no request rebuilds it.
+#[cfg(debug_assertions)]
+fn non_empty<'a, T: 'a>(
+    buckets: impl IntoIterator<Item = (&'a ClusterId, &'a Vec<T>)>,
+) -> BTreeMap<&'a ClusterId, &'a Vec<T>> {
+    buckets
+        .into_iter()
+        .filter(|(_, bucket)| !bucket.is_empty())
+        .collect()
+}
 
 /// `fronts` at `address`, or at every address when `None`, in the order a
 /// worker must receive them, ranked by `(list, group, arrival)`:
@@ -9048,6 +9073,89 @@ mod tests {
         let redundant_remove = state.dispatch(&remove_backend_2);
         assert!(matches!(redundant_remove, Err(StateError::NoChange)));
         assert_eq!(state.backends.get("cluster_1").unwrap().len(), 9);
+    }
+
+    /// `sozu cluster list` compares the hashes of the workers, and a worker started
+    /// after the removals never saw the objects.
+    ///
+    /// TO SEE THIS RED: delete one of the three `if after == 0` that end
+    /// [`ConfigState::remove_backend`], [`ConfigState::remove_tcp_frontend`] and
+    /// [`ConfigState::remove_udp_frontend`]. The second removal then finds the list
+    /// that the first one left.
+    #[test]
+    fn a_cluster_that_lost_its_objects_is_one_that_never_had_any() {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 1026);
+        let cluster_id = "cluster_1".to_owned();
+        let backend_id = "cluster_1-0".to_owned();
+        let tcp_front = RequestTcpFrontend {
+            cluster_id: cluster_id.to_owned(),
+            address,
+            ..Default::default()
+        };
+        let udp_front = RequestUdpFrontend {
+            cluster_id: cluster_id.to_owned(),
+            address,
+            ..Default::default()
+        };
+        let mut untouched = ConfigState::new();
+        add_tcp_test_cluster(&mut untouched, &cluster_id);
+        let mut state = untouched.clone();
+        for order in [
+            RequestType::AddBackend(AddBackend {
+                cluster_id: cluster_id.to_owned(),
+                backend_id: backend_id.to_owned(),
+                address,
+                ..Default::default()
+            }),
+            RequestType::AddTcpFrontend(tcp_front.to_owned()),
+            RequestType::AddUdpFrontend(udp_front.to_owned()),
+        ] {
+            state.dispatch(&order.into()).expect("a valid order");
+        }
+        assert_ne!(state.hash_state(), untouched.hash_state());
+
+        for order in [
+            RequestType::RemoveBackend(RemoveBackend {
+                cluster_id: cluster_id.to_owned(),
+                backend_id,
+                address,
+            }),
+            RequestType::RemoveTcpFrontend(tcp_front),
+            RequestType::RemoveUdpFrontend(udp_front),
+        ] {
+            let order = order.into();
+            state.dispatch(&order).expect("a valid order");
+            let again = state.dispatch(&order);
+            assert!(
+                matches!(again, Err(StateError::NotFound { .. })),
+                "{order:?} found something: {again:?}"
+            );
+        }
+
+        assert_eq!(state.hash_state(), untouched.hash_state());
+        let requests = |state: &ConfigState| state.produce_initial_state().requests;
+        assert_eq!(requests(&state), requests(&untouched));
+        assert!(state.backends.is_empty() && state.tcp_fronts.is_empty());
+        assert!(state.udp_fronts.is_empty());
+    }
+
+    /// Up to 2.3 the removals left an empty list, which a hot upgrade hands over.
+    ///
+    /// TO SEE THIS RED: delete one of the two `filter` calls of
+    /// [`ConfigState::hash_state`], or compare the lists of
+    /// [`ConfigState::generate_requests`] without `non_empty`.
+    #[test]
+    fn the_empty_lists_of_an_older_state_stand_for_nothing() {
+        let mut state = ConfigState::new();
+        add_tcp_test_cluster(&mut state, "cluster_1");
+        let untouched = state.clone();
+        let cluster_id: ClusterId = "cluster_1".into();
+        state.backends.insert(cluster_id.to_owned(), Vec::new());
+        state.tcp_fronts.insert(cluster_id.to_owned(), Vec::new());
+        state.udp_fronts.insert(cluster_id, Vec::new());
+
+        assert_eq!(state.hash_state(), untouched.hash_state());
+        assert_eq!(state.produce_initial_state().requests.len(), 1);
     }
 
     #[test]
