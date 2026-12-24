@@ -294,10 +294,14 @@ Sessions are *not* created inside the accept loop. `Server::create_sessions`
 drains the queue later in the same turn, newest first, and drops connections
 that waited longer than `accept_queue_timeout`. An entry names the listener
 that accepted it by its token only, so `remove-listener` drops the entries of
-the token it releases (§2.4). Creating a session registers
-its frontend socket (`epoll_ctl(EPOLL_CTL_ADD)`) and allocates the session
-object once: `Rc<RefCell<HttpSession>>` carries the mux inline, including the
-first backend connection slot and the frontend's timer handle (§8.1).
+the token it releases (§2.4). A connection that its own listener cannot serve,
+such as one to a TCP listener with no cluster, is closed and the pass goes on
+with the next one. Only a full worker (§3.3), or a socket that `epoll_ctl(2)`
+refuses, ends the pass while connections are still queued. Creating a session
+registers its frontend socket (`epoll_ctl(EPOLL_CTL_ADD)`) and allocates the
+session object once: `Rc<RefCell<HttpSession>>` carries the mux inline,
+including the first backend connection slot and the frontend's timer handle
+(§8.1).
 
 The batch ends on `EAGAIN`, and a listener is edge-triggered: a connection the
 kernel completed but the batch did not reach raises no further event. An
