@@ -73,11 +73,11 @@ The supervisor is a single-threaded mio event loop. Each tick:
 - accepts new clients on the command socket and registers them in
   `CommandHub.clients` keyed by mio `Token`;
 - drains worker responses and routes them back to the originating client
-  via `GatheringTask` callbacks (`server.rs` declares the trait,
+  via `GatheringTask` callbacks (`tasks.rs` declares the trait,
   `requests.rs` defines the concrete tasks: `QueryClustersTask`,
   `LoadStaticConfigTask`, `WorkerTask`, `QueryMetricsTask`,
   `LoadStateTask`, `StatusTask`, `StopTask`, …);
-- ticks per-task timeouts (`Timeout`, `server.rs`) so a wedged worker
+- ticks per-task timeouts (`Timeout`, `tasks.rs`) so a wedged worker
   cannot block a client forever. `poll` blocks at most until the earliest
   outstanding task deadline (`CommandHub::next_poll_timeout`), so a task
   with a deadline whose worker stays silent is reaped at its own deadline,
@@ -136,7 +136,12 @@ The supervisor is a single-threaded mio event loop. Each tick:
 `CommandHub` (`server.rs`) owns the per-client and per-worker session
 maps; it derefs to `Server` (`Deref` / `DerefMut for CommandHub`,
 `server.rs`) so verb handlers can
-reach both ends without juggling two mutable borrows.
+reach both ends without juggling two mutable borrows. The live tasks, their
+deadlines and the routes of the answers the workers owe them are in the
+`TaskTable` (`crates/bin/src/command/tasks.rs`) of the `Server`. The table reads
+no clock, no socket and no process: the loop gives it the time and runs the
+callbacks. Two sweeps with the same tasks and the same answers therefore end
+the same tasks in the same order, the oldest first.
 
 ### 1.3 Shutdown and re-exec
 
@@ -421,7 +426,7 @@ gather through `PerEntryGatherer` (`requests.rs`), which keeps the
 fleet-wide `DefaultGatherer` tally AND a per-entry breakdown keyed by the
 scatter `request_id` embedded in every per-worker request id
 (`{worker_id}-{task_id}-{request_id}`, parsed by
-`server.rs::parse_scatter_request_id`). On completion each entry is
+`tasks.rs::parse_scatter_request_id`). On completion each entry is
 judged on its own by `should_rollback_fanout`, the same predicate the live
 single-request path uses: an entry NO worker acknowledged is reverted from
 the master's `ConfigState` with the inverse `compute_rollback` captured at
@@ -797,10 +802,10 @@ upgrade names its old worker (`GatheringTask::upgrading_worker_id`), the
 readiness stage included while the protected bootstrap of the replacement
 (`WorkerBootstrapTask`) holds it, which forwards the name as it forwards the
 retained workers; a refused bootstrap marks no worker as bootstrapping, so this
-is the only guard there. The answer is read from two places because a task
-changes hands: one created in the current event-loop iteration is still in
-`Server::queued_tasks`, and one that went through a sweep is only in
-`CommandHub::tasks`, out of the server's reach.
+is the only guard there. The answer is read from two places: a task created in
+the current event-loop iteration is still in `TaskTable::queued_tasks`, and one
+that went through a sweep is in `TaskTable::tasks`, which a sweep empties while
+it ends tasks and their callbacks run.
 The sweep (`CommandHub::finish_ready_tasks`) therefore rewrites
 `Server::upgrading_workers` from the tasks that stay alive, the ones just
 chained included. Nothing ever clears it by hand: an upgrade that ended however

@@ -60,11 +60,12 @@ use sozu_command_lib::{
 
 use crate::command::{
     requests::{AuditErrorCode, ReloadAudit, audit_protected_health_check},
-    server::{
-        Gatherer, GatheringTask, MessageClient, Server, TaskId, TaskSnapshot, TaskSnapshotError,
-        TaskSnapshotTiming, Timeout, UNCONFIRMED_WORKER_EXIT, WorkerId,
-    },
+    server::{MessageClient, Server, UNCONFIRMED_WORKER_EXIT, WorkerId},
     sessions::{ClientIdentity, ClientSession, OptionalClient, sanitize_for_audit_kv},
+    tasks::{
+        DefaultGatherer, Gatherer, GatheringTask, TaskId, TaskSnapshot, TaskSnapshotError,
+        TaskSnapshotTiming, Timeout,
+    },
 };
 
 /// Whether the public `SetProtectedHealthCheck` and
@@ -912,7 +913,7 @@ fn fence_all(server: &mut Server, cluster: &str, workers: Vec<WorkerId>) -> &'st
 /// reported and nothing else.
 #[derive(Debug, Default)]
 struct ReleaseTask {
-    gatherer: crate::command::server::DefaultGatherer,
+    gatherer: DefaultGatherer,
 }
 
 impl GatheringTask for ReleaseTask {

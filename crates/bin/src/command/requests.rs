@@ -54,12 +54,14 @@ use sozu_lib::{
 use crate::command::{
     rollback::{RollbackTicket, Unwind},
     server::{
-        DefaultGatherer, ElapsedSnapshot, Gatherer, GatheringTask, MessageClient, PendingStop,
-        REAP_POLL_INTERVAL, Server, ServerState, StopOutcome, TaskRestoreTiming, TaskSnapshot,
-        TaskSnapshotError, TaskSnapshotTiming, Timeout, WorkerId, parse_scatter_request_id,
+        MessageClient, PendingStop, REAP_POLL_INTERVAL, Server, ServerState, StopOutcome, WorkerId,
     },
     sessions::{
         ClientIdentity, ClientSession, OptionalClient, sanitize_for_audit, sanitize_for_audit_kv,
+    },
+    tasks::{
+        DefaultGatherer, ElapsedSnapshot, Gatherer, GatheringTask, TaskRestoreTiming, TaskSnapshot,
+        TaskSnapshotError, TaskSnapshotTiming, Timeout, parse_scatter_request_id,
     },
     upgrade::upgrade_worker,
 };
@@ -8852,8 +8854,8 @@ mod load_state_rollback_tests {
     //! (`a_request_that_cannot_be_queued_is_accounted_as_a_failure`,
     //! `closing_a_worker_only_fails_its_unanswered_requests`,
     //! `a_bulk_scatter_larger_than_the_back_buffer_is_fully_delivered`):
-    //! `Server::queued_tasks` and `Server::in_flight` are private to that
-    //! module, so the accounting is not observable from here.
+    //! the accounting is checked there, on the tasks and the routes of the
+    //! supervisor.
     use std::sync::Arc;
 
     use prost::Message as _;
@@ -8872,8 +8874,9 @@ mod load_state_rollback_tests {
         bulk_replay_timeout, load_state, load_static_config,
     };
     use crate::command::{
-        server::{CommandHub, GatheringTask, PeerCred, parse_scatter_request_id},
+        server::{CommandHub, PeerCred},
         sessions::ClientSession,
+        tasks::{GatheringTask, parse_scatter_request_id},
     };
     use mio::{Token, net::UnixListener};
     use sozu_command_lib::config::Config;
@@ -8936,7 +8939,7 @@ mod load_state_rollback_tests {
     /// `Server::scatter_on` builds. Hand-filling the counters would let the
     /// fixture drift from the accounting it is meant to lock.
     fn fan_out(server: &mut Server, entries: Vec<Fanout>) -> PerEntryGatherer {
-        use crate::command::server::Gatherer;
+        use crate::command::tasks::Gatherer;
         use sozu_command_lib::proto::command::WorkerResponse;
 
         let mut gatherer = PerEntryGatherer::default();
@@ -9946,7 +9949,7 @@ mod load_state_rollback_tests {
 
     #[test]
     fn per_entry_tallies_follow_the_scatter_request_ids() {
-        use crate::command::server::Gatherer;
+        use crate::command::tasks::Gatherer;
         use sozu_command_lib::proto::command::WorkerResponse;
 
         let (mut hub, _dir) = create_test_hub();
@@ -10291,7 +10294,7 @@ mod status_tests {
         StatusTask,
         load_state_rollback_tests::{create_test_hub, queued_responses, test_client},
     };
-    use crate::command::server::{DefaultGatherer, GatheringTask};
+    use crate::command::tasks::{DefaultGatherer, GatheringTask};
 
     fn info(id: u32, run_state: RunState) -> (u32, WorkerInfo) {
         (
@@ -10678,7 +10681,7 @@ mod certificate_domain_filter_tests {
 #[cfg(test)]
 mod upgrade_task_snapshot_tests {
     use super::*;
-    use crate::command::server::{TaskRestoreTiming, TaskSnapshotTiming};
+    use crate::command::tasks::{TaskRestoreTiming, TaskSnapshotTiming};
 
     #[test]
     fn all_request_task_variants_round_trip_without_replaying_entrypoints() {

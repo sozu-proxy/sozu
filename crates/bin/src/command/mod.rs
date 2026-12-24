@@ -3,9 +3,10 @@
 //! Owns the unix command socket (`UnixListener`), the supervisor-side
 //! state machine that forks workers and dispatches verbs to them, and the
 //! audit-log envelope guarding control-plane mutations. Submodules:
-//! `server` (event loop + worker bookkeeping), `sessions` (per-client
-//! request state), `requests` (verb dispatch + audit), `upgrade` (binary
-//! reload). Long-form lifecycle: `crates/bin/src/command/LIFECYCLE.md`.
+//! `server` (event loop + worker bookkeeping), `tasks` (the orders the
+//! workers have not answered yet), `sessions` (per-client request state),
+//! `requests` (verb dispatch + audit), `upgrade` (binary reload). Long-form
+//! lifecycle: `crates/bin/src/command/LIFECYCLE.md`.
 
 #[cfg(test)]
 mod audit_trail_tests;
@@ -16,6 +17,7 @@ mod requests;
 mod rollback;
 pub mod server;
 pub mod sessions;
+mod tasks;
 pub mod upgrade;
 
 use std::{

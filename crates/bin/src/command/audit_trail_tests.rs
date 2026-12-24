@@ -33,7 +33,8 @@ use sozu_lib::metrics::METRICS;
 
 use super::{
     requests::load_static_config,
-    server::{CommandHub, TaskRestoreTiming, TaskSnapshot},
+    server::CommandHub,
+    tasks::{TaskRestoreTiming, TaskSnapshot},
 };
 
 /// Name of the trail in the directory of a [`Rig`].

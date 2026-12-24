@@ -8,7 +8,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fmt::{self, Debug},
     fs::{DirBuilder, File, OpenOptions, Permissions},
     io::{Error as IoError, ErrorKind, Read, Write},
@@ -38,7 +38,6 @@ use nix::{
     },
     unistd::Pid,
 };
-use serde::{Deserialize, Serialize};
 use sozu_command_lib::{
     channel::Channel,
     config::Config,
@@ -56,6 +55,13 @@ use sozu_command_lib::{
 
 use sozu_lib::metrics::names;
 
+// Public paths of the library. The binary compiles these modules as its own and
+// does not use them all.
+#[allow(unused_imports)]
+pub use super::tasks::{
+    DefaultGatherer, Gatherer, RequestId, TaskId, TaskSnapshotError, Timeout,
+    parse_scatter_request_id,
+};
 use super::upgrade::{
     LegacyUpgradeData, ListenerHandoffReplacement, UpgradeDataError, UpgradeServerState,
     UpgradeSnapshot, monotonic_nanos,
@@ -71,6 +77,10 @@ use crate::{
             OptionalClient, PausedClientSession, PausedWorkerSession, SessionSnapshotError,
             WorkerResult, WorkerSession, display_or_unknown, display_sanitized_kv_or_unknown,
             wants_to_tick,
+        },
+        tasks::{
+            GatheringTask, Route, TaskContainer, TaskContainerSnapshot, TaskRestoreTiming,
+            TaskSnapshot, TaskSnapshotTiming, TaskTable, TaskVerdict, scatter_request_id,
         },
         upgrade::{UpgradeData, upgrade_main},
     },
@@ -178,9 +188,7 @@ fn descriptor_has_pending_byte(fd: i32) -> Result<bool, IoError> {
 
 pub type ClientId = u32;
 pub type SessionId = usize;
-pub type TaskId = usize;
 pub type WorkerId = u32;
-pub type RequestId = String;
 
 /// Per-client capacity both buffers of every command-socket client channel are
 /// allocated at, deliberately NOT the global `command_buffer_size`. The one
@@ -259,241 +267,6 @@ pub type RequestId = String;
 /// `client_channel_initial_capacity_is_independent_of_command_buffer_size`.
 const CLIENT_CHANNEL_INITIAL_BUFFER_SIZE: u64 = 4096;
 
-/// The `(worker_id, task_id, request_index)` triple [`Server::scatter_on`]
-/// embeds in every per-worker request id, `"{worker_id}-{task_id}-{request_index}"`.
-///
-/// The id carries no request name: a name would be a free-form prefix nothing
-/// reads back (the request itself is logged next to the id), and it is exactly
-/// what would make this parse ambiguous. `None` for any id that was not built
-/// by `scatter_on` (`INITIAL-STATUS-<worker>`, a worker-initiated event), which
-/// callers treat as "not attributable".
-pub fn parse_scatter_request_id(request_id: &str) -> Option<(WorkerId, TaskId, usize)> {
-    let mut segments = request_id.split('-');
-    let worker_id = segments.next()?.parse().ok()?;
-    let task_id = segments.next()?.parse().ok()?;
-    let request_index = segments.next()?.parse().ok()?;
-    // POSTCONDITION: exactly three segments. A longer id is some other
-    // producer's and must not be attributed to a scattered entry.
-    if segments.next().is_some() {
-        return None;
-    }
-    Some((worker_id, task_id, request_index))
-}
-
-/// Gather messages and notifies when there are no more left to read.
-#[allow(unused)]
-pub trait Gatherer {
-    /// increment how many responses we expect
-    fn inc_expected_responses(&mut self, count: usize);
-
-    /// Called once per [`Server::scatter_on`] fan-out, BEFORE any response
-    /// arrives.
-    ///
-    /// The default implementation only grows the expected-response budget,
-    /// which is all a single-request task ever needs. A BULK task — the state
-    /// replay and the static-configuration reload, which scatter hundreds of
-    /// entries onto the SAME gatherer — overrides it to keep a per-entry
-    /// budget keyed by `request_id` (the index `scatter_on` embeds in every
-    /// per-worker request id), plus whatever it must derive from the request
-    /// itself: sozu#1313 keeps the inverse used to revert an entry no worker
-    /// acknowledged, which is only reachable here, while the request is still
-    /// in hand.
-    fn on_scatter(&mut self, request_id: usize, worker_count: usize, request: &Request) {
-        let _ = (request_id, request);
-        self.inc_expected_responses(worker_count);
-    }
-
-    /// Take over the claim `ticket` that `Server::rollbacks` holds for the
-    /// entry `request_id` of this gatherer, which the main process state
-    /// already accepted. Returns whether the gatherer owns it now: it must
-    /// then settle it when the task ends, or hand it to
-    /// [`Self::take_rollback_tickets`] when the task is dropped. The default
-    /// refuses, and the caller releases the claim.
-    fn adopt_rollback_ticket(&mut self, request_id: usize, ticket: RollbackTicket) -> bool {
-        let _ = (request_id, ticket);
-        false
-    }
-
-    /// The claims this gatherer still owns, given up because its task is
-    /// dropped without ending ([`Server::cancel_task`]).
-    fn take_rollback_tickets(&mut self) -> Vec<RollbackTicket> {
-        Vec::new()
-    }
-
-    /// Return true if enough responses has been gathered
-    fn has_finished(&self) -> bool;
-
-    /// Aggregate a response
-    fn on_message(
-        &mut self,
-        server: &mut Server,
-        client: &mut OptionalClient,
-        worker_id: WorkerId,
-        message: WorkerResponse,
-    );
-}
-
-/// Must be satisfied by commands that need to wait for worker responses
-#[allow(unused)]
-pub(crate) trait GatheringTask: Debug {
-    /// Return a payload-free identifier suitable for retained-task logs.
-    fn kind(&self) -> &'static str {
-        std::any::type_name::<Self>()
-    }
-
-    /// get access to the client that sent the command (if any)
-    fn client_token(&self) -> Option<Token>;
-
-    /// get access to the gatherer for this task (each task can implement its own gathering strategy)
-    fn get_gatherer(&mut self) -> &mut dyn Gatherer;
-
-    /// Capture the complete task state without replaying its request.
-    fn snapshot(&self, timing: TaskSnapshotTiming) -> Result<TaskSnapshot, TaskSnapshotError>;
-
-    /// Worker session whose SCM/channel state must outlive this task.
-    /// Only the first phase of a worker upgrade owns such a dependency.
-    fn retained_worker_token(&self) -> Option<Token> {
-        None
-    }
-
-    /// Worker sessions whose exit evidence must outlive this task.
-    /// The collector keeps them even after their final response route retires.
-    fn retained_worker_ids(&self) -> Vec<WorkerId> {
-        Vec::new()
-    }
-
-    /// The worker whose `upgrade --worker` this task is a stage of, whichever
-    /// stage it is: while any live task names a worker here, no second upgrade
-    /// of that worker is admitted ([`Server::worker_upgrade_in_flight`]).
-    fn upgrading_worker_id(&self) -> Option<WorkerId> {
-        None
-    }
-
-    /// This task owns the listener set for a reversible worker handoff.
-    fn holds_listener_set(&self) -> bool {
-        false
-    }
-
-    /// This is called once every worker has answered
-    /// It allows to operate both on the server (launch workers...) and the client (send an answer...)
-    fn on_finish(
-        self: Box<Self>,
-        server: &mut Server,
-        client: &mut OptionalClient,
-        timed_out: bool,
-    );
-}
-
-/// One shared clock sample used while snapshotting every task in a handoff.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct TaskSnapshotTiming {
-    pub(crate) now: Instant,
-}
-
-impl TaskSnapshotTiming {
-    pub(crate) fn now() -> Self {
-        Self {
-            now: Instant::now(),
-        }
-    }
-}
-
-/// Clock context used when rebuilding task-local elapsed timers.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct TaskRestoreTiming {
-    pub(crate) now: Instant,
-    pub(crate) handoff_elapsed: Duration,
-}
-
-/// Serializable elapsed-time value used by task audit timers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct ElapsedSnapshot {
-    nanos: u64,
-}
-
-impl ElapsedSnapshot {
-    pub(crate) fn capture(
-        started_at: Instant,
-        timing: TaskSnapshotTiming,
-    ) -> Result<Self, TaskSnapshotError> {
-        Ok(Self {
-            nanos: duration_nanos(
-                timing.now.saturating_duration_since(started_at),
-                "task elapsed time",
-            )?,
-        })
-    }
-
-    pub(crate) fn restore(self, timing: TaskRestoreTiming) -> Result<Instant, TaskSnapshotError> {
-        let elapsed = Duration::from_nanos(self.nanos)
-            .checked_add(timing.handoff_elapsed)
-            .ok_or(TaskSnapshotError::DurationOverflow(
-                "restored task elapsed time",
-            ))?;
-        timing
-            .now
-            .checked_sub(elapsed)
-            .ok_or(TaskSnapshotError::InstantOutOfRange)
-    }
-}
-
-fn duration_nanos(duration: Duration, field: &'static str) -> Result<u64, TaskSnapshotError> {
-    u64::try_from(duration.as_nanos()).map_err(|_| TaskSnapshotError::DurationOverflow(field))
-}
-
-#[derive(thiserror::Error, Debug)]
-pub enum TaskSnapshotError {
-    #[error("{0} exceeds the serializable monotonic duration range")]
-    DurationOverflow(&'static str),
-    #[error("restored task instant predates the process monotonic clock")]
-    InstantOutOfRange,
-    #[error("unknown audit tag pair {verb}/{counter}")]
-    UnknownAuditTag { verb: String, counter: String },
-    #[error("a protected health check change is in flight and cannot be handed over")]
-    ProtectedTransactionInFlight,
-    #[error("a new worker has not confirmed it is ready and cannot be handed over")]
-    WorkerReadinessInFlight,
-    #[error(
-        "an aborted worker upgrade is waiting for its old worker to listen again and cannot be handed over"
-    )]
-    OldWorkerRestoreInFlight,
-    #[error(
-        "a worker listener handoff is in flight or needs SCM reconciliation before main upgrade"
-    )]
-    ListenerHandoffInFlight,
-    #[error("an in-flight worker listener handoff is missing its dispatch-time manifest")]
-    MissingListenerHandoffManifest,
-    #[error("test-only task {0} cannot be upgraded")]
-    #[cfg_attr(not(test), allow(dead_code))]
-    UnsupportedTestTask(&'static str),
-}
-
-/// Exhaustive wire representation of every production gathering task.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) enum TaskSnapshot {
-    Request(Box<super::requests::RequestTaskSnapshot>),
-    UpgradeWorker(super::upgrade::UpgradeWorkerTaskSnapshot),
-}
-
-impl TaskSnapshot {
-    pub(crate) fn is_stop(&self) -> bool {
-        match self {
-            Self::Request(snapshot) => snapshot.is_stop(),
-            Self::UpgradeWorker(_) => false,
-        }
-    }
-
-    pub(crate) fn restore(
-        self,
-        timing: TaskRestoreTiming,
-    ) -> Result<Box<dyn GatheringTask>, TaskSnapshotError> {
-        match self {
-            Self::Request(snapshot) => (*snapshot).restore(timing),
-            Self::UpgradeWorker(snapshot) => snapshot.restore(),
-        }
-    }
-}
-
 /// Implemented by all objects that can behave like a client (for instance: notify of processing request)
 pub trait MessageClient {
     /// return an OK to the client
@@ -514,190 +287,6 @@ pub trait MessageClient {
         message: S,
         content: ResponseContent,
     );
-}
-
-/// A timeout for the tasks of the main process server
-pub enum Timeout {
-    None,
-    Default,
-    #[allow(unused)]
-    Custom(Duration),
-}
-
-/// Contains a task and its execution timeout
-struct TaskContainer {
-    job: Box<dyn GatheringTask>,
-    timeout: Option<Instant>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct TaskContainerSnapshot {
-    job: TaskSnapshot,
-    deadline: DeadlineSnapshot,
-}
-
-impl TaskContainer {
-    fn snapshot(
-        &self,
-        timing: TaskSnapshotTiming,
-    ) -> Result<TaskContainerSnapshot, TaskSnapshotError> {
-        Ok(TaskContainerSnapshot {
-            job: self.job.snapshot(timing)?,
-            deadline: DeadlineSnapshot::capture(self.timeout, timing)?,
-        })
-    }
-}
-
-impl TaskContainerSnapshot {
-    pub(crate) fn is_stop(&self) -> bool {
-        self.job.is_stop()
-    }
-
-    fn restore(self, timing: TaskRestoreTiming) -> Result<TaskContainer, TaskSnapshotError> {
-        Ok(TaskContainer {
-            job: self.job.restore(timing)?,
-            timeout: self.deadline.restore(timing)?,
-        })
-    }
-}
-
-/// Remaining timeout budget at the snapshot boundary.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct DeadlineSnapshot {
-    remaining_nanos: Option<u64>,
-}
-
-impl DeadlineSnapshot {
-    fn capture(
-        timeout: Option<Instant>,
-        timing: TaskSnapshotTiming,
-    ) -> Result<Self, TaskSnapshotError> {
-        Ok(Self {
-            remaining_nanos: timeout
-                .map(|deadline| {
-                    duration_nanos(
-                        deadline.saturating_duration_since(timing.now),
-                        "task deadline",
-                    )
-                })
-                .transpose()?,
-        })
-    }
-
-    fn restore(self, timing: TaskRestoreTiming) -> Result<Option<Instant>, TaskSnapshotError> {
-        self.remaining_nanos
-            .map(|remaining_nanos| {
-                let remaining =
-                    Duration::from_nanos(remaining_nanos).saturating_sub(timing.handoff_elapsed);
-                timing
-                    .now
-                    .checked_add(remaining)
-                    .ok_or(TaskSnapshotError::InstantOutOfRange)
-            })
-            .transpose()
-    }
-}
-
-impl Debug for TaskContainer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TaskContainer")
-            .field("task_kind", &self.job.kind())
-            .field("timeout_armed", &self.timeout.is_some())
-            .finish()
-    }
-}
-
-/// Default strategy when gathering responses from workers
-#[derive(Clone, Default, Serialize, Deserialize)]
-pub struct DefaultGatherer {
-    /// number of OK responses received from workers
-    pub ok: usize,
-    /// number of failures received from workers
-    pub errors: usize,
-    /// worker responses are accumulated here
-    pub responses: Vec<(WorkerId, WorkerResponse)>,
-    /// number of expected responses, excluding processing responses
-    pub expected_responses: usize,
-}
-
-impl fmt::Debug for DefaultGatherer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DefaultGatherer")
-            .field("ok", &self.ok)
-            .field("errors", &self.errors)
-            .field("responses_count", &self.responses.len())
-            .field("expected_responses", &self.expected_responses)
-            .finish()
-    }
-}
-
-#[allow(unused)]
-impl Gatherer for DefaultGatherer {
-    fn inc_expected_responses(&mut self, count: usize) {
-        let before = self.expected_responses;
-        self.expected_responses += count;
-        // INVARIANT: the expected-response budget advances by exactly `count`
-        // — this is the number tracked against `ok + errors` to decide when a
-        // scattered task has heard from every worker. An off-by-one here means
-        // the task either finishes early (drops a worker's answer) or hangs
-        // until timeout.
-        debug_assert_eq!(
-            self.expected_responses,
-            before + count,
-            "inc_expected_responses must grow the budget by exactly count"
-        );
-    }
-
-    fn has_finished(&self) -> bool {
-        self.ok + self.errors >= self.expected_responses
-    }
-
-    fn on_message(
-        &mut self,
-        server: &mut Server,
-        client: &mut OptionalClient,
-        worker_id: WorkerId,
-        message: WorkerResponse,
-    ) {
-        // Snapshot the accounting before classifying so the post-conditions
-        // can assert that each message bumps at most one terminal counter and
-        // is always recorded exactly once.
-        let ok_before = self.ok;
-        let errors_before = self.errors;
-        let responses_before = self.responses.len();
-        match ResponseStatus::try_from(message.status) {
-            Ok(ResponseStatus::Ok) => self.ok += 1,
-            Ok(ResponseStatus::Failure) => self.errors += 1,
-            Ok(ResponseStatus::Processing) => client.return_processing(format!(
-                "Worker {} is processing {}. {}",
-                worker_id, message.id, message.message
-            )),
-            Err(e) => warn!("error decoding response status: {}", e),
-        }
-        self.responses.push((worker_id, message));
-        // INVARIANT: a single worker message counts toward completion at most
-        // once. An Ok bumps `ok`, a Failure bumps `errors`, a Processing /
-        // undecodable status bumps neither (it is not terminal). Double-
-        // counting would let `has_finished` fire before every worker replied.
-        debug_assert!(
-            self.ok - ok_before <= 1 && self.errors - errors_before <= 1,
-            "on_message must advance a terminal counter by at most one"
-        );
-        debug_assert_eq!(
-            (self.ok - ok_before) + (self.errors - errors_before),
-            usize::from(matches!(
-                ResponseStatus::try_from(self.responses[responses_before].1.status),
-                Ok(ResponseStatus::Ok | ResponseStatus::Failure)
-            )),
-            "exactly one terminal counter advances iff the message was Ok/Failure"
-        );
-        // INVARIANT: every message is archived exactly once for `on_finish`.
-        debug_assert_eq!(
-            self.responses.len(),
-            responses_before + 1,
-            "on_message must record the response exactly once"
-        );
-    }
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -775,8 +364,6 @@ pub struct CommandHub {
     pub server: Server,
     /// keeps track of agents that contacted Sōzu on the UNIX socket
     clients: HashMap<Token, ClientSession>,
-    /// register tasks, for parallel execution
-    tasks: HashMap<TaskId, TaskContainer>,
     /// Path of the command socket we're accepting on, stamped into every
     /// accepted [`ClientIdentity::socket_path`]. Stored as `Arc<str>` so it
     /// clones cheaply per-session.
@@ -802,13 +389,29 @@ pub struct CommandHub {
     events_socket_path: std::sync::Arc<str>,
 }
 
+/// The tests of the supervisor name the tasks and their routes as fields of the
+/// `Server`: `hub.tasks`, `server.queued_tasks`, `server.in_flight`.
+#[cfg(test)]
+impl Deref for Server {
+    type Target = TaskTable;
+
+    fn deref(&self) -> &Self::Target {
+        &self.task_table
+    }
+}
+#[cfg(test)]
+impl DerefMut for Server {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.task_table
+    }
+}
+
 /// Fully validated and registered replacement Hub that cannot touch any
 /// command or worker data descriptor until the handoff commits.
 pub struct PausedCommandHub {
     server: Server,
     clients: Vec<PausedClientSession>,
     workers: Vec<PausedWorkerSession>,
-    tasks: HashMap<TaskId, TaskContainer>,
     command_socket_path: std::sync::Arc<str>,
     /// The events listener the committed hub will own. Bound during PREPARED
     /// like every other resource, so a failure to bind rolls back to the old
@@ -933,7 +536,6 @@ impl PausedCommandHub {
         let mut hub = CommandHub {
             server: self.server,
             clients,
-            tasks: self.tasks,
             command_socket_path: self.command_socket_path,
             sigterm_receiver: self.sigterm_receiver,
             restored_session_ticks: self.restored_session_ticks,
@@ -1046,33 +648,14 @@ impl CommandHub {
             return;
         }
 
-        let live_task_ids = self
-            .tasks
-            .keys()
-            .chain(self.server.queued_tasks.keys())
-            .copied()
-            .collect::<HashSet<_>>();
-        let retained_worker_tokens = self
-            .tasks
-            .values()
-            .chain(self.server.queued_tasks.values())
+        let task_table = &self.server.task_table;
+        let retained_worker_tokens = task_table
+            .live()
             .filter_map(|task| task.job.retained_worker_token())
             .collect::<HashSet<_>>();
-        let workers_with_live_routes = self
-            .server
-            .in_flight
-            .iter()
-            .filter_map(|(request_id, task_id)| {
-                live_task_ids
-                    .contains(task_id)
-                    .then(|| parse_scatter_request_id(request_id).map(|(worker_id, ..)| worker_id))
-                    .flatten()
-            })
-            .collect::<HashSet<_>>();
-        let retained_worker_ids = self
-            .tasks
-            .values()
-            .chain(self.server.queued_tasks.values())
+        let workers_with_live_routes = task_table.workers_with_live_routes();
+        let retained_worker_ids = task_table
+            .live()
             .flat_map(|task| task.job.retained_worker_ids())
             .chain(
                 self.server
@@ -1145,19 +728,14 @@ impl CommandHub {
             .as_mut()
             .and_then(|stop| stop.superseded.take())
         {
-            self.tasks.remove(&task_id);
+            self.server.task_table.tasks.remove(&task_id);
             self.server.cancel_task(task_id);
         }
-        let mut tasks = std::mem::take(&mut self.tasks);
-        let mut queued_tasks = std::mem::take(&mut self.server.queued_tasks);
         let stopping_workers = self.server.run_state == ServerState::WorkersStopping;
-        self.tasks = tasks
-            .drain()
-            .chain(queued_tasks.drain())
-            .filter_map(|(task_id, mut task)| {
-                // Fleet shutdown owns the workers and retained replacements.
-                // Its stop can replace the upgrade's source stop on the worker.
-                if stopping_workers && let Some(worker_id) = task.job.upgrading_worker_id() {
+        let mut waiting = BTreeMap::new();
+        for (task_id, mut task) in self.server.task_table.begin_sweep() {
+            match task.verdict(now, stopping_workers) {
+                TaskVerdict::Interrupted(worker_id) => {
                     self.server.cancel_task(task_id);
                     let message =
                         format!("Upgrade of worker {worker_id} interrupted by supervisor shutdown");
@@ -1176,32 +754,28 @@ impl CommandHub {
                             1,
                         );
                     }
-                    return None;
                 }
-                if task.job.get_gatherer().has_finished() {
-                    self.handle_finishing_task(task_id, task, false);
-                    return None;
+                TaskVerdict::Finished => self.handle_finishing_task(task_id, task, false),
+                TaskVerdict::TimedOut => self.handle_finishing_task(task_id, task, true),
+                TaskVerdict::Waiting => {
+                    waiting.insert(task_id, task);
                 }
-                if let Some(timeout) = task.timeout
-                    && timeout < now
-                {
-                    self.handle_finishing_task(task_id, task, true);
-                    return None;
-                }
-                Some((task_id, task))
-            })
-            .collect();
+            }
+        }
+        self.server.task_table.end_sweep(waiting);
         self.finish_stop();
         // The one place the tasks that stay alive are all in sight, the ones
         // that just chained included: a worker is upgrading exactly while one
         // of them names it, so a task that ended however it ended frees it.
         self.server.upgrading_workers = self
-            .tasks
-            .values()
-            .chain(self.server.queued_tasks.values())
+            .server
+            .task_table
+            .live()
             .filter_map(|task| task.job.upgrading_worker_id())
             .collect();
         self.server.active_listener_handoff = self
+            .server
+            .task_table
             .tasks
             .values()
             .any(|task| task.job.holds_listener_set());
@@ -1302,8 +876,7 @@ impl CommandHub {
             .values()
             .filter(|worker| worker.run_state == RunState::Running)
             .count();
-        let quiet = self.tasks.is_empty()
-            && self.server.queued_tasks.is_empty()
+        let quiet = self.server.task_table.is_empty()
             && running >= usize::from(self.server.config.worker_count)
             && self.server.startup_workers.is_empty()
             && self.server.bootstrapping_workers.is_empty();
@@ -1313,7 +886,7 @@ impl CommandHub {
             super::protected::maybe_begin_cold_start(&mut self.server);
         }
         let settled = quiet
-            && self.server.queued_tasks.is_empty()
+            && self.server.task_table.is_empty()
             && self.server.protected.is_snapshot_safe(&self.server.state);
         if settled {
             self.cold_ready_pending = false;
@@ -1341,7 +914,6 @@ impl CommandHub {
             server: Server::new(unix_listener, config, executable_path)
                 .map_err(HubError::CreateServer)?,
             clients: HashMap::new(),
-            tasks: HashMap::new(),
             command_socket_path,
             sigterm_receiver: None,
             restored_session_ticks: HashSet::new(),
@@ -1724,9 +1296,9 @@ impl CommandHub {
         &self,
     ) -> Vec<Result<TaskContainerSnapshot, TaskSnapshotError>> {
         let timing = TaskSnapshotTiming::now();
-        self.tasks
-            .values()
-            .chain(self.server.queued_tasks.values())
+        self.server
+            .task_table
+            .live()
             .map(|task| task.snapshot(timing))
             .collect()
     }
@@ -1734,7 +1306,7 @@ impl CommandHub {
     /// How many tasks are alive, active or queued.
     #[cfg(test)]
     pub(crate) fn live_task_count(&self) -> usize {
-        self.tasks.len() + self.server.queued_tasks.len()
+        self.server.task_table.live().count()
     }
 
     #[cfg(test)]
@@ -1883,7 +1455,7 @@ impl CommandHub {
         server.run_state = ServerState::Running;
         server.next_client_id = next_client_id;
         server.next_session_id = next_session_id;
-        server.next_task_id = next_task_id;
+        server.task_table.next_task_id = next_task_id;
         server.next_worker_id = next_worker_id;
         server.boot_generation = boot_generation;
         server.update_counts();
@@ -1936,7 +1508,6 @@ impl CommandHub {
             server,
             clients: Vec::new(),
             workers: paused_workers,
-            tasks: HashMap::new(),
             command_socket_path,
             events_listener,
             events_socket_path,
@@ -2141,14 +1712,14 @@ impl CommandHub {
         server.run_state = ServerState::Running;
         server.next_client_id = next_client_id;
         server.next_session_id = next_session_id;
-        server.next_task_id = next_task_id;
+        server.task_table.next_task_id = next_task_id;
         server.next_worker_id = next_worker_id;
         server.boot_generation = boot_generation;
         // Carried, so a reader sees an upgrade as a gap in `sequence` rather
         // than as a publisher restart.
         server.events_sequence = events_sequence;
         server.event_subscribers = event_subscribers.into_iter().map(Token).collect();
-        server.in_flight = in_flight;
+        server.task_table.in_flight = in_flight;
         server.pending_audit_events = pending_audit_events;
 
         let task_ids = tasks.keys().copied().collect::<HashSet<_>>();
@@ -2169,7 +1740,7 @@ impl CommandHub {
         let max_task_id = tasks
             .keys()
             .chain(queued_tasks.keys())
-            .chain(server.in_flight.values())
+            .chain(server.task_table.in_flight.values())
             .copied()
             .max();
         if max_task_id.is_some_and(|id| next_task_id <= id) {
@@ -2179,14 +1750,14 @@ impl CommandHub {
             )));
         }
 
-        let restored_tasks = tasks
+        server.task_table.tasks = tasks
             .into_iter()
             .map(|(id, task)| task.restore(restore_timing).map(|task| (id, task)))
-            .collect::<Result<HashMap<_, _>, _>>()?;
-        server.queued_tasks = queued_tasks
+            .collect::<Result<_, _>>()?;
+        server.task_table.queued_tasks = queued_tasks
             .into_iter()
             .map(|(id, task)| task.restore(restore_timing).map(|task| (id, task)))
-            .collect::<Result<HashMap<_, _>, _>>()?;
+            .collect::<Result<_, _>>()?;
 
         let mut paused_clients = Vec::with_capacity(clients.len());
         for snapshot in clients {
@@ -2337,7 +1908,6 @@ impl CommandHub {
             server,
             clients: paused_clients,
             workers: paused_workers,
-            tasks: restored_tasks,
             command_socket_path,
             events_listener,
             events_socket_path,
@@ -2494,7 +2064,7 @@ impl CommandHub {
             }
 
             events.clear();
-            trace!("Tasks: count={}", self.tasks.len());
+            trace!("Tasks: count={}", self.server.task_table.tasks.len());
             trace!("Sessions to tick: {:?}", sessions_to_tick);
             trace!("Polling timeout: {:?}", poll_timeout);
             match self.poll.poll(&mut events, poll_timeout) {
@@ -2722,25 +2292,17 @@ impl CommandHub {
             match result {
                 Ok(_) => {
                     let deadline = self.server.deadline(Timeout::Default);
-                    if let Some(task) = self
-                        .tasks
-                        .get_mut(&task_id)
-                        .or_else(|| self.server.queued_tasks.get_mut(&task_id))
-                    {
+                    if let Some(task) = self.server.task_table.get_mut(task_id) {
                         task.timeout = deadline;
                     }
                 }
                 Err(error) => {
                     // Let the initialization finalizer fence the replacement
                     // before failing the other orders queued on its FIFO.
-                    if let Some(task) = self
-                        .tasks
-                        .remove(&task_id)
-                        .or_else(|| self.server.queued_tasks.remove(&task_id))
-                    {
+                    if let Some(task) = self.server.task_table.take(task_id) {
                         self.handle_finishing_task(
                             task_id,
-                            task,
+                            task.container,
                             matches!(error, ScmSocketError::SendTimeout),
                         );
                     }
@@ -2752,20 +2314,13 @@ impl CommandHub {
     }
 
     /// How long the event loop may block in `poll` before a task deadline
-    /// must be revisited: until the EARLIEST outstanding deadline, `None` when
-    /// no task has one.
-    ///
-    /// sozu#1826: this used to wait for the LATEST deadline. A silent worker
-    /// produces no readiness, so with two tasks pending, the one due first
-    /// was only reaped — and its client only answered — once the later one
-    /// expired.
+    /// must be revisited: until the EARLIEST outstanding deadline
+    /// (`TaskTable::next_deadline`), `None` when no task has one.
     fn next_poll_timeout(&self, now: Instant) -> Option<Duration> {
-        self.tasks
-            .values()
-            // A finish callback can queue a fence check without sending a
-            // command. Its deadline must wake the loop by itself.
-            .chain(self.server.queued_tasks.values())
-            .filter_map(|task| task.timeout)
+        self.server
+            .task_table
+            .next_deadline()
+            .into_iter()
             .chain(self.server.listener_forwards.values().map(|forward| {
                 if forward.writable {
                     now
@@ -2815,70 +2370,49 @@ impl CommandHub {
             return;
         }
 
-        let Some(task_id) = self.in_flight.get(&response.id).copied() else {
-            // this will appear on startup, when requesting status. It is inconsequential.
-            warn!("Got a response for an unknown task: {}", response);
-            return;
+        let task_id = match self.server.task_table.route(worker_id, &response.id) {
+            Route::Task(task_id) => task_id,
+            Route::Unknown => {
+                // this will appear on startup, when requesting status. It is inconsequential.
+                warn!("Got a response for an unknown task: {}", response);
+                return;
+            }
+            Route::OtherWorker => {
+                warn!(
+                    "Ignoring response for route {} from unexpected worker {}",
+                    response.id, worker_id
+                );
+                return;
+            }
         };
-        if parse_scatter_request_id(&response.id)
-            .is_none_or(|(expected_worker, ..)| expected_worker != worker_id)
-        {
-            warn!(
-                "Ignoring response for route {} from unexpected worker {}",
-                response.id, worker_id
-            );
-            return;
-        }
 
-        // sozu#1313: a task scattered during THIS event-loop iteration is
-        // still parked in `Server::queued_tasks` — it only migrates into
-        // `self.tasks` at the top of the next iteration. A synthetic failure
-        // raised in the same iteration as the scatter (a worker closing while
-        // its requests are in flight) must reach it all the same, so both maps
-        // are searched. The container is taken OUT of its map because
-        // `on_message` needs `&mut self.server`, which `queued_tasks` is part
-        // of; it is put back verbatim below.
-        let (mut container, was_queued) = match self.tasks.remove(&task_id) {
-            Some(task) => (task, false),
-            None => match self.server.queued_tasks.remove(&task_id) {
-                Some(task) => (task, true),
-                None => {
-                    warn!("Got a response for an unknown task");
-                    return;
-                }
-            },
+        // The task is taken OUT of the table because `on_message` needs
+        // `&mut self.server`, which the table is part of; it is put back
+        // verbatim below.
+        let Some(mut task) = self.server.task_table.take(task_id) else {
+            warn!("Got a response for an unknown task");
+            return;
         };
 
         // sozu#1313: a TERMINAL answer retires its in-flight entry right away.
-        // The entry used to live until the whole task finished, so a worker
-        // that answered the first entries of a bulk replay and then closed had
-        // every one of its ids re-fed as a synthetic `Failure` by
-        // `fail_in_flight_requests_of_worker` — phantom rejections that failed
-        // a replay the fleet had applied. `Processing` is not terminal: the
-        // real answer is still owed. `handle_finishing_task`'s `retain` stays
-        // as the safety net for entries nobody ever answered.
+        // `Processing` is not terminal: the real answer is still owed.
+        // `handle_finishing_task` stays the safety net for entries nobody ever
+        // answered.
         let terminal = matches!(
             ResponseStatus::try_from(response.status),
             Ok(ResponseStatus::Ok | ResponseStatus::Failure)
         );
         if terminal {
-            self.server.in_flight.remove(&response.id);
+            self.server.task_table.retire_route(&response.id);
         }
 
-        let client = &mut container
-            .job
+        let job = &mut task.container.job;
+        let client = &mut job
             .client_token()
             .and_then(|token| self.clients.get_mut(&token));
-        container
-            .job
-            .get_gatherer()
+        job.get_gatherer()
             .on_message(&mut self.server, client, worker_id, response);
-
-        if was_queued {
-            self.server.queued_tasks.insert(task_id, container);
-        } else {
-            self.tasks.insert(task_id, container);
-        }
+        self.server.task_table.put_back(task);
     }
 
     /// sozu#1313: answer every request still in flight on a worker that just
@@ -2892,15 +2426,7 @@ impl CommandHub {
     /// accounting, the per-entry attribution and the rollback decision are the
     /// ones a real rejection would have produced.
     fn fail_in_flight_requests_of_worker(&mut self, worker_id: WorkerId) {
-        let orphaned: Vec<RequestId> = self
-            .server
-            .in_flight
-            .keys()
-            .filter(|request_id| {
-                parse_scatter_request_id(request_id).is_some_and(|(id, ..)| id == worker_id)
-            })
-            .cloned()
-            .collect();
+        let orphaned = self.server.task_table.unanswered_by(worker_id);
         if orphaned.is_empty() {
             return;
         }
@@ -2942,15 +2468,7 @@ impl CommandHub {
         // rejection is ever observed). Pinned by
         // `handle_finishing_task_forwards_timed_out_flag`.
         task.job.on_finish(&mut self.server, client, timed_out);
-        self.in_flight
-            .retain(|_, in_flight_task_id| *in_flight_task_id != task_id);
-        // POST-CONDITION: every in-flight entry pointing at this finished task
-        // has been purged. A leftover would make a late/duplicate worker
-        // response resolve to a task that is already gone, mis-routing it.
-        debug_assert!(
-            self.in_flight.values().all(|id| *id != task_id),
-            "handle_finishing_task must purge all in-flight entries for the finished task"
-        );
+        self.server.task_table.retire_routes_of(task_id);
     }
 }
 
@@ -3025,11 +2543,10 @@ pub struct Server {
     pub(super) events_sequence: u64,
     /// path to the executable binary of Sōzu (for upgrading)
     pub executable_path: String,
-    /// keep track of the tasks
-    in_flight: HashMap<RequestId, TaskId>,
+    /// keep track of the tasks, and of the answers the workers owe them
+    task_table: TaskTable,
     next_client_id: ClientId,
     next_session_id: SessionId,
-    next_task_id: TaskId,
     next_worker_id: WorkerId,
     /// audit events emitted by the main process for control-plane mutations,
     /// drained by the [CommandHub] after each request and after each task
@@ -3057,8 +2574,6 @@ pub struct Server {
     pub boot_generation: u32,
     /// the MIO structure that registers sockets and polls them all
     poll: Poll,
-    /// all tasks created in one tick, to be propagated to the Hub at each tick
-    queued_tasks: HashMap<TaskId, TaskContainer>,
     listener_forwards: HashMap<Token, ListenerForward>,
     /// contains all business logic of Sōzu (frontends, backends, routing, etc.)
     pub state: ConfigState,
@@ -3105,9 +2620,9 @@ pub struct Server {
     /// snapshot.
     pub(crate) refusals: RefusalLedger,
     /// Workers an `upgrade --worker` is in flight for, as the last task sweep
-    /// ([`CommandHub::finish_ready_tasks`]) found them: the tasks of an
-    /// upgrade live in `CommandHub::tasks` after that sweep, out of reach of
-    /// `upgrade_worker`, which only holds the server. Derived, never
+    /// ([`CommandHub::finish_ready_tasks`]) found them: a sweep takes the
+    /// tasks out of the table while it ends some of them, so their callbacks
+    /// cannot look for an upgrade there. Derived, never
     /// maintained: each sweep replaces it with what the live tasks name
     /// ([`GatheringTask::upgrading_worker_id`]), so no way for a task to end
     /// can leave a worker marked, and a main process that took over a handoff
@@ -3329,17 +2844,15 @@ impl Server {
             event_subscribers: HashSet::new(),
             events_sequence: 0,
             executable_path,
-            in_flight: HashMap::new(),
+            task_table: TaskTable::default(),
             next_client_id: 0,
             next_session_id: 1, // 0 is reserved for the UnixListener
-            next_task_id: 0,
             next_worker_id: 0,
             pending_audit_events: VecDeque::new(),
             audit_log_writer,
             audit_log_json_writer,
             boot_generation: 0,
             poll,
-            queued_tasks: HashMap::new(),
             listener_forwards: HashMap::new(),
             state: ConfigState::new(),
             run_state: ServerState::Running,
@@ -3810,18 +3323,7 @@ impl Server {
 
     /// The id the next task will receive.
     pub(crate) fn peek_next_task_id(&self) -> TaskId {
-        self.next_task_id
-    }
-
-    fn next_task_id(&mut self) -> TaskId {
-        let id = self.next_task_id;
-        self.next_task_id += 1;
-        debug_assert_eq!(
-            self.next_task_id,
-            id + 1,
-            "task id counter must advance by exactly one"
-        );
-        id
+        self.task_table.next_task_id
     }
 
     fn next_worker_id(&mut self) -> WorkerId {
@@ -3855,12 +3357,13 @@ impl Server {
     /// give), launch a second replacement for the same slot, and overwrite the
     /// id of the first `SoftStop`, which then never gets its answer.
     ///
-    /// Two sources, because a task changes hands: one created in this
-    /// event-loop iteration is still in `queued_tasks`, and one that went
-    /// through a sweep is only in [`Self::upgrading_workers`].
+    /// Two sources: a task created in this event-loop iteration is still in
+    /// `TaskTable::queued_tasks`, and one that went through a sweep is in
+    /// [`Self::upgrading_workers`].
     pub(crate) fn worker_upgrade_in_flight(&self, id: WorkerId) -> bool {
         self.upgrading_workers.contains(&id)
             || self
+                .task_table
                 .queued_tasks
                 .values()
                 .any(|task| task.job.upgrading_worker_id() == Some(id))
@@ -3873,6 +3376,7 @@ impl Server {
                 .values()
                 .any(|replacement| replacement.transfer_id.is_some())
             || self
+                .task_table
                 .queued_tasks
                 .values()
                 .any(|task| task.job.holds_listener_set())
@@ -4027,38 +3531,15 @@ impl Server {
     /// before the first worker was even asked.
     pub fn rearm_task_timeout(&mut self, task_id: TaskId, timeout: Timeout) {
         let deadline = self.deadline(timeout);
-        match self.queued_tasks.get_mut(&task_id) {
-            Some(task) => task.timeout = deadline,
-            None => error!("no queued task found with id {}", task_id),
+        if !self.task_table.rearm(task_id, deadline) {
+            error!("no queued task found with id {}", task_id);
         }
     }
 
     /// Add a task in a queue to make it accessible until the next tick
     pub(crate) fn new_task(&mut self, job: Box<dyn GatheringTask>, timeout: Timeout) -> TaskId {
-        let task_id = self.next_task_id();
-        // `next_task_id` is monotonic, so this id must be unused in the queue;
-        // reusing one would silently drop the job already parked there.
-        debug_assert!(
-            !self.queued_tasks.contains_key(&task_id),
-            "new_task must allocate a fresh, unused task id"
-        );
-        let queued_before = self.queued_tasks.len();
-        let timeout = self.deadline(timeout);
-        self.queued_tasks
-            .insert(task_id, TaskContainer { job, timeout });
-        // INVARIANT: exactly one task was queued, retrievable by the id we
-        // return — the caller (`scatter`/`scatter_on`) immediately looks it
-        // up by this id.
-        debug_assert_eq!(
-            self.queued_tasks.len(),
-            queued_before + 1,
-            "new_task must queue exactly one task"
-        );
-        debug_assert!(
-            self.queued_tasks.contains_key(&task_id),
-            "the queued task must be retrievable by the returned id"
-        );
-        task_id
+        let deadline = self.deadline(timeout);
+        self.task_table.queue(job, deadline)
     }
 
     pub(crate) fn scatter(
@@ -4332,7 +3813,7 @@ impl Server {
         request_id: usize,
         matches: &dyn Fn(&WorkerSession) -> bool,
     ) {
-        if !self.queued_tasks.contains_key(&task_id) {
+        if !self.task_table.queued_tasks.contains_key(&task_id) {
             error!("no task found with id {}", task_id);
             return;
         }
@@ -4362,22 +3843,23 @@ impl Server {
         // `scatter_on` calls on the same task (see `requests.rs::load_state`,
         // `upgrade.rs`), so only the increment of THIS call is assertable,
         // never an absolute total.
-        let in_flight_before = self.in_flight.len();
+        let in_flight_before = self.task_table.in_flight.len();
 
         for worker in self.workers.values_mut().filter(|w| matches(w)) {
             worker_count += 1;
-            worker_request.id = format!("{}-{}-{}", worker.id, task_id, request_id);
+            worker_request.id = scatter_request_id(worker.id, task_id, request_id);
             debug!("scattering to worker {}: {:?}", worker.id, worker_request);
             match worker.send(&worker_request) {
                 Ok(()) => {
-                    self.in_flight.insert(worker_request.id.clone(), task_id);
+                    self.task_table
+                        .expect_answer(worker_request.id.clone(), task_id);
                 }
                 // No response can ever arrive for a request that never left the
                 // master, so no in-flight entry is registered for it.
                 Err(_) => write_failures.push((worker.id, worker_request.id.clone())),
             }
         }
-        if let Some(task) = self.queued_tasks.get_mut(&task_id) {
+        if let Some(task) = self.task_table.queued_tasks.get_mut(&task_id) {
             task.job
                 .get_gatherer()
                 .on_scatter(request_id, worker_count, &worker_request.content);
@@ -4390,7 +3872,7 @@ impl Server {
         // would mean an id collision overwrote an in-flight entry, which would
         // silently lose a worker's response and hang the task until timeout.
         debug_assert_eq!(
-            self.in_flight.len(),
+            self.task_table.in_flight.len(),
             in_flight_before + worker_count - write_failures.len(),
             "scatter_on must register exactly one in-flight entry per successfully queued request"
         );
@@ -4401,11 +3883,10 @@ impl Server {
         // Take the task out of the queue so `&mut self` is free for
         // `on_message` — the very method the event loop uses for a real worker
         // answer, so a write failure is accounted through exactly one path.
-        // The task is still QUEUED here (it only migrates into
-        // `CommandHub::tasks` at the top of the next iteration), which is why
-        // the synthetic failure is delivered here rather than through
-        // `CommandHub::handle_worker_response`.
-        let Some(mut container) = self.queued_tasks.remove(&task_id) else {
+        // The task is still QUEUED here (it only becomes active at the top of
+        // the next iteration), which is why the synthetic failure is delivered
+        // here rather than through `CommandHub::handle_worker_response`.
+        let Some(mut task) = self.task_table.take(task_id) else {
             return;
         };
         for (worker_id, failed_request_id) in write_failures {
@@ -4417,35 +3898,26 @@ impl Server {
                 message: format!("could not queue the request on worker {worker_id}"),
                 content: None,
             };
-            container
+            task.container
                 .job
                 .get_gatherer()
                 .on_message(self, &mut None, worker_id, response);
         }
-        self.queued_tasks.insert(task_id, container);
+        self.task_table.put_back(task);
     }
 
     /// Drop a task that is still queued, together with its worker response
     /// routes. Also retire the routes of a task removed by the Hub.
     ///
-    /// An active task must already have been removed from `CommandHub::tasks`.
+    /// An active task must already have been removed from the table.
     /// `load_state` cancels its queued task in the same tick as the scatter.
-    ///
-    /// sozu#1827: the routes used to stay in `in_flight`. A late worker answer
-    /// or a worker closing then resolved to the cancelled task, found no task,
-    /// and returned before any cleanup, so every failed replay leaked its
-    /// routes for the life of the main process. Routes of other tasks are kept.
     pub fn cancel_task(&mut self, task_id: TaskId) {
-        if let Some(mut task) = self.queued_tasks.remove(&task_id) {
-            // The entries it already put in the state stay there, as they
-            // always did, but they no longer hold back the revert of an older
-            // order on the same object.
-            for ticket in task.job.get_gatherer().take_rollback_tickets() {
-                self.rollbacks.settle(ticket, false);
-            }
+        // The entries it already put in the state stay there, as they always
+        // did, but they no longer hold back the revert of an older order on the
+        // same object.
+        for ticket in self.task_table.cancel(task_id) {
+            self.rollbacks.settle(ticket, false);
         }
-        self.in_flight
-            .retain(|_, in_flight_task_id| *in_flight_task_id != task_id);
     }
 
     /// Hand the claim `ticket` of [`Self::rollbacks`] to the gatherer of the
@@ -4457,11 +3929,15 @@ impl Server {
         request_id: usize,
         ticket: RollbackTicket,
     ) {
-        let adopted = self.queued_tasks.get_mut(&task_id).is_some_and(|task| {
-            task.job
-                .get_gatherer()
-                .adopt_rollback_ticket(request_id, ticket)
-        });
+        let adopted = self
+            .task_table
+            .queued_tasks
+            .get_mut(&task_id)
+            .is_some_and(|task| {
+                task.job
+                    .get_gatherer()
+                    .adopt_rollback_ticket(request_id, ticket)
+            });
         if !adopted {
             self.rollbacks.settle(ticket, false);
         }
@@ -4792,6 +4268,15 @@ fn signal_target(pid: pid_t) -> Result<Pid, Errno> {
     Ok(Pid::from_raw(pid))
 }
 
+impl TaskSnapshotTiming {
+    /// Sample the clock for one snapshot of the tasks.
+    pub(crate) fn now() -> Self {
+        Self {
+            now: Instant::now(),
+        }
+    }
+}
+
 impl CommandHub {
     pub(crate) fn notify_upgrade_processing(&mut self, token: Token) {
         if let Some(client) = self.clients.get_mut(&token) {
@@ -4913,13 +4398,13 @@ impl CommandHub {
         // which is conservative for both contracts.
         let captured_monotonic_nanos = monotonic_nanos()?;
         let timing = TaskSnapshotTiming::now();
-        let tasks = self
+        let task_table = &self.server.task_table;
+        let tasks = task_table
             .tasks
             .iter()
             .map(|(id, task)| task.snapshot(timing).map(|task| (*id, task)))
             .collect::<Result<HashMap<_, _>, _>>()?;
-        let queued_tasks = self
-            .server
+        let queued_tasks = task_table
             .queued_tasks
             .iter()
             .map(|(id, task)| task.snapshot(timing).map(|task| (*id, task)))
@@ -4974,7 +4459,7 @@ impl CommandHub {
             server_state: UpgradeServerState::Running,
             next_client_id: self.server.next_client_id,
             next_session_id: self.server.next_session_id,
-            next_task_id: self.server.next_task_id,
+            next_task_id: self.server.task_table.next_task_id,
             next_worker_id: self.server.next_worker_id,
             upgrade_client_token: upgrade_client_token.0,
             clients: self.clients.values().map(ClientSession::snapshot).collect(),
@@ -4990,7 +4475,7 @@ impl CommandHub {
                 .iter()
                 .map(|token| token.0)
                 .collect(),
-            in_flight: self.server.in_flight.clone(),
+            in_flight: self.server.task_table.in_flight.clone(),
             tasks,
             queued_tasks,
             pending_audit_events: self.server.pending_audit_events.clone(),
@@ -5169,14 +4654,12 @@ impl Debug for Server {
             .field("config", &self.config)
             .field("event_subscribers", &self.event_subscribers)
             .field("executable_path", &self.executable_path)
-            .field("in_flight", &self.in_flight)
+            .field("task_table", &self.task_table)
             .field("next_client_id", &self.next_client_id)
             .field("next_session_id", &self.next_session_id)
-            .field("next_task_id", &self.next_task_id)
             .field("next_worker_id", &self.next_worker_id)
             .field("pending_audit_events", &self.pending_audit_events.len())
             .field("poll", &self.poll)
-            .field("queued_tasks", &self.queued_tasks)
             .field("run_state", &self.run_state)
             .field("unix_listener", &self.unix_listener)
             .field("workers", &self.workers)
@@ -5187,14 +4670,14 @@ impl Debug for Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command::tasks::{ElapsedSnapshot, duration_nanos};
     use sozu_command_lib::{
         config::{
             Config, DEFAULT_COMMAND_BUFFER_SIZE, DEFAULT_MAX_COMMAND_BUFFER_SIZE,
             DEFAULT_WORKER_TIMEOUT,
         },
         proto::command::{
-            AddBackend, CertificateSummary, CertificatesByAddress, ClientAuthMode, Cluster,
-            HttpsListenerConfig, ListOfCertificatesByAddress, RequestHttpFrontend,
+            AddBackend, ClientAuthMode, Cluster, HttpsListenerConfig, RequestHttpFrontend,
             RequestTcpFrontend, SocketAddress, SoftStop, WorkerResponse, request::RequestType,
             response_content::ContentType,
         },
@@ -7106,10 +6589,9 @@ mod tests {
     /// with a synthetic failure.
     ///
     /// A repeat is refused both in the event-loop iteration of the first
-    /// upgrade, while its task still sits in `Server::queued_tasks`, and in a
-    /// later one, once `CommandHub::finish_ready_tasks` has moved it into
-    /// `CommandHub::tasks`, which `upgrade_worker` cannot see: that is where
-    /// an operator retry finds it.
+    /// upgrade, while its task still sits in `TaskTable::queued_tasks`, and in
+    /// a later one, once `CommandHub::finish_ready_tasks` has moved it into
+    /// `TaskTable::tasks`: that is where an operator retry finds it.
     ///
     /// TO SEE THIS RED: delete the `if server.worker_upgrade_in_flight(..)`
     /// block of `upgrade_worker` (`crates/bin/src/command/upgrade.rs`): both repeats
@@ -7644,7 +7126,7 @@ mod tests {
     }
 
     /// A phase-one task a main process took over in a handoff is in
-    /// `CommandHub::tasks` from the first sweep and was never created by
+    /// `TaskTable::tasks` from the first sweep and was never created by
     /// `upgrade_worker` in this process: the worker it upgrades is refused a
     /// second upgrade all the same.
     ///
@@ -9470,133 +8952,6 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
-    struct SecretBearingTask {
-        gatherer: DefaultGatherer,
-        secret: String,
-    }
-
-    impl GatheringTask for SecretBearingTask {
-        fn client_token(&self) -> Option<Token> {
-            None
-        }
-
-        fn get_gatherer(&mut self) -> &mut dyn Gatherer {
-            &mut self.gatherer
-        }
-
-        fn snapshot(&self, _timing: TaskSnapshotTiming) -> Result<TaskSnapshot, TaskSnapshotError> {
-            Err(TaskSnapshotError::UnsupportedTestTask("SecretBearingTask"))
-        }
-
-        fn on_finish(
-            self: Box<Self>,
-            _server: &mut Server,
-            _client: &mut OptionalClient,
-            _timed_out: bool,
-        ) {
-        }
-    }
-
-    #[test]
-    fn task_sink_debug_does_not_format_concrete_task_payloads() {
-        const TASK_SECRET: &str = "RETAINED_TASK_PAYLOAD_SECRET_SENTINEL";
-
-        let secret = format!("{TASK_SECRET}{}", "x".repeat(4096));
-        let secret_len = secret.len();
-        let job = SecretBearingTask {
-            gatherer: DefaultGatherer::default(),
-            secret,
-        };
-        assert_eq!(
-            job.secret.len(),
-            secret_len,
-            "fixture must retain the full task payload before logging"
-        );
-        let task = TaskContainer {
-            job: Box::new(job),
-            timeout: None,
-        };
-        let output = format!("Task finish: {task:?}");
-
-        assert!(
-            !output.contains(TASK_SECRET),
-            "task completion sink leaked the concrete task payload: {output}"
-        );
-        assert!(
-            output.contains("SecretBearingTask"),
-            "task completion sink omitted the bounded task kind: {output}"
-        );
-        assert!(
-            output.len() <= 512,
-            "task completion sink output is not bounded: {} bytes",
-            output.len()
-        );
-    }
-
-    #[test]
-    fn default_gatherer_debug_bounds_retained_certificate_query_responses() {
-        const DOMAIN_SECRET: &str = "RETAINED_QUERY_DOMAIN_SECRET_SENTINEL";
-        const FINGERPRINT_SECRET: &str = "RETAINED_QUERY_FINGERPRINT_SECRET_SENTINEL";
-        const RESPONSE_ID_SECRET: &str = "RETAINED_QUERY_RESPONSE_ID_SECRET_SENTINEL";
-        const MESSAGE_SECRET: &str = "RETAINED_QUERY_MESSAGE_SECRET_SENTINEL";
-
-        let long_value = |marker: &str| format!("{marker}{}", "x".repeat(4096));
-        let content: ResponseContent =
-            ContentType::CertificatesByAddress(ListOfCertificatesByAddress {
-                certificates: vec![CertificatesByAddress {
-                    address: Default::default(),
-                    certificate_summaries: vec![CertificateSummary {
-                        domain: long_value(DOMAIN_SECRET),
-                        fingerprint: long_value(FINGERPRINT_SECRET),
-                    }],
-                }],
-            })
-            .into();
-        let responses = (0..128)
-            .map(|worker_id| {
-                (
-                    worker_id,
-                    WorkerResponse {
-                        id: long_value(RESPONSE_ID_SECRET),
-                        status: ResponseStatus::Ok as i32,
-                        message: long_value(MESSAGE_SECRET),
-                        content: Some(content.clone()),
-                    },
-                )
-            })
-            .collect();
-        let gatherer = DefaultGatherer {
-            ok: 128,
-            errors: 0,
-            responses,
-            expected_responses: 128,
-        };
-
-        let output = format!("{gatherer:?}");
-
-        for secret in [
-            DOMAIN_SECRET,
-            FINGERPRINT_SECRET,
-            RESPONSE_ID_SECRET,
-            MESSAGE_SECRET,
-        ] {
-            assert!(
-                !output.contains(secret),
-                "DefaultGatherer Debug leaked retained response marker {secret}: {output}"
-            );
-        }
-        assert!(
-            output.contains("responses_count: 128"),
-            "DefaultGatherer Debug omitted the retained response count: {output}"
-        );
-        assert!(
-            output.len() <= 512,
-            "DefaultGatherer Debug output is not cardinality-bounded: {} bytes",
-            output.len()
-        );
-    }
-
     #[test]
     fn update_counts_reflects_state() {
         let mut server = create_test_server();
@@ -11018,7 +10373,8 @@ mod tests {
     /// the sweep that reaps an expired task. That timeout must not outlast A.
     ///
     /// To SEE THIS RED: select the deadline with `.max()` in
-    /// `CommandHub::next_poll_timeout` — the loop then sleeps until B.
+    /// `TaskTable::next_deadline` (`crates/bin/src/command/tasks.rs`) and drop
+    /// its assertion, which fires first — the loop then sleeps until B.
     #[test]
     fn poll_wakes_up_for_the_earliest_task_deadline() {
         let mut hub = create_test_hub();
@@ -11068,8 +10424,9 @@ mod tests {
     /// it; each failed state replay (`load_state`'s parse-error branch, the
     /// only caller) leaked its routes for the life of the main process.
     ///
-    /// To SEE THIS RED: drop the `in_flight.retain` from `Server::cancel_task`
-    /// — the cancelled task's two routes survive the cancellation.
+    /// To SEE THIS RED: drop the `retire_routes_of` from `TaskTable::cancel`
+    /// (`crates/bin/src/command/tasks.rs`) — the cancelled task's two routes
+    /// survive the cancellation.
     #[test]
     fn cancelling_a_task_retires_only_its_response_routes() {
         let mut hub = create_test_hub();
@@ -13197,83 +12554,6 @@ mod tests {
             "the unanswered SoftStop must be accounted as one failure and finish"
         );
         assert!(hub.tasks.is_empty() && hub.server.queued_tasks.is_empty());
-    }
-
-    #[test]
-    fn task_elapsed_snapshot_includes_time_spent_in_handoff_without_sleeping() {
-        let capture_now = Instant::now();
-        let original_started_at = capture_now
-            .checked_sub(Duration::from_secs(7))
-            .expect("test clock supports seven seconds of history");
-        let snapshot =
-            ElapsedSnapshot::capture(original_started_at, TaskSnapshotTiming { now: capture_now })
-                .expect("elapsed audit timer should snapshot");
-        let restore_now = capture_now
-            .checked_add(Duration::from_secs(5))
-            .expect("test clock supports five seconds in the future");
-
-        let restored_started_at = snapshot
-            .restore(TaskRestoreTiming {
-                now: restore_now,
-                handoff_elapsed: Duration::from_secs(5),
-            })
-            .expect("elapsed audit timer should restore");
-
-        assert_eq!(restored_started_at, original_started_at);
-        assert_eq!(
-            restore_now.duration_since(restored_started_at),
-            Duration::from_secs(12),
-            "audit elapsed time must include the seven pre-freeze seconds and five handoff seconds"
-        );
-    }
-
-    #[test]
-    fn task_deadline_snapshot_spends_handoff_time_and_expires_without_sleeping() {
-        let capture_now = Instant::now();
-        let restore_now = capture_now
-            .checked_add(Duration::from_secs(7))
-            .expect("test clock supports seven seconds in the future");
-        let timing = TaskSnapshotTiming { now: capture_now };
-        let restore_timing = TaskRestoreTiming {
-            now: restore_now,
-            handoff_elapsed: Duration::from_secs(7),
-        };
-
-        let live = DeadlineSnapshot::capture(
-            Some(
-                capture_now
-                    .checked_add(Duration::from_secs(30))
-                    .expect("test clock supports a thirty-second deadline"),
-            ),
-            timing,
-        )
-        .expect("live deadline should snapshot")
-        .restore(restore_timing)
-        .expect("live deadline should restore")
-        .expect("live deadline should remain armed");
-        assert_eq!(live.duration_since(restore_now), Duration::from_secs(23));
-
-        let expired = DeadlineSnapshot::capture(
-            Some(
-                capture_now
-                    .checked_add(Duration::from_secs(5))
-                    .expect("test clock supports a five-second deadline"),
-            ),
-            timing,
-        )
-        .expect("deadline should snapshot")
-        .restore(restore_timing)
-        .expect("deadline should restore")
-        .expect("expired deadline should remain armed");
-        assert_eq!(expired, restore_now);
-
-        assert_eq!(
-            DeadlineSnapshot::capture(None, timing)
-                .expect("unarmed deadline should snapshot")
-                .restore(restore_timing)
-                .expect("unarmed deadline should restore"),
-            None
-        );
     }
 
     #[test]

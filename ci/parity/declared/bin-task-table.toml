@@ -1,0 +1,23 @@
+# The task table of the main process moves from `command/server.rs` to
+# `command/tasks.rs`. The four tests that only need the types it holds move with
+# them, unchanged.
+
+[[moved]]
+from = "sozu::command::server::tests::default_gatherer_debug_bounds_retained_certificate_query_responses"
+to = "sozu::command::tasks::tests::default_gatherer_debug_bounds_retained_certificate_query_responses"
+reason = "`DefaultGatherer` moves to `tasks.rs`"
+
+[[moved]]
+from = "sozu::command::server::tests::task_deadline_snapshot_spends_handoff_time_and_expires_without_sleeping"
+to = "sozu::command::tasks::tests::task_deadline_snapshot_spends_handoff_time_and_expires_without_sleeping"
+reason = "`DeadlineSnapshot` moves to `tasks.rs`"
+
+[[moved]]
+from = "sozu::command::server::tests::task_elapsed_snapshot_includes_time_spent_in_handoff_without_sleeping"
+to = "sozu::command::tasks::tests::task_elapsed_snapshot_includes_time_spent_in_handoff_without_sleeping"
+reason = "`ElapsedSnapshot` moves to `tasks.rs`"
+
+[[moved]]
+from = "sozu::command::server::tests::task_sink_debug_does_not_format_concrete_task_payloads"
+to = "sozu::command::tasks::tests::task_sink_debug_does_not_format_concrete_task_payloads"
+reason = "`TaskContainer` moves to `tasks.rs`"

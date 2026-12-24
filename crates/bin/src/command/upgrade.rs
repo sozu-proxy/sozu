@@ -24,14 +24,16 @@ use crate::{
     command::{
         requests::{AuditExtras, AuditResult, audit_emit_inline},
         server::{
-            ClientId, CommandHub, Gatherer, GatheringTask, HubError, InitialStatusVerdict,
-            MessageClient, RequestId, Server, ServerState, SessionId, TaskContainerSnapshot,
-            TaskId, TaskSnapshot, TaskSnapshotError, TaskSnapshotTiming, Timeout, WorkerId,
-            judge_initial_status,
+            ClientId, CommandHub, HubError, InitialStatusVerdict, MessageClient, Server,
+            ServerState, SessionId, WorkerId, judge_initial_status,
         },
         sessions::{
             ClientSession, ClientSessionSnapshot, ListenerHandoffRecovery, OptionalClient,
             WorkerSessionSnapshot,
+        },
+        tasks::{
+            Gatherer, GatheringTask, RequestId, TaskContainerSnapshot, TaskId, TaskSnapshot,
+            TaskSnapshotError, TaskSnapshotTiming, Timeout,
         },
     },
     upgrade::{
@@ -1341,7 +1343,7 @@ impl GatheringTask for UpgradeWorkerTask {
         Some(self.client_token)
     }
 
-    fn get_gatherer(&mut self) -> &mut dyn super::server::Gatherer {
+    fn get_gatherer(&mut self) -> &mut dyn Gatherer {
         self
     }
 
@@ -2670,11 +2672,9 @@ pub(crate) mod tests {
         validate_prepared,
     };
     use crate::command::{
-        server::{
-            CommandHub, GatheringTask, PeerCred, ServerState, TaskRestoreTiming,
-            TaskSnapshotTiming, WorkerId,
-        },
+        server::{CommandHub, PeerCred, ServerState, WorkerId},
         sessions::ClientSession,
+        tasks::{GatheringTask, TaskRestoreTiming, TaskSnapshotTiming},
     };
     use sozu_command_lib::channel::Channel;
     use sozu_command_lib::{
