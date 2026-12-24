@@ -210,14 +210,15 @@ impl Cluster {
                 }
             }
             Prober::Udp => {
+                // A zero acts as a one, and what is no port is ignored.
                 let health = self.udp.as_ref()?;
                 Policy {
-                    interval: seconds(health.probe_interval_seconds()),
+                    interval: seconds(health.probe_interval_seconds().max(1)),
                     spread: Duration::ZERO,
-                    timeout: seconds(health.probe_timeout_seconds()),
-                    port: health.tcp_port,
-                    rise: count(health.rise()),
-                    fall: count(health.fall()),
+                    timeout: seconds(health.probe_timeout_seconds().max(1)),
+                    port: health.tcp_port.filter(|port| (1..=65535).contains(port)),
+                    rise: count(health.rise().max(1)),
+                    fall: count(health.fall().max(1)),
                 }
             }
         })

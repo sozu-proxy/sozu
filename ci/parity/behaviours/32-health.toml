@@ -62,6 +62,11 @@ tests = []
 gap = "No test of the initial state. `health_check_mode_tests::test_udp_probe_*` proves it since."
 
 [[behaviour]]
+name = "A value of `udp.health` that no probe can work with is replaced, and the backends are still judged"
+tests = []
+gap = "No test of the initial state. `sozu_lib::udp::health::tests::an_unusable_value_*` proves it since."
+
+[[behaviour]]
 name = "A worker that stops probes until its last session ends, and does not wait for a probe in flight"
 tests = []
 gap = "No test of the initial state. `health_check_mode_tests::a_stopping_worker_*` proves it since."

@@ -122,7 +122,8 @@ pub struct UdpHealthSettings {
 
 impl UdpHealthSettings {
     /// Build the resolved settings from a proto `UdpHealthConfig`, applying the
-    /// documented defaults (rise 2, fall 3, interval 5s, timeout 2s).
+    /// documented defaults (rise 2, fall 3, interval 5s, timeout 2s). A value that
+    /// no probe can work with is replaced: see `unusable_values`.
     ///
     /// `fail_open` is not a probing setting and is not kept here: it decides
     /// selection, so `Server::add_cluster` (`crates/lib/src/server.rs`) hands it to
@@ -130,15 +131,41 @@ impl UdpHealthSettings {
     /// (`crates/command/src/proto/mod.rs`).
     pub fn from_proto(cfg: &UdpHealthConfig) -> Self {
         let is_tcp_probe = cfg.mode == Some(UdpHealthMode::TcpProbe as i32);
+        let seconds = |value: Option<u32>, default: u32| {
+            Duration::from_secs(u64::from(value.unwrap_or(default).max(1)))
+        };
         UdpHealthSettings {
-            tcp_port: cfg.tcp_port.map(|p| p as u16),
+            tcp_port: cfg.tcp_port.and_then(usable_port),
             rise: cfg.rise.unwrap_or(2),
             fall: cfg.fall.unwrap_or(3),
-            interval: Duration::from_secs(u64::from(cfg.probe_interval_seconds.unwrap_or(5))),
-            timeout: Duration::from_secs(u64::from(cfg.probe_timeout_seconds.unwrap_or(2))),
+            interval: seconds(cfg.probe_interval_seconds, 5),
+            timeout: seconds(cfg.probe_timeout_seconds, 2),
             udp_probe_payload: cfg.udp_probe_payload.clone().filter(|_| !is_tcp_probe),
         }
     }
+}
+
+/// `port` when it is one, from 1 to 65535.
+fn usable_port(port: u32) -> Option<u16> {
+    u16::try_from(port).ok().filter(|port| *port != 0)
+}
+
+/// The values of `cfg` that no probe can work with, each as its key, the value and
+/// what [`UdpHealthSettings::from_proto`] uses instead. Nothing refuses them when a
+/// configuration is loaded, so the worker says it when it adds the cluster.
+pub(super) fn unusable_values(
+    cfg: &UdpHealthConfig,
+) -> impl Iterator<Item = (&'static str, u32, &'static str)> {
+    let port = cfg.tcp_port.filter(|port| usable_port(*port).is_none());
+    let [interval, timeout] = [cfg.probe_interval_seconds, cfg.probe_timeout_seconds]
+        .map(|seconds| seconds.filter(|seconds| *seconds == 0));
+    [
+        ("tcp_port", port, "the data port of each backend"),
+        ("probe_interval_seconds", interval, "1 second"),
+        ("probe_timeout_seconds", timeout, "1 second"),
+    ]
+    .into_iter()
+    .filter_map(|(key, value, instead)| Some((key, value?, instead)))
 }
 
 /// A batch of backends due for probing, grouped by cluster:
@@ -663,6 +690,41 @@ mod tests {
         assert_eq!(s.fall, 3);
         assert_eq!(s.interval, Duration::from_secs(5));
         assert_eq!(s.timeout, Duration::from_secs(2));
+    }
+
+    /// A value that no probe can work with is replaced, and only then does the
+    /// worker have something to say about it.
+    #[test]
+    fn an_unusable_value_is_replaced_and_named() {
+        let read = |cfg: UdpHealthConfig| {
+            let settings = UdpHealthSettings::from_proto(&cfg);
+            let delays = [settings.interval, settings.timeout].map(|delay| delay.as_secs());
+            let named: Vec<_> = unusable_values(&cfg)
+                .map(|(key, value, _)| (key, value))
+                .collect();
+            (settings.tcp_port, delays, named)
+        };
+        let port = |tcp_port| UdpHealthConfig {
+            tcp_port,
+            ..Default::default()
+        };
+        let delays = |seconds| UdpHealthConfig {
+            probe_interval_seconds: Some(seconds),
+            probe_timeout_seconds: Some(seconds),
+            ..Default::default()
+        };
+
+        assert_eq!(read(port(None)), (None, [5, 2], vec![]));
+        assert_eq!(read(port(Some(1))), (Some(1), [5, 2], vec![]));
+        assert_eq!(read(port(Some(65_535))), (Some(65_535), [5, 2], vec![]));
+        for value in [0, 65_536, 70_000, u32::MAX] {
+            let expected = (None, [5, 2], vec![("tcp_port", value)]);
+            assert_eq!(read(port(Some(value))), expected);
+        }
+
+        assert_eq!(read(delays(1)), (None, [1, 1], vec![]));
+        let named = vec![("probe_interval_seconds", 0), ("probe_timeout_seconds", 0)];
+        assert_eq!(read(delays(0)), (None, [1, 1], named));
     }
 
     #[test]

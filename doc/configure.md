@@ -2612,13 +2612,18 @@ checks, bound to the endpoint:
 | Key                      | Default     | Description                                                                                                               |
 | ------------------------ | ----------- | ------------------------------------------------------------------------------------------------------------------------ |
 | `mode`                   | by payload  | `HEALTH_OFF` disables health checking; `TCP_PROBE` opens a non-blocking TCP connection to a companion port (the industry-standard liveness hint — a hint, not proof of UDP reachability); `UDP_PROBE` sends `udp_probe_payload` to the data port and expects any reply. A cycle sends one probe or the other, never both. Unset, it is `UDP_PROBE` when `udp_probe_payload` is set, and `TCP_PROBE` otherwise. |
-| `tcp_port`               | data port   | Port of the `TCP_PROBE`. Unset = the backend's data port.                                                                 |
-| `rise`                   | `2`         | Consecutive successes before a backend is marked up (hysteresis).                                                         |
-| `fall`                   | `3`         | Consecutive failures before a backend is marked down (hysteresis). A flapping probe never re-hashes live flows; flows on a now-unhealthy backend stay pinned via the flow table until idle-timeout. |
+| `tcp_port`               | data port   | Port of the `TCP_PROBE`, `1` to `65535`. Unset = the backend's data port.                                                 |
+| `rise`                   | `2`         | Consecutive successes before a backend is marked up (hysteresis), at least `1`.                                           |
+| `fall`                   | `3`         | Consecutive failures before a backend is marked down (hysteresis), at least `1`. A flapping probe never re-hashes live flows; flows on a now-unhealthy backend stay pinned via the flow table until idle-timeout. |
 | `fail_open`              | `true`      | Kept for compatibility; prefer the cluster-level `fail_open` key, which wins when both are set. Read only while the cluster key is unset: `true` keeps routing new flows over the `Normal` backends when **all** backends read unhealthy (fail-open), `false` admits no new flow and counts `backends.fail_closed`. Earlier releases parsed this key and ignored it, always failing open. |
 | `udp_probe_payload`      | —           | Literal payload sent for a `UDP_PROBE` (e.g. a DNS query). Unset, a `UDP_PROBE` has nothing to send and opens a TCP connection, as `TCP_PROBE` does. A `TCP_PROBE` does not send it. |
-| `probe_interval_seconds` | `5`         | Delay between probes, in seconds.                                                                                         |
-| `probe_timeout_seconds`  | `2`         | Per-probe response timeout, in seconds.                                                                                   |
+| `probe_interval_seconds` | `5`         | Delay between probes, in seconds, at least `1`.                                                                           |
+| `probe_timeout_seconds`  | `2`         | Per-probe response timeout, in seconds, at least `1`.                                                                     |
+
+A value out of these bounds does not keep the configuration from loading. A
+`tcp_port` that is no port is ignored, and the other keys take a `0` for a `1`.
+When the cluster is added, each worker logs a warning about `tcp_port` and the two
+delays.
 
 Each probe result applies to the backend it was launched for, identified by
 its backend id and address, never to another backend at the same address. A

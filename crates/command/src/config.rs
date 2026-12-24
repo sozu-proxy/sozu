@@ -4094,6 +4094,8 @@ pub struct FileUdpHealthConfig {
     /// `"TCP_PROBE"`, or `"UDP_PROBE"`. Unset, it is `UDP_PROBE` when
     /// `udp_probe_payload` is set, and `TCP_PROBE` otherwise.
     pub mode: Option<UdpHealthMode>,
+    /// port of a `TCP_PROBE`, 1 to 65535. Any other value loads, and the worker
+    /// uses the data port of the backend instead.
     pub tcp_port: Option<u32>,
     pub rise: Option<u32>,
     pub fall: Option<u32>,
@@ -4104,7 +4106,9 @@ pub struct FileUdpHealthConfig {
     /// hex-free literal payload sent for a `UDP_PROBE`, which opens a TCP
     /// connection without it. A `TCP_PROBE` does not send it.
     pub udp_probe_payload: Option<String>,
+    /// `0` loads, and acts as `1`.
     pub probe_interval_seconds: Option<u32>,
+    /// `0` loads, and acts as `1`.
     pub probe_timeout_seconds: Option<u32>,
 }
 

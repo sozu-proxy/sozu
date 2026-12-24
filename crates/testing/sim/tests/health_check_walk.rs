@@ -277,12 +277,22 @@ fn draw_udp(rng: &mut Rng) -> UdpClusterConfig {
             ],
         )
         .map(Into::into),
-        tcp_port: pick(rng, &[None, Some(PROBE_PORT.into())]),
-        rise: pick(rng, &[None, Some(1), Some(3)]),
-        fall: pick(rng, &[None, Some(1), Some(2)]),
+        // The last two are no ports.
+        tcp_port: pick(
+            rng,
+            &[
+                None,
+                Some(PROBE_PORT.into()),
+                Some(PROBE_PORT.into()),
+                Some(0),
+                Some(0x1_0000 + u32::from(PROBE_PORT)),
+            ],
+        ),
+        rise: pick(rng, &[None, Some(0), Some(1), Some(3)]),
+        fall: pick(rng, &[None, Some(0), Some(1), Some(2)]),
         fail_open: pick(rng, &[None, Some(true), Some(false)]),
-        probe_interval_seconds: pick(rng, &[None, Some(1), Some(3)]),
-        probe_timeout_seconds: pick(rng, &[None, Some(1), Some(4)]),
+        probe_interval_seconds: pick(rng, &[None, Some(0), Some(1), Some(3)]),
+        probe_timeout_seconds: pick(rng, &[None, Some(0), Some(1), Some(4)]),
         udp_probe_payload: pick(rng, &[None, Some("ping"), Some("ping"), Some("")]).map(Into::into),
     };
     UdpClusterConfig {

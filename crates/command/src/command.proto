@@ -1669,11 +1669,12 @@ message UdpHealthConfig {
     // probe mode; unset = UDP_PROBE when `udp_probe_payload` is set, TCP_PROBE
     // otherwise
     optional UdpHealthMode mode = 1;
-    // port of the TCP_PROBE; unset = the backend data port
+    // port of the TCP_PROBE, 1 to 65535; unset = the backend data port, and so
+    // is any other value
     optional uint32 tcp_port = 2;
-    // consecutive successes before a backend is marked up
+    // consecutive successes before a backend is marked up; 0 acts as 1
     optional uint32 rise = 3 [default = 2];
-    // consecutive failures before a backend is marked down
+    // consecutive failures before a backend is marked down; 0 acts as 1
     optional uint32 fall = 4 [default = 3];
     // When every backend is down, still forward (do not drop the flow).
     // Kept for compatibility: the cluster-level `Cluster.fail_open` is
@@ -1684,9 +1685,9 @@ message UdpHealthConfig {
     // payload sent for a UDP_PROBE, which opens a TCP connection without it.
     // A TCP_PROBE does not send it.
     optional bytes udp_probe_payload = 6;
-    // delay between probes, in seconds
+    // delay between probes, in seconds; 0 acts as 1
     optional uint32 probe_interval_seconds = 7 [default = 5];
-    // per-probe response timeout, in seconds
+    // per-probe response timeout, in seconds; 0 acts as 1
     optional uint32 probe_timeout_seconds = 8 [default = 2];
 }
 

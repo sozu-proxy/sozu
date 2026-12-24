@@ -67,6 +67,7 @@ use crate::{
 };
 
 mod health;
+use health::unusable_values;
 pub use health::{UdpHealthChecker, UdpHealthSettings, UdpProbeNetwork};
 
 /// Per-session log envelope (tag `UDP`). The colored output uses the unified
@@ -1234,11 +1235,22 @@ impl UdpProxy {
 
         // 1b. Health settings from the cluster's `udp.health` block, if any.
         // Mode HEALTH_OFF / no health block disables probing for this cluster.
-        self.health.set_cluster(
-            &cluster.cluster_id,
-            udp_health_settings(cluster),
-            &self.registry,
-        );
+        let settings = udp_health_settings(cluster);
+        let config = cluster.udp.as_ref().and_then(|udp| udp.health.as_ref());
+        if let Some(config) = config.filter(|_| settings.is_some()) {
+            for (key, value, instead) in unusable_values(config) {
+                warn!(
+                    "{} cluster {}: udp.health.{} = {} cannot be used, the probes use {} instead",
+                    log_module_context!(),
+                    cluster.cluster_id,
+                    key,
+                    value,
+                    instead
+                );
+            }
+        }
+        self.health
+            .set_cluster(&cluster.cluster_id, settings, &self.registry);
 
         // 1c. Cache the UDP knobs so a frontend added in EITHER order picks them
         // up via `cluster_config_for`. An `AddCluster` without a `udp` block
