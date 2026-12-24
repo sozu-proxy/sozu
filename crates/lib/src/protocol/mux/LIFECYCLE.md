@@ -1377,9 +1377,9 @@ keeps:
 between its queueing and the routing pass: that pass reads it through
 `Vec::get` and skips it (the `pending_links` loop of `Mux::ready_inner`).
 
-The other half of the same fix is in `crates/lib/src/server.rs`: buffers returning to
-the pool close no session, so nothing reopened an accept gate the pool had
-closed. `Server::reopen_accept_gate_with_room` does, every turn of the run
+The other half of the same fix is in `crates/lib/src/admission/sessions.rs`: buffers
+returning to the pool close no session, so nothing reopened an accept gate the pool had
+closed. `SessionManager::reopen_accept_gate` does, every turn of the run
 loop (`doc/lifetime_of_a_session.md` §3.3).
 
 ---

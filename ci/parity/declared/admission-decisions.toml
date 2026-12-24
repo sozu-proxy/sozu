@@ -1,0 +1,34 @@
+# `Server` no longer holds what it decides on: the accept queue, the listeners
+# parked behind the accept gate and the pause after a failed `accept(2)` are in
+# its `admission` (`crates/lib/src/admission/mod.rs`). Its tests read the same
+# fields there, and assert the same thing about them.
+
+[[renamed]]
+from = "server.accept_queue"
+to = "server.admission.accept_queue"
+reason = "The accept queue is a field of `Admission`."
+
+[[renamed]]
+from = "replacement.accept_queue"
+to = "replacement.admission.accept_queue"
+reason = "The same field, read on the worker that replaces another."
+
+[[renamed]]
+from = "server.accept_ready"
+to = "server.admission.accept_ready"
+reason = "The listeners with connections to accept are a field of `Admission`."
+
+[[renamed]]
+from = "server.accept_retry_at"
+to = "server.admission.accept_retry_at"
+reason = "The end of the pause after a failed `accept(2)` is a field of `Admission`."
+
+[[renamed]]
+from = "server.admission_deferred"
+to = "server.admission.deferred"
+reason = "`Admission` says it is deferred, without the prefix."
+
+[[renamed]]
+from = "server.eviction_batch()"
+to = "eviction_batch(&server)"
+reason = "The size of an eviction round is asked of the sessions, with the capacity of the pool."
