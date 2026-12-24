@@ -23,6 +23,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "A pool that the system refuses to grow does with the buffers it has"
+tests = []
+gap = "The initial state panics, and the worker stops. `a_pool_that_cannot_grow_does_with_the_buffers_it_has` came with the fix."
+
+[[behaviour]]
 name = "A write past the arena hits a guard page"
 tests = ["poule::mmap::tests::guard_page"]
 

@@ -87,10 +87,20 @@ impl<T: Reset> Pool<T> {
         }
     }
 
+    /// Raises the capacity of the pool to `count` values.
+    ///
+    /// # Panics
+    ///
+    /// When `count` is more than [`maximum_capacity`](Self::maximum_capacity),
+    /// or when the system refuses the memory.
     pub fn grow_to(&mut self, count: usize) {
-        self.inner_mut()
-            .grow_to(count)
-            .expect("could not grow pool");
+        self.try_grow_to(count).expect("could not grow pool");
+    }
+
+    /// Like [`grow_to`](Self::grow_to), but tells why the pool cannot grow
+    /// instead of panicking. The pool is then as it was.
+    pub fn try_grow_to(&mut self, count: usize) -> Result<(), &'static str> {
+        self.inner_mut().grow_to(count)
     }
 
     /// Checkout a value from the pool. Returns `None` if the pool is currently
