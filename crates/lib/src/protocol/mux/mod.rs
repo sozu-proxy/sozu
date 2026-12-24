@@ -2835,8 +2835,12 @@ impl<
         // and the session spins — the canonical sans-io busy loop. The one
         // legitimate way to reach it is a configured timeout of zero, which is
         // an operator asking for exactly that.
+        //
+        // A lingering close is no such loop: its next firing closes the session. It
+        // can begin here with its deadline already behind, when the client took that
+        // long to make room for the `close_notify` (`Linger::Pending`).
         #[cfg(debug_assertions)]
-        {
+        if token != self.frontend_token || !self.frontend.is_lingering() {
             let now = self.context.now;
             let (duration, container) = if token == self.frontend_token {
                 (
@@ -7397,6 +7401,25 @@ mod tests {
             "the deadline is the linger's, {:?} from the call",
             deadline.saturating_duration_since(before)
         );
+    }
+
+    /// A linger can begin with its time already up. The pass that starts it is no busy
+    /// loop: it leaves the deadline behind, and the next firing closes the session.
+    ///
+    /// TO SEE THIS RED: guard a lingering frontend too in `Mux::timeout`, whose
+    /// assertion then stops a debug build.
+    #[test]
+    fn a_linger_that_begins_with_its_time_up_is_no_busy_loop() {
+        let (result, _, after, state, deadline, _peer) =
+            fire_frontend_timeout_after(b"POST /upl", Duration::ZERO);
+
+        assert_eq!(result, StateResult::Continue, "the session lingers");
+        assert!(
+            matches!(state, h1::Linger::Draining { .. }),
+            "a partly received request is drained after its answer, got {state:?}"
+        );
+        let deadline = deadline.expect("a lingering frontend has a deadline");
+        assert!(deadline <= after, "the next firing is due");
     }
 
     /// A silent client — no byte of a request — gets its 408 and an
