@@ -37,12 +37,14 @@ pub fn push_data<T: AsBuffer>(kawa: &mut Kawa<T>, mut content: Slice, wire_len: 
         "a DATA payload is read whole before it is added to its message"
     );
     let content_len = content.len();
+    if content_len == 0 {
+        // No block refers to its padding, so nothing would free the room it takes.
+        discard_data(kawa, wire_len);
+        return;
+    }
     // The head moves over the padding as well, or the next frame would read it.
     content.start = content.start.saturating_add(kawa.storage.head as u32);
     kawa.storage.head += wire_len;
-    if content_len == 0 {
-        return;
-    }
     let chunked = kawa.body_size == BodySize::Chunked;
     if chunked {
         let mut length = Vec::with_capacity(16);
@@ -66,10 +68,11 @@ pub fn push_data<T: AsBuffer>(kawa: &mut Kawa<T>, mut content: Slice, wire_len: 
 
 /// Drop the payload of a DATA frame, `wire_len` octets as for [`push_data`].
 ///
-/// For the content of a response to HEAD, which has none (RFC 9110 §9.3.2).
-/// The payload leaves the storage at once: no block refers to it, so nothing
-/// would free the room it takes, and a payload larger than the buffer would
-/// block the reads of the connection before its END_STREAM.
+/// For the content of a response to HEAD, which has none (RFC 9110 §9.3.2), and
+/// for the padding of a frame without content. The payload leaves the storage at
+/// once: no block refers to it, so nothing would free the room it takes, and a
+/// payload larger than the buffer would block the reads of the connection before
+/// its END_STREAM.
 pub fn discard_data<T: AsBuffer>(kawa: &mut Kawa<T>, wire_len: usize) {
     debug_assert_eq!(
         kawa.storage.end,
@@ -221,15 +224,18 @@ mod tests {
     }
 
     /// A frame without content leaves nothing to send, whatever the framing
-    /// and the padding: the message is complete when what came before has left.
+    /// and the padding, and takes no room: the message is complete when what came
+    /// before has left.
     #[test]
     fn an_empty_frame_adds_no_block() {
         for body_size in [BodySize::Length(4), BodySize::Chunked] {
             let mut kawa = make_kawa(body_size);
+            let room = kawa.storage.available_space();
             for padding in [None, Some(3)] {
                 let (slice, wire_len) = read_data(&mut kawa, b"", padding);
                 push_data(&mut kawa, slice, wire_len);
                 assert_eq!(kawa.storage.head, kawa.storage.end);
+                assert_eq!(kawa.storage.available_space(), room, "{padding:?}");
             }
             assert!(kawa.is_completed(), "{:?}", kawa.blocks);
         }
