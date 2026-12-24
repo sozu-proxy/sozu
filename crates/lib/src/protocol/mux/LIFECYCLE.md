@@ -682,6 +682,17 @@ StreamState:     Idle  → Link → Linked(Token) → Unlinked → Recycle
   `a_full_pooled_h2_connection_is_not_reused_connected_or_connecting`
   (`router.rs`).
 
+  The backend's SETTINGS can say later that it takes fewer streams than that.
+  `ConnectionH2::relink_excess_streams` (`h2.rs`) then gives the requests past
+  the limit back to the router, the last ones first, for another connection.
+  Sent, they would come back refused (RFC 9113 §5.1.2) and be answered 502. A
+  request that has a frame on this connection, sent or ready to leave, stays.
+  Such a relink takes nothing from `max_connection_attempts`, since the backend
+  serves that many streams on each connection, unless it takes none at all.
+  Pinned by `the_requests_past_the_stream_limit_of_a_backend_go_elsewhere`
+  (`h2.rs`) and `test_requests_past_the_stream_limit_of_a_backend_go_elsewhere`
+  (`crates/testing/e2e/src/tests/h2_backend_stream_limit_tests.rs`).
+
   The pool scan matches a connection by the cluster id in its
   `Position::Client`, and skips one whose backend has left the configuration.
   A cluster id outlives `RemoveCluster` followed by `AddCluster` of the same

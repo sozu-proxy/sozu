@@ -503,6 +503,12 @@
 
 - An HTTP/1.1 client that sends one request more behind one that ends its connection, with `Connection: close` for example, gets the whole response to the latter. Sōzu closed the connection on the bytes of the request that it would not serve. The system then answers with a reset, which destroys what the client has not received yet: a large response could lose its end. Sōzu now closes its side only, and reads what is left for `request_timeout` at most.
 
+<!-- changelog-slot:stream-limit-of-a-backend -->
+
+### Fixed
+
+- The requests that an HTTP/2 backend has no room for go to another connection. A backend says how many requests it takes at once in its first frame (`SETTINGS_MAX_CONCURRENT_STREAMS`), and Sōzu had already given up to 100 of them to the new connection: the backend refused those past its limit, and the client got a 502 for each. So it was when a backend lowered its limit later.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added
