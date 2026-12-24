@@ -493,6 +493,8 @@ impl Upgrade {
 /// The edits, as a caller of `kawa` makes them.
 struct Editor<'a> {
     edits: &'a [Edit],
+    /// Whether `kawa` said that the head had two framings.
+    is_overridden: bool,
     /// What the edited head says of another protocol.
     upgrade: Option<Upgrade>,
 }
@@ -501,12 +503,19 @@ impl<'a> Editor<'a> {
     fn new(edits: &'a [Edit]) -> Self {
         Editor {
             edits,
+            is_overridden: false,
             upgrade: None,
         }
     }
 }
 
 impl ParserCallbacks<Memory> for Editor<'_> {
+    fn on_content_length_overridden(&mut self, _kawa: &Kawa<Memory>) {
+        assert!(!self.is_overridden, "said once");
+        assert_eq!(self.upgrade, None, "said before the head is edited");
+        self.is_overridden = true;
+    }
+
     fn on_headers(&mut self, kawa: &mut Kawa<Memory>) {
         for edit in self.edits {
             let buffer = kawa.storage.mut_buffer();
@@ -967,6 +976,8 @@ struct Answer {
 }
 
 struct Head {
+    /// Whether its two framings close the connection (RFC 9112 §6.1).
+    is_overridden: bool,
     parts: Vec<Part>,
     output: Text,
     /// How the body ends, and how many bytes of its data are still to come: a
@@ -1063,6 +1074,11 @@ impl Proxy {
             _ => None,
         });
         let head = message.map(|message| {
+            let has = |name| {
+                let mut names = message.fields.iter().map(|field| field.name.clone());
+                names.any(|range| Text::from(&came[range]).is(name))
+            };
+            let is_overridden = has("transfer-encoding") && has("content-length");
             let mut parts = head_of(&message, came);
             forward(&mut parts, &self.edits);
             let upgrade = Upgrade::of(&parts);
@@ -1080,6 +1096,7 @@ impl Proxy {
             let mut editor = Editor::new(&self.edits);
             h1::parse(&mut kawa, &mut editor);
             assert_eq!(editor.upgrade, Some(upgrade), "another protocol");
+            assert_eq!(editor.is_overridden, is_overridden, "two framings");
             if self.closed {
                 close(&mut kawa);
             }
@@ -1104,6 +1121,7 @@ impl Proxy {
             self.hand_over(&output, waiting);
 
             Head {
+                is_overridden,
                 parts,
                 output: Text(output),
                 body_size,
@@ -1151,8 +1169,17 @@ impl Proxy {
         self.to += count;
         cx.record(Event::Read(count));
         if self.tunnel.is_none() {
-            h1::parse(&mut self.kawa, &mut Editor::new(&self.edits));
+            let had_head = self.answer.head.is_some();
+            let mut editor = Editor::new(&self.edits);
+            h1::parse(&mut self.kawa, &mut editor);
+            let is_overridden = editor.is_overridden;
             self.ask();
+            let head = self.answer.head.as_ref().filter(|_| !had_head);
+            assert_eq!(
+                is_overridden,
+                head.is_some_and(|head| head.is_overridden),
+                "two framings are said by the read that completes the head"
+            );
         }
     }
 
@@ -1297,9 +1324,10 @@ impl Proxy {
             .filter(|_| is_kept)
             .map(|fence| fence - went)
             .collect();
+        let head = self.answer.head.take();
         if is_kept {
-            let head = self.answer.head.take().expect("a message that ended");
-            self.before.extend(head.output.0);
+            self.before
+                .extend(head.expect("a message that ended").output.0);
             self.before.drain(..went);
         } else {
             self.before.clear();
