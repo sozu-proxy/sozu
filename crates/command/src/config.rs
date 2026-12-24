@@ -1576,6 +1576,11 @@ impl ListenerBuilder {
         self
     }
 
+    /// The path of the PEM file of the default certificate, which
+    /// [`ListenerBuilder::to_tls`] reads. A worker does not serve the
+    /// certificate of a listener: the configuration file gives it to the HTTPS
+    /// frontends of the same address that have none, and a program that sends the
+    /// listener itself adds its certificates with `AddCertificate`.
     pub fn with_certificate<S>(&mut self, certificate: S) -> &mut Self
     where
         S: ToString,
@@ -1584,16 +1589,22 @@ impl ListenerBuilder {
         self
     }
 
+    /// The path of the PEM file of the certificates that link the one of
+    /// [`ListenerBuilder::with_certificate`] to its authority, which
+    /// [`ListenerBuilder::to_tls`] reads.
     pub fn with_certificate_chain(&mut self, certificate_chain: String) -> &mut Self {
-        self.certificate = Some(certificate_chain);
+        self.certificate_chain = Some(certificate_chain);
         self
     }
 
-    pub fn with_key<S>(&mut self, key: String) -> &mut Self
+    /// The path of the PEM file of the private key of
+    /// [`ListenerBuilder::with_certificate`], which [`ListenerBuilder::to_tls`]
+    /// reads.
+    pub fn with_key<S>(&mut self, key: S) -> &mut Self
     where
         S: ToString,
     {
-        self.key = Some(key);
+        self.key = Some(key.to_string());
         self
     }
 
@@ -11393,6 +11404,38 @@ mod tests {
             result.is_ok(),
             "buffer_size at the H2 minimum should be accepted: {result:?}"
         );
+    }
+
+    /// Each of the three files given to the builder is found in its own field
+    /// of the listener.
+    ///
+    /// TO SEE THIS RED: write to `certificate` in
+    /// `ListenerBuilder::with_certificate_chain`. The listener then has the
+    /// chain as its certificate, and no chain.
+    #[test]
+    fn a_listener_built_with_a_certificate_a_chain_and_a_key_holds_all_three() {
+        let pem =
+            |body: &str| format!("-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = |name: &str| dir.path().join(name).display().to_string();
+        std::fs::write(path("certificate.pem"), pem("bGVhZg==")).expect("write the certificate");
+        std::fs::write(
+            path("chain.pem"),
+            format!("{}\n{}\n", pem("b25l"), pem("dHdv")),
+        )
+        .expect("write the chain");
+        std::fs::write(path("key.pem"), "the key").expect("write the key");
+
+        let mut builder = ListenerBuilder::new_https(SocketAddress::new_v4(127, 0, 0, 1, 8443));
+        builder
+            .with_certificate(path("certificate.pem"))
+            .with_certificate_chain(path("chain.pem"))
+            .with_key(path("key.pem"));
+        let listener = builder.to_tls(None).expect("to_tls should succeed");
+
+        assert_eq!(listener.certificate, Some(pem("bGVhZg==")));
+        assert_eq!(listener.certificate_chain, [pem("b25l"), pem("dHdv")]);
+        assert_eq!(listener.key.as_deref(), Some("the key"));
     }
 
     #[test]
