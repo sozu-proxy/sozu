@@ -12,9 +12,11 @@
 //! or worker-replay recovery path before claiming convergence.
 //!
 //! Linux process signals and a real Sōzu binary make this an ignored test;
-//! the `proc-observer-e2e` job of `.github/workflows/ci.yml` runs it in every
-//! provider cell, on a GitHub-hosted VM as root of a user namespace, because
-//! it observes the hardened main through `/proc/<pid>/...`.
+//! the `proc-observer-e2e` and `proc-observer-full` jobs of
+//! `.github/workflows/ci.yml` run it in every provider cell, the second one in
+//! the merge queue and not on a pull request. They use a GitHub-hosted VM, as
+//! root of a user namespace, because it observes the hardened main through
+//! `/proc/<pid>/...`.
 //! The published-2.3.1 restart boundary additionally needs the frozen release
 //! binary named by `SOZU_CERTIFICATE_METADATA_LEGACY`. Generic CI provider
 //! runs omit that external-artifact case; a mandatory crypto-ring step executes

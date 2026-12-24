@@ -57,9 +57,16 @@ concurrency:
 # Where a job runs. Every job that needs neither Docker, `sudo`, a user
 # namespace nor a release secret runs on the self-hosted runners on Clever
 # Cloud (label `clever-sozu`): a fixed pool, one job per machine at a time, so
-# a job waits for a free machine instead of failing. `proc-observer-e2e`,
-# `systemd-hardening` and `dockerhub` stay on GitHub-hosted runners for those
-# four reasons.
+# a job waits for a free machine instead of failing. The two `proc-observer`
+# jobs, `systemd-hardening` and `dockerhub` stay on GitHub-hosted runners for
+# those four reasons.
+#   - GitHub runs at most 20 of its own machines at a time for this repository,
+#     all workflows together. On 2026-12-24, 26 pull requests pushed within
+#     25 minutes left up to 400 such jobs waiting, and a merge group waited 22
+#     minutes for its `Plan`. A pull request therefore leaves two things to the
+#     queue: seven `proc-observer` cells, which repeat the tests of the two it
+#     keeps, and the Docker build. A push took about 60 minutes of these
+#     machines, and now takes about 30.
 #   - A pull request from a fork keeps a GitHub-hosted runner: the self-hosted
 #     machines are not recreated between two jobs. A merge group runs on the
 #     self-hosted ones whatever it holds: a maintainer queued it.
@@ -82,9 +89,9 @@ concurrency:
 jobs:
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group A — how much of this workflow the event needs           │
-  # │   The self-hosted pool runs 16 jobs at a time and the whole   │
-  # │   matrix fills it for a quarter of an hour, so a change pays  │
-  # │   for it once: in the merge queue, on the tree that lands.    │
+  # │   The whole matrix costs about four hours of machines, the    │
+  # │   benchmarks left out, so a change pays for it once: in the   │
+  # │   merge queue, on the tree that lands.                        │
   # │                                                               │
   # │   `short`  a pull request: the `msrv-full` cell and the jobs  │
   # │            without a condition.                               │
@@ -381,7 +388,8 @@ jobs:
       # suites observe `/proc/<main pid>/...` of the hardened (non-dumpable)
       # main, which needs a user namespace that the observer owns; the CKE
       # runner pods refuse user namespace creation, so `proc-observer-e2e`
-      # below runs them on GitHub-hosted VMs (see ci/runners/README.md).
+      # and `proc-observer-full` below run them on GitHub-hosted VMs (see
+      # ci/runners/README.md).
       - name: Test sozu (process-level e2e)
         run: |
           cargo test -p sozu --locked ${{ matrix.flags }} --test load_state_rollback_e2e -- --ignored
@@ -638,6 +646,11 @@ jobs:
   # `unshare --user --map-current-user` is a separate, unchanged step. No
   # container capability, seccomp profile, sysctl, AppArmor or subordinate-ID
   # setting is changed.
+  #
+  # `proc-observer-e2e` is what a pull request runs: the features of its own
+  # cell, and `crypto-ring`, which alone replays the published releases. The
+  # seven cells of `proc-observer-full` repeat the same tests with another
+  # provider, toolchain or feature set, so they wait for the merge queue.
   proc-observer-e2e:
     name: proc-observer-${{ matrix.cell }}
     runs-on: ubuntu-latest
@@ -648,15 +661,8 @@ jobs:
       matrix:
         include:
           - *msrv-full
-          - *msrv-bare
           - *crypto-ring
-          - *crypto-aws-lc-rs
-          - *crypto-openssl
-          - *fips
-          - *stable
-          - *beta
-          - *nightly
-    steps:
+    steps: &proc-observer-steps
       # The prerequisites the `pipeline` cells find baked into the runner image
       # (ci/runners/Dockerfile) and that a hosted VM may lack: `protoc` for
       # `crates/command/build.rs`, `cmake` for aws-lc, OpenSSL headers for
@@ -883,6 +889,26 @@ jobs:
       - name: Test Sōzu 2.3.1 refusal of protected health-check header files
         if: matrix.cell == 'crypto-ring'
         run: sudo --preserve-env=SOZU_CERTIFICATE_METADATA_LEGACY setpriv --reuid "$SOZU_PROC_OBSERVER_OWNER_UID" --regid "$SOZU_PROC_OBSERVER_OWNER_GID" --clear-groups --inh-caps +sys_admin --ambient-caps +sys_admin unshare --user --map-root-user -- "$PROTECTED_HEALTH_CHECK_REFUSAL_E2E_EXE" published_2_3_1_main_refuses_header_file_set_before_any_file_io_and_keeps_no_trace --ignored --exact --nocapture --test-threads=1
+
+  proc-observer-full:
+    name: proc-observer-${{ matrix.cell }}
+    needs: [plan]
+    if: ${{ !cancelled() && needs.plan.outputs.tests != 'none' && needs.plan.outputs.tests != 'short' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - *msrv-bare
+          - *crypto-aws-lc-rs
+          - *crypto-openssl
+          - *fips
+          - *stable
+          - *beta
+          - *nightly
+    steps: *proc-observer-steps
 
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group B‴ — the crates that had their own repository:          │
@@ -1433,7 +1459,7 @@ jobs:
 
   parity-tests:
     name: Parity (tests)
-    needs: [plan, pipeline, pipeline-full, proc-observer-e2e, vendored-crates, udp-simulation, connectors]
+    needs: [plan, pipeline, pipeline-full, proc-observer-e2e, proc-observer-full, vendored-crates, udp-simulation, connectors]
     # Also after a failure: the report then says which behaviours are unproven.
     # `--short` holds a pull request to the jobs it has. `msrv-full` is one of
     # them, so a test that was moved, dropped or ignored shows there already,
@@ -1805,10 +1831,11 @@ jobs:
     name: Docker build and push to Docker Hub
     # Tag pushes are handled by `.github/workflows/release.yml`, which
     # publishes `clevercloud/sozu:${VERSION}` and `:latest` (stable tags
-    # only). Pull requests still validate the complete Docker build, but
-    # registry authentication and the `:${SHA}` push are restricted to
-    # publication-triggering pushes on `main`.
-    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    # only). The merge queue validates the complete Docker build, about 14
+    # minutes of a GitHub-hosted machine. No job of a pull request builds the
+    # `Dockerfile`. Registry authentication and the `:${SHA}` push are
+    # restricted to publication-triggering pushes on `main`.
+    if: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -1839,6 +1866,7 @@ jobs:
       - pipeline-full
       - criterion
       - proc-observer-e2e
+      - proc-observer-full
       - vendored-crates
       - fuzz
       - cargo-audit
@@ -1870,9 +1898,9 @@ jobs:
           MAY_SKIP: >-
             ${{ github.event_name != 'push'
             && 'criterion build-bombardier build-lagging_server build-bench-logger bench-bombardier bench-logs' || '' }}
-            ${{ github.event_name == 'pull_request' && 'pipeline-full fuzz build-sozu' || '' }}
+            ${{ github.event_name == 'pull_request' && 'pipeline-full proc-observer-full fuzz build-sozu dockerhub' || '' }}
             ${{ github.event_name == 'push' && needs.plan.outputs.tests == 'none'
-            && 'pipeline pipeline-full fuzz parity-tests' || '' }}
+            && 'pipeline pipeline-full proc-observer-full fuzz parity-tests' || '' }}
             ${{ startsWith(github.ref, 'refs/tags/') && 'dockerhub' || '' }}
         run: .github/scripts/merge_gate.sh .github/workflows/ci.yml
 ...

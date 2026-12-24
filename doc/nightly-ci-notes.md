@@ -1,6 +1,6 @@
 # Nightly CI matrix — allowed-to-fail notes
 
-The CI matrix (`ci.yml`) includes `rust: nightly` with `experimental: true` / `continue-on-error: true`, making it non-blocking for PR merges: a nightly cell that fails is accepted. One that reaches its time limit is `cancelled`, which `merge-gate` refuses. The cell runs in the merge queue and not on a pull request, which only has `proc-observer-nightly` ([`testing.md`](testing.md), §3, *What CI runs, and when*).
+The CI matrix (`ci.yml`) includes `rust: nightly` with `experimental: true` / `continue-on-error: true`, making it non-blocking for PR merges: a nightly cell that fails is accepted. One that reaches its time limit is `cancelled`, which `merge-gate` refuses. Both nightly cells, this one and `proc-observer-nightly`, run in the merge queue and not on a pull request ([`testing.md`](testing.md), §3, *What CI runs, and when*).
 
 ## Current status (2026-04-22)
 

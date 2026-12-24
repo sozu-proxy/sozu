@@ -294,22 +294,23 @@ cargo test --workspace --exclude kawa --locked  # unit + simulation + regression
 
 ### What CI runs, and when
 
-The whole matrix fills the self-hosted pool for a quarter of an hour, so CI runs it once per change, on the tree
-that lands on `main`: a merge queue tests each pull request on top of `main` and merges it if the run passes. The
+The whole matrix costs about four hours of machines, so CI runs it once per change, on the tree that lands on
+`main`: a merge queue tests each pull request on top of `main` and merges it if the run passes. The
 `plan` job of `.github/workflows/ci.yml` chooses the size of a run, and `.github/scripts/ci_plan.sh` holds the rules.
 The other workflows run in full on a pull request and in the queue.
 
 | Event | Run | Left out |
 |---|---|---|
-| Pull request | `short`: the `msrv-full` cell (build, fmt, doc, clippy, tests), the `proc-observer` cells, the simulations, the in-tree crates, `cargo audit`, both `Parity` checks, the systemd unit, Docker | the eight other cells, `fuzz`, the release builds, the benchmarks |
+| Pull request | `short`: the `msrv-full` cell (build, fmt, doc, clippy, tests), two of the nine `proc-observer` cells, the simulations, the in-tree crates, `cargo audit`, both `Parity` checks, the systemd unit | the eight other cells, seven `proc-observer` cells, `fuzz`, the release builds, the Docker image, the benchmarks |
 | Merge queue | `full` | the benchmarks |
-| Push to `main` that the queue tested | `none`: the benchmarks, the Docker image, and the jobs a pull request has beside its cell | the nine cells, `fuzz`, `Parity (tests)` |
+| Push to `main` that the queue tested | `none`: the benchmarks, the Docker image, and the jobs a pull request has beside its cell | the nine cells, seven `proc-observer` cells, `fuzz`, `Parity (tests)` |
 | Push to `main` that the queue did not test | `full` | nothing |
 | Tag | `full` | the Docker image, which `release.yml` builds |
 
 A pull request can therefore be green and fail in the queue, on another crypto provider or another toolchain for
-example. The queue then takes it out, and the failed job is in the run of the `merge_group` event. To see such a
-failure before the queue does, run the cell locally with its flags, which are in the matrix of `pipeline-full`.
+example, or on a `Dockerfile` that does not build. The queue then takes it out, and the failed job is in the run of
+the `merge_group` event. To see such a failure before the queue does, run the cell locally with its flags, which are
+in the matrix of `pipeline-full`, or `docker build .`.
 `Parity (tests)` holds a pull request to the jobs it has. They repeat all the tests of the initial state but sixteen,
 which need ring, OpenSSL or FIPS, so a move that is not declared shows on the pull request.
 
