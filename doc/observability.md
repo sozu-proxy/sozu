@@ -756,14 +756,13 @@ behind a new feature flag rather than expanding the scope of `opentelemetry`.
 
 Every privileged mutation on the unix command socket (`AddCluster`,
 `RemoveCertificate`, `ActivateListener`, …) goes through three observability
-surfaces. The orders on backends are the exception
-([changes without a line](#changes-without-a-line)).
+surfaces:
 
 1. An `Event` of the matching `EventKind` is published on the
    `SubscribeEvents` bus. The 14 mutation variants are enumerated in
    `crates/command/src/command.proto::EventKind`. Some verbs have no
-   `EventKind` and skip this surface: `health_check_set`,
-   `health_check_removed`, `protected_health_check_set`,
+   `EventKind` and skip this surface: `backend_added`, `backend_removed`,
+   `health_check_set`, `health_check_removed`, `protected_health_check_set`,
    `max_connections_per_ip_changed`, `max_connections_per_subnet_changed`,
    `max_connection_attempts_changed` and `sessions_closed`. A configuration
    reload publishes its event once, with its first audit line.
@@ -917,9 +916,9 @@ surfaces. The orders on backends are the exception
 
    ### Two lines per worker-fanning verb
 
-   Verbs that fan out to every worker (AddCluster, RemoveHttpFrontend,
-   UpdateHttpsListener, AddCertificate, SetHealthCheck, CloseSessions, …) emit
-   **two** audit lines:
+   Verbs that fan out to every worker (AddCluster, AddBackend,
+   RemoveHttpFrontend, UpdateHttpsListener, AddCertificate, SetHealthCheck,
+   CloseSessions, …) emit **two** audit lines:
 
    - **Attempt-time**: `result=ok` means "accepted by the main process
      state". Fires immediately after `state.dispatch` succeeds. No fanout /
@@ -967,17 +966,12 @@ surfaces. The orders on backends are the exception
    `request_sha256`. The request holds the values of the headers, so its digest
    would let a reader of the trail check a guess at one of them.
 
-   ### Changes without a line
-
-   `AddBackend`, `AddUnixBackend` and `RemoveBackend` emit neither a line nor a
-   counter. The workers publish `BACKEND_DOWN` and `BACKEND_UP` when they lose
-   a backend and when they reach it again, which does not say who added or
-   removed it.
+   ### Orders turned away
 
    An order that the main process turns away because another operation holds
    what it would change, such as a protected health check or the upgrade of a
-   worker, has no line either. It changed nothing, and its client is told to
-   try again.
+   worker, has no line. It changed nothing, and its client is told to try
+   again.
 
    ### Refused requests
 

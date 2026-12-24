@@ -862,8 +862,7 @@ machinery:
   built before the macro is invoked.
 - `audit_entry_for` (`requests.rs`) — the entry of a request that goes to the
   workers. It names every request of the command socket, so a new one does not
-  compile until it has an entry, or a reason to have none. `AddBackend`,
-  `AddUnixBackend` and `RemoveBackend` are the only changes without a line.
+  compile until it has an entry, or a reason to have none.
 - `audit_emit` (`requests.rs`) — text sink (the `info!`-driven log
   drain).
 - `audit_record_to_json` (`requests.rs`) — JSON sink. Every free-form

@@ -130,6 +130,8 @@ task_audit_tags! {
     MaxConnectionsPerSubnetChanged => "max_connections_per_subnet_changed",
     MaxConnectionAttemptsChanged => "max_connection_attempts_changed",
     SessionsClosed => "sessions_closed",
+    BackendAdded => "backend_added",
+    BackendRemoved => "backend_removed",
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3425,12 +3427,37 @@ fn audit_entry_for(
                 ..AuditEntry::without_event(audit_verb!("sessions_closed"), target)
             })
         }
-        // AddBackend / RemoveBackend are intentionally not audited via this
-        // taxonomy — they are already covered by the BACKEND_DOWN / BACKEND_UP
-        // events emitted by the workers when traffic reaches them.
-        RequestType::AddBackend(_)
-        | RequestType::AddUnixBackend(_)
-        | RequestType::RemoveBackend(_) => None,
+        // No event for the orders on backends: the workers publish
+        // `BACKEND_DOWN` and `BACKEND_UP`, which say if a backend answers. The
+        // trail says who added or removed it.
+        RequestType::AddBackend(backend) | RequestType::AddUnixBackend(backend) => {
+            let mut target = format!(
+                "cluster:{} backend:{} address:{}",
+                backend.cluster_id, backend.backend_id, backend.address
+            );
+            // The workers connect to this path, and never to the address.
+            if let Some(unix_path) = &backend.unix_path {
+                target.push_str(&format!(" unix_path:{unix_path}"));
+            }
+            Some(AuditEntry {
+                cluster_id: Some(backend.cluster_id.to_owned()),
+                backend_id: Some(backend.backend_id.to_owned()),
+                address: Some(backend.address),
+                ..AuditEntry::without_event(audit_verb!("backend_added"), target)
+            })
+        }
+        RequestType::RemoveBackend(backend) => Some(AuditEntry {
+            cluster_id: Some(backend.cluster_id.to_owned()),
+            backend_id: Some(backend.backend_id.to_owned()),
+            address: Some(backend.address),
+            ..AuditEntry::without_event(
+                audit_verb!("backend_removed"),
+                format!(
+                    "cluster:{} backend:{} address:{}",
+                    backend.cluster_id, backend.backend_id, backend.address
+                ),
+            )
+        }),
         // The handlers of these verbs write their lines.
         RequestType::SaveState(_)
         | RequestType::LoadState(_)

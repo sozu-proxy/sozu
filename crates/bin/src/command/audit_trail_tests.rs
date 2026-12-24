@@ -38,7 +38,7 @@ use super::{
 
 /// Name of the trail in the directory of a [`Rig`].
 const TRAIL: &str = "audit.jsonl";
-/// The cluster that a [`Rig`] has from the start.
+/// The cluster that a [`Rig`] has from the start, with one backend.
 const SERVED: &str = "served";
 /// What the worker answers. Written as it is, it would add a column to a line,
 /// so the trail holds `no? result?ok`.
@@ -83,10 +83,15 @@ impl Rig {
         for session in hub.server.workers.values_mut() {
             session.run_state = RunState::Running;
         }
-        hub.server
-            .state
-            .dispatch(&add_cluster(SERVED).into())
-            .expect("a cluster");
+        for order in [
+            add_cluster(SERVED),
+            RequestType::add_backend(backend(0, None)),
+        ] {
+            hub.server
+                .state
+                .dispatch(&order.into())
+                .expect("a cluster and its backend");
+        }
         Self {
             hub,
             worker,
@@ -209,6 +214,17 @@ fn add_frontend() -> RequestType {
     })
 }
 
+/// A backend of the cluster that a [`Rig`] has, whose first one is number 0.
+fn backend(number: u16, unix_path: Option<&str>) -> AddBackend {
+    AddBackend {
+        cluster_id: SERVED.to_owned(),
+        backend_id: format!("{SERVED}-{number}"),
+        address: SocketAddress::new_v4(127, 0, 0, 1, 1026 + number),
+        unix_path: unix_path.map(ToOwned::to_owned),
+        ..AddBackend::default()
+    }
+}
+
 fn close_sessions(backend_id: Option<&str>, address: Option<SocketAddress>) -> RequestType {
     RequestType::CloseSessions(CloseSessions {
         cluster_id: SERVED.to_owned(),
@@ -219,7 +235,7 @@ fn close_sessions(backend_id: Option<&str>, address: Option<SocketAddress>) -> R
 
 /// The orders that go to the workers and raise no event, with the verb, the
 /// target, the cluster and the backend that their lines name.
-fn orders_without_event() -> [(RequestType, Value); 7] {
+fn orders_without_event() -> [(RequestType, Value); 10] {
     let health_check = SetHealthCheck {
         cluster_id: SERVED.to_owned(),
         config: HealthCheckConfig {
@@ -231,8 +247,41 @@ fn orders_without_event() -> [(RequestType, Value); 7] {
             ..HealthCheckConfig::default()
         },
     };
-    let address = SocketAddress::new_v4(127, 0, 0, 1, 1026);
+    let first = backend(0, None);
+    let address = first.address;
+    let removal = RemoveBackend {
+        cluster_id: first.cluster_id,
+        backend_id: first.backend_id,
+        address,
+    };
     [
+        (
+            RequestType::add_backend(backend(1, None)),
+            json!([
+                "backend_added",
+                "cluster:served backend:served-1 address:127.0.0.1:1027",
+                SERVED,
+                "served-1"
+            ]),
+        ),
+        (
+            RequestType::add_backend(backend(2, Some("/run/app.sock"))),
+            json!([
+                "backend_added",
+                "cluster:served backend:served-2 address:127.0.0.1:1028 unix_path:/run/app.sock",
+                SERVED,
+                "served-2"
+            ]),
+        ),
+        (
+            RequestType::RemoveBackend(removal),
+            json!([
+                "backend_removed",
+                "cluster:served backend:served-0 address:127.0.0.1:1026",
+                SERVED,
+                "served-0"
+            ]),
+        ),
         (
             RequestType::SetHealthCheck(health_check),
             json!(["health_check_set", "cluster:served", SERVED, null]),
@@ -439,22 +488,9 @@ fn an_order_without_an_event_is_on_the_trail() {
     }
 }
 
-/// Reading leaves nothing on the trail. The orders on backends are the only
-/// changes that leave nothing either (`doc/observability.md`, "Changes without
-/// a line").
+/// Reading leaves nothing on the trail.
 #[test]
-fn what_leaves_no_line() {
-    let backend = AddBackend {
-        cluster_id: SERVED.to_owned(),
-        backend_id: "served-0".to_owned(),
-        address: SocketAddress::new_v4(127, 0, 0, 1, 1026),
-        ..AddBackend::default()
-    };
-    let removal = RemoveBackend {
-        cluster_id: backend.cluster_id.to_owned(),
-        backend_id: backend.backend_id.to_owned(),
-        address: backend.address,
-    };
+fn a_read_leaves_no_line() {
     let mut rig = Rig::new();
     let client = rig.connect();
     for order in [
@@ -463,8 +499,6 @@ fn what_leaves_no_line() {
         RequestType::QueryHealthChecks(QueryHealthChecks::default()),
         RequestType::QueryMaxConnectionsPerIp(QueryMaxConnectionsPerIp {}),
         RequestType::QueryMaxConnectionsPerSubnet(QueryMaxConnectionsPerSubnet {}),
-        RequestType::AddBackend(backend),
-        RequestType::RemoveBackend(removal),
     ] {
         rig.send(&client, order);
         rig.answer(ResponseStatus::Ok);
