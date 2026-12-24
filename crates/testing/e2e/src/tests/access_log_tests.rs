@@ -449,6 +449,95 @@ fn try_access_log_keeps_a_long_path_in_its_line() -> State {
     }
 }
 
+/// Two requests on one connection: a backend serves the first, and no frontend
+/// takes the second. The line of the second names no cluster and no backend,
+/// those of the first in particular, and its 404 is not counted on that
+/// cluster.
+///
+/// TO SEE THIS RED: in `HttpContext::reset`
+/// (`crates/lib/src/protocol/kawa_h1/editor.rs`), keep `cluster_id`,
+/// `backend_id` and `backend_address`.
+fn try_access_log_of_a_404_names_no_backend() -> State {
+    let front_address = create_local_address();
+    let capture = WorkerLogCapture::new("access-log-404");
+    let (config, listeners, state) = Worker::empty_http_config(front_address);
+    let mut worker = Worker::start_new_worker_owned_with_logging(
+        WORKER_TAG,
+        config,
+        listeners,
+        state,
+        &capture.target(),
+        "info",
+    );
+    worker.send_proxy_request_type(RequestType::AddHttpListener(
+        ListenerBuilder::new_http(front_address.into())
+            .to_http(None)
+            .expect("valid HTTP listener"),
+    ));
+    worker.send_proxy_request_type(RequestType::ActivateListener(ActivateListener {
+        interface: None,
+        address: front_address.into(),
+        proxy: ListenerType::Http.into(),
+        from_scm: false,
+    }));
+    worker.send_proxy_request_type(RequestType::AddCluster(Worker::default_cluster(
+        "cluster_0",
+    )));
+    worker.send_proxy_request_type(RequestType::AddHttpFrontend(RequestHttpFrontend {
+        hostname: String::from("localhost"),
+        ..Worker::default_http_frontend("cluster_0", front_address)
+    }));
+    let back_address = create_local_address();
+    worker.send_proxy_request_type(RequestType::AddBackend(Worker::default_backend(
+        "cluster_0",
+        "cluster_0-0",
+        back_address,
+        None,
+    )));
+    let mut backend = AsyncBackend::spawn_detached_backend(
+        "ACCESS-LOG-404-BACKEND",
+        back_address,
+        SimpleAggregator::default(),
+        AsyncBackend::http_handler("pong"),
+    );
+    worker.read_to_last();
+
+    let mut client = TcpStream::connect(front_address).expect("connect to sozu");
+    let answers = [
+        ("GET /served HTTP/1.1\r\nHost: localhost\r\n\r\n", "pong"),
+        ("GET /unknown HTTP/1.1\r\nHost: nobody\r\n\r\n", "404"),
+    ]
+    .map(|(request, end)| {
+        client
+            .write_all(request.as_bytes())
+            .expect("send the request");
+        let answer = read_until(&mut client, |received| {
+            String::from_utf8_lossy(received).contains(end)
+        });
+        String::from_utf8_lossy(&answer).into_owned()
+    });
+    drop(client);
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+    let _ = backend.stop_and_get_aggregator();
+
+    let lines = capture.lines_containing("-ACCESS");
+    let answers_ok =
+        answers[0].starts_with("HTTP/1.1 200") && answers[1].starts_with("HTTP/1.1 404");
+    let lines_ok = matches!(&lines[..], [served, unknown]
+        if body(served).contains(" cluster_0 cluster_0-0]")
+            && body(served).contains("GET /served 200")
+            && body(unknown).contains(" - -]")
+            && !body(unknown).contains("cluster_0")
+            && body(unknown).contains("GET /unknown 404"));
+    if answers_ok && lines_ok && stopped {
+        State::Success
+    } else {
+        println!("{WORKER_TAG} - answers={answers:?} stopped={stopped} lines={lines:#?}");
+        State::Fail
+    }
+}
+
 /// `with_trace_column_as_none` reads the trace column of a build with the
 /// `opentelemetry` feature, here a line that build logged for the control
 /// request, and leaves every other line as it is.
@@ -508,6 +597,18 @@ fn test_access_log_keeps_a_long_path_in_its_line() {
             2,
             "Access log: a long path stays in its line",
             try_access_log_keeps_a_long_path_in_its_line,
+        ),
+        State::Success
+    );
+}
+
+#[test]
+fn test_access_log_of_a_404_names_no_backend() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "the access log of a 404 behind a request that a backend served",
+            try_access_log_of_a_404_names_no_backend
         ),
         State::Success
     );

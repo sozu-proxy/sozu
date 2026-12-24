@@ -524,7 +524,8 @@ handshake facts and are frozen for the same reason — see §1.2.
   matched it in `HttpContext::tags`. `HttpContext::reset` (`editor.rs`) clears
   `tags` between the requests of an H1 connection, so a keep-alive request
   refused before routing falls back to this lookup instead of logging the
-  previous request's tags. Resolving it needs the request authority,
+  previous request's tags. It clears the cluster and the backend too, for the
+  log and the metrics of such a request. Resolving it needs the request authority,
   which does not exist yet at the capture point, and snapshotting the listener's
   whole authority-keyed map per request would cost more than the observability
   it buys.

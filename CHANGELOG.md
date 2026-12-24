@@ -529,6 +529,12 @@
 
 - A client that is slow to read keeps the responses that wait for it. When `front_timeout` passed while Sōzu held a whole response of which the client had taken nothing yet, a 504 took the place of that response. A client that sends several requests at once met it when it read the first responses slowly.
 
+<!-- changelog-slot:place-of-the-previous-request -->
+
+### Fixed
+
+- The answer that Sōzu gives to a request before it knows its cluster, such as the 404 of an unknown host, is no longer logged and counted under the cluster and the backend of the request before it on the same HTTP/1.1 connection. Their error counts included answers that they never gave.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added
