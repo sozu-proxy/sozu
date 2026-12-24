@@ -1170,9 +1170,13 @@ a wedged session, or a security regression.
    feature on `sozu-lib` and `sozu-bin` (the `tolerant-http1-parser` entry of
    the `[features]` table in `crates/lib/Cargo.toml` and `crates/bin/Cargo.toml`). Tolerant
    mode relaxes the hostname charset rules (the two `cfg`-gated
-   `is_hostname_char` in `parser.rs`). It must not be enabled in security-sensitive
-   deployments without measuring the risk against the upstream backends'
-   strictness.
+   `is_hostname_char` in `parser.rs`). It also has kawa accept the bytes `0xA0`
+   to `0xFF` in methods, request targets, field values, cookies and reason
+   phrases (`crates/kawa/src/protocol/h1/parser/primitives.rs`). A field name
+   stays ASCII in both modes: a backend may end the head at any other name, and
+   read a second request in the body of the first (CWE-444). The mode must not be
+   enabled in security-sensitive deployments without measuring the risk against
+   the upstream backends' strictness.
 
 4. **`HttpContext` outlives a single request when keep-alive is in play.**
    `HttpContext::reset` (`editor.rs`) clears the per-request fields but

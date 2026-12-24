@@ -573,6 +573,12 @@
 
   The client then kept the connection and sent its next request on it, while Sōzu was still forwarding whatever the backend sent: a hostile or compromised backend could write the answer. With nginx or Varnish in front of Sōzu it could be the answer to another user, for another host, and Varnish cached it. Both kinds now carry `Connection: close`, as a response from an HTTP/1.0 backend already does, and a client sends nothing more on the connection, which Sōzu closes after them as before. Their other fields and their body are unchanged. HTTP/2 clients are not affected.
 
+<!-- changelog-slot:h1-ascii-field-names -->
+
+### Security
+
+- A build with the `tolerant-http1-parser` feature, off by default and in every published package, forwarded an HTTP/1 request that a backend could read as two. The feature let the bytes `0xA0` to `0xFF` into a header name, where RFC 9110 §5.1 allows ASCII only, and Python's `http.server` ends the head at such a line. With `X\xE9: 1` before `Content-Length`, it saw a request without a body, then read the body as a second request, which Sōzu had neither routed nor checked. A header or trailer name is now ASCII with the feature as without it: Sōzu answers 400 to such a request, and 502 when a backend's response holds such a name. The feature still accepts these bytes in methods, targets, header values, cookies and reason phrases. A program that uses the `kawa` crate itself gets the same change, and there the feature (`tolerant-parsing`) is on by default.
+
 <!-- changelog-slot:h1-target-fragment -->
 
 ### Security

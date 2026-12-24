@@ -749,6 +749,63 @@ fn field_name_is_not_empty() {
 }
 
 #[test]
+fn field_name_is_ascii_with_or_without_tolerant_parsing() {
+    // RFC 9110 §5.1: a field name is a token, and a token is ASCII. With
+    // `tolerant-parsing`, a name could hold the bytes 0xA0 to 0xFF, as a
+    // value can, and the line was forwarded as received. Python's
+    // `http.server` ends the head at such a line: with `X\xE9: 1` before
+    // `Content-Length`, it read the body as one more request (CWE-444).
+    // The same parsers read the fields of a request, of a response and of a
+    // trailer section.
+    const HEADS: &[(Kind, &[u8], ParsingPhaseMarker)] = &[
+        (
+            Kind::Request,
+            b"POST / HTTP/1.1\r\nHost: a\r\n",
+            ParsingPhaseMarker::Headers,
+        ),
+        (
+            Kind::Response,
+            b"HTTP/1.1 200 OK\r\n",
+            ParsingPhaseMarker::Headers,
+        ),
+        (
+            Kind::Request,
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n",
+            ParsingPhaseMarker::Trailers,
+        ),
+    ];
+    for byte in 0x80..=0xFF {
+        for (kind, head, marker) in HEADS {
+            for (before, after) in [("", ""), ("", "x"), ("Content-Length", ""), ("x", "x")] {
+                let name = [before.as_bytes(), &[byte], after.as_bytes()].concat();
+                let message = [head, &name[..], b": 0\r\n\r\n"].concat();
+                let phase = phase_after(*kind, &message);
+                assert!(
+                    is_error_in(phase, *marker),
+                    "{} must be refused in {marker:?}, got {phase:?}",
+                    message.escape_ascii()
+                );
+                let (phase, _) = phase_after_each_byte(*kind, &message);
+                assert!(
+                    is_error_in(phase, *marker),
+                    "{} must be refused byte by byte, got {phase:?}",
+                    message.escape_ascii()
+                );
+            }
+
+            // In a value, the feature decides as before.
+            let message = [head, &b"x: "[..], &[byte], b"\r\n\r\n"].concat();
+            assert_eq!(
+                is_error_in(phase_after(*kind, &message), *marker),
+                byte < 0xA0 || cfg!(not(feature = "tolerant-parsing")),
+                "{}",
+                message.escape_ascii()
+            );
+        }
+    }
+}
+
+#[test]
 fn more_than_one_host_line_is_refused() {
     // RFC 9112 §3.2: a server MUST respond with 400 to a request that holds
     // more than one Host field line. Every Host line is elided and the first

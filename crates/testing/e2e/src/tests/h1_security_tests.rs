@@ -1146,6 +1146,58 @@ fn test_h1_tolerant_high_byte_method_no_ub() {
     );
 }
 
+// =========================================================================
+// Test 9b: A field name outside ASCII is refused by both parsers
+//
+// A field name is an ASCII token (RFC 9110 §5.1). Under kawa's
+// `tolerant-parsing` feature it could hold the bytes `0xA0..=0xFF`, as a
+// method can, and the line was forwarded as received. Python's
+// `http.server` ends the head at such a line: it answered this request as
+// one without a body, then read `GET /admin` as the next request, which no
+// rule of Sōzu had seen (CWE-444).
+//
+// The oracle is the same for the strict and for the tolerant parser, so
+// this test does not ask `kawa_parser_is_tolerant` which one is linked.
+// =========================================================================
+
+fn try_h1_non_ascii_field_name_rejected(name: &[u8]) -> State {
+    const BODY: &[u8] = b"GET /admin HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let head = format!(
+        ": 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        BODY.len()
+    );
+    let request = [
+        b"POST /api HTTP/1.1\r\nHost: localhost\r\n",
+        name,
+        head.as_bytes(),
+        BODY,
+    ]
+    .concat();
+    try_h1_bad_authority_rejected("NON-ASCII-FIELD-NAME", &request, "400")
+}
+
+#[test]
+fn test_h1_non_ascii_field_name_is_rejected_by_both_parsers() {
+    for name in [
+        &b"X\xE9"[..],
+        b"\xE9",
+        b"X\xA0",
+        b"Content-Length\xA0",
+        b"X\xFFY",
+    ] {
+        assert_eq!(
+            repeat_until_error_or(
+                2,
+                "H1 security: a field name outside ASCII is refused",
+                || try_h1_non_ascii_field_name_rejected(name),
+            ),
+            State::Success,
+            "field name {}",
+            name.escape_ascii(),
+        );
+    }
+}
+
 /// Shared body for "malformed request must never reach the backend" tests.
 ///
 /// Sets up a single-backend worker, writes the raw request bytes, polls
