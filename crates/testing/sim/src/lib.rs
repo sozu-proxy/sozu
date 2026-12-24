@@ -13,7 +13,9 @@
 //! - [`http1`] reads a whole HTTP/1.1 message as RFC 9112 says, to compare a
 //!   parser with;
 //! - [`net`] is a network whose sockets and epoll answer like Linux's, for a core
-//!   that holds its connections.
+//!   that holds its connections;
+//! - [`Speech`] is what a peer of such a core says, and knows a wrong byte in what
+//!   another one hears.
 //!
 //! Nothing links this crate: moonpool and tokio must never enter `sozu-lib`
 //! (no `async fn` in `crates/lib/`). `doc/testing.md` says how to add a
@@ -24,11 +26,13 @@ pub mod http1;
 pub mod net;
 mod registry;
 mod socket;
+mod speech;
 mod swarm;
 
 pub use campaign::{Campaign, Run, run_seeds};
 pub use registry::KnownSeed;
 pub use socket::{Kernel, Socket};
+pub use speech::Speech;
 pub use swarm::{Grammar, SwarmConfig, inclusive_seed, swarm_enabled};
 
 /// Environment variable naming the first seed of every harness's sweep,

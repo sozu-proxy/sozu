@@ -500,6 +500,7 @@ Each harness is one file of `crates/testing/sim/tests/`, and one campaign:
 | `certificate_walk` | `CERTIFICATE` | the certificates of an HTTPS listener, `CertificateResolver` and `ConfigState`: which one a client receives after any series of orders, and after a restart | 128 × 150 |
 | `router_walk` | `ROUTER` | the frontends of HTTP and HTTPS listeners, `Router` and `ConfigState`: which one a request gets, or a refusal, after any series of orders, and after a restart | 64 × 150 |
 | `health_check_walk` | `HEALTH_CHECK` | the two health checkers of a worker, `HealthChecker` and `UdpHealthChecker`, probing simulated backends while their configuration changes | 256 × 600 |
+| `tcp_session_walk` | `TCP_SESSION` | whole TCP sessions and the proxy that holds them, `TcpProxy`: the ClientHello preread, the PROXY protocol, the backends they call and `Pipe` | 1000 × 400 |
 
 What they share is the library of the crate, `crates/testing/sim/src/`: the
 variables of §3, the swarm draw, the registry of known seeds, the verdict, a pair
@@ -528,13 +529,13 @@ spent on that stream while frame headers straddle reads.
 
 ### Two engines
 
-- **`moonpool-walk`** for a pure state machine: no network, no `async`, and a
-  time that is only an argument. The harness implements `Model`: a list of
-  weighted actions, how each one changes both the core and its model, and what
-  must hold after every step. The rest (the seed, the swarm, the log, the
-  replay) is the engine's. `timer_walk.rs` is the example. Code that reads and
-  writes a stream it is given fits too: `command_channel_walk.rs` gives it a
-  `Socket`, and plays the poller.
+- **`moonpool-walk`** for a pure state machine: no `async`, and a time that is only
+  an argument. The harness implements `Model`: a list of weighted actions, how each
+  one changes both the core and its model, and what must hold after every step. The
+  rest (the seed, the swarm, the log, the replay) is the engine's. `timer_walk.rs`
+  is the example. Code that reads and writes a stream it is given fits too:
+  `command_channel_walk.rs` gives it a `Socket`, and plays the poller. So do the
+  sessions that run on the simulated network below.
 - **`moonpool-sim`** as soon as the code under test needs a network, a clock
   that moves by itself or `async` code. The harness implements `Workload`.
   `udp_simulation.rs`, below, is the example.
@@ -566,6 +567,11 @@ draws, from `SOZU_SIM_SEED_BASE`.
 
 The world also moves in the middle of a pass: `SimNetwork::meanwhile` runs a step of
 the harness before each call of the proxy.
+
+`tcp_session_walk.rs` is the example. It serves the events as `Server::run` does, then
+asks two questions that hold for any session. Did each peer get what the other one
+sent? And once no event is left, does every session that stays wait for something that
+only a peer can do?
 
 ### Worked example: the UDP simulation
 

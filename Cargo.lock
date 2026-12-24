@@ -5771,6 +5771,7 @@ dependencies = [
  "rusty_ulid",
  "serde",
  "serde_json",
+ "slab",
  "socket2",
  "sozu",
  "sozu-client",
