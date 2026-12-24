@@ -1,4 +1,6 @@
 use poule::{Dirty, Pool};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::thread;
 
 #[test]
 pub fn test_checkout_checkin() {
@@ -136,4 +138,75 @@ pub fn test_safe_when_init_panics() {
     let mut p = poule::Pool::<Zomg>::with_capacity(1);
     p.grow_to(1);
     let _ = p.checkout(|| panic!("oops"));
+}
+
+#[test]
+pub fn test_failed_init_changes_nothing() {
+    let mut pool: Pool<Dirty<i32>> = Pool::with_capacity(1);
+    pool.grow_to(1);
+
+    assert!(catch_unwind(AssertUnwindSafe(|| pool.checkout(|| panic!("oops")))).is_err());
+    assert_eq!((pool.len(), pool.used()), (0, 0));
+
+    let val = pool.checkout(|| Dirty(1)).unwrap();
+    assert_eq!(**val, 1);
+    assert_eq!((pool.len(), pool.used()), (1, 1));
+}
+
+#[test]
+pub fn test_refused_growth_changes_nothing() {
+    let mut pool: Pool<Dirty<i32>> = Pool::with_capacity(2);
+    pool.grow_to(1);
+    let val = pool.checkout(|| Dirty(1)).unwrap();
+
+    assert!(catch_unwind(AssertUnwindSafe(|| pool.grow_to(3))).is_err());
+    assert_eq!((pool.capacity(), pool.maximum_capacity()), (1, 2));
+    assert!(pool.checkout(|| Dirty(2)).is_none());
+    assert_eq!(**val, 1);
+
+    pool.grow_to(2);
+    assert_eq!(**pool.checkout(|| Dirty(2)).unwrap(), 2);
+}
+
+#[test]
+pub fn test_value_outlives_pool() {
+    let mut pool: Pool<Dirty<Vec<i32>>> = Pool::with_extra(2, 16);
+    pool.grow_to(2);
+    let mut val = pool.checkout(|| Dirty(vec![1])).unwrap();
+    drop(pool);
+
+    val.push(2);
+    val.extra_mut().fill(3);
+    assert_eq!(**val, [1, 2]);
+    assert_eq!(val.extra(), [3; 16]);
+}
+
+#[test]
+pub fn test_returns_from_other_threads() {
+    let mut pool: Pool<Dirty<i32>> = Pool::with_capacity(4);
+    pool.grow_to(4);
+
+    let threads: Vec<_> = (0..32)
+        .map(|i| {
+            // The pool lends a value as soon as a thread gives one back.
+            let mut val = loop {
+                match pool.checkout(|| Dirty(0)) {
+                    Some(val) => break val,
+                    None => thread::yield_now(),
+                }
+            };
+            thread::spawn(move || {
+                **val = i;
+                thread::yield_now();
+                assert_eq!(**val, i);
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+
+    assert_eq!(pool.used(), 0);
+    let vals: Vec<_> = (0..5).map_while(|_| pool.checkout(|| Dirty(0))).collect();
+    assert_eq!(vals.len(), 4);
 }
