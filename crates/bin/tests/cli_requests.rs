@@ -60,12 +60,14 @@ fn sozu(directory: &Path, arguments: &[&str]) -> (RequestType, Output) {
         .args(arguments)
         .output()
         .expect("run sozu");
-    let request = main_process.join().expect("the peer of the command");
+    let said = [output.stdout.as_slice(), &output.stderr].concat();
+    let said = String::from_utf8_lossy(&said);
+    let request = main_process
+        .join()
+        .unwrap_or_else(|_| panic!("{arguments:?} sends no request: {said}"));
     assert!(
         output.status.success(),
-        "{arguments:?} fails although it was answered: {}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        "{arguments:?} fails although it was answered: {said}"
     );
     (request, output)
 }
@@ -127,4 +129,27 @@ fn the_tls_versions_of_a_certificate_are_said_to_have_no_effect() {
             }
         }
     }
+}
+
+/// `sozu listener https add` without `--tls-versions` asks for a listener that
+/// accepts TLS 1.2 and TLS 1.3, not for one without any version, which the
+/// workers refuse.
+///
+/// TO SEE THIS RED: in `ListenerBuilder::to_tls`
+/// (`crates/command/src/config.rs`), take an empty list as it is. Measured:
+/// `left: []`.
+#[test]
+fn a_listener_added_without_tls_versions_accepts_the_default_ones() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let add = ["listener", "https", "add", "-a", "127.0.0.1:8443"];
+
+    let (request, _) = sozu(directory.path(), &add);
+
+    let RequestType::AddHttpsListener(listener) = request else {
+        panic!("the command adds an HTTPS listener, got {request:?}");
+    };
+    assert_eq!(
+        listener.versions,
+        [TlsVersion::TlsV12 as i32, TlsVersion::TlsV13 as i32]
+    );
 }

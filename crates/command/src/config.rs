@@ -1173,6 +1173,7 @@ pub struct ListenerBuilder {
     /// like the other deprecated `answer_NNN` fields: copies into the
     /// listener-level `answers` map at the matching status.
     pub answer_429: Option<String>,
+    /// TLS 1.2 and TLS 1.3 when it is absent or empty.
     pub tls_versions: Option<Vec<TlsVersion>>,
     /// The suites of every TLS version, by their rustls name:
     /// [`DEFAULT_CIPHER_LIST`] when it is absent or empty.
@@ -2047,9 +2048,11 @@ impl ListenerBuilder {
             }
         };
 
-        let versions = match self.tls_versions {
-            None => vec![TlsVersion::TlsV12 as i32, TlsVersion::TlsV13 as i32],
-            Some(ref v) => v.iter().map(|v| *v as i32).collect(),
+        // An empty list is what a caller that gathers the versions of a command
+        // line has when none was typed. No listener can serve without one.
+        let versions = match self.tls_versions.as_deref() {
+            None | Some([]) => vec![TlsVersion::TlsV12 as i32, TlsVersion::TlsV13 as i32],
+            Some(versions) => versions.iter().map(|version| *version as i32).collect(),
         };
 
         let key = self.key.as_ref().and_then(|path| {
@@ -14143,5 +14146,28 @@ address = "127.0.0.1:9443"
         assert_eq!(listener.cipher_list, plain.https_listeners[0].cipher_list);
         assert_eq!(listener.cipher_list, DEFAULT_CIPHER_LIST);
         assert_eq!(listener.versions, plain.https_listeners[0].versions);
+    }
+
+    /// An empty `tls_versions` means the default versions, like an absent one:
+    /// `sozu listener https add` without `--tls-versions` builds its listener
+    /// with an empty list, which the workers refused.
+    ///
+    /// TO SEE THIS RED: take the list as it is when it is empty. Measured:
+    /// `left: []`.
+    #[test]
+    fn an_empty_list_of_tls_versions_means_the_default_ones() {
+        let versions = |tls_versions: Option<Vec<TlsVersion>>| {
+            let mut listener =
+                ListenerBuilder::new_https(SocketAddress::new_v4(127, 0, 0, 1, 8443));
+            listener.tls_versions = tls_versions;
+            listener.to_tls(None).expect("the listener builds").versions
+        };
+        let both = [TlsVersion::TlsV12 as i32, TlsVersion::TlsV13 as i32];
+        assert_eq!(versions(Some(Vec::new())), both);
+        assert_eq!(versions(None), both);
+        assert_eq!(
+            versions(Some(vec![TlsVersion::TlsV13])),
+            [TlsVersion::TlsV13 as i32]
+        );
     }
 }

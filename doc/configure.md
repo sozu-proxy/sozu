@@ -541,7 +541,8 @@ it on a new listener. Each connection served as HTTP/2 this way increments
 > for build instructions.
 
 ```toml
-# TLS versions the listener accepts: "TLS_V12", "TLS_V13" or both, the default
+# TLS versions the listener accepts: "TLS_V12", "TLS_V13" or both, the default.
+# An empty list means the default
 tls_versions = ["TLS_V12", "TLS_V13"]
 ```
 
