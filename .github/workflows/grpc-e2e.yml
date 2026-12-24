@@ -5,6 +5,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
 
 env:
   CARGO_TERM_COLOR: always
@@ -12,7 +13,7 @@ env:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 jobs:
   grpc-e2e:
@@ -67,3 +68,21 @@ jobs:
           python3 .github/scripts/check_parity.py tests
           --repo "$GITHUB_REPOSITORY" --workflow "$GITHUB_WORKFLOW"
           --run-id "$GITHUB_RUN_ID" --summary "$GITHUB_STEP_SUMMARY"
+
+  # The same job as `merge-gate` in `ci.yml`: the check that the merge queue
+  # requires of this workflow (.github/scripts/merge_gate.sh).
+  merge-gate:
+    name: Merge gate (gRPC E2E)
+    if: ${{ always() }}
+    needs: [grpc-e2e, parity-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Require every job of this workflow
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: .github/scripts/merge_gate.sh .github/workflows/grpc-e2e.yml
