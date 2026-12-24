@@ -10,7 +10,9 @@ use sozu_command::logging::ansi_palette;
 
 use super::{GenericHttpStream, H2Error, Readiness, Stream, StreamState, h2::MetricEvent};
 use crate::metrics::names;
-use crate::protocol::http::{DefaultAnswer, answers::HttpAnswers};
+use crate::protocol::http::{
+    DefaultAnswer, answers::HttpAnswers, editor::HttpContext, parser::Method,
+};
 use crate::{L7ListenerHandler, ListenerHandler};
 
 /// Module-level prefix used on every log line emitted from the mux
@@ -123,6 +125,49 @@ fn ensure_default_answer_end_stream(kawa: &mut GenericHttpStream) {
         }));
     }
     kawa.parsing_phase = kawa::ParsingPhase::Terminated;
+}
+
+/// Whether the request being answered is a HEAD.
+///
+/// A request refused before `HttpContext::on_request_headers`
+/// (`crates/lib/src/protocol/kawa_h1/editor.rs`) recorded its method, or cut
+/// short of its headers, still has the request line kawa parsed.
+fn is_head_request(context: &HttpContext, front: &GenericHttpStream) -> bool {
+    match (&context.method, &front.detached.status_line) {
+        (Some(method), _) => *method == Method::Head,
+        (None, kawa::StatusLine::Request { method, .. }) => {
+            method.data_opt(front.storage.buffer()) == Some(b"HEAD".as_slice())
+        }
+        (None, _) => false,
+    }
+}
+
+/// Keep the head alone of an answer to a HEAD request.
+///
+/// Such an answer ends with its header section (RFC 9110 §9.3.2, RFC 9112
+/// §6.3 rule 1): an HTTP/1.1 client reads what follows on a connection kept
+/// open as the start of its next response. The `Content-Length` stays, as the
+/// one a GET would get (RFC 9110 §8.6).
+fn drop_default_answer_content(kawa: &mut GenericHttpStream) {
+    let head_end = kawa.blocks.iter().position(|block| {
+        matches!(
+            block,
+            kawa::Block::Flags(kawa::Flags {
+                end_header: true,
+                ..
+            })
+        )
+    });
+    debug_assert!(head_end.is_some(), "a rendered answer has a whole head");
+    if let Some(head_end) = head_end {
+        kawa.blocks.truncate(head_end);
+        kawa.push_block(kawa::Block::Flags(kawa::Flags {
+            end_body: true,
+            end_chunk: false,
+            end_header: true,
+            end_stream: true,
+        }));
+    }
 }
 
 /// Build a `DefaultAnswer` variant for the given status code with placeholder fields.
@@ -277,7 +322,14 @@ pub(crate) fn set_default_answer_with_retry_after(
     );
 
     let request_id = context.id.to_string();
-    let route = context.get_route();
+    // The answer to HEAD is the head of the answer to a GET (RFC 9110 §9.3.2).
+    // `%ROUTE` starts with the method: rendered with HEAD in a body that is then
+    // dropped, it would state a `Content-Length` one byte too long (§8.6).
+    let head_request = is_head_request(context, &stream.front);
+    let mut route = context.get_route();
+    if head_request {
+        route = route.replacen("HEAD", "GET", 1);
+    }
     let cluster_id = context.cluster_id.as_deref();
     let backend_id = context.backend_id.as_deref();
 
@@ -301,7 +353,7 @@ pub(crate) fn set_default_answer_with_retry_after(
                     template_str,
                     context.redirect_location.clone(),
                     context.id.to_string(),
-                    context.get_route(),
+                    route.clone(),
                 );
                 if result.is_none() {
                     error!(
@@ -329,6 +381,9 @@ pub(crate) fn set_default_answer_with_retry_after(
         context.keep_alive_frontend = false;
     }
     copy_default_answer_to_stream(rendered, kawa);
+    if head_request {
+        drop_default_answer_content(kawa);
+    }
     ensure_default_answer_end_stream(kawa);
 
     // The template's resolved status may differ from the requested code
@@ -534,6 +589,101 @@ mod tests {
         set_default_answer(&mut stream, &mut Readiness::new(), 502, &answers);
         assert_eq!(stream.context.status, Some(502));
         assert_eq!(stream.context.reason, None);
+    }
+
+    /// The answer to a HEAD request is the head of the answer to a GET, its
+    /// `Content-Length` included, and ends the stream there.
+    #[test]
+    fn a_default_answer_to_head_is_the_head_alone() {
+        let answers = HttpAnswers::new(&std::collections::BTreeMap::from([(
+            "503".to_owned(),
+            "HTTP/1.1 503 Busy\r\nContent-Length: 4\r\n\r\nbusy".to_owned(),
+        )]))
+        .expect("the page must compile");
+        let wire = |method, request: &[u8]| {
+            let (_pool, mut stream) = make_stream();
+            stream.context.method = method;
+            let front = &mut stream.front;
+            front.storage.space()[..request.len()].copy_from_slice(request);
+            front.storage.fill(request.len());
+            kawa::h1::parse(front, &mut kawa::h1::NoCallbacks);
+            set_default_answer(&mut stream, &mut Readiness::new(), 503, &answers);
+            let back = &mut stream.back;
+            let end_streams = back
+                .blocks
+                .iter()
+                .filter(|block| matches!(block, kawa::Block::Flags(flags) if flags.end_stream))
+                .count();
+            assert_eq!(end_streams, 1, "the stream ends once");
+            assert!(back.is_terminated());
+            back.prepare(&mut kawa::h1::BlockConverter);
+            let bytes = back
+                .as_io_slice()
+                .iter()
+                .flat_map(|slice| slice.to_vec())
+                .collect::<Vec<u8>>();
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        let head = "HTTP/1.1 503 Busy\r\nContent-Length: 4\r\n\r\n";
+        let whole = format!("{head}busy");
+        assert_eq!(wire(Some(Method::Get), b""), whole);
+        assert_eq!(wire(Some(Method::Head), b""), head);
+        // Refused, or timed out, before the method was recorded.
+        assert_eq!(wire(None, b"HEAD / HTTP/1.1\r\nHo"), head);
+        assert_eq!(
+            wire(None, b"HEAD / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n"),
+            head
+        );
+        assert_eq!(wire(None, b"GET / HTTP/1.1\r\nHo"), whole);
+        assert_eq!(wire(None, b"HEAD / HT"), whole);
+    }
+
+    /// `%ROUTE` starts with the method, so an answer to HEAD rendered with it
+    /// stated a `Content-Length` one byte longer than the answer to a GET
+    /// (RFC 9110 §8.6).
+    ///
+    /// To SEE THIS RED: delete the `route.replacen("HEAD", "GET", 1)` of
+    /// `set_default_answer_with_retry_after`
+    /// (`crates/lib/src/protocol/mux/answers.rs`), or hand
+    /// `HttpAnswers::render_inline_redirect` the route of the context there.
+    #[test]
+    fn the_answer_to_head_states_the_length_of_the_one_to_get() {
+        let answers = HttpAnswers::new(&std::collections::BTreeMap::from([(
+            "503".to_owned(),
+            "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nX-Route: %ROUTE\r\n\r\nbusy: %ROUTE"
+                .to_owned(),
+        )]))
+        .expect("the page must compile");
+        let wire = |method, code| {
+            let (_pool, mut stream) = make_stream();
+            stream.context.method = Some(method);
+            stream.context.authority = Some("HEAD.example".to_owned());
+            stream.context.path = Some("/HEAD".to_owned());
+            stream.context.frontend_redirect_template = Some(format!(
+                "HTTP/1.1 {code} Moved\r\nLocation: %REDIRECT_LOCATION\r\nContent-Length: 0\r\nX-Route: %ROUTE\r\n\r\nbusy: %ROUTE"
+            ));
+            set_default_answer(&mut stream, &mut Readiness::new(), code, &answers);
+            stream.back.prepare(&mut kawa::h1::BlockConverter);
+            let bytes = stream
+                .back
+                .as_io_slice()
+                .iter()
+                .flat_map(|slice| slice.to_vec())
+                .collect::<Vec<u8>>();
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        // The page of the listener, and the ones a frontend sets for itself.
+        for code in [503, 301, 302, 308] {
+            let get = wire(Method::Get, code);
+            let body = "busy: GET HEAD.example/HEAD";
+            assert!(get.starts_with(&format!("HTTP/1.1 {code} ")), "{get}");
+            assert!(get.ends_with(body), "{get}");
+            assert!(
+                get.contains(&format!("Content-Length: {}\r\n", body.len())),
+                "{get}"
+            );
+            assert_eq!(wire(Method::Head, code), get[..get.len() - body.len()]);
+        }
     }
 
     /// Every status a `redirect = answer` frontend may answer with renders

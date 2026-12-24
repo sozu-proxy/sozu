@@ -21,6 +21,9 @@
 //! 5. [`test_answer_https_keeps_hsts_drops_frontend_header_edits`] — HTTPS
 //!    over HTTP/1.1 and HTTP/2: the answer carries the frontend's HSTS header
 //!    and none of its ordinary response header edits.
+//! 6. [`test_answer_to_head_has_no_body`] — a HEAD request is answered with
+//!    the head alone, over HTTP/1.1 on a connection that then answers a GET,
+//!    and over HTTP/2.
 
 use std::{
     collections::BTreeMap,
@@ -692,4 +695,128 @@ fn test_answer_https_keeps_hsts_drops_frontend_header_edits() {
         ),
         State::Success
     );
+}
+
+// ═════════════════════════════════════════════════════════════════════
+// 6. HEAD — the head of the answer, without its body
+// ═════════════════════════════════════════════════════════════════════
+
+/// An answer page that keeps the connection open: the bytes that follow the
+/// head of the answer to a HEAD request are read as the next response.
+fn try_answer_to_head_has_no_body_h1() -> State {
+    let length = format!("Content-Length: {}\r\n", LISTENER_500_TAG.len());
+    let page = format!("HTTP/1.1 500 Internal Server Error\r\n{length}\r\n{LISTENER_500_TAG}");
+    let (worker, backend, front_address) = setup_http(
+        "ANSWER-HEAD",
+        false,
+        BTreeMap::from([("500".to_owned(), page)]),
+        BTreeMap::new(),
+    );
+
+    let mut stream = TcpStream::connect(front_address).expect("connect to the HTTP frontend");
+    stream
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .expect("set read timeout");
+    let mut exchange = |method: &str| {
+        stream
+            .write_all(&h1_request(method, "/broken", "", ""))
+            .expect("send the request");
+        let started = Instant::now();
+        let mut received = Vec::new();
+        let mut buf = [0u8; 4096];
+        while started.elapsed() < EXCHANGE_DEADLINE {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+                // Nothing more within the read timeout: whatever follows the
+                // head has arrived with it.
+                Err(_) if h1_response_complete(&received, method == "HEAD") => break,
+                Err(_) => {}
+            }
+        }
+        String::from_utf8_lossy(&received).into_owned()
+    };
+    let head = exchange("HEAD");
+    let get = exchange("GET");
+    let (_, stopped) = teardown(worker, backend);
+
+    let head_ok = head.starts_with("HTTP/1.1 500 ")
+        && head.contains(&length)
+        && head.find("\r\n\r\n") == Some(head.len() - 4);
+    let get_ok = get.starts_with("HTTP/1.1 500 ")
+        && get.contains(&length)
+        && get.ends_with(&format!("\r\n\r\n{LISTENER_500_TAG}"));
+    if head_ok && get_ok && stopped {
+        State::Success
+    } else {
+        eprintln!("HEAD: {head:?}\nGET: {get:?}\nstopped={stopped}");
+        State::Fail
+    }
+}
+
+fn try_answer_to_head_has_no_body_h2() -> State {
+    use super::h2_utils::{
+        H2_FLAG_END_STREAM, H2_FRAME_DATA, H2_FRAME_HEADERS, H2Frame, collect_response_frames,
+        h2_handshake, raw_h2_connection, setup_h2_test, stream_status_matches,
+    };
+
+    let (mut worker, _backends, front_port) = setup_h2_test("ANSWER-HEAD-H2", 1);
+    let front_address: SocketAddr = ([127, 0, 0, 1], front_port).into();
+    worker.send_proxy_request_type(RequestType::AddHttpsFrontend(RequestHttpFrontend {
+        path: PathRule::prefix(ANSWER_PATH.to_owned()),
+        redirect: Some(RedirectPolicy::Answer as i32),
+        answer_status: Some(503),
+        ..Worker::default_http_frontend("cluster_0", front_address)
+    }));
+    worker.read_to_last();
+
+    let mut tls = raw_h2_connection(front_address);
+    h2_handshake(&mut tls);
+    // `:method HEAD`, a literal on the static name 2, in place of the indexed
+    // `:method GET`.
+    let mut block = b"\x02\x04HEAD".to_vec();
+    block.extend_from_slice(&h2_headers_block(false, "/broken")[1..]);
+    tls.write_all(&H2Frame::headers(1, block, true, true).encode())
+        .expect("send the request");
+    tls.flush().expect("flush the request");
+    let frames = collect_response_frames(&mut tls, 200, 1, 250);
+
+    drop(tls);
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+
+    let answered = stream_status_matches(&frames, 1, 503);
+    let ended = frames.iter().any(|(kind, flags, id, _)| {
+        *id == 1
+            && matches!(*kind, H2_FRAME_HEADERS | H2_FRAME_DATA)
+            && flags & H2_FLAG_END_STREAM != 0
+    });
+    let body = frames
+        .iter()
+        .filter(|(kind, _, id, _)| *kind == H2_FRAME_DATA && *id == 1)
+        .map(|(_, _, _, payload)| payload.len())
+        .sum::<usize>();
+    if answered && ended && body == 0 && stopped {
+        State::Success
+    } else {
+        eprintln!("answered={answered} ended={ended} body={body} stopped={stopped}");
+        State::Fail
+    }
+}
+
+#[test]
+fn test_answer_to_head_has_no_body() {
+    for (protocol, attempt) in [
+        (
+            "HTTP/1.1",
+            try_answer_to_head_has_no_body_h1 as fn() -> State,
+        ),
+        ("HTTP/2", try_answer_to_head_has_no_body_h2),
+    ] {
+        assert_eq!(
+            repeat_until_error_or(2, "the answer to a HEAD request has no body", attempt),
+            State::Success,
+            "{protocol}"
+        );
+    }
 }
