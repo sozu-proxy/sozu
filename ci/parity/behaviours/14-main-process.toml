@@ -35,6 +35,11 @@ tests = []
 gap = "The initial state undid it for the main process only. `an_order_is_undone_on_the_worker_that_started_with_it` and `an_activation_is_undone_on_the_worker_made_to_listen_with_it` came with the fix."
 
 [[behaviour]]
+name = "A removal that a state file holds is undone as a live one is"
+tests = []
+gap = "The initial state kept it, and undid the older orders on the same frontend as if it did not exist. `a_removal_that_a_file_holds_is_undone_like_a_live_one`, `a_removal_that_a_file_holds_outlives_the_undo_of_older_orders` and `an_add_is_undone_on_its_worker_after_a_file_removed_it_in_vain` came with the fix."
+
+[[behaviour]]
 name = "A gathered answer is a success only when every worker answered it"
 tests = [
   "sozu::command::requests::query_clusters_completion_tests::*",

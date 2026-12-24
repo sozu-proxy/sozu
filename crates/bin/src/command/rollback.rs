@@ -1289,6 +1289,20 @@ mod order_tests {
             path
         }
 
+        /// The client loads a file that Sōzu did not save: it holds `entries`, in
+        /// their order, and they may remove objects.
+        fn replay_as_written(&mut self, entries: &[RequestType]) {
+            let mut records = Vec::new();
+            for entry in entries {
+                let record = WorkerRequest::new("SAVE-0".to_owned(), entry.to_owned().into());
+                records.extend(serde_json::to_vec(&record).expect("a record"));
+                records.extend(b"\n\0");
+            }
+            let path = self.files.path().join("written.state");
+            std::fs::write(&path, records).expect("the file");
+            self.load(&path);
+        }
+
         fn load(&mut self, saved: &Path) {
             let (server, client) = self
                 .hub
@@ -1581,6 +1595,123 @@ mod order_tests {
         assert_eq!(main.frontends(), 0);
         assert_eq!(read_gauge(names::configuration::FRONTENDS), Some(0));
         assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+    }
+
+    /// A saved state adds objects, but a file that something else wrote may remove one.
+    /// A removal that no worker accepted is undone as a live one is, and the frontend
+    /// is back as it was: the workers never stopped serving it.
+    ///
+    /// TO SEE THIS RED: take the inverse from [`compute_rollback`] in
+    /// `apply_saved_entry` (`crates/bin/src/command/requests.rs`).
+    #[test]
+    fn a_removal_that_a_file_holds_is_undone_like_a_live_one() {
+        let mut main = Supervised::with_workers(1);
+        main.order(RequestType::add_http_frontend(RequestHttpFrontend {
+            tags: [("owner".to_owned(), "team".to_owned())].into(),
+            ..frontend("a.example.com")
+        }));
+        main.answer(0, ResponseStatus::Ok);
+        let before = main.hub.state.http_fronts.to_owned();
+
+        main.replay_as_written(&[remove("a.example.com")]);
+        assert_eq!(main.frontends(), 0);
+        main.wait(TIMEOUT + PER_ENTRY + TICK);
+        assert_eq!(main.hub.state.http_fronts, before);
+        assert_eq!(read_gauge(names::configuration::FRONTENDS), Some(1));
+        let answer = main.last_answer();
+        assert_eq!(answer.status, ResponseStatus::Failure as i32);
+        assert!(
+            answer.message.ends_with("reverted entries: 1"),
+            "{answer:?}"
+        );
+        assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+    }
+
+    /// A client removes a frontend and adds it back, and no worker answers. A file then
+    /// removes it, and a worker accepts that: the undo of the older orders leaves it
+    /// out of the state.
+    ///
+    /// TO SEE THIS RED: the same mutation as for the test above. The undo of the first
+    /// removal puts the frontend back while the workers drop it.
+    #[test]
+    fn a_removal_that_a_file_holds_outlives_the_undo_of_older_orders() {
+        let mut main = Supervised::with_workers(1);
+        main.order(add("a.example.com"));
+        main.answer(0, ResponseStatus::Ok);
+        main.order(remove("a.example.com"));
+        main.order(add("a.example.com"));
+        assert_eq!(asked(&mut main, 0).len(), 2, "they are never answered");
+        main.wait(TIMEOUT / 2);
+        main.replay_as_written(&[remove("a.example.com")]);
+
+        main.wait(TIMEOUT / 2 + TICK);
+        assert_eq!(main.last_answer().status, ResponseStatus::Failure as i32);
+        assert_eq!(main.frontends(), 0, "the removal is in flight");
+        main.answer(0, ResponseStatus::Ok);
+        assert_eq!(main.last_answer().status, ResponseStatus::Ok as i32);
+        assert_eq!(main.frontends(), 0);
+        assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+    }
+
+    /// A worker starts with a frontend whose add nobody has answered, and refuses the
+    /// removal that a file holds. Nothing of the two orders stays: that worker is told
+    /// to drop the frontend, once the removal is undone.
+    ///
+    /// TO SEE THIS RED: the same mutation again. The add finds nothing to undo in the
+    /// state, and the worker keeps a frontend that the main process does not know.
+    #[test]
+    fn an_add_is_undone_on_its_worker_after_a_file_removed_it_in_vain() {
+        let mut main = Supervised::with_workers(1);
+        main.order(add("a.example.com"));
+        assert_eq!(asked(&mut main, 0).len(), 1, "it is never answered");
+        main.hub
+            .launch_new_worker(None)
+            .expect("the system launches a worker");
+        main.answer(1, ResponseStatus::Ok);
+        main.replay_as_written(&[remove("a.example.com")]);
+        main.answer(1, ResponseStatus::Failure);
+
+        main.wait(TIMEOUT + PER_ENTRY + TICK);
+        assert_eq!(main.frontends(), 0);
+        assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+        assert_eq!(asked(&mut main, 1), [remove("a.example.com").into()]);
+    }
+
+    /// No worker can open a listener, because its port is taken for example. An
+    /// activation that a client sends is undone. One that a file holds is not: the
+    /// workers that start later find the listener active, and try again.
+    ///
+    /// TO SEE THIS RED: do not leave `ActivateListener` out of the orders that
+    /// `apply_saved_entry` (`crates/bin/src/command/requests.rs`) takes an inverse for.
+    #[test]
+    fn a_listener_that_a_file_opens_in_vain_stays_active_for_the_next_workers() {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8080);
+        let listener = RequestType::AddHttpListener(HttpListenerConfig {
+            address,
+            ..HttpListenerConfig::default()
+        });
+        let activation = RequestType::ActivateListener(ActivateListener {
+            address,
+            proxy: ListenerType::Http.into(),
+            from_scm: false,
+            interface: None,
+        });
+        for replayed in [false, true] {
+            let mut main = Supervised::with_workers(1);
+            main.order(listener.to_owned());
+            main.answer(0, ResponseStatus::Ok);
+            if replayed {
+                main.replay_as_written(std::slice::from_ref(&activation));
+            } else {
+                main.order(activation.to_owned());
+            }
+            main.answer(0, ResponseStatus::Failure);
+            assert_eq!(main.last_answer().status, ResponseStatus::Failure as i32);
+            let listeners = main.hub.state.http_listeners.values();
+            let active: Vec<bool> = listeners.map(|listener| listener.active).collect();
+            assert_eq!(active, [replayed]);
+            assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+        }
     }
 
     /// `Processing` says that the answer is still to come. A worker that stops

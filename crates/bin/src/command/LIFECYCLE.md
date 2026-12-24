@@ -483,8 +483,13 @@ address and the eviction is unambiguous.
 (`crates/command/src/state.rs`) pins the mirror; `sozu frontend udp remove --tags`
 carries the tags the identity needs.
 
-Upsert verbs (`AddCluster`, `AddBackend`) and non-add verbs stay deliberately
-uncovered: they keep the best-effort behaviour rather than risk a wrong revert.
+Upsert verbs (`AddCluster`, `AddBackend`) stay deliberately uncovered: they keep
+the best-effort behaviour rather than risk a wrong revert. A file that Sōzu did not
+save can also remove a frontend. That entry is reverted as a live removal is:
+`apply_saved_entry` takes its inverse from `ConfigState::rollback_for`
+(`crates/command/src/state.rs`) while the state still holds the frontend. A listener
+that no worker could open stays active in the state, so the workers that start later
+try again.
 
 An inverse is the exact undo of its order only while that order is the newest
 change to its object: it is captured against the state as it stood when the

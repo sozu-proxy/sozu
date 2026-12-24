@@ -151,6 +151,12 @@
 
 - A client whose order is still in progress when Sōzu stops gets an answer. The main process ends without the answers that its workers still owe: to an order that reached the last worker as it exited, at the end of `sozu shutdown` for example, or to one that a frozen worker holds. It closed the connection of the client without a word. It now says that the order failed, because the main process stops before every worker answered.
 
+<!-- changelog-slot:removals-of-a-state-file -->
+
+### Fixed
+
+- `sozu state load` undoes a removal that no worker accepted, as Sōzu does for a removal that a client sends. A file saved by Sōzu holds no removal, but one that another tool writes may. The frontend that such a file removed was missing from the configuration of the main process while the workers still served it. When older orders on the same frontend had got no answer either, their undo did not know of the removal: it could put the frontend back although the workers had dropped it, or leave it on a worker that had started in the meantime.
+
 <!-- changelog-slot:last-worker-responses -->
 
 ### Fixed
