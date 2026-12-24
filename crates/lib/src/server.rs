@@ -5608,7 +5608,18 @@ impl Server {
                     incr!(names::listener::CONNECTION_CAPPED);
                     break;
                 }
-                Err(_) => break,
+                // `epoll` refused the socket: the worker lacks something that
+                // the next connection needs too, so the others wait for a
+                // later pass rather than be closed one after the other.
+                Err(AcceptError::RegisterError) => break,
+                // Its listener cannot serve this connection: a TCP listener
+                // that has no cluster (`TcpProxy::create_session`), or one
+                // that cannot set a session up. The connection is closed,
+                // which says nothing of the next ones, from any listener.
+                // Ending the pass here would cost them one turn of the event
+                // loop for each connection that fails, and a client can open
+                // more of those than the worker has turns.
+                Err(_) => continue,
             }
             self.no_silent_holder = false;
             let nb_before = self.sessions.borrow().nb_connections;
@@ -6665,6 +6676,154 @@ mod eviction_tests {
 
         assert_eq!(selected.len(), 1);
         assert!(selected.contains(&Token(1)));
+    }
+}
+
+/// What a connection whose session cannot be built does to the connections
+/// queued behind it: nothing when its own listener is at fault, a wait when
+/// the worker is.
+#[cfg(test)]
+mod unservable_connection_tests {
+    use std::{io::Read, net::TcpStream as StdTcpStream};
+
+    use sozu_command::{
+        config::ListenerBuilder,
+        proto::command::{ActivateListener, ListenerType, SocketAddress},
+    };
+
+    use super::{accept_ready_tests::server_with_tcp_listener, *};
+    use crate::testing::provide_port;
+
+    /// Give `server` an activated plain HTTP listener.
+    fn add_http_listener(server: &mut Server) -> (ListenToken, SocketAddr) {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        let config = ListenerBuilder::new_http(address)
+            .to_http(None)
+            .expect("could not build an HttpListenerConfig for the test");
+        let added = server.notify_add_http_listener("add-http", config);
+        assert!(!added.is_failure(), "{added:?}");
+        let activated = server.notify_activate_listener(
+            "activate-http",
+            &ActivateListener {
+                interface: None,
+                address,
+                proxy: ListenerType::Http as i32,
+                from_scm: false,
+            },
+        );
+        assert!(!activated.is_failure(), "{activated:?}");
+        let token = server
+            .http
+            .borrow()
+            .listener_token(&address.into())
+            .expect("an added listener must own a token");
+        (ListenToken(token.0), address.into())
+    }
+
+    fn connect(address: impl Into<SocketAddr>) -> StdTcpStream {
+        StdTcpStream::connect(address.into()).expect("the test client must connect")
+    }
+
+    /// A TCP listener with no cluster closes every connection it accepts. The
+    /// queue is served newest first, so those connections are in front of the
+    /// client of another listener that came just before them, and they must
+    /// not cost it a turn of the event loop each.
+    ///
+    /// To SEE THIS RED: make the last arm of `match created` in
+    /// `Server::create_sessions` a `break`, as it was. The pass stops at the
+    /// first connection to the TCP listener, and leaves the two others and
+    /// the HTTP client in the queue.
+    #[test]
+    fn a_connection_its_listener_cannot_serve_leaves_the_pass_going() {
+        let (mut server, tcp_listener, tcp_address) = server_with_tcp_listener();
+        let (http_listener, http_address) = add_http_listener(&mut server);
+        let free_buffers = server.pool.borrow().available();
+
+        let _http_client = connect(http_address);
+        server.accept(http_listener, Protocol::HTTPListen);
+        let refused: Vec<StdTcpStream> = (0..3).map(|_| connect(tcp_address)).collect();
+        server.accept(ListenToken(tcp_listener.0), Protocol::TCPListen);
+        assert_eq!(
+            server.accept_queue.len(),
+            4,
+            "precondition: the HTTP client waits behind three TCP connections"
+        );
+
+        server.create_sessions();
+
+        assert_eq!(
+            server.accept_queue.len(),
+            0,
+            "one pass must go through the whole queue of a worker that has room"
+        );
+        let sessions = server.sessions.borrow();
+        assert_eq!(
+            sessions.nb_connections, 1,
+            "the HTTP client must have its session, and nobody else"
+        );
+        assert!(
+            sessions.can_accept,
+            "a listener that cannot serve says nothing of the room of the worker"
+        );
+        assert_eq!(
+            server.pool.borrow().available(),
+            free_buffers - BUFFERS_PER_SESSION,
+            "a connection closed without a session must hand its buffers back"
+        );
+        for mut client in refused {
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("the test client must take a read timeout");
+            assert_eq!(
+                client.read(&mut [0u8; 1]).expect("the worker must close"),
+                0,
+                "a connection that no session serves must be closed"
+            );
+        }
+    }
+
+    /// A socket that `epoll` refuses ends the pass, on the contrary: `epoll`
+    /// would refuse the next one as well, and going on would close every
+    /// queued connection instead of keeping it for a later pass.
+    ///
+    /// To SEE THIS RED: give `AcceptError::RegisterError` the `continue` of
+    /// the arm below it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_socket_that_epoll_refuses_ends_the_pass() {
+        use std::{fs::File, os::fd::OwnedFd};
+
+        let (mut server, _, _) = server_with_tcp_listener();
+        let (http_listener, http_address) = add_http_listener(&mut server);
+        let client = connect(http_address);
+        server.accept(http_listener, Protocol::HTTPListen);
+
+        // `epoll_ctl` refuses a file that cannot be polled, with `EPERM`.
+        let not_a_socket = OwnedFd::from(File::open("/dev/null").expect("/dev/null must open"));
+        server.accept_queue.push_back((
+            TcpStream::from_std(StdTcpStream::from(not_a_socket)),
+            http_listener,
+            Protocol::HTTPListen,
+            Instant::now(),
+            http_address,
+        ));
+
+        server.create_sessions();
+        let waiting: Vec<SocketAddr> = server.accept_queue.iter().map(|entry| entry.4).collect();
+        assert_eq!(
+            waiting,
+            [client.local_addr().expect("the test client must be bound")],
+            "the client behind the refused socket must keep its place"
+        );
+        assert_eq!(server.sessions.borrow().nb_connections, 0);
+
+        server.create_sessions();
+        assert!(server.accept_queue.is_empty());
+        assert_eq!(
+            server.sessions.borrow().nb_connections,
+            1,
+            "the next pass must serve the client"
+        );
     }
 }
 
