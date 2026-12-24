@@ -31,8 +31,15 @@ impl<T: AsBuffer> BlockConverter<T> for H1BlockConverter {
                     kawa.push_out(uri);
                     kawa.push_out(Store::Static(b" "));
                     kawa.push_out(version.as_store());
-                    kawa.push_out(Store::Static(b"\r\nHost: "));
-                    kawa.push_out(authority);
+                    // The parser accepts a request that names no authority,
+                    // in its target or in a Host line: HTTP/1.0 asks for none,
+                    // and an HTTP/1.1 one is for its caller to refuse
+                    // (RFC 9112 §3.2). It leaves without a Host line, as it
+                    // came. An empty Host is written: it is a value.
+                    if !authority.is_empty() {
+                        kawa.push_out(Store::Static(b"\r\nHost: "));
+                        kawa.push_out(authority);
+                    }
                     kawa.push_out(Store::Static(b"\r\n"));
                 }
                 StatusLine::Response {

@@ -867,6 +867,46 @@ fn more_than_one_host_line_is_refused() {
 }
 
 #[test]
+fn a_request_without_host_is_written_without_host() {
+    // The parser accepts a request that names no authority: HTTP/1.0 asks for
+    // none, and an HTTP/1.1 one is for the caller to refuse. The converter used
+    // to write it anyway, and panicked on the Store that was not there.
+    for (request, expected) in [
+        (
+            &b"GET / HTTP/1.0\r\n\r\n"[..],
+            &b"GET / HTTP/1.0\r\n\r\n"[..],
+        ),
+        (
+            b"POST /a HTTP/1.1\r\nContent-Length: 2\r\n\r\nok",
+            b"POST /a HTTP/1.1\r\nContent-Length: 2\r\n\r\nok",
+        ),
+        // an empty Host names an authority that is empty: it is written
+        (
+            b"GET / HTTP/1.1\r\nHost:\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: \r\n\r\n",
+        ),
+        // the target alone names the authority
+        (
+            b"GET http://a.example/ HTTP/1.1\r\n\r\n",
+            b"GET http://a.example/ HTTP/1.1\r\nHost: a.example\r\n\r\n",
+        ),
+    ] {
+        let mut buffer = vec![0; 4096];
+        let mut req = Kawa::new(Kind::Request, Buffer::new(SliceBuffer(&mut buffer[..])));
+        req.storage.write_all(request).expect("write");
+        h1::parse(&mut req, &mut h1::NoCallbacks);
+        assert!(req.is_terminated(), "{:?}", from_utf8(request));
+        req.prepare(&mut h1::BlockConverter);
+        let written: Vec<u8> = req
+            .as_io_slice()
+            .iter()
+            .flat_map(|slice| slice.iter().copied())
+            .collect();
+        assert_eq!(from_utf8(&written), from_utf8(expected));
+    }
+}
+
+#[test]
 fn malformed_cookies_separator() {
     const REQUEST: &[u8] = b"\
 GET /cookies HTTP/1.1\r\n\
