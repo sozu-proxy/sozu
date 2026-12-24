@@ -49,6 +49,7 @@ mod h1_h2c_upgrade_tests;
 mod h1_security_tests;
 mod h1_unsolicited_upgrade_tests;
 mod h1_upgrade_offered_protocol_tests;
+mod h1_upgrade_request_body_tests;
 mod h2_clock_tests;
 mod h2_correctness_tests;
 mod h2_flood_threshold_tests;

@@ -9,7 +9,7 @@
 //! of spinning it. Used as the post-handshake state for raw TCP listeners and
 //! after a successful WebSocket upgrade on the H1 path.
 
-use std::{cell::RefCell, net::SocketAddr, rc::Rc};
+use std::{cell::RefCell, io::Write, net::SocketAddr, rc::Rc};
 
 use mio::{Token, net::TcpStream};
 use rusty_ulid::Ulid;
@@ -108,11 +108,44 @@ fn inherited_events(connection: &mux::ConnectionH1) -> Ready {
     }
 }
 
+/// The bytes of `message` that still have to leave, in its buffer, for a [`Pipe`].
+///
+/// A backend may agree to switch protocols before it has the whole request, and the end
+/// of the request then goes ahead of the new protocol (RFC 9110 §7.8). The mux may have
+/// parsed some of it that this backend had no room for. Those bytes are not among the
+/// unparsed ones of the buffer: a pipe that got only these lost the others, and when the
+/// others filled the buffer, it got one with neither bytes nor room. Its two sides then
+/// woke each other until `MAX_LOOP_ITERATIONS`.
+fn inherited_bytes(mut message: kawa::Kawa<Checkout>) -> Result<Checkout, UpgradeError> {
+    let (head, end) = (message.storage.head, message.storage.end);
+    if message.is_completed() {
+        message.storage.buffer.sync(end, head);
+        return Ok(message.storage.buffer);
+    }
+
+    message.prepare(&mut kawa::h1::BlockConverter);
+    let mut left = Vec::with_capacity(end);
+    for part in message.as_io_slice() {
+        left.extend_from_slice(&part);
+    }
+    left.extend_from_slice(message.storage.unparsed_data());
+
+    let mut buffer = message.storage.buffer;
+    buffer.reset();
+    match buffer.write_all(&left) {
+        Ok(()) => Ok(buffer),
+        Err(_) => Err(UpgradeError::NoRoom(left.len())),
+    }
+}
+
 /// Why an HTTP/1.1 session that switches protocols got no [`Pipe`]. The session closes.
 ///
 /// [`Self::NotLinked`] comes with a client that is slow to read its `101`. When a
 /// timeout elapses meanwhile, or the backend leaves, the mux lets the backend go and
-/// still hands the rest of the `101` over. No peer can cause another one.
+/// still hands the rest of the `101` over. [`Self::NoRoom`] needs a request whose end
+/// is longer than it came, as Sōzu writes it: a head with the fields it adds, for a
+/// backend that agreed before it had one, or a full buffer of trailers. No peer can
+/// cause another one.
 #[derive(Debug, thiserror::Error)]
 pub enum UpgradeError {
     #[error("upgrade_mux: no stream attached to the mux session, closing")]
@@ -127,6 +160,8 @@ pub enum UpgradeError {
     BackendGone,
     #[error("upgrade_mux: backend {0:?} names a slot this session never minted, closing")]
     UnknownBackend(String),
+    #[error("upgrade_mux: no buffer holds the {0} bytes left of the request, closing")]
+    NoRoom(usize),
 }
 
 /// `Front` and `Back` are the two connections, see [`transport::Transport`].
@@ -236,6 +271,12 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         session_address: Option<SocketAddr>,
         websocket_context: WebSocketContext,
     ) -> Self {
+        debug_assert!(
+            [&backend_buffer, &frontend_buffer]
+                .iter()
+                .all(|buffer| !buffer.empty() || buffer.available_space() > 0),
+            "an empty buffer without room makes the two sides of a pipe wake each other without end"
+        );
         let frontend_status = ConnectionStatus::Normal;
         let backend_status = if backend_socket.is_none() {
             ConnectionStatus::Closed
@@ -314,19 +355,29 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         L: L7ListenerHandler,
         Dialed: transport::Transport + std::fmt::Debug + Into<Back>,
     {
+        // What the two sides still have to get, before anything is given up for it.
+        let handed = mux.context.streams.pop().ok_or(UpgradeError::NoStream);
+        let handed = handed.and_then(|stream| {
+            let buffers = (
+                inherited_bytes(stream.front)?,
+                inherited_bytes(stream.back)?,
+            );
+            Ok((stream.state, stream.context, buffers))
+        });
+
         // Each backend connection that the mux still holds would drop with its
         // `active_connections` reservation and its three backend gauges held.
         // Release them now, while the mux is whole and before any error below, each
         // of which ends the session. The connection of the upgrading stream is the
         // one exception: it moves into the pipe, whose `close` releases it. An error
         // below drops it unreleased, as no pipe takes it.
-        let kept = match mux.context.streams.last().map(|stream| &stream.state) {
-            Some(mux::StreamState::Linked(back_token)) => Some(*back_token),
+        let kept = match &handed {
+            Ok((mux::StreamState::Linked(back_token), ..)) => Some(*back_token),
             _ => None,
         };
         mux.release_backend_connections_except(kept, proxy);
 
-        let stream = mux.context.streams.pop().ok_or(UpgradeError::NoStream)?;
+        let (state, context, (frontend_buffer, backend_buffer)) = handed?;
         // http.active_requests was already decremented by generate_access_log()
         // in h1.rs before MuxResult::Upgrade was returned to the session.
 
@@ -340,7 +391,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
             mux::Connection::H2(_) => return Err(UpgradeError::NotHttp1),
         };
 
-        let mux::StreamState::Linked(back_token) = stream.state else {
+        let mux::StreamState::Linked(back_token) = state else {
             return Err(UpgradeError::NotLinked);
         };
         let backend = mux
@@ -380,23 +431,23 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         frontend_timeout.reset();
         backend_timeout.reset();
 
-        let websocket_context = stream.context.websocket_context();
+        let websocket_context = context.websocket_context();
         let mut pipe = Pipe::new(
-            stream.back.storage.buffer,
+            backend_buffer,
             Some(backend_id.backend_id.to_string()),
             Some(backend_socket.into()),
             Some(backend),
             Some(backend_timeout),
             Some(frontend_timeout),
             Some(cluster_id),
-            stream.front.storage.buffer,
+            frontend_buffer,
             mux.frontend_token,
             frontend,
             mux.context.listener,
             protocol,
-            stream.context.session_id,
-            stream.context.id,
-            stream.context.session_address,
+            context.session_id,
+            context.id,
+            context.session_address,
             websocket_context,
         );
         pipe.set_cluster_metrics_incarnation(backend_id.metric_incarnation());
@@ -405,10 +456,10 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         // What the handshake settled, for the access log of the tunnel: the four are
         // `None` in the clear.
         pipe.set_tls_metadata(
-            stream.context.tls_version,
-            stream.context.tls_cipher,
-            stream.context.tls_server_name,
-            stream.context.tls_alpn,
+            context.tls_version,
+            context.tls_cipher,
+            context.tls_server_name,
+            context.tls_alpn,
         );
 
         // A lost event would park the tunnel without a wake-up. One more can be there:
@@ -2464,6 +2515,122 @@ mod tests {
             pipe.readable(&mut metrics),
         ];
         assert!(ends.contains(&SessionResult::Close), "{ends:?}");
+    }
+
+    const HEAD: &str = "POST /echo HTTP/1.1\r\nHost: localhost\r\nUpgrade: echo\r\n\
+                        Connection: Upgrade\r\n";
+
+    /// A request that asks for an upgrade, of which the mux has parsed what `arrived`
+    /// and written the first `left` bytes to the backend.
+    fn request_under_way(pool: &mut Pool, arrived: &[u8], left: usize) -> kawa::Kawa<Checkout> {
+        let buffer = pool.checkout().expect("a buffer");
+        let mut request = kawa::Kawa::new(kawa::Kind::Request, kawa::Buffer::new(buffer));
+        request.storage.write_all(arrived).expect("room for it");
+        kawa::h1::parse(&mut request, &mut kawa::h1::NoCallbacks);
+        assert!(
+            request.is_main_phase() || request.is_terminated(),
+            "premise"
+        );
+        request.prepare(&mut kawa::h1::BlockConverter);
+        request.consume(left);
+        request
+    }
+
+    /// A backend agrees to an upgrade before it took the whole request. Wherever the mux
+    /// was in that request, the pipe goes on from there: it gets what the mux had still to
+    /// write, then what it had not parsed.
+    ///
+    /// To SEE THIS RED: answer the bytes that are not parsed, whether the message is
+    /// completed or not.
+    #[test]
+    fn a_pipe_goes_on_where_the_mux_was_in_the_request() {
+        let body = "0123456789abcdef";
+        let sized = format!("Content-Length: 16\r\n\r\n{body}");
+        let chunks = format!("10\r\n{body}\r\n3\r\nxyz\r\n0\r\n\r\n");
+        let chunked = format!("Transfer-Encoding: chunked\r\n\r\n{chunks}");
+        for rest in [sized, chunked] {
+            let request = format!("{HEAD}{rest}");
+            let sent = format!("{request}the new protocol").into_bytes();
+            let head = request.find("\r\n\r\n").expect("the end of the head") + 4;
+            // The first of these buffers is full with the request, or nearly.
+            for size in [request.len().next_multiple_of(8), 4096] {
+                let mut pool = Pool::with_capacity(1, 1, size);
+                for arrived in head..=sent.len().min(size) {
+                    let whole = request_under_way(&mut pool, &sent[..arrived], 0);
+                    let mut expected = Vec::new();
+                    for part in whole.as_io_slice() {
+                        expected.extend_from_slice(&part);
+                    }
+                    let parsed = expected.len();
+                    expected.extend_from_slice(whole.storage.unparsed_data());
+                    drop(whole);
+                    for left in 0..=parsed {
+                        let message = request_under_way(&mut pool, &sent[..arrived], left);
+                        let buffer = inherited_bytes(message).expect("it fits");
+                        assert_eq!(
+                            String::from_utf8_lossy(buffer.data()),
+                            String::from_utf8_lossy(&expected[left..]),
+                            "{arrived} bytes arrived and {left} left, in a buffer of {size}"
+                        );
+                        assert!(!buffer.empty() || buffer.available_space() > 0);
+                    }
+                    if rest.starts_with("Content-Length") {
+                        assert_eq!(expected, sent[..arrived], "premise");
+                    }
+                }
+            }
+        }
+    }
+
+    /// What is left of a request fills its buffer when the backend agrees to the upgrade.
+    /// The pipe waits for the room of the backend, and reads the rest behind it.
+    ///
+    /// To SEE THIS RED: as for the test above. The pipe then gets a buffer with neither
+    /// bytes nor room, and its two sides wake each other until the session closes.
+    #[test]
+    fn a_pipe_waits_for_room_behind_a_request_that_fills_its_buffer() {
+        let mut pool = Pool::with_capacity(2, 2, 4096);
+        let mut sent = format!("{HEAD}Content-Length: 10000\r\n\r\n").into_bytes();
+        let head = sent.len();
+        sent.extend((0..10_000).map(|i| b'a' + (i % 23) as u8));
+        let size = pool.checkout().expect("a buffer").capacity();
+
+        let request = request_under_way(&mut pool, &sent[..size], head);
+        assert!(request.storage.unparsed_data().is_empty(), "premise");
+        let address = "127.0.0.1:0".parse().expect("test address");
+        let mut pipe = Pipe::new(
+            pool.checkout().expect("backend buffer"),
+            None,
+            Some(transport::MemoryTransport::default()),
+            None,
+            None,
+            None,
+            None,
+            inherited_bytes(request).expect("it fits"),
+            Token(0),
+            transport::MemoryTransport {
+                arrived: sent[size..].to_vec(),
+                ..Default::default()
+            },
+            Rc::new(RefCell::new(TestListener { address })),
+            Protocol::HTTP,
+            Ulid::generate(),
+            Ulid::generate(),
+            None,
+            websocket_endpoint(),
+        );
+        pipe.set_back_token(Token(1));
+        pipe.restore_readiness_events(Ready::READABLE | Ready::WRITABLE, Ready::EMPTY);
+
+        let mut metrics = SessionMetrics::new(Some(Duration::ZERO));
+        while pipe.back_socket().expect("a backend").sent.len() < sent.len() - head {
+            let (session, proxy) = unused_handles();
+            let result = pipe.ready(session, proxy, &mut metrics);
+            assert_eq!(result, SessionResult::Continue);
+            pipe.back_socket_mut().expect("a backend").room += 1_000;
+            pipe.update_readiness(Token(1), Ready::WRITABLE);
+        }
+        assert_eq!(pipe.back_socket().expect("a backend").sent, sent[head..]);
     }
 
     /// A `101` waits for room at the client, and what the backend sent behind it fills

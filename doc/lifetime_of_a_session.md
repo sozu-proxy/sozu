@@ -918,7 +918,11 @@ an optional PROXY-protocol stage (expect, send or relay), then a `Pipe`
 (`crates/lib/src/protocol/pipe.rs`) that copies bytes both ways without parsing them.
 A WebSocket upgrade on an H1 connection ends in the same `Pipe`. `Pipe::from_mux`
 hands it the events that the mux was given and did not use, and the read that the
-mux put off because its buffer was full: the kernel gives none of them again.
+mux put off because its buffer was full: the kernel gives none of them again. It
+hands over the bytes too: for each side, what the mux had parsed and not written
+yet, then what it had not parsed. A backend may answer its `101` before it took the
+whole request, and the end of that request then leaves through the pipe, ahead of
+the new protocol.
 
 A TCP session has exactly one frontend deadline, a `TimeoutContainer` owned by
 `TcpSession` (`TcpSession::container_frontend_timeout`), and one wheel entry
