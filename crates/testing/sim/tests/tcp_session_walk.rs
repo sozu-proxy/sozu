@@ -20,6 +20,8 @@
 //! 6. **Accounts.** Buffers, tokens, connections, limits per address and gauges
 //!    follow the sessions after every step. A client that sent something where a
 //!    ClientHello is expected is counted once, as routed or as rejected.
+//! 7. **A soft stop** leaves to a session, whatever it waits for, the time that its
+//!    listener gives and no more.
 //!
 //! # What is wanted, though a peer may not like it
 //!
@@ -114,6 +116,8 @@ struct Service {
     hello: bool,
     outbound: Outbound,
     per_address: Option<u64>,
+    /// How long a soft stop leaves to its sessions.
+    drain: Option<Duration>,
     backends: Vec<Rc<RefCell<Backend>>>,
 }
 
@@ -431,6 +435,8 @@ enum Action {
     Wait,
     /// The worker is told to close a session.
     Kill,
+    /// The worker is told to stop once its sessions are done.
+    Stop,
     /// A backend becomes unreachable, or reachable again.
     Unplug,
 }
@@ -544,6 +550,8 @@ const REFUSED: &str = "a session closes on what a client sent first";
 const IDLE: &str = "a session closes because nothing moves";
 const UNANSWERED: &str = "a session closes because a backend does not answer";
 const LATE_HELLO: &str = "a session closes because a header or a ClientHello is late";
+const LATE_CALL: &str = "a session calls its first backend in a worker that stops";
+const EXPIRED: &str = "a session used up the time that a soft stop leaves it";
 const CUT: &str = "the last bytes for a peer are lost, because it still sends";
 
 impl Worker {
@@ -563,7 +571,7 @@ impl Worker {
 
     /// A client connects, and the worker opens its session.
     fn open(&mut self, cx: &mut Cx<'_, Self>) {
-        if self.live.len() == SESSIONS {
+        if self.live.len() == SESSIONS || self.event_loop.stops_since().is_some() {
             return;
         }
         let rng = cx.rng();
@@ -827,7 +835,9 @@ impl Worker {
                 before.dials,
                 self.attempts
             );
+            let is_stopping = self.event_loop.stops_since().is_some();
             sometimes!(before.dials > 0, RETRIED);
+            sometimes!(before.dials == 0 && is_stopping, LATE_CALL);
             if before.dials == 0
                 && let Some(limit) = service.per_address
             {
@@ -864,7 +874,15 @@ impl Worker {
         let peer = &world.peers[client];
         let because = match cause {
             Cause::Kill => "the worker was told to",
-            Cause::Stop(_) => unreachable!("nobody stops this worker"),
+            Cause::Stop(since) => {
+                let deadline = service.drain.map(|drain| since + drain);
+                assert!(
+                    deadline.is_none_or(|deadline| deadline <= self.now()),
+                    "a soft stop closes client {client} before its time"
+                );
+                sometimes!(deadline.is_some(), EXPIRED);
+                "the worker stops"
+            }
             Cause::Resume => unreachable!("a TCP session leaves no work for the next turn"),
             Cause::Timer(token) => {
                 let (deadline, because) = if token != session.token {
@@ -964,7 +982,7 @@ impl Worker {
         };
         // A client that said something is counted once, whatever the end. One that
         // only knocked, as a health check does, is not.
-        if service.hello && !matches!(cause, Cause::Kill) {
+        if service.hello && !matches!(cause, Cause::Kill | Cause::Stop(_)) {
             let front_is_late = matches!(cause, Cause::Timer(token) if token == session.token);
             let expected = usize::from(peer.sent > 0 || front_is_late);
             assert_eq!(
@@ -1068,9 +1086,11 @@ impl Worker {
         }
     }
 
-    /// The timers that are due were served.
+    /// The timers that are due were served, and a worker that stops let go of the sessions
+    /// whose time is up.
     fn check_missed_timeouts(&self) {
         let world = self.world.borrow();
+        let since = self.event_loop.stops_since();
         for (client, session) in &self.live {
             let service = &self.services[world.clients[client].service];
             let front = match service.hello && session.dials.is_empty() {
@@ -1083,6 +1103,8 @@ impl Worker {
                 (false, true) => session.served + self.back_timeout,
             };
             let deadline = front.min(back) + TICK;
+            let stop = since.map(|since| since + service.drain.unwrap_or_default());
+            let deadline = stop.map_or(deadline, |stop| deadline.min(stop));
             assert!(
                 self.now() < deadline,
                 "client {client} is still there at {:?}, and had until {deadline:?}",
@@ -1140,12 +1162,14 @@ impl fmt::Debug for Service {
             .collect();
         write!(
             f,
-            "{} at {}: takes {before}then bytes, sends {:?} first to {} backends, {:?} per address",
+            "{} at {}: takes {before}then bytes, sends {:?} first to {} backends, {:?} per \
+             address, drains for {:?}",
             self.cluster,
             self.address,
             self.outbound,
             self.backends.len(),
-            self.per_address
+            self.per_address,
+            self.drain
         )
     }
 }
@@ -1261,6 +1285,8 @@ impl Model for Worker {
             };
             let cluster = format!("cluster-{index}");
             let per_address = rng.chance(1, 3).then(|| 1 + rng.below(2));
+            let drain = Duration::from_secs(1 + rng.below(8));
+            let drain = rng.chance(3, 4).then_some(drain);
             let config = TcpListenerConfig {
                 address: address.into(),
                 expect_proxy: header,
@@ -1268,6 +1294,7 @@ impl Model for Worker {
                 back_timeout: seconds(back_timeout),
                 connect_timeout: seconds(connect_timeout),
                 sni_preread_timeout: Some(seconds(hello_timeout)),
+                drain_timeout_seconds: drain.map(seconds),
                 ..Default::default()
             };
             let listener = sessions
@@ -1307,6 +1334,7 @@ impl Model for Worker {
                 hello,
                 outbound,
                 per_address,
+                drain,
             });
         }
 
@@ -1384,6 +1412,7 @@ impl Model for Worker {
             Action::Reset,
             Action::Unplug,
             Action::Kill,
+            Action::Stop,
             Action::Turn,
             Action::Wait,
             Action::Rest,
@@ -1394,7 +1423,9 @@ impl Model for Worker {
         match (action, phase) {
             (Action::Connect, Stage::Chaos) => 8,
             (Action::Reset | Action::Kill | Action::Unplug, Stage::Chaos) => 2,
+            (Action::Stop, Stage::Chaos) => 1,
             (Action::Connect | Action::Reset | Action::Kill | Action::Unplug, _) => 0,
+            (Action::Stop, _) => 0,
             (Action::Answer, _) => 12,
             (Action::Send, _) => 25,
             (Action::Receive, _) => 15,
@@ -1435,6 +1466,10 @@ impl Model for Worker {
                     drop(session);
                     self.bury();
                 }
+            }
+            Action::Stop => {
+                self.event_loop.stop();
+                self.turn(cx);
             }
             Action::Turn => {
                 self.turn(cx);
@@ -1541,6 +1576,8 @@ impl Model for Worker {
             IDLE,
             UNANSWERED,
             LATE_HELLO,
+            LATE_CALL,
+            EXPIRED,
             CUT,
             event_loop::DROPPED,
         ]

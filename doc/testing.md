@@ -584,8 +584,9 @@ something that only a peer can do?
 `websocket_pipe_walk.rs` asks the same behind TLS. `TlsClient`
 (`crates/testing/sim/src/tls.rs`) is the client of such a connection. It counts the
 bytes of each record, since the proxy can read none before the whole record is there.
-It also stops the worker softly in the middle of an upgrade, or of a tunnel
-(`EventLoop::stop`).
+
+Both also tell the worker to stop (`EventLoop::stop`) in the middle of a header, a
+connect, an upgrade or a tunnel.
 
 ### Worked example: the UDP simulation
 
