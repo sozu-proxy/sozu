@@ -5513,7 +5513,13 @@ impl<
             // GOAWAY, and the lingering passes keep the connection's clock
             // fresh so it can elapse. A drain the client's own GOAWAY started
             // never armed it, so such a linger runs to its own deadline.
-            return false;
+            //
+            // An HTTP/1.1 client whose request came whole has nothing more to
+            // send but requests that nobody will serve. Those that came are
+            // read by now, and a drain waits for no other.
+            let mut streams = self.context.streams.iter();
+            return matches!(self.frontend, Connection::H1(_))
+                && streams.all(|stream| stream.front.is_terminated());
         }
         // The write pass keeps a stream whose response is complete until the
         // client ends its request. A drain does not wait for that.
@@ -10140,6 +10146,65 @@ mod tests {
                 && received.ends_with("\r\n\r\nno"),
             "the client must have its response whole: {received:?}"
         );
+    }
+
+    /// A client that sends its requests one behind the other has the response
+    /// to the first one whole, even when the connection closes behind it, here
+    /// for a drain. What the client sent after the request that it answers is
+    /// dropped, and it must be read for that: unread, it makes the kernel reset
+    /// the connection, and the end of a large response is lost with it (RFC 9112
+    /// §9.6). Once it is read, the drain waits for nothing more.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::handle_write`
+    /// (`crates/lib/src/protocol/mux/h1.rs`), let `pipelining` be `false`: the
+    /// pass that writes the response closes the session. Or leave each session
+    /// that lingers to its deadline in `Mux::shutting_down_inner`: the drain
+    /// waits for `request_timeout`.
+    #[test]
+    fn a_close_lingers_when_another_request_waits_behind_the_answered_one() {
+        use std::io::Read;
+
+        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        // The next request is read with the first one, or still in the socket.
+        for (first, second) in [(REQUEST.repeat(2), &b""[..]), (REQUEST.to_vec(), REQUEST)] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, mut client) = h1_mux_with_idle_stream(&pool, Duration::from_secs(60));
+            let Connection::H1(h1) = &mut mux.frontend else {
+                unreachable!("the helper builds an H1 frontend")
+            };
+            h1.stream = Some(0);
+            let slots = read_h2_requests(&mut mux, &mut client, &first, 1);
+            let backend = Token(1);
+            let mut back_peer = link_to_new_h1_backend(&mut mux, slots[0], backend);
+            mux.update_readiness(Token(0), Ready::WRITABLE);
+            serve(&mut mux);
+            assert!(!mux.shutting_down(), "the response is still owed");
+            if !second.is_empty() {
+                deliver(&mut mux, Token(0), &mut client, second);
+            }
+
+            deliver(&mut mux, backend, &mut back_peer, ANSWER);
+            serve(&mut mux);
+            assert!(
+                matches!(&mux.frontend, Connection::H1(h1) if h1.is_lingering()),
+                "the client may still be sending: {:?}",
+                mux.frontend
+            );
+            assert!(mux.shutting_down(), "nobody will serve another request");
+            drop(mux);
+            let mut received = Vec::new();
+            client
+                .set_nonblocking(false)
+                .and_then(|()| client.set_read_timeout(Some(Duration::from_secs(5))))
+                .and_then(|()| client.read_to_end(&mut received))
+                .expect("the client must read its response to the end, not a reset");
+            let received = String::from_utf8_lossy(&received);
+            assert!(
+                received.starts_with("HTTP/1.1 200 ") && received.ends_with("\r\n\r\nok"),
+                "the client must have its response whole: {received:?}"
+            );
+        }
     }
 
     /// `request_timeout` of the frontends of the next three tests.

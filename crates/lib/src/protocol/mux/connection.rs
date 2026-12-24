@@ -548,8 +548,8 @@ impl<Front: transport::Transport> Connection<Front> {
 
     /// True while a frontend drains what its client still sends before it
     /// closes: an H1 connection after a response that completed before its
-    /// request, an H2 connection after its final GOAWAY. See
-    /// [`super::shared::Linger`].
+    /// request or ahead of another one, an H2 connection after its final GOAWAY.
+    /// See [`super::shared::Linger`].
     pub(super) fn is_lingering(&self) -> bool {
         match self {
             Connection::H1(c) => c.core.is_lingering(),

@@ -497,6 +497,12 @@
 
 - The connection of a client that has ended its side closes behind the last answer it waits for. When that answer was the 504 of a backend that says nothing, or when an HTTP/2 client had been slow to take the end of it, Sōzu kept the connection and its buffers until `front_timeout`, 60 s by default.
 
+<!-- changelog-slot:request-behind-the-last-one -->
+
+### Fixed
+
+- An HTTP/1.1 client that sends one request more behind one that ends its connection, with `Connection: close` for example, gets the whole response to the latter. Sōzu closed the connection on the bytes of the request that it would not serve. The system then answers with a reset, which destroys what the client has not received yet: a large response could lose its end. Sōzu now closes its side only, and reads what is left for `request_timeout` at most.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added

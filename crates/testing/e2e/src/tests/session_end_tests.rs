@@ -1,7 +1,14 @@
-//! How an HTTP session ends when its client has said its last word: a client
-//! that half-closed waits for one answer more.
+//! How an HTTP session ends when its client has said its last word, or one
+//! word too many: a client that half-closed waits for one answer more, and a
+//! client that pipelined a request behind the last one still reads the
+//! response to that one.
 
-use std::{io::Write, net::Shutdown, time::Instant};
+use std::{
+    io::{Read, Write},
+    net::{Shutdown, TcpStream},
+    thread,
+    time::{Duration, Instant},
+};
 
 use sozu_command_lib::proto::command::{Cluster, UpdateHttpsListenerConfig, request::RequestType};
 
@@ -11,7 +18,7 @@ use super::{
         H2Frame, h2_handshake, parse_h2_frames, raw_h2_connection, setup_h2_listener_only,
         stream_status_matches,
     },
-    interim_response_tests::{BUDGET, GET, finish, request},
+    interim_response_tests::{BUDGET, GET, accept, finish, receive, request, setup_http},
     tests::create_local_address,
 };
 use crate::{
@@ -87,6 +94,86 @@ fn test_a_504_ends_the_connection_of_a_half_closed_client() {
             2,
             "H2->H2: a client that half-closed, and a backend that never answers",
             try_a_504_ends_the_connection_of_a_half_closed_client
+        ),
+        State::Success
+    );
+}
+
+/// The client asks for a connection that closes, and sends one request more.
+/// That request gets no answer, but the response to the last one comes whole:
+/// a close with unread bytes in the socket is a reset, which destroys what the
+/// client has not received yet (RFC 9112 §9.6).
+///
+/// TO SEE THIS RED: in `ConnectionH1::handle_write`
+/// (`crates/lib/src/protocol/mux/h1.rs`), drop `pipelining`.
+fn try_a_request_behind_the_last_one_does_not_cut_its_response() -> State {
+    /// More than the sockets hold: a part is in the send buffer of Sōzu when
+    /// it closes.
+    const BODY: usize = 1024 * 1024;
+
+    let (worker, mut backend, front) = setup_http("PIPELINED-BEHIND-LAST");
+    let mut client = TcpStream::connect(front).expect("connect to sozu");
+    client.set_read_timeout(Some(BUDGET)).unwrap();
+    let last = "GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    client.write_all(last.as_bytes()).unwrap();
+    let asked = accept(&mut backend, 0) && receive(&mut backend, 0, "/last", BUDGET);
+    let behind = "GET /behind HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    client.write_all(behind.as_bytes()).unwrap();
+
+    let mut upstream = backend
+        .clients
+        .remove(&0)
+        .expect("the backend holds the connection of the request");
+    let responder = thread::spawn(move || {
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {BODY}\r\n\r\n");
+        upstream.set_write_timeout(Some(BUDGET))?;
+        upstream.write_all(head.as_bytes())?;
+        upstream.write_all(&vec![b'x'; BODY])
+    });
+    // A client that reads late, and slower than Sōzu writes.
+    thread::sleep(Duration::from_millis(300));
+    let mut received = Vec::new();
+    let mut buffer = [0; 16 * 1024];
+    let end = loop {
+        match client.read(&mut buffer) {
+            Ok(0) => break Ok(()),
+            Ok(size) => received.extend_from_slice(&buffer[..size]),
+            Err(error) => break Err(error),
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    let served = responder.join().expect("the backend must not panic");
+    let head_end = received
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map_or(received.len(), |at| at + 4);
+    let body = &received[head_end..];
+    println!("served: {served:?}, {} octets, end: {end:?}", body.len());
+    finish(
+        worker,
+        "a request behind the last one",
+        &[
+            ("the backend got the last request", asked),
+            (
+                "the client got its head",
+                received.starts_with(b"HTTP/1.1 200"),
+            ),
+            (
+                "the client got the whole body",
+                body.len() == BODY && body.iter().all(|&byte| byte == b'x'),
+            ),
+            ("the connection ends without a reset", end.is_ok()),
+        ],
+    )
+}
+
+#[test]
+fn test_a_request_behind_the_last_one_does_not_cut_its_response() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H1->H1: a request pipelined behind the last one of its connection",
+            try_a_request_behind_the_last_one_does_not_cut_its_response
         ),
         State::Success
     );

@@ -1780,11 +1780,16 @@ impl ConnectionH1 {
                         let request_started =
                             !matches!(stream.front.parsing_phase, kawa::ParsingPhase::StatusLine)
                                 || !stream.front.storage.is_empty();
-                        if !request_complete && request_started {
-                            // The client may still be sending the request:
-                            // drain it once the response is flushed, so the
-                            // close does not reset the response away (RFC
-                            // 9112 §9.6).
+                        // The client sends requests one behind the other, and
+                        // this close drops the ones that follow. READABLE is
+                        // not asked for while a whole request is in flight, but
+                        // its event stays.
+                        let pipelining = !stream.front.storage.unparsed_data().is_empty()
+                            || self.readiness.event.is_readable();
+                        if (!request_complete && request_started) || pipelining {
+                            // The client may still be sending: drain it once
+                            // the response is flushed, so the close does not
+                            // reset the response away (RFC 9112 §9.6).
                             self.linger = Linger::Pending {
                                 deadline: now + self.request_timeout,
                             };

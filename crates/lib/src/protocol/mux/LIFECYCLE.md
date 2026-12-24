@@ -2817,6 +2817,12 @@ terminated but started — part of the head or of the body arrived — it sets
 a backend `Connection: close` response mid-upload, and the answers sozu
 generates itself to a partly received request (400, 401, 413, 503, 504, or a
 408 after part of a head): each lingers, bounded by `request_timeout`. A
+whole request with another one behind it lingers too, whether the bytes of the
+next one are read already or wait in the socket: a client is not read while its
+request is in flight, but the READABLE event stays. Closed on those bytes, a
+client that pipelined behind a `Connection: close` lost the end of a large
+response. The next request may also come after the close, and then the reset
+still cuts what the client has not read. A
 request of which no byte arrived (the 408 `client_timeout` to a silent client,
 whose `stream.front` is still at `StatusLine` with empty storage) has nothing
 in flight to drain and closes at once, as before. The branch ends the linked
@@ -2844,8 +2850,11 @@ that EOF rather than close at once — on a socket error, after `LINGER_MAX_BYTE
 deadline: the listener's `request_timeout` from the response's completion,
 which `Mux::timeout_inner` enforces before any per-stream timeout handling.
 Nothing is allocated for the drain, and `Mux::shutting_down_inner` leaves a
-lingering session to its own deadline. Past either bound the close may still
-reset; the bounds cap what one client can make sozu read after its response.
+session that waits for the rest of a request to its own deadline. Behind a
+request that came whole it closes once what came is read: nobody will serve
+another one, and a worker would stop up to `request_timeout` later for it. Past
+either bound the close may still reset; the bounds cap what one client can make
+sozu read after its response.
 The close sets `stream.context.closing`, as every close this branch takes does:
 a TLS close is deferred until `close_notify` is flushed and `writable` runs
 again, and that pass then takes the `closing-context` exit instead of
@@ -2862,8 +2871,10 @@ begins (§7.7). Each close for an
 incomplete request increments `http.close.request_incomplete`. Pinned by the
 e2e `test_h1_early_response_mid_content_length_upload`,
 `test_h1_early_response_mid_chunked_upload`,
-`test_h1_early_response_survives_the_rest_of_the_upload` and
-`test_h1_early_response_survives_the_rest_of_the_upload_during_a_soft_stop`, and the unit
+`test_h1_early_response_survives_the_rest_of_the_upload`,
+`test_h1_early_response_survives_the_rest_of_the_upload_during_a_soft_stop` and
+`test_a_request_behind_the_last_one_does_not_cut_its_response`, and the units
+`a_close_lingers_when_another_request_waits_behind_the_answered_one` (`mod.rs`),
 `a_backend_that_answered_before_the_whole_request_is_not_pooled`,
 `a_deferred_tls_close_completes_the_response_once`,
 `a_drained_response_is_completed_once`,
