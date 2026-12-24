@@ -421,6 +421,9 @@ pub(crate) struct MemoryTransport {
     /// What went wrong. The next call is told, and it is forgotten, as in the
     /// kernel. A read takes what arrived first.
     pub(crate) error: std::cell::Cell<Option<ErrorKind>>,
+    /// Whether the peer reset the connection: once a call was told the error, a
+    /// write finds a broken pipe.
+    pub(crate) reset: bool,
     pub(crate) peer: Option<SocketAddr>,
     pub(crate) local: Option<SocketAddr>,
 }
@@ -439,6 +442,9 @@ impl Write for MemoryTransport {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if let Some(error) = self.error.take() {
             return Err(error.into());
+        }
+        if self.reset {
+            return Err(ErrorKind::BrokenPipe.into());
         }
         if self.room == 0 && !buf.is_empty() {
             return Err(ErrorKind::WouldBlock.into());

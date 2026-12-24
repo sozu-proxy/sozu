@@ -24,10 +24,15 @@ use crate::metrics::names;
 // two traits share would be ambiguous on a concrete socket.
 use crate::transport;
 use crate::{
-    L7Proxy, ListenerHandler, Protocol, Readiness, SessionMetrics, SessionResult, StateResult,
+    L7ListenerHandler, L7Proxy, ListenerHandler, Protocol, Readiness, SessionMetrics,
+    SessionResult, StateResult,
     backends::Backend,
     pool::Checkout,
-    protocol::{SessionState, http::parser::Method, mux::drain_tls_close_notify},
+    protocol::{
+        SessionState,
+        http::parser::Method,
+        mux::{self, Mux, drain_tls_close_notify},
+    },
     socket::{SocketHandler, SocketResult, TransportProtocol},
     sozu_command::ready::Ready,
     timer::TimeoutContainer,
@@ -88,6 +93,40 @@ pub enum WebSocketContext {
         reason: Option<String>,
     },
     Tcp,
+}
+
+/// The events that a [`Pipe`] inherits with a connection of the mux.
+///
+/// The mux takes READABLE away from a connection whose buffer is full
+/// (`ConnectionH1::poll_read_target`, `crates/lib/src/protocol/mux/h1.rs`). The bytes
+/// that wait in the kernel were announced already, and nothing announces them again:
+/// only the event can make the pipe read them, once it has room.
+fn inherited_events(connection: &mux::ConnectionH1) -> Ready {
+    match connection.parked_on_buffer_pressure {
+        true => connection.readiness.event | Ready::READABLE,
+        false => connection.readiness.event,
+    }
+}
+
+/// Why an HTTP/1.1 session that switches protocols got no [`Pipe`]. The session closes.
+///
+/// [`Self::NotLinked`] comes with a client that is slow to read its `101`. When a
+/// timeout elapses meanwhile, or the backend leaves, the mux lets the backend go and
+/// still hands the rest of the `101` over. No peer can cause another one.
+#[derive(Debug, thiserror::Error)]
+pub enum UpgradeError {
+    #[error("upgrade_mux: no stream attached to the mux session, closing")]
+    NoStream,
+    #[error("only h1<->h1 connections can upgrade to websocket")]
+    NotHttp1,
+    #[error("upgrading stream should be linked to a backend")]
+    NotLinked,
+    #[error("upgrade_mux: backend for token {0:?} is missing (already disconnected?), closing")]
+    BackendMissing(Token),
+    #[error("the backend disconnected just after upgrade, abort")]
+    BackendGone,
+    #[error("upgrade_mux: backend {0:?} names a slot this session never minted, closing")]
+    UnknownBackend(String),
 }
 
 /// `Front` and `Back` are the two connections, see [`transport::Transport`].
@@ -257,6 +296,136 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         session
     }
 
+    /// Take over the two connections of an HTTP/1.1 session whose backend agreed to
+    /// switch protocols (`MuxResult::Upgrade`): their streams, their buffers, their
+    /// timeouts and the events that they still owe.
+    ///
+    /// `ws` and `wss` both start here, `protocol` says which. The mux is consumed
+    /// without `Mux::close`, so what `Mux::close` gives back is given back here, or
+    /// moves into the pipe, whose [`SessionState::close`] gives it back. The gauges of
+    /// the protocols stay with the caller.
+    pub fn from_mux<Dialed>(
+        mut mux: Mux<Front, L, Dialed>,
+        protocol: Protocol,
+        proxy: &Rc<RefCell<dyn L7Proxy<Dialed>>>,
+    ) -> Result<Self, UpgradeError>
+    where
+        Front: std::fmt::Debug,
+        L: L7ListenerHandler,
+        Dialed: transport::Transport + std::fmt::Debug + Into<Back>,
+    {
+        // Each backend connection that the mux still holds would drop with its
+        // `active_connections` reservation and its three backend gauges held.
+        // Release them now, while the mux is whole and before any error below, each
+        // of which ends the session. The connection of the upgrading stream is the
+        // one exception: it moves into the pipe, whose `close` releases it. An error
+        // below drops it unreleased, as no pipe takes it.
+        let kept = match mux.context.streams.last().map(|stream| &stream.state) {
+            Some(mux::StreamState::Linked(back_token)) => Some(*back_token),
+            _ => None,
+        };
+        mux.release_backend_connections_except(kept, proxy);
+
+        let stream = mux.context.streams.pop().ok_or(UpgradeError::NoStream)?;
+        // http.active_requests was already decremented by generate_access_log()
+        // in h1.rs before MuxResult::Upgrade was returned to the session.
+
+        // The cores own no wheel handle, the `Mux` adapter does. The pipe inherits
+        // the live entries of both connections.
+        let mut frontend_timeout = mux.timeouts.frontend;
+        let (frontend_events, frontend) = match mux.frontend {
+            mux::Connection::H1(mux::H1Shell { core, socket, .. }) => {
+                (inherited_events(&core), socket)
+            }
+            mux::Connection::H2(_) => return Err(UpgradeError::NotHttp1),
+        };
+
+        let mux::StreamState::Linked(back_token) = stream.state else {
+            return Err(UpgradeError::NotLinked);
+        };
+        let backend = mux
+            .router
+            .backends
+            .remove(&back_token)
+            .ok_or(UpgradeError::BackendMissing(back_token))?;
+        let mut backend_timeout = mux
+            .timeouts
+            .backends
+            .remove(&back_token)
+            .unwrap_or_else(|| TimeoutContainer::new_empty(mux.router.configured_backend_timeout));
+        let mux::Connection::H1(mux::H1Shell {
+            core: backend,
+            socket: backend_socket,
+            ..
+        }) = backend
+        else {
+            return Err(UpgradeError::NotHttp1);
+        };
+        let backend_events = inherited_events(&backend);
+        let mux::Position::Client(cluster_id, backend_id, mux::BackendStatus::Connected) =
+            backend.position
+        else {
+            return Err(UpgradeError::BackendGone);
+        };
+
+        // The mux core carries an opaque `BackendId` (#1340, Q12) and the pipe owns
+        // the registry handle, so resolve it here, on the embedder's side of that
+        // perimeter, through the one accessor there is.
+        let backend = mux
+            .backend_registry
+            .handle(&backend_id)
+            .cloned()
+            .ok_or_else(|| UpgradeError::UnknownBackend(backend_id.backend_id.to_string()))?;
+
+        frontend_timeout.reset();
+        backend_timeout.reset();
+
+        let websocket_context = stream.context.websocket_context();
+        let mut pipe = Pipe::new(
+            stream.back.storage.buffer,
+            Some(backend_id.backend_id.to_string()),
+            Some(backend_socket.into()),
+            Some(backend),
+            Some(backend_timeout),
+            Some(frontend_timeout),
+            Some(cluster_id),
+            stream.front.storage.buffer,
+            mux.frontend_token,
+            frontend,
+            mux.context.listener,
+            protocol,
+            stream.context.session_id,
+            stream.context.id,
+            stream.context.session_address,
+            websocket_context,
+        );
+        pipe.set_cluster_metrics_incarnation(backend_id.metric_incarnation());
+        pipe.restore_readiness_events(frontend_events, backend_events);
+        pipe.set_back_token(back_token);
+        // What the handshake settled, for the access log of the tunnel: the four are
+        // `None` in the clear.
+        pipe.set_tls_metadata(
+            stream.context.tls_version,
+            stream.context.tls_cipher,
+            stream.context.tls_server_name,
+            stream.context.tls_alpn,
+        );
+
+        // A lost event would park the tunnel without a wake-up. One more can be there:
+        // the pipe arms the write of the bytes that it inherits.
+        debug_assert!(
+            pipe.frontend_readiness.event.contains(frontend_events)
+                && pipe.backend_readiness.event.contains(backend_events),
+            "a pipe must inherit every event of the mux"
+        );
+        debug_assert_eq!(
+            pipe.back_token(),
+            vec![back_token],
+            "a pipe must carry the token of the backend that the stream was linked to"
+        );
+        Ok(pipe)
+    }
+
     fn arm_inherited_buffer_writes(&mut self) {
         if self.backend_buffer.available_data() > 0 {
             self.frontend_readiness.arm_writable();
@@ -266,9 +435,19 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         }
     }
 
+    /// Go on with the events that the state before was given and did not use: nobody
+    /// gives them again.
     pub fn restore_readiness_events(&mut self, frontend_event: Ready, backend_event: Ready) {
         self.frontend_readiness.event = frontend_event;
         self.backend_readiness.event = backend_event;
+        // A new pipe waits for the room of its client, and `writable` ends that wait
+        // when there is nothing to send. It takes a WRITABLE event, and the mux may have
+        // spent the last one on the records of a `101`. The kernel gives another only to
+        // who was refused a write, and `ready` leaves a backend that hung up alone until
+        // then.
+        if self.backend_buffer.available_data() == 0 && !self.frontend.socket_wants_write() {
+            self.frontend_readiness.interest.remove(Ready::WRITABLE);
+        }
         self.arm_inherited_buffer_writes();
     }
 
@@ -282,9 +461,9 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
     /// Stamp connection-scoped TLS metadata onto the pipe for access-log
     /// emission. Two caller classes exist:
     ///
-    /// - the HTTPS→WSS upgrade path (`https.rs::upgrade_mux`), which stamps
-    ///   all four fields captured at handshake time from the prior mux
-    ///   `HttpContext` (version/cipher/SNI/ALPN);
+    /// - [`Self::from_mux`], which stamps all four fields captured at handshake
+    ///   time from the prior mux `HttpContext` (version/cipher/SNI/ALPN), all
+    ///   `None` for a `ws` session;
     /// - the TCP SNI-preread upgrade paths (`tcp.rs::upgrade_send` and
     ///   `tcp.rs::build_pipe_from_preread`), which stamp the routed SNI and
     ///   the offered-ALPN label with `version`/`cipher` deliberately `None`:
@@ -292,9 +471,8 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
     ///   ClientHello in passthrough — so it never learns the negotiated
     ///   parameters.
     ///
-    /// Plain (non-SNI-routed) TCP, plain WS, and proxy-protocol paths never
-    /// call this, so their access logs continue to emit `None` for all TLS
-    /// fields.
+    /// Plain (non-SNI-routed) TCP and proxy-protocol paths never call this, so
+    /// their access logs continue to emit `None` for all TLS fields.
     pub fn set_tls_metadata(
         &mut self,
         version: Option<&'static str>,
@@ -793,6 +971,23 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         SessionResult::Continue
     }
 
+    /// Shared tail of `backend_writable` and `splice_backend_writable`: the backend
+    /// takes no more bytes, because it closed its connection or reset it. Nobody can
+    /// take the rest of the request, so the session closes once the client has what
+    /// the backend sent before that.
+    ///
+    /// A server that refuses an upload answers and closes without reading the rest of
+    /// it, so its kernel sends a RST. The answer came first and the kernel of Sōzu
+    /// still holds it: a RST does not take back what a socket already received.
+    fn close_backend_write_side(&mut self, metrics: &mut SessionMetrics) -> SessionResult {
+        self.frontend_readiness.interest.remove(Ready::READABLE);
+        self.backend_readiness.interest.remove(Ready::WRITABLE);
+        // The event that announces the answer may be behind this one in the same
+        // `epoll_wait` result, and `backend_hup` closes at once without it.
+        self.backend_readiness.event.insert(Ready::READABLE);
+        self.backend_hup(metrics)
+    }
+
     // Read content from the session
     pub fn readable(&mut self, metrics: &mut SessionMetrics) -> SessionResult {
         // Inherited preread bytes (e.g. SNI ClientHello replay) sit in
@@ -1176,11 +1371,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
                 self.log_request_error(metrics, "back socket write error");
                 return SessionResult::Close;
             }
-            SocketResult::Closed => {
-                self.reset_readiness_for_close();
-                self.log_request_success(metrics);
-                return SessionResult::Close;
-            }
+            SocketResult::Closed => return self.close_backend_write_side(metrics),
             SocketResult::WouldBlock => {
                 self.backend_readiness.event.remove(Ready::WRITABLE);
             }
@@ -1631,15 +1822,9 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         );
 
         match socket_res {
-            SocketResult::Error => {
-                self.reset_readiness_for_close();
-                self.log_request_error(metrics, "splice back socket write error");
-                return SessionResult::Close;
-            }
-            SocketResult::Closed => {
-                self.reset_readiness_for_close();
-                self.log_request_success(metrics);
-                return SessionResult::Close;
+            // `splice_out` does not tell a peer that is gone from another error.
+            SocketResult::Error | SocketResult::Closed => {
+                return self.close_backend_write_side(metrics);
             }
             SocketResult::WouldBlock => {
                 self.backend_readiness.event.remove(Ready::WRITABLE);
@@ -1961,17 +2146,18 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         self.container_backend_timeout.as_mut().map(|t| t.cancel());
     }
 
-    fn close(&mut self, _proxy: Rc<RefCell<dyn L7Proxy>>, _metrics: &mut SessionMetrics) {
-        // Only a WebSocket pipe holds a `Backend` (`HttpSession::upgrade_mux`
-        // in `crates/lib/src/http.rs`, `HttpsSession::upgrade_mux` in
-        // `crates/lib/src/https.rs`); the TCP proxy passes `None` and releases its
-        // own connection. The upgrade moved the backend connection out of the
-        // mux's `router.backends`, where `Mux::close` would have released it,
-        // so this is the only place left to give back what the mux took for
-        // it: the `active_connections` reservation selection made, and the
-        // three gauges `Mux::attach_dialed` raised at dial. `take` lets a
-        // second close release nothing.
+    fn close(&mut self, proxy: Rc<RefCell<dyn L7Proxy>>, _metrics: &mut SessionMetrics) {
+        // Only a WebSocket pipe holds a `Backend` (`Pipe::from_mux`); the TCP proxy
+        // passes `None` and releases its own connection. The upgrade moved the
+        // backend connection out of the mux's `router.backends`, where `Mux::close`
+        // would have released it, so this is the only place left to give back what
+        // the mux took for it: its entry of the slab, the `active_connections`
+        // reservation selection made, and the three gauges `Mux::attach_dialed` raised
+        // at dial. `take` lets a second close release nothing.
         if let Some(backend) = self.backend.take() {
+            if let Some(token) = self.backend_token {
+                proxy.borrow().remove_session(token);
+            }
             {
                 let mut backend = backend.borrow_mut();
                 backend.active_requests = backend.active_requests.saturating_sub(1);
@@ -2278,6 +2464,67 @@ mod tests {
             pipe.readable(&mut metrics),
         ];
         assert!(ends.contains(&SessionResult::Close), "{ends:?}");
+    }
+
+    /// A `101` waits for room at the client, and what the backend sent behind it fills
+    /// the buffer: the mux puts the next read off and drops its event. Once the client
+    /// has the `101`, the pipe reads the rest, though the backend sends no more and the
+    /// kernel says nothing.
+    ///
+    /// To SEE THIS RED: answer `connection.readiness.event` alone from
+    /// `inherited_events`.
+    #[test]
+    fn a_pipe_makes_the_read_that_a_full_buffer_put_off() {
+        let mut metrics = SessionMetrics::new(Some(Duration::ZERO));
+        for (parked, handed) in [(true, "the rest"), (false, "")] {
+            let connection = mux::Connection::new_h1_server(
+                Ulid::generate(),
+                transport::MemoryTransport::default(),
+                Duration::ZERO,
+            );
+            let mux::Connection::H1(mut backend) = connection else {
+                unreachable!("new_h1_server builds an H1 connection")
+            };
+            backend.core.parked_on_buffer_pressure = parked;
+            backend.socket.arrived = b"the rest".to_vec();
+            let client = transport::MemoryTransport {
+                room: 100,
+                ..Default::default()
+            };
+
+            let mut pool = Pool::with_capacity(2, 2, 4096);
+            let events = inherited_events(&backend.core);
+            let mut pipe = pipe_between(&mut pool, Protocol::HTTP, client, backend.socket);
+            pipe.restore_readiness_events(Ready::WRITABLE, events);
+            let (session, proxy) = unused_handles();
+            let result = pipe.ready(session, proxy, &mut metrics);
+            assert_eq!(result, SessionResult::Continue);
+            assert_eq!(String::from_utf8_lossy(&pipe.frontend.sent), handed);
+        }
+    }
+
+    /// The client has its `101`, whose last record took the only WRITABLE event with it,
+    /// and nothing else is there for it. The backend leaves without a word: the session
+    /// closes at once, and does not wait for a room that nobody will announce.
+    ///
+    /// To SEE THIS RED: keep the interest in `restore_readiness_events`.
+    #[test]
+    fn a_pipe_with_nothing_for_its_client_closes_when_its_backend_leaves() {
+        let mut metrics = SessionMetrics::new(Some(Duration::ZERO));
+        let mut pool = Pool::with_capacity(2, 2, 4096);
+        let client = transport::MemoryTransport::default();
+        let backend = transport::MemoryTransport::default();
+        let mut pipe = pipe_between(&mut pool, Protocol::HTTPS, client, backend);
+        pipe.restore_readiness_events(Ready::EMPTY, Ready::WRITABLE);
+        let (session, proxy) = unused_handles();
+        let result = pipe.ready(session, proxy, &mut metrics);
+        assert_eq!(result, SessionResult::Continue);
+
+        pipe.back_socket_mut().expect("a backend").ended = true;
+        pipe.update_readiness(Token(1), Ready::READABLE | Ready::HUP);
+        let (session, proxy) = unused_handles();
+        let result = pipe.ready(session, proxy, &mut metrics);
+        assert_eq!(result, SessionResult::Close);
     }
 
     #[test]
@@ -3797,21 +4044,35 @@ mod tests {
         frontend_socket: StdTcpStream,
         backend_socket: StdTcpStream,
     ) -> Pipe<TcpStream, TestListener> {
+        pipe_between(
+            pool,
+            Protocol::HTTP,
+            TcpStream::from_std(frontend_socket),
+            TcpStream::from_std(backend_socket),
+        )
+    }
+
+    fn pipe_between<Front: transport::Transport, Back: transport::Transport>(
+        pool: &mut Pool,
+        protocol: Protocol,
+        frontend: Front,
+        backend: Back,
+    ) -> Pipe<Front, TestListener, Back> {
         let address = "127.0.0.1:0".parse().expect("test address");
         let listener = Rc::new(RefCell::new(TestListener { address }));
         let mut pipe = Pipe::new(
             pool.checkout().expect("backend buffer"),
             None,
-            Some(TcpStream::from_std(backend_socket)),
+            Some(backend),
             None,
             None,
             None,
             None,
             pool.checkout().expect("frontend buffer"),
             Token(0),
-            TcpStream::from_std(frontend_socket),
+            frontend,
             listener,
-            Protocol::HTTP,
+            protocol,
             Ulid::generate(),
             Ulid::generate(),
             None,
@@ -3819,6 +4080,145 @@ mod tests {
         );
         pipe.set_back_token(Token(1));
         pipe
+    }
+
+    /// A backend refuses an upload: it answers, and closes without reading the rest,
+    /// so its kernel sends a RST behind the answer. The client gets the answer, as it
+    /// would from the backend itself, although the write that finds the backend gone
+    /// comes before the read that finds the answer. The session then closes, and that
+    /// is no error.
+    ///
+    /// To SEE THIS RED: return `Close` from the `SocketResult::Closed` arm of
+    /// `backend_writable`, or from that of `splice_backend_writable` in a build with
+    /// `splice`. The client then receives nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_answer_of_a_backend_that_refuses_an_upload_reaches_the_client() {
+        use std::{io::Read, os::fd::AsRawFd};
+
+        use crate::socket::tests::proxy_count;
+
+        const ANSWER: &[u8] = b"no more of this, please";
+
+        // `epoll_wait` gives the event of the backend with the one of the client, or on
+        // the next turn.
+        let gone = Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR;
+        for event in [gone, Ready::EMPTY] {
+            // `Protocol::TCP` takes the `splice` path in a build that has it.
+            for protocol in [Protocol::HTTP, Protocol::TCP] {
+                let (mut client, frontend_socket) = connected_pair();
+                let (mut backend, backend_socket) = connected_pair();
+                let backend_fd = backend_socket.as_raw_fd();
+                let mut pool = Pool::with_capacity(2, 2, 4096);
+                let mut pipe = pipe_between(
+                    &mut pool,
+                    protocol,
+                    TcpStream::from_std(frontend_socket),
+                    TcpStream::from_std(backend_socket),
+                );
+                let mut metrics = SessionMetrics::new(Some(Duration::ZERO));
+
+                client
+                    .write_all(b"a first piece")
+                    .expect("the client uploads");
+                pipe.update_readiness(Token(0), Ready::READABLE | Ready::WRITABLE);
+                pipe.update_readiness(Token(1), Ready::WRITABLE);
+                let (session, proxy) = unused_handles();
+                let result = pipe.ready(session, proxy, &mut metrics);
+                assert_eq!(result, SessionResult::Continue);
+                let mut first = [0; 1];
+                while backend.read(&mut first).is_err() {}
+
+                backend.write_all(ANSWER).expect("the backend answers");
+                drop(backend);
+                let revents = poll_revents(backend_fd, 0, Duration::from_secs(5));
+                assert_ne!(
+                    revents & libc::POLLERR,
+                    0,
+                    "premise: the backend sent a RST"
+                );
+
+                client
+                    .write_all(b"a second one")
+                    .expect("the client goes on");
+                pipe.update_readiness(Token(0), Ready::READABLE);
+                pipe.update_readiness(Token(1), event);
+                let (session, proxy) = unused_handles();
+                let result = pipe.ready(session, proxy, &mut metrics);
+                assert_eq!(result, SessionResult::Close, "nothing is left to wait for");
+                drop(pipe);
+
+                client.set_nonblocking(false).expect("a blocking client");
+                let mut received = Vec::new();
+                client
+                    .read_to_end(&mut received)
+                    .expect("the stream of the client ends");
+                assert_eq!(
+                    String::from_utf8_lossy(&received),
+                    String::from_utf8_lossy(ANSWER),
+                    "{protocol:?}, with the event {event:?}"
+                );
+                assert_eq!(proxy_count(names::pipe::ERRORS), 0);
+            }
+        }
+    }
+
+    /// The same when the answer is longer than a buffer and the client slow to read: it
+    /// gets all of it, and a pass that finds no room for it ends there. What more the
+    /// client has to say is not read: nobody would take it.
+    #[test]
+    fn a_slow_client_gets_the_whole_answer_of_a_backend_that_refuses_its_upload() {
+        use crate::socket::tests::proxy_count;
+
+        const UPLOAD: &[u8] = b"an upload";
+        let answer: Vec<u8> = (0..10_000).map(|index| index as u8).collect();
+        let mut pool = Pool::with_capacity(2, 2, 4096);
+        let client = transport::MemoryTransport {
+            arrived: UPLOAD.to_vec(),
+            ..Default::default()
+        };
+        let backend = transport::MemoryTransport {
+            arrived: answer.clone(),
+            error: std::cell::Cell::new(Some(std::io::ErrorKind::ConnectionReset)),
+            ended: true,
+            reset: true,
+            ..Default::default()
+        };
+        let mut pipe = pipe_between(&mut pool, Protocol::HTTP, client, backend);
+        let mut metrics = SessionMetrics::new(Some(Duration::ZERO));
+        pipe.update_readiness(Token(0), Ready::READABLE | Ready::WRITABLE);
+
+        let mut passes = 0;
+        loop {
+            let (session, proxy) = unused_handles();
+            if pipe.ready(session, proxy, &mut metrics) == SessionResult::Close {
+                break;
+            }
+            assert!(
+                pipe.frontend.sent.len() < answer.len(),
+                "the session outlives the answer"
+            );
+            if passes == 0 {
+                // The first pass writes to the backend before it hears of the RST.
+                pipe.update_readiness(
+                    Token(1),
+                    Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+                );
+            }
+            passes += 1;
+            pipe.frontend.arrived.extend_from_slice(b", and its rest");
+            pipe.frontend.room += 999;
+            pipe.update_readiness(Token(0), Ready::READABLE | Ready::WRITABLE);
+        }
+        assert_eq!(pipe.frontend.sent.len(), answer.len(), "in {passes} passes");
+        assert_eq!(pipe.frontend.sent, answer);
+        assert_eq!(
+            (metrics.bin, metrics.backend_bout),
+            (UPLOAD.len(), 0),
+            "the client is read once, before the backend refuses its upload"
+        );
+        assert_eq!(proxy_count(names::http::INFINITE_LOOP_ERROR), 0);
+        assert_eq!(proxy_count(names::pipe::ERRORS), 0);
     }
 
     /// The client's last WebSocket frame is on the wire together with its FIN
@@ -4574,7 +4974,7 @@ mod tests {
             WebSocketContext::Tcp,
         );
 
-        // `Pipe::close` ignores its proxy argument; any `L7Proxy` will do.
+        // This pipe has no token to give back to its proxy; any `L7Proxy` will do.
         let parts = crate::testing::prebuild_server(4, 16_384, false)
             .expect("test server parts must build");
         let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(crate::http::HttpProxy::new(
@@ -4672,6 +5072,55 @@ mod tests {
              other connection's reservation and gauges held: \
              (backend.active_connections, backend.connections delta, \
              backend.pool.size delta)"
+        );
+    }
+
+    /// The mux took an entry of the slab for the connection when it dialed. Closing the
+    /// pipe frees that one, as `Mux::close` would have. The entry of the client stays,
+    /// for the session to free.
+    ///
+    /// To SEE THIS RED: delete the `remove_session` call from `Pipe::close`.
+    #[test]
+    fn closing_a_websocket_pipe_frees_the_token_of_its_backend() {
+        let (_frontend_peer, frontend_socket) = connected_pair();
+        let (_backend_peer, backend_socket) = connected_pair();
+        let parts = crate::testing::prebuild_server(4, 16_384, false)
+            .expect("test server parts must build");
+        let sessions = Rc::clone(&parts.sessions);
+        let proxy =
+            crate::http::HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends);
+        let session = crate::server::ListenSession {
+            protocol: Protocol::HTTPListen,
+        };
+        let session = Rc::new(RefCell::new(session));
+        let front = proxy.add_session(session.clone());
+        let back = proxy.add_session(session);
+
+        let address = "127.0.0.1:1".parse().expect("backend address");
+        let mut backend = Backend::new("backend-ws-token", address, None, None, None);
+        backend.inc_connections();
+        for name in [
+            names::backend::CONNECTIONS,
+            names::backend::POOL_SIZE,
+            names::backend::CONNECTIONS_PER_BACKEND,
+        ] {
+            gauge_add!(name, 1);
+        }
+        let mut pool = Pool::with_capacity(2, 2, 4096);
+        let mut pipe = plain_websocket_pipe(&mut pool, frontend_socket, backend_socket);
+        pipe.frontend_token = front;
+        pipe.backend = Some(Rc::new(RefCell::new(backend)));
+        pipe.set_back_token(back);
+
+        let mut metrics = SessionMetrics::new(Some(Duration::ZERO));
+        SessionState::close(&mut pipe, Rc::new(RefCell::new(proxy)), &mut metrics);
+
+        let sessions = sessions.borrow();
+        let holds = |token: Token| sessions.slab.contains(token.0);
+        assert_eq!(
+            (holds(front), holds(back)),
+            (true, false),
+            "entries of the client and of the backend once the pipe closed"
         );
     }
 }

@@ -127,6 +127,24 @@
 
 - An order that fails because a worker did not answer in time says so. The failure only told what the other workers had answered, `0: OK` for example, or was empty when there was none. It now ends with the number of workers that did not answer: `0: OK, 1 of 2 workers did not answer in time`.
 
+<!-- changelog-slot:pipe-refused-upload -->
+
+### Fixed
+
+- Through a TCP listener or a WebSocket, a client gets the answer of a backend that refuses its upload. A server that refuses an upload often answers, then closes without reading the rest. A session that still had bytes of the client for that backend closed as soon as it could not write them: the answer, which Sōzu had already received, was dropped, the client got an empty stream or the start of the answer, and the access log showed a success. HTTP requests are not concerned. The session now stops reading the client, hands over everything the backend sent, then closes. The simulation `tcp_session_walk` covers it.
+
+<!-- changelog-slot:websocket-parked-read -->
+
+### Fixed
+
+- Through a WebSocket (`ws` or `wss`), a client that is slow to read gets the whole first message of its backend. When the client had no room for the `101`, and the backend sent more than a buffer (`buffer_size`) behind it before it fell silent, Sōzu handed over the first buffer and forgot the rest: the message stayed cut until the backend spoke again, or until the session timed out. The simulation of a WebSocket session found it.
+
+<!-- changelog-slot:websocket-untold-room -->
+
+### Fixed
+
+- A `wss` session closes as soon as its backend leaves, also when the client had no room for the `101` at first and nobody spoke since. Sōzu went on waiting for room that the client already had, so the session, and the connection of the client, stayed open until they timed out. The simulation of a WebSocket session found it.
+
 <!-- changelog-slot:last-worker-responses -->
 
 ### Fixed

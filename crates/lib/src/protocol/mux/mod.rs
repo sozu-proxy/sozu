@@ -641,12 +641,11 @@ impl BackendRegistry {
     /// The single crate-visible way back from an id to an
     /// `Rc<RefCell<Backend>>`, so the perimeter Question 12 draws has one
     /// door rather than a `pub` slot every caller can walk through. Its only
-    /// callers are `upgrade_mux` in `crates/lib/src/http.rs` and `crates/lib/src/https.rs`,
-    /// which hand the live handle to the WebSocket `Pipe` that takes the
-    /// backend over.
+    /// caller is `Pipe::from_mux` (`crates/lib/src/protocol/pipe.rs`), which gives
+    /// the live handle to the WebSocket `Pipe` that takes the backend over.
     ///
-    /// It sits here rather than on [`Mux`] because those callers have already
-    /// moved `Mux::frontend` out by the time they need it; a field access
+    /// It sits here rather than on [`Mux`] because that caller has already
+    /// moved `Mux::frontend` out by the time it needs it; a field access
     /// borrows disjointly where a `&self` method on `Mux` could not.
     ///
     /// `None` cannot happen for an id this session minted — the table never
@@ -2852,8 +2851,12 @@ impl<
         // and the session spins — the canonical sans-io busy loop. The one
         // legitimate way to reach it is a configured timeout of zero, which is
         // an operator asking for exactly that.
+        //
+        // A lingering close is no such loop: its next firing closes the session. It
+        // can begin here with its deadline already behind, when the client took that
+        // long to make room for the `close_notify` (`Linger::Pending`).
         #[cfg(debug_assertions)]
-        {
+        if token != self.frontend_token || !self.frontend.is_lingering() {
             let now = self.context.now;
             let (duration, container) = if token == self.frontend_token {
                 (
@@ -3261,8 +3264,7 @@ impl<
     /// about to take apart, except `kept`, the one the upgrading stream is
     /// linked to.
     ///
-    /// `HttpSession::upgrade_mux` (`crates/lib/src/http.rs`) and
-    /// `HttpsSession::upgrade_mux` (`crates/lib/src/https.rs`) consume the `Mux`
+    /// `Pipe::from_mux` (`crates/lib/src/protocol/pipe.rs`) consumes the `Mux`
     /// without ever running `Mux::close`, so the connections the session
     /// still pools for other clusters would drop with their reservation and
     /// their backend gauges held. The kept connection moves
@@ -7485,6 +7487,25 @@ mod tests {
             "the deadline is the linger's, {:?} from the call",
             deadline.saturating_duration_since(before)
         );
+    }
+
+    /// A linger can begin with its time already up. The pass that starts it is no busy
+    /// loop: it leaves the deadline behind, and the next firing closes the session.
+    ///
+    /// TO SEE THIS RED: guard a lingering frontend too in `Mux::timeout`, whose
+    /// assertion then stops a debug build.
+    #[test]
+    fn a_linger_that_begins_with_its_time_up_is_no_busy_loop() {
+        let (result, _, after, state, deadline, _peer) =
+            fire_frontend_timeout_after(b"POST /upl", Duration::ZERO);
+
+        assert_eq!(result, StateResult::Continue, "the session lingers");
+        assert!(
+            matches!(state, h1::Linger::Draining { .. }),
+            "a partly received request is drained after its answer, got {state:?}"
+        );
+        let deadline = deadline.expect("a lingering frontend has a deadline");
+        assert!(deadline <= after, "the next firing is due");
     }
 
     /// A silent client — no byte of a request — gets its 408 and an

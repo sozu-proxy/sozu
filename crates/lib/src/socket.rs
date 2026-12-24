@@ -164,8 +164,8 @@ pub trait SocketHandler {
 /// Spelled as a fully-qualified trait call to foreclose a latent hazard, not
 /// to fix a present one: `$self.peer_addr()` compiles clean today and passes
 /// every test, because no current expansion sits on a raw [`TcpStream`] — all
-/// of them are in `impl SocketHandler for FrontRustls`, which has no inherent
-/// `peer_addr` for method resolution to prefer. Add one on a bare `mio`
+/// of them are in the logs of a [`FrontRustls`] over a socket, which has no
+/// inherent `peer_addr` for method resolution to prefer. Add one on a bare `mio`
 /// [`TcpStream`] and the unqualified form silently picks mio's inherent
 /// method instead of this trait's: measured, that slot renders
 /// `peer=Ok(127.0.0.1:33587)` beside `local=Some(..)` — an `io::Result` where
@@ -626,6 +626,14 @@ pub struct SessionTcpStream {
     bytes_sent: usize,
 }
 
+/// The socket alone, for a [`Pipe`](crate::protocol::Pipe), whose own log lines name
+/// the session.
+impl From<SessionTcpStream> for TcpStream {
+    fn from(socket: SessionTcpStream) -> Self {
+        socket.stream
+    }
+}
+
 impl SessionTcpStream {
     pub fn new(stream: TcpStream, session_ulid: Ulid, configured_peer: Option<SocketAddr>) -> Self {
         Self {
@@ -722,8 +730,16 @@ impl SocketHandler for SessionTcpStream {
     }
 }
 
-pub struct FrontRustls {
-    pub stream: TcpStream,
+/// The TLS connection of a client: a rustls session, over the stream that
+/// carries its records.
+///
+/// In a worker the stream is a socket of the kernel, and the connection is a
+/// [`SocketHandler`]. Its reads and its writes are [`Self::read_plaintext`],
+/// [`Self::write_plaintext`] and [`Self::write_plaintext_vectored`], which take
+/// any stream: a simulation runs them over one that it holds in memory. The
+/// handler adds the logs, because only a socket has the context they show.
+pub struct FrontRustls<S = TcpStream> {
+    pub stream: S,
     pub session: ServerConnection,
     /// Peer sent a graceful FIN on the read side (`read()` returned `Ok(0)`).
     /// We can no longer receive plaintext, but may still have rustls-buffered
@@ -768,15 +784,7 @@ pub struct FrontRustls {
     pub bytes_sent: usize,
 }
 
-impl FrontRustls {
-    /// [`flush_tls`] on this connection's own socket, counting in
-    /// `bytes_sent` what the kernel took.
-    fn flush_records(&mut self) -> std::io::Result<usize> {
-        let taken = flush_tls(&mut self.session, &mut self.stream)?;
-        self.bytes_sent = self.bytes_sent.wrapping_add(taken);
-        Ok(taken)
-    }
-
+impl<S> FrontRustls<S> {
     /// Record that the event loop delivered `events` for `stream`: whatever a
     /// `recv` proved before, bytes may have arrived since. The HTTPS session
     /// calls it for every event on its frontend token, whatever its state
@@ -784,6 +792,15 @@ impl FrontRustls {
     /// only way events reach a session (`Server::ready`, `crates/lib/src/server.rs`).
     pub fn readiness_delivered(&mut self, events: Ready) {
         self.recv_memory.event_delivered(events);
+    }
+
+    /// Whether rustls holds records that a later write can still send: the
+    /// answer of [`SocketHandler::socket_wants_write`].
+    pub fn holds_records(&self) -> bool {
+        // Only a dead channel (a RST, or a failed socket write) stops us
+        // wanting to write — a peer FIN still allows flushing TLS plaintext
+        // buffered in rustls (half-close).
+        !self.peer_reset && self.session.wants_write()
     }
 }
 
@@ -903,7 +920,7 @@ pub(crate) fn tls_writes() -> usize {
     TLS_WRITES.with(std::cell::Cell::get)
 }
 
-impl std::fmt::Debug for FrontRustls {
+impl<S: std::fmt::Debug> std::fmt::Debug for FrontRustls<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FrontRustls")
             .field("stream", &self.stream)
@@ -911,12 +928,11 @@ impl std::fmt::Debug for FrontRustls {
     }
 }
 
-/// A failure [`rustls_socket_read`] hit, handed back rather than logged so the
-/// caller can render it with its full socket context: the helper borrows the
-/// stream mutably for the whole pass, which is exactly what
-/// `log_socket_context!` needs to read.
+/// A failure that a TLS read hit, handed back rather than logged so the caller can
+/// render it with its full socket context: the helper borrows the stream mutably
+/// for the whole pass, which is exactly what `log_socket_context!` needs to read.
 #[derive(Debug)]
-enum RustlsReadFault {
+pub enum RustlsReadFault {
     /// The pass ran [`MAX_LOOP_ITERATIONS`] times without settling.
     LoopLimit,
     /// `read_tls` failed with something other than `WouldBlock`, a reset, an
@@ -927,6 +943,32 @@ enum RustlsReadFault {
     /// The plaintext reader failed with something other than `WouldBlock` or
     /// a reset.
     Plaintext(std::io::Error),
+}
+
+/// A failure that a TLS write hit, handed back rather than logged for the same
+/// reason as [`RustlsReadFault`]. Its counters are already bumped.
+#[derive(Debug)]
+pub enum RustlsWriteFault {
+    /// The pass ran [`MAX_LOOP_ITERATIONS`] times without settling.
+    LoopLimit,
+    /// rustls refused the plaintext.
+    Plaintext(std::io::Error),
+    /// The stream refused the records behind the plaintext of this write, with
+    /// something other than `WouldBlock`, a reset, or an interruption (retried).
+    Records(std::io::Error),
+    /// The same, for records that were left once all the plaintext was taken.
+    Flush(std::io::Error),
+}
+
+/// How [`FrontRustls::flush_records`] ended.
+enum Flushed {
+    /// rustls holds no record any more.
+    All,
+    /// The stream takes no more for now.
+    Blocked,
+    /// The peer is gone.
+    Closed,
+    Failed(std::io::Error),
 }
 
 /// A [`Read`] adapter that records whether its last read returned fewer bytes
@@ -970,8 +1012,8 @@ impl<R: Read> Read for ShortReadProbe<'_, R> {
     }
 }
 
-/// Body of [`FrontRustls::socket_read`], generic over the transport so tests
-/// can count every read the pass issues against it.
+/// Body of [`FrontRustls::read_plaintext`], in parts so that tests can count
+/// every read the pass issues against the stream.
 ///
 /// Each pass drains the plaintext rustls already decrypted, and only then —
 /// if the caller's buffer is still not full — calls `read_tls` (one `recv(2)`)
@@ -1230,9 +1272,41 @@ fn rustls_socket_read<R: Read>(
     (size, result, fault)
 }
 
-impl SocketHandler for FrontRustls {
-    fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult) {
-        let (size, result, fault) = rustls_socket_read(
+impl<S: Read + Write> FrontRustls<S> {
+    /// [`flush_tls`] until rustls holds no record or the stream takes no more,
+    /// counting in `bytes_sent` what it took.
+    ///
+    /// Every write of the connection ends its records here, so that none can
+    /// stop earlier than the others: one that did lost the end of large HTTP/2
+    /// responses.
+    fn flush_records(&mut self) -> Flushed {
+        loop {
+            match flush_tls(&mut self.session, &mut self.stream) {
+                Ok(0) => return Flushed::All,
+                Ok(taken) => self.bytes_sent = self.bytes_sent.wrapping_add(taken),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Flushed::Blocked,
+                Err(e) => {
+                    incr!(names::rustls::WRITE_ERROR);
+                    return match e.kind() {
+                        ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::BrokenPipe => {
+                            self.peer_reset = true;
+                            Flushed::Closed
+                        }
+                        _ => Flushed::Failed(e),
+                    };
+                }
+            }
+        }
+    }
+
+    /// [`SocketHandler::socket_read`] over any stream. The caller logs the fault.
+    pub fn read_plaintext(
+        &mut self,
+        buf: &mut [u8],
+    ) -> (usize, SocketResult, Option<RustlsReadFault>) {
+        rustls_socket_read(
             &mut self.session,
             &mut self.stream,
             buf,
@@ -1240,59 +1314,37 @@ impl SocketHandler for FrontRustls {
             &mut self.peer_reset,
             &mut self.tls_fatal,
             &mut self.recv_memory,
-        );
-        match fault {
-            None => {}
-            Some(RustlsReadFault::LoopLimit) => {
-                error!(
-                    "{} MAX_LOOP_ITERATION reached in FrontRustls::socket_read",
-                    log_socket_context!(self)
-                );
-                incr!(names::rustls::READ_INFINITE_LOOP_ERROR);
-            }
-            Some(RustlsReadFault::ReadTls(e)) => error!(
-                "{} could not read TLS stream from socket: {:?}",
-                log_socket_context!(self),
-                e
-            ),
-            Some(RustlsReadFault::ProcessPackets(e)) => error!(
-                "{} could not process read TLS packets: {:?}",
-                log_socket_context!(self),
-                e
-            ),
-            Some(RustlsReadFault::Plaintext(e)) => error!(
-                "{} could not read data from TLS stream: {:?}",
-                log_socket_context!(self),
-                e
-            ),
-        }
-        (size, result)
+        )
     }
 
-    /// Keep these two functions structurally symmetric — a divergence
-    /// caused the 4.5 MB H2 truncation bug. Tests
+    /// [`SocketHandler::socket_write`] over any stream. The caller logs the
+    /// fault.
+    ///
+    /// Keep this function and [`Self::write_plaintext_vectored`] structurally
+    /// symmetric — a divergence caused the 4.5 MB H2 truncation bug. Tests
     /// `e2e::tests::h2_correctness_tests::*` and
     /// `e2e::tests::h2_tests::test_h2_large_*` are the regression guard.
-    fn socket_write(&mut self, buf: &[u8]) -> (usize, SocketResult) {
+    pub fn write_plaintext(
+        &mut self,
+        buf: &[u8],
+    ) -> (usize, SocketResult, Option<RustlsWriteFault>) {
         // Abort only on a true RST — a FIN on the read side still permits
         // flushing rustls's plaintext buffer (TLS half-close).
         if self.peer_reset {
-            return (0, SocketResult::Closed);
+            return (0, SocketResult::Closed, None);
         }
 
         let mut buffered_size = 0usize;
         let mut can_write = true;
         let mut is_error = false;
         let mut is_closed = false;
+        let mut fault = None;
 
         let mut counter = 0;
         loop {
             counter += 1;
             if counter > MAX_LOOP_ITERATIONS {
-                error!(
-                    "{} MAX_LOOP_ITERATION reached in FrontRustls::socket_write",
-                    log_socket_context!(self)
-                );
+                fault = Some(RustlsWriteFault::LoopLimit);
                 incr!(names::rustls::WRITE_INFINITE_LOOP_ERROR);
                 is_error = true;
                 break;
@@ -1326,7 +1378,6 @@ impl SocketHandler for FrontRustls {
                 Err(e) => match e.kind() {
                     ErrorKind::WouldBlock => {
                         // we don't need to do anything, the session will return false in wants_write?
-                        //error!("rustls socket_write wouldblock");
                     }
                     ErrorKind::ConnectionReset
                     | ErrorKind::ConnectionAborted
@@ -1338,11 +1389,7 @@ impl SocketHandler for FrontRustls {
                         break;
                     }
                     _ => {
-                        error!(
-                            "{} could not write data to TLS stream: {:?}",
-                            log_socket_context!(self),
-                            e
-                        );
+                        fault = Some(RustlsWriteFault::Plaintext(e));
                         incr!(names::rustls::WRITE_ERROR);
                         is_error = true;
                         break;
@@ -1350,37 +1397,13 @@ impl SocketHandler for FrontRustls {
                 },
             }
 
-            loop {
-                match self.flush_records() {
-                    Ok(0) => {
-                        //can_write = false;
-                        break;
-                    }
-                    Ok(_sz) => {}
-                    Err(e) => match e.kind() {
-                        ErrorKind::WouldBlock => {
-                            can_write = false;
-                            break;
-                        }
-                        ErrorKind::ConnectionReset
-                        | ErrorKind::ConnectionAborted
-                        | ErrorKind::BrokenPipe => {
-                            incr!(names::rustls::WRITE_ERROR);
-                            is_closed = true;
-                            self.peer_reset = true;
-                            break;
-                        }
-                        _ => {
-                            error!(
-                                "{} could not write TLS stream to socket: {:?}",
-                                log_socket_context!(self),
-                                e
-                            );
-                            incr!(names::rustls::WRITE_ERROR);
-                            is_error = true;
-                            break;
-                        }
-                    },
+            match self.flush_records() {
+                Flushed::All => {}
+                Flushed::Blocked => can_write = false,
+                Flushed::Closed => is_closed = true,
+                Flushed::Failed(e) => {
+                    fault = Some(RustlsWriteFault::Records(e));
+                    is_error = true;
                 }
             }
         }
@@ -1391,34 +1414,13 @@ impl SocketHandler for FrontRustls {
         // the main loop above exits immediately for empty buffers and write_tls
         // is never called.
         if !is_error && !is_closed && can_write && self.session.wants_write() {
-            loop {
-                match self.flush_records() {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    Err(e) => match e.kind() {
-                        ErrorKind::WouldBlock => {
-                            can_write = false;
-                            break;
-                        }
-                        ErrorKind::ConnectionReset
-                        | ErrorKind::ConnectionAborted
-                        | ErrorKind::BrokenPipe => {
-                            incr!(names::rustls::WRITE_ERROR);
-                            is_closed = true;
-                            self.peer_reset = true;
-                            break;
-                        }
-                        _ => {
-                            error!(
-                                "{} could not flush TLS stream to socket: {:?}",
-                                log_socket_context!(self),
-                                e
-                            );
-                            incr!(names::rustls::WRITE_ERROR);
-                            is_error = true;
-                            break;
-                        }
-                    },
+            match self.flush_records() {
+                Flushed::All => {}
+                Flushed::Blocked => can_write = false,
+                Flushed::Closed => is_closed = true,
+                Flushed::Failed(e) => {
+                    fault = Some(RustlsWriteFault::Flush(e));
+                    is_error = true;
                 }
             }
         }
@@ -1439,17 +1441,18 @@ impl SocketHandler for FrontRustls {
             // Whatever failed — the socket, rustls, or the loop budget — no
             // later write can deliver what rustls holds: see `peer_reset`.
             self.peer_reset = true;
-            (buffered_size, SocketResult::Error)
+            (buffered_size, SocketResult::Error, fault)
         } else if is_closed {
-            (buffered_size, SocketResult::Closed)
+            (buffered_size, SocketResult::Closed, fault)
         } else if !can_write {
-            (buffered_size, SocketResult::WouldBlock)
+            (buffered_size, SocketResult::WouldBlock, fault)
         } else {
-            (buffered_size, SocketResult::Continue)
+            (buffered_size, SocketResult::Continue, fault)
         }
     }
 
-    /// Write a list of plaintext slices through the rustls session.
+    /// [`SocketHandler::socket_write_vectored`] over any stream: write a list of
+    /// plaintext slices through the rustls session. The caller logs the fault.
     ///
     /// Empty-buffer invariant: callers may legitimately pass `bufs.is_empty()`
     /// or an all-empty slice to request a pure flush pass. In that case
@@ -1457,17 +1460,15 @@ impl SocketHandler for FrontRustls {
     /// fires immediately after `write_tls` drains any pending TLS records the
     /// session still has buffered (e.g. the remainder of a record split by
     /// the previous call, or `close_notify` output). This mirrors
-    /// [`Self::socket_write`]: both entry points must stay structurally
+    /// [`Self::write_plaintext`]: both entry points must stay structurally
     /// symmetric so that a zero-byte flush never early-returns without giving
-    /// rustls a chance to emit bytes.
-    ///
-    /// Keep these two functions structurally symmetric — a divergence
-    /// caused the 4.5 MB H2 truncation bug. Tests
-    /// `e2e::tests::h2_correctness_tests::*` and
-    /// `e2e::tests::h2_tests::test_h2_large_*` are the regression guard.
-    fn socket_write_vectored(&mut self, bufs: &[std::io::IoSlice]) -> (usize, SocketResult) {
+    /// rustls a chance to emit bytes. The tests named there guard both.
+    pub fn write_plaintext_vectored(
+        &mut self,
+        bufs: &[std::io::IoSlice],
+    ) -> (usize, SocketResult, Option<RustlsWriteFault>) {
         if self.peer_reset {
-            return (0, SocketResult::Closed);
+            return (0, SocketResult::Closed, None);
         }
 
         let total_len: usize = bufs.iter().map(|b| b.len()).sum();
@@ -1475,15 +1476,13 @@ impl SocketHandler for FrontRustls {
         let mut can_write = true;
         let mut is_error = false;
         let mut is_closed = false;
+        let mut fault = None;
 
         let mut counter = 0;
         loop {
             counter += 1;
             if counter > MAX_LOOP_ITERATIONS {
-                error!(
-                    "{} MAX_LOOP_ITERATION reached in FrontRustls::socket_write_vectored",
-                    log_socket_context!(self)
-                );
+                fault = Some(RustlsWriteFault::LoopLimit);
                 incr!(names::rustls::WRITE_INFINITE_LOOP_ERROR);
                 is_error = true;
                 break;
@@ -1528,11 +1527,7 @@ impl SocketHandler for FrontRustls {
                             break;
                         }
                         _ => {
-                            error!(
-                                "{} could not write data to TLS stream: {:?}",
-                                log_socket_context!(self),
-                                e
-                            );
+                            fault = Some(RustlsWriteFault::Plaintext(e));
                             incr!(names::rustls::WRITE_ERROR);
                             is_error = true;
                             break;
@@ -1546,109 +1541,44 @@ impl SocketHandler for FrontRustls {
             // rustls buffered to the socket, then return the partial count so the
             // caller can consume and retry with adjusted slices.
             if buffered_size > 0 && buffered_size < total_len {
-                loop {
-                    match self.flush_records() {
-                        Ok(0) => break,
-                        Ok(_) => {}
-                        Err(e) => match e.kind() {
-                            ErrorKind::WouldBlock => {
-                                can_write = false;
-                                break;
-                            }
-                            ErrorKind::ConnectionReset
-                            | ErrorKind::ConnectionAborted
-                            | ErrorKind::BrokenPipe => {
-                                incr!(names::rustls::WRITE_ERROR);
-                                is_closed = true;
-                                self.peer_reset = true;
-                                break;
-                            }
-                            _ => {
-                                error!(
-                                    "{} could not write TLS stream to socket: {:?}",
-                                    log_socket_context!(self),
-                                    e
-                                );
-                                incr!(names::rustls::WRITE_ERROR);
-                                is_error = true;
-                                break;
-                            }
-                        },
+                match self.flush_records() {
+                    Flushed::All => {}
+                    Flushed::Blocked => can_write = false,
+                    Flushed::Closed => is_closed = true,
+                    Flushed::Failed(e) => {
+                        fault = Some(RustlsWriteFault::Records(e));
+                        is_error = true;
                     }
                 }
                 break;
             }
 
-            loop {
-                match self.flush_records() {
-                    Ok(0) => {
-                        break;
-                    }
-                    Ok(_sz) => {}
-                    Err(e) => match e.kind() {
-                        ErrorKind::WouldBlock => {
-                            can_write = false;
-                            break;
-                        }
-                        ErrorKind::ConnectionReset
-                        | ErrorKind::ConnectionAborted
-                        | ErrorKind::BrokenPipe => {
-                            incr!(names::rustls::WRITE_ERROR);
-                            is_closed = true;
-                            self.peer_reset = true;
-                            break;
-                        }
-                        _ => {
-                            error!(
-                                "{} could not write TLS stream to socket: {:?}",
-                                log_socket_context!(self),
-                                e
-                            );
-                            incr!(names::rustls::WRITE_ERROR);
-                            is_error = true;
-                            break;
-                        }
-                    },
+            match self.flush_records() {
+                Flushed::All => {}
+                Flushed::Blocked => can_write = false,
+                Flushed::Closed => is_closed = true,
+                Flushed::Failed(e) => {
+                    fault = Some(RustlsWriteFault::Records(e));
+                    is_error = true;
                 }
             }
         }
 
         if !is_error && !is_closed && can_write && self.session.wants_write() {
-            loop {
-                match self.flush_records() {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    Err(e) => match e.kind() {
-                        ErrorKind::WouldBlock => {
-                            can_write = false;
-                            break;
-                        }
-                        ErrorKind::ConnectionReset
-                        | ErrorKind::ConnectionAborted
-                        | ErrorKind::BrokenPipe => {
-                            incr!(names::rustls::WRITE_ERROR);
-                            is_closed = true;
-                            self.peer_reset = true;
-                            break;
-                        }
-                        _ => {
-                            error!(
-                                "{} could not flush TLS stream to socket: {:?}",
-                                log_socket_context!(self),
-                                e
-                            );
-                            incr!(names::rustls::WRITE_ERROR);
-                            is_error = true;
-                            break;
-                        }
-                    },
+            match self.flush_records() {
+                Flushed::All => {}
+                Flushed::Blocked => can_write = false,
+                Flushed::Closed => is_closed = true,
+                Flushed::Failed(e) => {
+                    fault = Some(RustlsWriteFault::Flush(e));
+                    is_error = true;
                 }
             }
         }
 
         // Post-condition: report no more than the summed slice length, and keep
         // Error/Closed mutually exclusive — must stay structurally symmetric with
-        // `socket_write` (divergence here is the 4.5 MB truncation-class bug).
+        // `write_plaintext` (divergence here is the 4.5 MB truncation-class bug).
         debug_assert!(
             buffered_size <= total_len,
             "rustls socket_write_vectored reported {buffered_size} bytes for {total_len}-byte slices"
@@ -1658,16 +1588,92 @@ impl SocketHandler for FrontRustls {
             "rustls socket_write_vectored cannot be both Error and Closed"
         );
         if is_error {
-            // Same as `socket_write`: an `Error` always marks the channel dead.
+            // Same as `write_plaintext`: an `Error` always marks the channel dead.
             self.peer_reset = true;
-            (buffered_size, SocketResult::Error)
+            (buffered_size, SocketResult::Error, fault)
         } else if is_closed {
-            (buffered_size, SocketResult::Closed)
+            (buffered_size, SocketResult::Closed, fault)
         } else if !can_write {
-            (buffered_size, SocketResult::WouldBlock)
+            (buffered_size, SocketResult::WouldBlock, fault)
         } else {
-            (buffered_size, SocketResult::Continue)
+            (buffered_size, SocketResult::Continue, fault)
         }
+    }
+}
+
+impl FrontRustls {
+    /// Log what made `method` fail, with the context of its socket.
+    fn log_write_fault(&self, method: &str, fault: RustlsWriteFault) {
+        match fault {
+            RustlsWriteFault::LoopLimit => error!(
+                "{} MAX_LOOP_ITERATION reached in FrontRustls::{}",
+                log_socket_context!(self),
+                method
+            ),
+            RustlsWriteFault::Plaintext(e) => error!(
+                "{} could not write data to TLS stream: {:?}",
+                log_socket_context!(self),
+                e
+            ),
+            RustlsWriteFault::Records(e) => error!(
+                "{} could not write TLS stream to socket: {:?}",
+                log_socket_context!(self),
+                e
+            ),
+            RustlsWriteFault::Flush(e) => error!(
+                "{} could not flush TLS stream to socket: {:?}",
+                log_socket_context!(self),
+                e
+            ),
+        }
+    }
+}
+
+impl SocketHandler for FrontRustls {
+    fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult) {
+        let (size, result, fault) = self.read_plaintext(buf);
+        match fault {
+            None => {}
+            Some(RustlsReadFault::LoopLimit) => {
+                error!(
+                    "{} MAX_LOOP_ITERATION reached in FrontRustls::socket_read",
+                    log_socket_context!(self)
+                );
+                incr!(names::rustls::READ_INFINITE_LOOP_ERROR);
+            }
+            Some(RustlsReadFault::ReadTls(e)) => error!(
+                "{} could not read TLS stream from socket: {:?}",
+                log_socket_context!(self),
+                e
+            ),
+            Some(RustlsReadFault::ProcessPackets(e)) => error!(
+                "{} could not process read TLS packets: {:?}",
+                log_socket_context!(self),
+                e
+            ),
+            Some(RustlsReadFault::Plaintext(e)) => error!(
+                "{} could not read data from TLS stream: {:?}",
+                log_socket_context!(self),
+                e
+            ),
+        }
+        (size, result)
+    }
+
+    fn socket_write(&mut self, buf: &[u8]) -> (usize, SocketResult) {
+        let (size, result, fault) = self.write_plaintext(buf);
+        if let Some(fault) = fault {
+            self.log_write_fault("socket_write", fault);
+        }
+        (size, result)
+    }
+
+    fn socket_write_vectored(&mut self, bufs: &[std::io::IoSlice]) -> (usize, SocketResult) {
+        let (size, result, fault) = self.write_plaintext_vectored(bufs);
+        if let Some(fault) = fault {
+            self.log_write_fault("socket_write_vectored", fault);
+        }
+        (size, result)
     }
 
     fn socket_close(&mut self) {
@@ -1705,10 +1711,7 @@ impl SocketHandler for FrontRustls {
     }
 
     fn socket_wants_write(&self) -> bool {
-        // Only a dead channel (a RST, or a failed socket write) stops us
-        // wanting to write — a peer FIN still allows flushing TLS plaintext
-        // buffered in rustls (half-close).
-        !self.peer_reset && self.session.wants_write()
+        self.holds_records()
     }
 
     fn bytes_sent(&self) -> Option<usize> {
