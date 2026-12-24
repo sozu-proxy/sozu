@@ -163,6 +163,12 @@
 
 - A `wss` session closes as soon as its backend leaves, also when the client had no room for the `101` at first and nobody spoke since. Sōzu went on waiting for room that the client already had, so the session, and the connection of the client, stayed open until they timed out. The simulation of a WebSocket session found it.
 
+<!-- changelog-slot:upgrade-before-the-end-of-the-body -->
+
+### Security
+
+- A client could keep a worker busy with upgrade requests (`Upgrade: websocket`) that have a body, and a part of that body was lost. A backend may answer its `101` before it has taken the whole request. Sōzu then gave the tunnel only the bytes that it had not parsed yet: those it had parsed, and that the sockets of the backend had no room for, were lost without a word. When they filled the buffer of the session, the tunnel had neither a byte to write nor room to read, so the session turned 100,000 times for nothing, about 11 ms of the worker's time, then closed with `session loop limit reached` in the access log. On 2.3.8, 100 such requests a second with a body of 0.55 MB were enough for another client to wait 0.8 s for a page, and up to 3.3 s. No credentials are needed, only a route to a backend that answers `101` without reading the body, which a WebSocket server that ignores a body does. Every release from 0.15.0 to 2.3.8 is affected, over HTTP and HTTPS. From 2.0.0, a frontend that needs no WebSocket avoids the issue with a `headers` entry that removes the `Upgrade` header from its requests. The end of the request now goes through the tunnel first, ahead of the new protocol, as RFC 9110 asks. Covered by `test_upgrade_agreed_before_the_end_of_the_request_body` and `test_upgrade_agreed_before_the_end_of_the_request_body_over_tls`.
+
 <!-- changelog-slot:orders-of-a-stopping-main -->
 
 ### Fixed

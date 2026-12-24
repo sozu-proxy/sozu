@@ -2007,6 +2007,22 @@ later request of the client connection, whatever its cluster.
 `crates/lib/src/protocol/kawa_h1/LIFECYCLE.md` §2.4 has the predicate and its tests,
 §2.5 the h2c strip.
 
+A backend may answer its 101 before it took the whole request. The client uses the
+new protocol once its request is sent, so the end of that request goes through the
+pipe first (RFC 9110 §7.8). `inherited_bytes` (`crates/lib/src/protocol/pipe.rs`)
+puts it in the buffer that the pipe takes: what the mux had parsed and that this
+backend had no room for, as the mux would have written it, then the bytes that are
+not parsed. The mux used to hand over these alone. The others were lost, and when
+they filled the buffer the pipe had neither a byte for the backend nor room for the
+client: its two sides woke each other for 100,000 turns, then the session closed.
+Pinned by `a_pipe_goes_on_where_the_mux_was_in_the_request`,
+`a_pipe_waits_for_room_behind_a_request_that_fills_its_buffer` (same file),
+`a_tunnel_takes_the_rest_of_its_request_or_gives_its_backend_back`
+(`crates/lib/src/protocol/mux/mod.rs`),
+`test_upgrade_agreed_before_the_end_of_the_request_body` and its TLS twin
+`test_upgrade_agreed_before_the_end_of_the_request_body_over_tls`
+(`crates/testing/e2e/src/tests/h1_upgrade_request_body_tests.rs`).
+
 The upgrade also consumes the `Mux` without ever running `Mux::close`, so it owes
 the backend accounting `Mux::close` would have settled. The connection it hands
 to the `Pipe` is released by `Pipe::close` (`crates/lib/src/protocol/pipe.rs`): the
@@ -2014,10 +2030,12 @@ to the `Pipe` is released by `Pipe::close` (`crates/lib/src/protocol/pipe.rs`): 
 `backend.pool.size` and `connections_per_backend` gauges `attach_dialed` raised.
 Every other connection the session still pools for another cluster is released
 by `Mux::release_backend_connections_except` (`crates/lib/src/protocol/mux/mod.rs`),
-called first thing in `Pipe::from_mux` with the upgrading stream's backend token as
-the one it skips: it runs `Mux::close_backend_connections` and drains the ledger,
-because the mux does not outlive the upgrade to drain it later. The skip is what
-keeps the pipe's connection from being released twice. The skip has one cost:
+called by `Pipe::from_mux` once it holds the bytes of both sides, with the upgrading
+stream's backend token as the one it skips: it runs `Mux::close_backend_connections`
+and drains the ledger, because the mux does not outlive the upgrade to drain it
+later. The skip is what keeps the pipe's connection from being released twice. When
+its buffer cannot hold the end of the request (`UpgradeError::NoRoom`), no pipe
+follows: nothing is skipped, and every connection is released. The skip has one cost:
 an error of `Pipe::from_mux` after the release (an H2 frontend or backend,
 a backend no longer `Connected`, an unknown registry slot) drops the kept
 connection unreleased, since no `Pipe` takes it; none of these exits has a

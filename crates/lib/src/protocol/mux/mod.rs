@@ -2375,21 +2375,6 @@ impl<
     Back: transport::Transport + std::fmt::Debug,
 > Mux<Front, L, Back>
 {
-    fn sync_upgrade_buffers(&mut self) {
-        for stream in &mut self.context.streams {
-            stream
-                .front
-                .storage
-                .buffer
-                .sync(stream.front.storage.end, stream.front.storage.head);
-            stream
-                .back
-                .storage
-                .buffer
-                .sync(stream.back.storage.end, stream.back.storage.head);
-        }
-    }
-
     /// Consume the wheel entry that delivered a timeout and say whether it was
     /// really due.
     ///
@@ -3851,10 +3836,7 @@ impl<
                                 return SessionResult::Close;
                             }
                         }
-                        MuxResult::Upgrade => {
-                            self.sync_upgrade_buffers();
-                            return SessionResult::Upgrade;
-                        }
+                        MuxResult::Upgrade => return SessionResult::Upgrade,
                     }
                 }
 
@@ -4302,10 +4284,7 @@ impl<
                                 return SessionResult::Close;
                             }
                         }
-                        MuxResult::Upgrade => {
-                            self.sync_upgrade_buffers();
-                            return SessionResult::Upgrade;
-                        }
+                        MuxResult::Upgrade => return SessionResult::Upgrade,
                     }
                     // The pass that decides an error-GOAWAY linger, pending
                     // on `close_notify` or already draining, releases its
@@ -6321,6 +6300,75 @@ mod tests {
             mux.context.backend_deltas.is_empty(),
             "the ledger is drained before the mux is dropped"
         );
+    }
+
+    /// A backend agrees to an upgrade before it took the whole request:
+    /// `Pipe::from_mux` (`crates/lib/src/protocol/pipe.rs`) hands the rest over.
+    /// When no buffer holds that rest, here because of a field that Sōzu adds to a
+    /// head which has not left, the session gets no pipe. Nobody else is left to
+    /// give the reservation of the backend back.
+    ///
+    /// TO SEE THIS RED: in `Pipe::from_mux`, ask for `inherited_bytes` once the
+    /// connections that it does not keep are released.
+    #[test]
+    fn a_tunnel_takes_the_rest_of_its_request_or_gives_its_backend_back() {
+        use std::io::{Read, Write};
+
+        use crate::protocol::pipe::{Pipe, UpgradeError};
+
+        for fits in [true, false] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 4096)));
+            let (mut mux, _client) = h1_mux_with_idle_stream(&pool, Duration::from_secs(60));
+            let (mut connection, mut peer) =
+                test_backend_connection(&mut mux, Duration::from_secs(30));
+            let Connection::H1(h1) = &mut connection else {
+                unreachable!("new_h1_client builds an H1 connection")
+            };
+            h1.stream = Some(0);
+            mark_connected(h1);
+            let Position::Client(_, backend_id, _) = connection.position() else {
+                unreachable!("new_h1_client builds a client connection")
+            };
+            let backend = mux.backend_registry.handle(backend_id).cloned();
+            let backend = backend.expect("test_backend_connection mints its id");
+            assert_eq!(backend.borrow_mut().inc_connections(), Some(1));
+            mux.router.backends.insert(Token(1), connection);
+            mux.context.link_stream(0, Token(1));
+
+            let mut sent = b"POST / HTTP/1.1\r\nHost: localhost\r\nUpgrade: echo\r\n\
+                             Connection: Upgrade\r\nContent-Length: 10000\r\n\r\n"
+                .to_vec();
+            let request = &mut mux.context.streams[0].front;
+            sent.resize(request.storage.capacity(), b'x');
+            request.storage.write_all(&sent).expect("room for it");
+            kawa::h1::parse(request, &mut kawa::h1::NoCallbacks);
+            if !fits {
+                request.push_block(kawa::Block::Header(kawa::Pair {
+                    key: kawa::Store::Static(b"X-Added"),
+                    val: kawa::Store::Static(b"by Sozu"),
+                }));
+            }
+
+            let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+            let mut metrics = SessionMetrics::new(None);
+            match Pipe::<_, _, mio::net::TcpStream>::from_mux(mux, Protocol::HTTP, &proxy) {
+                Ok(mut pipe) => {
+                    assert!(fits, "a request that does not fit was cut");
+                    let session = Rc::new(RefCell::new(NoDialSession));
+                    let result = pipe.ready(session, proxy.clone(), &mut metrics);
+                    assert_eq!(result, SessionResult::Continue);
+                    let mut got = vec![0; sent.len() + 1];
+                    let size = peer.read(&mut got).expect("the backend gets the request");
+                    assert!(got[..size] == sent, "the backend gets each byte of it");
+                    assert_eq!(backend.borrow().active_connections, 1);
+                    pipe.close(proxy, &mut metrics);
+                }
+                Err(error) => {
+                    assert!(!fits && matches!(error, UpgradeError::NoRoom(_)), "{error}");
+                }
+            }
+            assert_eq!(backend.borrow().active_connections, 0, "fits: {fits}");
+        }
     }
 
     /// A TLS frontend whose final GOAWAY carries an error code and leaves a
