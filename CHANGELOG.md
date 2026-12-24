@@ -12,6 +12,11 @@
 ### Fixed
 
 - A long line in a log file no longer delays those that follow it. The writer keeps 4096 bytes before it writes, but a longer line raised that number for good, so the next lines reached the file later.
+<!-- changelog-slot:reused-token -->
+
+### Security
+
+- An HTTP/2 client could make a worker take a healthy backend for a dead one, and answer `503` to every client of that backend for at least a second. A worker names each of its sockets to `epoll` by a token, and gives the token of the socket it closed last to the next one it opens. One `epoll_wait` could return both a client that cancelled a request to send another one, and the end of the backend connection that carried it. The worker then closed that connection, connected to the backend again under the same token, and took the end of the old connection for the end of the new one. This counted as a refused connection, and the worker leaves a backend alone for one second after the first, and for up to 63 seconds as they add up. A client could cause this on purpose, without credentials, on a backend that closes its connections after its responses: with a single connection, it had half of the requests of another client refused. It could also happen by accident, when one backend refused a connection while the client was sending another request. Releases 2.0.0 to 2.3.8 are affected, for a listener that accepts HTTP/2: an HTTPS listener with `h2` in its `alpn_protocols`, which is the default, and from 2.3.4 an HTTP listener with `h2c_prior_knowledge = true`. No setting avoids the issue on an affected release, short of refusing HTTP/2. A worker now drops an event whose token was given after `epoll_wait` returned it. Covered by `the_end_of_a_closed_backend_connection_is_not_taken_for_a_failed_dial` and `an_event_of_a_closed_backend_is_not_delivered_to_the_next_backend_of_its_session`.
 
 <!-- changelog-slot:timer-wheel-past-date -->
 

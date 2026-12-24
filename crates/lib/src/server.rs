@@ -50,6 +50,7 @@ use crate::{
     metrics::METRICS,
     pool::Pool,
     protected_health_check::ProtectedWorker,
+    session_slab::SessionSlab,
     tcp,
     timer::Timer,
     udp,
@@ -440,7 +441,7 @@ pub struct SessionManager {
     pub max_connections: usize,
     pub nb_connections: usize,
     pub can_accept: bool,
-    pub slab: Slab<Rc<RefCell<dyn ProxySession>>>,
+    pub slab: SessionSlab,
     /// Slab slots held by listeners (HTTP, HTTPS, TCP and UDP), each from its
     /// `AddListener` to its `RemoveListener`: taken by
     /// [`Self::add_listener_slot`] / [`Self::insert_listener_slot`], released
@@ -564,7 +565,7 @@ impl SessionManager {
             max_connections,
             nb_connections: 0,
             can_accept: true,
-            slab,
+            slab: SessionSlab::from(slab),
             listener_slots: 0,
             listener_capacity: 0,
             session_capacity,
@@ -2288,11 +2289,6 @@ impl Server {
     /// The server runs in a loop until a shutdown is ordered
     pub fn run(&mut self) {
         let mut events = Events::with_capacity(1024); // TODO: make event capacity configurable?
-        // The session owning each event's token when `epoll_wait` returned,
-        // by event position; see `Server::ready_if_still_owned`. Reused
-        // across turns so the loop allocates it once.
-        let mut event_owners: Vec<Option<Rc<RefCell<dyn ProxySession>>>> =
-            Vec::with_capacity(events.capacity());
         self.last_sessions_len = self.sessions.borrow().slab.len();
 
         self.last_zombie_check = Instant::now();
@@ -2311,6 +2307,9 @@ impl Server {
                     continue;
                 }
             }
+            // Before anything can open a socket, see
+            // `Server::ready_if_same_socket`.
+            self.sessions.borrow_mut().slab.begin_turn();
 
             // Taken before this turn's events are dispatched, so a session
             // that yields while serving them waits for the next poll instead
@@ -2329,8 +2328,7 @@ impl Server {
 
             self.send_queue();
 
-            self.snapshot_event_owners(events.iter().map(|event| event.token()), &mut event_owners);
-            for (event, owner) in events.iter().zip(event_owners.drain(..)) {
+            for event in events.iter() {
                 match event.token() {
                     // this is the command channel
                     Token(0) => {
@@ -2398,7 +2396,7 @@ impl Server {
                     token if self.udp.borrow().health_owns_token(token) => {
                         self.udp.borrow_mut().health_ready(token);
                     }
-                    token => self.ready_if_still_owned(token, Ready::from(event), owner),
+                    token => self.ready_if_same_socket(token, Ready::from(event)),
                 }
             }
             self.resume_yielded_sessions(yielded);
@@ -2682,9 +2680,9 @@ impl Server {
         // find the zombie sessions
         for (_index, session) in self
             .sessions
-            .borrow_mut()
+            .borrow()
             .slab
-            .iter_mut()
+            .iter()
             .filter(|(_, c)| now - c.borrow().last_event() > self.zombie_check_interval)
         {
             let session_token = session.borrow().frontend_token();
@@ -2751,7 +2749,7 @@ impl Server {
 
         // find the entries of closed sessions in the session manager (they should not be there)
         let mut dangling_entries = HashSet::new();
-        for (entry_key, session) in &self.sessions.borrow().slab {
+        for (entry_key, session) in self.sessions.borrow().slab.iter() {
             if tokens.contains(&session.borrow().frontend_token()) {
                 dangling_entries.insert(entry_key);
             }
@@ -2809,7 +2807,7 @@ impl Server {
         let mut draining = HashSet::new();
         let mut tally = DrainTally::default();
 
-        for (_key, session) in &self.sessions.borrow().slab {
+        for (_key, session) in self.sessions.borrow().slab.iter() {
             let mut session = session.borrow_mut();
             let token = session.frontend_token();
             let verdict = session.soft_stop_drain(soft_stop_at, now);
@@ -2936,7 +2934,7 @@ impl Server {
         // One slab entry per token: a session appears under its frontend
         // token and under each backend token, so deduplicate by frontend.
         let mut targeted: HashMap<Token, Rc<RefCell<dyn ProxySession>>> = HashMap::new();
-        for (_key, session) in &self.sessions.borrow().slab {
+        for (_key, session) in self.sessions.borrow().slab.iter() {
             let borrowed = session.borrow();
             if borrowed.targets(target) {
                 targeted
@@ -4540,19 +4538,21 @@ impl Server {
     /// Reserving the slot here makes that release mandatory rather than
     /// incidental.
     fn reserve_listen_token(&mut self, token: Token, protocol: Protocol) {
-        let mut sessions = self.sessions.borrow_mut();
-        match sessions.slab.get_mut(token.0) {
-            Some(slot) => {
-                *slot = Rc::new(RefCell::new(ListenSession { protocol }));
-                info!("reserved listen token {:?} for {:?}", token, protocol);
-            }
+        let reserved = self
+            .sessions
+            .borrow_mut()
+            .slab
+            .replace(token.0, Rc::new(RefCell::new(ListenSession { protocol })));
+        if reserved {
+            info!("reserved listen token {:?} for {:?}", token, protocol);
+        } else {
             // Unreachable while the lifetime above holds: `AddListener`
             // inserted the slot and only `RemoveListener` frees it. Loud
             // rather than silent, because the listener is deaf if it happens.
-            None => error!(
+            error!(
                 "listen token {:?} ({:?}) has no slab slot to reserve; the listener would not be reachable if reactivated",
                 token, protocol
-            ),
+            );
         }
     }
 
@@ -4888,13 +4888,8 @@ impl Server {
                                     );
                                 }
                             };
-                            let installed = match self.sessions.borrow_mut().slab.get_mut(token.0) {
-                                Some(slot) => {
-                                    *slot = session;
-                                    true
-                                }
-                                None => false,
-                            };
+                            let installed =
+                                self.sessions.borrow_mut().slab.replace(token.0, session);
                             if !installed {
                                 return self.abandon_udp_activation(
                                     req_id,
@@ -5682,58 +5677,30 @@ impl Server {
         gauge!(names::accept_queue::CONNECTIONS, self.accept_queue.len());
     }
 
-    /// Record, for each token of one `epoll_wait` result, the session its
-    /// slab slot holds right now, before any of the result is dispatched.
-    fn snapshot_event_owners(
-        &self,
-        tokens: impl Iterator<Item = Token>,
-        owners: &mut Vec<Option<Rc<RefCell<dyn ProxySession>>>>,
-    ) {
-        debug_assert!(
-            owners.is_empty(),
-            "the previous turn must have consumed every event owner"
-        );
-        let sessions = self.sessions.borrow();
-        owners.extend(tokens.map(|token| sessions.slab.get(token.0).cloned()));
-    }
-
-    /// Dispatch `events` through `Server::ready` only if `token` still
-    /// belongs to `owner`, the session `Server::snapshot_event_owners`
-    /// recorded for it when `epoll_wait` returned.
+    /// Dispatch `events` through `Server::ready` only if `token` still names
+    /// the socket they are for, the one it named when `epoll_wait` returned.
     ///
-    /// A session that closes while the loop walks one `epoll_wait` result
-    /// frees its slab slots at once, and the slab hands the most recently
-    /// freed key to the next allocation. A session dispatched later in the
-    /// same result can therefore take that key for its new backend
-    /// (`TcpSession::connect_to_backend` in `crates/lib/src/tcp.rs`, or the mux's
-    /// backend dial through `L7Proxy::add_session`, `crates/lib/src/lib.rs`) while the
-    /// result still holds an event, typically a HUP, from the closed
-    /// session's own socket. Delivered under the reused token, that event
-    /// reads as the new backend hanging up, and the new session closes
-    /// (sozu-proxy/sozu#1877). Comparing with the recorded owner drops it.
-    /// The recorded `Rc` stays alive until this call, so no new session can
-    /// sit at its address and pass the comparison by accident.
+    /// A session frees the slab slot of a socket as it closes it, and the slab
+    /// hands the most recently freed key to the next allocation. While the
+    /// loop walks one `epoll_wait` result, a token can therefore go from a
+    /// closed socket to a new one, typically a backend that a session dials
+    /// (`TcpSession::connect_to_backend` in `crates/lib/src/tcp.rs`, or the
+    /// mux through `L7Proxy::add_session`, `crates/lib/src/lib.rs`), while the
+    /// result still holds an event of the closed socket, typically a HUP.
+    /// Delivered under the reused token, that event reads as the new backend
+    /// hanging up. Two sessions can share the token that way
+    /// (sozu-proxy/sozu#1877), and so can two backends of one session: an
+    /// HTTP/2 client resets a request and sends another in one segment, and
+    /// the mux closes the backend of the first and dials for the second.
     ///
-    /// The guard compares sessions, not sockets: a session that closes one of
-    /// its own backends and dials another in the same result, on a different
-    /// descriptor's event, gets the freed key back under the same `Rc`, and a
-    /// queued event of the old socket still reaches it.
-    fn ready_if_still_owned(
-        &mut self,
-        token: Token,
-        events: Ready,
-        owner: Option<Rc<RefCell<dyn ProxySession>>>,
-    ) {
-        let still_owned = owner.is_some_and(|owner| {
-            self.sessions
-                .borrow()
-                .slab
-                .get(token.0)
-                .is_some_and(|current| Rc::ptr_eq(current, &owner))
-        });
-        if !still_owned {
+    /// `SessionSlab::was_polled` (`crates/lib/src/session_slab.rs`) refuses
+    /// every token given since `epoll_wait` returned, whoever it was given to:
+    /// the socket behind it was not in the epoll set yet, so the event cannot
+    /// be for it.
+    fn ready_if_same_socket(&mut self, token: Token, events: Ready) {
+        if !self.sessions.borrow().slab.was_polled(token) {
             trace!(
-                "PROXY\t{:?} dropping events {:?} from a socket whose session closed earlier in this epoll result",
+                "PROXY\t{:?} dropping events {:?} from a socket that closed earlier in this epoll result",
                 token, events
             );
             return;
@@ -7456,10 +7423,10 @@ mod accept_ready_tests {
         );
     }
 }
-/// One `epoll_wait` result can hold events for a session that closes while
-/// the loop walks it, after another session took over one of its slab keys.
-/// `Server::ready_if_still_owned` must deliver such an event to nobody
-/// (sozu-proxy/sozu#1877).
+/// One `epoll_wait` result can hold events for a socket that closes while the
+/// loop walks it, after another socket took its slab key, in another session
+/// (sozu-proxy/sozu#1877) or in the same one. `Server::ready_if_same_socket`
+/// must deliver such an event to nobody.
 #[cfg(test)]
 mod event_owner_tests {
     use super::*;
@@ -7541,7 +7508,7 @@ mod event_owner_tests {
     /// session's frontend, the first readiness of the second session, then
     /// the HUP of the first session's backend socket, in that order.
     ///
-    /// To SEE THIS RED: make `Server::ready_if_still_owned` call
+    /// To SEE THIS RED: make `Server::ready_if_same_socket` call
     /// `self.ready(token, events)` unconditionally — the dialing session then
     /// receives the closed backend's HUP under its own backend token.
     #[test]
@@ -7586,10 +7553,9 @@ mod event_owner_tests {
                 Ready::READABLE | Ready::WRITABLE | Ready::HUP,
             ),
         ];
-        let mut owners = Vec::new();
-        server.snapshot_event_owners(batch.iter().map(|(token, _)| *token), &mut owners);
-        for ((token, events), owner) in batch.into_iter().zip(owners.drain(..)) {
-            server.ready_if_still_owned(token, events, owner);
+        sessions.borrow_mut().slab.begin_turn();
+        for (token, events) in batch {
+            server.ready_if_same_socket(token, events);
         }
 
         assert_eq!(
@@ -7605,6 +7571,111 @@ mod event_owner_tests {
             dialing.borrow().delivered,
             vec![dialing_frontend],
             "the closed backend's HUP must not reach the session that reused its token"
+        );
+    }
+
+    /// A session whose first `ready` closes its backend socket and dials
+    /// another backend, as the mux does for an HTTP/2 client that resets a
+    /// request and sends another one in the same segment. It records every
+    /// token it is handed readiness for.
+    struct RedialingSession {
+        sessions: Rc<RefCell<SessionManager>>,
+        frontend: Token,
+        backend: Token,
+        redialed: bool,
+        delivered: Vec<Token>,
+    }
+
+    impl ProxySession for RedialingSession {
+        fn protocol(&self) -> Protocol {
+            Protocol::HTTP
+        }
+        fn ready(&mut self, session: Rc<RefCell<dyn ProxySession>>) -> SessionIsToBeClosed {
+            if !self.redialed {
+                let mut sessions = self.sessions.borrow_mut();
+                sessions.slab.remove(self.backend.0);
+                self.backend = Token(sessions.slab.insert(session));
+                self.redialed = true;
+            }
+            false
+        }
+        fn shutting_down(&mut self) -> SessionIsToBeClosed {
+            true
+        }
+        fn update_readiness(&mut self, token: Token, _events: Ready) {
+            self.delivered.push(token);
+        }
+        fn close(&mut self) {}
+        fn timeout(&mut self, _token: Token) -> SessionIsToBeClosed {
+            false
+        }
+        fn last_event(&self) -> Instant {
+            Instant::now()
+        }
+        fn print_session(&self) {}
+        fn frontend_token(&self) -> Token {
+            self.frontend
+        }
+    }
+
+    /// The same batch within one session: the first event makes it close a
+    /// backend socket and dial another backend, the second is the HUP of the
+    /// socket it has just closed. The mux took that HUP for a dial that the
+    /// new backend refused, and stopped using a healthy backend for a while,
+    /// whichever client asked for it.
+    ///
+    /// To SEE THIS RED: make `SessionSlab::was_polled`
+    /// (`crates/lib/src/session_slab.rs`) answer
+    /// `self.sessions.contains(token.0)` — the session then receives the HUP
+    /// under the token of its new backend.
+    #[test]
+    fn an_event_of_a_closed_backend_is_not_delivered_to_the_next_backend_of_its_session() {
+        let (mut server, _listen_token, _address) =
+            super::accept_ready_tests::server_with_tcp_listener();
+        let sessions = server.sessions.clone();
+
+        let redialing = Rc::new(RefCell::new(RedialingSession {
+            sessions: sessions.clone(),
+            frontend: Token(0),
+            backend: Token(0),
+            redialed: false,
+            delivered: Vec::new(),
+        }));
+        let (frontend, closed_backend) = {
+            let mut sessions = sessions.borrow_mut();
+            let session: Rc<RefCell<dyn ProxySession>> = redialing.clone();
+            let frontend = Token(sessions.slab.insert(session.clone()));
+            let backend = Token(sessions.slab.insert(session));
+            let mut redialing = redialing.borrow_mut();
+            redialing.frontend = frontend;
+            redialing.backend = backend;
+            sessions.incr();
+            (frontend, backend)
+        };
+
+        sessions.borrow_mut().slab.begin_turn();
+        server.ready_if_same_socket(frontend, Ready::READABLE);
+        assert_eq!(
+            redialing.borrow().backend,
+            closed_backend,
+            "precondition: the dial must reuse the key the session freed in this batch"
+        );
+        server.ready_if_same_socket(
+            closed_backend,
+            Ready::READABLE | Ready::WRITABLE | Ready::HUP,
+        );
+        assert_eq!(
+            redialing.borrow().delivered,
+            vec![frontend],
+            "the closed backend's HUP must not reach the backend that took its token"
+        );
+
+        sessions.borrow_mut().slab.begin_turn();
+        server.ready_if_same_socket(closed_backend, Ready::WRITABLE);
+        assert_eq!(
+            redialing.borrow().delivered,
+            vec![frontend, closed_backend],
+            "the new backend's own events, from the next epoll result on, must reach it"
         );
     }
 }
