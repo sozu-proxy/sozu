@@ -243,25 +243,23 @@ impl<T: AsBuffer> Kawa<T> {
         let can_consume = leftmost.saturating_sub(self.storage.start);
         self.storage.consume(can_consume);
 
-        if self.storage.should_shift() {
-            self.shift();
-        } else {
-            self.make_room();
-        }
+        self.make_room();
         #[cfg(debug_assertions)]
         self.check_invariants();
     }
 
     /// Make room in a full Buffer, unless the next write is about to. `consume` does it, and a
-    /// caller should before it reads: its read may have filled the Buffer since.
+    /// caller should before it reads, since its read may have filled the Buffer, and once it
+    /// dropped what it had read, which may leave the Buffer empty far from its start.
     ///
-    /// Past half of the Buffer, `consume` shifts it anyway. Short of that it counts on the next
-    /// write to release more, and there is none when nothing waits in out: the Buffer then
-    /// holds a head that is not whole, or blocks whose converter waits for what follows them,
-    /// as an HTTP/2 converter does for the last of the trailers. Without room for it, what
-    /// they wait for never comes.
+    /// Past half of the Buffer, or once it is empty, this shifts it anyway. Short of that it
+    /// counts on the next write to release more, and there is none when nothing waits in out:
+    /// the Buffer then holds a head that is not whole, or blocks whose converter waits for what
+    /// follows them, as an HTTP/2 converter does for the last of the trailers. Without room for
+    /// it, what they wait for never comes.
     pub fn make_room(&mut self) {
-        if self.out.is_empty() && self.storage.is_full() {
+        let is_stuck = self.out.is_empty() && self.storage.is_full();
+        if is_stuck || self.storage.should_shift() {
             self.shift();
         }
     }
