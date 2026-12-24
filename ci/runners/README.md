@@ -16,9 +16,9 @@ published 2.3.1 refusal case), read `/proc/<main pid>/...` of the hardened (non-
 main, which only a root of a user namespace can do. The protected health-check suite needs the
 same observer to prove that a header value read from a `value_file` leaves no trace in the
 output, logs, listings or saved state of the main and its workers. Each compiled test executable
-therefore runs as root of a private user namespace in the `proc-observer-e2e` job of
-`.github/workflows/ci.yml`, on GitHub-hosted `ubuntu-latest` VMs over the nine cells of
-`pipeline` and `pipeline-full`. Cargo and the checkout stay owned by the normal runner user. Each executable crosses
+therefore runs as root of a private user namespace in the `proc-observer-e2e`
+and `proc-observer-full` jobs of `.github/workflows/ci.yml`, on GitHub-hosted `ubuntu-latest`
+VMs over the nine cells of `pipeline` and `pipeline-full`. Cargo and the checkout stay owned by the normal runner user. Each executable crosses
 three stages, `sudo setpriv --reuid <uid> --regid <gid> --clear-groups --inh-caps +sys_admin
 --ambient-caps +sys_admin unshare --user --map-root-user -- <ELF>`:
 

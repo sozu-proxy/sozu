@@ -29,7 +29,7 @@
 //! `#[ignore]`d so a contributor's `cargo test` stays fast; CI runs the compiled
 //! test executable under `sudo setpriv … unshare --user --map-root-user`, which
 //! maps the normal runner owner UID/GID to namespace root, in the
-//! `proc-observer-e2e` job of
+//! `proc-observer-e2e` and `proc-observer-full` jobs of
 //! `.github/workflows/ci.yml`. Run it by hand as root of a user namespace, for
 //! example:
 //!
