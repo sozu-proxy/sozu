@@ -38,7 +38,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tokio::{
@@ -86,6 +86,10 @@ struct RawResponse {
     single_write: bool,
     /// Whether the HEADERS frame of the final response is left out.
     no_head: bool,
+    /// How long the connection stays open behind a response, its frames read,
+    /// before the usual 100 ms: closing it earlier would lose what sozu has
+    /// not read yet for want of a client that does.
+    hold: Duration,
 }
 
 impl Default for RawResponse {
@@ -101,6 +105,7 @@ impl Default for RawResponse {
             serve_second_stream: false,
             single_write: false,
             no_head: false,
+            hold: Duration::ZERO,
         }
     }
 }
@@ -334,6 +339,17 @@ impl RawH2ResponseBackend {
                             .await;
                     }
 
+                    let hold_until = Instant::now() + response_snapshot.hold;
+                    while Instant::now() < hold_until && !stop_thread.load(Ordering::Relaxed) {
+                        const SLICE: Duration = Duration::from_millis(50);
+                        let slice_end = Instant::now() + SLICE;
+                        peer.read_frames(&mut stream, SLICE, Until::Timeout).await;
+                        // It returns earlier only once sozu closed its side.
+                        if Instant::now() < slice_end {
+                            break;
+                        }
+                    }
+
                     // Give sozu time to consume the response before we FIN.
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     drop(stream);
@@ -435,6 +451,12 @@ impl RawH2ResponseBackend {
     /// when `true`: what is left of it is DATA.
     pub fn set_no_head(&self, no_head: bool) {
         self.response.lock().unwrap().no_head = no_head;
+    }
+
+    /// Keep the connection open for `hold` behind subsequent responses, or
+    /// until sozu closes it or this backend stops, for a client that reads late.
+    pub fn set_hold(&self, hold: Duration) {
+        self.response.lock().unwrap().hold = hold;
     }
 
     #[allow(dead_code)]

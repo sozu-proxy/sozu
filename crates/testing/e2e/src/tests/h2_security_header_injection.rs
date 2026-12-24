@@ -29,8 +29,9 @@
 //! way to exercise sozu's filter is to build the header block by hand.
 
 use std::{
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream},
+    os::fd::RawFd,
     thread,
     time::{Duration, Instant},
 };
@@ -43,13 +44,17 @@ use sozu_command_lib::{
     },
 };
 
+use sozu_lib::protocol::mux::hpack::Decoder;
+
 use super::h2_utils::{
     H2_ERROR_PROTOCOL_ERROR, H2_FLAG_END_STREAM, H2_FRAME_DATA, H2_FRAME_HEADERS, H2Frame,
-    collect_response_frames, contains_goaway, contains_rst_stream, contains_rst_stream_with_error,
-    decode_status, h2_handshake, log_frames, parse_h2_frames, raw_h2_connection,
+    collect_response_frames, connect_with_small_receive_buffer, contains_goaway,
+    contains_rst_stream, contains_rst_stream_with_error, decode_status, grow_receive_buffer,
+    h2_handshake, h2_handshake_with_initial_window, log_frames, parse_h2_frames, raw_h2_connection,
     rejected_with_goaway_or_rst, setup_h2_listener_only, setup_h2_test, stream_status_matches,
     teardown, verify_sozu_alive,
 };
+use super::interim_response_tests::shrink_send_buffer;
 use crate::{
     mock::{
         aggregator::SimpleAggregator, async_backend::BackendHandle as AsyncBackend,
@@ -480,6 +485,309 @@ fn test_h2_request_trailers_follow_last_chunk_h1_backend() {
             3,
             "H2->H1: request trailers follow the last chunk (RFC 9112 §7.1)",
             try_h2_request_trailers_follow_last_chunk_h1_backend
+        ),
+        State::Success
+    );
+}
+
+// ============================================================================
+// Trailers behind a body that fills Sōzu's buffer
+// ============================================================================
+
+/// The payload of one DATA frame of the default `SETTINGS_MAX_FRAME_SIZE`: it
+/// leaves nine bytes of the buffer of a stream.
+const FULL_FRAME: usize = 16_384;
+
+/// Trailers of about two kilobytes, more than what goes out of a buffer
+/// between two frames.
+fn trailers_with_details() -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut trailers = vec![
+        (b"grpc-status".to_vec(), b"0".to_vec()),
+        (b"grpc-message".to_vec(), b"all is well".to_vec()),
+    ];
+    for index in 0..16 {
+        trailers.push((format!("x-detail-{index}").into_bytes(), vec![b't'; 120]));
+    }
+    trailers
+}
+
+/// The trailer section and the end of a chunked HTTP/1.1 message that carries
+/// `trailers`, from its last chunk.
+fn h1_end_with(trailers: &[(Vec<u8>, Vec<u8>)]) -> String {
+    let mut end = String::from("\r\n0\r\n");
+    for (name, value) in trailers {
+        end.push_str(&String::from_utf8_lossy(name));
+        end.push_str(": ");
+        end.push_str(&String::from_utf8_lossy(value));
+        end.push_str("\r\n");
+    }
+    end.push_str("\r\n");
+    end
+}
+
+/// The content of the chunked `body`, up to its last chunk.
+fn dechunk(mut body: &str) -> Option<String> {
+    let mut content = String::new();
+    loop {
+        let (size, rest) = body.split_once("\r\n")?;
+        let size = usize::from_str_radix(size, 16).ok()?;
+        if size == 0 {
+            return Some(content);
+        }
+        content.push_str(rest.get(..size)?);
+        body = rest.get(size..)?.strip_prefix("\r\n")?;
+    }
+}
+
+/// The window of a peer that reads little: what it lets through frees less of
+/// the buffer than [`trailers_with_details`] take.
+const SMALL_WINDOW: u32 = 500;
+
+/// An HTTP/2 client sends its trailers right behind a DATA frame that fills the
+/// buffer of its stream, for an HTTP/2 backend whose window lets little of it
+/// through: the backend gets the body and the trailers whole.
+///
+/// TO SEE THIS RED: have `store_or_own`
+/// (`crates/kawa/src/protocol/h2/headers.rs`) refuse what the buffer has no room
+/// for: the stream is reset, and the backend gets a request cut short.
+fn try_h2_request_trailers_behind_a_full_buffer() -> State {
+    const NAME: &str = "H2-TRAILER-FULL-REQUEST";
+    let (mut worker, front_port, _) = setup_h2_listener_only(NAME);
+    worker.send_proxy_request_type(RequestType::AddCluster(Cluster {
+        http2: Some(true),
+        ..Worker::default_cluster("cluster_0")
+    }));
+    let back_address = create_local_address();
+    let mut backend = H2Backend::start_with_stream_window(NAME, back_address, "pong", SMALL_WINDOW);
+    worker.send_proxy_request_type(RequestType::AddBackend(Worker::default_backend(
+        "cluster_0",
+        "cluster_0-0",
+        back_address,
+        None,
+    )));
+    worker.read_to_last();
+
+    let mut tls = raw_h2_connection(([127, 0, 0, 1], front_port).into());
+    h2_handshake(&mut tls);
+    // Sōzu learns the window of the backend with a first request, and keeps
+    // the connection for the second one.
+    tls.write_all(&H2Frame::headers(1, request_for(b"GET"), true, true).encode())
+        .unwrap();
+    tls.flush().unwrap();
+    let first = read_h2_frames_until(&mut tls, Duration::from_secs(2), |frames| {
+        ends_stream(frames, 1)
+    });
+
+    let trailers = trailers_with_details();
+    let content = vec![b'd'; FULL_FRAME];
+    let mut block = Vec::new();
+    for (name, value) in &trailers {
+        push_literal(&mut block, name, value);
+    }
+    let mut request = H2Frame::headers(3, request_for(b"POST"), true, false).encode();
+    request.extend(H2Frame::data(3, content.clone(), false).encode());
+    request.extend(H2Frame::headers(3, block, true, true).encode());
+    tls.write_all(&request).unwrap();
+    tls.flush().unwrap();
+    let frames = read_h2_frames_until(&mut tls, Duration::from_secs(5), |frames| {
+        ends_stream(frames, 3) || contains_rst_stream(frames)
+    });
+    log_frames("full buffer, H2 backend", &frames);
+
+    drop(tls);
+    let recorded = backend.recorded_requests();
+    backend.stop();
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+    let received = recorded.last().is_some_and(|request| {
+        request.method == "POST"
+            && request.body == content
+            && request
+                .trailers
+                .iter()
+                .map(|(name, value)| (name.as_bytes(), value.as_slice()))
+                .eq(trailers
+                    .iter()
+                    .map(|(name, value)| (name.as_slice(), value.as_slice())))
+    });
+    let answered = stream_status_matches(&first, 1, 200) && stream_status_matches(&frames, 3, 200);
+    if received && answered && stopped {
+        State::Success
+    } else {
+        println!("full buffer, request FAIL — received={received} answered={answered}");
+        State::Fail
+    }
+}
+
+#[test]
+fn test_h2_request_trailers_behind_a_full_buffer() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H2->H2: request trailers behind a body the backend does not read",
+            try_h2_request_trailers_behind_a_full_buffer
+        ),
+        State::Success
+    );
+}
+
+/// Make `backend` answer with `content` and `trailers` in one write, and wait
+/// for a client that reads late.
+fn answer_at_once(backend: &RawH2ResponseBackend, content: &[u8], trailers: &[(Vec<u8>, Vec<u8>)]) {
+    backend.set_body_with_delay(content, Duration::ZERO);
+    backend.set_trailers(Some(trailers.to_vec()));
+    backend.set_single_write(true);
+    backend.set_hold(Duration::from_secs(5));
+}
+
+/// An HTTP/2 backend sends its trailers right behind a DATA frame that fills
+/// the buffer of the stream, for an HTTP/2 client whose window lets little of it
+/// through: once it opens, the client gets the body and the trailers whole.
+///
+/// TO SEE THIS RED: as [`try_h2_request_trailers_behind_a_full_buffer`]. The
+/// client gets the start of the body, then a reset.
+fn try_h2_response_trailers_behind_a_full_buffer_h2_client() -> State {
+    let trailers = trailers_with_details();
+    let content = vec![b'd'; FULL_FRAME];
+    let (mut worker, backend, front_port) =
+        setup_h2_front_with_raw_h2_backend("H2-TRAILER-FULL-RESPONSE-H2");
+    answer_at_once(&backend, &content, &trailers);
+    let mut tls = raw_h2_connection(([127, 0, 0, 1], front_port).into());
+    h2_handshake_with_initial_window(&mut tls, SMALL_WINDOW);
+    tls.write_all(&H2Frame::headers(1, request_for(b"GET"), true, true).encode())
+        .unwrap();
+    tls.flush().unwrap();
+    let mut frames = read_h2_frames_until(&mut tls, Duration::from_secs(2), |frames| {
+        stream_data(frames, 1).len() >= SMALL_WINDOW as usize
+    });
+    // The trailers follow the DATA frame in the same write of the backend.
+    thread::sleep(Duration::from_millis(200));
+    tls.write_all(&H2Frame::window_update(1, 1 << 20).encode())
+        .unwrap();
+    tls.flush().unwrap();
+    frames.extend(read_h2_frames_until(
+        &mut tls,
+        Duration::from_secs(2),
+        |frames| ends_stream(frames, 1) || contains_rst_stream(frames),
+    ));
+    log_frames("full buffer, H2 client", &frames);
+
+    // The trailers may refer to the entries the head added to the table.
+    let mut decoder = Decoder::new();
+    let mut last_block = Vec::new();
+    for (_, _, _, payload) in frames
+        .iter()
+        .filter(|(kind, _, _, _)| *kind == H2_FRAME_HEADERS)
+    {
+        last_block.clear();
+        decoder
+            .decode_with_cb(payload, |name, value| {
+                last_block.push((name.into_owned(), value.into_owned()));
+            })
+            .expect("Sōzu writes valid HPACK");
+    }
+    let received = stream_data(&frames, 1) == content
+        && last_block == trailers
+        && ends_stream(&frames, 1)
+        && !contains_rst_stream(&frames);
+
+    drop(tls);
+    drop(backend);
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+    if received && stopped {
+        State::Success
+    } else {
+        println!("full buffer, H2 client FAIL — received={received} stopped={stopped}");
+        State::Fail
+    }
+}
+
+#[test]
+fn test_h2_response_trailers_behind_a_full_buffer_h2_client() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H2->H2: response trailers behind a body the client does not read",
+            try_h2_response_trailers_behind_a_full_buffer_h2_client
+        ),
+        State::Success
+    );
+}
+
+/// As [`try_h2_response_trailers_behind_a_full_buffer_h2_client`], for an
+/// HTTP/1.1 client that lets its socket fill up before it reads.
+///
+/// How much a socket holds is the kernel's to say, so the bodies grow by steps
+/// shorter than the trailers: for one of them, the buffer has no room left when
+/// the trailers come.
+///
+/// TO SEE THIS RED: as [`try_h2_request_trailers_behind_a_full_buffer`]. A
+/// client gets a body without its end.
+fn try_h2_response_trailers_behind_a_full_buffer_h1_client() -> State {
+    const STEP: usize = 5_000;
+    let mut trailers = trailers_with_details();
+    for index in 16..40 {
+        trailers.push((format!("x-detail-{index}").into_bytes(), vec![b't'; 120]));
+    }
+    let end = h1_end_with(&trailers);
+    assert!(end.len() > STEP);
+    let (mut worker, backend, mut h1_backend, front_addr) =
+        setup_h1_front_with("H2-TRAILER-FULL-RESPONSE-H1", shrink_send_buffer);
+    let mut cut_short = Vec::new();
+    for length in (1..=6).map(|steps| steps * STEP) {
+        let content = "d".repeat(length);
+        answer_at_once(&backend, content.as_bytes(), &trailers);
+        let asked = backend.connections_received();
+        let mut client = connect_with_small_receive_buffer(front_addr);
+        client
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while backend.connections_received() == asked && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        // The mock backend reads for up to half a second before it answers.
+        thread::sleep(Duration::from_millis(700));
+        grow_receive_buffer(&client);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut wire = Vec::new();
+        let mut buffer = [0u8; FULL_FRAME];
+        while !wire.ends_with(end.as_bytes()) && Instant::now() < deadline {
+            match client.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => wire.extend_from_slice(&buffer[..count]),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+        }
+        let wire = String::from_utf8_lossy(&wire);
+        let body = wire.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+        if dechunk(body).as_deref() != Some(&content) || !body.ends_with(&end) {
+            cut_short.push((length, body.len()));
+        }
+    }
+    println!("full buffer, H1 client: bodies cut short {cut_short:?}");
+    drop(backend);
+    h1_backend.stop_and_get_aggregator();
+    worker.soft_stop();
+    if worker.wait_for_server_stop() && cut_short.is_empty() {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_h2_response_trailers_behind_a_full_buffer_h1_client() {
+    assert_eq!(
+        repeat_until_error_or(
+            1,
+            "H1->H2: response trailers behind a body the client does not read",
+            try_h2_response_trailers_behind_a_full_buffer_h1_client
         ),
         State::Success
     );
@@ -1133,9 +1441,25 @@ fn setup_h1_front_with_raw_h2_backend(
     AsyncBackend<SimpleAggregator>,
     SocketAddr,
 ) {
+    setup_h1_front_with(name, |_| ())
+}
+
+/// As [`setup_h1_front_with_raw_h2_backend`], where `configure` gets the
+/// listening socket before the worker does: what it sets there, each accepted
+/// socket inherits.
+fn setup_h1_front_with(
+    name: &str,
+    configure: impl FnOnce(RawFd),
+) -> (
+    Worker,
+    RawH2ResponseBackend,
+    AsyncBackend<SimpleAggregator>,
+    SocketAddr,
+) {
     let front_port = provide_port();
     let front_address = SocketAddress::new_v4(127, 0, 0, 1, front_port);
     let (config, listeners, state) = Worker::empty_http_config(front_address.clone().into());
+    configure(listeners.http[0].1);
     let mut worker = Worker::start_new_worker_owned(name, config, listeners, state);
     worker.send_proxy_request_type(RequestType::AddHttpListener(
         ListenerBuilder::new_http(front_address.clone())

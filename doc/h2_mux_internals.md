@@ -208,7 +208,7 @@ connection, and only the bucket that supplied it ever rotates
 
 Located in `kawa::h2::headers`, this function parses the `priority` HTTP header value:
 
-```rust crates/kawa/src/protocol/h2/headers.rs:668
+```rust crates/kawa/src/protocol/h2/headers.rs:669
 pub fn parse_rfc9218_priority(value: &[u8]) -> (u8, bool) {
 ```
 
@@ -2075,7 +2075,7 @@ All HPACK decode callbacks of `kawa::h2::headers` use fallible writes to kawa st
 The helper that stores one regular header returns a typed rejection instead of
 writing past the buffer:
 
-```rust crates/kawa/src/protocol/h2/headers.rs:605-607
+```rust crates/kawa/src/protocol/h2/headers.rs:606-608
 if kawa.storage.write_all(stored).is_err() {
     return Err(RejectReason::OversizedPseudoValue);
 }

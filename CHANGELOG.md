@@ -43,6 +43,11 @@
 ### Fixed
 
 - `sozu-pulsar-connector` acknowledges the messages of a batch once Sōzu has loaded it, and no longer when it receives them. The broker forgets a message once it is acknowledged, so every message waiting in the current batch was lost when the connector stopped, or when Sōzu restarted or could not be reached: up to `max-requests` messages, or what came in during `max-wait-time`. They are now consumed again, in order, when the connector starts. A batch that workers refused in part is acknowledged, since Sōzu has applied the rest of it and would refuse the same requests again; the connector still stops with the error, as before. A request larger than what Sōzu reads in a state file (`max_command_buffer_size`, 200 kB at least) is logged and left out of the batch, where it would block every message after it. The connector also no longer sends empty batches. No release of Sōzu contains the connector yet; the standalone `sozu-pulsar-connector` 0.3.0 has the defect.
+<!-- changelog-slot:trailers-behind-a-full-buffer -->
+
+### Fixed
+
+- A response or a request whose HTTP/2 trailers came while its body still filled Sōzu's buffer was cut short. A peer that reads slowly, or an HTTP/2 one that keeps its window closed, leaves a body in that buffer; the trailers behind it had no room there, Sōzu took them for malformed ones and reset the stream (`PROTOCOL_ERROR`, `INVALID TRAILERS` in the logs). An HTTP/2 client got the start of the body and a reset, an HTTP/1.1 client a body without its end. A gRPC response to a slow client could meet it, since `grpc-status` is a trailer. Trailers are now kept apart when the buffer is full, within the 8 KiB they may take for a stream. Covered by `test_h2_response_trailers_behind_a_full_buffer_h2_client`, `test_h2_response_trailers_behind_a_full_buffer_h1_client` and `test_h2_request_trailers_behind_a_full_buffer`.
 
 <!-- changelog-slot:pulsar-connector-deadline -->
 

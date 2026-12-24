@@ -25,7 +25,8 @@ use crate::{
     field::{compare_no_case, is_tchar, trim_ows},
     h1::ParserCallbacks,
     repr::Slice,
-    AsBuffer, Block, BodySize, Flags, Kawa, Kind, Pair, ParsingPhase, StatusLine, Store, Version,
+    AsBuffer, Block, BodySize, Buffer, Flags, Kawa, Kind, Pair, ParsingPhase, StatusLine, Store,
+    Version,
 };
 
 /// The size a field block may take once decoded.
@@ -1481,6 +1482,27 @@ where
     Ok(())
 }
 
+/// Keep `bytes` in `storage` when it has room for all of them, or in an
+/// allocation of their own.
+///
+/// [`FieldBlockLimits::max_list_size`] bounds what is kept that way.
+fn store_or_own<T: AsBuffer>(storage: &mut Buffer<T>, bytes: &[u8]) -> Store {
+    let start = storage.end;
+    // Asked before the write, which would leave the bytes that fit behind.
+    if bytes.len() > storage.available_space() || storage.write_all(bytes).is_err() {
+        return Store::from_slice(bytes);
+    }
+    debug_assert_eq!(
+        storage.end,
+        start + bytes.len(),
+        "a store must advance the end of the buffer by what it keeps"
+    );
+    Store::Slice(Slice {
+        start: start as u32,
+        len: bytes.len() as u32,
+    })
+}
+
 /// Read the field block that follows the body of `kawa` as its trailers.
 ///
 /// `elide` is asked for each valid field, by its name in lower case, whether to
@@ -1610,35 +1632,10 @@ where
             value.len() <= v.len() && trim_ows(value).len() == value.len(),
             "a stored trailer value is the received one without surrounding SP / HTAB"
         );
-        let start = kawa.storage.end as u32;
-        let end_before = kawa.storage.end;
-        if kawa.storage.write_all(&k).is_err() || kawa.storage.write_all(value).is_err() {
-            rejected.push(RejectReason::OversizedPseudoValue);
-            invalid_trailers = true;
-            return;
-        }
-        // Both writes succeeded, so storage.end advanced by exactly key+value
-        // and the two slices tile [start, end) contiguously (key first, then
-        // value at `start + len_key`).
-        debug_assert_eq!(
-            kawa.storage.end,
-            end_before + k.len() + value.len(),
-            "trailer write must advance storage.end by key.len() + the trimmed value length"
-        );
-        let len_key = k.len() as u32;
-        let len_val = value.len() as u32;
-        debug_assert!(
-            (start + len_key + len_val) as usize <= kawa.storage.end,
-            "trailer key+val slices must stay within the written storage region"
-        );
-        let key = Store::Slice(Slice {
-            start,
-            len: len_key,
-        });
-        let val = Store::Slice(Slice {
-            start: start + len_key,
-            len: len_val,
-        });
+        // The body may fill the buffer while the peer it goes to does not read:
+        // a trailer has to be kept all the same, for its frame is consumed.
+        let key = store_or_own(&mut kawa.storage, &k);
+        let val = store_or_own(&mut kawa.storage, value);
         kawa.push_block(Block::Header(Pair { key, val }));
     });
 
@@ -1692,6 +1689,9 @@ where
         end_header: true,
         end_stream: true,
     }));
+    // Everything has been parsed: a buffer is not to shift past what is left to
+    // parse, and the trailers it holds may be written in several times.
+    kawa.storage.head = kawa.storage.end;
     kawa.parsing_phase = ParsingPhase::Terminated;
     Ok(())
 }
@@ -1702,7 +1702,7 @@ mod tests {
     use crate::{
         h1,
         h2::{hpack::Encoder, settings::MAX_HEADER_LIST_SIZE},
-        Buffer, Chunk, ChunkHeader, OutBlock,
+        Chunk, ChunkHeader, OutBlock,
     };
 
     struct Storage(Vec<u8>);
@@ -3439,6 +3439,102 @@ mod tests {
             has_te_chunked,
             "H2→H1 chunked body must emit Transfer-Encoding: chunked for trailer support"
         );
+    }
+
+    /// The body of a message may fill its buffer while the peer it goes to does
+    /// not read. The trailers behind it are kept whatever room is left, and are
+    /// written whole however little the peer reads at a time.
+    ///
+    /// TO SEE THIS RED: have `store_or_own` write what fits and refuse the
+    /// block for the rest, or keep a part of a field in the buffer.
+    #[test]
+    fn trailers_are_kept_whatever_room_the_body_leaves() {
+        let fields: [(&[u8], &[u8]); 3] = [
+            (b"grpc-status", b"0"),
+            (b"grpc-message", b" all is well "),
+            (b"x-empty", b""),
+        ];
+        let kept = fields.map(|(name, value)| (name.to_owned(), trim_ows(value).to_owned()));
+        let size: usize = kept
+            .iter()
+            .map(|(name, value)| name.len() + value.len())
+            .sum();
+        let body = b"0123456789abcdef".repeat(4);
+        for room in 0..=size + 1 {
+            let mut kawa: Message = Kawa::new(
+                Kind::Response,
+                Buffer::new(Storage(vec![0; body.len() + room])),
+            );
+            kawa.storage.write_all(&body).expect("the body fits");
+            kawa.storage.head = kawa.storage.end;
+            kawa.body_size = BodySize::Chunked;
+            kawa.push_block(Block::ChunkHeader(ChunkHeader {
+                length: Store::Static(b"40"),
+            }));
+            kawa.push_block(Block::Chunk(Chunk {
+                data: Store::Slice(Slice {
+                    start: 0,
+                    len: body.len() as u32,
+                }),
+            }));
+            kawa.push_block(Block::Flags(Flags {
+                end_body: false,
+                end_chunk: true,
+                end_header: false,
+                end_stream: false,
+            }));
+
+            let (result, report, _) = run_trailer(&mut kawa, &fields);
+            assert_eq!(result, Ok(()), "room for {room} bytes");
+            assert_eq!(report, FieldBlockReport::default());
+            assert!(kawa.is_terminated());
+            assert_eq!(stored_fields(&kawa), kept, "room for {room} bytes");
+            assert_eq!(
+                &kawa.storage.buffer()[..body.len()],
+                body,
+                "the body is untouched"
+            );
+            // What the buffer holds past the body is what the fields refer to:
+            // a name or a value is there whole or not at all.
+            let in_buffer: usize = kawa
+                .blocks
+                .iter()
+                .filter_map(|block| match block {
+                    Block::Header(pair) => Some([&pair.key, &pair.val]),
+                    _ => None,
+                })
+                .flatten()
+                .filter(|store| matches!(store, Store::Slice(_)))
+                .map(Store::len)
+                .sum();
+            assert_eq!(kawa.storage.end, body.len() + in_buffer);
+            assert_eq!(in_buffer == size, room >= size, "room for {room} bytes");
+
+            kawa.prepare(&mut h1::BlockConverter);
+            let mut written = Vec::new();
+            while !kawa.is_completed() {
+                // The buffer moves its bytes to its start as they are consumed.
+                let step: Vec<u8> = kawa
+                    .as_io_slice()
+                    .iter()
+                    .flat_map(|slice| slice.to_vec())
+                    .take(7)
+                    .collect();
+                assert!(!step.is_empty(), "a message to write holds bytes");
+                written.extend_from_slice(&step);
+                kawa.consume(step.len());
+            }
+            let mut expected = b"40\r\n".to_vec();
+            expected.extend_from_slice(&body);
+            expected.extend_from_slice(
+                b"\r\n0\r\ngrpc-status: 0\r\ngrpc-message: all is well\r\nx-empty: \r\n\r\n",
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&written),
+                String::from_utf8_lossy(&expected),
+                "room for {room} bytes"
+            );
+        }
     }
 
     /// A trailer block ends a chunked body with the last chunk `0\r\n`

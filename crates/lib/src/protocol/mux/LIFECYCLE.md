@@ -2752,6 +2752,21 @@ empty line were written after the body. Pinned by
 `test_h2_length_framed_request_trailers_keep_h1_backend_framing`
 (`crates/testing/e2e/src/tests/h2_security_header_injection.rs`).
 
+**An H2 trailer block is kept whatever room the body leaves.** One DATA frame
+of 16384 bytes fills the buffer of its stream, and stays there while the peer
+it goes to does not read, or keeps its window closed. The trailer HEADERS frame
+behind it is not flow-controlled (RFC 9113 §6.9), and nothing can put it back
+once it is decoded: `kawa::h2::headers::decode_trailers` writes each name and
+each value into the buffer when it has room for it whole, and into an
+allocation of its own otherwise. `pkawa::MAX_TRAILER_BYTES` bounds what a
+stream may hold that way. A block refused for want of room used to reset the
+stream, as a malformed one does. Pinned by
+`trailers_are_kept_whatever_room_the_body_leaves`
+(`crates/kawa/src/protocol/h2/headers.rs`) and, end to end, by
+`test_h2_request_trailers_behind_a_full_buffer` and
+`test_h2_response_trailers_behind_a_full_buffer_h2_client`
+(`crates/testing/e2e/src/tests/h2_security_header_injection.rs`).
+
 **No end-of-body framing or trailer section follows the head of a response
 without a body towards an H1 client.** A response to HEAD, a 204 or a 304 has no body by definition
 (RFC 9110 §9.3.2, §15.3.5, §15.4.5), and an H1 client reads it as ending with

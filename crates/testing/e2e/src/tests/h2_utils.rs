@@ -1680,3 +1680,29 @@ pub(crate) fn connect_with_small_receive_buffer(addr: SocketAddr) -> std::net::T
     );
     std::net::TcpStream::from(fd)
 }
+
+/// Let a client made by [`connect_with_small_receive_buffer`] read at full
+/// speed from now on: behind a small window the kernel paces the sender with
+/// its timers, a few kilobytes per second.
+pub(crate) fn grow_receive_buffer(client: &std::net::TcpStream) {
+    use std::os::fd::AsRawFd;
+
+    let size: libc::c_int = 1 << 20;
+    // SAFETY: `size` is a valid `c_int` for `SO_RCVBUF`, and `client` outlives
+    // the call.
+    let rc = unsafe {
+        libc::setsockopt(
+            client.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            &size as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(
+        rc,
+        0,
+        "could not grow SO_RCVBUF: {}",
+        std::io::Error::last_os_error()
+    );
+}
