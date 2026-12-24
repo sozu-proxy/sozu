@@ -2129,7 +2129,10 @@ top of `Mux::ready_inner`, for a linger started by a timeout or a soft stop,
 neither of which holds the proxy. Recycled slots keep their buffers until the
 session drops, at the latest at the short deadline. With that, lingering after
 an error costs a session slot, two stream buffers per recycled slot and a
-socket for at most 1 s and 256 KiB of reads. Pinned by
+socket for at most 1 s and 256 KiB of reads. The write side is shut by then, so
+what a recycled slot still holds does not delay the close that the client's EOF
+decides (`Mux::delay_close_for_frontend_flush`). Pinned by
+`a_lingering_session_closes_at_the_clients_eof_whatever_its_streams_hold`,
 `an_error_goaway_lingers_under_the_short_budget_and_a_graceful_one_keeps_its_own`,
 `an_error_goaway_linger_releases_its_streams_and_backends_when_it_starts`
 and `an_error_goaway_linger_pending_on_close_notify_releases_before_pending_links`

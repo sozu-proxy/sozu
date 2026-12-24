@@ -2626,8 +2626,12 @@ impl<
     /// back is not written, and nothing opens that window any more. The inner
     /// loop of `Mux::ready_inner` then found the same bytes pending until it
     /// reached `MAX_LOOP_ITERATIONS`.
+    ///
+    /// Never for a frontend that lingers either: its write side is shut, so
+    /// what a stream still holds behind an error GOAWAY stays there. The drain
+    /// decides alone when the session closes.
     fn delay_close_for_frontend_flush(&mut self, reason: &'static str) -> bool {
-        if self.client_is_gone() {
+        if self.client_is_gone() || self.frontend.is_lingering() {
             return false;
         }
         let _ = self.frontend.initiate_close_notify();
@@ -6836,6 +6840,48 @@ mod tests {
             counted_ready_pass(&mut mux),
             (SessionResult::Close, 0),
             "nothing more can be sent to a client whose window can no longer open"
+        );
+    }
+
+    /// An error GOAWAY gives up on the streams, whatever they still hold, and
+    /// the lingering close behind it has shut the write side. The client's EOF
+    /// ends the drain, and the pass that reads it closes the session, which
+    /// used to stay until the deadline of the linger for output that could not
+    /// leave any more.
+    ///
+    /// TO SEE THIS RED: in `Mux::delay_close_for_frontend_flush`, drop
+    /// `self.frontend.is_lingering()`; the pass answers `Continue`.
+    #[test]
+    fn a_lingering_session_closes_at_the_clients_eof_whatever_its_streams_hold() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, client, _backend) = response_behind_a_closed_window(&pool);
+        let Connection::H2(h2) = &mut mux.frontend else {
+            unreachable!("the frontend speaks HTTP/2")
+        };
+        let queued = h2.core.goaway(H2Error::EnhanceYourCalm);
+        assert!(
+            matches!(queued, MuxResult::Continue),
+            "premise: the GOAWAY is queued, got {queued:?}"
+        );
+        assert_eq!(
+            counted_ready_pass(&mut mux),
+            (SessionResult::Continue, 0),
+            "premise: the session waits for the end of what the client sends"
+        );
+        assert!(
+            mux.frontend.is_lingering()
+                && mux
+                    .frontend
+                    .has_pending_write_including_streams(&mux.context),
+            "premise: the frontend lingers, and a stream still holds its response"
+        );
+
+        half_close(&mut mux, &client);
+
+        assert_eq!(
+            counted_ready_pass(&mut mux),
+            (SessionResult::Close, 0),
+            "nothing is left to read, and nothing can be written"
         );
     }
 
