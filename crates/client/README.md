@@ -12,12 +12,21 @@ This client is under development, you can use it, but it may have bugs.
 To install this dependency, just add the following line to your Cargo.toml manifest.
 
 ```toml
-sozu-client = "^0.7.2"
+sozu-client = "^2.3.8"
 sozu-command-lib = "^2.3.8"
 ```
 
-Version 0.7.2 requires `sozu-command-lib` 2.3.8, the Sōzu 2.3.8 protocol
-types; it makes no promise about newer Sōzu versions.
+`sozu-client` has the version number of Sōzu since it moved to its repository:
+version 2.3.8 comes after 0.7.2, the last one that crates.io has until the next
+release of Sōzu. Until then, name this repository in the dependency:
+
+```toml
+sozu-client = { git = "https://github.com/sozu-proxy/sozu" }
+sozu-command-lib = { git = "https://github.com/sozu-proxy/sozu" }
+```
+
+Each version requires the `sozu-command-lib` of the same number, the protocol
+types of that Sōzu; it makes no promise about newer Sōzu versions.
 It requires Rust 1.98.0 or newer. Keep `sozu-client` and `sozu-command-lib` on
 compatible versions so request types are shared by both crates.
 Direct `send` returns an explicit Sōzu `Failure` as an error with the full

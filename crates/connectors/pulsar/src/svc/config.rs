@@ -273,4 +273,17 @@ mod tests {
         );
         assert!(pulsar.tls_allow_insecure_connection);
     }
+
+    /// The README tells to start from it.
+    #[test]
+    fn the_example_is_a_file_for_the_connector_and_for_the_exporter() {
+        let example = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/example.config.toml"));
+
+        let connector =
+            ConnectorConfiguration::try_from(example.to_owned()).expect("a file for the connector");
+        let exporter = ExporterFileConfig::try_from(example).expect("a file for the exporter");
+
+        assert_eq!(connector.pulsar, exporter.pulsar);
+        assert!(exporter.sentry.is_some(), "it has a [sentry] section");
+    }
 }

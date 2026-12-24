@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The crate moved from `CleverCloud/sozu-client` to the repository of Sōzu, and
+  takes its version number: 2.3.8 comes after 0.7.2, and the next version is the
+  one of the next Sōzu.
 - Resolve a relative `command_socket` from the directory of Sōzu's configuration
   file, as Sōzu does. `config::canonicalize_command_socket` returned the path of
   the configuration file itself, and `ConnectionProperties::try_from` kept the

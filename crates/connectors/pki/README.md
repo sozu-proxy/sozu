@@ -28,6 +28,13 @@ Set the values. You can set these things:
 - the path to Sōzu's configuration
 - the address of the HTTPS listener where Sōzu will load it's certificates
 
+Without `--config`, the connector looks for a file named `config.toml` in these
+directories: `/usr/share/sozu-pki-connector`, `/etc/sozu-pki-connector`,
+`$HOME/.config/sozu-pki-connector`, `$HOME/.local/share/sozu-pki-connector` and
+the working directory. It reads every one that exists, in this order, and merges
+them: a key of a later file replaces the same key of an earlier one. With
+`--config`, it reads that file only.
+
 ## Updates
 
 At each `interval`, the connector sends Sōzu the certificates that were added,
@@ -55,10 +62,10 @@ parsed, the connector logs an error and leaves the list Sōzu was given.
 
 ## Metrics
 
-The connector serves `/metrics`, in the Prometheus format, on
-`listening-address`. `http_access_requests_count` and `http_access_requests_duration` are the number
-of requests that this HTTP server answered and the time they took, in
-microseconds, for each method and status.
+The connector serves `/metrics`, in the Prometheus format, on `listening-address`.
+`http_access_requests_count` and `http_access_requests_duration` are the number of
+requests that this HTTP server answered and the time they took, in microseconds,
+for each method and status.
 
 ## Usage
 

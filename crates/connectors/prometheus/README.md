@@ -5,19 +5,22 @@ packages the responses in a Prometheus format and sends them back in a HTTP resp
 
 ## Compatibility
 
-The current branch targets Sōzu 2.3.8
-(`sozu-command-lib` 2.3.8 and `sozu-client` 0.7.2) and requires Rust 1.98.0 or
-newer. Upgrade the connector together with the Sōzu runtime so the command
-protocol types stay aligned. The exporter passes through every metric Sōzu
+The current branch targets Sōzu 2.3.8, with the `sozu-command-lib` and the
+`sozu-client` of this repository, and requires Rust 1.98.0 or newer. Upgrade the
+connector together with the Sōzu runtime so the command protocol types stay
+aligned. The exporter passes through every metric Sōzu
 reports generically, without a connector-side allow-list.
 
 ## Configure
 
 The connector is configured through a TOML file (see [`example.config.toml`](./example.config.toml)).
-It is loaded either from the path given with `--config`, or from the first of the
-following locations that exists: `/usr/share/sozu-prometheus-connector/config`,
-`/etc/sozu-prometheus-connector/config`, `$HOME/.config/sozu-prometheus-connector/config`,
-`$HOME/.local/share/sozu-prometheus-connector/config`, or `config` in the working directory.
+
+Without `--config`, the connector looks for a file named `config.toml` in these
+directories: `/usr/share/sozu-prometheus-connector`,
+`/etc/sozu-prometheus-connector`, `$HOME/.config/sozu-prometheus-connector`,
+`$HOME/.local/share/sozu-prometheus-connector` and the working directory. It reads
+every one that exists, in this order, and merges them: a key of a later file
+replaces the same key of an earlier one. With `--config`, it reads that file only.
 
 ```toml
 # Socket address on which to listen. Must be parsable to a SocketAddr.

@@ -4,8 +4,8 @@ listening-address = "0.0.0.0:3000"
 [sozu]
 # Path to Sōzu's configuration file
 configuration = "path/to/sozu/config.toml"
-# Instantiate an internal configuration state object from Sōzu to retrieve
-# deplucated requests and do not forward them.
+# Leave out the requests that change nothing, such as a cluster that the
+# connector has already received. Required.
 deduplicate = false
 
 [sozu.batch]
