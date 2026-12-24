@@ -713,7 +713,18 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
             );
             return MuxResult::Continue;
         };
-        self.arm_timeout(context.now);
+        // A client whose request is whole, or refused, owes nothing more:
+        // what it sends then starts its next one, and waits in the buffer. It
+        // says nothing of the request in flight. The client may have stopped
+        // reading its response and the backend may never answer, so it moves
+        // the deadline of neither (LIFECYCLE invariant 34).
+        let front = &context.streams[stream_id].front;
+        let ahead = self.position.is_server() && (front.is_terminated() || front.is_error());
+        if ahead {
+            self.readiness.interest.remove(Ready::READABLE);
+        } else {
+            self.arm_timeout(context.now);
+        }
         let stream = &mut context.streams[stream_id];
         // The answer registry this request captured when it arrived, not the
         // one a reload may have installed since.
@@ -858,6 +869,9 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                     peer.arm_writable();
                 }
             }
+            return MuxResult::Continue;
+        }
+        if ahead {
             return MuxResult::Continue;
         }
 

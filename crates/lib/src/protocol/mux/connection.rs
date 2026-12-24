@@ -672,6 +672,14 @@ impl<Front: SocketHandler> Connection<Front> {
         forward!(self, has_pending_write())
     }
 
+    /// [`SocketHandler::bytes_sent`] of this connection's socket.
+    pub(super) fn bytes_sent(&self) -> Option<usize> {
+        match self {
+            Connection::H1(c) => c.socket.bytes_sent(),
+            Connection::H2(c) => c.socket.bytes_sent(),
+        }
+    }
+
     /// Connection-level [`Self::has_pending_write`] extended with a per-stream
     /// back-buffer probe (LIFECYCLE §9 invariant 16), for H2 only. H1 falls
     /// back to [`Self::has_pending_write`], which checks the socket alone

@@ -600,7 +600,7 @@ fn test_a_head_uses_the_room_of_the_message_before_it() {
 
 /// Make the sockets `listener` accepts hold a few kilobytes of what Sōzu
 /// writes, where the kernel would let them grow to megabytes.
-fn shrink_send_buffer(listener: RawFd) {
+pub(super) fn shrink_send_buffer(listener: RawFd) {
     let size: libc::c_int = 4096;
     // SAFETY: `size` is a valid `c_int` for `SO_SNDBUF` and outlives the
     // call. A `listener` that is not open makes it fail, which is checked.

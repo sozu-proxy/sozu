@@ -715,6 +715,7 @@ impl HttpsSession {
             // two halves of the session agree by construction.
             configured_peer: self.peer_address,
             recv_memory,
+            bytes_sent: 0,
         };
         let router = mux::Router::new(
             self.configured_backend_timeout,

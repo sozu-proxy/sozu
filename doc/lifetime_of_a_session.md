@@ -1045,6 +1045,9 @@ A session ends when:
 - an H1 response completes and either side closes the connection;
 - an H2 connection ends on GOAWAY, after its streams drain;
 - a protocol error, a flood violation or a timeout forces the close;
+- its client stops reading: during a whole `front_timeout`, it took nothing of
+  what Sōzu holds for it (`Mux::client_stopped_reading`,
+  `crates/lib/src/protocol/mux/mod.rs`; `mux/LIFECYCLE.md` §7.1);
 - the zombie checker decides it is wedged.
 
 On a TLS frontend the close path shuts down the **write side only**
@@ -1167,7 +1170,13 @@ but a draining TCP or WebSocket one (below), that is its `shutting_down` answer.
   announces `Connection: close` only while the backend response headers are
   not parsed yet (`HttpContext::on_response_headers`; once parsed they are
   forwarded as received), and `ConnectionH1::writable` closes the
-  frontend once that response is sent.
+  frontend once that response is sent. A client that stops reading it does not
+  hold the worker: `front_timeout` closes the session, and
+  `Mux::drive_frontend_shutdown_io`, which offers the client its response again
+  on every call, does not move that deadline when the client takes nothing.
+  That call also reads what the client sends behind its request, the start of
+  one that will never be served: left unread, it would turn the close into a
+  reset, and the client would lose the end of its response.
 - **Targeted close.** A `CloseSessions` request applies
   `ProxySession::shutting_down` to the sessions holding a backend connection to
   one cluster or backend (`Server::close_sessions`), and

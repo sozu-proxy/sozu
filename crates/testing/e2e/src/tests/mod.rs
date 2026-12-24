@@ -101,6 +101,7 @@ mod router_path_rule_tests;
 mod shuffle_sharding_tests;
 mod silent_connection_tests;
 mod socket_log_context_tests;
+mod stalled_client_tests;
 mod state_replay_regex_hostname_order_tests;
 mod state_replay_rule_order_tests;
 mod tcp_load_metric_tests;

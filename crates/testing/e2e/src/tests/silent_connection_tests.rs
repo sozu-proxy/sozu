@@ -201,7 +201,7 @@ fn query_metric(worker: &mut Worker, name: &str) -> Option<u64> {
 
 /// Poll `name` until `accept` holds for its value, or `deadline` elapses.
 /// Returns the last value read.
-fn await_metric(
+pub(super) fn await_metric(
     worker: &mut Worker,
     name: &str,
     deadline: Duration,

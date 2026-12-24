@@ -1418,6 +1418,31 @@ re-validates every delivery and puts an early one back — §7.6.
 - Handling: `Mux::timeout` inspects each stream's state (`Mux::timeout_inner`) and
   either writes a default 408/503/504 answer, forcefully terminates, or keeps
   draining.
+- A client that stopped reading: keeping a session past this deadline for the
+  output it still owes its client (the whole response of an H1 stream, the
+  frames of an H2 connection, the records of a TLS one) goes through the
+  `should_write` tail of `Mux::timeout_inner`, which offers that output again,
+  then closes the session if the client took nothing since the deadline was
+  armed (`Mux::client_stopped_reading`). Each expiry used to arm the next one
+  instead, for as long as the client left its connection open.
+  - What the client took is what the kernel took for it,
+    `SocketHandler::bytes_sent` (`crates/lib/src/socket.rs`); `Mux::reschedule`
+    notes it in `MuxTimeouts::frontend_mark` with each new deadline. The bytes a
+    write accepts would not tell: rustls accepts up to 64 KiB that the kernel
+    has refused.
+  - The attempt comes before the question, because a client may read too slowly
+    to raise a WRITABLE edge within `front_timeout`: Linux raises one when a
+    third of the send buffer is free, and takes bytes well before that.
+  - What an H1 client sends behind a request that is whole, or was refused, is
+    not activity (`ahead` in `ConnectionH1::readable`, `h1.rs`). It starts the
+    next request and says nothing of the response in flight, so this deadline
+    stays where it is. The backend's does too: the backend is not woken, for
+    its `writable` would arm it. Handled as the rest of the request, a single
+    byte cleared this deadline for good. A client that still sends the body of
+    its request is active, whether it reads or not, and so is an H2 one that
+    sends HEADERS or DATA.
+  - An H2 stream whose client granted no window is not concerned: nothing is
+    pending on the connection, and the guards of §7.2 bound it.
 - Access-log discriminator: before each `set_default_answer` or
   `forcefully_terminate_answer`, the arm sets
   `stream.context.access_log_message` to a stable token surfaced via
@@ -2281,7 +2306,14 @@ shutdown or listener reload. It:
 1. Initiates the double-GOAWAY (`Mux::shutting_down_inner`).
 2. Drives frontend I/O outside the epoll loop (`drive_frontend_shutdown_io`,
    `mod.rs`) — H2 needs extra passes for the peer's END_STREAM and final TLS
-   flush.
+   flush. `ConnectionH1::writable` arms the frontend deadline on entry, so a
+   pass that an H1 client took nothing from puts the previous deadline back:
+   with one pass every 100 ms, `front_timeout` would otherwise never close a
+   client that stopped reading (§7.1), and the worker would never stop.
+   Unlike the event loop, the pass also reads an H1 client whose request is
+   whole. What it finds starts a request that will never be served, but left
+   unread it would turn the close into a reset, and the client would lose the
+   end of the response in flight.
 3. Checks the graceful-shutdown forced-close deadline: when
    `ConnectionH2::graceful_shutdown_deadline_elapsed` (`h2.rs`) returns
    `true` (i.e. `drain.started_at + drain.graceful_shutdown_deadline <=
@@ -4247,6 +4279,24 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     `peer_provoked_reset_recycles_stream_slot`,
     `content_length_reset_recycles_stream_slot` and
     `reset_of_an_unlinked_stream_recycles_its_slot` (`h2.rs`).
+
+34. **A client that stopped reading is closed at its frontend deadline.** A
+    session is kept past that deadline for output its client has not taken only
+    if the client took something since the deadline was armed (§7.1). Two
+    changes would bring back a connection that lasts as long as its client
+    wants, and a soft stop that never ends: an arm of `Mux::timeout_inner` that
+    keeps the session for such output without setting `should_write`, and a path
+    that moves, or clears, the deadline of a client that takes nothing and has
+    nothing left to send. Pinned by
+    `a_client_that_takes_nothing_is_closed_at_its_deadline`,
+    `a_client_that_takes_a_byte_is_kept_past_its_deadline`,
+    `an_h2_client_that_takes_nothing_is_closed_at_its_deadline`,
+    `an_early_delivery_keeps_what_the_client_had_taken`,
+    `a_drain_pass_pushes_the_deadline_only_for_a_client_that_takes_something`
+    and `bytes_behind_a_whole_request_move_no_deadline`
+    (`mod.rs`), by `a_tcp_handler_counts_the_bytes_its_peer_reads` and
+    `a_tls_handler_counts_the_bytes_its_peer_reads` (`socket.rs`), and end to
+    end by `stalled_client_tests.rs`.
 
 ---
 

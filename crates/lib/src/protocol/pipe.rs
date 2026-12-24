@@ -3938,6 +3938,7 @@ mod tests {
                     session_ulid: Ulid::generate(),
                     configured_peer: None,
                     recv_memory: crate::socket::RecvMemory::default(),
+                    bytes_sent: 0,
                 },
                 listener,
                 Protocol::HTTPS,

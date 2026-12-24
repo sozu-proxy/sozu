@@ -24503,6 +24503,7 @@ pub(super) mod tests {
             session_ulid: Ulid::generate(),
             configured_peer: None,
             recv_memory: Default::default(),
+            bytes_sent: 0,
         };
         (socket, peer, client)
     }
