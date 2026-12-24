@@ -225,7 +225,7 @@ fn response(status: u32, late: bool, http2: bool, rng: &mut Rng) -> (Vec<u8>, Tr
         final_headers(status, indexed, rng)
     } else {
         let version = rng.pick(&["1.1", "1.1", "1.0"]).expect("not empty");
-        let reason = rng.pick(&["", " ", " OK", " As You Like"]);
+        let reason = rng.pick(&["", " ", " OK", " As You Like", " Succès"]);
         let reason = reason.expect("not empty");
         format!("HTTP/{version} {status}{reason}\r\n").into_bytes()
     };
@@ -346,10 +346,12 @@ fn final_headers(status: u32, indexed: bool, rng: &mut Rng) -> Vec<u8> {
 
 /// The wrong protocol, or none.
 fn noise(http2: bool, rng: &mut Rng) -> (Vec<u8>, Truth) {
-    let bytes = match rng.below(4) {
+    let bytes = match rng.below(5) {
         0 => response(200, false, !http2, rng).0,
         1 => b"SSH-2.0-OpenSSH_9.9 Debian-3\r\n".to_vec(),
         2 => b"HTTP/1.1 OK 200\r\n\r\n".to_vec(),
+        // In Latin-1: the proxy refuses it too, with the parser that Sōzu ships.
+        3 => b"HTTP/1.1 200 Succ\xe8s\r\n\r\n".to_vec(),
         _ => vec![0; number(rng, 1..2 * LIMIT)],
     };
     (bytes, Truth::Hopeless { at: 1 })

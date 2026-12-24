@@ -129,6 +129,10 @@ A check fails when:
 - The check times out (`TCP` mode: the connection is not established within
   `timeout` seconds; `HTTP` mode: no response within `timeout` seconds)
 - `HTTP` mode only: the response status code is not accepted
+- `HTTP` mode only: the status line of an HTTP/1.1 response is not valid UTF-8,
+  because its reason phrase is in Latin-1 for instance. The proxy refuses such a
+  response as well, and answers `502`. Built with the `tolerant-http1-parser`
+  feature, Sōzu accepts it in both cases
 
 ### Effect on load balancing
 

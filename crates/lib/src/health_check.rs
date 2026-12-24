@@ -1004,17 +1004,22 @@ fn try_parse_status_line(buf: &[u8], config: &HealthCheckConfig) -> Option<bool>
     let mut head = buf;
     loop {
         let line_end = find_subslice(head, b"\r\n")?;
-        let status_line = std::str::from_utf8(&head[..line_end]).ok()?;
+        let status_line = &head[..line_end];
         // The status line is the prefix before the first CRLF, so it can
         // never be longer than the buffer it was sliced from.
         debug_assert!(
             status_line.len() < head.len(),
             "status line must be a strict prefix ending before the CRLF"
         );
+        // The reason phrase means nothing to a probe, but one in Latin-1 makes
+        // the proxy refuse the response, unless it is built to accept it.
+        if !cfg!(feature = "tolerant-http1-parser") && std::str::from_utf8(status_line).is_err() {
+            return None;
+        }
 
-        let (_, rest) = status_line.split_once(' ')?;
-        let status_str = rest.split(' ').next()?;
-        let status_code: u32 = status_str.parse().unwrap_or(0);
+        let status = status_line.split(|byte| *byte == b' ').nth(1)?;
+        let status = std::str::from_utf8(status).ok();
+        let status_code: u32 = status.and_then(|text| text.parse().ok()).unwrap_or(0);
         if !is_interim_status(status_code) {
             return Some(is_status_healthy(status_code, config));
         }
@@ -1701,6 +1706,43 @@ mod tests {
             probe_address("[2001:db8::10]:8080".parse().unwrap(), Some(9090)).to_string(),
             "[2001:db8::10]:9090",
             "an IPv6 probe address renders bracketed, as the Host header needs"
+        );
+    }
+
+    /// The proxy refuses a response whose reason phrase is in Latin-1, unless
+    /// it is built with `tolerant-http1-parser`. A probe does the same: it
+    /// would else mark DOWN a backend that the proxy serves. Run this test with
+    /// that feature too.
+    ///
+    /// To SEE THIS RED: with the feature, read the whole line as UTF-8; without
+    /// it, do not.
+    #[test]
+    fn a_reason_phrase_in_latin_1_is_judged_as_the_proxy_does() {
+        let config = status_config(0, &[]);
+        let is_read = cfg!(feature = "tolerant-http1-parser");
+        let final_status = b"HTTP/1.1 200 Succ\xe8s\r\n\r\n";
+        assert_eq!(
+            try_parse_status_line(final_status, &config),
+            is_read.then_some(true)
+        );
+        let refused = b"HTTP/1.1 500 \xc9chec\r\n\r\n";
+        assert_eq!(
+            try_parse_status_line(refused, &config),
+            is_read.then_some(false)
+        );
+        let interim = b"HTTP/1.1 103 \xc0 suivre\r\n\r\nHTTP/1.1 200 OK\r\n\r\n";
+        assert_eq!(
+            try_parse_status_line(interim, &config),
+            is_read.then_some(true)
+        );
+        // In UTF-8, it never hides the status.
+        let utf_8 = "HTTP/1.1 200 Succès\r\n\r\n".as_bytes();
+        assert_eq!(try_parse_status_line(utf_8, &config), Some(true));
+        // The status itself is never in Latin-1.
+        let garbage = b"HTTP/1.1 2\xb20 OK\r\n\r\n";
+        assert_eq!(
+            try_parse_status_line(garbage, &config),
+            is_read.then_some(false)
         );
     }
 
