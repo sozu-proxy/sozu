@@ -19,7 +19,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [Command protocol](#command-protocol) | 16 | 141 | 3 |  | 1 |
 | [Configuration state](#configuration-state) | 16 | 176 | 12 | 6 | 5 |
 | [Protected health-check headers](#protected-health-check-headers) | 9 | 180 | 3 |  |  |
-| [Main process](#main-process) | 29 | 232 | 32 |  | 9 |
+| [Main process](#main-process) | 30 | 232 | 32 |  | 10 |
 | [Hot upgrade](#hot-upgrade) | 10 | 106 | 40 |  | 3 |
 | [Command line](#command-line) | 9 | 49 | 13 |  |  |
 | [`sozu top`](#sozu-top) | 9 | 52 | 2 |  |  |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 53 | 45 | 75 |  | 15 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1323 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1324 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -187,6 +187,7 @@ The supervisor: it validates a request, spreads it over the workers, gathers the
 | A state file is private, replaced and not rewritten, and never written through a link<br><sub>`sozu::command::requests::save_state_file_tests::*`</sub> | 6 |  |  |  |
 | A client of the command socket only reads and writes files it owns<br><sub>`sozu::command::paths::tests::*`</sub><br><sub>`sozu::command::requests::path_confinement_tests::*`</sub> | 17 |  |  |  |
 | Every order is audited on one line that a client cannot forge<br><sub>`sozu::command::requests::audit_format_tests::*`</sub><br><sub>`sozu::command::sessions::tests::kv_*`</sub><br><sub>`sozu::command::sessions::tests::line_*`</sub><br><sub>`sozu::command::sessions::tests::*comm*`</sub><br><sub>`sozu::command::server::tests::a_process_chooses_*`</sub><br><sub>`sozu::command::server::tests::a_refused_reader_*`</sub><br><sub>`sozu::command::server::tests::task_completion_audit_*`</sub><br><sub>`sozu::command::server::tests::*debug*`</sub> | 39 |  |  |  |
+| The audit trail says how an order ended when the main process stops before its workers answer<br><sub>**Gap:** The initial state wrote no last line for such an order, and a state load or a protected health check has no other. `the_trail_of_an_order_has_its_end_when_the_main_process_stops_before` and a case of `a_protected_change_is_on_the_audit_trail_without_its_values` came with the fix.</sub> |  |  |  |  |
 | A client session survives a malformed or partial frame, and closes on an oversized one<br><sub>`sozu::command::sessions::tests::client_session_*`</sub><br><sub>`sozu::command::sessions::tests::oversized_worker_order_*`</sub><br><sub>`sozu::command::server::tests::a_bulk_scatter_*`</sub><br><sub>`sozu::command::server::tests::client_channel_initial_capacity_*`</sub><br><sub>`sozu::command::server::tests::stopping_main_does_not_wait_forever_*`</sub> | 10 |  |  |  |
 | A dead worker is reaped, removed and replaced, at a bounded pace<br><sub>`sozu::command::server::tests::a_*worker*`</sub><br><sub>`sozu::command::server::tests::a_failed_*`</sub><br><sub>`sozu::command::server::tests::clos*`</sub><br><sub>`sozu::command::server::tests::the_spawn_delay_*`</sub><br><sub>`sozu::command::server::tests::unconfirmed_*`</sub><br><sub>`sozu::command::server::tests::an_*`</sub><br><sub>`sozu::command::server::tests::terra_regression_*`</sub><br><sub>`sozu::command::server::tests::regression_*`</sub><br><sub>`sozu::command::server::tests::a_successful_kill_request_*`</sub><br><sub>`sozu::command::server::tests::a_state_file_cannot_give_orders_*`</sub><br><sub>`sozu::command::sessions::tests::new_worker_session_*`</sub><br><sub>`sozu::command::sessions::tests::dropping_paused_worker_*`</sub><br><sub>`broken_stdout_e2e::*`</sub> | 35 | 1 |  |  |
 | Task deadlines wake the main process and are charged for the time a handoff takes<br><sub>`sozu::command::server::tests::poll_*`</sub><br><sub>`sozu::command::server::tests::task_*`</sub><br><sub>`sozu::command::server::tests::stalled_listener_forward_*`</sub><br><sub>`sozu::command::server::tests::zero_worker_timeout_*`</sub><br><sub>`sozu::command::requests::load_state_rollback_tests::a_bulk_replay_*`</sub> | 9 |  |  |  |

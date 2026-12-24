@@ -246,9 +246,12 @@ forced exit when it has no failed worker request in the new attempt.
 `CommandHub::finish_stop` schedules one terminal reply per accepted request
 before moving the main to `Stopping`. The active stop holds one request count
 per waiting connection and forgets it when that client disconnects. The main
-reads no worker once it is `Stopping`, so the clients of the orders that are
-still in flight get a failure at once (`CommandHub::answer_orders_in_flight`). A
-stop received during the final flush answers that the main is already stopping.
+reads no worker once it is `Stopping`, so each sweep of the tasks ends the
+orders that are still in flight (`CommandHub::end_orders_in_flight`): their
+clients get a failure, once, and the audit trail their last line. What the main
+asked the workers for of its own accord, such as a first `Status`, stays in the
+table. A stop received during the final flush answers that the main is already
+stopping.
 `ClientSession::queue_response` (`crates/bin/src/command/sessions.rs`) queues all
 replies in order, including progress for a retry after an earlier failed
 stop. Writes free space and trigger retries. The deferred queue charges

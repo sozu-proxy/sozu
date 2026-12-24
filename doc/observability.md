@@ -952,8 +952,8 @@ surfaces:
      state". Fires immediately after `state.dispatch` succeeds. No fanout /
      elapsed_ms.
    - **Completion-time**: emitted when every worker has responded (or the
-     scatter deadline fires), also when the client that sent the order has
-     disconnected by then. Carries `fanout=ok|partial|timeout`,
+     scatter deadline fires, or the main process stops), also when the client
+     that sent the order has disconnected by then. Carries `fanout=ok|partial|timeout`,
      `workers=<ok>/<err>/<expected>`, `elapsed_ms`, and — on `result=err`
      — `error_code` + `reason`.
 
