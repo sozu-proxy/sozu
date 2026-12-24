@@ -41,6 +41,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "A label that is not ASCII matches its ASCII spelling at every position, beside a regex too"
+tests = []
+gap = "The initial state did not beside a regex, in a `PRE` or `POST` rule. `a_unicode_label_beside_a_regex_segment_is_punycoded_at_every_position` came with the fix, and the simulation `router_walk` after it."
+
+[[behaviour]]
 name = "A host with an empty first label reaches no wildcard and no regex"
 tests = [
   "sozu_lib::router::tests::a_host_with_an_empty_leftmost_label_*",

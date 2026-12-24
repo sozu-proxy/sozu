@@ -24,6 +24,12 @@
 
 - A client could make a worker close or refuse the connections of other clients, when that worker held very few long connections. The timer wheel holds the timeouts of a worker. When the next one to expire was cancelled or armed again at the last moment, and no other shared its slot, the wheel kept its date for up to 25.6 seconds. Meanwhile a busy worker moved the wheel one step on each turn of its event loop instead of following the clock, so a timeout could expire much too early, or several seconds late, and a quiet worker checked its timeouts only once a second. Expiring too early closed a TCP connection, a WebSocket or a TLS handshake, sometimes as soon as it was opened. If Sōzu was still connecting to a TCP backend, it also counted a failure against that backend and sent it nothing for at least a second: a cluster with a single backend refused every connection in the meantime. A client could cause this on purpose, by speaking on a connection just before its timeout, then opening short connections without pause. Ordinary traffic could cause it too. Every release from 0.13.0 to 2.3.8 has this wheel. WebSocket connections and TLS handshakes are concerned in all of them, TCP connections from 1.0.6, the failure counted against a TCP backend from 2.3.7. HTTP requests are concerned up to 2.2.1: from 2.3.0, their sessions check the date before they act on a timeout. No setting avoids the issue on an affected release, but none of our measurements shows it on a worker with ten long connections. The wheel now follows the clock. The simulation `timer_walk` found the defect and covers the fix.
 
+<!-- changelog-slot:list-regex-internationalized-label -->
+
+### Security
+
+- A `PRE` or `POST` frontend whose hostname has a label that is not ASCII beside a regex, such as `/[a-z]+/.bücher.example`, matched no request. A host always comes in ASCII (`shop.xn--bcher-kva.example`), but these two positions compared it with the label as it was written. A frontend that refuses such hosts, or asks them for credentials, therefore protected nothing. It answers now, as a `TREE` frontend and a hostname without a regex already did, and a label that IDNA cannot write in ASCII is refused as there. Affects 0.14.1 to 2.3.8, where writing the label in ASCII (`xn--bcher-kva`) avoids the issue. Before you upgrade, check what such a frontend does: at `PRE`, it now answers before the `TREE` frontends. Found by the simulation `router_walk`.
+
 <!-- changelog-slot:kawa-api-cleanup -->
 
 ### Added

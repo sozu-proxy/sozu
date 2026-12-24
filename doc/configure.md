@@ -4703,6 +4703,12 @@ escape it actually meant. A segment with no uppercase escape is unaffected, and
 an uppercase **literal** such as `/API[0-9]/` keeps matching exactly the hosts
 it matched before. `Pre` and `Post` frontends never carried the defect.
 
+They had another one up to and including 2.3.8: they copied the literal labels
+too, and a host always comes in ASCII. `/[a-z]+/.bücher.example` therefore
+matched no request on `Pre` or `Post`. It now matches
+`shop.xn--bcher-kva.example` there, as it does on the trie. A label that is not
+ASCII and that IDNA refuses is refused there too.
+
 A segment regex must occupy a complete segment. `abc/[0-9]+/.example.com` is
 rejected, because the regex does not start at a `.` boundary, as is a hostname
 with an empty label such as `.example.com` or `./test[0-9]/.example.com`. A

@@ -2008,10 +2008,14 @@ pub enum DomainRule {
 ///   below: `/a/.x|y.com` assembled to `\A(?:a)\.x|y\.com\z`, which
 ///   matched `a.xZZZ` and `ZZZy.com`.
 ///
-/// A label the operator did NOT wrap in slashes is a literal, and the two
-/// arms must not be confused: grouping it would confine an alternation but
-/// leave `+`, `?`, `*`, `^` and `$` live inside it, so `b+c` would still
-/// match `bbbc`. [`regex::escape`] is the treatment that matches the
+/// A label the operator did NOT wrap in slashes is a literal. One that is not
+/// ASCII goes through IDNA as in [`tree_hostname_to_ascii`]: a host comes in
+/// ASCII, and `bücher` as it is written would match none. An ASCII label stays
+/// as it is written, even `xn--a`, which IDNA refuses and a host can hold.
+///
+/// The two arms must not be confused: grouping a literal would confine an
+/// alternation but leave `+`, `?`, `*`, `^` and `$` live inside it, so `b+c`
+/// would still match `bbbc`. [`regex::escape`] is the treatment that matches the
 /// grammar. It is a no-op in matching behaviour for every label a real
 /// hostname can carry — an LDH label is `[A-Za-z0-9-]`, of which `escape`
 /// touches only `-`, and `\-` is `-` outside a character class. Two
@@ -2082,24 +2086,15 @@ fn convert_regex_domain_rule(hostname: &str) -> Option<String> {
             }
         } else {
             let start = index;
-            for i in start..s.len() + 1 {
-                index = i;
-                if i < s.len() && s[i] == b'.' {
-                    match std::str::from_utf8(&s[start..i]) {
-                        // A LITERAL label is not a pattern: escape it so it
-                        // matches itself. See this function's doc comment.
-                        Ok(r) => result.push_str(&regex::escape(r)),
-                        Err(_) => return None,
-                    }
-                    break;
-                }
-            }
-            if index == s.len() {
-                match std::str::from_utf8(&s[start..]) {
-                    Ok(r) => result.push_str(&regex::escape(r)),
-                    Err(_) => return None,
-                }
-            }
+            index = (start..s.len()).find(|&i| s[i] == b'.').unwrap_or(s.len());
+            let label = std::str::from_utf8(&s[start..index]).ok()?;
+            let label = match label.is_ascii() {
+                true => Cow::Borrowed(label),
+                false => Cow::Owned(::idna::domain_to_ascii(label).ok()?),
+            };
+            // A LITERAL label is not a pattern: escape it so it matches
+            // itself. See this function's doc comment.
+            result.push_str(&regex::escape(&label));
         }
 
         if index == s.len() {
@@ -8063,9 +8058,9 @@ mod tests {
     /// none.
     ///
     /// To SEE THIS RED: drop the escaping in the literal arm of
-    /// `convert_regex_domain_rule` — push `r` instead of `&regex::escape(r)`
-    /// at both exits. The `Pre` row for `zz.x.example.com` then routes and
-    /// fails with `left: true, right: false`. (That mutation also reddens
+    /// `convert_regex_domain_rule` — push `&label` instead of
+    /// `&regex::escape(&label)`. The `Pre` row for `zz.x.example.com` then
+    /// routes and fails with `left: true, right: false`. (That mutation also reddens
     /// `a_literal_hostname_label_is_escaped_and_cannot_become_a_pattern` and
     /// `convert_regex`.)
     #[test]
@@ -8299,8 +8294,8 @@ mod tests {
     /// of the hostname grammar in the abstract.
     ///
     /// To SEE THIS RED: drop the escaping in the literal arm of
-    /// `convert_regex_domain_rule` — push `r` instead of `&regex::escape(r)`
-    /// at both of its exits. The `a.xZZZ` row then fails with
+    /// `convert_regex_domain_rule` — push `&label` instead of
+    /// `&regex::escape(&label)`. The `a.xZZZ` row then fails with
     /// `left: true, right: false`. That mutation reddens THREE tests, not
     /// just this one: `convert_regex`'s two `*` rows go back to the
     /// unescaped spelling, and
@@ -11114,6 +11109,66 @@ mod tests {
                 .is_err(),
             "and removing it must actually unroute it",
         );
+    }
+
+    /// The same at the other positions, where one regex matches the whole
+    /// host. It kept the literal labels as they were written, and a host comes
+    /// in ASCII, so a `PRE` or `POST` frontend whose hostname had a regex and a
+    /// Unicode label answered nothing.
+    ///
+    /// To SEE THIS RED: in `convert_regex_domain_rule`, do not convert the
+    /// literal label.
+    #[test]
+    fn a_unicode_label_beside_a_regex_segment_is_punycoded_at_every_position() {
+        for position in [RulePosition::Tree, RulePosition::Pre, RulePosition::Post] {
+            for (hostname, asked) in [
+                (
+                    "/\\D+/.MÜNCHEN.example.com",
+                    "abc.xn--mnchen-3ya.example.com",
+                ),
+                (
+                    "MÜNCHEN./\\D+/.example.com",
+                    "xn--mnchen-3ya.abc.example.com",
+                ),
+                // IDNA maps this full stop to a dot.
+                ("/\\D+/.example。com", "abc.example.com"),
+            ] {
+                assert!(
+                    regex_host_routes(position, hostname, asked).is_some(),
+                    "{position:?}: {hostname} answers {asked}",
+                );
+                let other = asked.replace("abc", "123");
+                assert_eq!(
+                    regex_host_routes(position, hostname, &other),
+                    None,
+                    "{position:?}: the regex of {hostname} is copied as it is",
+                );
+            }
+        }
+    }
+
+    /// A label that is not ASCII and that IDNA refuses can match no host, so
+    /// the frontend is refused, at every position. An ASCII one can:
+    /// `PRE` and `POST` still take it as it is written.
+    ///
+    /// To SEE THIS RED: in `convert_regex_domain_rule`, convert the ASCII
+    /// labels too, or keep a label that IDNA refuses.
+    #[test]
+    fn a_label_without_an_ascii_form_is_refused_beside_a_regex_segment() {
+        for position in [RulePosition::Pre, RulePosition::Post] {
+            let (hostname, asked) = ("/\\D+/.xn--a.example.com", "abc.xn--a.example.com");
+            assert!(
+                regex_host_routes(position, hostname, asked).is_some(),
+                "{position:?}: {hostname} answers {asked}",
+            );
+        }
+        for position in [RulePosition::Tree, RulePosition::Pre, RulePosition::Post] {
+            let mut front = test_http_frontend();
+            front.hostname = "/\\D+/.xn--bücher.example.com".to_owned();
+            front.position = position;
+            let added = Router::new().add_http_front(&front);
+            assert!(added.is_err(), "{position:?}: {} is taken", front.hostname);
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════════
