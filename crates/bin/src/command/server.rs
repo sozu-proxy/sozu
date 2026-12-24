@@ -2458,9 +2458,9 @@ impl CommandHub {
                     .iter()
                     .filter_map(|(token, session)| session.wants_to_tick().then_some(*token)),
             );
-            // Not optional: mio cannot rediscover frames parked in a reader's
-            // own queue, so a reader that fell behind and then caught up would
-            // never get its backlog without this sweep.
+            // Not optional: mio reports once that a socket has room again. A reader
+            // that fell behind and then catches up gets the rest of its backlog
+            // from this sweep.
             tick_tokens.extend(
                 self.event_readers
                     .iter()

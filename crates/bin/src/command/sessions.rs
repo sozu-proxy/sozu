@@ -1820,6 +1820,68 @@ mod tests {
         );
     }
 
+    /// A reader that stops reading fills the socket, then the channel, then the
+    /// queue. Only the poller can then tell that it reads again. A session that asks
+    /// for a tick in the meantime keeps the main process on a full core for nothing.
+    ///
+    /// TO SEE THIS RED: make `EventSession::wants_to_tick` true as long as
+    /// `EventSession::queued` holds an event.
+    #[test]
+    fn an_events_reader_that_stopped_reading_asks_for_no_tick() {
+        let (channel, mut peer): (Channel<Response, Request>, Channel<Request, Response>) =
+            Channel::generate_nonblocking(64, 256).expect("could not generate reader channels");
+        let mut reader = super::EventSession::new(
+            channel,
+            7,
+            Token(74),
+            PeerCred::default(),
+            None,
+            None,
+            Arc::from("/run/sozu/events.sock"),
+            16,
+        );
+        let event = |number: usize| Response {
+            message: format!("event {number}"),
+            ..Response::default()
+        };
+
+        reader.update_readiness(Ready::WRITABLE);
+        let mut published = 0;
+        while reader.dropped() == 0 {
+            reader.publish(&event(published));
+            published += 1;
+            assert!(matches!(
+                reader.ready(),
+                super::EventSessionResult::NothingToDo
+            ));
+        }
+        assert!(
+            !reader.wants_to_tick(),
+            "nothing can move before the peer reads"
+        );
+
+        // The peer catches up. The poller reports each time that the socket has room.
+        let mut received = Vec::new();
+        loop {
+            peer.handle_events(Ready::READABLE);
+            let read = extract_messages(&mut peer);
+            if read.is_empty() {
+                break;
+            }
+            received.extend(read);
+            reader.update_readiness(Ready::WRITABLE);
+            while reader.wants_to_tick() {
+                assert!(matches!(
+                    reader.ready(),
+                    super::EventSessionResult::NothingToDo
+                ));
+            }
+        }
+        // All but the last one, which is the one that was dropped.
+        let expected: Vec<Response> = (0..published - 1).map(event).collect();
+        assert_eq!(received, expected);
+    }
+
     // -----------------------------------------------------------------
     // oversized declared frame length: the supervisor must drop the peer
     // -----------------------------------------------------------------
@@ -2853,10 +2915,20 @@ impl<S: ChannelStream> EventSession<S> {
         self.channel.handle_events(events);
     }
 
-    /// Mio cannot rediscover frames sitting in `Self::queued`, so a reader
-    /// that fell behind and then caught up has to be ticked by the loop.
+    /// Whether the loop must call [`Self::ready`] without waiting for an event.
+    ///
+    /// The channel alone tells. A frame only sits in `Self::queued` while the
+    /// channel holds bytes to send, so as long as the socket takes them the reader is
+    /// ticked, and each tick refills the channel from the queue. Once the socket is
+    /// full nothing moves before the poller reports that it has room again: a tick
+    /// asked for in the meantime would come back at once, and for ever if the reader
+    /// stopped reading.
     pub fn wants_to_tick(&self) -> bool {
-        !self.queued.is_empty() || wants_to_tick(&self.channel)
+        debug_assert!(
+            self.queued.is_empty() || self.channel.back_buf.available_data() > 0,
+            "a frame waits in the queue of a channel that has nothing left to send"
+        );
+        wants_to_tick(&self.channel)
     }
 
     /// Publish one event to this reader, or count it as dropped.
