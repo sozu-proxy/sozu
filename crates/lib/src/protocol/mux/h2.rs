@@ -7857,7 +7857,17 @@ impl ConnectionH2 {
                         return self.goaway(H2Error::FlowControlError);
                     }
                 },
-                parser::SETTINGS_MAX_FRAME_SIZE         => { self.peer_settings.settings_max_frame_size = v;           is_error |= !(MIN_MAX_FRAME_SIZE..MAX_MAX_FRAME_SIZE).contains(&v) },
+                parser::SETTINGS_MAX_FRAME_SIZE         => {
+                    // Stored only once its range is checked: the GOAWAY that
+                    // refuses it does not end the writes. A stream the socket
+                    // parked is finished first, by a pass that cuts the frames
+                    // of the others to this size.
+                    if (MIN_MAX_FRAME_SIZE..MAX_MAX_FRAME_SIZE).contains(&v) {
+                        self.peer_settings.settings_max_frame_size = v;
+                    } else {
+                        is_error = true;
+                    }
+                },
                 parser::SETTINGS_MAX_HEADER_LIST_SIZE   => { self.peer_settings.settings_max_header_list_size = v },
                 parser::SETTINGS_ENABLE_CONNECT_PROTOCOL => { self.peer_settings.settings_enable_connect_protocol = v == 1; is_error |= v > 1 },
                 parser::SETTINGS_NO_RFC7540_PRIORITIES   => { self.peer_settings.settings_no_rfc7540_priorities = v == 1;   is_error |= v > 1 },
@@ -27672,5 +27682,56 @@ pub(super) mod tests {
             )],
             "three SETTINGS must enlarge the connection window exactly once"
         );
+    }
+
+    /// A `SETTINGS_MAX_FRAME_SIZE` outside 2^14..=2^24-1 is refused with a
+    /// GOAWAY (RFC 9113 §6.5.2) and leaves the recorded size as it was: a
+    /// connection that has sent its GOAWAY can still write, and cuts its
+    /// frames to that size. A zero panics in `slice::chunks` on a header
+    /// block, and never ends on a body.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::handle_settings_frame`, assign
+    /// `settings_max_frame_size` before the range is checked. The test then
+    /// fails with `0 must not be recorded`. Verified 2026-12-24. The
+    /// end-to-end consequence is held by `e2e_h2_refused_max_frame_size_is_never_used`
+    /// (`crates/testing/e2e/src/tests/h2_security_tests.rs`).
+    #[test]
+    fn a_refused_max_frame_size_is_not_recorded() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(2, 4, 16384)));
+        for (value, accepted) in [
+            (0, false),
+            (1, false),
+            (MIN_MAX_FRAME_SIZE - 1, false),
+            (MIN_MAX_FRAME_SIZE, true),
+            (MAX_MAX_FRAME_SIZE - 1, true),
+            (MAX_MAX_FRAME_SIZE, false),
+            (u32::MAX, false),
+        ] {
+            let (mut connection, _peer) = test_h2_connection(&pool, None);
+            let mut context = test_context(&pool);
+            let before = connection.core.peer_settings.settings_max_frame_size;
+            let _ = connection.core.handle_settings_frame(
+                parser::Settings {
+                    settings: vec![parser::Setting {
+                        identifier: parser::SETTINGS_MAX_FRAME_SIZE,
+                        value,
+                    }],
+                    ack: false,
+                },
+                &mut context,
+            );
+            let recorded = connection.core.peer_settings.settings_max_frame_size;
+            assert_eq!(
+                recorded,
+                if accepted { value } else { before },
+                "{value} must {}be recorded",
+                if accepted { "" } else { "not " }
+            );
+            assert_eq!(
+                matches!(connection.core.state, H2State::GoAway),
+                !accepted,
+                "a size out of range, and no other, is answered with a GOAWAY"
+            );
+        }
     }
 }

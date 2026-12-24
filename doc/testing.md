@@ -469,6 +469,7 @@ Each harness is one file of `crates/testing/sim/tests/`, and one campaign:
 | `metrics_lease_sim` | `METRICS_LEASE` | the metrics cardinality lease of `Aggregator` and the tombstones of removed clusters and backends | 256 × 1200 |
 | `backend_selection_sim` | `BACKEND_SELECTION` | HTTP backend selection, `Router::backend_from_request` over a seeded `BackendMap`, [#1684](https://github.com/sozu-proxy/sozu/issues/1684) | 64 × 400 |
 | `mutable_commands_simulation` | `MUTABLE_COMMANDS` | the 30 persisted mutation verbs of `ConfigState`: refusals change nothing, and `diff` replays from an empty state | 16 × 100 |
+| `timer_walk` | `TIMER` | the wheel that holds every timeout of a worker, `Timer` | 256 × 600 |
 
 What they share is the library of the crate, `crates/testing/sim/src/`: the
 variables of §3, the swarm draw, the registry of known seeds, and the verdict. A
@@ -495,8 +496,7 @@ spent on that stream while frame headers straddle reads.
   time that is only an argument. The harness implements `Model`: a list of
   weighted actions, how each one changes both the core and its model, and what
   must hold after every step. The rest (the seed, the swarm, the log, the
-  replay) is the engine's. `Steps`, in the tests of
-  `crates/testing/sim/src/campaign.rs`, is the smallest example.
+  replay) is the engine's. `timer_walk.rs` is the example.
 - **`moonpool-sim`** as soon as the code under test needs a network, a clock
   that moves by itself or `async` code. The harness implements `Workload`.
   `udp_simulation.rs`, below, is the example.
@@ -945,8 +945,8 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   (`crates/lib/src/protocol/mux/converter.rs:123`, armed in
   `ConnectionH2::handle_settings_frame`, `crates/lib/src/protocol/mux/h2.rs`) prepends a `001xxxxx` HPACK dynamic table
   size update when a peer changes `SETTINGS_HEADER_TABLE_SIZE`, and three e2e
-  call sites send one: `h2_security_tests.rs:2447` (value 0) and
-  `h2_handshake_chromium_146` (`h2_utils.rs:720`, value 65 536) from
+  call sites send one: `h2_security_tests.rs:2451` (value 0) and
+  `h2_handshake_chromium_146` (`h2_utils.rs:730`, value 65 536) from
   `try_h2_large_gzipped_chunked_drains_fully` and
   `try_h2_large_chunked_7mb_drains_fully`
   (`crates/testing/e2e/src/tests/h2_correctness_tests.rs`). No test that decodes a `:status`

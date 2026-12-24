@@ -135,8 +135,8 @@ replays its 0.8 schedule; no test records a seed's outcome, and the per-PR CI sw
 on 0.9.0. `Cargo.lock` lists `moonpool-core` 0.9.0 only: magnetar-driver's optional `magnetar-runtime-moonpool` held a
 second, 0.8.0, copy until magnetar 2.4.0 moved it to 0.9 (no workspace feature enables it, so it is never built). Of
 what 0.9 added, `moonpool-walk`, a seeded, coverage-driven random walk over sans-I/O state machines with replayable
-timelines, is behind `Campaign::walk`; the new storage, network and clock fault families are still unused. Read the
-per-crate changelogs
+timelines, drives `crates/testing/sim/tests/timer_walk.rs`; the new storage, network and clock fault families are
+still unused. Read the per-crate changelogs
 ([`moonpool-sim`](https://github.com/PierreZ/moonpool/blob/main/crates/moonpool-sim/CHANGELOG.md),
 [`moonpool-core`](https://github.com/PierreZ/moonpool/blob/main/crates/moonpool-core/CHANGELOG.md),
 [`moonpool-walk`](https://github.com/PierreZ/moonpool/blob/main/crates/moonpool-walk/CHANGELOG.md)) and the

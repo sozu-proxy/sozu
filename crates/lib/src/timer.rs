@@ -343,11 +343,17 @@ impl Builder {
 
     /// Build a `Timer` with the parameters set on this `Builder`.
     pub fn build<T>(self) -> Timer<T> {
+        self.build_at(Instant::now())
+    }
+
+    /// [`Self::build`], with tick 0 at `start` instead of the current instant:
+    /// a simulator then knows where the ticks fall.
+    pub fn build_at<T>(self, start: Instant) -> Timer<T> {
         Timer::new(
             convert::millis(self.tick),
             self.num_slots,
             self.capacity,
-            Instant::now(),
+            start,
         )
     }
 }
@@ -460,8 +466,19 @@ impl<T> Timer<T> {
         timeout: &Timeout,
         delay_from_now: Duration,
     ) -> Option<Timeout> {
+        self.reset_timeout_from(Instant::now(), timeout, delay_from_now)
+    }
+
+    /// [`Self::reset_timeout`], counting `delay_from_now` from the caller's
+    /// `now` instead of re-reading the clock.
+    pub fn reset_timeout_from(
+        &mut self,
+        now: Instant,
+        timeout: &Timeout,
+        delay_from_now: Duration,
+    ) -> Option<Timeout> {
         self.cancel_timeout(timeout)
-            .map(|state| self.set_timeout(delay_from_now, state))
+            .map(|state| self.set_timeout_from(now, delay_from_now, state))
     }
 
     // TODO: return Result with context
@@ -492,8 +509,7 @@ impl<T> Timer<T> {
     /// The return value holds the state associated with the first expired
     /// timer, if any.
     pub fn poll(&mut self) -> Option<T> {
-        let target_tick = current_tick(self.start, self.tick_ms);
-        self.poll_to(target_tick)
+        self.poll_at(Instant::now())
     }
 
     /// [`Self::poll`] as of `now` rather than the current instant, so a test
@@ -503,15 +519,11 @@ impl<T> Timer<T> {
         self.poll_to(target_tick)
     }
 
-    fn poll_to(&mut self, mut target_tick: Tick) -> Option<T> {
+    fn poll_to(&mut self, target_tick: Tick) -> Option<T> {
         trace!(
             "tick_to; target_tick={}; current_tick={}",
             target_tick, self.tick
         );
-
-        if target_tick < self.tick {
-            target_tick = self.tick;
-        }
 
         while self.tick <= target_tick {
             let curr = self.next;
@@ -519,6 +531,19 @@ impl<T> Timer<T> {
             //info!("ticking; curr={:?}", curr);
 
             if curr == EMPTY {
+                // This tick is over: what is left in its slot waits for a turn
+                // at least. `next_tick` still says otherwise when a timeout was
+                // armed in the slot, or its last one cancelled, after the wheel
+                // entered it, and would be in the past for that whole turn.
+                let slot = self.slot_for(self.tick);
+                if self.wheel[slot].next_tick <= self.tick {
+                    self.wheel[slot].next_tick = if self.wheel[slot].head == EMPTY {
+                        TICK_MAX
+                    } else {
+                        self.tick + self.mask + 1
+                    };
+                }
+
                 self.tick += 1;
 
                 let slot = self.slot_for(self.tick);
@@ -557,6 +582,10 @@ impl<T> Timer<T> {
             }
         }
 
+        debug_assert!(
+            self.wheel.iter().all(|slot| slot.next_tick >= self.tick),
+            "the event loop must not be asked to poll in the past"
+        );
         None
     }
 
@@ -623,8 +652,8 @@ impl<T> Default for Timer<T> {
 /// the grid*, which is what [`Timer::next_poll_date`] schedules (it returns
 /// `start + tick_ms * tick`, the grid point itself).
 ///
-/// The DELIVERY bound is wider, because `Timer::poll` recomputes
-/// `current_tick` from the real clock and fires everything whose tick has come:
+/// The DELIVERY bound is wider, because `Timer::poll` rounds the current instant
+/// the same way and fires everything whose tick has come:
 /// a poll anywhere in `[tick_ms*N - tick_ms/2, tick_ms*N)` already sees tick
 /// `N`. An event loop reaches that window routinely — another session's earlier
 /// entry plus loop latency, or a non-timer wakeup. Total earliness is therefore
@@ -639,10 +668,6 @@ impl<T> Default for Timer<T> {
 fn duration_to_tick(elapsed: Duration, tick_ms: u64) -> Tick {
     let elapsed_ms = convert::millis(elapsed);
     elapsed_ms.saturating_add(tick_ms / 2) / tick_ms
-}
-
-fn current_tick(start: Instant, tick_ms: u64) -> Tick {
-    duration_to_tick(start.elapsed(), tick_ms)
 }
 
 impl<T> Entry<T> {
@@ -753,8 +778,7 @@ mod test {
     /// - [`insert`](Timer::insert) has exactly one caller,
     ///   [`set_timeout_at`](Timer::set_timeout_at), which clamps every new entry
     ///   to `tick > self.tick`;
-    /// - `self.tick` never decreases (`poll_to` only increments it, and floors
-    ///   `target_tick` at it);
+    /// - `self.tick` never decreases (`poll_to` only increments it);
     /// - delivery requires `links.tick <= self.tick`.
     ///
     /// So a delivered handle's tick is `<= self.tick`, and every entry created
@@ -838,6 +862,56 @@ mod test {
         let mut clamped = timer();
         clamped.set_timeout_at(Duration::from_millis(49), "clamped");
         assert_eq!(Some("clamped"), clamped.poll_to(ms_to_tick(&clamped, 100)));
+    }
+
+    /// The event loop sleeps until [`Timer::next_poll_date`], so a date in the
+    /// past costs it a poll on each turn when it is busy, and one-second naps
+    /// instead of an exact sleep when it is not. The slot under the wheel is
+    /// where one can stay: `next_tick` was read from the whole slot, then the
+    /// slot changes before the wheel leaves it.
+    ///
+    /// To SEE THIS RED: delete the update of `next_tick` that
+    /// [`Timer::poll_to`] does before it leaves a slot. The assertion that ends
+    /// it then fails; without it too, both halves report tick 2 long after it.
+    #[test]
+    pub fn test_a_slot_that_changes_under_the_wheel_leaves_no_past_date() {
+        // The last timeout of the slot is cancelled.
+        let mut t = timer();
+        let last = t.set_timeout_at(Duration::from_millis(200), "last");
+        assert_eq!(None, t.poll_to(1), "the wheel enters the slot of tick 2");
+        assert_eq!(Some("last"), t.cancel_timeout(&last));
+        assert_eq!(None, t.poll_to(2));
+        t.set_timeout_at(Duration::from_millis(500), "next");
+        assert_eq!(Some(5), t.next_tick());
+
+        // A timeout is armed in the slot, for the next turn.
+        let mut t = timer();
+        t.set_timeout_at(Duration::from_millis(200), "due");
+        assert_eq!(None, t.poll_to(1), "the wheel enters the slot of tick 2");
+        t.set_timeout_at(Duration::from_millis(200 + TICK * SLOTS as u64), "later");
+        assert_eq!(Some("due"), t.poll_to(2));
+        assert_eq!(None, t.poll_to(2));
+        assert_eq!(Some(2 + SLOTS as u64), t.next_tick());
+    }
+
+    /// The wheel follows the clock, not the number of polls. Ahead of the
+    /// clock, it would deliver what it holds too early and put a new timeout,
+    /// which goes in a tick it has not reached, too late.
+    ///
+    /// To SEE THIS RED: raise `target_tick` to `self.tick` at the top of
+    /// [`Timer::poll_to`]. The fifth poll then delivers "a", at 100 ms.
+    #[test]
+    pub fn test_polling_again_does_not_move_the_wheel_past_the_clock() {
+        let mut t = timer();
+        t.set_timeout_at(Duration::from_millis(500), "a");
+        for _ in 0..10 {
+            assert_eq!(None, t.poll_to(ms_to_tick(&t, 100)));
+        }
+
+        t.set_timeout_at(Duration::from_millis(300), "b");
+        assert_eq!(Some("b"), t.poll_to(ms_to_tick(&t, 300)));
+        assert_eq!(None, t.poll_to(ms_to_tick(&t, 400)));
+        assert_eq!(Some("a"), t.poll_to(ms_to_tick(&t, 500)));
     }
 
     #[test]

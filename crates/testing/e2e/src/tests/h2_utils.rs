@@ -532,6 +532,17 @@ pub(crate) fn raw_h2_connection_with_sni(
     addr: SocketAddr,
     sni: &str,
 ) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+    let tcp = TcpStream::connect(addr).expect("could not connect to sozu");
+    raw_h2_connection_over(tcp, sni)
+}
+
+/// Create a raw TLS connection with H2 ALPN over `tcp`, for a client that has
+/// to choose the options of its socket, as [`connect_with_small_receive_buffer`]
+/// does. See [`raw_h2_connection_with_sni`] for the rest.
+pub(crate) fn raw_h2_connection_over(
+    tcp: TcpStream,
+    sni: &str,
+) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
     let config = crate::crypto::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Verifier))
@@ -544,7 +555,6 @@ pub(crate) fn raw_h2_connection_with_sni(
         rustls::pki_types::ServerName::try_from(sni.to_owned()).expect("invalid SNI host name");
     let conn = rustls::ClientConnection::new(Arc::new(config), server_name).unwrap();
 
-    let tcp = TcpStream::connect(addr).expect("could not connect to sozu");
     tcp.set_read_timeout(Some(Duration::from_secs(2)))
         .expect("set read timeout");
     tcp.set_write_timeout(Some(Duration::from_secs(2)))

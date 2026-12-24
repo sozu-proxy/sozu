@@ -6,6 +6,9 @@ on:
     branches: [main]
     tags: ['**']
   pull_request:
+  # A merge queue tests each queued pull request on top of `main` and of those
+  # ahead of it, then merges it once `merge-gate`, the last job, passes.
+  merge_group:
 
 env:
   CARGO_TERM_COLOR: always
@@ -38,12 +41,15 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
 
-# Cancel superseded PR runs only. `main` pushes and tag pushes are
-# preserved so artefacts produced under one SHA aren't lost when a
-# newer push lands (and release tags must complete).
+# Cancel superseded PR and merge queue runs only. `main` pushes and tag
+# pushes are preserved so artefacts produced under one SHA aren't lost when a
+# newer push lands (and release tags must complete). The branch of a merge
+# group is named after the pull request and the commit it starts from, so a
+# pull request queued again takes the same name: without the cancellation, its
+# new run would wait for the end of the dead one.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 # Where a job runs. Every job that needs neither Docker, `sudo`, a user
 # namespace nor a release secret runs on the self-hosted runners on Clever
@@ -52,12 +58,16 @@ concurrency:
 # `systemd-hardening` and `dockerhub` stay on GitHub-hosted runners for those
 # four reasons.
 #   - A pull request from a fork keeps a GitHub-hosted runner: the self-hosted
-#     machines are not recreated between two jobs.
+#     machines are not recreated between two jobs. A merge group runs on the
+#     self-hosted ones whatever it holds: a maintainer queued it.
 #   - A job there has no `sudo` and the image already carries the system
 #     packages, h2spec and the `sozu.io` host names, so the steps that install
 #     them carry `if: runner.environment == 'github-hosted'`.
 #   - The two environments do not share a libc, so every cache key ends with
 #     `runner.environment`.
+#   - `parity-tests` and `merge-gate` are GitHub-hosted too: they compile
+#     nothing, and a full pool would delay the verdict. `merge-gate` needs the
+#     `yq` and `jq` of that image.
 # To send one job back, replace its `runs-on` expression with `ubuntu-latest`.
 jobs:
   # ┌──────────────────────────────────────────────────────────────┐
@@ -462,6 +472,13 @@ jobs:
   # build plus 139 benchmarks in about 26 min.
   criterion:
     name: Criterion (${{ matrix.provider }})
+    # The benches take 165 of the 390 machine minutes of a run on the
+    # self-hosted pool, and no number they print is compared with a threshold.
+    # They and the jobs that only serve them therefore run on a push to `main`
+    # or of a tag, not where a merge waits for the result. `build-sozu` runs
+    # everywhere: it is the only release build with each crypto provider.
+    # `MAY_SKIP` in `merge-gate` lists the jobs that carry this condition.
+    if: ${{ github.event_name == 'push' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 60
     strategy:
@@ -1152,15 +1169,16 @@ jobs:
 
       - name: Resolve every citation, report every one that drifted, and every cited test name
         # The base revision arrives through the environment, never interpolated
-        # into the shell, and it is a commit sha rather than free text. On a
-        # `pull_request` the event always carries one; a `main` or tag push has
-        # no changeset to compare against, so the script says on its own line
-        # that the drift rule did not run instead of implying it passed.
+        # into the shell, and it is a commit sha rather than free text. A
+        # `pull_request` or a `merge_group` event always carries one; a `main`
+        # or tag push has no changeset to compare against, so the script says
+        # on its own line that the drift rule did not run instead of implying
+        # it passed.
         env:
-          CITATION_BASE: ${{ github.event.pull_request.base.sha }}
+          CITATION_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ -z "$CITATION_BASE" ]; then
-            echo "::error::this pull request carries no base sha, so the drifted-citation rule would not run"
+          if [ "$GITHUB_EVENT_NAME" != "push" ] && [ -z "$CITATION_BASE" ]; then
+            echo "::error::this $GITHUB_EVENT_NAME carries no base sha, so the drifted-citation rule would not run"
             exit 1
           fi
           if [ -n "$CITATION_BASE" ]; then
@@ -1278,8 +1296,8 @@ jobs:
   # │   reads the logs of the jobs above it: every test that passed │
   # │   then must have run and passed now, in the same jobs. It     │
   # │   compiles nothing and changes no other job. `grpc-e2e.yml`   │
-  # │   and `protocol-services.yml` each end with the same job, for │
-  # │   the tests that only they run.                               │
+  # │   and `protocol-services.yml` each run the same job, for the  │
+  # │   tests that only they run.                                   │
   # └──────────────────────────────────────────────────────────────┘
   parity-source:
     name: Parity (source)
@@ -1307,10 +1325,10 @@ jobs:
         # The base commit only serves to refuse an edit of the frozen files. A
         # push has none, and what it brings was checked in its pull request.
         env:
-          PARITY_BASE: ${{ github.event.pull_request.base.sha }}
+          PARITY_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ -z "$PARITY_BASE" ]; then
-            echo "::error::this pull request carries no base sha, so an edit of the initial state would go unseen"
+          if [ "$GITHUB_EVENT_NAME" != "push" ] && [ -z "$PARITY_BASE" ]; then
+            echo "::error::this $GITHUB_EVENT_NAME carries no base sha, so an edit of the initial state would go unseen"
             exit 1
           fi
           if [ -n "$PARITY_BASE" ]; then
@@ -1351,6 +1369,7 @@ jobs:
   # └──────────────────────────────────────────────────────────────┘
   build-bombardier:
     name: Build bombardier
+    if: ${{ github.event_name == 'push' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     steps:
       - name: Clone bombardier
@@ -1375,6 +1394,7 @@ jobs:
 
   build-lagging_server:
     name: Build lagging_server
+    if: ${{ github.event_name == 'push' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     steps:
       - name: Install rust 1.98.0
@@ -1402,6 +1422,7 @@ jobs:
 
   build-bench-logger:
     name: Build bench_logger
+    if: ${{ github.event_name == 'push' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     steps:
       - name: Install system dependencies
@@ -1491,6 +1512,7 @@ jobs:
 
   bench-bombardier:
     name: Bombardier bench (${{ matrix.provider }})
+    if: ${{ github.event_name == 'push' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     needs: [pipeline, build-sozu, build-bombardier, build-lagging_server]
     strategy:
@@ -1584,6 +1606,7 @@ jobs:
 
   bench-logs:
     name: Bench logger
+    if: ${{ github.event_name == 'push' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     needs: [pipeline, build-bench-logger]
     # No Rust toolchain, no cargo cache and no `sozu` build in this job, deliberately.
@@ -1689,4 +1712,49 @@ jobs:
           context: .
           push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           tags: clevercloud/sozu:${{ github.sha }}
+
+  # ┌──────────────────────────────────────────────────────────────┐
+  # │ Group F — the check that the merge queue requires             │
+  # │   Its rules, and why it needs every job by name, are in       │
+  # │   .github/scripts/merge_gate.sh.                              │
+  # └──────────────────────────────────────────────────────────────┘
+  merge-gate:
+    name: Merge gate (CI)
+    if: ${{ always() }}
+    needs:
+      - pipeline
+      - criterion
+      - proc-observer-e2e
+      - vendored-crates
+      - fuzz
+      - cargo-audit
+      - test-hygiene
+      - doc-citations
+      - udp-simulation
+      - connectors
+      - parity-source
+      - parity-tests
+      - build-bombardier
+      - build-lagging_server
+      - build-bench-logger
+      - build-sozu
+      - bench-bombardier
+      - bench-logs
+      - systemd-hardening
+      - dockerhub
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Require every job of this workflow
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          MAY_SKIP: >-
+            ${{ github.event_name != 'push'
+            && 'criterion build-bombardier build-lagging_server build-bench-logger bench-bombardier bench-logs'
+            || startsWith(github.ref, 'refs/tags/') && 'dockerhub' || '' }}
+        run: .github/scripts/merge_gate.sh .github/workflows/ci.yml
 ...
