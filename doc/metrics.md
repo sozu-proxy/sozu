@@ -8,10 +8,10 @@ Sōzu exposes the following metrics for monitoring:
 | `sozu.http.errors` | counter | Failed requests (parse errors + 4xx/5xx) |
 | `sozu.client.connections` | gauge | Active frontend connections |
 | `sozu.backend.connections` | gauge | Active backend connections |
-| `sozu.buffer.number` | gauge | Active buffers from the buffer pool |
+| `sozu.buffer.in_use` | gauge | Buffers in use from the buffer pool |
 | `sozu.slab.entries` | gauge | Slab allocator usage (session slots), listener slots included |
 | `sozu.slab.listener_entries` | gauge | Slab slots held by listeners; not charged to the accept gate, so subtract them from `sozu.slab.entries` before comparing it with connections |
-| `sozu.zombies` | gauge | Zombie sessions detected (indicates bugs — should be 0) |
+| `sozu.zombies` | counter | Zombie sessions detected and removed (indicates bugs: should not grow) |
 | `health_check.success` | counter | Passed health-check probes: an accepted HTTP status, or an established connection in `TCP` mode. Not labelled by cluster or backend. |
 | `health_check.failure` | counter | Failed health-check probes (connect error, timeout, HTTP status not accepted). |
 | `health_check.up` | counter | Backend transitions to healthy after `healthy_threshold` consecutive successes. |
