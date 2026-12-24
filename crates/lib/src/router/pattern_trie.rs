@@ -28,6 +28,19 @@ fn find_last_slash(input: &[u8]) -> Option<usize> {
     (0..input.len()).rev().find(|&i| input[i] == b'/')
 }
 
+/// The labels on the left of the regex segment that starts at `pos`, without
+/// the `.` that separates them from it: empty when the segment is the leftmost
+/// one. `None` for an empty label, as in `./x/.example.com`:
+/// `TrieNode::insert_recursive` refuses that key, so it names no node, and
+/// least of all the one of `/x/.example.com`.
+fn labels_before_segment(partial_key: &[u8], pos: usize) -> Option<&[u8]> {
+    match pos {
+        0 => Some(&partial_key[..0]),
+        1 => None,
+        _ => Some(&partial_key[..pos - 1]),
+    }
+}
+
 /// The stored pattern for one regex hostname segment: the configured
 /// `segment` anchored at both ends so `Regex::is_match` — a substring
 /// search — only succeeds on a whole-label match. `cdn[0-9]+` must match
@@ -656,10 +669,8 @@ impl<V: Debug + Clone> TrieNode<V> {
                     // arm used to do with `retain` — also deletes every
                     // deeper domain sharing the segment, and reports `Ok`
                     // for a host that was never stored.
-                    let rest: &[u8] = if pos > 0 {
-                        &partial_key[..pos - 1]
-                    } else {
-                        &partial_key[..0]
+                    let Some(rest) = labels_before_segment(partial_key, pos) else {
+                        return RemoveResult::NotFound;
                     };
                     // `check_invariants` keeps the anchored patterns
                     // unique per node, so at most one entry can match.
@@ -976,11 +987,7 @@ impl<V: Debug + Clone> TrieNode<V> {
                             // `usize::MAX` and panicked on `pos == 0` — the
                             // same latent bug as the insert dedup loop. Drop
                             // the leading `.` only when there is one.
-                            let rest = if pos > 0 {
-                                &partial_key[..pos - 1]
-                            } else {
-                                &partial_key[..0]
-                            };
+                            let rest = labels_before_segment(partial_key, pos)?;
                             return t.1.lookup_mut(rest, accept_wildcard);
                         }
                     }
@@ -1432,6 +1439,33 @@ mod tests {
         assert_eq!(
             root.domain_lookup(b"any.wild.com", true),
             Some(&(b"*.wild.com".to_vec(), 2))
+        );
+    }
+
+    /// `./x/.example.com` has an empty label on the left of its regex, so
+    /// `insert` refuses it and it names nothing, whatever the trie holds.
+    /// `lookup_mut` and `remove` skipped that label and answered for
+    /// `/x/.example.com`: once a router held that hostname, it took a frontend
+    /// for the malformed one, which an empty router refuses.
+    ///
+    /// To SEE THIS RED: make `labels_before_segment` answer `Some(b"")` when
+    /// `pos == 1`.
+    #[test]
+    fn an_empty_label_before_a_regex_segment_names_nothing() {
+        let hostname = b"/[a-z]*/.example.com".to_vec();
+        let malformed = b"./[a-z]*/.example.com".to_vec();
+        let mut root: TrieNode<u8> = TrieNode::root();
+        assert_eq!(root.insert(hostname.to_owned(), 1), InsertResult::Ok);
+
+        assert_eq!(root.insert(malformed.to_owned(), 2), InsertResult::Failed);
+        for accept_wildcard in [false, true] {
+            assert_eq!(root.lookup_mut(&malformed, accept_wildcard), None);
+        }
+        assert_eq!(root.remove(&malformed), RemoveResult::NotFound);
+        assert_eq!(
+            root.lookup_mut(&hostname, false),
+            Some(&mut (hostname.to_owned(), 1)),
+            "the hostname without the empty label is still in place",
         );
     }
 

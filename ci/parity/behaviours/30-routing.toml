@@ -125,6 +125,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "The tree refuses a malformed host name whatever it holds"
+tests = []
+gap = "The initial state took `./x/.example.com` once it held `/x/.example.com`. `an_empty_label_before_a_regex_segment_names_nothing` came with the fix, and the simulation `router_walk` after it."
+
+[[behaviour]]
 name = "A tree lookup allocates nothing but its result"
 tests = [
   "sozu_lib::router::tests::a_tree_lookup_allocates_nothing_*",

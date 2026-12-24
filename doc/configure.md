@@ -4711,12 +4711,17 @@ ASCII and that IDNA refuses is refused there too.
 
 A segment regex must occupy a complete segment. `abc/[0-9]+/.example.com` is
 rejected, because the regex does not start at a `.` boundary, as is a hostname
-with an empty label such as `.example.com` or `./test[0-9]/.example.com`. A
+that starts with a dot, such as `.example.com` or `./test[0-9]/.example.com`. A
 segment that is not a valid regex **on its own** is rejected too, even when the
 wrapping would balance it: `/a)(b/.example.com` is refused rather than compiled
 into `\A(?:a)(b)\.example\.com\z`, which would match `ab.example.com` — a host
 the operator never wrote. A rejected frontend is reported as an error and leaves
 the route table unchanged.
+
+The first two rules are those of a trie-routed frontend. A `Pre` or `Post`
+frontend takes such a hostname as it is written: `abc/[0-9]+/.example.com`
+matches nothing there, since no host holds a `/`, and the other two match hosts
+that start with a dot.
 
 Captured segments are addressable from `rewrite_host` / `rewrite_path` as
 `$HOST[n]` — see the redirect and rewrite section below.
