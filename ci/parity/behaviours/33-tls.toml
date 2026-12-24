@@ -24,6 +24,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "After any series of orders, what a client receives depends on the certificates left in place only"
+tests = []
+gap = "Each test of the initial state plays a few orders. The simulation `certificate_walk` plays random series of them since, with refusals, restarts and upgrades."
+
+[[behaviour]]
 name = "`tls.cert.min_expires_at_seconds` warns about the first certificate to expire, on any listener"
 tests = []
 gap = "With several listeners, the initial state gave the one that changed last. `the_expiration_gauge_covers_the_certificates_of_every_listener` came with the fix."

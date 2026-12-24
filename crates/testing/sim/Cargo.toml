@@ -42,16 +42,19 @@ tokio = { workspace = true, features = ["net", "rt", "sync", "test-util", "time"
 # `sozu-lib` already depends on both, and this crate is `publish = false`.
 rand = { workspace = true }
 rusty_ulid = { workspace = true }
-# A provider only so sozu-lib resolves one and compiles: no simulated core
-# touches TLS. It is the workspace default, `crypto-aws-lc-rs`, so a
-# `--workspace` build, which unifies this dev-dependency's features with the
-# other members', links one rustls provider instead of adding ring to aws-lc-rs.
+# The `ClientHello`s with which `tests/certificate_walk.rs` asks for a certificate.
+rustls = { workspace = true }
+# A provider so that sozu-lib resolves one and compiles: only
+# `tests/certificate_walk.rs` touches TLS. It is the workspace default,
+# `crypto-aws-lc-rs`, so a `--workspace` build, which unifies this
+# dev-dependency's features with the other members', links one rustls provider
+# instead of adding ring to aws-lc-rs.
 sozu-lib = { workspace = true, features = ["crypto-aws-lc-rs"] }
 # The sessions of the main process, for `tests/command_channel_walk.rs`. Neither
 # jemalloc nor a second rustls provider: the harnesses share one build.
 sozu = { workspace = true, features = ["crypto-aws-lc-rs"] }
 # The length of the messages that this harness sends, and the form that a hot
-# upgrade gives to a session.
+# upgrade gives to a session, or to a whole state (`tests/certificate_walk.rs`).
 prost = { workspace = true }
 serde_json = { workspace = true }
 # The buffer pool that `tests/pool_walk.rs` walks.

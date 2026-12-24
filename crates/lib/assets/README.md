@@ -74,3 +74,26 @@ Regenerate everything together (OpenSSL >= 3.0):
 ```bash
 sh crates/lib/assets/mtls/generate.sh
 ```
+
+## Certificates that compete for a name (`resolver/`)
+
+Certificates that share names and expiration dates, so that several can serve
+the same host, consumed by the simulation
+`crates/testing/sim/tests/certificate_walk.rs`. Each one is ECDSA P-256, starts on
+2025-01-01 and ends on the first day of the year in its name. Every private key
+here is public on purpose: nothing outside the tests trusts this issuer.
+
+| File                                | Names                                                                |
+|-------------------------------------|----------------------------------------------------------------------|
+| `ca-cert.pem`                       | the issuer, CN=`sozu-test-resolver-ca`, until 2125 (its key is not kept) |
+| `apex-2035-*.pem`, `apex-2036-*.pem` | `example.test`, `www.example.test`; the second renews the first      |
+| `wildcard-2035-*.pem`               | `*.example.test`, `example.test`                                     |
+| `api-2036-*.pem`                    | `API.Example.Test`, `api.example.test`, `*.API.Example.Test`; CN=`common-name.test`, which its SANs make void |
+| `deep-2035-*.pem`                   | CN=`a.api.example.test`, no SAN                                      |
+| `wide-2036-*.pem`                   | `*.test`, `*.example.test`, `www.example.test`, `api.example.test`, `a.api.example.test` |
+
+Regenerate everything together (OpenSSL >= 3.0):
+
+```bash
+sh crates/lib/assets/resolver/generate.sh
+```

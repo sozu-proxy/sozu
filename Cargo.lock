@@ -5766,6 +5766,7 @@ dependencies = [
  "poule",
  "prost",
  "rand 0.10.5",
+ "rustls",
  "rusty_ulid",
  "serde",
  "serde_json",
