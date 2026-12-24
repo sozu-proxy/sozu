@@ -2134,7 +2134,8 @@ fn test_plain_client_reset_with_linked_request_closes_without_spinning() {
 }
 
 /// A backend that streams an 8 MiB response to one request and records when
-/// a write fails, which happens once sozu closes its connection.
+/// sozu closes its connection: a write fails, or the read that follows the
+/// response ends.
 struct StreamingBackend {
     closed_at: Arc<std::sync::Mutex<Option<Instant>>>,
     thread: Option<thread::JoinHandle<()>>,
@@ -2175,7 +2176,18 @@ impl StreamingBackend {
                 result = stream.write_all(&chunk);
                 sent += chunk.len();
             }
-            if result.is_err() {
+            // The socket buffers may take the whole response before sozu
+            // closes, more so on a loaded machine: no write fails then.
+            let closed = match result {
+                Err(_) => true,
+                Ok(()) => match stream.read(&mut buf) {
+                    Ok(read) => read == 0,
+                    Err(error) => {
+                        !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                    }
+                },
+            };
+            if closed {
                 *closed_clone.lock().unwrap() = Some(Instant::now());
             }
         });

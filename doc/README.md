@@ -295,8 +295,9 @@ its start as well. The two ends of a range describe one construct and move toget
 end instead would compare a fresh single `file.rs:MMM` against the end of an older
 `file.rs:NNN-MMM` — a new false positive for no coverage.
 
-The `Doc citations` CI job passes the pull request's base sha, and checks out with `fetch-depth: 0`
-because the default shallow checkout has no base commit to read. An unreachable `--base` is an
+The `Doc citations` CI job passes the base sha of the pull request, or that of the merge group in a
+merge queue, and checks out with `fetch-depth: 0` because the default shallow checkout has no base
+commit to read. An unreachable `--base` is an
 **error and exit 1**, never a skip — a guard that answered a missing base with a clean run would be
 green forever while comparing nothing. With no `--base` at all, the run says on its own line that
 the rule did not run.
