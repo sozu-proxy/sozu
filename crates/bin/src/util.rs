@@ -193,13 +193,24 @@ pub fn setup_metrics(config: &Config) -> Result<(), UtilError> {
     Ok(())
 }
 
-pub fn write_pid_file(config: &Config) -> Result<(), UtilError> {
-    let pid_file_path: Option<&str> = config
-        .pid_file_path
-        .as_ref()
-        .map(|pid_file_path| pid_file_path.as_ref());
+/// Where the main process writes its pid, if anywhere: the `pid_file_path` of the
+/// configuration, or the path the package was built with (`SOZU_PID_FILE_PATH`,
+/// exported by `crates/bin/build.rs`).
+fn pid_file_path(config: &Config) -> Option<&str> {
+    choose_pid_file(
+        config.pid_file_path.as_deref(),
+        option_env!("SOZU_PID_FILE_PATH"),
+    )
+}
 
-    if let Some(path) = pid_file_path {
+/// The path `configured` by the operator, or the one `built_in` the binary. A
+/// variable that was empty at build time names no file.
+fn choose_pid_file<'a>(configured: Option<&'a str>, built_in: Option<&'a str>) -> Option<&'a str> {
+    configured.or(built_in.filter(|path| !path.is_empty()))
+}
+
+pub fn write_pid_file(config: &Config) -> Result<(), UtilError> {
+    if let Some(path) = pid_file_path(config) {
         let mut file = File::create(path)
             .map_err(|io_err| UtilError::CreatePidFile(path.to_owned(), io_err))?;
 
@@ -240,7 +251,7 @@ const MAX_SYMLINKS: usize = 40;
 /// can no longer roll back, so they are logged and the new main keeps running
 /// (systemd still learns its pid through `MAINPID=`).
 pub fn open_pid_file(config: &Config) -> Result<Option<(String, Option<File>)>, UtilError> {
-    let Some(path) = config.pid_file_path.as_deref() else {
+    let Some(path) = pid_file_path(config) else {
         return Ok(None);
     };
     match OpenOptions::new().write(true).truncate(false).open(path) {
@@ -765,6 +776,17 @@ mod tests {
             pid_file_path: Some(path.to_str().expect("utf-8 temp path").to_owned()),
             ..Default::default()
         }
+    }
+
+    /// The path of the build serves a configuration without `pid_file_path`.
+    #[test]
+    fn the_configured_pid_file_wins_over_the_one_of_the_build() {
+        let (configured, built_in) = (Some("/run/a.pid"), Some("/run/b.pid"));
+        assert_eq!(choose_pid_file(configured, built_in), configured);
+        assert_eq!(choose_pid_file(configured, None), configured);
+        assert_eq!(choose_pid_file(None, built_in), built_in);
+        assert_eq!(choose_pid_file(None, Some("")), None);
+        assert_eq!(choose_pid_file(None, None), None);
     }
 
     /// A rolled-back main upgrade must not leave an empty pid file behind:

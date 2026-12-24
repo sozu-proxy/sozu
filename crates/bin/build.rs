@@ -6,6 +6,9 @@ fn main() {
     // `export SOZU_CONFIG=<default configuration file> && cargo build`.
     let variables = vec!["SOZU_CONFIG", "SOZU_PID_FILE_PATH"];
     for variable in variables {
+        // Cargo watches nothing else than what this script names, as soon as it
+        // names one thing (`rerun-if-changed`, below).
+        println!("cargo:rerun-if-env-changed={variable}");
         if let Ok(val) = env::var(variable) {
             println!("cargo:rustc-env={variable}={val}");
         }

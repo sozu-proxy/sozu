@@ -734,6 +734,12 @@
 
 - `error_limit`, `on_error` and `observe` are additive `Cluster` fields, **not** fail-closed: a worker older than this release ignores them and keeps the defaults, and an older `sozu` CLI that patches a cluster by read-modify-write (`sozu cluster h2 enable|disable`) re-sends the cluster without them, resetting them on every worker. Upgrade the main process, every worker and the CLI before setting them.
 
+<!-- changelog-slot:main-process-settings -->
+
+### Fixed
+
+- `pid_file_path` missing from the configuration falls back again on the `SOZU_PID_FILE_PATH` given at build time, as the sample files say. Releases since 0.14.1 ignored it, so a package built with that variable wrote no PID file. As with the key, Sōzu does not start when it cannot write the file. A build also picks up a new value of the variable, where Cargo used to keep the old binary.
+
 <!-- changelog-slot:header-routing -->
 
 <!-- changelog-slot:unix-backends -->
