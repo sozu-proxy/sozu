@@ -1,8 +1,8 @@
 use std::{io::Write, str::from_utf8};
 
 use kawa::{
-    h1, Block, BodySize, Buffer, Flags, Kawa, Kind, OutBlock, ParsingErrorKind, ParsingPhase,
-    ParsingPhaseMarker, SliceBuffer, StatusLine, Store,
+    h1, AsBuffer, Block, BodySize, Buffer, Flags, Kawa, Kind, OutBlock, ParsingErrorKind,
+    ParsingPhase, ParsingPhaseMarker, SliceBuffer, StatusLine, Store,
 };
 
 #[test]
@@ -367,6 +367,67 @@ Transfer-Encoding: chunked\t\r\n\r\n0\r\n\r\n";
             if let Some(key) = header.key.data_opt(&buffer) {
                 assert_ne!(key, b"Content-Length");
             }
+        }
+    }
+}
+
+/// What [`h1::parse`] told its caller, in order.
+#[derive(Default)]
+struct Told(Vec<&'static str>);
+
+impl<T: AsBuffer> h1::ParserCallbacks<T> for Told {
+    fn on_headers(&mut self, _kawa: &mut Kawa<T>) {
+        self.0.push("headers");
+    }
+    fn on_content_length_overridden(&mut self, kawa: &Kawa<T>) {
+        let is_length = |name: &[u8]| name.eq_ignore_ascii_case(b"content-length");
+        assert!(
+            !kawa.header_lines().any(|(name, _)| is_length(name)),
+            "the Content-Length is gone"
+        );
+        self.0.push("overridden");
+    }
+}
+
+#[test]
+fn an_overridden_content_length_is_told_to_the_caller() {
+    // RFC 9112 §6.1: a server closes the connection behind the response to a request that carries
+    // both Content-Length and Transfer-Encoding. No Content-Length is left in the message, so its
+    // caller has to be told, and only then.
+    const CASES: &[(&str, &[&str])] = &[
+        (
+            "Content-Length: 3\r\nTransfer-Encoding: chunked\r\n",
+            &["overridden", "headers"],
+        ),
+        (
+            "Transfer-Encoding: chunked\r\nContent-Length: 3\r\n",
+            &["overridden", "headers"],
+        ),
+        // Once for the message, whatever its lengths are.
+        (
+            "Content-Length: 3\r\nTransfer-Encoding: gzip\r\nCONTENT-LENGTH: x\r\nTransfer-Encoding: chunked\r\n",
+            &["overridden", "headers"],
+        ),
+        ("Transfer-Encoding: chunked\r\n", &["headers"]),
+        ("Content-Length: 3\r\nContent-Length: 3\r\n", &["headers"]),
+        // A refused head is not told of.
+        ("Content-Length: 3\r\nContent-Length: 4\r\n", &[]),
+    ];
+    let mut buffer = vec![0; 4096];
+    for (fields, told) in CASES {
+        for (kind, start_line) in [
+            (Kind::Request, "POST / HTTP/1.1\r\nHost: a"),
+            (Kind::Response, "HTTP/1.1 200 OK"),
+        ] {
+            let head = format!("{start_line}\r\n{fields}\r\n");
+            let mut kawa = Kawa::new(kind, Buffer::new(SliceBuffer(&mut buffer[..])));
+            let mut callbacks = Told::default();
+            // It comes one byte at a time, then its body does.
+            for byte in head.bytes().chain(*b"3\r\nabc\r\n0\r\n\r\n") {
+                kawa.storage.write_all(&[byte]).expect("write");
+                h1::parse(&mut kawa, &mut callbacks);
+            }
+            assert_eq!(callbacks.0, *told, "{head:?}");
         }
     }
 }
