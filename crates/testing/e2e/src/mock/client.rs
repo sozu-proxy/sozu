@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::BUFFER_SIZE;
-use crate::mock::EVENT_BUDGET;
+use crate::mock::{EVENT_BUDGET, retry_interrupted};
 
 /// HTTP/TCP mock client
 /// Wrapper over a TCP connection
@@ -103,7 +103,7 @@ impl Client {
     /// Write its own request on the TcpStream, returns the number of bytes written
     pub fn send(&mut self) -> Option<usize> {
         match &mut self.stream {
-            Some(stream) => match stream.write(self.request.as_bytes()) {
+            Some(stream) => match retry_interrupted(|| stream.write(self.request.as_bytes())) {
                 Ok(0) => {
                     println!("{} sent nothing", self.name);
                     return Some(0);
@@ -129,7 +129,7 @@ impl Client {
         match &mut self.stream {
             Some(stream) => {
                 let mut buf = [0u8; BUFFER_SIZE];
-                match stream.read(&mut buf) {
+                match retry_interrupted(|| stream.read(&mut buf)) {
                     Ok(0) => {
                         println!("{} received nothing", self.name);
                     }
@@ -166,7 +166,7 @@ impl Client {
         let mut acc: Vec<u8> = Vec::with_capacity(BUFFER_SIZE);
         loop {
             let mut buf = [0u8; BUFFER_SIZE];
-            match stream.read(&mut buf) {
+            match retry_interrupted(|| stream.read(&mut buf)) {
                 Ok(0) => break,
                 Ok(n) => acc.extend_from_slice(&buf[..n]),
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
@@ -254,7 +254,7 @@ fn read_one_http_response(reader: &mut impl Read, deadline: Duration) -> Option<
             );
             return None;
         }
-        match reader.read(&mut buf) {
+        match retry_interrupted(|| reader.read(&mut buf)) {
             Ok(0) => {
                 println!(
                     "peer closed after {} bytes, before a complete response",

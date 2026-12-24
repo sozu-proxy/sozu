@@ -9,7 +9,7 @@ use std::{
 use libc::setsockopt;
 
 use crate::BUFFER_SIZE;
-use crate::mock::EVENT_BUDGET;
+use crate::mock::{EVENT_BUDGET, retry_interrupted};
 use crate::port_registry::bind_std_listener;
 
 /// A mock backend whose actions are all synchronous (accepting, receiving, responding...)
@@ -119,7 +119,7 @@ impl Backend {
     /// returns the number of bytes written
     pub fn send(&mut self, client_id: usize) -> Option<usize> {
         match self.clients.get_mut(&client_id) {
-            Some(stream) => match stream.write(self.response.as_bytes()) {
+            Some(stream) => match retry_interrupted(|| stream.write(self.response.as_bytes())) {
                 Ok(0) => {
                     println!("{} sent nothing", self.name);
                     return Some(0);
@@ -148,7 +148,7 @@ impl Backend {
         match self.clients.get_mut(&client_id) {
             Some(stream) => {
                 let mut buf = [0u8; BUFFER_SIZE];
-                match stream.read(&mut buf) {
+                match retry_interrupted(|| stream.read(&mut buf)) {
                     Ok(0) => {
                         println!("{} received nothing from {}", self.name, client_id);
                     }
