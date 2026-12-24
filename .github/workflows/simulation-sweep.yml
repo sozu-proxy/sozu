@@ -127,6 +127,7 @@ jobs:
           - {harness: checkout_walk, knob: CHECKOUT, seeds: 32768, steps: 400}
           - {harness: kawa_h1_walk, knob: KAWA_H1, seeds: 16384, steps: 600}
           - {harness: kawa_hpack_walk, knob: KAWA_HPACK, seeds: 8192, steps: 200}
+          - {harness: kawa_h2_walk, knob: KAWA_H2, seeds: 16384, steps: 400}
           - {harness: certificate_walk, knob: CERTIFICATE, seeds: 2048, steps: 150}
           - {harness: router_walk, knob: ROUTER, seeds: 512, steps: 150}
           - {harness: health_check_walk, knob: HEALTH_CHECK, seeds: 4096, steps: 600}
@@ -175,7 +176,7 @@ jobs:
       # second build walks the one of the `tolerant-http1-parser` feature.
       - name: Sweep the tolerant parser (debug, asserts live)
         id: tolerant
-        if: matrix.harness == 'kawa_h1_walk'
+        if: matrix.harness == 'kawa_h1_walk' || matrix.harness == 'kawa_h2_walk'
         run: |
           set -o pipefail
           env "SOZU_${KNOB}_SIM_SEEDS=$SEEDS" "SOZU_${KNOB}_SIM_STEPS=$STEPS" \

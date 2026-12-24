@@ -337,7 +337,7 @@ cargo test -p sozu-e2e --lib tests::udp_tests::test_udp_remove_readd_preserves_o
 # Deterministic simulations (§5): every harness, then one of them.
 cargo test -p sozu-sim
 cargo test -p sozu-sim --test udp_simulation
-cargo test -p sozu-sim --features tolerant-http1-parser --test kawa_h1_walk
+cargo test -p sozu-sim --features tolerant-http1-parser --test kawa_h1_walk --test kawa_h2_walk
 ```
 
 The focused lifecycle tests above deliberately separate three contracts:
@@ -499,6 +499,7 @@ Each harness is one file of `crates/testing/sim/tests/`, and one campaign:
 | `checkout_walk` | `CHECKOUT` | the buffers of a worker, `Checkout`, and the pool that lends them, `sozu_lib::pool::Pool` | 256 × 400 |
 | `kawa_h1_walk` | `KAWA_H1` | the HTTP/1.1 of `kawa`: its parser, its converter and the buffer they share, against a reader of whole messages | 1024 × 600 |
 | `kawa_hpack_walk` | `KAWA_HPACK` | the field blocks of HTTP/2 in `kawa`, `Encoder` and `Decoder`, against a codec written from RFC 7541: changes of the table size, blocks that are lost and blocks that are damaged | 1024 × 200 |
+| `kawa_h2_walk` | `KAWA_H2` | the HTTP/2 of `kawa`: its frames, and the messages that a proxy takes from HTTP/2 or HTTP/1.1 and gives to either, against a reader of whole connections | 1024 × 400 |
 | `certificate_walk` | `CERTIFICATE` | the certificates of an HTTPS listener, `CertificateResolver` and `ConfigState`: which one a client receives after any series of orders, and after a restart | 128 × 150 |
 | `router_walk` | `ROUTER` | the frontends of HTTP and HTTPS listeners, `Router` and `ConfigState`: which one a request gets, or a refusal, after any series of orders, and after a restart | 64 × 150 |
 | `health_check_walk` | `HEALTH_CHECK` | the two health checkers of a worker, `HealthChecker` and `UdpHealthChecker`, probing simulated backends while their configuration changes | 256 × 600 |
@@ -517,8 +518,9 @@ that the harness marks as one it must build.
 does not prove main-to-worker fan-out, mixed worker acknowledgements or an
 unknown transport outcome: those claims require the process-level e2e suites.
 
-`kawa_h1_walk` runs twice, in the PR job and every night, because the parser is
-chosen when `kawa` is compiled: once over the one that Sōzu ships, and once with
+`kawa_h1_walk` and `kawa_h2_walk`, whose messages may come on HTTP/1.1, run twice,
+in the PR job and every night, because the HTTP/1.1 parser is chosen when `kawa`
+is compiled: once over the one that Sōzu ships, and once with
 `--features tolerant-http1-parser`, which that feature of `sozu-sim` passes on.
 A seed that fails says which of the two it ran.
 
