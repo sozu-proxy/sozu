@@ -131,6 +131,7 @@ mod tests {
         assert!(acc.is_in_progress());
         assert_eq!(acc.data(), b"hello");
         assert_eq!(acc.len(), 5);
+        assert!(!acc.is_empty());
     }
 
     #[test]

@@ -2576,6 +2576,29 @@ mod tests {
         assert_eq!(fields, [(b"x-good".to_vec(), b"1".to_vec())]);
     }
 
+    /// A field block may be as long as [`MAX_HEADER_LIST_SIZE`], and no longer.
+    #[test]
+    fn the_longest_field_block_is_sent() {
+        let sent = |value_len| {
+            let mut buf = vec![0u8; 64];
+            let mut kawa = make_kawa(&mut buf, Kind::Response);
+            kawa.blocks.push_back(Block::Header(Pair {
+                key: Store::Static(b"etag"),
+                val: Store::from_vec(vec![b'v'; value_len]),
+            }));
+            queue_header_end(&mut kawa);
+            events_of(&mut new_pass(16384), &mut Encoder::new(), &mut kawa, 65535);
+            let frames = take_out_frames(&mut kawa);
+            let len = frames.iter().map(|(.., payload)| payload.len()).sum();
+            (frames[0].0, len)
+        };
+        // The name and the length of the value take the same place in all three.
+        let shorter = MAX_HEADER_LIST_SIZE - 100;
+        let longest = MAX_HEADER_LIST_SIZE - (sent(shorter).1 - shorter);
+        assert_eq!(sent(longest), (0x1, MAX_HEADER_LIST_SIZE));
+        assert_eq!(sent(longest + 1), (0x3, 4), "RST_STREAM instead");
+    }
+
     /// Every way a field block is lost has its own event: too large, cut
     /// before its end, left unfinished, or opened by no start line.
     #[test]

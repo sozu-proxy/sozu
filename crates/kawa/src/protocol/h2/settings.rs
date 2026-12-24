@@ -54,3 +54,16 @@ impl Default for H2Settings {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The initial values of RFC 9113 §6.5.2.
+    #[test]
+    fn the_initial_values_are_those_of_the_rfc() {
+        assert_eq!(DEFAULT_HEADER_TABLE_SIZE, 4_096);
+        assert_eq!(DEFAULT_INITIAL_WINDOW_SIZE, 65_535);
+        assert_eq!(DEFAULT_MAX_FRAME_SIZE, 16_384);
+    }
+}
