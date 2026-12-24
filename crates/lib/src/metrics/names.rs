@@ -799,9 +799,11 @@ pub mod udp {
     /// `max_connections_per_ip` / `max_connections_per_subnet` flows. Also
     /// counted in [`FLOWS_SHED`].
     pub const FLOWS_SHED_SOURCE_LIMIT: &str = "udp.flows.shed.source_limit";
-    /// Datagrams dropped before allocation (aggregate). Reason-specific
-    /// counters below carry the dotted `.<reason>` suffix; both are emitted
-    /// so dashboards can chart the total or break it down. The `incr!` macro
+    /// Every datagram dropped: refused on arrival, or lost on its way out, in
+    /// which case [`DATAGRAMS_IN`] or [`DATAGRAMS_OUT`] counted it already. The
+    /// total is the sum of the reason-specific counters below, which carry the
+    /// dotted `.<reason>` suffix; both are emitted so dashboards can chart the
+    /// total or break it down. The `incr!` macro
     /// needs `&'static str`, so the by-reason names are fixed constants
     /// rather than a runtime-formatted suffix.
     pub const DATAGRAMS_DROPPED: &str = "udp.datagrams.dropped";

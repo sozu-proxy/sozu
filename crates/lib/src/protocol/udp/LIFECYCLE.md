@@ -75,7 +75,9 @@ The two halves talk over a narrow message contract in `mod.rs`:
   announced twice, `Metric(DatagramDropped(reason))` and `Drop(reason)`
   (`UdpManager::drop_datagram`, `manager.rs`); the shell counts the metric
   event and ignores the `Drop` output (`drain_outputs`, `udp.rs`), so one drop
-  moves `udp.datagrams.dropped` and its reason counter once.
+  moves `udp.datagrams.dropped` and its reason counter once. A datagram that the
+  core accepted and that is then lost on its way out moves the same two, once
+  (§12 item 4).
 
 The **single owned copy** the design permits is the admission copy: the borrowed
 recv buffer is materialised into an owned `Transmit::payload: Vec<u8>`
@@ -709,9 +711,10 @@ Worker requests reach UDP via `UdpProxy::notify` (`udp.rs`), routed from
   session's client-return write queue: the WRITABLE interest that queue waits on belongs to
   the socket leaving, `UdpListener::activate` registers the fresh one `READABLE`
   only, and a datagram left in the queue would divert every later reply into it
-  with nothing to drain it. Each discarded datagram is counted once as
-  `udp.datagrams.dropped.unknown_flow`, the egress counter for a socket that is
-  gone (`UdpListenerSession::discard_client_queue`, `udp.rs`).
+  with nothing to drain it. Each discarded datagram is counted once in
+  `udp.datagrams.dropped` and as `udp.datagrams.dropped.unknown_flow`, the egress
+  counter for a socket that is gone (`UdpListenerSession::discard_client_queue`,
+  `udp.rs`).
 - **Hot-upgrade resets flows.** Only the **listener fd** is handed off — flow
   state is **not** migrated (`UdpProxy::give_back_listener`'s `close_all_flows` on
   hand-off, `udp.rs`). In-flight flows reset on upgrade. This is a deliberate
@@ -766,7 +769,11 @@ model.
    (`on_close_flow`), and the client-return queue of a listener that hands its
    socket over (the SCM fd hand-off note in §11) or stops (`close_all_flows`). So is
    a reply that finds no listener socket (`on_send_to_client`). Every loss on the way
-   out goes through `count_egress_drops` (`udp.rs`), once. Writable re-arm
+   out goes through `count_egress_drops` (`udp.rs`), once, which moves the reason
+   counter and `udp.datagrams.dropped`: the total is the sum of its seven reasons
+   (`the_total_of_dropped_datagrams_is_the_sum_of_its_reasons`). Such a datagram
+   is in `udp.datagrams.in` or `udp.datagrams.out` as well, since the core counts
+   it there when it accepts it, before the send. Writable re-arm
    (`arm_upstream_writable` / `drain_upstream_queue`; client side
    `arm_client_writable` / `drain_client_queue`; all `udp.rs`) is the UDP analog
    of `signal_pending_write` on the edge-triggered loop.

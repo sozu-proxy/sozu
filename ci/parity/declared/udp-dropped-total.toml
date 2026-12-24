@@ -1,0 +1,11 @@
+# `udp.datagrams.dropped` counted only what the UDP core refuses, and left out
+# the datagrams lost on sending, which moved the counter of their reason alone.
+# It is now the sum of its reasons, so the test of the datagrams discarded when a
+# listener hands its socket over reads them in the total too.
+
+[[verdict]]
+was = "fffebda87a"
+text = "assert_eq!(proxy_count(DATAGRAMS_DROPPED)-total_before, 0)"
+now = "assert_eq!(proxy_count(DATAGRAMS_DROPPED)-total_before, 3)"
+reason = "The total includes the datagrams lost on their way out."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-25)"

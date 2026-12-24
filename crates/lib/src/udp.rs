@@ -223,8 +223,10 @@ enum EgressDrop {
     SocketGone,
 }
 
-/// Count `datagrams` lost on their way out for `reason`. Every loss after the
-/// core has accepted a datagram goes through here, once.
+/// Count `datagrams` lost on their way out for `reason`, in the total and in the
+/// counter of the reason, as `UdpListenerSession::record_drop` does for a
+/// datagram that the core refuses. Every loss after the core has accepted a
+/// datagram goes through here, once.
 fn count_egress_drops(reason: EgressDrop, datagrams: usize) {
     if datagrams == 0 {
         return;
@@ -234,6 +236,7 @@ fn count_egress_drops(reason: EgressDrop, datagrams: usize) {
         EgressDrop::SendError => names::udp::DROPPED_SEND_ERROR,
         EgressDrop::SocketGone => names::udp::DROPPED_UNKNOWN_FLOW,
     };
+    count!(names::udp::DATAGRAMS_DROPPED, datagrams as i64);
     count!(counter, datagrams as i64);
 }
 
@@ -2246,10 +2249,9 @@ impl UdpListenerSession {
     /// A queued reply is lost with its socket, as when `send_to` hits a hard
     /// error, and the counter is the one the egress paths already use for a
     /// socket that is gone (`udp.datagrams.dropped.unknown_flow`, see
-    /// `UdpListenerSession::on_send_to_backend`), once per datagram. Only the
-    /// reason counter moves, as for every shell-side egress drop. Nothing here
-    /// touches the registry: the caller deregisters the socket, so there is no
-    /// WRITABLE interest left to disarm.
+    /// `UdpListenerSession::on_send_to_backend`), once per datagram. Nothing
+    /// here touches the registry: the caller deregisters the socket, so there
+    /// is no WRITABLE interest left to disarm.
     fn discard_client_queue(&mut self) {
         count_egress_drops(EgressDrop::SocketGone, self.client_write_queue.discard());
         debug_assert!(
@@ -4670,9 +4672,8 @@ mod tests {
 
     /// The datagrams a hand-off discards from the client-return queue are
     /// counted, one per datagram, as `udp.datagrams.dropped.unknown_flow` (the
-    /// egress counter for a socket that is gone), and the queue is empty
-    /// afterwards. The aggregate `udp.datagrams.dropped` is core-side only and
-    /// does not move.
+    /// egress counter for a socket that is gone) and in the total,
+    /// `udp.datagrams.dropped`, and the queue is empty afterwards.
     #[test]
     fn a_handoff_counts_the_client_return_datagrams_it_discards() {
         let (mut proxy, session) = loopback_listener_session();
@@ -4707,9 +4708,85 @@ mod tests {
         );
         assert_eq!(
             proxy_count(names::udp::DATAGRAMS_DROPPED) - total_before,
-            0,
-            "a shell-side egress drop does not move the core-side aggregate"
+            3,
+            "each discarded datagram must be counted once in the total"
         );
+    }
+
+    /// `udp.datagrams.dropped` is the sum of its seven reasons: a datagram lost
+    /// on its way out moves it as much as one that the core refuses.
+    ///
+    /// To SEE THIS RED: stop counting `DATAGRAMS_DROPPED` in
+    /// `count_egress_drops`.
+    #[test]
+    fn the_total_of_dropped_datagrams_is_the_sum_of_its_reasons() {
+        const REASONS: [&str; 7] = [
+            names::udp::DROPPED_INVALID,
+            names::udp::DROPPED_TRUNCATED,
+            names::udp::DROPPED_NO_BACKEND,
+            names::udp::DROPPED_SHED,
+            names::udp::DROPPED_UNKNOWN_FLOW,
+            names::udp::DROPPED_WQ_FULL,
+            names::udp::DROPPED_SEND_ERROR,
+        ];
+        let counts = || REASONS.map(proxy_count);
+        let total = || proxy_count(names::udp::DATAGRAMS_DROPPED);
+        let started = (counts(), total());
+        // Run `lose`, which loses `datagrams` for `reason` and no other one.
+        let check = |reason: &str, datagrams: i64, lose: &mut dyn FnMut()| {
+            let before = (counts(), total());
+            lose();
+            for ((name, before), now) in REASONS.iter().zip(before.0).zip(counts()) {
+                let expected = if *name == reason { datagrams } else { 0 };
+                assert_eq!(now - before, expected, "{name} when {reason} is met");
+            }
+            assert_eq!(total() - before.1, datagrams, "the total for {reason}");
+        };
+
+        for (reason, name) in [
+            (DropReason::Invalid, names::udp::DROPPED_INVALID),
+            (DropReason::Truncated, names::udp::DROPPED_TRUNCATED),
+            (DropReason::NoBackend, names::udp::DROPPED_NO_BACKEND),
+            (DropReason::Shed, names::udp::DROPPED_SHED),
+            (DropReason::UnknownFlow, names::udp::DROPPED_UNKNOWN_FLOW),
+        ] {
+            check(name, 1, &mut || UdpListenerSession::record_drop(reason));
+        }
+
+        let reply = || crate::protocol::udp::Transmit {
+            dst: SocketAddr::from(([127, 0, 0, 1], 41000)),
+            segment_size: None,
+            payload: b"reply".to_vec(),
+        };
+        let (mut proxy, session) = loopback_listener_session();
+        hold_back_replies(&session, CLIENT_WRITE_QUEUE_CAP);
+        check(names::udp::DROPPED_WQ_FULL, 1, &mut || {
+            session.borrow_mut().on_send_to_client(reply())
+        });
+        check(names::udp::DROPPED_SEND_ERROR, 2, &mut || {
+            let mut queue = WriteQueue::new(2);
+            for _ in 0..2 {
+                assert!(queue.push(reply().dst, reply().payload));
+            }
+            assert!(queue.drain(|_, _| SendOutcome::Dropped));
+        });
+        check(
+            names::udp::DROPPED_UNKNOWN_FLOW,
+            CLIENT_WRITE_QUEUE_CAP as i64,
+            &mut || {
+                assert_eq!(proxy.give_back_listeners().len(), 1);
+            },
+        );
+        check(names::udp::DROPPED_UNKNOWN_FLOW, 1, &mut || {
+            session.borrow_mut().on_send_to_client(reply())
+        });
+
+        let lost: i64 = counts()
+            .iter()
+            .zip(started.0)
+            .map(|(now, before)| now - before)
+            .sum();
+        assert_eq!(total() - started.1, lost);
     }
 }
 
