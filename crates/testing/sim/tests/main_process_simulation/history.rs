@@ -1,0 +1,443 @@
+//! What the main process asked of its workers, what became of it, and the
+//! configuration that is left.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    time::Duration,
+};
+
+use moonpool_walk::sometimes;
+use sozu::command::server::WorkerId;
+use sozu_command_lib::{
+    proto::command::{Request, ResponseContent, RunState, request::RequestType},
+    state::ConfigState,
+};
+
+use crate::{
+    EXPIRED, HELD_BACK, MIXED, REFUSED_BY_ALL, SUPERSEDED,
+    machine::{Event, Machine},
+    objects::{Undo, are_alike, label, object, subject, touched},
+};
+
+/// The task that waits for the workers to stop, then for the end of their processes.
+pub const STOP_TASK: &str = "sozu::command::requests::StopTask";
+
+/// What a worker answered.
+#[derive(Debug)]
+pub struct Answer {
+    /// The main process has read it.
+    pub is_read: bool,
+    pub is_ok: bool,
+    pub content: Option<ResponseContent>,
+}
+
+/// What a worker made of a request.
+#[derive(Debug, Default)]
+pub struct Reception {
+    pub answer: Option<Answer>,
+    /// Whether its state has the change. `None` while the request waits.
+    pub is_applied: Option<bool>,
+    pub touched: BTreeSet<String>,
+}
+
+impl Reception {
+    /// The answer, once the main process has read it.
+    pub fn heard(&self) -> Option<&Answer> {
+        self.answer.as_ref().filter(|answer| answer.is_read)
+    }
+
+    /// The worker has left, and nobody will answer: that counts as a refusal.
+    pub fn has_left(&mut self) {
+        self.answer = Some(Answer {
+            is_read: true,
+            is_ok: false,
+            content: None,
+        });
+    }
+}
+
+/// A request that goes to every worker.
+pub struct Entry {
+    /// Its place in the order: the last part of the id that the workers are given.
+    pub index: usize,
+    request: Request,
+    pub label: String,
+    /// See [`subject`].
+    subject: Option<(String, Undo)>,
+    pub asked: BTreeMap<u32, Reception>,
+    /// Whether a worker acknowledged it, once the main process has concluded.
+    verdict: Option<bool>,
+    pub is_undone: bool,
+    /// The workers that were told to undo it.
+    undone_on: BTreeSet<u32>,
+}
+
+impl Entry {
+    /// The object that it is about, if it changes one.
+    fn object(&self) -> Option<String> {
+        object(self.request.request_type.as_ref().expect("an order"))
+    }
+
+    /// The worker that made this of it may differ from the main process on what it
+    /// touches: it did not do what stands, or it did what was undone. It may also have
+    /// kept a listener. The main process, which forgot this listener, then has nothing
+    /// left to undo.
+    fn excuses(&self, reception: &Reception) -> bool {
+        let request = &self.request.request_type;
+        reception.is_applied == Some(self.is_undone)
+            || (self.is_undone && matches!(request, Some(RequestType::RemoveListener(_))))
+    }
+}
+
+/// What the main process has its workers do.
+#[derive(Debug)]
+pub enum Kind {
+    /// One change of the configuration.
+    Change,
+    /// Those that a saved state holds.
+    SavedState,
+    /// Those that a configuration file holds.
+    Configuration,
+    /// Say what their clusters are. The main process has these ones.
+    Hashes(BTreeMap<String, u64>),
+    /// Say that they are there. The main process knew this of them.
+    Status(BTreeMap<WorkerId, RunState>),
+    Stop {
+        is_hard: bool,
+    },
+}
+
+impl Kind {
+    /// The tasks that the main process hands over to the one that replaces it.
+    pub const HANDED_OVER: [&str; 5] = [
+        "sozu::command::requests::WorkerTask",
+        "sozu::command::requests::LoadStateTask",
+        "sozu::command::requests::LoadStaticConfigTask",
+        "sozu::command::requests::QueryClustersTask",
+        "sozu::command::requests::StatusTask",
+    ];
+
+    /// The task of the main process that gathers the answers.
+    pub fn task(&self) -> &'static str {
+        match self {
+            Kind::Change => Kind::HANDED_OVER[0],
+            Kind::SavedState => Kind::HANDED_OVER[1],
+            Kind::Configuration => Kind::HANDED_OVER[2],
+            Kind::Hashes(_) => Kind::HANDED_OVER[3],
+            Kind::Status(_) => Kind::HANDED_OVER[4],
+            Kind::Stop { .. } => STOP_TASK,
+        }
+    }
+
+    fn is_file(&self) -> bool {
+        matches!(self, Kind::SavedState | Kind::Configuration)
+    }
+
+    /// How long the main process waits for the answers to `entries` requests, those of
+    /// a file that it did not send included.
+    fn patience(&self, timeout: Duration, entries: usize) -> Option<Duration> {
+        let entries = u32::try_from(entries).expect("a small file");
+        match self {
+            Kind::Stop { is_hard: false } => None,
+            kind if kind.is_file() => {
+                Some((timeout + Duration::from_millis(10) * entries).min(timeout * 10))
+            }
+            _ => Some(timeout),
+        }
+    }
+}
+
+/// How an order ended.
+#[derive(Clone, Copy, Debug)]
+pub struct Tally {
+    pub at: Duration,
+    pub ok: usize,
+    pub errors: usize,
+    /// Everyone answered.
+    pub is_complete: bool,
+}
+
+impl Tally {
+    pub fn is_success(&self) -> bool {
+        self.is_complete && self.errors == 0
+    }
+}
+
+pub struct Order {
+    pub kind: Kind,
+    /// The number of its task, once it is known.
+    pub task: Option<usize>,
+    pub deadline: Option<Duration>,
+    /// Those of [`History::entries`] that it is made of.
+    pub entries: Range<usize>,
+    pub tally: Option<Tally>,
+}
+
+/// The orders since the last time that the main process was at rest, on top of the
+/// configuration that it had then.
+#[derive(Default)]
+pub struct History {
+    base: ConfigState,
+    /// The configuration, with the changes that nobody undid.
+    pub state: ConfigState,
+    pub orders: Vec<Order>,
+    pub entries: Vec<Entry>,
+}
+
+impl History {
+    /// Make the changes that nobody undid again, in the order in which they came.
+    fn replay(&mut self) {
+        self.state = self.base.clone();
+        for entry in self.entries.iter().filter(|entry| !entry.is_undone) {
+            // A change can fail here because another one, before it, was undone. A
+            // question does.
+            let _ = self.state.dispatch(&entry.request);
+        }
+    }
+
+    /// The main process has its workers do `requests`, at the time `now`. It leaves out
+    /// what its configuration refuses of a file. Returns the place of the order in
+    /// [`Self::orders`].
+    pub fn push(
+        &mut self,
+        kind: Kind,
+        requests: Vec<Request>,
+        now: Duration,
+        timeout: Duration,
+    ) -> usize {
+        let first = self.entries.len();
+        let total = requests.len();
+        for (position, request) in requests.into_iter().enumerate() {
+            let verb = request.request_type.as_ref().expect("an order");
+            let (label, mut subject) = (label(verb), subject(verb, kind.is_file()));
+            let was = self.state.clone();
+            if self.state.dispatch(&request).is_err() && kind.is_file() {
+                continue;
+            }
+            if let Some((_, undo)) = &mut subject
+                && are_alike(&was, &self.state)
+            {
+                // It changed nothing: there is nothing to undo.
+                *undo = Undo::None;
+            }
+            let index = match kind {
+                Kind::SavedState => self.entries.len() - first + 1,
+                _ => position,
+            };
+            self.entries.push(Entry {
+                index,
+                request,
+                label,
+                subject,
+                asked: BTreeMap::new(),
+                verdict: None,
+                is_undone: false,
+                undone_on: BTreeSet::new(),
+            });
+        }
+        let entries = first..self.entries.len();
+        let counted = match kind {
+            Kind::SavedState => entries.len(),
+            _ => total,
+        };
+        self.orders.push(Order {
+            deadline: kind.patience(timeout, counted).map(|wait| now + wait),
+            kind,
+            task: None,
+            entries,
+            tally: None,
+        });
+        self.orders.len() - 1
+    }
+
+    /// The main process sent the order `index`, and does not look at the answers.
+    pub fn forget(&mut self, index: usize) {
+        let order = &mut self.orders[index];
+        order.tally = Some(Tally {
+            at: Duration::ZERO,
+            ok: 0,
+            errors: 0,
+            is_complete: false,
+        });
+        for entry in &mut self.entries[order.entries.clone()] {
+            entry.verdict = Some(true);
+        }
+    }
+
+    /// The main process has the order `index` end at once, whoever answered.
+    pub fn give_up(&mut self, index: usize) {
+        self.orders[index].deadline = Some(Duration::ZERO);
+    }
+
+    /// The place in [`Self::entries`] of the entry `index` of the order `order`.
+    pub fn entry(&self, order: usize, index: usize) -> usize {
+        let mut entries = self.orders[order].entries.clone();
+        entries
+            .find(|entry| self.entries[*entry].index == index)
+            .expect("an entry that the main process sent")
+    }
+
+    /// The entries whose answers the main process still counts.
+    pub fn open_entries(&mut self) -> impl Iterator<Item = &mut Entry> {
+        self.entries
+            .iter_mut()
+            .filter(|entry| entry.verdict.is_none())
+    }
+
+    /// Another main process has taken over the orders under way, as it was ready at the
+    /// time `now`: those that were out of time end there.
+    pub fn hand_over(&mut self, now: Duration) {
+        let under_way = self.orders.iter_mut().filter(|order| order.tally.is_none());
+        for deadline in under_way.filter_map(|order| order.deadline.as_mut()) {
+            *deadline = now.max(*deadline);
+        }
+    }
+
+    /// When the main process gives up on the first of the orders under way.
+    pub fn next_deadline(&self) -> Option<Duration> {
+        let under_way = self.orders.iter().filter(|order| order.tally.is_none());
+        under_way.filter_map(|order| order.deadline).min()
+    }
+
+    /// The main process looks for what is over, at the time `now`. Returns whether
+    /// something was.
+    pub fn conclude(&mut self, now: Duration, machine: &Machine) -> bool {
+        let undone = |entries: &[Entry]| entries.iter().filter(|e| e.is_undone).count();
+        let undone_before = undone(&self.entries);
+        let mut has_moved = false;
+        for index in 0..self.orders.len() {
+            let order = &mut self.orders[index];
+            if order.tally.is_some() {
+                continue;
+            }
+            let entries = &mut self.entries[order.entries.clone()];
+            let mut receptions = entries.iter().flat_map(|entry| entry.asked.values());
+            let is_complete = receptions.all(|asked| asked.heard().is_some());
+            if !is_complete && order.deadline.is_none_or(|deadline| deadline >= now) {
+                continue;
+            }
+            sometimes!(!is_complete, EXPIRED);
+            let (mut ok, mut errors) = (0, 0);
+            for entry in entries {
+                let mut is_acknowledged = false;
+                let mut is_refused = false;
+                for (number, reception) in &entry.asked {
+                    match reception.heard() {
+                        Some(answer) if answer.is_ok => {
+                            ok += 1;
+                            is_acknowledged = true;
+                        }
+                        Some(_) => {
+                            errors += 1;
+                            is_refused = true;
+                        }
+                        None => machine.is_unsound(*number),
+                    }
+                }
+                sometimes!(is_acknowledged && is_refused, MIXED);
+                entry.verdict = Some(is_acknowledged || entry.asked.is_empty());
+                machine.note(Event::Decided {
+                    order: entry.label.to_owned(),
+                    is_acknowledged,
+                });
+            }
+            order.tally = Some(Tally {
+                at: now,
+                ok,
+                errors,
+                is_complete,
+            });
+            has_moved = true;
+            for entry in order.entries.clone() {
+                self.undo(entry, machine);
+            }
+        }
+        if undone(&self.entries) > undone_before {
+            self.replay();
+        }
+        has_moved
+    }
+
+    /// The entry `index` is over. From the newest change of its object to the oldest,
+    /// undo those that nobody acknowledged: the first one that somebody acknowledged
+    /// stands, with all that came before it, and what came before one in flight waits.
+    fn undo(&mut self, index: usize, machine: &Machine) {
+        let Some((subject, _)) = self.entries[index].subject.to_owned() else {
+            return;
+        };
+        let is_about = |entry: &Entry| entry.subject.as_ref().is_some_and(|(s, _)| *s == subject);
+        for older in (0..self.entries.len()).rev() {
+            if !is_about(&self.entries[older]) {
+                continue;
+            }
+            match self.entries[older].verdict {
+                None => {
+                    sometimes!(self.entries[index].verdict == Some(false), HELD_BACK);
+                    return;
+                }
+                Some(true) => {
+                    let mut older = self.entries[..older].iter().filter(|e| is_about(e));
+                    sometimes!(older.any(|e| e.verdict == Some(false)), SUPERSEDED);
+                    return;
+                }
+                Some(false) => {}
+            }
+            let entry = &mut self.entries[older];
+            if entry.is_undone || matches!(entry.subject, Some((_, Undo::None))) {
+                continue;
+            }
+            sometimes!(true, REFUSED_BY_ALL);
+            machine.note(Event::Undone(entry.label.to_owned()));
+            // The object is as it was before, whatever the newer changes, which nobody
+            // acknowledged either, made of it.
+            let undone = entry.object();
+            let newer = self.entries[older..].iter_mut();
+            newer
+                .filter(|entry| entry.object() == undone)
+                .for_each(|entry| entry.is_undone = true);
+        }
+    }
+
+    /// The main process tells the worker `number` to undo a change with `request`.
+    /// Returns whether it should.
+    pub fn undo_on(&mut self, number: u32, request: &RequestType) -> bool {
+        let undone = object(request);
+        self.entries.iter_mut().any(|entry| {
+            entry.is_undone && entry.object() == undone && entry.undone_on.insert(number)
+        })
+    }
+
+    /// The objects on which each worker may differ from the main process, because they
+    /// did not make the same of an order.
+    pub fn excused(&self) -> BTreeMap<u32, BTreeSet<String>> {
+        let mut excused: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+        let mut state = self.base.clone();
+        for entry in &self.entries {
+            let request = entry.request.request_type.as_ref().expect("an order");
+            // The frontends that a cluster takes along are those that are left once
+            // everything is undone, whatever they were when it was removed.
+            let touched = touched(&state, request);
+            if !entry.is_undone {
+                let _ = state.dispatch(&entry.request);
+            }
+            for (number, reception) in &entry.asked {
+                if entry.excuses(reception) {
+                    let names = reception.touched.union(&touched).cloned();
+                    excused.entry(*number).or_default().extend(names);
+                }
+            }
+        }
+        excused
+    }
+
+    /// The main process is at rest: the past no longer matters.
+    pub fn settle(&mut self) {
+        let state = std::mem::take(&mut self.state);
+        *self = History {
+            base: state.clone(),
+            state,
+            ..History::default()
+        };
+    }
+}

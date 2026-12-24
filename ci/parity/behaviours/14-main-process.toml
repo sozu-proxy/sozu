@@ -27,17 +27,22 @@ tests = [
 [[behaviour]]
 name = "The undo of an order leaves alone what a worker accepted since"
 tests = []
-gap = "The initial state took back a listener although a worker had accepted a later order on it, and put back the frontend of a cluster that was gone. `a_listener_stands_once_a_worker_accepted_a_later_order_on_it` and `a_failed_removal_does_not_bring_back_the_frontend_of_a_removed_cluster` came with the fix."
+gap = "The initial state took back a listener although a worker had accepted a later order on it, and put back the frontend of a cluster that was gone. `a_listener_stands_once_a_worker_accepted_a_later_order_on_it` and `a_failed_removal_does_not_bring_back_the_frontend_of_a_removed_cluster` came with the fix, and the simulation `main_process_simulation` after it."
 
 [[behaviour]]
 name = "An order that is undone is undone on the workers that started with it too"
 tests = []
-gap = "The initial state undid it for the main process only. `an_order_is_undone_on_the_worker_that_started_with_it` and `an_activation_is_undone_on_the_worker_made_to_listen_with_it` came with the fix."
+gap = "The initial state undid it for the main process only. `an_order_is_undone_on_the_worker_that_started_with_it` and `an_activation_is_undone_on_the_worker_made_to_listen_with_it` came with the fix, and the simulation `main_process_simulation` after it."
 
 [[behaviour]]
 name = "A removal that a state file holds is undone as a live one is"
 tests = []
-gap = "The initial state kept it, and undid the older orders on the same frontend as if it did not exist. `a_removal_that_a_file_holds_is_undone_like_a_live_one`, `a_removal_that_a_file_holds_outlives_the_undo_of_older_orders` and `an_add_is_undone_on_its_worker_after_a_file_removed_it_in_vain` came with the fix."
+gap = "The initial state kept it, and undid the older orders on the same frontend as if it did not exist. `a_removal_that_a_file_holds_is_undone_like_a_live_one`, `a_removal_that_a_file_holds_outlives_the_undo_of_older_orders` and `an_add_is_undone_on_its_worker_after_a_file_removed_it_in_vain` came with the fix, and the simulation `main_process_simulation` after it."
+
+[[behaviour]]
+name = "Whatever its workers and its clients do, the workers end up with the configuration of the main process"
+tests = []
+gap = "Each test of the initial state plays a few orders. The simulation `main_process_simulation` plays random series of them since, with refusals, deaths, upgrades, stops and restarts."
 
 [[behaviour]]
 name = "A gathered answer is a success only when every worker answered it"
@@ -56,7 +61,7 @@ tests = [
 [[behaviour]]
 name = "An order ends as soon as no worker is left to answer it"
 tests = []
-gap = "The initial state waited for the deadline of the orders sent to a worker that failed while it started, and for ever at the end of a worker upgrade that had nobody left to ask. `the_orders_of_a_worker_fenced_before_its_close_is_read_fail_at_once` and `a_task_that_waits_for_nobody_ends_without_an_event` came with the fix."
+gap = "The initial state waited for the deadline of the orders sent to a worker that failed while it started, and for ever at the end of a worker upgrade that had nobody left to ask. `the_orders_of_a_worker_fenced_before_its_close_is_read_fail_at_once` and `a_task_that_waits_for_nobody_ends_without_an_event` came with the fix, and the simulation `main_process_simulation` after it."
 
 [[behaviour]]
 name = "The failure of an order says how many workers did not answer in time"
@@ -145,7 +150,7 @@ tests = [
 [[behaviour]]
 name = "A client whose order is in flight when the main process stops gets an answer too"
 tests = []
-gap = "The initial state closed its connection without a word. `an_order_in_flight_is_answered_when_the_main_process_stops` came with the fix."
+gap = "The initial state closed its connection without a word. `an_order_in_flight_is_answered_when_the_main_process_stops` came with the fix, and the simulation `main_process_simulation` after it."
 
 [[behaviour]]
 name = "`status` and `READY=1` describe what the workers really do"

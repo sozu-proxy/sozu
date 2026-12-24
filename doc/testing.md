@@ -506,6 +506,7 @@ Each harness is one file of `crates/testing/sim/tests/`, and one campaign:
 | `tcp_session_walk` | `TCP_SESSION` | whole TCP sessions and the proxy that holds them, `TcpProxy`: the ClientHello preread, the PROXY protocol, the backends they call and `Pipe` | 1000 × 400 |
 | `admission_walk` | `ADMISSION` | which connections a worker serves, keeps waiting or refuses, and which sessions it closes for them, `Admission` and `SessionManager` | 256 × 600 |
 | `websocket_pipe_walk` | `WEBSOCKET_PIPE` | WebSocket sessions, in the clear and behind TLS: `Mux`, which lets an upgrade pass, `Pipe`, which takes its connections over, and `FrontRustls` | 1000 × 400 |
+| `main_process_simulation` | `MAIN_PROCESS` | the whole main process, `CommandHub`, between its clients and simulated workers: orders, saved states, upgrades, stops and restarts | 256 × 400 |
 
 What they share is the library of the crate, `crates/testing/sim/src/`: the
 variables of §3, the swarm draw, the registry of known seeds, the verdict, a pair
@@ -516,7 +517,9 @@ that the harness marks as one it must build.
 
 `mutable_commands_simulation` instantiates no worker, socket or TLS provider. It
 does not prove main-to-worker fan-out, mixed worker acknowledgements or an
-unknown transport outcome: those claims require the process-level e2e suites.
+unknown transport outcome: `main_process_simulation` does, with workers that hold a
+`ConfigState` and no traffic. What a real worker makes of an order requires the
+process-level e2e suites.
 
 `kawa_h1_walk` and `kawa_h2_walk`, whose messages may come on HTTP/1.1, run twice,
 in the PR job and every night, because the HTTP/1.1 parser is chosen when `kawa`
@@ -542,7 +545,9 @@ spent on that stream while frame headers straddle reads.
   rest (the seed, the swarm, the log, the replay) is the engine's. `timer_walk.rs`
   is the example. Code that reads and writes a stream it is given fits too:
   `command_channel_walk.rs` gives it a `Socket`, and plays the poller. So do the
-  sessions that run on the simulated network below.
+  sessions that run on the simulated network below. `main_process_simulation.rs`
+  lets the main process run its own event loop, which waits, reads the time and
+  launches processes through `System` (`crates/bin/src/command/system.rs`) only.
 - **`moonpool-sim`** as soon as the code under test needs a network, a clock
   that moves by itself or `async` code. The harness implements `Workload`.
   `udp_simulation.rs`, below, is the example.

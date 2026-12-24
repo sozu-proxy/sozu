@@ -1,0 +1,565 @@
+//! What the workers, the clients, the system and the time do to the main process.
+
+use std::{rc::Rc, time::Duration};
+
+use moonpool_walk::Rng;
+use sozu::command::server::WorkerId;
+use sozu_command_lib::{
+    channel::Channel,
+    proto::command::{
+        ClusterHashes, HardStop, QueryClustersHashes, Request, RunState, SoftStop, Status,
+        UpgradeMain, WorkerRequest, request::RequestType, response_content::ContentType,
+    },
+};
+
+use crate::{
+    CLIENTS, PATIENCE,
+    files::{self, OTHER_STATE, RELOAD, SAVED_STATE, draw_change},
+    history::{Answer, Reception},
+    machine::{Event, Fault, shuffle},
+    objects::{hashes, label, touched},
+    worker::{Draining, Outcome, Worker, write},
+    world::{Client, Task, Waiting, World, parts_of},
+};
+
+/// More times than the main process has to wake up while a worker takes long to end.
+const WAKE_UPS: usize = 400;
+/// How many things a worker does before the main process reads: a socket has room for
+/// more answers.
+const WORK: usize = 64;
+
+/// Whether the main process reads or writes a file for `request`.
+fn is_about_file(request: &RequestType) -> bool {
+    matches!(
+        request,
+        RequestType::SaveState(_) | RequestType::LoadState(_) | RequestType::ReloadConfiguration(_)
+    )
+}
+
+fn is_stop(request: &RequestType) -> bool {
+    matches!(request, RequestType::SoftStop(_) | RequestType::HardStop(_))
+}
+
+fn is_hard_stop(order: &WorkerRequest) -> bool {
+    matches!(order.content.request_type, Some(RequestType::HardStop(_)))
+}
+
+impl World {
+    /// Let the main process run until it sleeps, or for a few turns only: the others
+    /// then act while it is busy.
+    pub fn run_main(&mut self, until_asleep: bool) {
+        let is_due = self.machine.asleep.get().is_none_or(|sleep| {
+            sleep
+                .wake
+                .is_some_and(|wake| self.machine.clock.get() >= wake)
+        });
+        if !is_due && !self.is_stirred {
+            return;
+        }
+        self.is_stirred = false;
+        let few = {
+            let mut rng = self.machine.rng.borrow_mut();
+            let few = 1 + rng.index(4).expect("not empty");
+            (!until_asleep && rng.chance(1, 2)).then_some(few)
+        };
+        for _ in 0..few.unwrap_or(PATIENCE) {
+            self.turn();
+            if let Some(sleep) = self.machine.asleep.get() {
+                self.check_asleep(sleep);
+                return;
+            }
+        }
+        assert!(few.is_some(), "the main process does not sleep");
+    }
+
+    /// Whether nothing is on its way to the main process. A worker leaves only then:
+    /// which of the two the main process sees first decides who gets its orders.
+    fn has_read_requests(&self) -> bool {
+        let mut clients = self.clients.values();
+        self.machine.signals.get() == 0
+            && !clients.any(|client| matches!(client.waiting, Some(Waiting::Unread(_))))
+    }
+
+    /// Whether the main process knows of each worker that left.
+    fn has_seen_departures(&self) -> bool {
+        let workers = self.machine.workers.borrow();
+        self.hub.workers.values().all(|session| {
+            session.run_state == RunState::Stopped
+                || workers[&self.machine.number(session.id)].is_running()
+        })
+    }
+
+    /// Every worker does some of its work.
+    pub fn workers_work(&mut self, at_once: bool) {
+        let mut numbers: Vec<u32> = self.machine.workers.borrow().keys().copied().collect();
+        shuffle(&mut numbers, &mut self.machine.rng.borrow_mut());
+        for number in numbers {
+            for _ in 0..WORK {
+                if !self.is_at_work(number, at_once) {
+                    break;
+                }
+                self.worker_works(number, !at_once);
+            }
+        }
+    }
+
+    fn is_at_work(&self, number: u32, at_once: bool) -> bool {
+        let may_leave = self.has_read_requests();
+        let workers = self.machine.workers.borrow();
+        let worker = &workers[&number];
+        let has_order = worker
+            .inbox
+            .front()
+            .is_some_and(|order| may_leave || !is_hard_stop(order));
+        let is_leaving = |draining: &Draining| may_leave && !draining.is_endless;
+        worker.is_running()
+            && !worker.is_frozen
+            && (has_order
+                || worker.unfinished.is_some()
+                || worker.draining.as_ref().is_some_and(is_leaving))
+            && (at_once || self.machine.rng.borrow_mut().chance(1, worker.pace))
+    }
+
+    /// The worker `number` does one thing.
+    fn worker_works(&mut self, number: u32, may_fail: bool) {
+        self.is_stirred = true;
+        let may_leave = self.has_read_requests();
+        let machine = Rc::clone(&self.machine);
+        let mut workers = machine.workers.borrow_mut();
+        let worker = workers.get_mut(&number).expect("a worker");
+        let mut sessions = self.hub.workers.values();
+        let other = sessions.find(|session| session.id != worker.id);
+        let other = other.map(|session| session.id);
+        if let Some((order, outcome)) = worker.unfinished.take() {
+            self.worker_answers(number, worker, &order, &outcome);
+            return;
+        }
+        let is_over = worker.inbox.is_empty() || machine.rng.borrow_mut().chance(1, 3);
+        if may_leave
+            && is_over
+            && let Some(draining) = worker.draining.take_if(|draining| !draining.is_endless)
+        {
+            // Its last session is over. It does not read the orders that follow.
+            if draining.says_so {
+                self.worker_answers(number, worker, &draining.order, &Ok(None));
+            }
+            worker.leave(machine.clock.get());
+            machine.note(Event::Drained(worker.id));
+            return;
+        }
+        let order = worker.inbox.pop_front().expect("an order");
+        let request = order.content.request_type.as_ref().expect("an order");
+        let (_, task, _) = parts_of(&order.id);
+        let task = self.tasks[&task];
+        let fault = self.draw_fault(worker, task, request, may_fail);
+        if !matches!(fault, None | Some(Fault::Repeats | Fault::Dawdles)) {
+            worker.is_sound = false;
+            machine.go_wrong();
+        }
+        if is_stop(request) {
+            self.worker_stops(number, worker, order, fault);
+            return;
+        }
+        let touched = touched(&worker.state, request);
+        let outcome = match (fault, request) {
+            (Some(Fault::Refuses), _) => Err("it does not want to".to_owned()),
+            (Some(Fault::Forgets), _) => Err("it forgot".to_owned()),
+            (_, RequestType::Status(_)) => Ok(None),
+            (_, RequestType::QueryClustersHashes(_)) => {
+                let mut map = hashes(&worker.state);
+                // No other answer has this name.
+                map.insert(order.id.to_owned(), 0);
+                Ok(Some(
+                    ContentType::ClusterHashes(ClusterHashes { map }).into(),
+                ))
+            }
+            (_, RequestType::ReturnListenSockets(_)) => {
+                let is_repeated = fault == Some(Fault::Repeats);
+                if is_repeated {
+                    machine.go_wrong();
+                }
+                worker.return_sockets(is_repeated);
+                Ok(None)
+            }
+            _ => worker.apply(&order.content).map(|()| None),
+        };
+        match request {
+            RequestType::Status(_) => worker.is_ready |= outcome.is_ok(),
+            RequestType::ActivateListener(activate) => {
+                let listener = (activate.proxy, activate.listener_key());
+                if outcome.is_ok() {
+                    worker.closed.remove(&listener);
+                } else if !worker.sockets.contains_key(&listener) {
+                    worker.closed.insert(listener);
+                }
+            }
+            _ => {}
+        }
+        machine.note(Event::Did {
+            worker: worker.id,
+            order: label(request),
+            refusal: outcome.as_ref().err().cloned(),
+            fault,
+        });
+        if let Some(reception) = self.reception(number, &order.id) {
+            reception.is_applied = Some(outcome.is_ok());
+            reception.touched = touched;
+        } else if task == Task::Undo && outcome.is_err() {
+            // It keeps what the main process undoes.
+            self.excused.entry(number).or_default().extend(touched);
+        }
+        match fault {
+            Some(Fault::KeepsQuiet | Fault::Forgets) => {
+                worker.swallowed.insert(order.id);
+            }
+            Some(Fault::Dies) => {
+                drop(workers);
+                machine.end(number);
+            }
+            Some(Fault::Dawdles) => {
+                worker.stall(&order.id);
+                worker.unfinished = Some((order.id, outcome));
+            }
+            Some(Fault::Repeats) => {
+                self.worker_answers(number, worker, &order.id, &outcome);
+                worker.answer(&order.id, &outcome);
+                if let Some(other) = other {
+                    let (_, task, index) = parts_of(&order.id);
+                    worker.answer(&format!("{other}-{task}-{index}"), &outcome);
+                }
+            }
+            Some(Fault::Refuses) | None => {
+                self.worker_answers(number, worker, &order.id, &outcome);
+            }
+        }
+    }
+
+    /// What goes wrong with an order, if anything does.
+    fn draw_fault(
+        &self,
+        worker: &Worker,
+        task: Task,
+        request: &RequestType,
+        may_fail: bool,
+    ) -> Option<Fault> {
+        let may_leave = self.has_read_requests();
+        let mut rng = self.machine.rng.borrow_mut();
+        // A real worker loses the answers that it did not send before it reads that
+        // it must stop at once (`Server::read_channel_messages_and_notify`,
+        // `crates/lib/src/server.rs`).
+        if worker.inbox.iter().any(is_hard_stop) && rng.chance(1, 2) {
+            return Some(Fault::KeepsQuiet);
+        }
+        // The main process waits for these ones without a deadline.
+        let is_awaited = matches!(request, RequestType::SoftStop(_))
+            || (task == Task::Upkeep && matches!(request, RequestType::ActivateListener(_)));
+        let is_struck = may_fail && rng.chance(1, if is_awaited { 2 } else { 4 });
+        let faults = self.machine.faults.borrow();
+        let fault = is_struck.then(|| rng.pick(&faults).copied()).flatten();
+        fault.filter(|fault| *fault != Fault::Dies || may_leave)
+    }
+
+    /// The worker `number` is told to stop, which nothing keeps it from.
+    fn worker_stops(
+        &mut self,
+        number: u32,
+        worker: &mut Worker,
+        order: WorkerRequest,
+        fault: Option<Fault>,
+    ) {
+        let machine = Rc::clone(&self.machine);
+        machine.note(Event::Did {
+            worker: worker.id,
+            order: label(order.content.request_type.as_ref().expect("an order")),
+            refusal: None,
+            fault,
+        });
+        let says_so = !matches!(fault, Some(Fault::KeepsQuiet | Fault::Dies));
+        let is_stuck = fault == Some(Fault::Forgets);
+        if !is_hard_stop(&order) && fault != Some(Fault::Dies) {
+            worker.sockets.clear();
+            // It answers the last of these orders only.
+            let is_endless = is_stuck || worker.draining.as_ref().is_some_and(|d| d.is_endless);
+            worker.draining = Some(Draining {
+                order: order.id,
+                says_so,
+                is_endless,
+            });
+            return;
+        }
+        if is_stuck {
+            worker.is_frozen = true;
+            return;
+        }
+        if says_so {
+            self.worker_answers(number, worker, &order.id, &Ok(None));
+        }
+        worker.leave(machine.clock.get());
+        machine.note(Event::Drained(worker.id));
+    }
+
+    /// The worker `number` answers an order.
+    fn worker_answers(&mut self, number: u32, worker: &mut Worker, order: &str, outcome: &Outcome) {
+        worker.answer(order, outcome);
+        if let Some(reception) = self.reception(number, order) {
+            reception.answer = Some(Answer {
+                is_read: false,
+                is_ok: outcome.is_ok(),
+                content: outcome.to_owned().ok().flatten(),
+            });
+        }
+    }
+
+    pub fn client_changes(&mut self) {
+        let mut rng = self.machine.rng.borrow_mut().fork();
+        let change = draw_change(&mut rng);
+        self.client_sends(change, &mut rng);
+    }
+
+    pub fn client_asks(&mut self) {
+        let mut rng = self.machine.rng.borrow_mut().fork();
+        let question = if rng.chance(1, 2) {
+            RequestType::QueryClustersHashes(QueryClustersHashes {})
+        } else {
+            RequestType::Status(Status {})
+        };
+        self.client_sends(question, &mut rng);
+    }
+
+    /// A client has the main process save its configuration, or change it as a file
+    /// says.
+    pub fn client_uses_file(&mut self) {
+        let mut clients = self.clients.values();
+        let is_busy = clients.any(|client| {
+            let Some(Waiting::Unread(request)) = &client.waiting else {
+                return false;
+            };
+            request.request_type.as_ref().is_some_and(is_about_file)
+        });
+        if is_busy {
+            // It must find the file as it was when it was asked.
+            return;
+        }
+        let machine = Rc::clone(&self.machine);
+        let mut rng = machine.rng.borrow_mut().fork();
+        let request = match rng.weighted(&[2, 1, 3, 1, 3]) {
+            Some(0) => RequestType::SaveState(machine.path(SAVED_STATE)),
+            Some(1) => RequestType::LoadState(machine.path(SAVED_STATE)),
+            Some(2) => {
+                files::write_state(&machine, OTHER_STATE, &mut rng);
+                RequestType::LoadState(machine.path(OTHER_STATE))
+            }
+            Some(3) => RequestType::ReloadConfiguration(String::new()),
+            _ => {
+                files::write_configuration(&machine, RELOAD, &mut rng, true);
+                RequestType::ReloadConfiguration(machine.path(RELOAD))
+            }
+        };
+        self.client_sends(request, &mut rng);
+    }
+
+    pub fn client_upgrades_worker(&mut self) {
+        let mut rng = self.machine.rng.borrow_mut().fork();
+        let sessions = self.hub.workers.values();
+        let workers: Vec<WorkerId> = sessions.map(|session| session.id).collect();
+        // Now and then, one that is gone, or that never was.
+        let worker = if rng.chance(1, 8) {
+            Some(rng.below(8) as WorkerId)
+        } else {
+            rng.pick(&workers).copied()
+        };
+        if let Some(worker) = worker {
+            self.client_sends(RequestType::UpgradeWorker(worker), &mut rng);
+        }
+    }
+
+    /// The main process gave up on an upgrade before it knew where the listening
+    /// sockets are, or whether the replacement runs. It says so, and only another
+    /// upgrade of the same worker finds out, or a stop.
+    pub fn client_retries_upgrade(&mut self) {
+        if self.stop.is_some() {
+            return;
+        }
+        let mut rng = self.machine.rng.borrow_mut().fork();
+        let workers = &self.unsettled.upgrades_to_retry;
+        let workers: Vec<WorkerId> = workers.iter().copied().collect();
+        if let Some(worker) = rng.pick(&workers) {
+            self.client_sends(RequestType::UpgradeWorker(*worker), &mut rng);
+        }
+    }
+
+    pub fn client_upgrades_main(&mut self) {
+        let mut clients = self.clients.values();
+        let is_asked = clients.any(|client| {
+            let Some(Waiting::Unread(request)) = &client.waiting else {
+                return false;
+            };
+            matches!(request.request_type, Some(RequestType::UpgradeMain(_)))
+        });
+        if !is_asked {
+            let mut rng = self.machine.rng.borrow_mut().fork();
+            self.client_sends(RequestType::UpgradeMain(UpgradeMain {}), &mut rng);
+        }
+    }
+
+    /// The workers that still run although the main process gave up on the stop of the
+    /// service, since it cannot tell that they have ended.
+    fn workers_in_the_way(&self) -> Vec<u32> {
+        if !self.stop.as_ref().is_some_and(|stop| stop.is_given_up) {
+            return Vec::new();
+        }
+        let workers = self.machine.workers.borrow();
+        let unproven = &self.unsettled.unproven_exits;
+        unproven
+            .iter()
+            .map(|worker| self.machine.number(*worker))
+            .filter(|number| workers[number].is_running())
+            .collect()
+    }
+
+    /// A client stops the service. Once the walk settles, only one that the main
+    /// process gave up on, when no worker is in the way any more.
+    pub fn client_stops(&mut self, is_settling: bool) {
+        let can_retry = self.stop.as_ref().is_some_and(|stop| stop.is_given_up)
+            && self.workers_in_the_way().is_empty();
+        if is_settling && !can_retry {
+            return;
+        }
+        let mut rng = self.machine.rng.borrow_mut().fork();
+        let request = if rng.chance(1, 2) {
+            RequestType::HardStop(HardStop {})
+        } else {
+            RequestType::SoftStop(SoftStop {})
+        };
+        self.client_sends(request, &mut rng);
+    }
+
+    /// The system stops the service.
+    pub fn system_stops(&mut self) {
+        if self.has_seen_departures() {
+            self.machine.signal();
+            self.is_stirred = true;
+        }
+    }
+
+    /// A client that waits for nothing sends `request`, or a new one does.
+    fn client_sends(&mut self, request: RequestType, rng: &mut Rng) {
+        if !self.has_seen_departures() {
+            return;
+        }
+        let clients = self.clients.iter();
+        let idle: Vec<usize> = clients
+            .filter(|(_, client)| client.waiting.is_none())
+            .map(|(id, _)| *id)
+            .collect();
+        let id = match rng.pick(&idle) {
+            Some(id) if self.clients.len() == CLIENTS || rng.chance(3, 4) => *id,
+            _ if self.newcomer.is_some() || self.clients.len() == CLIENTS => return,
+            _ => {
+                let id = self.arrivals;
+                self.arrivals += 1;
+                self.newcomer = Some(id);
+                let path = &self.hub.config.command_socket;
+                let channel = Channel::from_path(path, 4_096, 1 << 20).expect("a command socket");
+                let client = Client {
+                    channel,
+                    waiting: None,
+                };
+                self.clients.insert(id, client);
+                id
+            }
+        };
+        self.machine.note(Event::Sent {
+            client: id,
+            order: label(&request),
+        });
+        let request: Request = request.into();
+        let client = self.clients.get_mut(&id).expect("a client");
+        write(&mut client.channel, &request);
+        client.waiting = Some(Waiting::Unread(Box::new(request)));
+        self.is_stirred = true;
+    }
+
+    /// A client leaves, without the answer it waits for if there is one.
+    pub fn client_leaves(&mut self) {
+        let clients = self.clients.iter();
+        let ids: Vec<usize> = clients
+            .filter(|(id, _)| self.newcomer != Some(**id))
+            .filter(|(_, client)| !matches!(client.waiting, Some(Waiting::Unread(_))))
+            .map(|(id, _)| *id)
+            .collect();
+        let id = self.machine.rng.borrow_mut().pick(&ids).copied();
+        if let Some(id) = id {
+            self.clients.remove(&id);
+            self.machine.note(Event::Left { client: id });
+            self.is_stirred = true;
+        }
+    }
+
+    /// A worker dies. Once the walk settles, only one for which the main process
+    /// waits in vain: for its answer, without a deadline, or for its end, when it has
+    /// told that the service cannot stop before.
+    pub fn worker_dies(&mut self, is_settling: bool) {
+        if !self.has_read_requests() {
+            return;
+        }
+        let awaited = &self.unsettled.unanswered;
+        let sleep = self.machine.asleep.get();
+        let sleeps_for_ever = sleep.is_some_and(|sleep| sleep.deadline.is_none());
+        let is_awaited = |worker: &Worker| awaited.iter().any(|order| worker.has_swallowed(order));
+        let mut workers: Vec<u32> = {
+            let workers = self.machine.workers.borrow();
+            let running = workers.iter().filter(|(_, worker)| worker.is_running());
+            running
+                .filter(|(_, worker)| !is_settling || (sleeps_for_ever && is_awaited(worker)))
+                .map(|(number, _)| *number)
+                .collect()
+        };
+        if is_settling {
+            workers.extend(self.workers_in_the_way());
+        }
+        let number = self.machine.rng.borrow_mut().pick(&workers).copied();
+        if let Some(number) = number {
+            self.machine.end(number);
+            self.is_stirred = true;
+        }
+    }
+
+    /// Time passes. The main process wakes up on its way as often as it asked to.
+    pub fn time_passes(&mut self, is_settling: bool) {
+        self.run_main(true);
+        let start = self.machine.clock.get();
+        let sleep = self.machine.asleep.get().expect("the main process sleeps");
+        let target = {
+            let mut rng = self.machine.rng.borrow_mut();
+            let scale = *rng.pick(&[1, 50, 1_000, 20_000]).expect("not empty");
+            let jump = Duration::from_micros(rng.below(scale * 1_000));
+            match sleep.wake {
+                _ if is_settling => start + self.timeout,
+                Some(wake) if rng.chance(1, 4) => wake.max(start),
+                _ => start + jump,
+            }
+        };
+        for _ in 0..WAKE_UPS {
+            let sleep = self.machine.asleep.get().expect("the main process sleeps");
+            let now = self.machine.clock.get();
+            let Some(wake) = sleep.wake.filter(|wake| *wake <= target) else {
+                self.machine.clock.set(target.max(now));
+                return;
+            };
+            self.machine.clock.set(wake.max(now));
+            self.machine.exits_complete(is_settling);
+            self.run_main(true);
+        }
+    }
+
+    /// What the worker `number` made of an order, if the rules follow it.
+    fn reception(&mut self, number: u32, order: &str) -> Option<&mut Reception> {
+        let (_, task, index) = parts_of(order);
+        let Task::Order(order) = self.tasks[&task] else {
+            return None;
+        };
+        let entry = self.history.entry(order, index);
+        self.history.entries[entry].asked.get_mut(&number)
+    }
+}

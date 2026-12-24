@@ -2456,6 +2456,28 @@ pub struct Server {
     spawn_retry_at: Option<Instant>,
 }
 
+/// What a main process still has to see through ([`Server::unsettled`]): the
+/// default value when it has nothing to do before the next request.
+#[allow(dead_code)]
+#[derive(Debug, Default, PartialEq)]
+pub struct Unsettled {
+    /// The kind of each task that is not over.
+    pub tasks: BTreeMap<TaskId, &'static str>,
+    /// The orders sent to a worker that has not answered them.
+    pub unanswered: BTreeSet<RequestId>,
+    /// How many orders may still be undone, or hold back the undo of another.
+    pub undecided_orders: usize,
+    /// The workers that have not said that they are ready.
+    pub unready_workers: BTreeSet<WorkerId>,
+    /// The workers that stopped, without a proof that their process has exited.
+    pub unproven_exits: BTreeSet<WorkerId>,
+    /// The workers whose last upgrade failed before the main process knew where
+    /// their listening sockets are, or whether the replacement still runs: only
+    /// another upgrade of the same worker finds out.
+    pub upgrades_to_retry: BTreeSet<WorkerId>,
+    pub is_stopping: bool,
+}
+
 impl Server {
     fn new(
         unix_listener: UnixListener,
@@ -2551,6 +2573,45 @@ impl Server {
     /// The current time, from the clock of the main process.
     pub(crate) fn now(&self) -> Instant {
         self.system.now()
+    }
+
+    /// What the main process still has to see through.
+    ///
+    /// The simulator asks (`crates/testing/sim/tests/main_process_simulation.rs`).
+    /// The binary compiles this module as its own, where nobody does.
+    #[allow(dead_code)]
+    pub fn unsettled(&self) -> Unsettled {
+        let sources_in_doubt = self
+            .workers
+            .values()
+            .filter(|worker| worker.is_active() && worker.listener_handoff_recovery.is_some())
+            .map(|worker| worker.id);
+        let retained_replacements = self.listener_handoff_replacements.keys().copied();
+        Unsettled {
+            tasks: self
+                .task_table
+                .tasks
+                .iter()
+                .chain(&self.task_table.queued_tasks)
+                .map(|(task_id, task)| (*task_id, task.job.kind()))
+                .collect(),
+            unanswered: self.task_table.in_flight.keys().cloned().collect(),
+            undecided_orders: self.rollbacks.live_tickets(),
+            unready_workers: self
+                .startup_workers
+                .union(&self.bootstrapping_workers)
+                .copied()
+                .collect(),
+            unproven_exits: self
+                .unresolved_stopped_workers()
+                .map(|worker| worker.id)
+                .collect(),
+            upgrades_to_retry: sources_in_doubt
+                .chain(retained_replacements)
+                .filter(|worker_id| !self.worker_upgrade_in_flight(*worker_id))
+                .collect(),
+            is_stopping: self.pending_stop.is_some(),
+        }
     }
 
     /// Append a fully rendered audit line to the dedicated sink if one is

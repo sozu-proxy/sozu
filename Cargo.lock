@@ -5764,6 +5764,7 @@ dependencies = [
  "mio",
  "moonpool-sim",
  "moonpool-walk",
+ "nix 0.32.0",
  "nom 8.0.0",
  "poule",
  "prost",

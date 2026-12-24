@@ -513,8 +513,7 @@ impl RollbackLedger {
         );
     }
 
-    /// The orders still holding a claim, for the tests.
-    #[cfg(test)]
+    /// How many orders still hold a claim.
     pub(crate) fn live_tickets(&self) -> usize {
         self.keys.len()
     }
