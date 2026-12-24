@@ -406,7 +406,7 @@ from `Mux::ready`. Termination may be triggered by:
 - `MuxResult::CloseSession` from any readable/writable path (the frontend
   readable and writable arms of `Mux::ready_inner`, etc.).
 - A loop-iteration budget overrun (`MAX_LOOP_ITERATIONS = 10_000`, `mod.rs`,
-  checked in the inner loop of `Mux::ready_inner`) in a call that forwarded
+  checked in the inner loop of `Mux::ready_inner`) in a call that moved
   no stream byte (a call that did yields instead, §7.4 step 6) with nothing
   queued for
   the client, or reached again with no byte written to the client since the
@@ -1624,12 +1624,17 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
 6. Loop budget (`MAX_LOOP_ITERATIONS = 10_000`, `mod.rs`) is a hard backstop
    in `Mux::ready_inner`, whose `counter` is declared above BOTH of its loops,
    so the budget is shared across every outer iteration of one `ready()` call.
-   A call that reaches it after forwarding at least one stream byte per
-   budgeted iteration (`progressed_through_loop_budget`: `Context::stream_bytes_out`
+   A call that reaches it after moving at least one stream byte per
+   budgeted iteration (`progressed_through_loop_budget`: `Context::stream_bytes_moved`
    moved that far since the call began, so a spin that trickles a few bytes
    still takes the spin path; stream bytes any
-   connection's write accepted, client or backend; H2 control frames
-   excluded) is a transfer whose peers keep up, not a spin: it yields. It
+   connection's write accepted, client or backend, and the H2 DATA frames
+   read from either; H2 control frames
+   excluded) is a transfer whose peers keep up, not a spin: it yields. The
+   frames read count on their own because the rest of an upload that is
+   already answered is read and dropped, two iterations a frame, and moves
+   nothing out: a client that sent it in thousands of small frames had its
+   connection closed, with every other stream on it. The call
    breaks out with every readiness bit left as it is, sets
    `Context::loop_budget_yielded`, counts `http.mux.loop_budget_yield`, and
    returns `Continue`. The session reports the flag through
@@ -1643,7 +1648,7 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
    for the whole budget in one call (about 160 MiB with 16 KiB buffers)
    ([#1906](https://github.com/sozu-proxy/sozu/issues/1906)). A session
    resumed on a turn where it also receives events gets one `ready` call more
-   than those events alone would give it. Only a call that forwarded nothing
+   than those events alone would give it. Only a call that moved nothing
    takes the
    `http.infinite_loop.error` path below.
    A frontend HUP never counts as work against it: the inner loop closes the
@@ -3205,11 +3210,11 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
 12. **Loop budget.** Every inner loop in `Mux::ready` and
     `drive_frontend_shutdown_io` bounds iterations at
     `MAX_LOOP_ITERATIONS = 10_000` (`mod.rs`). A `Mux::ready` call that
-    reaches it after forwarding at least one stream byte per budgeted
-    iteration yields to the event loop with
+    reaches it after moving at least one stream byte per budgeted
+    iteration, out to a peer or in from an H2 DATA frame, yields to the event loop with
     its readiness intact, and the server resumes it after the next poll
     (§7.4, step 6; [#1906](https://github.com/sozu-proxy/sozu/issues/1906)).
-    Reaching it in `Mux::ready` without forwarding does not drop output queued for a client that is still draining it: the
+    Reaching it in `Mux::ready` without moving any does not drop output queued for a client that is still draining it: the
     session then waits for its next writable event, and closes on a second
     time with no byte written since (§7.4, step 6;
     [#1819](https://github.com/sozu-proxy/sozu/issues/1819)). In `ConnectionH1::handle_write`

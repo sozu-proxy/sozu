@@ -212,9 +212,9 @@ pub use kawa::h2::{hpack, transmit as h2_transmit};
 
 /// Maximum inner-loop iterations of one `Mux::ready_inner` call, a bound
 /// that keeps one session from holding the single-threaded worker. A call
-/// that forwarded stream bytes yields there, counted in
+/// that moved stream bytes yields there, counted in
 /// `http.mux.loop_budget_yield`, and the event loop resumes it on its next
-/// turn (sozu-proxy/sozu#1906). Reaching it without forwarding a byte is a
+/// turn (sozu-proxy/sozu#1906). Reaching it without moving a byte is a
 /// bug: it increments `http.infinite_loop.error` and logs a warning. A
 /// session with output still queued for the client then waits for its next
 /// writable event; any other session is closed.
@@ -251,13 +251,13 @@ fn response_waits_on_client(stream: &Stream, front_pending_write: bool) -> bool 
 /// Whether a `Mux::ready_inner` call that reached `MAX_LOOP_ITERATIONS`
 /// moved enough stream bytes to be a transfer whose peers keep up, which
 /// yields to the event loop, rather than a spin, which the loop budget
-/// exists to catch (sozu-proxy/sozu#1906). A real transfer forwards up to a
+/// exists to catch (sozu-proxy/sozu#1906). A real transfer moves up to a
 /// buffer per iteration; at least one byte per budgeted iteration on average
 /// is required, so a spin that trickles a few bytes still reaches
 /// `Mux::wait_for_client_at_loop_limit` instead of yielding forever.
-/// `Context::stream_bytes_out` wraps, hence the wrapping difference.
-fn progressed_through_loop_budget(bytes_out_at_entry: usize, bytes_out_now: usize) -> bool {
-    let moved = bytes_out_now.wrapping_sub(bytes_out_at_entry);
+/// `Context::stream_bytes_moved` wraps, hence the wrapping difference.
+fn progressed_through_loop_budget(bytes_at_entry: usize, bytes_now: usize) -> bool {
+    let moved = bytes_now.wrapping_sub(bytes_at_entry);
     let progressed = moved >= MAX_LOOP_ITERATIONS as usize;
     debug_assert!(
         !progressed || moved > 0,
@@ -1334,13 +1334,14 @@ pub struct Context<L: ListenerHandler + L7ListenerHandler> {
     /// a backend's, over the whole session. Only ever grows (wrapping).
     /// `ConnectionH1::handle_write` and `H2Shell::write_streams` add every stream
     /// byte a write accepted, whatever the connection's position; H2 control
-    /// frames are not stream bytes and do not count. When the inner loop of
-    /// `Mux::ready_inner` reaches `MAX_LOOP_ITERATIONS` and this moved by at
-    /// least one byte per budgeted iteration during the call
-    /// (`progressed_through_loop_budget`), the session is progressing, not
-    /// spinning: it yields to the event loop instead of closing
-    /// (sozu-proxy/sozu#1906).
+    /// frames are not stream bytes and do not count.
     pub(super) stream_bytes_out: usize,
+    /// Bytes of the HTTP/2 DATA frames this session has read from any peer,
+    /// the client or a backend, header and payload, over the whole session.
+    /// Only ever grows (wrapping). [`Self::count_data_frame_read`] adds a frame
+    /// when its header is read, whatever then becomes of its payload: that of
+    /// a stream already answered is read and dropped, and moves nothing out.
+    pub(super) data_bytes_in: usize,
     /// Set when the last `Mux::ready_inner` call yielded at
     /// `MAX_LOOP_ITERATIONS` with its readiness left as it was. The session
     /// reports it through `ProxySession::yielded`, which takes it, and
@@ -1387,6 +1388,7 @@ impl<L: ListenerHandler + L7ListenerHandler> Context<L> {
             client_bytes_out: 0,
             loop_limit_bytes_out: None,
             stream_bytes_out: 0,
+            data_bytes_in: 0,
             loop_budget_yielded: false,
         }
     }
@@ -1420,6 +1422,26 @@ impl<L: ListenerHandler + L7ListenerHandler> Context<L> {
     /// reaching it requires a host clock set eight millennia ahead.
     pub fn next_request_id(&mut self) -> Ulid {
         Ulid::from_timestamp_with_rng(self.now_wall_ms, &mut self.request_id_rng)
+    }
+
+    /// Count an HTTP/2 DATA frame whose header was just read
+    /// ([`Self::data_bytes_in`]).
+    pub(super) fn count_data_frame_read(&mut self, payload_len: u32) {
+        let frame = parser::FRAME_HEADER_SIZE + payload_len as usize;
+        self.data_bytes_in = self.data_bytes_in.wrapping_add(frame);
+    }
+
+    /// How far this session has moved stream bytes, out
+    /// ([`Self::stream_bytes_out`]) and in ([`Self::data_bytes_in`]). Only the
+    /// difference between two readings means something: both counts wrap.
+    ///
+    /// When the inner loop of `Mux::ready_inner` reaches `MAX_LOOP_ITERATIONS`
+    /// and this moved by at least one byte per budgeted iteration during the
+    /// call (`progressed_through_loop_budget`), the session is progressing,
+    /// not spinning: it yields to the event loop instead of closing
+    /// (sozu-proxy/sozu#1906).
+    pub(super) fn stream_bytes_moved(&self) -> usize {
+        self.stream_bytes_out.wrapping_add(self.data_bytes_in)
     }
 
     pub fn active_len(&self) -> usize {
@@ -3673,10 +3695,10 @@ impl<
         _metrics: &mut SessionMetrics,
     ) -> SessionResult {
         let mut counter = 0;
-        // How far this call forwarded stream bytes, read at the loop budget:
+        // How far this call moved stream bytes, read at the loop budget:
         // a session that reaches `MAX_LOOP_ITERATIONS` while progressing
         // yields to the event loop instead of closing (sozu-proxy/sozu#1906).
-        let bytes_out_at_entry = self.context.stream_bytes_out;
+        let bytes_moved_at_entry = self.context.stream_bytes_moved();
         self.context.loop_budget_yielded = false;
 
         // A linger decided outside this function (a timeout, a soft stop)
@@ -4332,7 +4354,7 @@ impl<
                     if budget_spent {
                         break;
                     }
-                    // A call that forwarded at least a byte per budgeted
+                    // A call that moved at least a byte per budgeted
                     // iteration is a transfer whose peers
                     // keep up, not a spin. Closing it cut a fast download or
                     // upload at a random offset with a clean close
@@ -4343,12 +4365,12 @@ impl<
                     // after the next poll, which serves the other sessions
                     // first.
                     if progressed_through_loop_budget(
-                        bytes_out_at_entry,
-                        self.context.stream_bytes_out,
+                        bytes_moved_at_entry,
+                        self.context.stream_bytes_moved(),
                     ) {
                         incr!(names::http::MUX_LOOP_BUDGET_YIELD);
                         debug!(
-                            "{} Mux loop reached {} iterations while forwarding, yielding: frontend={:?}",
+                            "{} Mux loop reached {} iterations while progressing, yielding: frontend={:?}",
                             log_context!(self),
                             MAX_LOOP_ITERATIONS,
                             self.frontend.readiness()
@@ -12996,6 +13018,126 @@ mod tests {
             mux.context.stream_bytes_out,
             received.len()
         );
+    }
+
+    /// The rest of an upload that is already answered is read and dropped: it
+    /// moves nothing out. A client that sends it in small frames, thousands of
+    /// which wait in its socket, gives a pass more to read than the loop budget
+    /// allows. That is the client's work, not a spin: the pass yields, and the
+    /// connection stays open for its other streams.
+    ///
+    /// A frame takes two iterations, its header then its payload, so 6,000
+    /// frames are more than one pass may read. One byte each, they fit the
+    /// buffer of their stream.
+    ///
+    /// TO SEE THIS RED: make `Context::stream_bytes_moved` answer
+    /// `self.stream_bytes_out`. The pass that reads the frames closes the
+    /// session and counts `http.infinite_loop.error`.
+    #[test]
+    fn an_answered_upload_in_small_frames_yields_at_the_loop_limit() {
+        use std::io::Write;
+
+        const FRAMES: usize = 6_000;
+        const BUFFER: usize = 16_384;
+        const {
+            assert!(2 * FRAMES > MAX_LOOP_ITERATIONS as usize);
+            assert!(FRAMES < BUFFER);
+        }
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, BUFFER)));
+        let (mut mux, mut front_peer) = h2_mux_past_preface(&pool);
+        // Room for the whole upload between the client and sozu.
+        socket2::SockRef::from(mux.frontend.socket())
+            .set_recv_buffer_size(4 << 20)
+            .expect("the frontend receive buffer must be settable");
+        socket2::SockRef::from(&front_peer)
+            .set_send_buffer_size(4 << 20)
+            .expect("the client send buffer must be settable");
+
+        // A request whose body is still to come: END_HEADERS alone.
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let mut upload = h2_get_frame(&mut encoder, 1, b"/upload");
+        upload[4] = parser::FLAG_END_HEADERS;
+        let slots = read_h2_requests(&mut mux, &mut front_peer, &upload, 1);
+        let backend_token = Token(1);
+        let mut back_peer = link_to_new_h1_backend(&mut mux, slots[0], backend_token);
+        backend_reads_request(&mut mux, &mut back_peer, "/upload");
+
+        // The backend answers without waiting for the body, and closes: there
+        // is no one left to send the rest to.
+        back_peer
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .expect("the backend must be able to answer");
+        drop(back_peer);
+        let mut received = Vec::new();
+        for _ in 0..2000 {
+            let Some(backend) = mux.router.backends.get_mut(&backend_token) else {
+                break;
+            };
+            backend
+                .readiness_mut()
+                .event
+                .insert(Ready::READABLE | Ready::HUP);
+            ready_pass(&mut mux);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            mux.router.backends.is_empty(),
+            "premise: the backend is gone"
+        );
+        drain_into(&mut front_peer, &mut received);
+        assert!(
+            h2_stream_ended(&received, 1) && h2_stream_data(&received, 1) == b"ok",
+            "premise: the client has its whole response"
+        );
+        let bytes_out = mux.context.stream_bytes_out;
+
+        // The client had sent all of its body before it read the response.
+        let frame = [0, 0, 1, 0, 0, 0, 0, 0, 1, b'u'];
+        let mut body: &[u8] = &frame.repeat(FRAMES);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !body.is_empty() {
+            match front_peer.write(body) {
+                Ok(size) => body = &body[size..],
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "premise: the kernel must hold the whole upload, {} bytes are left",
+                        body.len()
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("the client failed to write: {e}"),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+
+        LOOP_LIMIT_HITS.with(|hits| hits.set(0));
+        mux.frontend.readiness_mut().event.insert(Ready::READABLE);
+        ready_pass(&mut mux);
+        assert!(
+            mux.take_loop_budget_yield(),
+            "the frames must be more than one pass reads, or this test proves nothing"
+        );
+        // What `Server::resume_yielded_sessions` does: no new event.
+        ready_pass(&mut mux);
+        assert!(
+            !mux.take_loop_budget_yield(),
+            "the second pass must read the rest of the frames"
+        );
+        assert_eq!(
+            LOOP_LIMIT_HITS.with(|hits| hits.get()),
+            0,
+            "a pass that reads what the client sent is not an infinite loop"
+        );
+        assert_eq!(
+            mux.context.stream_bytes_out, bytes_out,
+            "premise: the body of an answered request goes nowhere"
+        );
+
+        // The connection still serves its client.
+        let next = h2_get_frame(&mut encoder, 3, b"/next");
+        read_h2_requests(&mut mux, &mut front_peer, &next, 1);
     }
 
     /// The same exchange from a client that shut its write side after its

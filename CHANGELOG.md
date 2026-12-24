@@ -371,6 +371,12 @@
 
 - An idempotent request that Sōzu sends again goes on to the next backend when the first one it tries refuses the connection or does not accept it in time. Sōzu sends a request again when the backend closes, without an answer, a connection that was kept open between two requests. If the backend chosen next could not be reached, the client got a `502` while the cluster had other backends to serve it, which is what happens when a cluster restarts one backend after the other. Such a request now has the attempts that `max_connection_attempts` gives to any other.
 
+<!-- changelog-slot:small-frames-of-an-answered-upload -->
+
+### Fixed
+
+- An HTTP/2 client that goes on sending the body of a request Sōzu has already answered keeps its connection, however small its frames are. Sōzu reads the rest of such a body and drops it. When about 5,000 of its frames were waiting to be read at once, Sōzu took the work for an infinite loop, counted it in `http.infinite_loop.error` and closed the connection, with the client's other requests on it. The DATA frames it reads now count as progress, as the bytes it forwards already did: the session pauses, which `http.mux.loop_budget_yield` counts, lets the others run, and goes on.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added

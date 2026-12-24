@@ -7035,7 +7035,7 @@ guaranteed not to underflow on close / timeout / shed / error paths.
 | Metric                         | Type    | Scope            | Description                                                  |
 | ------------------------------ | ------- | ---------------- | ------------------------------------------------------------ |
 | `http.infinite_loop.error`     | counter | proxy            | HTTP event loop safety breaker triggered                     |
-| `http.mux.loop_budget_yield`   | counter | proxy            | HTTP session paused at its loop iteration budget while forwarding bytes; the event loop resumes it after the next poll (not an error) |
+| `http.mux.loop_budget_yield`   | counter | proxy            | HTTP session paused at its loop iteration budget while moving bytes; the event loop resumes it after the next poll (not an error) |
 | `http.failed_backend_matching` | counter | proxy            | Frontend matched but no backend could be selected            |
 | `http.path_divergence`         | counter | proxy            | Request answered 400 because a reading of its path (a canonical form or a partial normalization, after one of the decodings of its escapes, of the path as sent or as a WHATWG URL parser leaves it) selects another frontend than the path as received, which selected one (a path that selects no frontend is answered 404 and not checked), or because its path does not start with `/` (other than an empty path, a bare query and `OPTIONS *`) (see "Non-canonical request paths"); not counted in `http.failed_backend_matching`. Increment site: `crates/lib/src/protocol/mux/router.rs` |
 | `http.early_response_close`    | counter | proxy            | Client closed before response was fully sent                 |

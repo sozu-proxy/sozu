@@ -2155,6 +2155,9 @@ impl ConnectionH2 {
                 trace!("{} {:#?}", log_context!(self), header);
                 self.zero.storage.clear();
                 let stream_id = header.stream_id;
+                if header.frame_type == FrameType::Data {
+                    context.count_data_frame_read(header.payload_len);
+                }
                 // A discarded header block without END_HEADERS continues
                 // here: only a CONTINUATION frame on its stream may follow
                 // (RFC 9113 §6.10), and it is discarded the same way, its
