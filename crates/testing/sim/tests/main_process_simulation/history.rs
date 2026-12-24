@@ -153,13 +153,19 @@ impl Kind {
 }
 
 /// How an order ended.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Tally {
     pub at: Duration,
+    /// How many answers the main process waited for.
+    pub asked: usize,
     pub ok: usize,
     pub errors: usize,
+    /// How many of its changes were undone then.
+    pub undone: usize,
     /// Everyone answered.
     pub is_complete: bool,
+    /// The main process stopped before the deadline.
+    pub is_cut_short: bool,
 }
 
 impl Tally {
@@ -172,6 +178,8 @@ pub struct Order {
     pub kind: Kind,
     /// The number of its task, once it is known.
     pub task: Option<usize>,
+    /// When the main process accepted it.
+    pub since: Duration,
     pub deadline: Option<Duration>,
     /// Those of [`History::entries`] that it is made of.
     pub entries: Range<usize>,
@@ -249,6 +257,7 @@ impl History {
             deadline: kind.patience(timeout, counted).map(|wait| now + wait),
             kind,
             task: None,
+            since: now,
             entries,
             tally: None,
         });
@@ -258,12 +267,7 @@ impl History {
     /// The main process sent the order `index`, and does not look at the answers.
     pub fn forget(&mut self, index: usize) {
         let order = &mut self.orders[index];
-        order.tally = Some(Tally {
-            at: Duration::ZERO,
-            ok: 0,
-            errors: 0,
-            is_complete: false,
-        });
+        order.tally = Some(Tally::default());
         for entry in &mut self.entries[order.entries.clone()] {
             entry.verdict = Some(true);
         }
@@ -304,12 +308,10 @@ impl History {
         under_way.filter_map(|order| order.deadline).min()
     }
 
-    /// The main process looks for what is over, at the time `now`. Returns whether
-    /// something was.
-    pub fn conclude(&mut self, now: Duration, machine: &Machine) -> bool {
-        let undone = |entries: &[Entry]| entries.iter().filter(|e| e.is_undone).count();
-        let undone_before = undone(&self.entries);
-        let mut has_moved = false;
+    /// The main process looks for what is over, at the time `now`, or ends all that is
+    /// left as it stops. Returns the orders that ended, in turn.
+    pub fn conclude(&mut self, now: Duration, stops: bool, machine: &Machine) -> Vec<usize> {
+        let mut ended = Vec::new();
         for index in 0..self.orders.len() {
             let order = &mut self.orders[index];
             if order.tally.is_some() {
@@ -318,12 +320,14 @@ impl History {
             let entries = &mut self.entries[order.entries.clone()];
             let mut receptions = entries.iter().flat_map(|entry| entry.asked.values());
             let is_complete = receptions.all(|asked| asked.heard().is_some());
-            if !is_complete && order.deadline.is_none_or(|deadline| deadline >= now) {
+            let is_expired = order.deadline.is_some_and(|deadline| deadline < now);
+            if !is_complete && !is_expired && !stops {
                 continue;
             }
-            sometimes!(!is_complete, EXPIRED);
-            let (mut ok, mut errors) = (0, 0);
+            sometimes!(!is_complete && is_expired, EXPIRED);
+            let (mut asked, mut ok, mut errors) = (0, 0, 0);
             for entry in entries {
+                asked += entry.asked.len();
                 let mut is_acknowledged = false;
                 let mut is_refused = false;
                 for (number, reception) in &entry.asked {
@@ -346,37 +350,34 @@ impl History {
                     is_acknowledged,
                 });
             }
-            order.tally = Some(Tally {
+            let own = order.entries.clone();
+            let mut undone = 0;
+            for entry in own.clone() {
+                undone += self.undo(entry, &own, machine);
+            }
+            self.orders[index].tally = Some(Tally {
                 at: now,
+                asked,
                 ok,
                 errors,
+                undone,
                 is_complete,
+                is_cut_short: !is_complete && !is_expired,
             });
-            has_moved = true;
-            for entry in order.entries.clone() {
-                self.undo(entry, machine);
-            }
+            ended.push(index);
         }
-        if undone(&self.entries) > undone_before {
-            let before = rules(&self.state);
-            self.replay();
-            let after = rules(&self.state);
-            let mut from_the_first_back = after.iter().skip_while(|rule| before.contains(rule));
-            sometimes!(
-                from_the_first_back.any(|rule| before.contains(rule)),
-                BACK_IN_PLACE
-            );
-        }
-        has_moved
+        ended
     }
 
     /// The entry `index` is over. From the newest change of its object to the oldest,
     /// undo those that nobody acknowledged: the first one that somebody acknowledged
     /// stands, with all that came before it, and what came before one in flight waits.
-    fn undo(&mut self, index: usize, machine: &Machine) {
+    /// Returns how many of them are in `own`, those of the same order.
+    fn undo(&mut self, index: usize, own: &Range<usize>, machine: &Machine) -> usize {
         let Some((subject, _)) = self.entries[index].subject.to_owned() else {
-            return;
+            return 0;
         };
+        let mut count = 0;
         let is_about = |entry: &Entry| entry.subject.as_ref().is_some_and(|(s, _)| *s == subject);
         for older in (0..self.entries.len()).rev() {
             if !is_about(&self.entries[older]) {
@@ -385,12 +386,12 @@ impl History {
             match self.entries[older].verdict {
                 None => {
                     sometimes!(self.entries[index].verdict == Some(false), HELD_BACK);
-                    return;
+                    return count;
                 }
                 Some(true) => {
                     let mut older = self.entries[..older].iter().filter(|e| is_about(e));
                     sometimes!(older.any(|e| e.verdict == Some(false)), SUPERSEDED);
-                    return;
+                    return count;
                 }
                 Some(false) => {}
             }
@@ -407,7 +408,18 @@ impl History {
             newer
                 .filter(|entry| entry.object() == undone)
                 .for_each(|entry| entry.is_undone = true);
+            let was = std::mem::take(&mut self.state);
+            self.replay();
+            let (before, after) = (rules(&was), rules(&self.state));
+            let mut from_the_first_back = after.iter().skip_while(|rule| before.contains(rule));
+            sometimes!(
+                from_the_first_back.any(|rule| before.contains(rule)),
+                BACK_IN_PLACE
+            );
+            // It may have been gone already: a cluster takes its frontends along.
+            count += usize::from(own.contains(&older) && !are_alike(&was, &self.state));
         }
+        count
     }
 
     /// The main process tells the worker `number` to undo a change with `request`.

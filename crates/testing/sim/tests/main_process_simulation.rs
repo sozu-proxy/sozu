@@ -30,6 +30,8 @@
 //! 9. The main process stops once its workers have ended, and stays, and says so, when
 //!    it cannot tell that they have. No client is left without an answer.
 //! 10. A saved state holds the whole configuration.
+//! 11. The audit trail says what each client asked for, then how it ended, once and in
+//!     the name of this client, even if it has left.
 //!
 //! # How it is driven
 //!
@@ -44,7 +46,8 @@
 //! twice or for another worker, or dies in the middle; a launch fails; the main process
 //! gets no processor time for a while; a new one dies, hangs or is late; a file is cut
 //! (`files.rs`). The model (`world.rs`) is a list of orders (`history.rs`) with what the
-//! workers made of them. The changes that stand give the configuration (`objects.rs`).
+//! workers made of them. The changes that stand give the configuration (`objects.rs`),
+//! and the orders give the lines of the audit trail (`trail.rs`).
 //!
 //! A message arrives whole or not at all: `command_channel_walk.rs` cuts them. What only
 //! the kernel can say (`fork`, `exec`, the signals) is up to `crates/bin/tests/`. Left
@@ -70,6 +73,8 @@ mod history;
 mod machine;
 #[path = "main_process_simulation/objects.rs"]
 mod objects;
+#[path = "main_process_simulation/trail.rs"]
+mod trail;
 #[path = "main_process_simulation/worker.rs"]
 mod worker;
 #[path = "main_process_simulation/world.rs"]

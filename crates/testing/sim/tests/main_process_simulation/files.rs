@@ -18,7 +18,7 @@ use sozu_command_lib::{
     },
 };
 
-use crate::machine::Machine;
+use crate::{machine::Machine, trail::TRAIL};
 
 /// The configuration that the main process starts with.
 pub const CONFIGURATION: &str = "config.toml";
@@ -50,6 +50,7 @@ fn address(number: u8) -> SocketAddr {
 pub fn write_configuration(machine: &Machine, name: &str, rng: &mut Rng, may_be_wrong: bool) {
     let mut text = format!(
         "command_socket = {:?}\n\
+         audit_logs_json_target = {:?}\n\
          command_buffer_size = 4096\n\
          max_command_buffer_size = 1048576\n\
          worker_automatic_restart = true\n\
@@ -57,6 +58,7 @@ pub fn write_configuration(machine: &Machine, name: &str, rng: &mut Rng, may_be_
          worker_timeout = {}\n\
          activate_listeners = {}\n",
         machine.path("sozu.sock"),
+        machine.path(TRAIL),
         1 + rng.below(3),
         rng.pick(&[1, 10]).expect("not empty"),
         rng.chance(3, 4),
