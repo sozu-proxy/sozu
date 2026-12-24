@@ -105,12 +105,14 @@ handle_process_affinity = false
 # maximum number of connections to a worker. If it reached that number and
 # there are new connections available, the worker will accept and close them
 # immediately to indicate it is too busy to handle traffic
+# at least 1, as 0 does not mean unlimited
 # defaults to 10000 maximum connections
 max_connections = 10_000
 
 # maximum number of buffers in the pool used by the protocol implementations
 # for active connections (ie currently serving a request). For now, you should
 # estimate that max_buffers = number of concurrent requests * 2
+# at least 2, which is what one session holds
 # defaults to 1000
 max_buffers = 20_000
 

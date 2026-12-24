@@ -164,6 +164,13 @@
 
 - `os-build/archlinux/PKGBUILD` installs the default 404 and 503 pages from `crates/command/assets/custom_{404,503}.html`, as the RPM spec does. It named `404.html` and `503.html` in the assets of `sozu-lib`, which do not exist, so the packaging step failed.
 
+<!-- changelog-slot:room-for-a-session -->
+
+### Fixed
+
+- A `max_buffers` or a `max_connections` with which a worker serves nobody is refused when the configuration file is loaded: by `sozu config check`, at startup, by `sozu reload`, and by every other `sozu` command that reads the file. A session holds two buffers, so with `max_buffers = 1` a worker closed every HTTP, HTTPS and TCP connection, and with `max_buffers = 0` it panicked at startup. With `max_connections = 0`, which does not mean unlimited, it closed every connection too. `sozu config check` called such a file valid. The error names the key and its lowest value. A file that serves only UDP, or that declares no listener, keeps `max_buffers = 1` and `max_connections = 0`: neither stops a UDP flow.
+- **BREAKING (library API).** In `sozu-command-lib`, `config::ConfigError` gains `NoRoomForASession { key, value, minimum, reason }`, which an exhaustive `match` has to handle. `config::BUFFERS_PER_SESSION` is new, and `sozu_lib::server::BUFFERS_PER_SESSION` takes its value.
+
 <!-- changelog-slot:min-buffers-zero -->
 
 ### Fixed

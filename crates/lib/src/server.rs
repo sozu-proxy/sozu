@@ -134,8 +134,9 @@ const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(250);
 /// an HTTP one that expects a PROXY header or sniffs an h2c preface, takes
 /// them when its first stage ends. `Server::create_sessions` admits a
 /// connection only while the pool can back one more session: a session the
-/// pool cannot back serves nothing, before or after its TLS handshake.
-pub const BUFFERS_PER_SESSION: usize = 2;
+/// pool cannot back serves nothing, before or after its TLS handshake. The
+/// configuration refuses a pool that is too small for one of them.
+pub const BUFFERS_PER_SESSION: usize = sozu_command::config::BUFFERS_PER_SESSION as usize;
 
 /// Pause between two looks at the sessions of a full worker while connections
 /// wait behind its closed accept gate (`Server::reopen_accept_gate_to_evict`).

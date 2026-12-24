@@ -255,6 +255,12 @@ pub const DEFAULT_MIN_BUFFERS: u64 = 1;
 /// maximum number of buffers (1 000)
 pub const DEFAULT_MAX_BUFFERS: u64 = 1_000;
 
+/// The pool buffers that a frontend session holds before it can serve
+/// anything, and so the lowest `max_buffers` with which a worker serves anyone
+/// over HTTP, HTTPS or TCP. `BUFFERS_PER_SESSION` (`crates/lib/src/server.rs`)
+/// tells which buffers they are, and when a session takes them.
+pub const BUFFERS_PER_SESSION: u64 = 2;
+
 /// size of the buffers, in bytes (16 KB)
 pub const DEFAULT_BUFFER_SIZE: u64 = 16_393;
 
@@ -697,6 +703,20 @@ pub enum ConfigError {
         buffer_size: u64,
         minimum: u64,
         listeners: usize,
+    },
+    /// `max_buffers` or `max_connections` leaves a worker no room for a single
+    /// session, so it would close every connection, or panic at startup
+    /// without a buffer to allocate. `ConfigBuilder::into_config` tells which
+    /// listeners that holds for.
+    #[error(
+        "{key} = {value} is too low: {reason}. Set it to {minimum} or more, or remove it to take \
+         the default"
+    )]
+    NoRoomForASession {
+        key: &'static str,
+        value: u64,
+        minimum: u64,
+        reason: &'static str,
     },
     /// `command_buffer_size` is greater than `max_command_buffer_size`. The command
     /// channel (`crates/command/src/channel.rs`) allocates its initial buffer at
@@ -6069,6 +6089,36 @@ impl ConfigBuilder {
             });
         }
 
+        // A worker accepts a connection while `max_connections` leaves room for
+        // it and the pool for its buffers (`Server::create_sessions`,
+        // `crates/lib/src/server.rs`). A limit too low for one session therefore
+        // closes every client. UDP flows are bound by neither, so a file that
+        // only serves UDP keeps such limits, and so does one without a
+        // listener, which does not tell what the command socket will add. A
+        // pool of no buffer is refused in any file: the worker cannot allocate
+        // it, and panics at startup.
+        let takes_sessions = !(self.built.http_listeners.is_empty()
+            && self.built.https_listeners.is_empty()
+            && self.built.tcp_listeners.is_empty());
+        if self.built.max_buffers == 0
+            || takes_sessions && self.built.max_buffers < BUFFERS_PER_SESSION
+        {
+            return Err(ConfigError::NoRoomForASession {
+                key: "max_buffers",
+                value: self.built.max_buffers,
+                minimum: BUFFERS_PER_SESSION,
+                reason: "a session holds two buffers, and a worker cannot start without any",
+            });
+        }
+        if takes_sessions && self.built.max_connections == 0 {
+            return Err(ConfigError::NoRoomForASession {
+                key: "max_connections",
+                value: 0,
+                minimum: 1,
+                reason: "a worker would close every connection, as 0 does not mean unlimited",
+            });
+        }
+
         // The command channel (`Channel::new`, `crates/command/src/channel.rs`) allocates its
         // initial buffer at `command_buffer_size` and must never let it exceed
         // `max_command_buffer_size` -- every growth/shrink path on that channel reasons
@@ -6113,10 +6163,11 @@ impl ConfigBuilder {
         // surprise an operator who reads the knob as "1% per round". Warn at
         // config load so the discrepancy is visible at boot, not under
         // traffic.
+        let backed_by_pool = self.built.max_buffers / BUFFERS_PER_SESSION;
         let eviction_capacity = self
             .built
             .max_connections
-            .min(usize::try_from(self.built.max_buffers / 2).unwrap_or(usize::MAX));
+            .min(usize::try_from(backed_by_pool).unwrap_or(usize::MAX));
         if self.built.evict_on_queue_full && eviction_capacity < 100 {
             let pct = 100usize.div_ceil(eviction_capacity.max(1));
             warn!(
@@ -6296,6 +6347,11 @@ impl ConfigBuilder {
                     .any(|l| l.h2c_prior_knowledge == Some(true))
                 || config.buffer_size >= H2_MIN_BUFFER_SIZE,
             "an h2-advertising config must satisfy the H2 minimum buffer size"
+        );
+        // 3. The pool has a buffer to allocate, or the worker panics.
+        debug_assert!(
+            config.max_buffers > 0,
+            "a worker cannot allocate a pool of no buffer"
         );
         Ok(config)
     }
@@ -11027,6 +11083,120 @@ mod tests {
             result.is_ok(),
             "non-H2 HTTPS listener with sub-16393 buffer should be accepted: {result:?}"
         );
+    }
+
+    /// Load a file made of `limits`, one listener for each protocol of
+    /// `listeners`, and `clusters`.
+    fn load_with_limits(
+        limits: &str,
+        listeners: &[&str],
+        clusters: &str,
+    ) -> Result<Config, ConfigError> {
+        let mut toml_content =
+            format!("command_socket = \"/tmp/sozu_test.sock\"\nworker_count = 1\n{limits}\n");
+        for (index, protocol) in listeners.iter().enumerate() {
+            toml_content.push_str(&format!(
+                "[[listeners]]\nprotocol = \"{protocol}\"\naddress = \"127.0.0.1:{}\"\n",
+                8080 + index
+            ));
+        }
+        toml_content.push_str(clusters);
+        let file_config: FileConfig =
+            toml::from_str(&toml_content).expect("Could not parse TOML config");
+        ConfigBuilder::new(file_config, "/tmp/test_config.toml").into_config()
+    }
+
+    /// A worker closes every HTTP, HTTPS and TCP connection when
+    /// `max_connections` or `max_buffers` has no room for one, and panics at
+    /// startup without a buffer. The file is refused, whatever else it serves,
+    /// and the lowest values that leave room for a session are not.
+    ///
+    /// TO SEE THIS RED: in `ConfigBuilder::into_config`, drop either check, one
+    /// of the three lists of listeners, or take `BUFFERS_PER_SESSION` as one.
+    #[test]
+    fn a_limit_without_room_for_a_session_is_rejected() {
+        // The listener of a frontend is created when the file declares none.
+        let implicit_listener = r#"
+            [clusters.api]
+            protocol = "http"
+            frontends = [ { address = "127.0.0.1:8080", hostname = "example.com" } ]
+            backends = [ { address = "127.0.0.1:9090" } ]
+        "#;
+        for (listeners, clusters) in [
+            (&["http"][..], ""),
+            (&["https"], ""),
+            (&["tcp"], ""),
+            (&["udp", "tcp"], ""),
+            (&[], implicit_listener),
+        ] {
+            for (limit, expected_key, expected_value, expected_minimum) in [
+                ("max_buffers = 0", "max_buffers", 0, 2),
+                ("max_buffers = 1", "max_buffers", 1, 2),
+                ("max_connections = 0", "max_connections", 0, 1),
+            ] {
+                match load_with_limits(limit, listeners, clusters) {
+                    Err(
+                        ref error @ ConfigError::NoRoomForASession {
+                            key,
+                            value,
+                            minimum,
+                            ..
+                        },
+                    ) => {
+                        assert_eq!(
+                            (key, value, minimum),
+                            (expected_key, expected_value, expected_minimum)
+                        );
+                        let message = error.to_string();
+                        assert!(message.contains(limit), "{message}");
+                        assert!(
+                            message.contains(&format!("{expected_minimum} or more")),
+                            "{message}"
+                        );
+                    }
+                    other => panic!("{limit} beside {listeners:?} must be refused, got {other:?}"),
+                }
+            }
+            let lowest =
+                load_with_limits("max_buffers = 2\nmax_connections = 1", listeners, clusters);
+            assert!(
+                lowest.is_ok(),
+                "one session fits beside {listeners:?}: {lowest:?}"
+            );
+        }
+    }
+
+    /// UDP flows take no buffer of the pool and are no connection, so a worker
+    /// that only serves UDP works with limits that let no session in. A file
+    /// without a listener does not tell what the worker will serve, and keeps
+    /// them too. Neither worker starts without a buffer.
+    ///
+    /// TO SEE THIS RED: in `ConfigBuilder::into_config`, check the limits
+    /// whatever the listeners, or refuse no `max_buffers = 0` without one that
+    /// takes sessions.
+    #[test]
+    fn a_limit_that_udp_does_not_use_is_accepted_without_another_listener() {
+        for listeners in [&["udp"][..], &[]] {
+            for limit in ["max_buffers = 1", "max_connections = 0"] {
+                let accepted = load_with_limits(limit, listeners, "");
+                assert!(
+                    accepted.is_ok(),
+                    "{limit} beside {listeners:?} closes no connection: {accepted:?}"
+                );
+            }
+            let refused = load_with_limits("max_buffers = 0", listeners, "");
+            assert!(
+                matches!(
+                    refused,
+                    Err(ConfigError::NoRoomForASession {
+                        key: "max_buffers",
+                        value: 0,
+                        ..
+                    })
+                ),
+                "a worker cannot start without a buffer, beside {listeners:?} either: {refused:?}"
+            );
+        }
     }
 
     /// An HTTP listener with `h2c_prior_knowledge` runs the H2 mux, so it is
