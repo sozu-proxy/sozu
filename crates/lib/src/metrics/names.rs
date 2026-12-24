@@ -435,8 +435,10 @@ pub mod http {
     /// `crates/lib/src/protocol/kawa_h1/editor.rs`). One increment per field; the
     /// request is still forwarded.
     pub const CLIENT_FORWARDING_HEADER_ELIDED: &str = "http.client_forwarding_header_elided";
-    /// Requests rejected because a Transfer-Encoding header survived parsing without
-    /// kawa adopting chunked framing (CL.TE request-smuggling defense, CWE-444).
+    /// Requests rejected (400) because a backend could read their Transfer-Encoding
+    /// another way than Sōzu: several field lines, a final coding other than
+    /// `chunked`, `chunked` listed twice, or any coding in an HTTP/1.0 request
+    /// (request-smuggling defense, CWE-444).
     pub const FRONTEND_TE_SMUGGLING: &str = "http.frontend.transfer_encoding_smuggling";
     /// Requests rejected (400) because a forwarded Content-Length value was not
     /// `1*DIGIT`, e.g. `+5` (RFC 9110 §8.6; request-smuggling defense, CWE-444).

@@ -119,6 +119,18 @@ fn list_elements(value: &[u8]) -> impl Iterator<Item = &[u8]> {
         .filter(|element| !element.is_empty())
 }
 
+/// Whether `coding`, one element of a `Transfer-Encoding` list, is the chunked
+/// transfer coding, in any case. A coding may carry parameters
+/// (`token *( OWS ";" OWS transfer-parameter )`, RFC 9112 §7); chunked defines
+/// none, and one spelled with them is still a second chunked.
+fn is_chunked_coding(coding: &[u8]) -> bool {
+    let name = coding
+        .split(|byte| *byte == b';')
+        .next()
+        .unwrap_or_default();
+    compare_no_case(name.trim_ascii(), b"chunked")
+}
+
 /// The name of `protocol`, one element of an `Upgrade` list
 /// (`protocol-name ["/" protocol-version]`, RFC 9110 §7.8): what precedes
 /// any `/`, optional whitespace trimmed. The one reading both
@@ -1954,6 +1966,8 @@ impl HttpContext {
         //     reconciled here, and forwarding them all hands the backend the combining
         //     problem we just declined to solve), or
         //   * a TE header whose field value does not end in `chunked`, or
+        //   * a TE header that lists `chunked` more than once, or
+        //   * a TE header in an HTTP/1.0 request, or
         //   * a TE header present while kawa did not adopt chunked framing.
         //
         // WHICH CLAUSE ACTUALLY FIRES, against the kawa this workspace pins (`^0.7.2`,
@@ -1968,6 +1982,19 @@ impl HttpContext {
         //     `Transfer-Encoding: identity` followed by `Transfer-Encoding: chunked`
         //     combines to a chunked-final coding, so kawa parses it clean, and forwarding
         //     both lines is what we refuse.
+        //   * the REPEATED CODING clause fires too: kawa frames `chunked, chunked` on its
+        //     final coding, once, as RFC 9112 §6.3 says. A sender MUST NOT apply chunked
+        //     twice (§6.1), and forwarding the list leaves the backend to decide what the
+        //     first one stands for.
+        //   * the HTTP/1.0 clause fires too. Transfer-Encoding came with HTTP/1.1, and
+        //     RFC 9112 §6.1 has a recipient treat the framing of an HTTP/1.0 message that
+        //     carries it as faulty. kawa frames the body as chunked and leaves the verdict
+        //     to its caller. Sōzu used to forward such a request as it came, `HTTP/1.0`
+        //     included, on a backend connection it keeps open: a backend that ignores
+        //     Transfer-Encoding in HTTP/1.0, as Go's `net/http` does, read an empty body
+        //     and, under `Connection: keep-alive`, took the chunks for the next request.
+        //     The response side has its own rule: `on_response_headers` closes the
+        //     backend behind such a response.
         //   * the other two cannot fire on a request kawa accepted: a surviving TE line is
         //     chunked-final (or kawa already refused the request), and `body_size` is then
         //     Chunked. `chunked, gzip` never reaches this code — kawa refused it. They are
@@ -1999,11 +2026,12 @@ impl HttpContext {
         // The same walk flags a `Connection` line that
         // `strip_connection_nominated_fields` must rewrite, so a request
         // that needs no strip pays no header walk for it.
-        let (te_count, te_all_suffix_chunked, rewrites_connection_line) = {
+        let (te_count, te_all_suffix_chunked, te_repeats_chunked, rewrites_connection_line) = {
             const CHUNKED: &[u8] = b"chunked";
             let buf0 = request.storage.buffer();
             let mut te_count = 0usize;
             let mut te_all_suffix_chunked = true;
+            let mut te_repeats_chunked = false;
             let mut rewrites_connection_line = false;
             for block in &request.blocks {
                 if let kawa::Block::Header(header) = block
@@ -2015,17 +2043,35 @@ impl HttpContext {
                         te_count += 1;
                         te_all_suffix_chunked &= val.len() >= CHUNKED.len()
                             && compare_no_case(&val[val.len() - CHUNKED.len()..], CHUNKED);
+                        // What precedes the final coding: nothing in most requests.
+                        let before = &val[..val.len().saturating_sub(CHUNKED.len())];
+                        te_repeats_chunked |= list_elements(before).any(is_chunked_coding);
                     } else if compare_no_case(key, b"connection") {
                         rewrites_connection_line |=
                             !keeps_connection_line(header.val.data_opt(buf0).unwrap_or_default());
                     }
                 }
             }
-            (te_count, te_all_suffix_chunked, rewrites_connection_line)
+            (
+                te_count,
+                te_all_suffix_chunked,
+                te_repeats_chunked,
+                rewrites_connection_line,
+            )
         };
+        let is_http10 = matches!(
+            request.detached.status_line,
+            kawa::StatusLine::Request {
+                version: kawa::Version::V10,
+                ..
+            }
+        );
         if te_count > 1
             || (te_count == 1
-                && (!te_all_suffix_chunked || request.body_size != kawa::BodySize::Chunked))
+                && (is_http10
+                    || !te_all_suffix_chunked
+                    || te_repeats_chunked
+                    || request.body_size != kawa::BodySize::Chunked))
         {
             incr!(names::http::FRONTEND_TE_SMUGGLING);
             warn!(
@@ -4223,6 +4269,114 @@ mod tests {
             "a 1*DIGIT Content-Length must still be accepted, got {:?}",
             kawa.parsing_phase
         );
+    }
+
+    // ── Transfer-Encoding: chunked once, and only in HTTP/1.1 ──────────
+
+    /// RFC 9112 §6.1: a sender MUST NOT apply the chunked coding more than
+    /// once to a body. kawa frames `chunked, chunked` on its final coding and
+    /// accepts it, so Sōzu forwarded the list as sent and left the backend to
+    /// decide what the first coding stands for. The refusal is about the
+    /// coding, not the word: a coding whose name only contains it is another
+    /// coding, and an empty list element is none.
+    ///
+    /// TO SEE THIS RED, delete the `te_repeats_chunked` clause of
+    /// `on_request_headers`: every refused row then parses clean.
+    #[test]
+    fn a_transfer_encoding_that_lists_chunked_twice_is_rejected() {
+        let request = |value: &str| {
+            format!(
+                "POST /api HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: {value}\r\n\r\n5\r\nHello\r\n0\r\n\r\n"
+            )
+        };
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        for value in [
+            "chunked, chunked",
+            "chunked,chunked",
+            "Chunked\t, CHUNKED",
+            "chunked, , chunked",
+            "chunked, gzip, chunked",
+            "chunked;level=1, chunked",
+        ] {
+            let kawa = parse_framed(&mut pool, kawa::Kind::Request, request(value).as_bytes());
+            assert!(
+                kawa.is_error(),
+                "{value}: chunked applied twice must be refused, got {:?}",
+                kawa.parsing_phase
+            );
+        }
+        for value in [
+            "chunked",
+            "gzip, chunked",
+            ", chunked",
+            "x-chunked, chunked",
+            "gzip;level=chunked, chunked",
+        ] {
+            let mut kawa = parse_framed(&mut pool, kawa::Kind::Request, request(value).as_bytes());
+            assert!(
+                kawa.is_terminated(),
+                "{value}: must be accepted whole, got {:?}",
+                kawa.parsing_phase
+            );
+            let forwarded = serialized_request(&mut kawa);
+            assert!(
+                forwarded.contains(&format!("Transfer-Encoding: {value}\r\n"))
+                    && forwarded.ends_with("\r\n\r\n5\r\nHello\r\n0\r\n\r\n"),
+                "{value}: must be forwarded as sent, got {forwarded:?}"
+            );
+        }
+    }
+
+    /// RFC 9112 §6.1: Transfer-Encoding came with HTTP/1.1, and the framing of
+    /// an HTTP/1.0 message that carries it is faulty, even with a
+    /// Content-Length beside it. kawa frames the body as chunked, and Sōzu
+    /// forwarded the request as `HTTP/1.0` on a backend connection it keeps
+    /// open: a backend that ignores Transfer-Encoding in HTTP/1.0 read an
+    /// empty body and, under `Connection: keep-alive`, the chunks as its next
+    /// request (CWE-444).
+    ///
+    /// TO SEE THIS RED, delete the `is_http10` clause of
+    /// `on_request_headers`: every refused row then parses clean.
+    #[test]
+    fn an_http10_request_with_a_transfer_encoding_is_rejected() {
+        const CHUNKED_BODY: &str = "\r\n5\r\nHello\r\n0\r\n\r\n";
+        let request = |version: &str, fields: &str, body: &str| {
+            format!("POST /api {version}\r\nHost: example.com\r\n{fields}{body}")
+        };
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        for fields in [
+            "Transfer-Encoding: chunked\r\n",
+            "Transfer-Encoding: gzip, chunked\r\n",
+            "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n",
+            "Connection: keep-alive\r\nTransfer-Encoding: chunked\r\n",
+        ] {
+            let message = request("HTTP/1.0", fields, CHUNKED_BODY);
+            let kawa = parse_framed(&mut pool, kawa::Kind::Request, message.as_bytes());
+            assert!(
+                kawa.is_error(),
+                "{fields:?}: must be refused in HTTP/1.0, got {:?}",
+                kawa.parsing_phase
+            );
+            drop(kawa);
+            // The version is what is refused: the same fields pass in HTTP/1.1.
+            let message = request("HTTP/1.1", fields, CHUNKED_BODY);
+            let kawa = parse_framed(&mut pool, kawa::Kind::Request, message.as_bytes());
+            assert!(
+                kawa.is_terminated(),
+                "{fields:?}: must be accepted in HTTP/1.1, got {:?}",
+                kawa.parsing_phase
+            );
+        }
+        // An HTTP/1.0 request frames its body with a Content-Length, or has none.
+        for (fields, body) in [("Content-Length: 5\r\n", "\r\nHello"), ("", "\r\n")] {
+            let message = request("HTTP/1.0", fields, body);
+            let kawa = parse_framed(&mut pool, kawa::Kind::Request, message.as_bytes());
+            assert!(
+                kawa.is_terminated(),
+                "{fields:?}: must be accepted in HTTP/1.0, got {:?}",
+                kawa.parsing_phase
+            );
+        }
     }
 
     // ── request-target: no fragment ────────────────────────────────────
