@@ -153,9 +153,10 @@ pub struct UdpManager<E: FlowKeyExtractor = SourceTupleExtractor> {
     /// [`reschedule`](Self::reschedule) reads the next deadline from and what
     /// [`handle_timeout`](Self::handle_timeout) reads the due flows from, so
     /// neither walks the slab: a datagram costs the same whatever the table
-    /// holds. Kept in step at the three places a deadline is born, moves or
-    /// dies: admission, a forwarded datagram in either direction
-    /// ([`move_deadline`]), and [`close_flow`](Self::close_flow).
+    /// holds. [`displaceable_flow`](Self::displaceable_flow) searches it too.
+    /// Kept in step at the three places a deadline is born, moves or dies:
+    /// admission, a forwarded datagram in either direction
+    /// ([`move_deadline`]), and [`remove_flow`](Self::remove_flow).
     deadlines: DeadlineIndex,
     /// Flow-table cap. At the cap, a new flow takes the slot of a flow that
     /// is not yet a conversation (`displaceable_flow`), or is shed when
@@ -912,8 +913,8 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
     /// The split exists for the displacement in
     /// [`on_client_datagram`](Self::on_client_datagram): the admission that
     /// follows it reschedules once, over the table as the embedder will see
-    /// it, and a pass of the slab for a table that exists for three statements
-    /// is a pass the datagram pays for nothing.
+    /// it. Rescheduling here too could arm the shell's timer for a table that
+    /// exists for three statements.
     fn remove_flow(&mut self, flow_id: FlowId, reason: CloseReason) -> bool {
         let Some(flow) = self.flows.get_mut(flow_id) else {
             return false;
@@ -986,22 +987,21 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
     ///
     /// Cost: nothing when no flow can be displaced (`displaceable` is the
     /// count of those that can), so a table of conversations sheds a newcomer
-    /// as cheaply as a full table always did. Otherwise one pass over the
-    /// slab, on top of the pass [`reschedule`](Self::reschedule) makes for
-    /// the admission that follows, as it does for every forwarded datagram:
-    /// a displacement costs two passes where a forward costs one.
+    /// as cheaply as a full table always did. Otherwise a search of the
+    /// deadline index, whose order is the one asked for here, up to the first
+    /// flow that is not a conversation: it looks at the conversations that
+    /// time out before that flow, and at no other flow of the table.
     fn displaceable_flow(&self) -> Option<FlowId> {
         if self.flows.len() != self.max_flows || self.displaceable == 0 {
             return None;
         }
-        let victim = self
-            .flows
-            .iter()
-            .filter(|(_, flow)| !flow.is_conversation())
-            .min_by_key(|(id, flow)| (flow.idle_deadline, *id))
-            .map(|(id, _)| id);
+        let victim = self.deadlines.iter().map(|&(_, id)| id).find(|&id| {
+            self.flows
+                .get(id)
+                .is_some_and(|flow| !flow.is_conversation())
+        });
         // Pair: a victim is live, established and not a conversation, and no
-        // victim means no such flow exists (the scan cannot miss one). The
+        // victim means no such flow exists (the index names every flow). The
         // phase needs no filter: `remove_flow` removes a flow in the call that
         // marks it `Closing`, which `check_invariants` (4) holds.
         debug_assert!(
@@ -1012,7 +1012,7 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
         );
         debug_assert!(
             victim.is_some(),
-            "{} flows are counted as not a conversation and the scan found none",
+            "{} flows are counted as not a conversation and the search found none",
             self.displaceable
         );
         victim
@@ -1986,8 +1986,8 @@ mod tests {
     /// outlives one that has been silent. Equal deadlines go to the lowest
     /// flow id, so the choice depends on the table alone.
     ///
-    /// To SEE THIS RED: in `UdpManager::displaceable_flow`, replace
-    /// `min_by_key` with `max_by_key`.
+    /// To SEE THIS RED: in `UdpManager::displaceable_flow`, search the index
+    /// from its end (`self.deadlines.iter().rev()`).
     #[test]
     fn the_flow_displaced_is_the_one_nearest_its_idle_deadline() {
         let mut mgr = UdpManager::new(cluster("syslog"), 3, 65535, 7);
@@ -3367,6 +3367,86 @@ mod tests {
             mgr.flow_count() == 0 && mgr.poll_timeout().is_none() && created == closed
         }
         quickcheck(prop as fn(Vec<Step>) -> bool);
+    }
+
+    /// Property: on a full table, the search of the deadline index finds the
+    /// flow that a pass over the whole slab finds, whatever the flows went
+    /// through. A reply can bring a deadline forward here, so a conversation
+    /// can be due before a flow that is not one.
+    ///
+    /// To SEE THIS RED: in `UdpManager::displaceable_flow`, take the first flow
+    /// of the index whatever it is, or search from its end.
+    #[test]
+    fn prop_the_flow_displaced_is_the_one_a_pass_over_the_slab_finds() {
+        use std::cell::Cell;
+
+        thread_local! {
+            /// The searches that found a flow, and those of them that had to
+            /// pass over a conversation.
+            static FOUND: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+        }
+
+        fn prop(steps: Vec<(u8, u8)>) -> bool {
+            const MAX_FLOWS: usize = 6;
+            let cfg = ClusterConfig {
+                front_timeout: Duration::from_secs(10),
+                back_timeout: Duration::from_secs(4),
+                ..cluster("dns")
+            };
+            let mut mgr = UdpManager::new(cfg, MAX_FLOWS, 65535, 0x5EED);
+            let mut now = Instant::now();
+            for (step, n) in steps {
+                match step % 5 {
+                    0 | 1 => mgr.handle_input(
+                        ManagerInput::ClientDatagram {
+                            src: client(n % 8, 9000),
+                            dst: listener(),
+                            payload: b"q",
+                            backends: &mut TestBackends::one(),
+                        },
+                        now,
+                    ),
+                    2 | 3 => mgr.handle_input(
+                        ManagerInput::BackendDatagram {
+                            flow: usize::from(n) % MAX_FLOWS,
+                            payload: b"r",
+                        },
+                        now,
+                    ),
+                    _ => {
+                        now += Duration::from_secs(u64::from(n % 3));
+                        mgr.handle_timeout(now);
+                    }
+                }
+                drain(&mut mgr);
+
+                let scanned = mgr
+                    .flows
+                    .iter()
+                    .filter(|(_, flow)| !flow.is_conversation())
+                    .min_by_key(|(id, flow)| (flow.idle_deadline, *id))
+                    .map(|(id, _)| id)
+                    .filter(|_| mgr.flows.len() == MAX_FLOWS);
+                if mgr.displaceable_flow() != scanned {
+                    return false;
+                }
+                if let Some(found) = scanned {
+                    let first = mgr.deadlines.first().map(|&(_, id)| id);
+                    let (searches, passed_over) = FOUND.get();
+                    FOUND.set((
+                        searches + 1,
+                        passed_over + usize::from(first != Some(found)),
+                    ));
+                }
+            }
+            true
+        }
+        quickcheck(prop as fn(Vec<(u8, u8)>) -> bool);
+        let (searches, passed_over) = FOUND.get();
+        assert!(
+            passed_over > 0,
+            "premise: none of the {searches} searches met a conversation first"
+        );
     }
 
     /// Property: an idle-timeout race is always resolved by deadline revalidation —

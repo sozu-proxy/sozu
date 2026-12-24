@@ -216,12 +216,14 @@ an exchange is over.
 conversation (`displaceable`, exact by `check_invariants` (9)), so a table of
 conversations sheds a newcomer without looking at the slab, as a full table
 always did: what refusing a datagram costs does not grow with the table. When
-there is a flow to displace, choosing it is one pass over the slab
-(`UdpManager::displaceable_flow`), on top of the one `UdpManager::reschedule`
-makes for the admission, as it does for every forwarded datagram: a
-displacement costs two passes where a forward costs one. The displaced flow is
-removed without a pass of its own (`UdpManager::remove_flow`), since the
-admission reschedules over the table the shell will see.
+there is a flow to displace, `UdpManager::displaceable_flow` searches the deadline
+index (§7), whose order is the one asked for, up to the first flow that is not a
+conversation: it looks at the conversations that time out before that flow, and
+at no other flow of the table
+(`prop_the_flow_displaced_is_the_one_a_pass_over_the_slab_finds` compares it with
+a pass over the whole slab). `UdpManager::remove_flow` removes the displaced flow
+without arming the timer, since the admission reschedules over the table the
+shell will see.
 
 **What the operator sees.** `udp.flows.evicted.table_full` counts each
 displacement (also in `udp.flows.evicted`), `udp.flows.shed` each refusal, and
@@ -399,7 +401,7 @@ table holds (§13). The index is kept in step at the three places a deadline
 is born, moves or dies: admission (`UdpManager::on_client_datagram`), a
 forwarded datagram in either direction (`move_deadline`, which
 `UdpManager::forward_on_existing_flow` and `UdpManager::on_backend_datagram`
-call around `UdpFlow::touch`), and `UdpManager::close_flow`. A reply can move a
+call around `UdpFlow::touch`), and `UdpManager::remove_flow`. A reply can move a
 deadline EARLIER, since `back_timeout` may be shorter than `front_timeout`,
 and the index follows it either way
 (`a_reply_that_shortens_a_deadline_moves_the_timer_with_it`). Two flows that
@@ -822,7 +824,9 @@ session sockets only, and it was not re-examined for the upstream sockets here.
 **None of these rows grows with the table.** In the core, a forwarded datagram
 or a reply is a table lookup, a refresh of the flow's deadline and its move in
 the deadline index (§7), which is logarithmic in the number of flows; a new
-flow adds an entry and a closed one removes its own. The index is a
+flow adds an entry and a closed one removes its own. In a full table a new flow
+also searches the index for the one it displaces, past the conversations that
+time out before it (§3.1). The index is a
 `BTreeSet`, so on top of the allocations above a datagram that moves a deadline
 pays for a tree node now and then, when a leaf splits or two merge, and not
 on every datagram. `UdpManager::reschedule` used to recompute the earliest

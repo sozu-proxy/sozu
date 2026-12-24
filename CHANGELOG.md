@@ -696,6 +696,7 @@
 - `tcp.read.error` and `rustls.read.error` count the reads that fail. Both were documented and stayed at zero whatever happened, so an alert on either never fired. They now move when a read fails with something other than a peer reset, which `tcp.read.reset` and `rustls.read.reset` count: a peer that stopped answering, or a TLS record that does not decrypt. A failed `splice` counts in `tcp.read.error` or `tcp.write.error` too.
 - The log line of a closed UDP flow says why it closed: `flow closed: idle`, `responses reached`, `requests reached`, `displaced`, `aborted` or `drain`. A flow that had its reply, one that timed out and one whose backend could not be reached read the same before. The line of a flow whose socket to the backend could not be opened now gives the client and the backend, where it gave the address of the listener and no backend.
 - `expect_proxy = true` on a UDP listener is warned about when the file is loaded. The key has no effect there, because a UDP listener reads no PROXY protocol header from its clients, and it was dropped without a word while the documentation said that the file is refused. The file still loads.
+- A new flow on a full UDP listener costs less. To choose the flow that gives up its slot, Sōzu read the whole flow table, up to `max_flows` flows, for each new client. It now reads the flows in the order of their idle deadlines and stops at the first one that is not a conversation. The flow chosen is the same.
 
 <!-- changelog-slot:passive-detection -->
 
