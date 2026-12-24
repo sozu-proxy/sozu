@@ -2497,7 +2497,13 @@ shutdown or listener reload. It:
 5. Returns `true` when no `Linked` or non-quiesced `Unlinked` streams remain,
    and, on an H2 frontend, no peer header block is in progress, no stream
    awaits its link (`StreamState::Link`) — invariant 31 — and no RST_STREAM
-   waits to be sent (`ConnectionH2::has_pending_control_write`).
+   waits to be sent (`ConnectionH2::has_pending_control_write`). A stream is
+   quiesced (`Stream::is_quiesced`, `stream.rs`) once nothing of its response is
+   left to send. An answer of Sōzu's own keeps its bytes outside of the storage,
+   so what is left of one shows in the blocks: such an answer, larger than the
+   window of its client, was cut by the drain. Pinned by
+   `a_drain_waits_for_the_window_that_a_page_of_sozu_needs` (`mod.rs`), and by an
+   e2e test of the same name (`h2_drain_tests.rs`).
 
 The forced-close deadline is armed inside
 [`H2DrainState::begin_graceful_drain`](h2_drain.rs), which

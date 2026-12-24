@@ -473,6 +473,12 @@
 
 - An HTTP/2 client whose connection has just begun when its worker stops, an upgrade included, is told that it can send its requests again. Sōzu sent a GOAWAY alone, in front of the SETTINGS frame that must come first (RFC 9113 §3.4), so the client reported a protocol error and could not know what had become of its requests. It now gets its SETTINGS, then a GOAWAY that says that Sōzu took none of them.
 
+<!-- changelog-slot:page-behind-a-closed-window -->
+
+### Fixed
+
+- An HTTP/2 client whose flow-control window is full gets the whole of a page that Sōzu writes itself, such as a 404 or a 502, from a worker that is stopping. The connection closed behind the head of that page, while its body waited for a WINDOW_UPDATE.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added

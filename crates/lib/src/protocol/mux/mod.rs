@@ -14026,6 +14026,18 @@ mod tests {
             .collect()
     }
 
+    /// The GOAWAYs of a drain: the advisory one, then the one that names the
+    /// last stream that sozu looked at (RFC 9113 §6.8).
+    fn drained_after(last_stream: u32) -> [(u32, u32); 2] {
+        let no_error = H2Error::NoError as u32;
+        [(0x7FFF_FFFF, no_error), (last_stream, no_error)]
+    }
+
+    /// Whether `wire` ends as a drain does, behind stream 1.
+    fn is_drained(wire: &[u8]) -> bool {
+        h2_goaways(wire).len() == 2
+    }
+
     /// The SETTINGS of a server come before anything else that it sends (RFC
     /// 9113 §3.4), and Sōzu sends its own once it has those of the client. A
     /// drain that comes before says goodbye to a client that was not greeted:
@@ -14076,6 +14088,63 @@ mod tests {
             assert_eq!(kinds, [(4, 0), (7, 0)], "SETTINGS, then GOAWAY");
             assert_eq!(h2_goaways(&received), [(0, H2Error::NoError as u32)]);
         }
+    }
+
+    /// A page that Sōzu answers with has the same rights as the response of a
+    /// backend: a drain waits until the client took it all, here until it opens
+    /// its window. The session used to close under the page.
+    ///
+    /// TO SEE THIS RED: in `Stream::is_quiesced`, let a response that is
+    /// terminated be done, whatever is left of it to send.
+    #[test]
+    fn a_drain_waits_for_the_window_that_a_page_of_sozu_needs() {
+        use std::io::Write;
+
+        /// SETTINGS_INITIAL_WINDOW_SIZE = 0.
+        const NO_WINDOW: [u8; 15] = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0];
+        const BACKEND: Token = Token(1);
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut client) = h2_mux_past_preface(&pool);
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let request = h2_get_frame(&mut encoder, 1, b"/lost");
+        let frames = [&NO_WINDOW[..], &request[..]].concat();
+        let slots = read_h2_requests(&mut mux, &mut client, &frames, 1);
+        // The backend takes the request and leaves: Sōzu answers with a 502.
+        let mut backend = link_to_new_h1_backend(&mut mux, slots[0], BACKEND);
+        backend_reads_request(&mut mux, &mut backend, "/lost");
+        drop(backend);
+        std::thread::sleep(Duration::from_millis(1));
+        let connection = mux.router.backends.get_mut(&BACKEND).expect("linked above");
+        connection.readiness_mut().event = Ready::READABLE | Ready::HUP;
+
+        let mut received = Vec::new();
+        let has_head = |wire: &[u8]| h2_frames(wire).iter().any(|frame| frame.0 == 1);
+        assert!(!mux.shutting_down(), "the request holds the session");
+        let closed = drain_until(&mut mux, &mut client, &mut received, has_head);
+        assert!(!closed, "the client has the head of the page only");
+        let stream = &mux.context.streams[slots[0]];
+        assert!(
+            stream.state == StreamState::Unlinked
+                && stream.back.is_terminated()
+                && stream.front.storage.is_empty()
+                && !h2_stream_ended(&received, 1),
+            "premise: nothing but the closed window keeps the page from its client"
+        );
+        for _ in 0..5 {
+            assert!(!mux.shutting_down(), "the page still holds the session");
+        }
+
+        client
+            .write_all(&[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0x7F, 0xFF])
+            .expect("the client must open its window");
+        drain_until(&mut mux, &mut client, &mut received, is_drained);
+        assert!(
+            h2_stream_ended(&received, 1) && !h2_stream_data(&received, 1).is_empty(),
+            "the client has the whole page: {:?}",
+            h2_frames(&received)
+        );
+        assert_eq!(h2_goaways(&received), drained_after(1));
     }
 
     /// The rest of an upload that is already answered is read and dropped: it
