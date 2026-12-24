@@ -1,121 +1,44 @@
-//! Vectored transmit descriptor for one H2 stream's pending output, for
-//! [`super::h2::ConnectionH2`], also used by [`super::h1::ConnectionH1`]'s
-//! write pass for the one stream it carries.
+//! Sending a message's queued blocks to a stream socket without copying them,
+//! and reading which HTTP/2 frames that queue still holds.
 //!
-//! This is the sans-io output half of the write path, and it is deliberately
-//! NOT one function. A pure `poll_transmit(&mut self, buf: &mut [u8])` cannot
-//! serve this path: Sōzu's per-stream output already lives in `kawa.storage`
-//! and is written by borrowing it, so filling a caller-supplied buffer would
-//! introduce a copy the current code does not make. What this module exposes
-//! instead is a **two-call protocol**:
+//! The bytes to send already live in [`Kawa::storage`], and [`Kawa::out`]
+//! describes them block by block, so filling a buffer of the caller would add
+//! a copy. This module lends them instead, in two calls around the write:
 //!
-//! 1. [`gather`] borrows the stream's queued blocks as `IoSlice`s pointing
-//!    straight into `kawa.storage`, and
-//! 2. [`confirm`] applies the byte count the shell actually accepted.
+//! 1. [`gather`] pushes one `IoSlice` per queued block, pointing straight into
+//!    the storage; [`gather_after`] does the same behind a prefix;
+//! 2. the caller hands them to a vectored write;
+//! 3. [`confirm`] drops them, then consumes the bytes the write accepted.
 //!
-//! The shell performs the write between the two.
+//! The second call cannot be saved. A byte stream accepts partial writes, so
+//! [`Kawa::consume`] needs a number only the write can give. Both calls work on
+//! any message, HTTP/1 included.
 //!
-//! **This is not `quinn-proto`'s `poll_transmit`, and the difference is not
-//! cosmetic.** A QUIC datagram is all-or-nothing, so quinn's core can hand out
-//! a transmit and forget it. A TLS byte stream accepts partial writes, so the
-//! amount written is only known after the syscall and `kawa.consume(size)`
-//! needs exactly that number. A confirm call is therefore structural, not an
-//! accommodation. Sōzu's sibling UDP core (`protocol/udp/`) reaches for the
-//! same idea at a coarser grain and does not call it `poll_transmit` either:
-//! `UdpManager::poll_output` drains a manager-wide output queue, where
-//! `gather` here sees one stream's `Kawa`. There is no `poll_transmit`
-//! anywhere in this repository, and this module does not add one. The UDP
-//! core's `Transmit` carries an owned `Vec<u8>` payload, which is the
-//! opposite of what this path wants and must not be copied here.
+//! The rest reads the frames of a message converted to HTTP/2.
+//! [`frame_tail`] measures what a partial write still owes,
+//! [`holds_header_frame`] and [`queued_data_payload`] tell what dropping the
+//! queue would lose. All three need the queue to start on a frame boundary:
+//! after a write cut inside a frame, the caller keeps the rest of that frame
+//! apart.
 //!
-//! **This module owns**: gathering `kawa.out` into vectored descriptors, the
-//! `unsafe` lifetime extension that makes those descriptors outlive the
-//! borrow of `kawa`, and discharging that obligation before the consume.
-//!
-//! **What this split did and did not change.** The pre-image already cleared
-//! the descriptors before the consume and already guarded it with the same
-//! `debug_assert!`; the `unsafe` and that clear were six lines apart, not
-//! eleven, with a push, three braces and the vectored write between them —
-//! the debug event, byte counters and READABLE re-arm all came *after* the
-//! clear. They still do. The extraction briefly moved the caller's
-//! `DebugEvent::SocketIO` push ahead of `confirm`; the write-path inversion
-//! that followed put it back behind, because the push now lives in
-//! `ConnectionH2::handle_write`, which the shell calls only once `confirm`
-//! has returned. Either way it is inert — `debug.push` does not touch `kawa`,
-//! and no production code in this module constructs a `DebugEvent` — and the
-//! obligation this module states is "clear before the consume", which holds
-//! because both happen inside `confirm`, in that order, whatever the caller
-//! does around it.
-//! So this is not a correctness fix and it does not make anything
-//! type-level: two free functions each taking an independent `&mut Vec` is
-//! co-location, not enforcement, and a caller can still call `Kawa::consume`
-//! without ever asking this module. A guard type owning the vector would earn
-//! the word "structural"; this does not. What it does buy is real but modest:
-//! one place to read the obligation and its discharge, a `gather` reusable
-//! from a second call site, and both halves drivable in a unit test over a
-//! `SliceBuffer` with no pool and no socket — which is how the cases below
-//! exist at all.
-//!
-//! **It deliberately does NOT own, and why**:
-//!
-//! - **The socket.** The whole point is that the write happens outside. The
-//!   caller passes the gathered slices to whatever `SocketHandler` it holds
-//!   and reports the result back.
-//! - **Readiness, metrics and byte counters.** [`confirm`] returns nothing but
-//!   the consume; stall classification stays with `update_readiness_after_write`
-//!   in `mux/mod.rs`, which both H1 and H2 share, and the per-position byte
-//!   counters stay on `Position`. Splitting a counter across two owners is how
-//!   a gauge starts drifting.
-//! - **Which stream goes next.** Ordering is
-//!   `super::h2_scheduler::H2Scheduler::begin_pass`'s decision. This module
-//!   sees one stream at a time and imposes no order of its own.
-//!
-//! # Fairness: a stalled pass is not fair to the streams it did not reach
-//!
-//! Worth stating here because this is where the two halves meet. The pass
-//! order comes from the scheduler. `Prioriser::apply_incremental_rotation`
-//! rotates *every* same-urgency run's incremental tail, and since
-//! sozu-proxy/sozu#1456 `end_pass` **commits** a leader for every bucket too,
-//! so LIFECYCLE invariant 26's fairness bound now covers all of them. Before
-//! it, `Prioriser` held one connection-global `incremental_cursor` and
-//! `end_pass` committed only the first incremental stream that fired, which
-//! is always in the lowest-numbered ready bucket. In any other bucket that
-//! cursor was a foreign id range, so `partition_point` returned a constant
-//! and the rotation, though it ran, was a no-op: that bucket's tail was
-//! frozen. Every stream still got its frame on a pass that ran to
-//! completion, so it read as *positional* unfairness only.
-//!
-//! That is why it mattered here: it became **byte** starvation the moment a
-//! pass was cut short. When [`confirm`]'s caller sees a stalled socket and
-//! stops the pass at stream 5, stream 7 is simply not written — and if the
-//! next pass presents the same frozen order, it is not written again, pass
-//! after pass. The stall is where a positional freeze turns into a stream
-//! that never sends, and it is why a per-bucket commit is a correctness fix
-//! rather than a tidier arrangement. Do not read a
-//! completed-pass fairness argument as covering a stalled one; it does not.
-//!
-//! This module could never have fixed it — it sees one stream and has no
-//! order to change — and it deliberately makes no claim to. The fix lives in
-//! the scheduler, and it is the per-bucket cursor described above.
+//! The socket, the readiness of the caller and the choice of the message to
+//! send next are not here. A caller serving several streams must rotate them
+//! itself: when a write stalls, the streams behind get nothing.
 
 use std::io::IoSlice;
 
-use kawa::{AsBuffer, Kawa};
+use crate::{AsBuffer, Kawa, OutBlock};
 
 /// Gather the stream's queued output blocks into `io_slices` as vectored
 /// descriptors borrowed directly out of `kawa.storage`, and return the total
 /// number of bytes they describe.
 ///
-/// Gathering stops at the first [`kawa::OutBlock::Delimiter`], matching what
-/// the inline loop this replaced did: a delimiter marks a boundary the stream
-/// must not write past in one go.
+/// Gathering stops at the first [`OutBlock::Delimiter`]: it marks a boundary
+/// the stream must not write past in one go.
 ///
-/// `io_slices` is cleared first and is the caller's reusable scratch. The
-/// production caller keeps it for the connection's lifetime rather than per
-/// pass or per stream, so once its capacity has grown to the largest gather
-/// the connection has seen, a write pass performs no allocation here at all.
-/// `super::h1::ConnectionH1::writable`, the second production caller, does
-/// the same with its own `io_slices` field.
+/// `io_slices` is cleared first and is the caller's reusable scratch. Kept
+/// from one write to the next, it stops allocating once its capacity has grown
+/// to the largest gather it has seen.
 ///
 /// # Safety
 ///
@@ -139,39 +62,26 @@ use kawa::{AsBuffer, Kawa};
 /// Reading a descriptor once either is violated is a use-after-free. Nothing
 /// in the type system enforces the pairing, and a `'static` in a safe
 /// signature actively denies that there is one — which is why this function
-/// carries the obligation in `unsafe` rather than in prose alone. The
-/// obligation is the caller's, and a caller outside this crate has no other
-/// way to be told.
-///
-/// There are two production callers. `super::h2::H2Shell::write_streams`
-/// opens the window here and closes it at the [`confirm`] three statements
-/// later, entering nothing in between but the vectored socket write that
-/// reborrows the descriptors and cannot retain them. The vector it passes is
-/// the shell's private `io_slices` field, which therefore holds capacity
-/// between two calls but never a descriptor.
-/// `super::h1::ConnectionH1::writable` opens it the same way on its own
-/// `io_slices` field, and between the vectored write and [`confirm`] it also
-/// copies the accepted bytes out of the descriptors into the replay capture,
-/// which writes to the stream's `retry_buffer` and never to `kawa`. Its one
-/// early `return` inside the window is taken only when the vector is empty.
+/// carries the obligation in `unsafe` rather than in prose alone.
 pub unsafe fn gather<T: AsBuffer>(kawa: &Kawa<T>, io_slices: &mut Vec<IoSlice<'static>>) -> usize {
     io_slices.clear();
     // At most one descriptor per queued block. Reserving them up front sizes
     // a fresh connection's vector in one allocation instead of doubling it
-    // from four through every power of two up to the block count (#1610); a
-    // vector that already holds the capacity is left alone.
+    // from four through every power of two up to the block count
+    // (sozu-proxy/sozu#1610); a vector that already holds the capacity is left
+    // alone.
     io_slices.reserve(kawa.out.len());
     // SAFETY: forwarded verbatim; this function's own contract.
     unsafe { push_out_blocks(kawa, io_slices) }
 }
 
-/// [`gather`] for an H2 stream transmit: `prefix`, the connection's queued
-/// output (`super::h2_output::H2Output::pending`), goes first as one more
-/// descriptor, then the stream's blocks exactly as [`gather`] pushes them.
+/// [`gather`] behind a prefix: `prefix`, what the connection itself has to
+/// send first, is one more descriptor, then come the blocks of `kawa` exactly
+/// as [`gather`] pushes them.
 ///
 /// Answers `(prefix_len, bytes_offered)`, the second counting the prefix too.
-/// The caller splits what the socket took at `prefix_len`: the prefix part
-/// goes back to the output queue, the rest is the stream's.
+/// The caller splits what the write took at `prefix_len`: what comes before is
+/// the prefix's, the rest is what [`confirm`] takes.
 ///
 /// # Safety
 ///
@@ -213,16 +123,14 @@ unsafe fn push_out_blocks<T: AsBuffer>(
     let mut bytes_offered = 0usize;
     for block in kawa.out.iter() {
         match block {
-            kawa::OutBlock::Delimiter => break,
-            kawa::OutBlock::Store(store) => {
+            OutBlock::Delimiter => break,
+            OutBlock::Store(store) => {
                 let data = store.data(buffer);
                 // SAFETY: the IoSlice references point into kawa's storage
-                // buffer. They are only read by the caller's vectored write
-                // (and, on H1, its replay capture) and are cleared by
-                // `confirm` after, before
-                // `kawa.consume()` which may relocate the buffer via
-                // `ptr::copy` (shift). No dangling 'static refs exist during
-                // consume().
+                // buffer. The caller only reads them before `confirm`, which
+                // clears them ahead of the `kawa.consume()` that may relocate
+                // the buffer via `ptr::copy` (shift). No dangling 'static refs
+                // exist during consume().
                 let data: &'static [u8] =
                     unsafe { std::slice::from_raw_parts(data.as_ptr(), data.len()) };
                 bytes_offered += data.len();
@@ -239,8 +147,7 @@ unsafe fn push_out_blocks<T: AsBuffer>(
     // descriptor — a caller handed a positive count with nothing to write
     // would advance the stream by bytes that were never sent. The converse
     // is deliberately NOT asserted: a zero-length `Store` yields a descriptor
-    // that offers no bytes, which the pre-image handled without complaint and
-    // an `assert_eq!` on the two emptinesses would have turned into a panic.
+    // that offers no bytes, which is harmless.
     debug_assert!(
         bytes_offered == 0 || io_slices.len() > already,
         "a non-zero offer must be backed by at least one descriptor"
@@ -249,7 +156,7 @@ unsafe fn push_out_blocks<T: AsBuffer>(
 }
 
 /// How many bytes past `written` the frame that `written` cut still needs,
-/// read from `slices`, the stream's H2 frames exactly as gathered.
+/// read from `slices`, the HTTP/2 frames exactly as gathered.
 ///
 /// `0` when the write stopped on a frame boundary that is not inside a header
 /// block. Otherwise the answer runs to the end of the cut frame, and on
@@ -258,12 +165,9 @@ unsafe fn push_out_blocks<T: AsBuffer>(
 /// frame in between, so the peer must see the whole block before anything
 /// the connection queues next.
 ///
-/// `slices` must start on a frame boundary outside a header block, which
-/// holds for every H2 stream because every write either ends on such a
-/// boundary or has its rest adopted by `super::h2_output::H2Output`. A frame
-/// running past the gathered bytes cannot happen (the converter queues whole
-/// frames and no delimiter), and answers what is left, after a debug
-/// assertion.
+/// `slices` must start on a frame boundary outside a header block, and hold
+/// whole frames only. A frame running past the gathered bytes breaks that, and
+/// answers what is left, after a debug assertion.
 ///
 /// Linear in the number of slices: the walk reads each frame header through a
 /// forward-only cursor, so a queue of many small frames (an H1 chunked body
@@ -363,14 +267,14 @@ fn frame_tail_walk(slices: &[IoSlice], written: usize) -> (usize, usize) {
 
 /// Whether `kawa.out` still holds a HEADERS, PUSH_PROMISE or CONTINUATION
 /// frame: a field block the connection's HPACK encoder already produced and
-/// the wire has not started (sozu-proxy/sozu#1627).
+/// the wire has not started (sozu-proxy/sozu#1627). Dropping the queue then
+/// leaves the encoder's table ahead of the peer's.
 ///
-/// `kawa.out` starts on a frame boundary for every H2 stream (LIFECYCLE
-/// invariant 28), so the walk reads each frame header and skips its payload.
-/// Called only where a write pass parks a stream, never per write. Frames
-/// that do not tile the queue answer `true`: a reset of the encoder's table
-/// is always safe once nothing encoded before it is sent after it, while a
-/// missed field block silently desynchronises the peer's table.
+/// `kawa.out` starts on a frame boundary, so the walk reads each frame header
+/// and skips its payload. Frames that do not tile the queue answer `true`: a
+/// reset of the encoder's table is always safe once nothing encoded before it
+/// is sent after it, while a missed field block silently desynchronises the
+/// peer's table.
 pub fn holds_header_frame<T: AsBuffer>(kawa: &Kawa<T>) -> bool {
     const HEADERS: u8 = 0x1;
     const PUSH_PROMISE: u8 = 0x5;
@@ -386,15 +290,14 @@ pub fn holds_header_frame<T: AsBuffer>(kawa: &Kawa<T>) -> bool {
     found || !tiled
 }
 
-/// The DATA payload octets `kawa.out` still holds whole: flow-controlled
-/// credit the prepare already consumed for frames the wire has not started
+/// The DATA payload octets `kawa.out` still holds whole: the send credit of
+/// frames the wire has not started, to give back when the queue is dropped
 /// (sozu-proxy/sozu#1641). The rest of a frame a partial write cut is not in
-/// `kawa.out` any more but in `super::h2_output::H2Output`, which sends it,
-/// so it is not counted.
+/// `kawa.out` any more, so it is not counted.
 ///
-/// Same walk and same callers as [`holds_header_frame`]. Its safe side is the
-/// opposite one: a DATA frame the queue does not hold whole is not counted,
-/// because giving back credit for octets that could still reach the peer
+/// Same walk as [`holds_header_frame`]. Its safe side is the
+/// opposite one: a DATA frame the queue does not hold whole, which fails a
+/// debug assertion, is not counted, because giving back credit for octets that could still reach the peer
 /// would let the connection overrun the peer's window, while giving back too
 /// little only leaves the window short.
 pub fn queued_data_payload<T: AsBuffer>(kawa: &Kawa<T>) -> usize {
@@ -416,10 +319,10 @@ pub fn queued_data_payload<T: AsBuffer>(kawa: &Kawa<T>) -> usize {
 }
 
 /// The octets one queued block describes.
-fn block_len<T: AsBuffer>(kawa: &Kawa<T>, block: &kawa::OutBlock) -> usize {
+fn block_len<T: AsBuffer>(kawa: &Kawa<T>, block: &OutBlock) -> usize {
     match block {
-        kawa::OutBlock::Delimiter => 0,
-        kawa::OutBlock::Store(store) => store.data(kawa.storage.buffer()).len(),
+        OutBlock::Delimiter => 0,
+        OutBlock::Store(store) => store.data(kawa.storage.buffer()).len(),
     }
 }
 
@@ -438,7 +341,7 @@ fn walk_whole_frames<T: AsBuffer>(
     let mut filled = 0usize;
     let mut payload_left = 0usize;
     for block in kawa.out.iter() {
-        let kawa::OutBlock::Store(store) = block else {
+        let OutBlock::Store(store) = block else {
             break;
         };
         let mut data = store.data(buffer);
@@ -477,13 +380,13 @@ fn frame_payload_len(head: &[u8; 9]) -> usize {
     (usize::from(head[0]) << 16) | (usize::from(head[1]) << 8) | usize::from(head[2])
 }
 
-/// Apply the byte count the shell accepted, and discharge [`gather`]'s safety
+/// Apply the byte count the write accepted, and discharge [`gather`]'s safety
 /// obligation in the same step.
 ///
 /// `size` is what the socket reported, which may be less than the gather
 /// offered (a partial write), zero (`WouldBlock`), or the whole offer. All
-/// three are ordinary: the caller classifies them through
-/// `update_readiness_after_write`; this function only advances the stream.
+/// three are ordinary, and this function only advances the message. After a
+/// [`gather_after`], it does not count the prefix.
 ///
 /// The clear happens BEFORE the consume, and that ordering is the whole
 /// safety argument — see [`gather`].
@@ -495,8 +398,8 @@ fn frame_payload_len(head: &[u8; 9]) -> usize {
 /// they already dangle. `Vec::clear` drops `IoSlice` values, and dropping an
 /// `IoSlice` reads no byte of what it points at — it is a `libc::iovec`, a
 /// pointer and a length, with no `Drop` that dereferences. Everything after
-/// the clear is [`Kawa::consume`], a safe API of the `kawa` crate: handing it
-/// a `size` larger than the write really accepted advances the stream past
+/// the clear is [`Kawa::consume`], a safe function: handing it
+/// a `size` larger than the write really accepted advances the message past
 /// bytes that never reached the peer, which is a truncation BUG and not
 /// undefined behaviour.
 ///
@@ -522,7 +425,7 @@ pub fn confirm<T: AsBuffer>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kawa::{Buffer, Kind, SliceBuffer, Store};
+    use crate::{repr, Buffer, Kind, SliceBuffer, Store};
 
     /// Build a kawa whose `out` queue holds `blocks`, each a slice of the
     /// backing storage, so `gather` has something to describe.
@@ -535,15 +438,14 @@ mod tests {
         kawa.storage.space()[..payload.len()].copy_from_slice(payload);
         kawa.storage.fill(payload.len());
         // `Kawa::consume` falls back to `storage.head` for `leftmost_ref()`
-        // once `out` drains, and subtracts `storage.start` from it. In
-        // production `prepare()` advances `head` past everything it emitted;
-        // a fixture that leaves it at 0 underflows on the last consume. Model
-        // what production does rather than working around the symptom.
+        // once `out` drains, and subtracts `storage.start` from it.
+        // `Kawa::prepare` advances `head` past everything it emitted, and so
+        // does this fixture, or the last consume would underflow.
         kawa.storage.head = payload.len();
         let mut start = 0usize;
         for &end in splits {
             kawa.out
-                .push_back(kawa::OutBlock::Store(Store::Slice(kawa::repr::Slice {
+                .push_back(OutBlock::Store(Store::Slice(repr::Slice {
                     start: start as u32,
                     len: (end - start) as u32,
                 })));
@@ -551,7 +453,7 @@ mod tests {
         }
         if start < payload.len() {
             kawa.out
-                .push_back(kawa::OutBlock::Store(Store::Slice(kawa::repr::Slice {
+                .push_back(OutBlock::Store(Store::Slice(repr::Slice {
                     start: start as u32,
                     len: (payload.len() - start) as u32,
                 })));
@@ -630,13 +532,13 @@ mod tests {
         kawa.storage.space()[..payload.len()].copy_from_slice(payload);
         kawa.storage.fill(payload.len());
         kawa.out
-            .push_back(kawa::OutBlock::Store(Store::Slice(kawa::repr::Slice {
+            .push_back(OutBlock::Store(Store::Slice(repr::Slice {
                 start: 0,
                 len: 4,
             })));
-        kawa.out.push_back(kawa::OutBlock::Delimiter);
+        kawa.out.push_back(OutBlock::Delimiter);
         kawa.out
-            .push_back(kawa::OutBlock::Store(Store::Slice(kawa::repr::Slice {
+            .push_back(OutBlock::Store(Store::Slice(repr::Slice {
                 start: 4,
                 len: 4,
             })));
@@ -653,28 +555,17 @@ mod tests {
     /// `confirm` leaves the descriptor vector empty, so the next round's
     /// [`gather`] cannot append to stale references.
     ///
-    /// **This test does NOT pin the clear-before-consume ORDERING, and an
-    /// earlier version of it claimed to.** It observes `io_slices` only after
-    /// `confirm` has returned, and both orderings leave the vector empty
-    /// there, so it is structurally blind to the swap. Moving the clear after
-    /// the consume and deleting the internal `debug_assert!` leaves this test
-    /// green. It was "seen red" by the revert — but the assertion that fired
-    /// was the production `debug_assert!`, not this one, which is a way for
-    /// the red-then-green ritual to pass while proving nothing.
-    ///
-    /// The ordering's real guard is the `debug_assert!` inside [`confirm`],
-    /// which runs in every test, e2e and dev build and compiles out in
-    /// release. Note it is a POSITIONAL check — it asserts the vector is empty
-    /// where it stands, immediately before the consume — so it fires only if
-    /// the clear is moved past it, and says nothing if clear and assert are
-    /// moved together. TO SEE IT RED: in [`confirm`], move `io_slices.clear();`
-    /// below `kawa.consume(size);` and leave the assert where it is. Measured:
-    /// six tests fail, all with `IoSlice refs must be cleared before consume`.
-    /// Move the assert too and none do.
+    /// This test does NOT pin the clear-before-consume ORDERING: it observes
+    /// `io_slices` only after `confirm` has returned, and both orderings leave
+    /// the vector empty there. The ordering's guard is the `debug_assert!`
+    /// inside [`confirm`], a POSITIONAL check that compiles out in release: it
+    /// fires if the clear is moved past it, and says nothing if clear and
+    /// assert are moved together. TO SEE IT RED: in [`confirm`], move
+    /// `io_slices.clear();` below `kawa.consume(size);` and leave the assert
+    /// where it is.
     ///
     /// TO SEE *THIS* TEST RED: delete the `io_slices.clear();` line from
-    /// [`confirm`] entirely. It fails with
-    /// `confirm must leave no descriptor for the next round`.
+    /// [`confirm`] entirely, and its `debug_assert!`.
     #[test]
     fn confirm_leaves_no_descriptor_for_the_next_round() {
         let mut buf = vec![0u8; 256];
@@ -696,39 +587,22 @@ mod tests {
 
     // ── Property coverage: multi-round drives across delimiters and stalls ─
     //
-    // A sibling of `h2.rs`'s `write_pass_property` and `reassembly_property`
-    // and `h2_scheduler.rs`'s `fairness_property`, not a case inside any of
-    // them: those drive the HPACK encoder across a write pass, the
-    // CONTINUATION accumulator across a read pass, and the scheduler's cursor
-    // across many passes.
-    //
-    // Its justification is coverage, not a distinct oracle alone. The four
-    // deterministic cases above are all SINGLE-ROUND. This drives the
+    // The deterministic cases above are all SINGLE-ROUND. This drives the
     // gather/confirm pair round after round over an arbitrary block split,
-    // arbitrary interleaved `Delimiter`s, and an arbitrary cycle of shell
-    // accepts **including zero** — which is production's `WouldBlock` and the
-    // only way to reach the stalled pass this module's header discusses. An
-    // earlier version generated accepts of `1 + arbitrary % len`, so the
-    // stall was structurally ungenerable and the header described a path no
-    // test could enter.
+    // arbitrary interleaved `Delimiter`s, and an arbitrary cycle of accepted
+    // sizes **including zero**, which is a `WouldBlock`.
     //
-    // `drive` mirrors the write pass's round-again loop rather than
-    // approximating it: it stops on a zero accept against a non-zero offer,
-    // which is exactly what `update_readiness_after_write` reports, and what
-    // `ConnectionH2::poll_write_target` reads back as `H2WritePass::stalled`.
-    // An earlier version broke on `offered == 0` instead, which production
-    // never does — that reading would skip a leading `Delimiter` rather than
-    // consuming it.
+    // `drive` is the loop of a caller that writes until the socket stalls, as
+    // Sōzu's `ConnectionH2::poll_write_target` does
+    // (`crates/lib/src/protocol/mux/h2.rs`): it stops on a zero accept against
+    // a non-zero offer. Stopping on `offered == 0` instead would skip a
+    // leading `Delimiter` rather than consuming it.
     //
-    // The oracle is BYTES AT A FIXED ORDER and says nothing about liveness or
-    // turn-taking across streams. It must not: the pass order is the
-    // scheduler's, invariant 26 bounds fairness only within the leading
-    // bucket, and a stalled pass is not fair to the streams it did not reach.
-    // A property asserting every stream drains would assert something this
-    // repository does not guarantee.
+    // The oracle is BYTES AT A FIXED ORDER, and says nothing about the turns of
+    // several streams: this module sees one at a time.
     mod partial_write_property {
         use super::*;
-        use quickcheck::{Arbitrary, Gen, TestResult, quickcheck};
+        use quickcheck::{quickcheck, Arbitrary, Gen, TestResult};
 
         /// Hard bound on drive rounds. Every round either moves bytes or pops
         /// a `Delimiter`, so termination is provable; the bound is asserted
@@ -742,7 +616,7 @@ mod tests {
             block_splits: Vec<usize>,
             /// Block indices after which a `Delimiter` is inserted.
             delimiter_after: Vec<usize>,
-            /// Bytes the shell accepts per round, cycled. May contain 0.
+            /// Bytes accepted per round, cycled. May contain 0.
             chunk_sizes: Vec<usize>,
         }
 
@@ -786,22 +660,21 @@ mod tests {
             for (index, &end) in bounds.iter().enumerate() {
                 if end > start {
                     kawa.out
-                        .push_back(kawa::OutBlock::Store(Store::Slice(kawa::repr::Slice {
+                        .push_back(OutBlock::Store(Store::Slice(repr::Slice {
                             start: start as u32,
                             len: (end - start) as u32,
                         })));
                     start = end;
                 }
                 if plan.delimiter_after.contains(&index) {
-                    kawa.out.push_back(kawa::OutBlock::Delimiter);
+                    kawa.out.push_back(OutBlock::Delimiter);
                 }
             }
             kawa
         }
 
         /// Returns the bytes handed to the shell, and whether the queue
-        /// drained (false means the pass stalled, production's
-        /// `H2WritePass::stalled`).
+        /// drained (false means the write stalled).
         fn drive(plan: &WritePlan) -> (Vec<u8>, bool) {
             let mut buf = vec![0u8; plan.payload.len() * 4 + 64];
             let mut kawa = kawa_for(&mut buf, plan);
@@ -830,9 +703,9 @@ mod tests {
                     taken += take;
                 }
                 confirm(&mut kawa, &mut slices, accept);
-                // Production's stall: the shell accepted nothing while bytes
-                // were pending. A zero OFFER is not a stall — that is a
-                // leading `Delimiter`, which `consume(0)` pops.
+                // A stall: nothing was accepted while bytes were pending. A
+                // zero OFFER is not a stall — that is a leading `Delimiter`,
+                // which `consume(0)` pops.
                 if accept == 0 && offered > 0 {
                     return (written, false);
                 }
@@ -846,14 +719,9 @@ mod tests {
         // payload exactly when the queue drained.
         //
         // TO SEE THIS RED: in `gather`, change `for block in kawa.out.iter()`
-        // to `for block in kawa.out.iter().skip(1)`. Measured: five tests fail
-        // in total — this one, `gather_describes_every_queued_block_in_order`
-        // and `gather_stops_at_a_delimiter` here, plus
-        // `one_write_pass_prefixes_its_first_header_block_only_and_shares_one_encoder`
-        // and `qc_one_write_pass_prefixes_its_first_header_block_only` in
-        // `h2.rs`. I could not construct a mutation that reddens this property
-        // and nothing else; its value is the input space it covers, not
-        // exclusive detection, and that is stated here rather than implied.
+        // to `for block in kawa.out.iter().skip(1)`. The tests of `gather`
+        // above fail with it: its value is the input space it covers, not
+        // exclusive detection.
         quickcheck! {
             fn qc_partial_writes_preserve_the_byte_stream(plan: WritePlan) -> TestResult {
                 if plan.payload.is_empty() || plan.chunk_sizes.is_empty() {
@@ -877,7 +745,9 @@ mod tests {
         }
     }
 
-    /// `frame_tail` over the frames `h2_output`'s adoption relies on.
+    /// `frame_tail` over the frames Sōzu's `H2Output`
+    /// (`crates/lib/src/protocol/mux/h2_output.rs`) relies on to finish a cut
+    /// one.
     mod frame_tail_cases {
         use std::io::IoSlice;
 

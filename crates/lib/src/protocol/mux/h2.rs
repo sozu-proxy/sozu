@@ -13306,7 +13306,7 @@ pub(super) mod tests {
     /// the rest of the cut frame stays with its stream. Every test on this
     /// fixture then fails on the `an H2 stream queues whole frames only`
     /// debug assertion of `h2_transmit::queued_data_payload`
-    /// (`crates/lib/src/protocol/mux/h2_transmit.rs`, #1646): the stream's
+    /// (`crates/kawa/src/protocol/h2/transmit.rs`, #1646): the stream's
     /// `kawa.out` no longer tiles into whole frames. That is the
     /// first assertion to fire, so no test reaches `frame_tail`'s `a frame
     /// runs past the gathered bytes` or its own wire assertion. With debug

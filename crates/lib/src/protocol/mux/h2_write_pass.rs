@@ -49,6 +49,18 @@
 //! capacity is reused from one pass to the next and a warm pass allocates
 //! nothing for it.
 //!
+//! # A stalled pass is not fair to the streams it did not reach
+//!
+//! The pass order comes from `super::h2_scheduler::H2Scheduler::begin_pass`,
+//! which rotates the incremental streams of every urgency bucket, each from the
+//! leader `end_pass` committed for it (sozu-proxy/sozu#1456, LIFECYCLE
+//! invariant 26). A pass that runs to its end serves every ready stream, so a
+//! frozen order would only be unfair in position. A pass the socket cuts at one
+//! stream does not serve the next ones: presented in the same order again, they
+//! would send nothing pass after pass. That is why a leader is committed for
+//! every bucket, and why an argument about a completed pass does not cover a
+//! stalled one.
+//!
 //! The pass is a local threaded by `&mut`, never a field on `ConnectionH2`:
 //! every exit of `write_streams` ends it, and every phase transition falls
 //! through to [`H2WritePhase::End`] or to a `Done`, so it cannot outlive one

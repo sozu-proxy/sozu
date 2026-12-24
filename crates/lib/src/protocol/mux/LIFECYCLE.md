@@ -46,7 +46,7 @@ implementation depending on what the frontend negotiated.
 | `kawa::h2::header_block`      | `crates/kawa/src/protocol/h2/header_block.rs` | Owned accumulator for an in-progress HEADERS + CONTINUATION block |
 | `h2_output.rs`                | `crates/lib/src/protocol/mux/h2_output.rs` | The connection's ordered output queue: control frames and the adopted rest of a cut stream frame (invariant 28) |
 | `h2_stream_table.rs`          | `crates/lib/src/protocol/mux/h2_stream_table.rs` | Wire `StreamId` → `GlobalStreamId` map, RST dedupe, liveness and stall caches |
-| `h2_transmit.rs`              | `crates/lib/src/protocol/mux/h2_transmit.rs` | Vectored `gather`/`confirm` of one stream's pending output, behind the output queue (`gather_after`), and `frame_tail` |
+| `kawa::h2::transmit`          | `crates/kawa/src/protocol/h2/transmit.rs` | Vectored `gather`/`confirm` of one stream's pending output, behind the output queue (`gather_after`), and `frame_tail` |
 | `h2_write_pass.rs`            | `crates/lib/src/protocol/mux/h2_write_pass.rs` | Owned state and phase of one `write_streams` pass |
 | `kawa::h2::hpack`             | `crates/kawa/src/protocol/h2/hpack/mod.rs` | Sans-io RFC 7541 codec: decoder, encoder, dynamic table, `const` Huffman machine |
 | `hpack_state.rs`              | `crates/lib/src/protocol/mux/hpack_state.rs` | RFC 7541 codec pair and its reusable scratch buffers |
@@ -4129,7 +4129,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
       `remove_dead_stream` caller) drops whole unsent frames, never the
       second half of one the peer is already parsing. A violation surfaces
       first in `h2_transmit::queued_data_payload`'s debug assertion (`an H2
-      stream queues whole frames only`, `h2_transmit.rs`); `frame_tail_walk`,
+      stream queues whole frames only`, `crates/kawa/src/protocol/h2/transmit.rs`); `frame_tail_walk`,
       which `frame_tail` wraps, asserts `a frame runs past the gathered
       bytes` for a frame that outruns what was gathered. With debug
       assertions off, the wire assertions of the half-written-frame tests are
@@ -4184,7 +4184,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
       `a_field_block_cut_short_never_stalls_its_stream`,
       `test_converter_finalize_clears_remaining_buffer` (`converter.rs`), `a_dropped_block_substitutes_fields_until_the_table_is_reset`
       (`crates/kawa/src/protocol/h2/hpack/tests.rs`), `holds_header_frame_finds_a_block_behind_other_frames`
-      (`h2_transmit.rs`) and the `fuzz_hpack_roundtrip` target.
+      (`crates/kawa/src/protocol/h2/transmit.rs`) and the `fuzz_hpack_roundtrip` target.
     - **DATA prepared and dropped unsent gives its send credit back
       (sozu-proxy/sozu#1641).** `H2WritePhase::Prepare` debits the stream's
       and the connection's send windows (`H2FlowControl::consume_send_window`)
@@ -4217,7 +4217,8 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
       `a_refund_the_peer_pushed_past_the_window_ceiling_is_a_flow_control_error`
       (`h2.rs`),
       `a_refund_past_the_window_ceiling_is_an_overflow_and_changes_nothing`,
-      `queued_data_payload_counts_only_data_payload_octets` (`h2_transmit.rs`)
+      `queued_data_payload_counts_only_data_payload_octets`
+      (`crates/kawa/src/protocol/h2/transmit.rs`)
       and `refund_gives_back_consumed_credit_and_reports_a_reopened_window`
       (`h2_flow_control.rs`).
     - **Queued output goes out before any new stream frame.** It is flushed

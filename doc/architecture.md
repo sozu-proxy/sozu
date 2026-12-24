@@ -324,7 +324,9 @@ crates/kawa/src/protocol/h2/
 ├── parser.rs                H2 binary frame parser (nom), wire format constants
 ├── serializer.rs            H2 frame header and control-frame serializer: SETTINGS,
 │                            PING, GOAWAY, RST_STREAM, WINDOW_UPDATE
-└── settings.rs              The settings of one side and their defaults
+├── settings.rs              The settings of one side and their defaults
+└── transmit.rs              Vectored gather/confirm of one message's queued blocks,
+                             walk over the frames they hold
 ```
 
 The multiplexer that uses it is in `sozu-lib`:
@@ -348,7 +350,6 @@ crates/lib/src/protocol/mux/
 │                            whether it may interleave
 ├── h2_stream_table.rs       Wire StreamId → GlobalStreamId map, RST dedupe,
 │                            per-stream liveness and stall caches
-├── h2_transmit.rs           Vectored gather/confirm of one stream's pending output
 ├── h2_write_pass.rs         Owned state and phase of one write_streams pass
 ├── hpack_state.rs           Connection HPACK codec pair (RFC 7541) and its reusable
 │                            scratch buffers

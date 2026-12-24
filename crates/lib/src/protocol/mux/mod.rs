@@ -150,7 +150,6 @@ mod h2_flow_control;
 mod h2_output;
 mod h2_scheduler;
 mod h2_stream_table;
-pub mod h2_transmit;
 mod h2_write_pass;
 mod hpack_state;
 pub mod parser;
@@ -204,8 +203,8 @@ pub use crate::protocol::mux::{
     router::Router,
     stream::{Stream, StreamParts, StreamState},
 };
-pub use kawa::h2::hpack;
 pub(crate) use kawa::h2::serializer;
+pub use kawa::h2::{hpack, transmit as h2_transmit};
 
 // ── Tuning Constants ─────────────────────────────────────────────────────────
 

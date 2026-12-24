@@ -67,6 +67,12 @@
 ### Fixed
 
 - The main process reads all the answers of a worker that sends more than `max_command_buffer_size` bytes at once, after a large `sozu state load` for example. An answer cut in two by the end of the read buffer could stay in the socket until that worker sent something else, and the command that waited for it ended with its timeout.
+<!-- changelog-slot:kawa-h2-transmit -->
+
+### Added
+
+- `kawa::h2::transmit` lends the queued blocks of a message to a vectored write, then takes what the write accepted (`gather`, `gather_after`, `confirm`), and reads which HTTP/2 frames that queue still holds (`frame_tail`, `holds_header_frame`, `queued_data_payload`). The code was in `sozu-lib`, which re-exports it as `sozu_lib::protocol::mux::h2_transmit`. Nothing changes for the operators of Sōzu.
+
 <!-- changelog-slot:kawa-h2-wire-format -->
 
 ### Added

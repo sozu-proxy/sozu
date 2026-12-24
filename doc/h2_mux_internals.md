@@ -1757,7 +1757,7 @@ the flush landed, so no `SocketResult` reaches the decision. `flush_output_buffe
 consume a status, through `update_readiness_after_write`.
 
 
-### The gather/confirm pair (`h2_transmit.rs`)
+### The gather/confirm pair (`kawa::h2::transmit`)
 
 A stream's bytes do not reach the socket in one call. Each round is one
 `H2WriteTarget::Transmit` answered by the shell:
@@ -1809,7 +1809,8 @@ both sides.
 **Why the pair is exported asymmetrically.** `poll_read_target`,
 `handle_read`, `poll_write_target` and `handle_write` were widened so a driver
 outside this crate can eventually stand where `readable` and `write_streams`
-stand, and `h2_transmit` is `pub mod` so that driver can perform the write.
+stand, and `h2_transmit`, the name under which this crate re-exports
+`kawa::h2::transmit`, is `pub` so that driver can perform the write.
 `writable`'s own pair, `dispatch_writable_state` and
 `dispatch_writable_state_after_flush`, is deliberately NOT widened: both stay
 private and `H2WritableStateTarget` stays `pub(super)`, because the
@@ -1845,7 +1846,7 @@ stream. A machine keyed on `status != Continue` would end the pass there and
 truncate the response. That is why `handle_write` writes `pass.stalled` in one
 statement and `poll_write_target` never takes a `SocketResult` at all: adding
 one has to be a visible signature change. Note that a stalled pass is not fair
-to the streams it did not reach — see the module header and LIFECYCLE
+to the streams it did not reach — see the header of `h2_write_pass.rs` and LIFECYCLE
 invariant 26 for why the trailing urgency buckets are the ones that suffer.
 
 ### flush_output_to_socket()

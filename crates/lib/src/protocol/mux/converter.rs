@@ -1535,7 +1535,7 @@ mod tests {
     }
 
     /// Hand the socket the stream's queued output through the write path's
-    /// own pair, `gather` then `confirm` (`crates/lib/src/protocol/mux/h2_transmit.rs`),
+    /// own pair, `gather` then `confirm` (`crates/kawa/src/protocol/h2/transmit.rs`),
     /// with a socket that accepts at most `limit` bytes. Returns what it took.
     fn write_at_most(kawa: &mut Kawa<SliceBuffer<'_>>, limit: usize) -> Vec<u8> {
         let mut io_slices: Vec<std::io::IoSlice<'static>> = Vec::new();
