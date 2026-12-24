@@ -1,29 +1,20 @@
 ---
 name: Simulation sweep
 
-# Deterministic-simulation seed swarms (moonpool-sim engine, sozu-sim crate)
-# over all six simulated cores — UDP, TCP passthrough SNI-preread
-# (sozu-proxy/sozu#1279), H2, metrics lease, backend selection and the mutable
-# command state — plus extended fuzzing, in the spirit of FoundationDB's
-# nightly runs. Per-PR CI runs a modest sweep of five of them (the
-# `udp-simulation` job in ci.yml) + 300s/target fuzzing; this workflow widens all
-# of it.
+# A deep sweep of every deterministic simulation (moonpool, `sozu-sim` crate)
+# and extended fuzzing, in the spirit of FoundationDB's nightly runs. Per-PR CI
+# runs a modest sweep of the same harnesses (the `udp-simulation` job of
+# ci.yml) and 300 s per fuzz target.
 #
 # Per-PR CI always runs seeds 0..n, so a PR's verdict depends on its code
 # alone. This workflow explores instead: every run draws a fresh seed base
-# (`seed-base` job, printed in the run summary) and all six sweeps start there
+# (`seed-base` job, printed in the run summary) and every sweep starts there
 # (SOZU_SIM_SEED_BASE), so each night covers seeds no run has tried.
 #
-# Every `(commit, seed)` pair is reproducible, so a failing seed printed here
-# (`seeds_failing=[...]`) replays locally with its harness's own knob:
-#   RUSTFLAGS="--cfg tokio_unstable" SOZU_UDP_SIM_SEED=<seed> \
-#     cargo test -p sozu-sim --test udp_simulation -- --nocapture
-# or, for the TCP preread sim:
-#   RUSTFLAGS="--cfg tokio_unstable" SOZU_TCP_PREREAD_SIM_SEED=<seed> \
-#     cargo test -p sozu-sim --test tcp_preread_sim -- --nocapture
-# (SOZU_H2_SIM_SEED, SOZU_METRICS_LEASE_SIM_SEED, SOZU_BACKEND_SELECTION_SIM_SEED,
-# SOZU_MUTABLE_COMMANDS_SIM_SEED for the others). A whole campaign reruns with
-# SOZU_SIM_SEED_BASE=<the run's base>. See doc/testing.md and doc/udp_simulation.md.
+# Every `(commit, seed)` pair is reproducible. A failing sweep prints the
+# command that replays its seed, and on `main` the `report` job opens an issue
+# with it. A whole campaign reruns with SOZU_SIM_SEED_BASE=<the run's base>.
+# See doc/testing.md.
 
 on:
   schedule:
@@ -87,8 +78,8 @@ jobs:
       base: ${{ steps.pick.outputs.base }}
     steps:
       # The input goes through an env var (the safe pattern) and must be a
-      # plain number before it reaches $GITHUB_OUTPUT. Bounded under 2^60 so
-      # the shell arithmetic of the multi-campaign sweep below cannot wrap.
+      # plain number before it reaches $GITHUB_OUTPUT. Bounded under 2^60, far
+      # enough from the last u64 for any campaign.
       - name: Pick the seed base
         id: pick
         env:
@@ -108,25 +99,33 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ┌──────────────────────────────────────────────────────────────┐
-  # │ Deterministic-simulation seed swarm over the sans-io UDP core │
-  # │   via the moonpool-sim engine (sozu-sim crate). Debug build   │
-  # │   is REQUIRED: the TigerStyle `debug_assert!` invariants are  │
-  # │   compiled out in release. `--cfg tokio_unstable` is scoped    │
-  # │   here via RUSTFLAGS (moonpool's tokio RngSeed determinism) —  │
-  # │   NOT workspace-wide; the cfg-gated deps keep the per-PR       │
-  # │   `cargo test --workspace` flag-free.                          │
+  # │ One line of the matrix per harness of crates/testing/sim/     │
+  # │   tests; a test of that crate fails when one is missing.      │
+  # │   `seeds` is what runs in about 3 minutes on 4 cores, `knob`  │
+  # │   is the harness's own `Campaign::knob`. Debug build, or the  │
+  # │   `debug_assert!` of the simulated code would be compiled out.│
   # └──────────────────────────────────────────────────────────────┘
-  udp-simulation-sweep:
-    name: UDP simulation seed sweep (moonpool-sim)
+  simulation-sweeps:
+    name: ${{ matrix.harness }} seed sweep (moonpool-sim)
     needs: seed-base
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 45
-    # Inputs are exposed as env vars (the safe pattern); the test parses them
-    # and falls back to its built-in defaults on anything non-numeric.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {harness: udp_simulation, knob: UDP, seeds: "${{ github.event.inputs.seeds || '1024' }}", steps: "${{ github.event.inputs.steps || '3000' }}"}
+          - {harness: tcp_preread_sim, knob: TCP_PREREAD, seeds: "${{ github.event.inputs.tcp_preread_seeds || '4096' }}", steps: "${{ github.event.inputs.tcp_preread_steps || '256' }}"}
+          - {harness: h2_simulation, knob: H2, seeds: 8192, steps: 400}
+          - {harness: metrics_lease_sim, knob: METRICS_LEASE, seeds: 4096, steps: 1200}
+          - {harness: backend_selection_sim, knob: BACKEND_SELECTION, seeds: 8192, steps: 400}
+          - {harness: mutable_commands_simulation, knob: MUTABLE_COMMANDS, seeds: 1024, steps: 100}
+    # Every value goes through an env var, the safe pattern for the inputs.
     env:
-      RUSTFLAGS: '--cfg tokio_unstable'
-      SOZU_UDP_SIM_SEEDS: ${{ github.event.inputs.seeds || '1024' }}
-      SOZU_UDP_SIM_STEPS: ${{ github.event.inputs.steps || '3000' }}
+      HARNESS: ${{ matrix.harness }}
+      KNOB: ${{ matrix.knob }}
+      SEEDS: ${{ matrix.seeds }}
+      STEPS: ${{ matrix.steps }}
       SOZU_SIM_SEED_BASE: ${{ needs.seed-base.outputs.base }}
     steps:
       - name: Install system dependencies
@@ -146,132 +145,87 @@ jobs:
           prefix-key: sim-sweep-${{ runner.environment }}
           workspaces: . -> target/
 
-      # Debug profile on purpose: the simulator's power is the embedded
-      # `debug_assert!` invariant sweep inside the sans-io core, which a
-      # release build would strip. A failing seed is printed by the test.
-      - name: UDP simulation sweep (debug, asserts live)
-        run: cargo test -p sozu-sim --locked --test udp_simulation -- --nocapture
+      - name: Build
+        run: cargo test -p sozu-sim --locked --test "$HARNESS" --no-run
 
-  # ┌──────────────────────────────────────────────────────────────┐
-  # │ Deterministic-simulation seed swarm over the TCP passthrough  │
-  # │   SNI-preread core (sozu-proxy/sozu#1279) via moonpool-sim     │
-  # │   (sozu-sim crate). Debug build is REQUIRED for the same       │
-  # │   reason as the UDP sweep above. Unlike the UDP core,          │
-  # │   `SniPrereadCore` has no per-seed tokio runtime overhead      │
-  # │   (it's a small, near-stateless per-connection state machine), │
-  # │   so this swarm can go wider for the same wall-clock budget.  │
-  # └──────────────────────────────────────────────────────────────┘
-  tcp-preread-simulation-sweep:
-    name: TCP preread simulation seed sweep (moonpool-sim)
-    needs: seed-base
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
-    timeout-minutes: 45
-    # Inputs are exposed as env vars (the safe pattern); the test parses them
-    # and falls back to its built-in defaults on anything non-numeric.
-    env:
-      RUSTFLAGS: '--cfg tokio_unstable'
-      SOZU_TCP_PREREAD_SIM_SEEDS: ${{ github.event.inputs.tcp_preread_seeds || '4096' }}
-      SOZU_TCP_PREREAD_SIM_STEPS: ${{ github.event.inputs.tcp_preread_steps || '256' }}
-      SOZU_SIM_SEED_BASE: ${{ needs.seed-base.outputs.base }}
-    steps:
-      - name: Install system dependencies
-        if: runner.environment == 'github-hosted'
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-
-      - name: Checkout sources
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
-      - name: Install rust 1.98.0
-        uses: dtolnay/rust-toolchain@1.98.0
-
-      - name: Cache cargo target
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        with:
-          cache-all-crates: true
-          prefix-key: sim-sweep-tcp-preread-${{ runner.environment }}
-          workspaces: . -> target/
-
-      # Debug profile on purpose: same rationale as the UDP sweep above.
-      - name: TCP preread simulation sweep (debug, asserts live)
-        run: cargo test -p sozu-sim --locked --test tcp_preread_sim -- --nocapture
-
-  # ┌──────────────────────────────────────────────────────────────┐
-  # │ The four other simulated cores: H2, metrics lease, backend    │
-  # │   selection and mutable commands. Debug build for the same    │
-  # │   reason as above. Sizes run in about 3 minutes each on the   │
-  # │   4-core cloud container (H2 8192 seeds: 160 s); the per-PR    │
-  # │   job runs 256 / none / 64 / 16 seeds of them. The mutable-   │
-  # │   command harness caps a campaign at 16 seeds, so it runs 64  │
-  # │   consecutive campaigns. Sōzu's own log lines (the H2 sweep   │
-  # │   writes ~20 MB per 512 seeds) are dropped from the job log.  │
-  # └──────────────────────────────────────────────────────────────┘
-  simulation-sweeps:
-    name: ${{ matrix.name }} simulation seed sweep (moonpool-sim)
-    needs: seed-base
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: H2 core
-            test: h2_simulation
-            filter: h2_simulation_seed_sweep
-            seeds_var: SOZU_H2_SIM_SEEDS
-            seeds: 8192
-            campaigns: 1
-          - name: Metrics lease
-            test: metrics_lease_sim
-            filter: metrics_lease_simulation_seed_sweep
-            seeds_var: SOZU_METRICS_LEASE_SIM_SEEDS
-            seeds: 4096
-            campaigns: 1
-          - name: Backend selection
-            test: backend_selection_sim
-            filter: backend_selection_simulation_seed_sweep
-            seeds_var: SOZU_BACKEND_SELECTION_SIM_SEEDS
-            seeds: 8192
-            campaigns: 1
-          - name: Mutable command
-            test: mutable_commands_simulation
-            filter: mutable_commands_simulation_seed_sweep
-            seeds_var: SOZU_MUTABLE_COMMANDS_SIM_SEEDS
-            seeds: 16
-            campaigns: 64
-    env:
-      RUSTFLAGS: '--cfg tokio_unstable'
-    steps:
-      - name: Install system dependencies
-        if: runner.environment == 'github-hosted'
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-
-      - name: Checkout sources
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
-      - name: Install rust 1.98.0
-        uses: dtolnay/rust-toolchain@1.98.0
-
-      - name: Cache cargo target
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        with:
-          cache-all-crates: true
-          prefix-key: sim-sweep-${{ matrix.test }}-${{ runner.environment }}
-          workspaces: . -> target/
-
-      - name: ${{ matrix.name }} simulation sweep (debug, asserts live)
-        env:
-          BASE: ${{ needs.seed-base.outputs.base }}
-          TEST: ${{ matrix.test }}
-          FILTER: ${{ matrix.filter }}
-          SEEDS_VAR: ${{ matrix.seeds_var }}
-          SEEDS: ${{ matrix.seeds }}
-          CAMPAIGNS: ${{ matrix.campaigns }}
+      # The lines dropped are those Sōzu logs: 300 MB of them for the H2 core.
+      - name: Sweep (debug, asserts live)
+        id: sweep
         run: |
           set -o pipefail
-          for (( i = 0; i < CAMPAIGNS; i++ )); do
-            env SOZU_SIM_SEED_BASE=$(( BASE + i * SEEDS )) "$SEEDS_VAR=$SEEDS" \
-              cargo test -p sozu-sim --locked --test "$TEST" "$FILTER" -- --exact --nocapture \
-              | grep -a -v -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z '
+          env "SOZU_${KNOB}_SIM_SEEDS=$SEEDS" "SOZU_${KNOB}_SIM_STEPS=$STEPS" \
+            cargo test -p sozu-sim --locked --test "$HARNESS" seed_sweep -- --nocapture 2>&1 \
+            | grep -a -v -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z ' \
+            | tee sweep.log
+
+      # From the first panic, which is the one of the simulated code, to the
+      # command that replays its seed; or the end of the log when nothing
+      # panicked.
+      - name: Keep the failure for the report
+        if: failure() && steps.sweep.outcome == 'failure'
+        run: |
+          mkdir failure
+          sed -n '/ panicked at /,$p' sweep.log >panic.log
+          if [ ! -s panic.log ]; then tail -n 40 sweep.log >panic.log; fi
+          head -n 40 panic.log | cut -c 1-1000 >"failure/$HARNESS.log"
+
+      - name: Upload the failure
+        if: failure() && steps.sweep.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: sweep-failure-${{ matrix.harness }}
+          path: failure
+          retention-days: 14
+
+  # ┌──────────────────────────────────────────────────────────────┐
+  # │ One open issue per failing harness: the first night opens it, │
+  # │   the next ones comment on it. Only for `main`: a failure on  │
+  # │   a branch belongs to whoever dispatched the sweep there.     │
+  # └──────────────────────────────────────────────────────────────┘
+  report:
+    name: Report the failing harnesses
+    needs: simulation-sweeps
+    if: failure() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Download the failures
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          pattern: sweep-failure-*
+          path: failures
+          merge-multiple: true
+
+      - name: Open or update an issue for each
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          shopt -s nullglob
+          for failure in failures/*.log; do
+            harness=$(basename "$failure" .log)
+            title="Simulation: the nightly sweep of $harness fails"
+            {
+              echo "The sweep of \`crates/testing/sim/tests/$harness.rs\` failed on $GITHUB_SHA ([run]($RUN_URL)):"
+              echo
+              echo '```'
+              cat "$failure"
+              echo '```'
+              echo
+              echo "When a seed failed, the command above replays it on that commit. The pull request"
+              echo "that fixes the bug adds a regression test, and the seed to"
+              echo "\`crates/testing/sim/seeds/known-failing.toml\`."
+            } >body.md
+            number=$(gh issue list --state open --limit 1000 --json number,title |
+              jq --arg title "$title" '[.[] | select(.title == $title)][0].number // empty')
+            if [ -n "$number" ]; then
+              gh issue comment "$number" --body-file body.md
+            else
+              gh issue create --title "$title" --body-file body.md
+            fi
           done
 
   # ┌──────────────────────────────────────────────────────────────┐

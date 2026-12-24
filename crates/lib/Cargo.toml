@@ -64,6 +64,8 @@ sozu-command-lib = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
+# Tokenizes the sources of this crate in `tests/sans_io.rs`.
+proc-macro2 = { workspace = true }
 quickcheck = { workspace = true }
 rand = { workspace = true }
 serial_test = { workspace = true }

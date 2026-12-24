@@ -1,9 +1,3 @@
-// Gated on `--cfg tokio_unstable`: moonpool-sim seeds tokio's runtime RNG via the
-// unstable `RngSeed` API. Without the flag this whole test crate compiles to an
-// empty (0-test) binary and pulls no moonpool/tokio deps (see Cargo.toml), so a
-// plain `cargo test --workspace` stays free of tokio_unstable. Run the real sweep
-// with `RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim`.
-#![cfg(tokio_unstable)]
 //! Deterministic simulation of the sans-io UDP core (`sozu_lib::protocol::udp`)
 //! driven by the [moonpool-sim] engine.
 //!
@@ -15,7 +9,7 @@
 //! drive [`UdpManager`] hard across many seeds.
 //!
 //! `crates/lib/` stays async-free — this crate is the only async home for the UDP
-//! simulation (moonpool/tokio are dev-dependencies, gated on `tokio_unstable`).
+//! simulation, and nothing links it.
 //!
 //! # Why a `std::time::Instant` base
 //!
@@ -76,14 +70,24 @@ use std::{
 
 use async_trait::async_trait;
 use moonpool_sim::{
-    RandomProvider, SimContext, SimulationBuilder, SimulationReport, SimulationResult,
-    TimeProvider, Workload, buggify_with_prob, current_sim_seed,
+    RandomProvider, SimContext, SimulationResult, TimeProvider, Workload, buggify_with_prob,
+    current_sim_seed,
 };
 use sozu_lib::protocol::udp::{
     BackendSource, CloseReason, ClusterConfig, ConfigEvent, FlowId, ManagerInput, MetricEvent,
     Output, UdpManager,
 };
-use sozu_sim::{SEED_BASE_ENV, align_seed_base, campaign_seeds};
+use sozu_sim::{
+    Campaign, Grammar, align_seed_base, campaign_seeds, inclusive_seed, parse_u64, run_seeds,
+};
+
+/// `SOZU_UDP_SIM_SEED`, `SOZU_UDP_SIM_SEEDS` and `SOZU_UDP_SIM_STEPS`.
+const CAMPAIGN: Campaign = Campaign {
+    harness: env!("CARGO_CRATE_NAME"),
+    knob: "UDP",
+    seeds: 256,
+    steps: 3_000,
+};
 
 // --------------------------------------------------------------------------
 // Source pool: a small, bounded set of client tuples so flow keys collide and
@@ -498,138 +502,24 @@ enum Action {
 /// `SetMaxFlows` are SUPPRESSORS — each evicts flows, resets the manager, or
 /// sheds future admissions, repairing or preventing the very full-table state
 /// a capacity bug needs. The rest are OPTIONAL grammar features.
-const ACTION_TABLE: [(Action, u32); 10] = [
-    (Action::ClientDatagram, 34),
-    (Action::ChangeBackendSet, 16),
-    (Action::BackendDatagram, 14),
-    (Action::AdvanceClock, 14),
-    (Action::ReconfigCluster, 6),
-    (Action::SetMaxFlows, 5),
-    (Action::AbortFlow, 4),
-    (Action::SetMaxRx, 3),
-    (Action::Drain, 2),
-    (Action::CloseAll, 2),
-];
-
-/// Per-seed swarm configuration: which grammar features this seed may draw.
-/// `enabled[i]` mirrors `ACTION_TABLE[i]`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SwarmConfig {
-    enabled: [bool; 10],
+impl Grammar<10> for Action {
+    const SIM: &'static str = "udp";
+    const MANDATORY: usize = 1;
+    const TABLE: [(Self, u32); 10] = [
+        (Action::ClientDatagram, 34),
+        (Action::ChangeBackendSet, 16),
+        (Action::BackendDatagram, 14),
+        (Action::AdvanceClock, 14),
+        (Action::ReconfigCluster, 6),
+        (Action::SetMaxFlows, 5),
+        (Action::AbortFlow, 4),
+        (Action::SetMaxRx, 3),
+        (Action::Drain, 2),
+        (Action::CloseAll, 2),
+    ];
 }
 
-/// `SOZU_SIM_SWARM=0` disables per-seed swarm draws (every seed then runs the
-/// historical all-features configuration with zero extra RNG consumption);
-/// unset or any other value leaves swarm on.
-fn swarm_enabled() -> bool {
-    !matches!(std::env::var("SOZU_SIM_SWARM"), Ok(v) if v.trim() == "0")
-}
-
-fn inclusive_seed(seed: u64) -> bool {
-    seed.is_multiple_of(4)
-}
-
-impl SwarmConfig {
-    /// The inclusive all-features configuration (`C_D` in the paper).
-    fn full() -> Self {
-        SwarmConfig {
-            enabled: [true; 10],
-        }
-    }
-
-    /// Draw this seed's configuration from the seeded RNG. Seeds divisible by
-    /// four keep the inclusive configuration; the rest coin-toss each
-    /// OPTIONAL/SUPPRESSOR feature at 50%, always retain the MANDATORY
-    /// `ClientDatagram`, and repair all-off/all-on draws to proper subsets.
-    fn draw(ctx: &SimContext, seed: u64) -> Self {
-        if inclusive_seed(seed) {
-            return SwarmConfig::full();
-        }
-        let mut enabled = [false; 10];
-        enabled[0] = true; // ClientDatagram is MANDATORY.
-        for slot in enabled.iter_mut().skip(1) {
-            *slot = ctx.random().random_bool(0.5);
-        }
-        if !enabled.iter().skip(1).any(|e| *e) {
-            enabled[1] = true;
-        } else if enabled.iter().all(|e| *e) {
-            enabled[9] = false;
-        }
-        let cfg = SwarmConfig { enabled };
-        debug_assert!(cfg.enabled[0], "the MANDATORY feature must stay enabled");
-        debug_assert!(
-            cfg.total_weight() > ACTION_TABLE[0].1,
-            "a drawn subset keeps at least one optional feature"
-        );
-        debug_assert!(
-            !cfg.enabled.iter().all(|e| *e),
-            "a non-reserved seed must use a proper subset"
-        );
-        cfg
-    }
-
-    fn is_enabled(&self, action: Action) -> bool {
-        ACTION_TABLE
-            .iter()
-            .zip(&self.enabled)
-            .find(|((a, _), _)| *a == action)
-            .is_some_and(|(_, e)| *e)
-    }
-
-    /// Renormalized total weight over the enabled features.
-    fn total_weight(&self) -> u32 {
-        ACTION_TABLE
-            .iter()
-            .zip(&self.enabled)
-            .filter(|(_, e)| **e)
-            .map(|((_, w), _)| *w)
-            .sum()
-    }
-
-    /// The canonical one-line configuration record, printed before the
-    /// workload runs. Byte-identical across replays of the same seed — a
-    /// failing seed whose configuration is not printed is not reproducible.
-    fn log_line(&self, seed: u64, swarm: bool) -> String {
-        let mode = if !swarm {
-            "off"
-        } else if self.enabled.iter().all(|e| *e) {
-            "full"
-        } else {
-            "subset"
-        };
-        let features: Vec<String> = ACTION_TABLE
-            .iter()
-            .zip(&self.enabled)
-            .filter(|(_, e)| **e)
-            .map(|((a, w), _)| format!("{a:?}:{w}"))
-            .collect();
-        format!(
-            "swarm-config sim=udp seed={seed:#x} mode={mode} features=[{}] total_weight={}",
-            features.join(","),
-            self.total_weight(),
-        )
-    }
-}
-
-/// Draw a weighted-random action among the configuration's enabled features:
-/// exactly ONE `random_range` draw over the renormalized total, then a
-/// cumulative walk in `ACTION_TABLE` order. With every feature enabled this
-/// consumes the same single draw and maps rolls to actions exactly as the
-/// historical `0..100` `match` did.
-fn pick_action(ctx: &SimContext, cfg: &SwarmConfig) -> Action {
-    let roll = ctx.random().random_range(0..cfg.total_weight());
-    let mut remaining = roll;
-    for ((action, weight), enabled) in ACTION_TABLE.iter().zip(&cfg.enabled) {
-        if !enabled {
-            continue;
-        }
-        if remaining < *weight {
-            return *action;
-        }
-        remaining -= weight;
-    }
-    unreachable!("roll {roll} below the renormalized total always lands on an enabled action")
-}
+type SwarmConfig = sozu_sim::SwarmConfig<Action, 10>;
 
 /// A randomized cluster config (non-empty cluster name unless `allow_empty`).
 fn random_cluster(ctx: &SimContext, allow_empty: bool) -> ClusterConfig {
@@ -767,7 +657,7 @@ impl Workload for UdpSimWorkload {
         model.check(&mut mgr, 0, "init");
 
         for step in 1..=self.steps {
-            let action = pick_action(ctx, &swarm_cfg);
+            let action = swarm_cfg.pick(ctx);
             if self.verbose && step % 500 == 0 {
                 eprintln!(
                     "seed={seed:#x} step={step} action={action:?} flows={} created={} evicted={}",
@@ -1040,33 +930,6 @@ impl Workload for UdpSimWorkload {
     }
 }
 
-// --------------------------------------------------------------------------
-// Env-knob parsing (decimal or 0x-hex) + run-time budget.
-// --------------------------------------------------------------------------
-
-fn parse_u64(s: &str) -> Option<u64> {
-    let t = s.trim();
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16).ok()
-    } else {
-        t.parse::<u64>().ok()
-    }
-}
-
-fn env_u64(key: &str) -> Option<u64> {
-    std::env::var(key).ok().and_then(|s| parse_u64(&s))
-}
-
-fn env_usize(key: &str) -> Option<usize> {
-    env_u64(key).map(|v| v as usize)
-}
-
-/// First seed of a sweep: `SOZU_SIM_SEED_BASE`, rounded down to a multiple
-/// of four by [`align_seed_base`]; `0` when unset.
-fn seed_base() -> u64 {
-    env_u64(SEED_BASE_ENV).map_or(0, align_seed_base)
-}
-
 /// moonpool aborts a seed whose simulated time exceeds its run-time budget
 /// (default 1 hour). This workload advances logical time by up to ~90s per step
 /// (a drain or big clock jump plus a buggify giant jump), so a deep sweep
@@ -1075,25 +938,6 @@ fn seed_base() -> u64 {
 /// for a stall. This is logical time only — moonpool runs it in milliseconds.
 fn run_budget(steps: usize) -> Duration {
     Duration::from_secs((steps as u64).saturating_mul(150).saturating_add(3_600))
-}
-
-/// Panic with the full per-iteration error detail when any run failed.
-fn assert_no_failures(report: &SimulationReport) {
-    if report.failed_runs != 0 {
-        let errs: Vec<String> = report
-            .individual_metrics
-            .iter()
-            .filter_map(|r| r.as_ref().err().map(|e| format!("{e:?}")))
-            .collect();
-        panic!(
-            "failed_runs={} seeds_failing={:?}\nassertion_violations={:?}\ncoverage_violations={:?}\nerrors:\n{}",
-            report.failed_runs,
-            report.seeds_failing,
-            report.assertion_violations,
-            report.coverage_violations,
-            errs.join("\n---\n"),
-        );
-    }
 }
 
 // --------------------------------------------------------------------------
@@ -1105,52 +949,13 @@ fn assert_no_failures(report: &SimulationReport) {
 /// moonpool also lists it in `report.seeds_failing`.
 #[test]
 fn udp_simulation_seed_sweep() {
-    let steps = env_usize("SOZU_UDP_SIM_STEPS").unwrap_or(3_000);
-    let swarm = swarm_enabled();
-
-    // Single-seed replay mode.
-    if let Some(seed) = env_u64("SOZU_UDP_SIM_SEED") {
-        eprintln!("== UDP sim single-seed replay: seed={seed:#x} steps={steps} swarm={swarm} ==");
-        let report = SimulationBuilder::new()
-            .workload(UdpSimWorkload {
-                steps,
-                verbose: true,
-                sink: None,
-                swarm,
-                config_sink: None,
-            })
-            .set_debug_seeds(vec![seed])
-            // Without an explicit iteration count, `SimulationBuilder`
-            // defaults to `UntilCoverageStable` (up to 1000 iterations) and
-            // would keep drawing FRESH random seeds after this one — fixing
-            // it to 1 is what actually makes this "replay that ONE seed",
-            // matching the documented `SOZU_UDP_SIM_SEED` contract (the
-            // TCP preread sim's replay path carries the same fix).
-            .set_iterations(1)
-            .run_time_budget(run_budget(steps))
-            .run()
-            .expect("moonpool refused the simulation configuration");
-        assert_no_failures(&report);
-        return;
-    }
-
-    let seeds = env_usize("SOZU_UDP_SIM_SEEDS").unwrap_or(256);
-    let base = seed_base();
-    eprintln!("== UDP sim sweep: {seeds} seeds from {base:#x} ==");
-    let report = SimulationBuilder::new()
-        .workload(UdpSimWorkload {
-            steps,
-            verbose: false,
-            sink: None,
-            swarm,
-            config_sink: None,
-        })
-        .set_debug_seeds(campaign_seeds(base, seeds))
-        .set_iterations(seeds)
-        .run_time_budget(run_budget(steps))
-        .run()
-        .expect("moonpool refused the simulation configuration");
-    assert_no_failures(&report);
+    CAMPAIGN.sweep(run_budget, |run| UdpSimWorkload {
+        steps: run.steps,
+        verbose: run.verbose,
+        sink: None,
+        swarm: run.swarm,
+        config_sink: None,
+    });
 }
 
 /// Fast smoke test pinning one representative seed. Swarm is off so the
@@ -1160,21 +965,17 @@ fn udp_simulation_seed_sweep() {
 #[test]
 fn udp_simulation_replays_known_seed() {
     let steps = 4_000;
-    let report = SimulationBuilder::new()
-        .workload(UdpSimWorkload {
+    run_seeds(
+        vec![0x5E_ED_C0_DE],
+        run_budget(steps),
+        UdpSimWorkload {
             steps,
             verbose: false,
             sink: None,
             swarm: false,
             config_sink: None,
-        })
-        .set_debug_seeds(vec![0x5E_ED_C0_DE])
-        // Pin the run to exactly this seed (see the replay-path comment).
-        .set_iterations(1)
-        .run_time_budget(run_budget(steps))
-        .run()
-        .expect("moonpool refused the simulation configuration");
-    assert_no_failures(&report);
+        },
+    );
 }
 
 /// Determinism guard: the same seed yields an identical observable trace.
@@ -1185,8 +986,10 @@ fn udp_simulation_is_deterministic() {
     fn fingerprint(seed: u64) -> Fingerprint {
         let steps = 1_500;
         let sink: FingerprintSink = Arc::new(Mutex::new(Vec::new()));
-        let report = SimulationBuilder::new()
-            .workload(UdpSimWorkload {
+        run_seeds(
+            vec![seed],
+            run_budget(steps),
+            UdpSimWorkload {
                 steps,
                 verbose: false,
                 sink: Some(sink.clone()),
@@ -1194,14 +997,8 @@ fn udp_simulation_is_deterministic() {
                 // draw itself (a nondeterministic draw would fork the trace).
                 swarm: true,
                 config_sink: None,
-            })
-            .set_debug_seeds(vec![seed])
-            // Pin the run to exactly this seed (see the replay-path comment).
-            .set_iterations(1)
-            .run_time_budget(run_budget(steps))
-            .run()
-            .expect("moonpool refused the simulation configuration");
-        assert_no_failures(&report);
+            },
+        );
         let v = sink.lock().unwrap();
         *v.first().expect("workload recorded a fingerprint")
     }
@@ -1236,20 +1033,17 @@ fn udp_simulation_reaches_both_sides_of_a_full_table() {
     let steps = 1_500;
     let seeds = 32;
     let sink: FingerprintSink = Arc::new(Mutex::new(Vec::new()));
-    let report = SimulationBuilder::new()
-        .workload(UdpSimWorkload {
+    run_seeds(
+        campaign_seeds(0, seeds),
+        run_budget(steps),
+        UdpSimWorkload {
             steps,
             verbose: false,
             sink: Some(sink.clone()),
             swarm: true,
             config_sink: None,
-        })
-        .set_debug_seeds(campaign_seeds(0, seeds))
-        .set_iterations(seeds)
-        .run_time_budget(run_budget(steps))
-        .run()
-        .expect("moonpool refused the simulation configuration");
-    assert_no_failures(&report);
+        },
+    );
 
     let runs = sink.lock().unwrap();
     assert_eq!(runs.len(), seeds, "every seed records its fingerprint");
@@ -1284,20 +1078,17 @@ fn udp_swarm_config_is_stable_across_draws() {
     fn draw(seed: u64) -> SwarmConfig {
         let steps = 8;
         let sink: ConfigSink = Arc::new(Mutex::new(Vec::new()));
-        let report = SimulationBuilder::new()
-            .workload(UdpSimWorkload {
+        run_seeds(
+            vec![seed],
+            run_budget(steps),
+            UdpSimWorkload {
                 steps,
                 verbose: false,
                 sink: None,
                 swarm: true,
                 config_sink: Some(sink.clone()),
-            })
-            .set_debug_seeds(vec![seed])
-            .set_iterations(1)
-            .run_time_budget(run_budget(steps))
-            .run()
-            .expect("moonpool refused the simulation configuration");
-        assert_no_failures(&report);
+            },
+        );
         let v = sink.lock().unwrap();
         *v.first().expect("workload recorded a swarm config")
     }

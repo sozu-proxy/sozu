@@ -1,9 +1,3 @@
-// Gated on `--cfg tokio_unstable`: moonpool-sim seeds tokio's runtime RNG via the
-// unstable `RngSeed` API. Without the flag this whole test crate compiles to an
-// empty (0-test) binary and pulls no moonpool/tokio deps (see Cargo.toml), so a
-// plain `cargo test --workspace` stays free of tokio_unstable. Run the real sweep
-// with `RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim --test metrics_lease_sim`.
-#![cfg(tokio_unstable)]
 //! Deterministic simulation of the metrics cardinality-lease core
 //! (`sozu_lib::metrics::Aggregator`'s `lease_apply` / `lease_clear` /
 //! `lease_tick` machinery, plus the `remove_cluster` / `add_cluster` /
@@ -61,10 +55,10 @@
 //!    sleep (`LEASE_TTL_MAX + 60s`) swamps any bounded real-clock-anchored
 //!    expiry regardless of correctness, so it would very likely hold by
 //!    construction even if it were reached.
-//! 2. **A pinned seed that does not actually replay.** Every
-//!    `set_debug_seeds` call in this file is paired with `set_iterations(1)`
-//!    — without it `SimulationBuilder`'s default `UntilCoverageStable` keeps
-//!    drawing FRESH seeds after the requested one.
+//! 2. **A pinned seed that does not actually replay.** Seeds only run through
+//!    [`Campaign`] and [`run_seeds`], which fix the iteration count — without
+//!    it `SimulationBuilder`'s default `UntilCoverageStable` keeps drawing
+//!    FRESH seeds after the requested one.
 //! 3. **A simulator that never inspects its own output.** [`Model::check`]
 //!    does not stop at internal counters: it calls `Aggregator::query` (the
 //!    same surface a real `sozu top`/CLI client uses) and asserts, from the
@@ -155,8 +149,8 @@ use std::{
 
 use async_trait::async_trait;
 use moonpool_sim::{
-    RandomProvider, SimContext, SimulationBuilder, SimulationReport, SimulationResult,
-    TimeProvider, Workload, buggify_with_prob, current_sim_seed,
+    RandomProvider, SimContext, SimulationResult, TimeProvider, Workload, buggify_with_prob,
+    current_sim_seed,
 };
 use sozu_command_lib::{
     config::MetricDetailLevel,
@@ -166,7 +160,18 @@ use sozu_lib::metrics::{
     Aggregator, LEASE_CLIENT_ID_MAX_BYTES, LEASE_TABLE_CAP, LEASE_TTL_MAX, LeaseApplyOutcome,
     LeaseClearOutcome, MetricValue, PeerBinding, Subscriber,
 };
-use sozu_sim::{SEED_BASE_ENV, align_seed_base, campaign_seeds};
+use sozu_sim::{
+    Campaign, Grammar, align_seed_base, campaign_seeds, inclusive_seed, parse_u64, run_seeds,
+};
+
+/// `SOZU_METRICS_LEASE_SIM_SEED`, `SOZU_METRICS_LEASE_SIM_SEEDS` and
+/// `SOZU_METRICS_LEASE_SIM_STEPS`.
+const CAMPAIGN: Campaign = Campaign {
+    harness: env!("CARGO_CRATE_NAME"),
+    knob: "METRICS_LEASE",
+    seeds: 256,
+    steps: 1_200,
+};
 
 /// Synthetic metric name this harness emits: purely a simulation probe, not
 /// a real sōzu metric (mirrors the arbitrary string literals
@@ -681,128 +686,26 @@ enum Action {
 /// `RemoveCluster`, `EmitClusterMetric`) are MANDATORY; indices 3-5
 /// (`LeaseClear`, `LeaseTick`, `AddCluster`) are SUPPRESSORS; the rest are
 /// OPTIONAL.
-const ACTION_TABLE: [(Action, u32); 12] = [
-    (Action::LeaseApply, 24),
-    (Action::RemoveCluster, 10),
-    (Action::EmitClusterMetric, 16),
-    (Action::LeaseClear, 10),
-    (Action::LeaseTick, 10),
-    (Action::AddCluster, 6),
-    (Action::EmitBackendMetric, 8),
-    (Action::RemoveBackend, 4),
-    (Action::SetDetail, 4),
-    (Action::TableCapacityStress, 3),
-    (Action::BoundaryExpiry, 3),
-    (Action::RenewalAuthGate, 2),
-];
-
-const MANDATORY_COUNT: usize = 3;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SwarmConfig {
-    enabled: [bool; 12],
+impl Grammar<12> for Action {
+    const SIM: &'static str = "metrics_lease";
+    const MANDATORY: usize = 3;
+    const TABLE: [(Self, u32); 12] = [
+        (Action::LeaseApply, 24),
+        (Action::RemoveCluster, 10),
+        (Action::EmitClusterMetric, 16),
+        (Action::LeaseClear, 10),
+        (Action::LeaseTick, 10),
+        (Action::AddCluster, 6),
+        (Action::EmitBackendMetric, 8),
+        (Action::RemoveBackend, 4),
+        (Action::SetDetail, 4),
+        (Action::TableCapacityStress, 3),
+        (Action::BoundaryExpiry, 3),
+        (Action::RenewalAuthGate, 2),
+    ];
 }
 
-fn swarm_enabled() -> bool {
-    !matches!(std::env::var("SOZU_SIM_SWARM"), Ok(v) if v.trim() == "0")
-}
-
-fn inclusive_seed(seed: u64) -> bool {
-    seed.is_multiple_of(4)
-}
-
-impl SwarmConfig {
-    fn full() -> Self {
-        SwarmConfig {
-            enabled: [true; 12],
-        }
-    }
-
-    fn draw(ctx: &SimContext, seed: u64) -> Self {
-        if inclusive_seed(seed) {
-            return SwarmConfig::full();
-        }
-        let mut enabled = [false; 12];
-        for slot in enabled.iter_mut().take(MANDATORY_COUNT) {
-            *slot = true;
-        }
-        for slot in enabled.iter_mut().skip(MANDATORY_COUNT) {
-            *slot = ctx.random().random_bool(0.5);
-        }
-        if !enabled.iter().skip(MANDATORY_COUNT).any(|e| *e) {
-            enabled[MANDATORY_COUNT] = true;
-        } else if enabled.iter().all(|e| *e) {
-            enabled[11] = false;
-        }
-        let cfg = SwarmConfig { enabled };
-        debug_assert!(
-            enabled.iter().take(MANDATORY_COUNT).all(|e| *e),
-            "MANDATORY features must stay enabled"
-        );
-        debug_assert!(
-            cfg.total_weight() > ACTION_TABLE[0].1 + ACTION_TABLE[1].1 + ACTION_TABLE[2].1,
-            "a drawn subset keeps at least one non-mandatory feature"
-        );
-        debug_assert!(
-            !cfg.enabled.iter().all(|e| *e),
-            "a non-reserved seed must use a proper subset"
-        );
-        cfg
-    }
-
-    fn is_enabled(&self, action: Action) -> bool {
-        ACTION_TABLE
-            .iter()
-            .zip(&self.enabled)
-            .find(|((a, _), _)| *a == action)
-            .is_some_and(|(_, e)| *e)
-    }
-
-    fn total_weight(&self) -> u32 {
-        ACTION_TABLE
-            .iter()
-            .zip(&self.enabled)
-            .filter(|(_, e)| **e)
-            .map(|((_, w), _)| *w)
-            .sum()
-    }
-
-    fn log_line(&self, seed: u64, swarm: bool) -> String {
-        let mode = if !swarm {
-            "off"
-        } else if self.enabled.iter().all(|e| *e) {
-            "full"
-        } else {
-            "subset"
-        };
-        let features: Vec<String> = ACTION_TABLE
-            .iter()
-            .zip(&self.enabled)
-            .filter(|(_, e)| **e)
-            .map(|((a, w), _)| format!("{a:?}:{w}"))
-            .collect();
-        format!(
-            "swarm-config sim=metrics_lease seed={seed:#x} mode={mode} features=[{}] total_weight={}",
-            features.join(","),
-            self.total_weight(),
-        )
-    }
-}
-
-fn pick_action(ctx: &SimContext, cfg: &SwarmConfig) -> Action {
-    let roll = ctx.random().random_range(0..cfg.total_weight());
-    let mut remaining = roll;
-    for ((action, weight), enabled) in ACTION_TABLE.iter().zip(&cfg.enabled) {
-        if !enabled {
-            continue;
-        }
-        if remaining < *weight {
-            return *action;
-        }
-        remaining -= weight;
-    }
-    unreachable!("roll {roll} below the renormalized total always lands on an enabled action")
-}
+type SwarmConfig = sozu_sim::SwarmConfig<Action, 12>;
 
 fn apply_tag(o: &LeaseApplyOutcome) -> u64 {
     match o {
@@ -897,7 +800,7 @@ impl Workload for MetricsLeaseSimWorkload {
         model.check(&mut agg, 0, "init");
 
         for step in 1..=self.steps {
-            let action = pick_action(ctx, &swarm_cfg);
+            let action = swarm_cfg.pick(ctx);
             if self.verbose && step % 200 == 0 {
                 eprintln!(
                     "seed={seed:#x} step={step} action={action:?} leases={} effective={:?}",
@@ -1304,57 +1207,12 @@ impl Workload for MetricsLeaseSimWorkload {
     }
 }
 
-// --------------------------------------------------------------------------
-// Env-knob parsing (decimal or 0x-hex) + run-time budget.
-// --------------------------------------------------------------------------
-
-fn parse_u64(s: &str) -> Option<u64> {
-    let t = s.trim();
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16).ok()
-    } else {
-        t.parse::<u64>().ok()
-    }
-}
-
-fn env_u64(key: &str) -> Option<u64> {
-    std::env::var(key).ok().and_then(|s| parse_u64(&s))
-}
-
-fn env_usize(key: &str) -> Option<usize> {
-    env_u64(key).map(|v| v as usize)
-}
-
-/// First seed of a sweep: `SOZU_SIM_SEED_BASE`, rounded down to a multiple
-/// of four by [`align_seed_base`]; `0` when unset.
-fn seed_base() -> u64 {
-    env_u64(SEED_BASE_ENV).map_or(0, align_seed_base)
-}
-
 /// This workload's largest single-step logical-time advance is
 /// `LEASE_TTL_MAX + 60s` (~360s, the `LeaseTick`/buggify mass-expire arms
 /// and the final reap), so budget generously and proportionally to the
 /// step count. Logical time only — moonpool runs it in milliseconds.
 fn run_budget(steps: usize) -> Duration {
     Duration::from_secs((steps as u64).saturating_mul(500).saturating_add(7_200))
-}
-
-fn assert_no_failures(report: &SimulationReport) {
-    if report.failed_runs != 0 {
-        let errs: Vec<String> = report
-            .individual_metrics
-            .iter()
-            .filter_map(|r| r.as_ref().err().map(|e| format!("{e:?}")))
-            .collect();
-        panic!(
-            "failed_runs={} seeds_failing={:?}\nassertion_violations={:?}\ncoverage_violations={:?}\nerrors:\n{}",
-            report.failed_runs,
-            report.seeds_failing,
-            report.assertion_violations,
-            report.coverage_violations,
-            errs.join("\n---\n"),
-        );
-    }
 }
 
 // --------------------------------------------------------------------------
@@ -1368,56 +1226,19 @@ fn assert_no_failures(report: &SimulationReport) {
 /// class).
 #[test]
 fn metrics_lease_simulation_seed_sweep() {
-    let steps = env_usize("SOZU_METRICS_LEASE_SIM_STEPS").unwrap_or(1_200);
-    let swarm = swarm_enabled();
-
-    if let Some(seed) = env_u64("SOZU_METRICS_LEASE_SIM_SEED") {
-        eprintln!(
-            "== metrics-lease sim single-seed replay: seed={seed:#x} steps={steps} swarm={swarm} =="
-        );
-        let report = SimulationBuilder::new()
-            .workload(MetricsLeaseSimWorkload {
-                steps,
-                verbose: true,
-                sink: None,
-                swarm,
-                config_sink: None,
-                coverage: None,
-            })
-            .set_debug_seeds(vec![seed])
-            // Without an explicit iteration count, `SimulationBuilder`
-            // defaults to `UntilCoverageStable` (up to 1000 iterations) and
-            // would keep drawing FRESH random seeds after this one — fixing
-            // it to 1 is what actually makes this "replay that ONE seed"
-            // (see this file's module doc, trap 2).
-            .set_iterations(1)
-            .run_time_budget(run_budget(steps))
-            .run()
-            .expect("moonpool refused the simulation configuration");
-        assert_no_failures(&report);
-        return;
-    }
-
-    let seeds = env_usize("SOZU_METRICS_LEASE_SIM_SEEDS").unwrap_or(256);
-    let base = seed_base();
-    eprintln!("== metrics-lease sim sweep: {seeds} seeds from {base:#x} ==");
     let coverage: CoverageSink = Arc::new(Mutex::new(CoverageTally::default()));
-    let report = SimulationBuilder::new()
-        .workload(MetricsLeaseSimWorkload {
-            steps,
-            verbose: false,
-            sink: None,
-            swarm,
-            config_sink: None,
-            coverage: Some(coverage.clone()),
-        })
-        .set_debug_seeds(campaign_seeds(base, seeds))
-        .set_iterations(seeds)
-        .run_time_budget(run_budget(steps))
-        .run()
-        .expect("moonpool refused the simulation configuration");
-    assert_no_failures(&report);
-    coverage.lock().unwrap().assert_full_coverage();
+    let report = CAMPAIGN.sweep(run_budget, |run| MetricsLeaseSimWorkload {
+        steps: run.steps,
+        verbose: run.verbose,
+        sink: None,
+        swarm: run.swarm,
+        config_sink: None,
+        coverage: run.counted.then(|| coverage.clone()),
+    });
+    // One seed replayed alone need not reach every class.
+    if report.is_some() {
+        coverage.lock().unwrap().assert_full_coverage();
+    }
 }
 
 /// Fast smoke test pinning one representative seed. Swarm is off so the
@@ -1426,21 +1247,18 @@ fn metrics_lease_simulation_seed_sweep() {
 #[test]
 fn metrics_lease_simulation_replays_known_seed() {
     let steps = 2_000;
-    let report = SimulationBuilder::new()
-        .workload(MetricsLeaseSimWorkload {
+    run_seeds(
+        vec![0x5EED_1EA5],
+        run_budget(steps),
+        MetricsLeaseSimWorkload {
             steps,
             verbose: false,
             sink: None,
             swarm: false,
             config_sink: None,
             coverage: None,
-        })
-        .set_debug_seeds(vec![0x5EED_1EA5])
-        .set_iterations(1)
-        .run_time_budget(run_budget(steps))
-        .run()
-        .expect("moonpool refused the simulation configuration");
-    assert_no_failures(&report);
+        },
+    );
 }
 
 /// Determinism guard, paired with an ABSOLUTE-value assertion (trap 1 in
@@ -1454,8 +1272,10 @@ fn metrics_lease_simulation_is_deterministic() {
     fn run(seed: u64) -> (u64, u32, MetricDetailLevel, MetricDetailLevel) {
         let steps = 1_200;
         let sink: FingerprintSink = Arc::new(Mutex::new(Vec::new()));
-        let report = SimulationBuilder::new()
-            .workload(MetricsLeaseSimWorkload {
+        run_seeds(
+            vec![seed],
+            run_budget(steps),
+            MetricsLeaseSimWorkload {
                 steps,
                 verbose: false,
                 sink: Some(sink.clone()),
@@ -1465,13 +1285,8 @@ fn metrics_lease_simulation_is_deterministic() {
                 swarm: true,
                 config_sink: None,
                 coverage: None,
-            })
-            .set_debug_seeds(vec![seed])
-            .set_iterations(1)
-            .run_time_budget(run_budget(steps))
-            .run()
-            .expect("moonpool refused the simulation configuration");
-        assert_no_failures(&report);
+            },
+        );
         let v = sink.lock().unwrap();
         *v.first().expect("workload recorded a fingerprint")
     }
@@ -1501,21 +1316,18 @@ fn metrics_lease_swarm_config_is_stable_across_draws() {
     fn draw(seed: u64) -> SwarmConfig {
         let steps = 8;
         let sink: ConfigSink = Arc::new(Mutex::new(Vec::new()));
-        let report = SimulationBuilder::new()
-            .workload(MetricsLeaseSimWorkload {
+        run_seeds(
+            vec![seed],
+            run_budget(steps),
+            MetricsLeaseSimWorkload {
                 steps,
                 verbose: false,
                 sink: None,
                 swarm: true,
                 config_sink: Some(sink.clone()),
                 coverage: None,
-            })
-            .set_debug_seeds(vec![seed])
-            .set_iterations(1)
-            .run_time_budget(run_budget(steps))
-            .run()
-            .expect("moonpool refused the simulation configuration");
-        assert_no_failures(&report);
+            },
+        );
         let v = sink.lock().unwrap();
         *v.first().expect("workload recorded a swarm config")
     }

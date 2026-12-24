@@ -1,6 +1,3 @@
-// Gated on `--cfg tokio_unstable`, like every simulator in this crate: without
-// the flag this file compiles to an empty test binary and pulls no moonpool deps.
-#![cfg(tokio_unstable)]
 //! Deterministic simulation of the persisted `ConfigState` mutation surface.
 //!
 //! Every run starts with a fixed scenario that accepts all 30 persisted
@@ -29,10 +26,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use moonpool_sim::{
-    RandomProvider, SimContext, SimulationBuilder, SimulationReport, SimulationResult, Workload,
-    current_sim_seed,
-};
+use moonpool_sim::{RandomProvider, SimContext, SimulationResult, Workload, current_sim_seed};
 use sozu_command_lib::{
     parser::parse_several_requests,
     proto::command::{
@@ -47,12 +41,16 @@ use sozu_command_lib::{
     },
     state::ConfigState,
 };
-use sozu_sim::{SEED_BASE_ENV, align_seed_base, campaign_seeds};
+use sozu_sim::{Campaign, run_seeds};
 
-const DEFAULT_SEEDS: usize = 16;
-const DEFAULT_STEPS: usize = 100;
-const MAX_SEEDS: usize = 16;
-const MAX_STEPS: usize = 100;
+/// `SOZU_MUTABLE_COMMANDS_SIM_SEED`, `SOZU_MUTABLE_COMMANDS_SIM_SEEDS` and
+/// `SOZU_MUTABLE_COMMANDS_SIM_STEPS`.
+const CAMPAIGN: Campaign = Campaign {
+    harness: env!("CARGO_CRATE_NAME"),
+    knob: "MUTABLE_COMMANDS",
+    seeds: 16,
+    steps: 100,
+};
 const RUN_BUDGET: Duration = Duration::from_secs(3_600);
 
 const HTTP_PORT: u16 = 18_080;
@@ -1018,61 +1016,17 @@ impl ListenerAddress for UdpListenerConfig {
     }
 }
 
-fn parse_u64(value: &str) -> Option<u64> {
-    let value = value.trim();
-    value
-        .strip_prefix("0x")
-        .or_else(|| value.strip_prefix("0X"))
-        .map_or_else(
-            || value.parse().ok(),
-            |hex| u64::from_str_radix(hex, 16).ok(),
-        )
-}
-
-fn env_u64(key: &str) -> Option<u64> {
-    std::env::var(key).ok().and_then(|value| parse_u64(&value))
-}
-
-fn env_usize(key: &str) -> Option<usize> {
-    env_u64(key).and_then(|value| usize::try_from(value).ok())
-}
-
-/// First seed of a sweep: `SOZU_SIM_SEED_BASE`, rounded down to a multiple
-/// of four by [`align_seed_base`]; `0` when unset.
-fn seed_base() -> u64 {
-    env_u64(SEED_BASE_ENV).map_or(0, align_seed_base)
-}
-
-fn assert_no_failures(report: &SimulationReport) {
-    if report.failed_runs != 0 {
-        let errors: Vec<_> = report
-            .individual_metrics
-            .iter()
-            .filter_map(|result| result.as_ref().err().map(|error| format!("{error:?}")))
-            .collect();
-        panic!(
-            "failed_runs={} seeds_failing={:?}\nerrors:\n{}",
-            report.failed_runs,
-            report.seeds_failing,
-            errors.join("\n")
-        );
-    }
-}
-
-fn run(seed: u64, steps: usize, verbose: bool) -> RunRecord {
+fn run(seed: u64, steps: usize) -> RunRecord {
     let sink: RecordSink = Arc::new(Mutex::new(Vec::new()));
-    let report = SimulationBuilder::new()
-        .workload(MutableCommandsWorkload {
+    run_seeds(
+        vec![seed],
+        RUN_BUDGET,
+        MutableCommandsWorkload {
             steps,
-            verbose,
+            verbose: false,
             sink: Some(Arc::clone(&sink)),
-        })
-        .set_debug_seeds(vec![seed])
-        .set_iterations(1)
-        .run_time_budget(RUN_BUDGET)
-        .run()
-        .expect("moonpool refused the simulation configuration");
-    assert_no_failures(&report);
+        },
+    );
     sink.lock()
         .expect("record sink is not poisoned")
         .first()
@@ -1082,7 +1036,7 @@ fn run(seed: u64, steps: usize, verbose: bool) -> RunRecord {
 
 #[test]
 fn mutable_commands_fixed_scenario_covers_every_persisted_mutator() {
-    let record = run(0x2301, 0, false);
+    let record = run(0x2301, 0);
     assert_eq!(record.accepted.len(), MutationKind::ALL.len());
     assert!(record.refused.len() >= 5, "fixed refusal branches ran");
 }
@@ -1533,8 +1487,8 @@ fn tcp_frontend_diff_replay_treats_bucket_order_as_semantic_set() {
 
 #[test]
 fn mutable_commands_simulation_is_deterministic() {
-    let first = run(0x2301_0001, DEFAULT_STEPS, false);
-    let second = run(0x2301_0001, DEFAULT_STEPS, false);
+    let first = run(0x2301_0001, CAMPAIGN.steps);
+    let second = run(0x2301_0001, CAMPAIGN.steps);
     assert_eq!(
         first, second,
         "one seed must produce one trace and coverage map"
@@ -1543,31 +1497,20 @@ fn mutable_commands_simulation_is_deterministic() {
 
 #[test]
 fn mutable_commands_simulation_seed_sweep() {
-    let steps = env_usize("SOZU_MUTABLE_COMMANDS_SIM_STEPS")
-        .unwrap_or(DEFAULT_STEPS)
-        .clamp(1, MAX_STEPS);
-    if let Some(seed) = env_u64("SOZU_MUTABLE_COMMANDS_SIM_SEED") {
-        let record = run(seed, steps, true);
+    let sink: RecordSink = Arc::new(Mutex::new(Vec::new()));
+    let report = CAMPAIGN.sweep(
+        |_| RUN_BUDGET,
+        |run| MutableCommandsWorkload {
+            steps: run.steps,
+            verbose: run.verbose,
+            sink: Some(Arc::clone(&sink)),
+        },
+    );
+    for record in sink.lock().expect("record sink is not poisoned").iter() {
         assert_eq!(record.accepted.len(), MutationKind::ALL.len());
-        return;
     }
-
-    let seeds = env_usize("SOZU_MUTABLE_COMMANDS_SIM_SEEDS")
-        .unwrap_or(DEFAULT_SEEDS)
-        .clamp(1, MAX_SEEDS);
-    let base = seed_base();
-    eprintln!("== mutable-commands sim sweep: {seeds} seeds from {base:#x} ==");
-    let report = SimulationBuilder::new()
-        .workload(MutableCommandsWorkload {
-            steps,
-            verbose: false,
-            sink: None,
-        })
-        .set_debug_seeds(campaign_seeds(base, seeds))
-        .set_iterations(seeds)
-        .run_time_budget(RUN_BUDGET)
-        .run()
-        .expect("moonpool refused the simulation configuration");
-    assert_no_failures(&report);
-    assert_eq!(report.successful_runs, seeds);
+    if let Some(report) = report {
+        let seeds = CAMPAIGN.seeds();
+        assert_eq!(report.successful_runs, seeds);
+    }
 }

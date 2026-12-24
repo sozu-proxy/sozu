@@ -1171,31 +1171,23 @@ jobs:
 
 
   # ┌──────────────────────────────────────────────────────────────┐
-  # │ Group C‴ — moonpool-sim deterministic simulations (UDP core + │
-  # │   TCP passthrough SNI-preread core, sozu-proxy/sozu#1279).    │
-  # │   The sozu-sim harness is cfg-gated off in the main matrix    │
-  # │   (no tokio_unstable), so run MODEST seeded sweeps here with   │
-  # │   the flag as the per-PR gate; the deep swarms run nightly     │
-  # │   (simulation-sweep.yml). Debug build keeps the in-core        │
-  # │   `debug_assert!` invariants live.                             │
+  # │ Group C‴ — deterministic simulations (moonpool), every one of │
+  # │   crates/testing/sim/tests: its seeds from                    │
+  # │   crates/testing/sim/seeds/known-failing.toml, then a modest  │
+  # │   sweep; simulation-sweep.yml goes deeper every night. No     │
+  # │   other job builds them: sozu-sim is out of default-members.  │
+  # │   Debug build, or the `debug_assert!` of the simulated code   │
+  # │   would be compiled out.                                      │
   # └──────────────────────────────────────────────────────────────┘
   udp-simulation:
     name: UDP simulation (moonpool)
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 30
+    # A harness runs the campaign its source declares, unless a line here says
+    # otherwise.
     env:
-      # Scopes the unstable flag to THIS job; cfg-gated deps mean the rest of the
-      # workspace (and the main test matrix) never sets it.
-      RUSTFLAGS: '--cfg tokio_unstable'
-      # Modest per-PR sweep — moonpool builds a fresh tokio runtime per seed
-      # (~100x slower per seed-step than a pure loop); the nightly job goes deep.
       SOZU_UDP_SIM_SEEDS: '64'
       SOZU_UDP_SIM_STEPS: '2000'
-      # tcp_preread_sim has no per-seed tokio runtime (SniPrereadCore is a
-      # small, near-stateless per-connection state machine, not a long-lived
-      # flow table), so it is far cheaper per seed than the UDP sim — a
-      # locally measured 2048 seeds × 200 connections/seed runs in ~14s.
-      # Still kept modest here on principle; the nightly job goes deeper.
       SOZU_TCP_PREREAD_SIM_SEEDS: '512'
       SOZU_TCP_PREREAD_SIM_STEPS: '64'
     steps:
@@ -1208,6 +1200,8 @@ jobs:
 
       - name: Install rust 1.98.0
         uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
 
       - name: Cache cargo target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
@@ -1216,23 +1210,15 @@ jobs:
           prefix-key: sim-pr-${{ runner.environment }}
           workspaces: . -> target/
 
-      - name: UDP simulation sweep (debug, asserts live)
-        run: cargo test -p sozu-sim --locked --test udp_simulation -- --nocapture
+      - name: Clippy
+        run: cargo clippy -p sozu-sim --all-targets --locked -- -D warnings
 
-      - name: TCP preread simulation sweep (debug, asserts live)
-        run: cargo test -p sozu-sim --locked --test tcp_preread_sim -- --nocapture
-
-      - name: H2 core simulation sweep (debug, asserts live)
-        run: cargo test -p sozu-sim --locked --test h2_simulation -- --nocapture
-
-      - name: Backend selection simulation sweep (debug, asserts live)
-        run: cargo test -p sozu-sim --locked --test backend_selection_sim -- --nocapture
-
-      - name: Mutable command simulation sweep (debug, asserts live)
-        env:
-          SOZU_MUTABLE_COMMANDS_SIM_SEEDS: '16'
-          SOZU_MUTABLE_COMMANDS_SIM_STEPS: '100'
-        run: cargo test -p sozu-sim --locked --test mutable_commands_simulation -- --nocapture
+      # The lines dropped are those Sōzu logs, 10 MB of them for the H2 core.
+      - name: Every simulation (debug, asserts live)
+        run: |
+          set -o pipefail
+          cargo test -p sozu-sim --locked \
+            | grep -a -v -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z '
 
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group C⁗ — in-tree connectors                                 │

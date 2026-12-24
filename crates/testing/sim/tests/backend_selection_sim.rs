@@ -1,7 +1,3 @@
-// Gated on `--cfg tokio_unstable`, like every simulator in this crate: without
-// the flag the file compiles to an empty test binary and pulls no moonpool deps.
-// Run the sweep with `RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim`.
-#![cfg(tokio_unstable)]
 //! Deterministic simulation of HTTP backend selection, driven by moonpool-sim
 //! ([#1684](https://github.com/sozu-proxy/sozu/issues/1684)).
 //!
@@ -86,10 +82,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use moonpool_sim::{
-    RandomProvider, SimContext, SimulationBuilder, SimulationReport, SimulationResult, Workload,
-    current_sim_seed,
-};
+use moonpool_sim::{RandomProvider, SimContext, SimulationResult, Workload, current_sim_seed};
 use rusty_ulid::Ulid;
 use sozu_command_lib::proto::command::{LoadBalancingAlgorithms, LoadMetric};
 use sozu_lib::{
@@ -104,7 +97,16 @@ use sozu_lib::{
     },
     retry::{RetryAction, RetryPolicy},
 };
-use sozu_sim::{SEED_BASE_ENV, align_seed_base, campaign_seeds};
+use sozu_sim::{Campaign, run_seeds};
+
+/// `SOZU_BACKEND_SELECTION_SIM_SEED`, `SOZU_BACKEND_SELECTION_SIM_SEEDS` and
+/// `SOZU_BACKEND_SELECTION_SIM_STEPS`.
+const CAMPAIGN: Campaign = Campaign {
+    harness: env!("CARGO_CRATE_NAME"),
+    knob: "BACKEND_SELECTION",
+    seeds: 64,
+    steps: 400,
+};
 
 const CLUSTERS: [&str; 2] = ["cluster-a", "cluster-b"];
 const BACKENDS_PER_CLUSTER: u16 = 4;
@@ -915,92 +917,28 @@ impl Workload for BackendSelectionWorkload {
     }
 }
 
-fn parse_u64(s: &str) -> Option<u64> {
-    let t = s.trim();
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16).ok()
-    } else {
-        t.parse::<u64>().ok()
-    }
-}
-
-fn env_u64(key: &str) -> Option<u64> {
-    std::env::var(key).ok().and_then(|s| parse_u64(&s))
-}
-
-fn env_usize(key: &str) -> Option<usize> {
-    env_u64(key).map(|v| v as usize)
-}
-
-/// First seed of a sweep: `SOZU_SIM_SEED_BASE`, rounded down to a multiple
-/// of four by [`align_seed_base`]; `0` when unset.
-fn seed_base() -> u64 {
-    env_u64(SEED_BASE_ENV).map_or(0, align_seed_base)
-}
-
-fn assert_no_failures(report: &SimulationReport) {
-    if report.failed_runs != 0 {
-        let errs: Vec<String> = report
-            .individual_metrics
-            .iter()
-            .filter_map(|r| r.as_ref().err().map(|e| format!("{e:?}")))
-            .collect();
-        panic!(
-            "failed_runs={} seeds_failing={:?}\nerrors:\n{}",
-            report.failed_runs,
-            report.seeds_failing,
-            errs.join("\n")
-        );
-    }
-}
-
 /// The workload runs no logical time through moonpool (see the module docs),
 /// so a small budget is ample.
 const RUN_BUDGET: Duration = Duration::from_secs(3_600);
 
-/// Seed sweep: at least 64 seeds, every invariant checked after every step.
+/// Seed sweep: every invariant checked after every step of every seed.
 #[test]
 fn backend_selection_simulation_seed_sweep() {
-    let steps = env_usize("SOZU_BACKEND_SELECTION_SIM_STEPS").unwrap_or(400);
-    if let Some(seed) = env_u64("SOZU_BACKEND_SELECTION_SIM_SEED") {
-        eprintln!("== backend-selection sim single-seed replay: seed={seed:#x} steps={steps} ==");
-        let report = SimulationBuilder::new()
-            .workload(BackendSelectionWorkload {
-                steps,
-                verbose: true,
-                sink: None,
-            })
-            .set_debug_seeds(vec![seed])
-            // Without an explicit count the builder keeps drawing fresh seeds
-            // after this one; one iteration is what makes this a replay.
-            .set_iterations(1)
-            .run_time_budget(RUN_BUDGET)
-            .run()
-            .expect("moonpool refused the simulation configuration");
-        assert_no_failures(&report);
-        return;
-    }
-    let seeds = env_usize("SOZU_BACKEND_SELECTION_SIM_SEEDS")
-        .unwrap_or(64)
-        .max(64);
-    let base = seed_base();
-    eprintln!("== backend-selection sim sweep: {seeds} seeds from {base:#x} ==");
-    let report = SimulationBuilder::new()
-        .workload(BackendSelectionWorkload {
-            steps,
-            verbose: false,
+    let report = CAMPAIGN.sweep(
+        |_| RUN_BUDGET,
+        |run| BackendSelectionWorkload {
+            steps: run.steps,
+            verbose: run.verbose,
             sink: None,
-        })
-        .set_debug_seeds(campaign_seeds(base, seeds))
-        .set_iterations(seeds)
-        .run_time_budget(RUN_BUDGET)
-        .run()
-        .expect("moonpool refused the simulation configuration");
-    assert_no_failures(&report);
-    assert_eq!(
-        report.successful_runs, seeds,
-        "every one of the {seeds} seeds must run to completion"
+        },
     );
+    if let Some(report) = report {
+        let seeds = CAMPAIGN.seeds();
+        assert_eq!(
+            report.successful_runs, seeds,
+            "every one of the {seeds} seeds must run to completion"
+        );
+    }
 }
 
 /// Determinism guard: one seed, run twice, must produce byte-identical
@@ -1012,18 +950,15 @@ fn backend_selection_simulation_seed_sweep() {
 fn backend_selection_simulation_is_deterministic() {
     fn run(seed: u64) -> RunRecord {
         let sink: RecordSink = Arc::new(Mutex::new(Vec::new()));
-        let report = SimulationBuilder::new()
-            .workload(BackendSelectionWorkload {
+        run_seeds(
+            vec![seed],
+            RUN_BUDGET,
+            BackendSelectionWorkload {
                 steps: 600,
                 verbose: false,
                 sink: Some(sink.clone()),
-            })
-            .set_debug_seeds(vec![seed])
-            .set_iterations(1)
-            .run_time_budget(RUN_BUDGET)
-            .run()
-            .expect("moonpool refused the simulation configuration");
-        assert_no_failures(&report);
+            },
+        );
         let records = sink.lock().expect("the record sink is not poisoned");
         records
             .first()

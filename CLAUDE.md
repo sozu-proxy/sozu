@@ -19,7 +19,7 @@ crates/
 - `crates/lib/` — `sozu-lib` (AGPL-3.0). Event loop, protocols (H1, H2, TCP, TLS, proxy-protocol), routing, sockets, metrics, buffer pool. Single-threaded mio runtime.
 - `crates/bin/` — `sozu` binary + internal lib. Master/worker multiprocess supervisor, CLI (clap), config loader, hot-upgrade orchestrator, unix-socket command server.
 - `crates/testing/e2e/` — `sozu-e2e`. Integration tests that spawn real workers + mock clients/backends. Enables `sozu-lib`'s `e2e-hooks` feature.
-- `crates/testing/sim/` — `sozu-sim` (AGPL-3.0, `publish = false`). Test-only home for moonpool-sim-driven deterministic simulations of the sans-io cores. The harness lives in `crates/testing/sim/tests/udp_simulation.rs`; moonpool-sim + tokio are **dev-dependencies** so the async closure never enters `sozu-lib`/`sozu` (the no-`async fn`-in-`crates/lib/` rule holds). Requires `--cfg tokio_unstable` (moonpool's `RngSeed` runtime seeding), but **scoped to the sim build only** — the moonpool dev-deps live under `[target.'cfg(tokio_unstable)'.dev-dependencies]` and the test is `#![cfg(tokio_unstable)]`-gated, so a plain `cargo test --workspace` compiles `sozu-sim` to an empty 0-test binary and never sets the flag anywhere else. Run the sweep with `RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim`.
+- `crates/testing/sim/` — `sozu-sim` (AGPL-3.0, `publish = false`). Test-only home of the deterministic simulations, one harness per file of `crates/testing/sim/tests/`, driven by `moonpool-sim` (network, virtual time, async) or `moonpool-walk` (a synchronous state machine). Its library holds what they share: the `SOZU_<KNOB>_SIM_*` variables and the `Campaign` that reads them, the swarm configurations, and the registry of the seeds that failed once (`seeds/known-failing.toml`). No other crate depends on it, so moonpool and tokio never enter `sozu-lib`/`sozu` (the no-`async fn`-in-`crates/lib/` rule holds). Outside `default-members`: `cargo test -p sozu-sim`, `cargo clippy -p sozu-sim --all-targets -- -D warnings`.
 
 - `crates/kawa/` — `kawa` (**Apache-2.0**, keep `crates/kawa/LICENSE`). The zero-copy HTTP message representation, its H1 parser and its H1 converter, which `sozu-lib` parses and forwards with. Moved in from `CleverCloud/kawa` at commit `9867bc7e` (v0.7.3). It keeps its edition (2021), its MSRV (1.80.0) and its default features (`simd`, `tolerant-parsing`, `rc-alloc`): other programs can depend on the published crate. It speaks HTTP/1.1 only; the HTTP/2 codec is in `crates/lib/src/protocol/mux/`. Its git history stays in the old repo, and `CleverCloud/kawa#N` in a comment names a PR there. Conservative changes + tests, as in the security-sensitive areas below: the request-smuggling guards of `kawa_h1/editor.rs` rely on its framing decisions. **Never select it in the same command as the proxy.** `sozu-lib` picks its features (`default-features = false` in the root `Cargo.toml`), but Cargo unifies features over the packages one command selects: with `kawa` among them its defaults relax the H1 parser of the `sozu` that command builds. Hence it is a member but not a default member, and a `--workspace` command takes `--exclude kawa`. A `cargo test --workspace` without it passes, but tests a parser Sōzu does not ship: `kawa_parser_is_tolerant` (`crates/testing/e2e/src/tests/h1_security_tests.rs`) picks the oracle of the linked parser, and CI sets `SOZU_E2E_REQUIRE_STRICT_H1_PARSER` to refuse the tolerant one. Its own tests: `cargo test -p kawa --release` (`bench_long` and `bench_short` parse ten million requests each, hence release). It has its own `clippy.toml`, because the root one bans its `debug_kawa`.
 - `crates/poule/` — `poule` (**MIT**, third-party). The slab/mmap buffer pool `crates/lib/src/pool.rs` wraps, vendored from `github.com/sozu-proxy/poule` at commit `de9aaa8e` (upstream `master`, ahead of the published 0.3.2: edition 2024, `compare_and_swap` → `compare_exchange`, and a `windows-sys` mmap backend beside the `libc` one). Not sozu's code and not AGPL — keep `crates/poule/LICENSE` and the MIT header in its manifest. Its version/edition/MSRV track the other members; its upstream `exclude` of `test/**` is dropped so `test/{test,buffer}.rs` build as normal workspace test targets.
@@ -30,11 +30,11 @@ crates/
 
   **Every `magnetar` declaration in this workspace must name `crypto-aws-lc-rs`**, matching sozu's own default provider. magnetar's `crypto-*` features turn into features on `rustls` itself, and Cargo unifies features per crate across the whole build: a `crypto-ring` declaration anywhere puts `rustls/ring` beside the `rustls/aws-lc-rs` that `sozu-lib`'s default brings, after which rustls refuses to choose a process-level `CryptoProvider` and **panics at runtime** — "Could not automatically determine the process-level CryptoProvider". It compiles and `cargo check`s clean either way, so only an actual test run catches it; getting this wrong failed 425 of `sozu-e2e`'s 785 tests at once, every one that touches TLS. `sozu-e2e`'s own optional `magnetar` (the `service-pulsar` feature) had carried `crypto-ring` since it was added, which is why enabling that feature broke its TLS tests.
 
-**`default-members` excludes `kawa`, `sozu-client` and the three connectors.** A bare `cargo build`/`test`/`clippy` at the root therefore still covers only the proxy and `poule`, exactly as before they moved in-tree (`kawa` is compiled as a dependency, not linted or tested) — reach them with `-p`, e.g. `cargo clippy -p sozu-pki-connector --all-targets -- -D warnings`. **CI covers them anyway**, in the `vendored-crates` job (#2003), which lints and tests `sozu-client`, the three connectors, `poule` and `kawa` with `-D warnings`, in a default cell and an `--all-features` one — `sozu-client`'s `unpooled` gates a whole module and three tests that a default build does not compile. Before that job existed none of the five was named by any workflow, and pointing the gate at them for the first time turned up six `clippy::result_large_err` errors. Note `cargo +nightly fmt --all` ignores `default-members` and DOES cover them.
+**`default-members` excludes `kawa`, `sozu-sim`, `sozu-client` and the three connectors.** A bare `cargo build`/`test`/`clippy` at the root therefore still covers only the proxy and `poule`, exactly as before they moved in-tree (`kawa` is compiled as a dependency, not linted or tested) — reach them with `-p`, e.g. `cargo clippy -p sozu-pki-connector --all-targets -- -D warnings`. **CI covers them anyway**, in the `vendored-crates` job (#2003), which lints and tests `sozu-client`, the three connectors, `poule` and `kawa` with `-D warnings`, in a default cell and an `--all-features` one — `sozu-client`'s `unpooled` gates a whole module and three tests that a default build does not compile. `sozu-sim` has its own job, `udp-simulation`, which lints it and runs every harness. Before `vendored-crates` existed none of its five was named by any workflow, and pointing the gate at them for the first time turned up six `clippy::result_large_err` errors. Note `cargo +nightly fmt --all` ignores `default-members` and DOES cover them.
 
 `crates/testing/fuzz/` is an out-of-workspace cargo-fuzz crate with six targets: `fuzz_frame_parser`, `fuzz_hpack_decoder`, `fuzz_hpack_roundtrip`, `fuzz_udp_flow`, `fuzz_tcp_clienthello`, `fuzz_command_channel`.
 
-Dependency graph: `lib → command + kawa + poule`; `command → poule`; `bin → lib + command`; `e2e → lib + command` (`e2e-hooks`); `sim → lib` (dev-only, + moonpool-sim); `sozu-client → command`; each connector `→ sozu-client + command`. `poule` and `kawa` are leaves: `libc` only for the first (plus `windows-sys` on Windows), `nom` and `log` for the second. Note the connector half of the graph never reaches `lib`, so a change to the proxy's protocol code cannot break them, and a connector's async dependency tree never enters the proxy.
+Dependency graph: `lib → command + kawa + poule`; `command → poule`; `bin → lib + command`; `e2e → lib + command` (`e2e-hooks`); `sim → lib` (dev-only, + moonpool); `sozu-client → command`; each connector `→ sozu-client + command`. `poule` and `kawa` are leaves: `libc` only for the first (plus `windows-sys` on Windows), `nom` and `log` for the second. Note the connector half of the graph never reaches `lib`, so a change to the proxy's protocol code cannot break them, and a connector's async dependency tree never enters the proxy.
 
 # Build
 
@@ -46,12 +46,13 @@ cargo build --all-features --locked             # all features on main (verified
 cargo build -p sozu --release --locked          # production binary (release = lto + codegen-units=1)
 cargo +nightly fmt --all -- --check             # nightly REQUIRED: rustfmt.toml uses `ignore = [...]` which stable treats as nightly-only
 cargo clippy --all-targets --locked -- -D warnings  # clean on main; keep it that way
-cargo test --workspace --exclude kawa --locked  # unit + e2e; why kawa is excluded: see its entry above
+cargo clippy -p sozu-sim --all-targets --locked -- -D warnings  # the simulations, outside default-members
+cargo test --workspace --exclude kawa --locked  # unit + simulations + e2e; why kawa is excluded: see its entry above
 cargo test -p sozu-e2e -- h2_                   # filter to H2 e2e tests (~181 tests across h2_*.rs)
 cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_frame_parser  # requires cargo-fuzz + nightly
 ```
 
-CI does gate clippy and fmt — the `pipeline` job runs `cargo clippy --all-targets -- -D warnings` on the 1.98.0 cells (plus a release-profile pass) and `cargo +nightly fmt --all -- --check` on `msrv-full`, and `vendored-crates` covers the five crates `default-members` leaves out. Run both locally anyway: a red CI run is a slow way to learn about a missing semicolon. CI (`.github/workflows/ci.yml`) matrixes stable/beta/nightly build + test; nightly is allowed to fail. The benchmark workflow builds `bombardier` and `lagging_server` from upstream repos — don't expect it to work in a fresh clone.
+CI does gate clippy and fmt — the `pipeline` job runs `cargo clippy --all-targets -- -D warnings` on the 1.98.0 cells (plus a release-profile pass) and `cargo +nightly fmt --all -- --check` on `msrv-full`, and `vendored-crates` and `udp-simulation` cover the six crates `default-members` leaves out. Run both locally anyway: a red CI run is a slow way to learn about a missing semicolon. CI (`.github/workflows/ci.yml`) matrixes stable/beta/nightly build + test; nightly is allowed to fail. The benchmark workflow builds `bombardier` and `lagging_server` from upstream repos — don't expect it to work in a fresh clone.
 
 # Feature flags
 
@@ -82,7 +83,7 @@ Crypto-provider features live in `crates/bin/Cargo.toml` + `crates/lib/Cargo.tom
 - **Logging**: every protocol module defines its own `macro_rules! log_context!` / `log_context_lite!` / `log_module_context!` (grep `macro_rules! log_` in `protocol/mux/mod.rs`, `protocol/mux/router.rs`, `protocol/mux/connection.rs`, `protocol/mux/parser.rs`, `protocol/mux/pkawa.rs`, `protocol/mux/stream.rs`, `protocol/mux/converter.rs`, `protocol/rustls.rs`, `protocol/pipe.rs`, `protocol/proxy_protocol/{expect,relay,send}.rs`, `protocol/h2c.rs`, `tcp.rs`, `socket.rs`, `tls.rs`, `http.rs`, `https.rs`). Prefix tags `MUX`, `MUX-H1`, `MUX-H2`, `MUX-CONN`, `MUX-ROUTER`, `MUX-PARSER`, `MUX-PKAWA`, `MUX-STREAM`, `MUX-CONV`, `RUSTLS`, `SOCKET`, `PIPE`, `TCP`, `HTTP`, `HTTP-H2C`, `HTTPS`, `TLS-RESOLVER`, `PROXY-EXPECT`, `PROXY-RELAY`, `PROXY-SEND` are load-bearing for log-search. Use the macros — do NOT call `log::info!`/`log::error!` directly from protocol code. When a macro has an `HttpContext` in scope, prefer `$http_ctx.log_context()` (`HttpContext::log_context` in `protocol/kawa_h1/editor.rs`) over hand-rolling a `LogContext { ... }` struct literal — the helper is canonical (it is what `log_context!` in `protocol/rustls.rs` and `log_module_context!` in `protocol/mux/router.rs` interpolate as `ctx`) and renders the same `[session req cluster backend]` bracket as RUSTLS/PIPE/TCP. A regression guard at `crates/lib/tests/log_layout.rs` (with a non-fatal `cargo:warning=` echo from `crates/lib/build.rs`) catches drift; new sites must use the canonical envelope or join the `KNOWN_PREEXISTING_VIOLATIONS` allowlist if the legacy site is out of scope.
 - **Log levels**: `debug!`/`trace!` for expected idle closes, timeouts, noisy state. `warn!`/`error!` for real protocol errors or invariant breaks.
 - **Worker runtime is single-threaded per worker** — no `Arc<Mutex>` inside the event loop. Session state is slab-allocated.
-- **No `async fn` in `crates/lib/`.** `crates/lib/` is pure mio + edge-triggered epoll; introducing tokio/futures there is a design violation. `crates/testing/e2e/` may use tokio because it hosts hyper-based mock clients, and `crates/testing/sim/` may use tokio (via moonpool-sim, dev-only) because it hosts the deterministic-simulation harness. `crates/lib/` and `crates/bin/` stay async-free.
+- **No `async fn` in `crates/lib/`.** `crates/lib/` is pure mio + edge-triggered epoll; introducing tokio/futures there is a design violation. `crates/testing/e2e/` may use tokio because it hosts hyper-based mock clients, and `crates/testing/sim/` may use tokio (via moonpool-sim, dev-only) because it hosts the deterministic-simulation harnesses. `crates/lib/` and `crates/bin/` stay async-free.
 - **Metrics macros** live in `crates/lib/src/metrics/mod.rs`: `incr!`, `count!`, `gauge!`, `gauge_add!`, `time!`. Update `doc/configure.md` when adding or renaming a public metric. Gauge underflow is a correctness bug, not a rounding issue.
 - **Edit `crates/command/src/command.proto`, never generated `command.rs` files.** `prost-build` writes them to Cargo's `OUT_DIR` at build time.
 - **New `unsafe` in hot paths needs an invariant comment + a test.** Existing `unsafe` in socket and H2 code is gated by explicit local invariants; new usage follows suit.
@@ -96,7 +97,7 @@ the load-bearing summary; `doc/testing.md` is authoritative and `CONTRIBUTING.md
 
 Five categories: **unit** (`#[cfg(test)] mod tests` beside modules in `crates/lib/src/**` / `crates/command/src/**`), **integration/e2e**
 (`crates/testing/e2e/src/tests/`, registered in `crates/testing/e2e/src/tests/mod.rs`), **fuzz** (`crates/testing/fuzz/`), **deterministic simulation**
-(`crates/testing/sim/tests/udp_simulation.rs` — the `sozu-sim` crate, moonpool-driven), and **regression guards** (`crates/lib/tests/log_layout.rs`).
+(`crates/testing/sim/tests/` — the `sozu-sim` crate, moonpool-driven), and **regression guards** (`crates/lib/tests/{log_layout,sans_io}.rs`).
 
 E2E suites (non-exhaustive): `h2_tests.rs` + `h2_correctness_tests.rs` + `h2_security_{tests,parser,session,sni,header_injection}.rs`
 + `h2_priority_rearm_tests.rs` (~181 H2 tests); `mux_tests.rs` (H1 + proxy-protocol + keepalive/hup); `h1_security_tests.rs`,
@@ -116,25 +117,26 @@ CI skips them via `--skip tests::fuzz_tests::`); `h2_utils.rs`/`udp_utils` share
 - **Never `assert!`/`panic!` on network-controlled input on the release path** — adversarial input → drop + metric +
   log + `SessionResult`/`GOAWAY`/`RST_STREAM`. `debug_assert!` is for invariant violations only.
 
-**Deterministic simulation (FoundationDB/VOPR style):** the sans-io UDP core is driven under a seeded RNG + virtual
-clock + adversarial workload + buggify fault injection in `crates/testing/sim/tests/udp_simulation.rs` (the `sozu-sim` crate) via the
-moonpool-sim engine. It needs `--cfg tokio_unstable` (moonpool's tokio `RngSeed`), scoped to the `sozu-sim` build only
-(cfg-gated dev-deps + `#![cfg(tokio_unstable)]` test), so a plain `cargo test --workspace` builds it as an empty 0-test
-binary; run it with `RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim` (`SOZU_UDP_SIM_SEED`/`SOZU_UDP_SIM_SEEDS`/`SOZU_UDP_SIM_STEPS`, plus `SOZU_SIM_SEED_BASE` to start any harness's sweep past seed 0,
-for replay/sweep). New sans-io state machines (the H2 mux is the next candidate) should get a simulator on the same
-pattern — see `doc/udp_simulation.md`.
+**Deterministic simulation (FoundationDB/VOPR style):** each core in `crates/testing/sim/tests/` is driven by a seeded
+RNG and an adversarial weighted grammar, on moonpool's virtual clock when it has timers, and compared with a simpler
+model of it. `cargo test -p sozu-sim` runs them all; a seed that fails prints the command that replays it
+(`SOZU_<KNOB>_SIM_SEED`, `_SEEDS` and `_STEPS` for one harness, `SOZU_SIM_SEED_BASE` to start any sweep past seed 0).
+A new sans-io core gets a harness in the PR that adds it, and a new file of `crates/lib/src/` takes `now: Instant`
+rather than read the clock (`crates/lib/tests/sans_io.rs` fails otherwise). Which engine, the recipe, and what a harness
+must show before it merges: `doc/testing.md` §5.
 
 **Moonpool version (observed 2026-12-10):** the workspace pins `moonpool-sim = "^0.9.0"` and `Cargo.lock` resolves
 0.9.0 (released 2026-12-08); its `Option::map_or_default` calls are why the MSRV is 1.98.0. Two 0.9 changes reach the
-harnesses. `SimulationBuilder::run` returns `Result<SimulationReport, SimulationError>`, whose `Err` means moonpool
-refused the builder's configuration before any seed ran, so every call site `expect`s it. A seed now also fails on a
-stall, a cut sleep, a panicking process or a failing `Workload::check()`, each counted in `failed_runs`, which every
-harness's `assert_no_failures` reads. The random stream changed as well, so a seed no longer replays its 0.8 schedule;
-no test records a seed's outcome, and the per-PR CI sweeps and every pinned-seed test passed on 0.9.0. `Cargo.lock`
-lists `moonpool-core` 0.9.0 only: magnetar-driver's optional `magnetar-runtime-moonpool` held a second, 0.8.0, copy
-until magnetar 2.4.0 moved it to 0.9 (no workspace feature enables it, so it is never built). Nothing here uses a 0.9 addition yet: `moonpool-walk`, a seeded,
-coverage-driven random walk over sans-I/O state machines with replayable timelines, is the first crate to evaluate
-for a new sans-io simulator, beside new storage, network and clock fault families. Read the per-crate changelogs
+harnesses, both handled in `crates/testing/sim/src/campaign.rs`. `SimulationBuilder::run` returns
+`Result<SimulationReport, SimulationError>`, whose `Err` means moonpool refused the builder's configuration before any
+seed ran. A seed now also fails on a stall, a cut sleep, a panicking process or a failing `Workload::check()`, each
+counted in `failed_runs`, which `assert_no_failures` reads. The random stream changed as well, so a seed no longer
+replays its 0.8 schedule; no test records a seed's outcome, and the per-PR CI sweeps and every pinned-seed test passed
+on 0.9.0. `Cargo.lock` lists `moonpool-core` 0.9.0 only: magnetar-driver's optional `magnetar-runtime-moonpool` held a
+second, 0.8.0, copy until magnetar 2.4.0 moved it to 0.9 (no workspace feature enables it, so it is never built). Of
+what 0.9 added, `moonpool-walk`, a seeded, coverage-driven random walk over sans-I/O state machines with replayable
+timelines, is behind `Campaign::walk`; the new storage, network and clock fault families are still unused. Read the
+per-crate changelogs
 ([`moonpool-sim`](https://github.com/PierreZ/moonpool/blob/main/crates/moonpool-sim/CHANGELOG.md),
 [`moonpool-core`](https://github.com/PierreZ/moonpool/blob/main/crates/moonpool-core/CHANGELOG.md),
 [`moonpool-walk`](https://github.com/PierreZ/moonpool/blob/main/crates/moonpool-walk/CHANGELOG.md)) and the
