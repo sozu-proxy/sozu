@@ -1,14 +1,22 @@
-//! `sozu-sim` — home for moonpool-driven deterministic simulations of Sōzu's
-//! sans-io cores.
+//! What Sōzu's deterministic simulations share.
 //!
-//! The harnesses themselves live in `tests/` (`udp_simulation.rs`,
-//! `tcp_preread_sim.rs`, `h2_simulation.rs`, `metrics_lease_sim.rs`,
-//! `backend_selection_sim.rs`, `mutable_commands_simulation.rs`). They are
-//! test-only and pull the async moonpool / tokio closure (which must never
-//! enter `sozu-lib`, per the no-`async fn`-in-`crates/lib/` rule), so this library
-//! deliberately has no runtime surface: it only holds the std-only seed
-//! campaign helpers every harness shares. See `doc/udp_simulation.md` and
-//! `doc/testing.md`.
+//! A harness is one file of `tests/`: it drives one core with a seeded
+//! workload and holds it to a simpler model. What does not change from one
+//! harness to the next is here:
+//!
+//! - [`Campaign`] reads from the environment which seeds to run, runs them,
+//!   and gives the command that runs a failing one again;
+//! - [`Grammar`] and [`SwarmConfig`] draw the actions a seed may use.
+//!
+//! Nothing links this crate: moonpool and tokio must never enter `sozu-lib`
+//! (no `async fn` in `crates/lib/`). `doc/testing.md` says how to add a
+//! harness.
+
+mod campaign;
+mod swarm;
+
+pub use campaign::{Campaign, Run, run_seeds};
+pub use swarm::{Grammar, SwarmConfig, inclusive_seed, swarm_enabled};
 
 /// Environment variable naming the first seed of every harness's sweep,
 /// decimal or `0x`-hex. Unset, a sweep runs the historical `0..n` campaign.
@@ -53,6 +61,47 @@ pub fn campaign_seeds(base: u64, count: usize) -> Vec<u64> {
     debug_assert_eq!(seeds.first().copied(), (count > 0).then_some(base));
     debug_assert_eq!(u64::try_from(seeds.len()).ok(), Some(count));
     seeds
+}
+
+/// First seed of a sweep: [`SEED_BASE_ENV`], rounded down to a multiple of
+/// four by [`align_seed_base`]; `0` when unset.
+pub fn seed_base() -> u64 {
+    env_u64(SEED_BASE_ENV).map_or(0, align_seed_base)
+}
+
+/// Read a number written in decimal or in `0x`-hex.
+pub fn parse_u64(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<u64>().ok()
+    }
+}
+
+/// The number the environment variable `key` holds. An empty one is unset.
+///
+/// # Panics
+///
+/// When it holds anything else: a mistyped seed would otherwise run the
+/// default sweep, which passes and proves nothing about that seed.
+pub fn env_u64(key: &str) -> Option<u64> {
+    let value = std::env::var(key).ok()?;
+    if value.trim().is_empty() {
+        return None;
+    }
+    let number = parse_u64(&value);
+    assert!(number.is_some(), "{key}={value} is not a number");
+    number
+}
+
+/// [`env_u64`], for a count.
+///
+/// # Panics
+///
+/// As [`env_u64`], or when the count does not fit.
+pub fn env_usize(key: &str) -> Option<usize> {
+    env_u64(key).map(|n| usize::try_from(n).expect("a count fits in usize"))
 }
 
 #[cfg(test)]

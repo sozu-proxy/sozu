@@ -1,0 +1,27 @@
+# The six simulation harnesses each had a copy of the function that ends their
+# sweep, in three versions. `crates/testing/sim/src/campaign.rs` holds the one
+# they now share. It fails whenever they did, and also on a violated assertion
+# that moonpool attributes to no seed. Its message starts with the command that
+# runs the failing seed again.
+
+[[verdict]]
+was = "2b31e86fe5"
+text = "panic!(\"failed_runs={} seeds_failing={:?}\\nassertion_violations={:?}\\ncoverage_violations={:?}\\nerrors:\\n{}\", report.failed_runs, report.seeds_failing, report.assertion_violations, report.coverage_violations, errs.join(\"\\n---\\n\"))"
+now = "panic!(\"{replay}failed_runs={} seeds_failing={:?}\\nassertion_violations={:?}\\ncoverage_violations={:?}\\nerrors:\\n{}\", report.failed_runs, report.seeds_failing, report.assertion_violations, report.coverage_violations, errs.join(\"\\n---\\n\"))"
+count = 4
+reason = "The copies of the UDP, TCP preread, H2 and metrics harnesses, now one."
+agreed = "Florentin Dubois, who validated the simulation plan that shares this code (2026-12-23)"
+
+[[verdict]]
+was = "8c8bcc102a"
+text = "panic!(\"failed_runs={} seeds_failing={:?}\\nerrors:\\n{}\", report.failed_runs, report.seeds_failing, errs.join(\"\\n\"))"
+now = "panic!(\"{replay}failed_runs={} seeds_failing={:?}\\nassertion_violations={:?}\\ncoverage_violations={:?}\\nerrors:\\n{}\", report.failed_runs, report.seeds_failing, report.assertion_violations, report.coverage_violations, errs.join(\"\\n---\\n\"))"
+reason = "The copy of the backend selection harness, which said less."
+agreed = "Florentin Dubois, who validated the simulation plan that shares this code (2026-12-23)"
+
+[[verdict]]
+was = "133a84b887"
+text = "panic!(\"failed_runs={} seeds_failing={:?}\\nerrors:\\n{}\", report.failed_runs, report.seeds_failing, errors.join(\"\\n\"))"
+now = "panic!(\"{replay}failed_runs={} seeds_failing={:?}\\nassertion_violations={:?}\\ncoverage_violations={:?}\\nerrors:\\n{}\", report.failed_runs, report.seeds_failing, report.assertion_violations, report.coverage_violations, errs.join(\"\\n---\\n\"))"
+reason = "The copy of the mutable commands harness, which said less."
+agreed = "Florentin Dubois, who validated the simulation plan that shares this code (2026-12-23)"

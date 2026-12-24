@@ -41,7 +41,7 @@
 //! `ConnectionH2::stream_count`.
 //!
 //! `crates/lib/` stays async-free — this crate is the only async home for the
-//! simulation (moonpool/tokio are dev-dependencies).
+//! simulation, and nothing links it.
 //!
 //! # The determinism premise, measured
 //!
@@ -237,8 +237,7 @@ use std::{
 
 use async_trait::async_trait;
 use moonpool_sim::{
-    RandomProvider, SimContext, SimulationBuilder, SimulationReport, SimulationResult, Workload,
-    buggify_with_prob, current_sim_seed,
+    RandomProvider, SimContext, SimulationResult, Workload, buggify_with_prob, current_sim_seed,
 };
 use rand::{SeedableRng, rngs::StdRng};
 use rusty_ulid::Ulid;
@@ -259,7 +258,18 @@ use sozu_lib::{
     socket::SocketResult,
     testing::Token,
 };
-use sozu_sim::{SEED_BASE_ENV, align_seed_base, campaign_seeds};
+use sozu_sim::{
+    Campaign, Grammar, align_seed_base, campaign_seeds, env_u64, inclusive_seed, parse_u64,
+    run_seeds,
+};
+
+/// `SOZU_H2_SIM_SEED`, `SOZU_H2_SIM_SEEDS` and `SOZU_H2_SIM_STEPS`.
+const CAMPAIGN: Campaign = Campaign {
+    harness: env!("CARGO_CRATE_NAME"),
+    knob: "H2",
+    seeds: 256,
+    steps: 400,
+};
 
 // --------------------------------------------------------------------------
 // RFC 9113 wire vocabulary, written from the RFC rather than imported.
@@ -1550,115 +1560,37 @@ enum Action {
     AdvanceClock,
 }
 
-const ACTIONS: [Action; 8] = [
-    Action::OpenStream,
-    Action::SendData,
-    Action::ResetStream,
-    Action::WindowUpdate,
-    Action::Ping,
-    Action::PeerSettings,
-    Action::SettingsAck,
-    Action::AdvanceClock,
-];
+impl Grammar<8> for Action {
+    const SIM: &'static str = "h2";
+    const MANDATORY: usize = 1;
+    const TABLE: [(Self, u32); 8] = [
+        (Action::OpenStream, 30),
+        (Action::SendData, 30),
+        (Action::ResetStream, 12),
+        (Action::WindowUpdate, 8),
+        (Action::Ping, 5),
+        (Action::PeerSettings, 3),
+        (Action::SettingsAck, 7),
+        (Action::AdvanceClock, 15),
+    ];
 
-/// Relative draw weights over [`ACTIONS`], renormalized across whatever the
-/// swarm configuration leaves enabled.
-const WEIGHTS: [u32; 8] = [30, 30, 12, 8, 5, 3, 7, 15];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SwarmConfig {
-    enabled: [bool; 8],
-}
-
-impl SwarmConfig {
-    fn full() -> Self {
-        SwarmConfig { enabled: [true; 8] }
-    }
-
-    fn is_enabled(&self, action: Action) -> bool {
-        self.enabled[ACTIONS
-            .iter()
-            .position(|a| *a == action)
-            .expect("known action")]
-    }
-
-    /// Draw this seed's configuration. Seeds divisible by four keep the
-    /// inclusive configuration; every other seed takes a coin-toss subset,
-    /// repaired away from the two degenerate draws.
-    fn draw(ctx: &SimContext, seed: u64) -> Self {
-        if inclusive_seed(seed) {
-            return SwarmConfig::full();
-        }
+    /// The draw this harness has always made, kept so that a seed keeps its
+    /// schedule: it tosses a coin for `OpenStream` too, and a full draw loses
+    /// `Ping`, the least disruptive action.
+    fn draw(ctx: &SimContext) -> [bool; 8] {
         let mut enabled = [false; 8];
         for slot in enabled.iter_mut() {
             *slot = ctx.random().random_range(0..2u8) == 1;
         }
-        // `OpenStream` is MANDATORY: every other feature needs a stream.
         enabled[0] = true;
         if enabled.iter().all(|e| *e) {
-            // An all-on draw is the inclusive configuration, which the reserved
-            // seeds already cover; turn the least disruptive feature off so the
-            // subset stays proper.
             enabled[4] = false;
         }
-        SwarmConfig { enabled }
-    }
-
-    fn log_line(&self, seed: u64, swarm: bool) -> String {
-        let names: Vec<&str> = ACTIONS
-            .iter()
-            .zip(self.enabled.iter())
-            .filter(|(_, on)| **on)
-            .map(|(action, _)| action_name(*action))
-            .collect();
-        format!(
-            "swarm-config seed={seed:#x} swarm={swarm} inclusive={} features=[{}]",
-            self.enabled.iter().all(|e| *e),
-            names.join(",")
-        )
-    }
-
-    fn pick(&self, ctx: &SimContext) -> Action {
-        let total: u32 = ACTIONS
-            .iter()
-            .zip(self.enabled.iter())
-            .filter(|(_, on)| **on)
-            .map(|(action, _)| weight_of(*action))
-            .sum();
-        let mut draw = ctx.random().random_range(0..total);
-        for (action, on) in ACTIONS.iter().zip(self.enabled.iter()) {
-            if !*on {
-                continue;
-            }
-            let w = weight_of(*action);
-            if draw < w {
-                return *action;
-            }
-            draw -= w;
-        }
-        Action::OpenStream
+        enabled
     }
 }
 
-fn weight_of(action: Action) -> u32 {
-    WEIGHTS[ACTIONS
-        .iter()
-        .position(|a| *a == action)
-        .expect("known action")]
-}
-
-fn action_name(action: Action) -> &'static str {
-    match action {
-        Action::OpenStream => "OpenStream",
-        Action::SendData => "SendData",
-        Action::ResetStream => "ResetStream",
-        Action::WindowUpdate => "WindowUpdate",
-        Action::Ping => "Ping",
-        Action::PeerSettings => "PeerSettings",
-        Action::SettingsAck => "SettingsAck",
-        Action::AdvanceClock => "AdvanceClock",
-    }
-}
+type SwarmConfig = sozu_sim::SwarmConfig<Action, 8>;
 
 // --------------------------------------------------------------------------
 // Shadow model. Counts only what the HARNESS itself did, never what the core
@@ -2027,65 +1959,12 @@ fn check_invariants(
     );
 }
 
-// --------------------------------------------------------------------------
-// Env-knob parsing (decimal or 0x-hex) + run-time budget.
-// --------------------------------------------------------------------------
-
-fn parse_u64(s: &str) -> Option<u64> {
-    let t = s.trim();
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16).ok()
-    } else {
-        t.parse::<u64>().ok()
-    }
-}
-
-fn env_u64(key: &str) -> Option<u64> {
-    std::env::var(key).ok().and_then(|s| parse_u64(&s))
-}
-
-fn env_usize(key: &str) -> Option<usize> {
-    env_u64(key).map(|v| v as usize)
-}
-
-/// First seed of a sweep: `SOZU_SIM_SEED_BASE`, rounded down to a multiple
-/// of four by [`align_seed_base`]; `0` when unset.
-fn seed_base() -> u64 {
-    env_u64(SEED_BASE_ENV).map_or(0, align_seed_base)
-}
-
-fn swarm_enabled() -> bool {
-    !matches!(std::env::var("SOZU_SIM_SWARM"), Ok(v) if v.trim() == "0")
-}
-
-fn inclusive_seed(seed: u64) -> bool {
-    seed.is_multiple_of(4)
-}
-
 /// moonpool aborts a seed whose simulated time exceeds its run-time budget.
 /// `AdvanceClock` moves logical time by up to 3 s per step, so budget
 /// proportionally — this is logical time only, which moonpool runs in
 /// milliseconds.
 fn run_budget(steps: usize) -> Duration {
     Duration::from_secs((steps as u64).saturating_mul(10).saturating_add(3_600))
-}
-
-fn assert_no_failures(report: &SimulationReport) {
-    if report.failed_runs != 0 {
-        let errs: Vec<String> = report
-            .individual_metrics
-            .iter()
-            .filter_map(|r| r.as_ref().err().map(|e| format!("{e:?}")))
-            .collect();
-        panic!(
-            "failed_runs={} seeds_failing={:?}\nassertion_violations={:?}\ncoverage_violations={:?}\nerrors:\n{}",
-            report.failed_runs,
-            report.seeds_failing,
-            report.assertion_violations,
-            report.coverage_violations,
-            errs.join("\n---\n"),
-        );
-    }
 }
 
 fn workload(steps: usize, verbose: bool, swarm: bool) -> H2SimWorkload {
@@ -2108,37 +1987,9 @@ fn workload(steps: usize, verbose: bool, swarm: bool) -> H2SimWorkload {
 /// moonpool also lists it in `report.seeds_failing`.
 #[test]
 fn h2_simulation_seed_sweep() {
-    let steps = env_usize("SOZU_H2_SIM_STEPS").unwrap_or(400);
-    let swarm = swarm_enabled();
-
-    if let Some(seed) = env_u64("SOZU_H2_SIM_SEED") {
-        eprintln!("== H2 sim single-seed replay: seed={seed:#x} steps={steps} swarm={swarm} ==");
-        let report = SimulationBuilder::new()
-            .workload(workload(steps, true, swarm))
-            .set_debug_seeds(vec![seed])
-            // Without an explicit iteration count `SimulationBuilder` defaults
-            // to `UntilCoverageStable` and would keep drawing FRESH seeds after
-            // this one — fixing it to 1 is what makes this "replay that ONE
-            // seed" (the same fix the UDP and TCP preread replay paths carry).
-            .set_iterations(1)
-            .run_time_budget(run_budget(steps))
-            .run()
-            .expect("moonpool refused the simulation configuration");
-        assert_no_failures(&report);
-        return;
-    }
-
-    let seeds = env_usize("SOZU_H2_SIM_SEEDS").unwrap_or(256);
-    let base = seed_base();
-    eprintln!("== H2 sim sweep: {seeds} seeds from {base:#x} ==");
-    let report = SimulationBuilder::new()
-        .workload(workload(steps, false, swarm))
-        .set_debug_seeds(campaign_seeds(base, seeds))
-        .set_iterations(seeds)
-        .run_time_budget(run_budget(steps))
-        .run()
-        .expect("moonpool refused the simulation configuration");
-    assert_no_failures(&report);
+    CAMPAIGN.sweep(run_budget, |run| {
+        workload(run.steps, run.verbose, run.swarm)
+    });
 }
 
 /// Fast smoke test pinning one representative seed, swarm off so the pinned
@@ -2146,14 +1997,11 @@ fn h2_simulation_seed_sweep() {
 #[test]
 fn h2_simulation_replays_known_seed() {
     let steps = 600;
-    let report = SimulationBuilder::new()
-        .workload(workload(steps, false, false))
-        .set_debug_seeds(vec![0x5E_ED_C0_DE])
-        .set_iterations(1)
-        .run_time_budget(run_budget(steps))
-        .run()
-        .expect("moonpool refused the simulation configuration");
-    assert_no_failures(&report);
+    run_seeds(
+        vec![0x5E_ED_C0_DE],
+        run_budget(steps),
+        workload(steps, false, false),
+    );
 }
 
 /// **Property 1 — determinism.**
@@ -2168,23 +2016,16 @@ fn h2_simulation_is_deterministic() {
     fn fingerprint(seed: u64) -> (u64, usize, usize) {
         let steps = 300;
         let sink: FingerprintSink = Arc::new(Mutex::new(Vec::new()));
-        let report = SimulationBuilder::new()
-            .workload(H2SimWorkload {
-                steps,
-                verbose: false,
+        run_seeds(
+            vec![seed],
+            run_budget(steps),
+            H2SimWorkload {
                 sink: Some(sink.clone()),
                 // Swarm stays ON so the guard also covers the config draw: a
                 // nondeterministic draw would fork the trace.
-                swarm: true,
-                config_sink: None,
-                request_id_sink: None,
-            })
-            .set_debug_seeds(vec![seed])
-            .set_iterations(1)
-            .run_time_budget(run_budget(steps))
-            .run()
-            .expect("moonpool refused the simulation configuration");
-        assert_no_failures(&report);
+                ..workload(steps, false, true)
+            },
+        );
         let recorded = sink.lock().expect("fingerprint sink");
         *recorded.first().expect("workload recorded a fingerprint")
     }
@@ -2250,24 +2091,17 @@ fn h2_request_ids_are_a_pure_function_of_the_seed() {
     fn request_ids(seed: u64) -> (u64, usize, usize) {
         let steps = 300;
         let sink: RequestIdSink = Arc::new(Mutex::new(Vec::new()));
-        let report = SimulationBuilder::new()
-            .workload(H2SimWorkload {
-                steps,
-                verbose: false,
-                sink: None,
+        run_seeds(
+            vec![seed],
+            run_budget(steps),
+            H2SimWorkload {
+                request_id_sink: Some(sink.clone()),
                 // Swarm ON for the same reason the trace guard keeps it on:
                 // the per-seed configuration draw is itself part of what must
                 // reproduce.
-                swarm: true,
-                config_sink: None,
-                request_id_sink: Some(sink.clone()),
-            })
-            .set_debug_seeds(vec![seed])
-            .set_iterations(1)
-            .run_time_budget(run_budget(steps))
-            .run()
-            .expect("moonpool refused the simulation configuration");
-        assert_no_failures(&report);
+                ..workload(steps, false, true)
+            },
+        );
         let recorded = sink.lock().expect("request id sink");
         *recorded.first().expect("workload recorded request ids")
     }
@@ -2717,21 +2551,14 @@ fn h2_swarm_config_is_stable_across_draws() {
     fn draw(seed: u64) -> SwarmConfig {
         let steps = 8;
         let sink: ConfigSink = Arc::new(Mutex::new(Vec::new()));
-        let report = SimulationBuilder::new()
-            .workload(H2SimWorkload {
-                steps,
-                verbose: false,
-                sink: None,
-                swarm: true,
+        run_seeds(
+            vec![seed],
+            run_budget(steps),
+            H2SimWorkload {
                 config_sink: Some(sink.clone()),
-                request_id_sink: None,
-            })
-            .set_debug_seeds(vec![seed])
-            .set_iterations(1)
-            .run_time_budget(run_budget(steps))
-            .run()
-            .expect("moonpool refused the simulation configuration");
-        assert_no_failures(&report);
+                ..workload(steps, false, true)
+            },
+        );
         let recorded = sink.lock().expect("config sink");
         *recorded.first().expect("workload recorded a swarm config")
     }

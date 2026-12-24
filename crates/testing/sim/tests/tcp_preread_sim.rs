@@ -118,8 +118,8 @@ use std::{
 
 use async_trait::async_trait;
 use moonpool_sim::{
-    RandomProvider, SimContext, SimulationBuilder, SimulationReport, SimulationResult,
-    TimeProvider, Workload, buggify_with_prob, current_sim_seed,
+    RandomProvider, SimContext, SimulationResult, TimeProvider, Workload, buggify_with_prob,
+    current_sim_seed,
 };
 use sozu_lib::{
     protocol::{
@@ -128,7 +128,16 @@ use sozu_lib::{
     },
     router::pattern_trie::TrieNode,
 };
-use sozu_sim::{SEED_BASE_ENV, align_seed_base, campaign_seeds};
+use sozu_sim::{Campaign, align_seed_base, campaign_seeds, inclusive_seed, parse_u64, run_seeds};
+
+/// `SOZU_TCP_PREREAD_SIM_SEED`, `SOZU_TCP_PREREAD_SIM_SEEDS` and
+/// `SOZU_TCP_PREREAD_SIM_STEPS`, where a step is a connection.
+const CAMPAIGN: Campaign = Campaign {
+    harness: env!("CARGO_CRATE_NAME"),
+    knob: "TCP_PREREAD",
+    seeds: 256,
+    steps: 48,
+};
 
 // --------------------------------------------------------------------------
 // Hand-rolled ClientHello / TLS-record wire encoder.
@@ -970,17 +979,6 @@ struct SwarmConfig {
     fragmentation: bool,
 }
 
-/// `SOZU_SIM_SWARM=0` disables per-seed swarm draws (every seed then runs the
-/// historical all-features configuration with zero extra RNG consumption);
-/// unset or any other value leaves swarm on.
-fn swarm_enabled() -> bool {
-    !matches!(std::env::var("SOZU_SIM_SWARM"), Ok(v) if v.trim() == "0")
-}
-
-fn inclusive_seed(seed: u64) -> bool {
-    seed.is_multiple_of(4)
-}
-
 impl SwarmConfig {
     /// The inclusive all-features configuration (`C_D` in the paper).
     fn full() -> Self {
@@ -1587,57 +1585,11 @@ impl Workload for TcpPrereadSimWorkload {
     }
 }
 
-// --------------------------------------------------------------------------
-// Env-knob parsing (decimal or 0x-hex) + run-time budget.
-// --------------------------------------------------------------------------
-
-fn parse_u64(s: &str) -> Option<u64> {
-    let t = s.trim();
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16).ok()
-    } else {
-        t.parse::<u64>().ok()
-    }
-}
-
-fn env_u64(key: &str) -> Option<u64> {
-    std::env::var(key).ok().and_then(|s| parse_u64(&s))
-}
-
-fn env_usize(key: &str) -> Option<usize> {
-    env_u64(key).map(|v| v as usize)
-}
-
-/// First seed of a sweep: `SOZU_SIM_SEED_BASE`, rounded down to a multiple
-/// of four by [`align_seed_base`]; `0` when unset.
-fn seed_base() -> u64 {
-    env_u64(SEED_BASE_ENV).map_or(0, align_seed_base)
-}
-
 /// A connection's cost is dominated by its fragmentation schedule (up to
 /// one `handle_input` call per byte for one-byte-drip), not a fixed
 /// per-step cost, so the budget scales with the connection count generously.
 fn run_budget(connections: usize) -> Duration {
     Duration::from_secs((connections as u64).saturating_mul(20).saturating_add(600))
-}
-
-/// Panic with the full per-iteration error detail when any run failed.
-fn assert_no_failures(report: &SimulationReport) {
-    if report.failed_runs != 0 {
-        let errs: Vec<String> = report
-            .individual_metrics
-            .iter()
-            .filter_map(|r| r.as_ref().err().map(|e| format!("{e:?}")))
-            .collect();
-        panic!(
-            "failed_runs={} seeds_failing={:?}\nassertion_violations={:?}\ncoverage_violations={:?}\nerrors:\n{}",
-            report.failed_runs,
-            report.seeds_failing,
-            report.assertion_violations,
-            report.coverage_violations,
-            errs.join("\n---\n"),
-        );
-    }
 }
 
 // --------------------------------------------------------------------------
@@ -1650,65 +1602,21 @@ fn assert_no_failures(report: &SimulationReport) {
 /// enforces the hard per-class coverage gate.
 #[test]
 fn tcp_preread_simulation_seed_sweep() {
-    let connections = env_usize("SOZU_TCP_PREREAD_SIM_STEPS").unwrap_or(48);
-    let swarm = swarm_enabled();
-
-    // Single-seed replay mode: no coverage gate (one seed need not reach
-    // every class -- it's a debugging tool, not the sweep).
-    if let Some(seed) = env_u64("SOZU_TCP_PREREAD_SIM_SEED") {
-        eprintln!(
-            "== TCP preread sim single-seed replay: seed={seed:#x} connections={connections} \
-             swarm={swarm} =="
-        );
-        let report = SimulationBuilder::new()
-            .workload(TcpPrereadSimWorkload {
-                connections,
-                verbose: true,
-                coverage: None,
-                fingerprint_sink: None,
-                swarm,
-                config_sink: None,
-            })
-            .set_debug_seeds(vec![seed])
-            // Without an explicit iteration count, `SimulationBuilder`
-            // defaults to `UntilCoverageStable` (up to 1000 iterations) and
-            // would keep drawing FRESH random seeds after this one -- fixing
-            // it to 1 is what actually makes this "replay that ONE seed",
-            // matching the documented `SOZU_TCP_PREREAD_SIM_SEED` contract.
-            .set_iterations(1)
-            .run_time_budget(run_budget(connections))
-            .run()
-            .expect("moonpool refused the simulation configuration");
-        assert_no_failures(&report);
-        return;
-    }
-
-    let seeds = env_usize("SOZU_TCP_PREREAD_SIM_SEEDS").unwrap_or(256);
-    let base = seed_base();
-    eprintln!("== TCP preread sim sweep: {seeds} seeds from {base:#x} ==");
     let coverage: CoverageSink = Arc::new(Mutex::new(CoverageTally::default()));
-    let report = SimulationBuilder::new()
-        .workload(TcpPrereadSimWorkload {
-            connections,
-            verbose: false,
-            coverage: Some(coverage.clone()),
-            fingerprint_sink: None,
-            swarm,
-            config_sink: None,
-        })
-        .set_debug_seeds(campaign_seeds(base, seeds))
-        .set_iterations(seeds)
-        .run_time_budget(run_budget(connections))
-        .run()
-        .expect("moonpool refused the simulation configuration");
-    assert_no_failures(&report);
-
-    let tally = *coverage.lock().unwrap();
-    eprintln!(
-        "tcp_preread_simulation_seed_sweep: seeds={seeds} connections_per_seed={connections} \
-         tally={tally:?}"
-    );
-    tally.assert_full_coverage();
+    let report = CAMPAIGN.sweep(run_budget, |run| TcpPrereadSimWorkload {
+        connections: run.steps,
+        verbose: run.verbose,
+        coverage: run.counted.then(|| coverage.clone()),
+        fingerprint_sink: None,
+        swarm: run.swarm,
+        config_sink: None,
+    });
+    // One seed replayed alone need not reach every class.
+    if report.is_some() {
+        let tally = *coverage.lock().unwrap();
+        eprintln!("tcp_preread_simulation_seed_sweep: tally={tally:?}");
+        tally.assert_full_coverage();
+    }
 }
 
 /// Fast smoke test pinning one representative seed. Swarm is off so the
@@ -1718,21 +1626,18 @@ fn tcp_preread_simulation_seed_sweep() {
 #[test]
 fn tcp_preread_simulation_replays_known_seed() {
     let connections = 64;
-    let report = SimulationBuilder::new()
-        .workload(TcpPrereadSimWorkload {
+    run_seeds(
+        vec![0xFEED_ACE5],
+        run_budget(connections),
+        TcpPrereadSimWorkload {
             connections,
             verbose: false,
             coverage: None,
             fingerprint_sink: None,
             swarm: false,
             config_sink: None,
-        })
-        .set_debug_seeds(vec![0xFEED_ACE5])
-        .set_iterations(1)
-        .run_time_budget(run_budget(connections))
-        .run()
-        .expect("moonpool refused the simulation configuration");
-    assert_no_failures(&report);
+        },
+    );
 }
 
 /// Determinism guard: the same seed yields an identical observable trace
@@ -1745,8 +1650,10 @@ fn tcp_preread_simulation_is_deterministic() {
     fn fingerprint(seed: u64) -> u64 {
         let connections = 32;
         let sink: FingerprintSink = Arc::new(Mutex::new(Vec::new()));
-        let report = SimulationBuilder::new()
-            .workload(TcpPrereadSimWorkload {
+        run_seeds(
+            vec![seed],
+            run_budget(connections),
+            TcpPrereadSimWorkload {
                 connections,
                 verbose: false,
                 coverage: None,
@@ -1755,13 +1662,8 @@ fn tcp_preread_simulation_is_deterministic() {
                 // draw itself (a nondeterministic draw would fork the trace).
                 swarm: true,
                 config_sink: None,
-            })
-            .set_debug_seeds(vec![seed])
-            .set_iterations(1)
-            .run_time_budget(run_budget(connections))
-            .run()
-            .expect("moonpool refused the simulation configuration");
-        assert_no_failures(&report);
+            },
+        );
         let v = sink.lock().unwrap();
         *v.first().expect("workload recorded a fingerprint")
     }
@@ -1783,21 +1685,18 @@ fn tcp_swarm_config_is_stable_across_draws() {
     fn draw(seed: u64) -> SwarmConfig {
         let connections = 4;
         let sink: ConfigSink = Arc::new(Mutex::new(Vec::new()));
-        let report = SimulationBuilder::new()
-            .workload(TcpPrereadSimWorkload {
+        run_seeds(
+            vec![seed],
+            run_budget(connections),
+            TcpPrereadSimWorkload {
                 connections,
                 verbose: false,
                 coverage: None,
                 fingerprint_sink: None,
                 swarm: true,
                 config_sink: Some(sink.clone()),
-            })
-            .set_debug_seeds(vec![seed])
-            .set_iterations(1)
-            .run_time_budget(run_budget(connections))
-            .run()
-            .expect("moonpool refused the simulation configuration");
-        assert_no_failures(&report);
+            },
+        );
         let v = sink.lock().unwrap();
         *v.first().expect("workload recorded a swarm config")
     }

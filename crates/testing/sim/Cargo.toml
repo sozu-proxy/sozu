@@ -16,6 +16,10 @@ rust-version = "1.98.0"
 # Test-only harness crate: never published, never linked by the `sozu` binary.
 publish = false
 
+[dependencies]
+# moonpool-sim drives the seeded runtime / virtual clock / RNG / fault injection.
+moonpool-sim = { workspace = true }
+
 [dev-dependencies]
 async-trait = { workspace = true }
 # The two sources a request ULID is built from. `tests/h2_simulation.rs`
@@ -25,8 +29,6 @@ async-trait = { workspace = true }
 # `sozu-lib` already depends on both, and this crate is `publish = false`.
 rand = { workspace = true }
 rusty_ulid = { workspace = true }
-# moonpool-sim drives the seeded runtime / virtual clock / RNG / fault injection.
-moonpool-sim = { workspace = true }
 # A provider only so sozu-lib resolves one and compiles: no simulated core
 # touches TLS. It is the workspace default, `crypto-aws-lc-rs`, so a
 # `--workspace` build, which unifies this dev-dependency's features with the
