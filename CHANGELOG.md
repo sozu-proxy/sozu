@@ -547,6 +547,12 @@
 
 - A response that its backend cut short with a reset no longer passes for a whole one. A body without `Content-Length` nor chunked encoding ends when the backend closes its connection, but not when that connection breaks (RFC 9112 §8), and Sōzu took the one for the other. An HTTP/2 client now gets `RST_STREAM(INTERNAL_ERROR)` in place of the end of the response, and `h1.backend_eof_before_message_complete` counts it. For an HTTP/1.1 client the connection closes, as it does behind a whole body of that kind: the protocol has no other word for it.
 
+<!-- changelog-slot:download-during-a-soft-stop -->
+
+### Fixed
+
+- An HTTP/2 client that downloads while its worker stops, an upgrade included, gets the whole response. When the client took it more slowly than the backend gave it, the download could stand still in the middle, although client and backend were both ready to go on, until the worker cut it after `h2_graceful_shutdown_deadline_seconds`, 5 s by default. HTTP/1.1 clients are not concerned.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added

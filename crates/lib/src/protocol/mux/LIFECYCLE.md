@@ -1341,6 +1341,29 @@ Pinned by `a_frame_behind_an_answered_upload_is_read`,
 `test_h2_window_update_behind_an_upload_that_timed_out_is_read`
 (`crates/testing/e2e/src/tests/h2_window_update_tests.rs`).
 
+### 5.6 A response without room holds its backend back
+
+One buffer also holds what a backend answers on a stream until the client takes
+it. When it has no room left, the backend connection stops reading. An HTTP/1.1
+one drops its READABLE event (`parked_on_buffer_pressure`), which the kernel
+does not raise again for bytes that are in the socket already. An HTTP/2 one
+drops its READABLE interest when the next frame does not fit, `expect_read`
+naming the stream, and its other streams wait with it.
+
+No event says that the client took a part of the response, so
+`Mux::resume_backends` asks every backend whether it has room now
+(`Connection::try_resume_reading`). `Mux::ready_inner` does so after each of its
+writes to the client, and at the start of each pass for the writes made outside
+of one, by a timeout (`Mux::timeout_inner`) or by a drain
+(`Mux::drive_frontend_shutdown_io`, §8.3). The event that let the client's socket
+take these brings that pass, but the pass has nothing left to write, and the
+backend slept behind it: a slow HTTP/2 download stood still in the middle of a
+soft stop, until the forced close cut it.
+
+Pinned by `a_backend_reads_on_behind_what_a_drain_wrote` (`mod.rs`), and end to
+end by `test_a_download_goes_on_while_its_worker_stops`
+(`crates/testing/e2e/src/tests/h2_drain_tests.rs`).
+
 ---
 
 ## 6. `shrink_trailing_recycle` (mod.rs)
@@ -1730,7 +1753,7 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
    client. A dead backend the check keeps for the bytes it still has to
    deliver, or for the tunnel behind a 101 (`Connection::has_buffer_pressure`),
    is not work: it waits for the client to drain the stream buffer, which
-   `Connection::try_resume_reading` signals, or to take that 101 (§7.7).
+   `Connection::try_resume_reading` signals (§5.6), or to take that 101 (§7.7).
    Counting its HUP spun the loop to the budget whenever a slow
    client downloaded a response its backend had already sent whole and
    closed ([#1819](https://github.com/sozu-proxy/sozu/issues/1819)). Reaching
@@ -2502,7 +2525,8 @@ shutdown or listener reload. It:
    Unlike the event loop, the pass also reads an H1 client whose request is
    whole. What it finds starts a request that will never be served, but left
    unread it would turn the close into a reset, and the client would lose the
-   end of the response in flight.
+   end of the response in flight. What the pass writes makes room for the
+   backend, which the next `Mux::ready` pass wakes (§5.6).
 3. Checks the graceful-shutdown forced-close deadline: when
    `ConnectionH2::graceful_shutdown_deadline_elapsed` (`h2.rs`) returns
    `true` (i.e. `drain.started_at + drain.graceful_shutdown_deadline <=

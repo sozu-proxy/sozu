@@ -1,7 +1,7 @@
 //! What a soft stop owes to an HTTP/2 client whose connection is not at rest:
 //! the SETTINGS that open the connection, a page of Sōzu that a closed window
 //! holds back, the end of a request that is answered already, the rest of a
-//! frame that is dropped.
+//! frame that is dropped, the rest of a download.
 //!
 //! The worker announces its stop with GOAWAY(2^31-1), and sends the final
 //! GOAWAY, which names the last request it took, once those requests are over
@@ -10,26 +10,34 @@
 use std::{
     io::Write,
     net::SocketAddr,
+    os::fd::AsRawFd,
     thread,
     time::{Duration, Instant},
 };
 
+use sozu_command_lib::proto::command::{
+    PathRule, RequestHttpFrontend, UpdateHttpsListenerConfig, request::RequestType,
+};
 use sozu_lib::metrics::names::backend::BYTES_IN;
 
 use super::{
     h1_unsolicited_upgrade_tests::read_to_eof,
     h2_utils::{
         H2_CLIENT_PREFACE, H2_FLAG_END_STREAM, H2_FRAME_GOAWAY, H2_FRAME_SETTINGS, H2Frame,
-        contains_goaway, extract_rst_streams, h2_handshake, h2_handshake_with_initial_window,
-        parse_h2_frames, raw_h2_connection, setup_h2_listener_only, stream_status_matches,
+        contains_goaway, drain_h2_stream_streaming, extract_rst_streams, h2_handshake,
+        h2_handshake_with_initial_window, parse_h2_frames, raw_h2_connection, set_socket_buffer,
+        setup_h2_listener_only, setup_h2_listener_with, stream_status_matches,
     },
     interim_response_tests::{
         BUDGET, GET, POST, RawFrame, TlsStream, accept, body_of, finish_stopped, frames_until,
         receive, request, setup,
     },
     silent_connection_tests::{await_metric, query_metric},
+    tests::create_local_address,
 };
 use crate::{
+    mock::chunked_flush_h1_backend::{ChunkedFlushConfig, ChunkedFlushH1Backend, TransferEncoding},
+    port_registry::bind_std_listener,
     sozu::worker::Worker,
     tests::{State, repeat_until_error_or},
 };
@@ -290,6 +298,125 @@ fn test_a_drain_waits_for_the_rest_of_a_frame_that_is_dropped() {
             2,
             "H2: a soft stop in the middle of a frame that is dropped",
             try_a_drain_waits_for_the_rest_of_a_frame_that_is_dropped
+        ),
+        State::Success
+    );
+}
+
+/// A client downloads while its worker stops, beside others whose backend
+/// never answers. On each turn of its event loop the worker asks every session
+/// how far it is (`Mux::shutting_down`), and for an HTTP/2 client it writes
+/// there too: it takes the room that this client has just made in its socket,
+/// before the pass that this room brings. Nothing woke the backend behind that
+/// write, so the download stood still, and the deadline of the drain cut it.
+///
+/// Which of the two comes first is a race. The other clients, which the worker
+/// asks before this one, give the first more time, and small sockets run the
+/// race more often: without the fix, the download was cut in six runs of six.
+///
+/// TO SEE THIS RED: in `Mux::ready_inner`
+/// (`crates/lib/src/protocol/mux/mod.rs`), drop the first call of
+/// `Mux::resume_backends`.
+fn try_a_download_goes_on_while_its_worker_stops() -> State {
+    const BODY: usize = 8 * 1024 * 1024;
+    const OTHERS: usize = 20;
+    const SOCKET_BUFFER: libc::c_int = 64 * 1024;
+
+    let (mut worker, port, front_address) =
+        setup_h2_listener_with("H2-DRAIN-DOWNLOAD", |listener| {
+            set_socket_buffer(listener, libc::SO_SNDBUF, SOCKET_BUFFER);
+        });
+    let front = SocketAddr::from(([127, 0, 0, 1], port));
+    let [large, mute] = [(); 2].map(|()| create_local_address());
+    // A loaded machine may need more than the 5 s of a drain.
+    worker.send_proxy_request_type(RequestType::UpdateHttpsListener(
+        UpdateHttpsListenerConfig {
+            address: front_address,
+            h2_graceful_shutdown_deadline_seconds: Some(60),
+            ..Default::default()
+        },
+    ));
+    worker.send_proxy_request_type(RequestType::AddCluster(Worker::default_cluster("mute")));
+    worker.send_proxy_request_type(RequestType::AddHttpsFrontend(RequestHttpFrontend {
+        path: PathRule::prefix("/mute".to_owned()),
+        ..Worker::default_http_frontend("mute", front)
+    }));
+    for (cluster, address) in [("cluster_0", large), ("mute", mute)] {
+        worker.send_proxy_request_type(RequestType::AddBackend(Worker::default_backend(
+            cluster, cluster, address, None,
+        )));
+    }
+    worker.read_to_last();
+    let backend = ChunkedFlushH1Backend::start(
+        large,
+        ChunkedFlushConfig {
+            body_size: BODY,
+            chunk_size: 64 * 1024,
+            inter_chunk_delay: Duration::ZERO,
+            transfer_encoding: TransferEncoding::ContentLength,
+            tcp_nodelay: false,
+            truncate_at_byte: None,
+            body: None,
+            extra_response_headers: Vec::new(),
+            content_type: None,
+        },
+    );
+    // The kernel accepts the connections of the worker, and nobody reads them.
+    let _mute = bind_std_listener(mute, "a backend that never answers");
+    let ask = [
+        H2_CLIENT_PREFACE,
+        &H2Frame::settings(&[]).encode(),
+        &H2Frame::headers(1, request(GET, "/mute"), true, true).encode(),
+    ]
+    .concat();
+    let others = [(); OTHERS].map(|()| {
+        let mut other = raw_h2_connection(front);
+        write(&mut other, &ask);
+        other
+    });
+
+    let mut tls = raw_h2_connection(front);
+    set_socket_buffer(tls.sock.as_raw_fd(), libc::SO_RCVBUF, SOCKET_BUFFER);
+    h2_handshake_with_initial_window(&mut tls, 0);
+    let get = H2Frame::headers(1, request(GET, "/large"), true, true);
+    write(&mut tls, &get.encode());
+    let head = frames_until(&mut tls, &|frames| stream_status_matches(frames, 1, 200));
+
+    worker.soft_stop();
+    let announced = frames_until(&mut tls, &contains_goaway);
+    // Room for the whole body: only the socket holds it back.
+    for stream in [0, 1] {
+        let window = H2Frame::window_update(stream, BODY as u32);
+        write(&mut tls, &window.encode());
+    }
+    let download = drain_h2_stream_streaming(&mut tls, 1, 4 * BUDGET, u32::MAX);
+    println!(
+        "the client got {} octets of {BODY}, end: {}, in {:?}",
+        download.body_bytes, download.end_stream_seen, download.elapsed
+    );
+    drop((tls, others, backend));
+    finish_stopped(
+        worker,
+        "a download while its worker stops",
+        &[
+            (
+                "the head came alone",
+                stream_status_matches(&head, 1, 200) && body_of(&head, 1).is_empty(),
+            ),
+            ("the drain is announced", goaways(&announced) == [ANNOUNCED]),
+            ("the whole body", download.body_bytes == BODY),
+            ("its end", download.end_stream_seen),
+        ],
+    )
+}
+
+#[test]
+fn test_a_download_goes_on_while_its_worker_stops() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "H2->H1: a soft stop during a download",
+            try_a_download_goes_on_while_its_worker_stops
         ),
         State::Success
     );

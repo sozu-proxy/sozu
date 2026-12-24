@@ -1706,14 +1706,24 @@ pub(crate) fn connect_with_small_receive_buffer(addr: SocketAddr) -> std::net::T
 pub(crate) fn grow_receive_buffer(client: &std::net::TcpStream) {
     use std::os::fd::AsRawFd;
 
-    let size: libc::c_int = 1 << 20;
-    // SAFETY: `size` is a valid `c_int` for `SO_RCVBUF`, and `client` outlives
-    // the call.
+    set_socket_buffer(client.as_raw_fd(), libc::SO_RCVBUF, 1 << 20);
+}
+
+/// Set `option` of `socket`, `SO_RCVBUF` or `SO_SNDBUF`, to `size`: what it
+/// holds stays about that small, where the kernel would let it grow to
+/// megabytes. The sockets that a listener accepts inherit it.
+pub(crate) fn set_socket_buffer(
+    socket: std::os::fd::RawFd,
+    option: libc::c_int,
+    size: libc::c_int,
+) {
+    // SAFETY: `size` is a valid `c_int` for both options and outlives the
+    // call. A `socket` that is not open makes it fail, which is checked.
     let rc = unsafe {
         libc::setsockopt(
-            client.as_raw_fd(),
+            socket,
             libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
+            option,
             &size as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         )
@@ -1721,7 +1731,7 @@ pub(crate) fn grow_receive_buffer(client: &std::net::TcpStream) {
     assert_eq!(
         rc,
         0,
-        "could not grow SO_RCVBUF: {}",
+        "could not size a socket buffer: {}",
         std::io::Error::last_os_error()
     );
 }
