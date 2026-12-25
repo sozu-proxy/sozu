@@ -1745,7 +1745,10 @@ pub enum HttpsListenerCmd {
             help = "path to file of the 503 answer sent to the client when a cluster has no backends available"
         )]
         answer_503: Option<String>,
-        #[clap(long = "tls-versions", help = "list of TLS versions to use")]
+        #[clap(
+            long = "tls-versions",
+            help = "TLS version to accept, TLS_V12 or TLS_V13; repeat the option for several. Default: both"
+        )]
         tls_versions: Vec<TlsVersion>,
         #[clap(
             long = "tls-cipher-list",
@@ -1773,7 +1776,7 @@ pub enum HttpsListenerCmd {
         front_timeout: Option<u32>,
         #[clap(
             long = "back-timeout",
-            help = "maximum time of inactivity for a frontend socket"
+            help = "maximum time of inactivity for a backend socket"
         )]
         back_timeout: Option<u32>,
         #[clap(

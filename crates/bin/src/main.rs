@@ -15,7 +15,7 @@
 //! For instance:
 //!
 //! ```
-//! sozu --config config.toml listener http add --address 127.0.0.1:8080
+//! sozu --config config.toml listener http add -a 127.0.0.1:8080
 //! ```
 //!
 //!
