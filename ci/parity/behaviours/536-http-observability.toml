@@ -26,6 +26,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "A client value that is not UTF-8 is in the access log, each octet that is not text written %XX"
+tests = []
+gap = "The initial state forwarded such a user agent, X-Request-Id or X-Forwarded-For and left it out of the log. `a_client_value_that_is_not_utf8_is_forwarded_and_recorded` and `test_access_log_holds_a_value_that_is_not_utf8` came with the fix."
+
+[[behaviour]]
 name = "A request rejected for its headers is logged with its method and path, and never with a Host that was not validated"
 tests = [
   "sozu_lib::protocol::mux::h1::tests::a_cl_te_rejection_keeps_the_whole_request_line_in_the_access_log",

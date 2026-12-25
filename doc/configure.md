@@ -7138,7 +7138,10 @@ otherwise Sōzu generates one from the request ULID, the value it also writes
 in `Sozu-Id` and `%REQUEST_ID`. That ULID is fresh for every request, including
 each request of an HTTP/1.1 keep-alive connection. The value also lands on the
 access log's `x_request_id` field — same value Sōzu forwarded to the backend,
-end to end.
+end to end. A client value that is not UTF-8 is forwarded unchanged too, and the
+log writes `%XX` for each of its octets that is not text, as it does for a
+`User-Agent` or an `X-Forwarded-For`
+([what a client can write in a line](observability.md#what-a-client-can-write-in-a-line)).
 
 | Metric                         | Type    | Scope | Description                                                                                               |
 | ------------------------------ | ------- | ----- | --------------------------------------------------------------------------------------------------------- |

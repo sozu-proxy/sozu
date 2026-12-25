@@ -71,6 +71,12 @@
 - A message of the log takes one line. A line break, a carriage return or a NUL in a value that the message quotes, such as a cluster id or the answer of a worker, is written `\n`, `\r` or `\0`, as two characters: the rest of the value no longer reads as another message. The messages of Sōzu that took several lines, such as the state of a session closed because it no longer moved, take one too. Only a `trace!` keeps its lines, and release builds have none. See [`doc/observability.md`](doc/observability.md#a-message-is-one-line).
 - A line of a log file (`file://`) takes a third less processor time: 1.5 µs instead of 2.3 µs for an access log, 0.7 µs instead of 1.0 µs for a message.
 
+<!-- changelog-slot:logged-value-not-utf8 -->
+
+### Fixed
+
+- The access log holds a `User-Agent`, an `X-Request-Id` or an `X-Forwarded-For` that is not UTF-8. An HTTP/2 client can send one, and so can an HTTP/1.1 client of a Sōzu built with `tolerant-http1-parser`. Sōzu forwarded it, and logged the request as if it had none. Both formats now hold the value, with `%XX` in place of each octet that is not text: `café` in Latin-1 reads `caf%E9`. The reason phrase of a backend is logged the same way. In a build with debug assertions, such an `X-Request-Id` also stopped the worker; a release build has none of them. See [`doc/observability.md`](doc/observability.md#what-a-client-can-write-in-a-line).
+
 <!-- changelog-slot:log-line-in-pieces -->
 
 ### Security

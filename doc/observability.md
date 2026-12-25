@@ -587,15 +587,25 @@ user agent, and any non-ASCII character of an HTTP/2 `:path`, `:authority` or
 user agent. The formatter is the one place every value goes through, whichever
 parser accepted it.
 
-The protobuf format carries each value as its own field, as sent, and is not
-changed.
+The protobuf format carries each value as its own field, as sent.
+
+A field value can also hold octets that are not UTF-8 (`obs-text`, RFC 9110
+§5.5): over HTTP/2, or over HTTP/1.1 with `tolerant-http1-parser`. Sōzu forwards
+them as they are, and a protobuf `string` cannot carry them. So the `User-Agent`,
+the `X-Request-Id` and the `X-Forwarded-For` of a request, and the reason phrase
+of a response, are recorded with `%XX` in place of each octet that is not part of
+a character (`logged_value`, `crates/lib/src/protocol/kawa_h1/editor.rs`), and
+both formats hold that: a `café` sent in Latin-1 reads `caf%E9`.
 
 Covered by the unit tests of `crates/command/src/logging/display.rs`
 (`no_character_reaches_the_line_unless_it_is_printable_ascii`, which tries
 every Unicode scalar value, and
 `an_endpoint_is_four_columns_of_one_line_whatever_the_client_sent`), by
 `crates/command/tests/access_log_allocations.rs`, whose record holds values that need
-escaping, and end to end by `test_access_log_client_values_stay_in_their_column`
+escaping, by those of `logged_value`
+(`a_client_value_that_is_not_utf8_is_forwarded_and_recorded` and the two beside
+it), and end to end by `test_access_log_client_values_stay_in_their_column` and
+`test_access_log_holds_a_value_that_is_not_utf8`
 (`crates/testing/e2e/src/tests/access_log_tests.rs`).
 
 ### A message is one line

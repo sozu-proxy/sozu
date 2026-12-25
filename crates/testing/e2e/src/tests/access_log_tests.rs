@@ -539,6 +539,82 @@ fn try_access_log_of_a_404_names_no_backend() -> State {
     }
 }
 
+/// One HTTP/2 request with a user agent in Latin-1 and an `X-Request-Id` that
+/// is no text at all. Both are legal field values (RFC 9110 §5.5) and neither
+/// is UTF-8.
+fn try_access_log_holds_a_value_that_is_not_utf8() -> State {
+    let front_address = create_local_address();
+    let capture = WorkerLogCapture::new("access-log-not-utf8");
+    let (config, listeners, state) = Worker::empty_http_config(front_address);
+    let mut worker = Worker::start_new_worker_owned_with_logging(
+        WORKER_TAG,
+        config,
+        listeners,
+        state,
+        &capture.target(),
+        "info",
+    );
+    let mut builder = ListenerBuilder::new_http(front_address.into());
+    builder.with_h2c_prior_knowledge(true);
+    worker.send_proxy_request_type(RequestType::AddHttpListener(
+        builder.to_http(None).expect("valid HTTP listener"),
+    ));
+    worker.send_proxy_request_type(RequestType::ActivateListener(ActivateListener {
+        interface: None,
+        address: front_address.into(),
+        proxy: ListenerType::Http.into(),
+        from_scm: false,
+    }));
+    worker.send_proxy_request_type(RequestType::AddCluster(Worker::default_cluster(
+        "cluster_0",
+    )));
+    worker.send_proxy_request_type(RequestType::AddHttpFrontend(RequestHttpFrontend {
+        hostname: String::from("localhost"),
+        ..Worker::default_http_frontend("cluster_0", front_address)
+    }));
+    let back_address = create_local_address();
+    worker.send_proxy_request_type(RequestType::AddBackend(Worker::default_backend(
+        "cluster_0",
+        "cluster_0-0",
+        back_address,
+        None,
+    )));
+    let mut backend = AsyncBackend::spawn_detached_backend(
+        "ACCESS-LOG-NOT-UTF8-BACKEND",
+        back_address,
+        SimpleAggregator::default(),
+        AsyncBackend::http_handler("pong"),
+    );
+    worker.read_to_last();
+
+    let status = h2_status(
+        front_address,
+        &[
+            (b":method", b"GET"),
+            (b":scheme", b"http"),
+            (b":authority", b"localhost"),
+            (b":path", b"/latin-1"),
+            (b"user-agent", b"caf\xe9 1.0"),
+            (b"x-request-id", b"\xff\xa0"),
+        ],
+    );
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+    let _ = backend.stop_and_get_aggregator();
+
+    let lines = capture.lines_containing("-ACCESS");
+    let line_ok = matches!(&lines[..], [line]
+    if with_trace_column_as_none(body(line)).ends_with(
+        "[user-agent=caf%E9_1.0] None http localhost GET /latin-1 200 | H2::Complete"
+    ));
+    if status == Some(200) && line_ok && stopped {
+        State::Success
+    } else {
+        println!("{WORKER_TAG} - status={status:?} stopped={stopped} lines={lines:#?}");
+        State::Fail
+    }
+}
+
 /// `with_trace_column_as_none` reads the trace column of a build with the
 /// `opentelemetry` feature, here a line that build logged for the control
 /// request, and leaves every other line as it is.
@@ -610,6 +686,26 @@ fn test_access_log_of_a_404_names_no_backend() {
             2,
             "the access log of a 404 behind a request that a backend served",
             try_access_log_of_a_404_names_no_backend
+        ),
+        State::Success
+    );
+}
+
+/// The access log holds the user agent of a client that does not write UTF-8,
+/// each octet that is not text as `%XX`, and the worker outlives such an
+/// `X-Request-Id`.
+///
+/// TO SEE THIS RED: in `HttpContext::on_request_headers`
+/// (`crates/lib/src/protocol/kawa_h1/editor.rs`), record the two values with
+/// `.and_then(|data| from_utf8(data).ok())` again. The worker panics on the
+/// `X-Request-Id`; without that header, the line has no user agent.
+#[test]
+fn test_access_log_holds_a_value_that_is_not_utf8() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "Access log: a value that is not UTF-8",
+            try_access_log_holds_a_value_that_is_not_utf8,
         ),
         State::Success
     );
