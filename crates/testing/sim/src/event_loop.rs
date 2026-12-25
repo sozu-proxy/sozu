@@ -75,6 +75,30 @@ pub fn metrics(names: &[&str]) -> BTreeMap<String, i64> {
     worker.proxy.into_iter().map(value).collect()
 }
 
+/// What a counter says of a cluster.
+pub fn count_of(cluster: &str, counter: &str) -> i64 {
+    let options = QueryMetricsOptions {
+        cluster_ids: vec![cluster.to_owned()],
+        metric_names: vec![counter.to_owned()],
+        ..Default::default()
+    };
+    let content = METRICS.with_borrow_mut(|metrics| metrics.query(&options));
+    let content = content.expect("a local metric").content_type;
+    let Some(ContentType::WorkerMetrics(mut worker)) = content else {
+        panic!("a worker answers with its metrics");
+    };
+    let metric = worker
+        .clusters
+        .get_mut(cluster)
+        .and_then(|of_cluster| of_cluster.cluster.remove(counter))
+        .and_then(|metric| metric.inner);
+    match metric {
+        None => 0,
+        Some(Inner::Count(count)) => count,
+        other => panic!("{counter} is {other:?}"),
+    }
+}
+
 /// The worker of this thread: its sessions, its clock and its timers.
 ///
 /// A harness drops it after everything that reads the clock.

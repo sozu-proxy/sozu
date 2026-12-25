@@ -4271,6 +4271,7 @@ mod sni_routing_tests {
 
     use super::*;
     use crate::{
+        backends::max_connections_tests::cluster_count,
         retry::RetryPolicy,
         testing::{ServerParts, prebuild_server, provide_port},
         transport::{MemoryNetwork, MemoryTransport},
@@ -7138,14 +7139,18 @@ mod sni_routing_tests {
         }
     }
 
-    /// A dial that fails at once spends an attempt, as a connect refused later does.
-    /// Here one of each spends the two attempts of the session, which closes and
-    /// leaves the third backend alone.
+    /// A dial that fails at once spends an attempt and is counted, as a connect refused
+    /// later is. Here one of each spends the two attempts of the session, which closes
+    /// and leaves the third backend alone.
     ///
     /// To SEE THIS RED: delete `self.connection_attempt += 1` in `dial_backend`. The
     /// session then calls the third backend too: "both attempts are spent" fails.
+    /// Or delete the `incr!` of `BackendMap::backend_from_cluster_id`: "both are
+    /// counted" fails.
     #[test]
     fn a_dial_that_fails_at_once_spends_an_attempt() {
+        let count = || cluster_count("memory", names::backend::CONNECTIONS_ERROR);
+        let counted_before = count();
         let memory = MemorySession::new(b"ping", 3);
         memory.sessions.borrow_mut().max_connection_attempts = 2;
         assert!(memory.event(memory.front_token, Ready::WRITABLE));
@@ -7164,6 +7169,7 @@ mod sni_routing_tests {
             .iter()
             .map(|backend| backend.borrow().failures);
         assert_eq!(failures.sum::<usize>(), 2, "both attempts are spent");
+        assert_eq!(count() - counted_before, 2, "both are counted");
     }
 
     /// A session dialed from a state that is not `Pipe` yet, plus everything

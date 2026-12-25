@@ -3562,6 +3562,12 @@ impl<
         let socket = match dialed {
             Ok(socket) => socket,
             Err(io_error) => {
+                incr!(
+                    names::backend::CONNECTIONS_ERROR,
+                    Some(&cluster_id),
+                    Some(&backend.backend_id),
+                    backend.metric_incarnation()
+                );
                 context.backend_deltas.push(BackendDelta {
                     slot: backend.slot(),
                     change: BackendChange::DialFailed(context.now),

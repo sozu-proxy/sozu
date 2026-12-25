@@ -185,6 +185,12 @@
 
 - A TCP client is sent to another backend when the connect to the first one fails at once. This happens when the service behind a `unix_path` is stopped or too busy to accept, when Sōzu has no route to the backend, and when no local port is left to reach it. Until now Sōzu closed the client's connection, even with another backend ready. A backend that fails is left aside for a second or more, so each new attempt on it cost one client. The session now calls the next backend in the same turn of the event loop, up to `max_connection_attempts`, as it does when a backend refuses the connection a moment later, and as HTTP requests do. The log says `Error connecting to backend, trying again`, with the reason.
 
+<!-- changelog-slot:connect-fails-at-once-counted -->
+
+### Fixed
+
+- `backend.connections.error` counts the connects that fail at once, for HTTP and for TCP: the service behind a `unix_path` is stopped or too busy to accept, Sōzu has no route to the backend, or no local port is left to reach it. Until now it counted only a connect refused a moment later and one that reached `connect_timeout`, though the documentation said that a missing socket file is counted. The backend was already left aside for a second or more, and `backend.passive.errors.connect` already counted it.
+
 <!-- changelog-slot:tcp-short-proxy-header -->
 
 ### Fixed

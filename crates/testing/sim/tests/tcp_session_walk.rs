@@ -14,8 +14,8 @@
 //! 3. **A session closes for a reason** that its peers can see. When one of them
 //!    ended its stream cleanly, the other was handed everything it sent.
 //! 4. **A connect that fails**, at once or later, is charged to the backend that was
-//!    called, once. The session calls again while it has attempts left and a backend
-//!    to call.
+//!    called, once, and its cluster counts it. The session calls again while it has
+//!    attempts left and a backend to call.
 //! 5. **Timeouts** close a session when they are due, not before, and not long
 //!    after.
 //! 6. **Accounts.** Buffers, tokens, connections, limits per address and gauges
@@ -495,6 +495,8 @@ struct Worker {
     closed: Vec<usize>,
     /// How many ClientHellos the proxy counted so far, good or bad.
     verdicts: usize,
+    /// How many connects to the backends of each service failed so far.
+    failed: Vec<usize>,
     unplugged: BTreeSet<SocketAddr>,
 
     buffer: usize,
@@ -702,13 +704,13 @@ impl Worker {
         let services = Rc::clone(&self.services);
         let world = self.world.borrow();
         let Client {
-            service,
+            service: number,
             source,
             prelude,
             valid,
             ..
         } = world.clients[&client];
-        let service = &services[service];
+        let service = &services[number];
         let front = self.network.connection(world.peers[client].id);
         let view = |who: usize| self.network.connection(world.peers[who].id);
         let is_event = |token: Token| matches!(cause, Cause::Event(of, _) if of == token);
@@ -785,7 +787,14 @@ impl Worker {
                     _ => "says nothing of",
                 }
             );
+            self.failed[number] += backend.failures - base;
         }
+        let counted = event_loop::count_of(&service.cluster, names::backend::CONNECTIONS_ERROR);
+        assert_eq!(
+            counted, self.failed[number] as i64,
+            "connects to {} that failed, by its counter",
+            service.cluster
+        );
 
         // The calls that it made.
         let new_dials = &session.dials[before.dials..];
@@ -1341,6 +1350,7 @@ impl Model for Worker {
         if amounts.is_empty() {
             amounts.push(3_000);
         }
+        let failed = vec![0; services.len()];
         let services = Rc::new(services);
         let world = Rc::new(RefCell::new(World {
             rng: rng.fork(),
@@ -1375,6 +1385,7 @@ impl Model for Worker {
             live: BTreeMap::new(),
             closed: Vec::new(),
             verdicts: 0,
+            failed,
             unplugged: BTreeSet::new(),
             buffer,
             attempts,

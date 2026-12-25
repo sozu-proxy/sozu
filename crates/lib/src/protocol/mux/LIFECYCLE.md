@@ -3738,7 +3738,8 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
       `Mux::dial_backend` then connects to the reserved backend through
       `L7Proxy::dial` (`crates/lib/src/lib.rs`): the network belongs to the
       proxy, so a simulation can give the session another one. A
-      `connect(2)` that fails pushes `BackendChange::DialFailed`, whose
+      `connect(2)` that fails is counted in `backend.connections.error` and
+      pushes `BackendChange::DialFailed`, whose
       application releases the reservation and records the failure
       (`failures += 1`, `retry_policy.fail`); the drain before the next
       selection applies it, so that selection sees the backend exactly where

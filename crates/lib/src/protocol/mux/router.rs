@@ -5314,8 +5314,9 @@ mod backend_selection_order_tests {
     use super::Router;
     use crate::{
         BackendConnectionError, L7Proxy,
-        backends::Backend,
+        backends::{Backend, max_connections_tests::cluster_count},
         http::{HttpListener, HttpProxy},
+        metrics::names,
         pool::Pool,
         protocol::{
             http::parser::Method,
@@ -7130,7 +7131,8 @@ mod backend_selection_order_tests {
     }
 
     /// #1684: a `connect(2)` that fails synchronously releases the reservation
-    /// selection took and records the failure, once the ledger is drained.
+    /// selection took and records the failure, once the ledger is drained. It is
+    /// counted in `backend.connections.error`, as a connect refused later is.
     ///
     /// `255.255.255.255` is the limited broadcast address: connecting a TCP
     /// socket to it fails before any packet leaves (`ENETUNREACH`, or
@@ -7140,9 +7142,11 @@ mod backend_selection_order_tests {
     ///
     /// TO SEE THIS RED: return the error from `Mux::dial_backend` without
     /// pushing the `BackendChange::DialFailed` delta; the reservation then
-    /// outlives the failed dial.
+    /// outlives the failed dial. Or delete the `incr!` beside it.
     #[test]
     fn a_synchronously_failed_dial_releases_its_reservation() {
+        let count = || cluster_count(H1_CLUSTER, names::backend::CONNECTIONS_ERROR);
+        let counted_before = count();
         let (dialed, backend) = dial_one("255.255.255.255:80".parse().expect("a literal address"));
         assert!(
             matches!(
@@ -7161,6 +7165,11 @@ mod backend_selection_order_tests {
         assert_eq!(
             backend.failures, 1,
             "the failed dial must count one failure"
+        );
+        assert_eq!(
+            count() - counted_before,
+            1,
+            "the metric must count it once too"
         );
     }
 
