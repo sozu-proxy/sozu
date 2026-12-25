@@ -1374,7 +1374,7 @@ each CONTINUATION frame's payload has actually been read, not derived from a
 
 ### writable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:10269-10273
+```rust crates/lib/src/protocol/mux/h2.rs:10270-10274
 pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,

@@ -796,6 +796,12 @@
 
 - An HTTP/1.1 client that sends its requests one behind the other gets everything that Sōzu has for it when a backend cuts one of the responses. With another request waiting behind that one, the end of the connection was a reset, and the client could lose the end of the responses that it had yet to read.
 
+<!-- changelog-slot:goodbye-over-tls -->
+
+### Fixed
+
+- A client over TLS that ends with a `close_notify`, and waits for the one of Sōzu before it closes its connection, gets it at once, or right behind the response that it is still owed. Sōzu only noticed the end of the TCP connection, so both waited for a timeout: `front_timeout`, 60 seconds by default, or `request_timeout` when no request had come.
+
 <!-- changelog-slot:request-logged-twice -->
 
 ### Fixed

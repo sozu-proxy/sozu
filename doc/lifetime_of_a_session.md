@@ -1212,9 +1212,12 @@ check closes the backend without waiting for the `EPOLLRDHUP` edge. Since
 read, so the last bytes and the EOF no longer come back from one `recv`: the
 EOF is read by a later `readable`, in the same pass when the event already
 carried HUP, one `epoll_wait` round later when the FIN landed after that
-`epoll_wait` returned (§2.2). A frontend read does not record HUP: over TLS its
-`Closed` can be a `close_notify` on a TCP stream that is still open, and a
-frontend HUP closes the whole session once no exchange is in flight.
+`epoll_wait` returned (§2.2). A frontend read leaves HUP to the event loop, with
+one exception. A client over TLS can end with a `close_notify` alone, and keep its
+TCP connection open until it has the one of Sōzu (RFC 8446 §6.1): no event reports
+that end, so the read that finds it records HUP (`record_close_notify`,
+`crates/lib/src/protocol/mux/shared.rs`). A frontend HUP closes the whole session
+once no exchange is in flight.
 
 The sockets of an HTTP or HTTPS session are **not** deregistered from epoll
 ([#1567](https://github.com/sozu-proxy/sozu/issues/1567)). Each one closes when

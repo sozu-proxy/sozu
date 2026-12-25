@@ -57,7 +57,7 @@ use crate::{
         shared::{
             ERROR_GOAWAY_LINGER_MAX_BYTES, ERROR_GOAWAY_LINGER_TIMEOUT, EndStreamAction,
             LINGER_MAX_BYTES, Linger, LingerRead, ShellEndpoint, drain_discard,
-            drain_tls_close_notify, h2_end_stream_decision,
+            drain_tls_close_notify, h2_end_stream_decision, record_close_notify,
         },
         update_readiness_after_read, update_readiness_after_write,
     },
@@ -10217,6 +10217,7 @@ impl<Front: transport::Transport> H2Shell<Front> {
             H2ReadTarget::Fill { stream_id, amount } => {
                 let space = self.core.read_space(context, stream_id, amount);
                 let (size, status) = self.socket.socket_read(space);
+                record_close_notify(&self.socket, status, &mut self.core.readiness);
                 self.core.handle_read(
                     context,
                     ShellEndpoint::new(&mut endpoint, &self.socket, &self.local_rtt),

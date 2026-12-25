@@ -34,7 +34,7 @@ use crate::{
         remove_backend_stream, set_default_answer,
         shared::{
             EndStreamAction, LingerRead, ShellEndpoint, drain_discard, drain_tls_close_notify,
-            end_stream_decision, is_head_over_buffer, refuse_head_over_buffer,
+            end_stream_decision, is_head_over_buffer, record_close_notify, refuse_head_over_buffer,
         },
         shutdown_write, update_readiness_after_read, update_readiness_after_write,
     },
@@ -814,11 +814,9 @@ impl ConnectionH1 {
         // HUP, one `epoll_wait` round later when the FIN landed after that
         // `epoll_wait` returned (HAProxy's trade, `src/raw_sock.c`).
         //
-        // Backends only. A frontend `Closed` can also be a TLS
-        // `close_notify` on a connection whose TCP stream is still open
-        // (`FrontRustls::socket_read`), which the kernel does not report as
-        // read-closed, and a frontend HUP closes the whole session at the
-        // top of the next pass (`Mux::ready_inner`).
+        // Backends only. The HUP of a client comes from the kernel, or from
+        // `record_close_notify` (`shared.rs`) when it ended with a TLS
+        // `close_notify`, of which the kernel says nothing.
         if status == SocketResult::Closed && self.position.is_client() {
             self.readiness.event.insert(Ready::HUP);
         }
@@ -2545,6 +2543,7 @@ impl<Front: transport::Transport> H1Shell<Front> {
             H1ReadTarget::Fill { stream_id } => {
                 let space = self.core.read_space(context, stream_id);
                 let (size, status) = self.socket.socket_read(space);
+                record_close_notify(&self.socket, status, &mut self.core.readiness);
                 (stream_id, size, status, self.socket.was_reset())
             }
             H1ReadTarget::Parse { stream_id } => (stream_id, 0, SocketResult::WouldBlock, false),

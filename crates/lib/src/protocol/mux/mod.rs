@@ -10529,6 +10529,33 @@ mod tests {
         );
     }
 
+    /// A session over TLS, its handshake done and, for HTTP/2, its preface read, and the
+    /// two halves of its client: a socket, and the TLS on it.
+    fn mux_over_tls(
+        pool: &Rc<RefCell<Pool>>,
+        is_h2: bool,
+    ) -> (
+        Mux<crate::socket::FrontRustls, test_support::TestListener>,
+        std::net::TcpStream,
+        rustls::ClientConnection,
+    ) {
+        let (socket, wire, client) = h2::tests::handshaken_front_rustls();
+        if is_h2 {
+            return (h2_mux_past_its_preface_over(pool, socket), wire, client);
+        }
+        let mut frontend =
+            Connection::new_h1_server(Ulid::generate(), socket, STAGED_FRONT_TIMEOUT);
+        let Connection::H1(h1) = &mut frontend else {
+            unreachable!("new_h1_server builds an H1 connection")
+        };
+        h1.stream = Some(0);
+        let mut mux = mux_over(pool, frontend);
+        mux.context
+            .create_stream(Ulid::generate(), 1 << 16)
+            .expect("test context must create a stream");
+        (mux, wire, client)
+    }
+
     /// A TLS connection that broke carries nothing more (RFC 8446 §6.2): a record of the
     /// client does not open, and Sōzu tells it with an alert, or the client could not open
     /// one and sent such an alert itself. The session ends in the pass that reads it. It
@@ -10549,22 +10576,7 @@ mod tests {
         for is_h2 in [false, true] {
             for client_complains in [false, true] {
                 let case = format!("HTTP/2: {is_h2}, the client complains: {client_complains}");
-                let (socket, mut wire, mut client) = h2::tests::handshaken_front_rustls();
-                let mut mux = if is_h2 {
-                    h2_mux_past_its_preface_over(&pool, socket)
-                } else {
-                    let mut frontend =
-                        Connection::new_h1_server(Ulid::generate(), socket, STAGED_FRONT_TIMEOUT);
-                    let Connection::H1(h1) = &mut frontend else {
-                        unreachable!("new_h1_server builds an H1 connection")
-                    };
-                    h1.stream = Some(0);
-                    let mut mux = mux_over(&pool, frontend);
-                    mux.context
-                        .create_stream(Ulid::generate(), 1 << 16)
-                        .expect("test context must create a stream");
-                    mux
-                };
+                let (mut mux, mut wire, mut client) = mux_over_tls(&pool, is_h2);
 
                 if client_complains {
                     client.read_tls(&mut &NOISE[..]).expect("room for it");
@@ -10599,6 +10611,40 @@ mod tests {
                     "{case}"
                 );
             }
+        }
+    }
+
+    /// A client over TLS may end with a `close_notify` alone, and keep its TCP connection
+    /// open until it has the one of Sōzu (RFC 5246 §7.2.1, RFC 8446 §6.1). The kernel
+    /// reports no hang-up for that, so the read that finds the alert records it. The
+    /// session used to stay until its timeout, and such a client with it.
+    ///
+    /// TO SEE THIS RED: drop `record_close_notify` from `H1Shell::readable`, or from
+    /// `H2Shell::readable_inner`. Each fails the case of its own protocol.
+    #[test]
+    fn a_client_that_says_goodbye_over_tls_is_let_go_at_once() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        for is_h2 in [false, true] {
+            let (mut mux, mut wire, mut client) = mux_over_tls(&pool, is_h2);
+            client.send_close_notify();
+            client.write_tls(&mut wire).expect("the alert must leave");
+            test_support::wait_for_input(mux.frontend.socket());
+            assert_eq!(
+                pass(&mut mux, Token(0), Ready::READABLE | Ready::WRITABLE),
+                SessionResult::Close,
+                "HTTP/2: {is_h2}"
+            );
+            mux.close(
+                Rc::new(RefCell::new(RemoveOnlyProxy)),
+                &mut SessionMetrics::new(None),
+            );
+
+            wire.set_nonblocking(false)
+                .and_then(|()| wire.set_read_timeout(Some(Duration::from_secs(5))))
+                .expect("the client waits for its answer, and not for ever");
+            client.read_tls(&mut wire).expect("the client must read");
+            let state = client.process_new_packets().expect("a clean end");
+            assert!(state.peer_has_closed(), "HTTP/2: {is_h2}");
         }
     }
 
@@ -16248,11 +16294,11 @@ mod tests {
         let socket = mux.frontend.socket_handler_mut();
         socket.readiness_delivered(events);
         let result = pass(&mut mux, Token(0), events);
-        assert_eq!(result, SessionResult::Continue, "two answers are due");
+        assert_eq!(result, SessionResult::Continue, "one answer is due");
 
         answer_with_a_page(&mut mux, slots[1]);
         let result = pass(&mut mux, Token(0), Ready::WRITABLE);
-        assert_eq!(result, SessionResult::Continue, "one answer is due");
+        assert_eq!(result, SessionResult::Close, "nothing is due any more");
 
         wire.set_nonblocking(false)
             .and_then(|()| wire.set_read_timeout(Some(Duration::from_secs(5))))

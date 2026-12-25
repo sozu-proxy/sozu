@@ -1,7 +1,8 @@
 //! How an HTTP session ends when its client has said its last word, or one
 //! word too many: a client that half-closed waits for one answer more, and a
 //! client that pipelined a request behind the last one still reads the
-//! response to that one. A client whose TLS connection broke waits for nothing.
+//! response to that one. A client whose TLS connection broke waits for nothing,
+//! and one that said goodbye over TLS only for what it is still owed.
 //! And what a client that reads late gets of a response whose backend has left.
 
 use std::{
@@ -24,7 +25,7 @@ use super::{
     },
     interim_response_tests::{
         BUDGET, GET, POST, TlsStream, accept, body_of, finish, frames_until, receive, request,
-        setup, setup_http,
+        send, setup, setup_http,
     },
     tests::create_local_address,
 };
@@ -373,6 +374,82 @@ fn test_a_broken_tls_connection_ends_its_session() {
             2,
             "TLS: a client whose connection breaks in the middle of an upload",
             try_a_broken_tls_connection_ends_its_session
+        ),
+        State::Success
+    );
+}
+
+/// A client over TLS says with a `close_notify` that it sends nothing more, keeps its TCP
+/// connection open, and waits for the `close_notify` of Sōzu (RFC 5246 §7.2.1, RFC 8446
+/// §6.1). It gets that one at once when it is idle, and right behind the response when one
+/// is still to come. The kernel saw nobody hang up, so both used to wait for a timeout:
+/// `request_timeout` for the first, 10 s here, and `front_timeout` for the second, 60 s.
+///
+/// TO SEE THIS RED: drop `record_close_notify` from `H1Shell::readable`
+/// (`crates/lib/src/protocol/mux/h1.rs`) for a client that speaks HTTP/1.1, and from
+/// `H2Shell::readable_inner` (`crates/lib/src/protocol/mux/h2.rs`) for the other one.
+fn try_a_client_that_says_goodbye_over_tls_is_let_go_at_once() -> State {
+    let (worker, mut backend, front) = setup("TLS-GOODBYE");
+    let mut checks = Vec::new();
+    for (connection, is_h2) in [false, true].into_iter().enumerate() {
+        for waits in [false, true] {
+            let mut client = tls_client(front, if is_h2 { "h2" } else { "http/1.1" });
+            if is_h2 {
+                h2_handshake(&mut client);
+            }
+            client.sock.set_read_timeout(Some(BUDGET)).unwrap();
+            if waits {
+                let head = match is_h2 {
+                    true => H2Frame::headers(1, request(GET, "/"), true, true).encode(),
+                    false => b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+                };
+                client.write_all(&head).expect("the client must ask");
+                client.flush().expect("the client must ask");
+                let asked = accept(&mut backend, connection)
+                    && receive(&mut backend, connection, "GET /", BUDGET);
+                checks.push(("the backend was asked", asked));
+            }
+
+            client.conn.send_close_notify();
+            client.flush().expect("the goodbye must leave");
+            let said_at = Instant::now();
+            if waits {
+                // Sōzu reads the goodbye before the response comes.
+                thread::sleep(Duration::from_millis(200));
+                let response = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+                send(&mut backend, connection, response);
+            }
+            let mut answer = Vec::new();
+            // Without a `close_notify` first, the end of the connection is an error.
+            let heard = client.read_to_end(&mut answer).is_ok();
+            let (_, ended) = read_to_eof(&mut client.sock, BUDGET);
+            let kept_for = said_at.elapsed();
+            let body = match is_h2 {
+                true => body_of(&parse_h2_frames(&answer), 1).into_bytes(),
+                false => answer.split_off(answer.len().saturating_sub(5)),
+            };
+            println!(
+                "HTTP/2: {is_h2}, a response to come: {waits}: heard: {heard}, \
+                 ended: {ended} after {kept_for:?}, body: {:?}",
+                String::from_utf8_lossy(&body)
+            );
+            checks.extend([
+                ("the response comes whole", !waits || body == b"hello"),
+                ("the client is answered", heard),
+                ("its session ends", ended && kept_for < BUDGET),
+            ]);
+        }
+    }
+    finish(worker, "a goodbye over TLS", &checks)
+}
+
+#[test]
+fn test_a_client_that_says_goodbye_over_tls_is_let_go_at_once() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "TLS: a client that says goodbye and keeps its connection open",
+            try_a_client_that_says_goodbye_over_tls_is_let_go_at_once
         ),
         State::Success
     );

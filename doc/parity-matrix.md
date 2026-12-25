@@ -45,7 +45,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/1, upgrades](#http1-upgrades) | 35 | 18 | 37 |  |  |
 | [HTTP/1, writing messages](#http1-writing-messages) | 21 | 31 | 9 |  | 1 |
 | [HTTP/1, reused connections](#http1-reused-connections) | 30 | 31 | 24 |  | 1 |
-| [HTTP/1, timeouts and closing](#http1-timeouts-and-closing) | 65 | 58 | 40 |  | 1 |
+| [HTTP/1, timeouts and closing](#http1-timeouts-and-closing) | 66 | 58 | 40 |  | 2 |
 | [HTTP/2, frames and preface](#http2-frames-and-preface) | 36 | 60 | 20 | 5 | 1 |
 | [HTTP/2, settings](#http2-settings) | 10 | 11 | 4 |  | 3 |
 | [HPACK](#hpack) | 25 | 47 | 8 | 1 |  |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 54 | 45 | 75 |  | 16 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1341 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1342 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -770,6 +770,7 @@ Who is late, what the client is told, and how the connection closes.
 | The end of a backend's data marks the backend as gone, the end of a client's data does not<br><sub>`sozu_lib::protocol::mux::tests::an_h1_backend_eof_read_records_hup_and_a_frontend_one_does_not`</sub> | 1 |  |  |  |
 | Closing a session shuts the write side of its backends, with no useless call on one that already closed<br><sub>`sozu_lib::protocol::mux::tests::mux_close_keeps_the_backend_shutdown_while_the_backend_is_there`</sub><br><sub>`sozu_lib::protocol::mux::tests::mux_close_skips_the_backend_shutdown_once_the_backend_closed`</sub> | 2 |  |  |  |
 | A client that only stopped sending still receives its response<br><sub>`sozu_lib::protocol::mux::tests::a_half_closed_slow_client_receives_the_whole_response_of_a_backend_that_closed`</sub><br><sub>`sozu_lib::protocol::mux::tests::a_hang_up_without_error_closes_a_waiting_request`</sub> | 2 |  |  |  |
+| A client over TLS that ends with a close_notify and keeps its TCP connection open gets the one of Sōzu at once, behind the response that it is still owed<br><sub>**Gap:** The initial state let such a client wait for a timeout. `test_a_client_that_says_goodbye_over_tls_is_let_go_at_once` came with the fix.</sub> |  |  |  |  |
 | A client still reading a response when its backend closes receives all of it<br><sub>`sozu_e2e::tests::large_response_tests::test_large_download_bursty_client_backend_closes_plain`</sub><br><sub>`sozu_e2e::tests::large_response_tests::test_large_download_bursty_client_backend_closes_tls_h2_alpn`</sub><br><sub>`sozu_lib::protocol::mux::tests::a_half_closed_slow_client_receives_the_whole_response_of_a_backend_that_closed`</sub><br><sub>`sozu_lib::protocol::mux::tests::a_slow_client_receives_the_whole_response_of_a_backend_that_closed`</sub> | 2 | 2 |  |  |
 | A client that hung up both ways is closed at once, even with a request in progress<br><sub>`sozu_lib::protocol::mux::tests::a_hang_up_without_error_closes_a_waiting_request`</sub> | 1 |  |  |  |
 | A client connection on which a write fails is closed at once<br><sub>`sozu_lib::protocol::mux::tests::a_failed_write_to_the_client_closes_the_session`</sub> | 1 |  |  |  |
