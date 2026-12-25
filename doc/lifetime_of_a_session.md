@@ -99,7 +99,9 @@ frontend token, in every session state: a byte that arrived after the proof
 raised an edge that is either pending in epoll, and re-arms READABLE when the
 next `epoll_wait` delivers it, or already delivered, which cleared the memory.
 HUP or ERROR turns the memory off for good, a HUP that the handshake saw
-included (`RecvMemory::after_handshake`).
+included (`RecvMemory::after_handshake`). A FIN can also cut a record in two.
+READABLE stays only behind bytes, and half a record gives none, so
+`rustls_socket_read` then reads on to the EOF in the same call.
 
 The stop has a price, and it is HAProxy's (`src/raw_sock.c`: stop when
 `ret < try`, let the poller report the EOF). When a backend's FIN lands after
@@ -1033,7 +1035,11 @@ and an ERROR still closes at once.
    arms `Backend::retry_policy` (which keeps the backend out of selection for
    its back-off window) and counts `backend.connections.error`, then the
    connect is retried while the cluster's `max_connection_attempts` (5 by
-   default) lasts. What the client sends in the meantime waits in the session's
+   default) lasts. A connect that fails at once (no route, no local port left, no
+   service on the backend's `unix_path`) leaves no socket to hear from:
+   `BackendMap::backend_from_cluster_id` charges the backend, and
+   `TcpSession::dial_backend` dials the next one in the same pass, within the
+   same budget. What the client sends in the meantime waits in the session's
    buffer: `TcpSession::hold_connecting_backend` keeps the session from writing
    to a connecting socket, since that write could take the refusal and close the
    session without a retry. A connect still unanswered when `connect_timeout`
@@ -1206,9 +1212,12 @@ check closes the backend without waiting for the `EPOLLRDHUP` edge. Since
 read, so the last bytes and the EOF no longer come back from one `recv`: the
 EOF is read by a later `readable`, in the same pass when the event already
 carried HUP, one `epoll_wait` round later when the FIN landed after that
-`epoll_wait` returned (§2.2). A frontend read does not record HUP: over TLS its
-`Closed` can be a `close_notify` on a TCP stream that is still open, and a
-frontend HUP closes the whole session once no exchange is in flight.
+`epoll_wait` returned (§2.2). A frontend read leaves HUP to the event loop, with
+one exception. A client over TLS can end with a `close_notify` alone, and keep its
+TCP connection open until it has the one of Sōzu (RFC 8446 §6.1): no event reports
+that end, so the read that finds it records HUP (`record_close_notify`,
+`crates/lib/src/protocol/mux/shared.rs`). A frontend HUP closes the whole session
+once no exchange is in flight.
 
 The sockets of an HTTP or HTTPS session are **not** deregistered from epoll
 ([#1567](https://github.com/sozu-proxy/sozu/issues/1567)). Each one closes when
@@ -1249,10 +1258,10 @@ peer: the deregister is local to the epoll instance, and the `shutdown(2)` and
 `close(2)` calls, their order and the socket options are the same, so the FIN,
 a RST on unread data and the bytes in flight are unchanged. `close_backend` also
 runs when a backend connect fails and is retried (`TcpSession::ready_inner`):
-`TcpSession::connect_to_backend` either installs the new socket, which drops
-the old one in the same pass, or fails, and every failure closes the session
-(`handle_connection_result`), so the old socket's last close still comes before
-the next `epoll_wait`. `closed_tcp_sessions_leave_their_sockets_to_close`
+`TcpSession::dial_backend` either installs the new socket, which drops the old
+one in the same pass, or closes the session (`handle_connection_result`), so the
+old socket's last close still comes before the next `epoll_wait`.
+`closed_tcp_sessions_leave_their_sockets_to_close`
 (`crates/lib/src/tcp.rs`) pins it the same way.
 
 ## 12. Soft stop, hard stop and GOAWAY

@@ -21,9 +21,12 @@ use std::{
 
 use kawa::response::holds_interim_head;
 use mio::Token;
+use sozu_command::ready::Ready;
 
 use crate::{
-    L7ListenerHandler, ListenerHandler, Readiness, socket::SocketResult, transport::Transport,
+    L7ListenerHandler, ListenerHandler, Readiness,
+    socket::{SocketResult, TransportProtocol},
+    transport::Transport,
 };
 
 use super::{Context, Endpoint, GenericHttpStream, GlobalStreamId, Stream, memoized_rtt};
@@ -100,6 +103,24 @@ pub enum Linger {
     /// The write side is shut down; the rest of the request is being read
     /// and dropped.
     Draining { deadline: Instant, remaining: usize },
+}
+
+/// Record the end that a client over TLS says inside its stream.
+///
+/// It may send its `close_notify` alone, and keep its TCP connection open until it
+/// has the one of Sōzu (RFC 5246 §7.2.1, RFC 8446 §6.1). The read that finds it
+/// answers `Closed`, and no event comes with it: for the kernel, that record is
+/// bytes like others. The HUP recorded here is the one that the kernel reports for
+/// a client that half-closes, and the session goes on as it does for that one: what
+/// is in flight leaves first (`Mux::frontend_exchange_in_flight`), then it closes.
+pub(super) fn record_close_notify<S: Transport>(
+    socket: &S,
+    status: SocketResult,
+    readiness: &mut Readiness,
+) {
+    if status == SocketResult::Closed && socket.protocol() != TransportProtocol::Tcp {
+        readiness.event.insert(Ready::HUP);
+    }
 }
 
 /// What one [`drain_discard`] pass decided.

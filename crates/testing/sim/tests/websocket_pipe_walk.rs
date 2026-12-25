@@ -37,10 +37,6 @@
 //! A client that ends its stream in the middle of its request gets what the multiplexer
 //! already has for it, a whole 101 at times, and no pipe.
 //!
-//! A client can end TLS right behind its request, and leave TCP open. The multiplexer
-//! reads both at once and does not tell the pipe, which serves the client until
-//! something else happens on its connection, or a timeout.
-//!
 //! # What it does not see
 //!
 //! The handshake of TLS, and what the multiplexer does with a request that is no upgrade:
@@ -762,8 +758,6 @@ struct Session {
     uploaded: usize,
     /// Whether TLS held bytes for the client when the session was closed.
     held_records: bool,
-    /// Whether the client ended TLS, and the pipe was not told.
-    missed_the_end: bool,
 }
 
 impl Session {
@@ -808,8 +802,12 @@ impl Session {
         sometimes!(is_halfway, HALFWAY);
         sometimes!(is_halfway && read > self.body, HALFWAY_AND_EARLY);
         let front = mux.frontend.readiness().event;
-        let is_told = front.is_readable() || front.is_hup();
-        self.missed_the_end = mux.frontend.socket_handler_mut().is_ended() && !is_told;
+        // A client can end TLS right behind its request, and leave TCP open.
+        assert!(
+            front.is_readable() || front.is_hup() || !mux.frontend.socket_handler_mut().is_ended(),
+            "client {} ended its stream, and its pipe is not told",
+            self.client
+        );
         let backends = || mux.router.backends.iter().map(|(_, back)| back);
         let back = backends().fold(Ready::EMPTY, |all, back| all | back.readiness().event);
         sometimes!(backends().any(puts_a_read_off), PUT_OFF);
@@ -873,7 +871,6 @@ impl ProxySession for Session {
         if token != self.token {
             return;
         }
-        self.missed_the_end &= !events.is_readable() && !events.is_hup();
         if let Wire::Tls(tls) = &mut front.wire {
             tls.as_mut().as_mut().readiness_delivered(events);
         }
@@ -1102,7 +1099,6 @@ const DRAINED: &str = "a client left, and the rest of what it sent was handed ov
 const RESPONDED: &str = "a backend left, and the rest of what it sent was handed over";
 const BLOCKED: &str = "a session holds bytes for a peer without room";
 const SEALED: &str = "a session holds records, and nothing else, for a client without room";
-const MISSED_THE_END: &str = "a client ended TLS with its request, and its pipe does not know";
 const SLOW_CLIENT: &str = "the timer of a client elapses, and its 101 is on its way";
 const SLOW_FOR_BACKEND: &str = "the timer of a backend elapses, and its 101 waits for the client";
 const IDLE: &str = "a session closes because nothing moves";
@@ -1192,7 +1188,6 @@ impl Worker {
             before: None,
             uploaded: 0,
             held_records: false,
-            missed_the_end: false,
         }));
         let entry = self.proxy.borrow().add_session(session.clone());
         assert_eq!(entry, token, "the session gets the token that is watched");
@@ -1622,12 +1617,13 @@ impl Worker {
                     says.sent < RESPONSE.len() && passed.back_read == says.sent && !says.is_over()
                 });
                 let is_answered = passed.front_written > 0;
-                // The multiplexer may keep a client that ended TLS, and not TCP, until its
-                // timeout.
+                // The worker ended its stream, and listens until the client closes.
+                let is_lingering = front.send_ended && !peer.shut;
                 assert!(
                     waits_for_room
                         || waits_for_response
-                        || (waits_for_request || is_answered) && !peer.shut,
+                        || is_lingering
+                        || (waits_for_request || is_answered) && !peer.is_over(),
                     "{sleeps}, before its pipe began"
                 );
                 assert!(!peer.reset, "{sleeps}, and it reset the connection");
@@ -1654,7 +1650,7 @@ impl Worker {
             let for_backend = to_backend > 0 && !backend.is_over();
             let for_client = for_client && !peer.reset;
             assert!(
-                !peer.is_over() || for_backend || for_client || session.missed_the_end,
+                !peer.is_over() || for_backend || for_client,
                 "{sleeps}, and it left"
             );
             assert!(
@@ -1668,7 +1664,6 @@ impl Worker {
             );
             sometimes!(to_backend + to_client > 0, BLOCKED);
             sometimes!(to_client == 0 && seen.holds_records, SEALED);
-            sometimes!(session.missed_the_end, MISSED_THE_END);
         }
     }
 
@@ -2030,7 +2025,6 @@ impl Model for Worker {
             RESPONDED,
             BLOCKED,
             SEALED,
-            MISSED_THE_END,
             SLOW_CLIENT,
             SLOW_FOR_BACKEND,
             IDLE,

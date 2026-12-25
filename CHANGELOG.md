@@ -154,6 +154,12 @@
 
 - A client of a TCP listener that sends its first bytes while a backend refuses the connection is sent to another backend. When a worker learned of both in the same turn of its event loop, the bytes first, Sōzu wrote them on the refused connection, took the refusal for the end of the backend and closed the client's connection. It called no other backend, and did not count the failure against the one that refused. The bytes now wait until the connection is made. The simulation `tcp_session_walk` found it.
 
+<!-- changelog-slot:tcp-connect-fails-at-once -->
+
+### Fixed
+
+- A TCP client is sent to another backend when the connect to the first one fails at once. This happens when the service behind a `unix_path` is stopped or too busy to accept, when Sōzu has no route to the backend, and when no local port is left to reach it. Until now Sōzu closed the client's connection, even with another backend ready. A backend that fails is left aside for a second or more, so each new attempt on it cost one client. The session now calls the next backend in the same turn of the event loop, up to `max_connection_attempts`, as it does when a backend refuses the connection a moment later, and as HTTP requests do. The log says `Error connecting to backend, trying again`, with the reason.
+
 <!-- changelog-slot:tcp-short-proxy-header -->
 
 ### Fixed
@@ -296,6 +302,12 @@
 ### Fixed
 
 - An HTTP/2 client that ends its stream in the last flight of its TLS 1.3 handshake, together with its request, has its connection closed at once too when the response waits for a flow-control window. Sōzu read the request of that flight, and not the end of the stream behind it. It then waited for a window that no `WINDOW_UPDATE` could open any more, and kept the connection for 5 seconds, until it gave up on the acknowledgement of its settings. The simulation of the beginning of a session found it.
+
+<!-- changelog-slot:end-of-stream-inside-a-record -->
+
+### Fixed
+
+- An HTTP/2 client that ends its stream in the middle of a TLS record has its connection closed as soon as it has read what Sōzu had for it. A proxy in front of Sōzu can do so when its own client dies. Sōzu did not read the end of that stream, and a client that was slow to read could then keep its connection for twice `front_timeout`, 2 minutes by default. The simulation of the beginning of a session found it.
 
 <!-- changelog-slot:websocket-late-drain -->
 
@@ -783,6 +795,12 @@
 ### Fixed
 
 - An HTTP/1.1 client that sends its requests one behind the other gets everything that Sōzu has for it when a backend cuts one of the responses. With another request waiting behind that one, the end of the connection was a reset, and the client could lose the end of the responses that it had yet to read.
+
+<!-- changelog-slot:goodbye-over-tls -->
+
+### Fixed
+
+- A client over TLS that ends with a `close_notify`, and waits for the one of Sōzu before it closes its connection, gets it at once, or right behind the response that it is still owed. Sōzu only noticed the end of the TCP connection, so both waited for a timeout: `front_timeout`, 60 seconds by default, or `request_timeout` when no request had come.
 
 <!-- changelog-slot:request-logged-twice -->
 

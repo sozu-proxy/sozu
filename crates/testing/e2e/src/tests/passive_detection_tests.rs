@@ -697,7 +697,7 @@ enum Cure {
 
 /// The value that the worker holds for the metric `name`, a proxy-level one or
 /// one of `cluster_0`: a count or a gauge. An absent one reads as `None`.
-fn metric(worker: &mut Worker, name: &str) -> Option<i64> {
+pub(super) fn metric(worker: &mut Worker, name: &str) -> Option<i64> {
     worker.send_proxy_request_type(RequestType::QueryMetrics(QueryMetricsOptions {
         metric_names: vec![name.to_owned()],
         ..Default::default()

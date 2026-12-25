@@ -2247,9 +2247,11 @@ a worker started later reads `max_connection_attempts` from the configuration
 file, so mirror the change there to make it durable.
 
 TCP clusters apply the same budget, global or per cluster, to the refused
-connections they retry; a TCP backend whose connect times out still closes the
-client connection, but the timeout is counted against that backend as a refused
-connection is, so a blackholed TCP backend enters its back-off window.
+connections they retry, and to the connects that fail at once: no route to the
+backend, no local port left, or no service listening on its `unix_path`. A TCP
+backend whose connect times out still closes the client connection, but the
+timeout is counted against that backend as a refused connection is, so a
+blackholed TCP backend enters its back-off window.
 
 A per-cluster `health_check` remains the way to take a dead backend out of
 rotation before any request pays a connect timeout on it; see

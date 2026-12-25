@@ -395,7 +395,14 @@ from `Mux::ready`. Termination may be triggered by:
   `Mux::ready` (`crates/lib/src/protocol/mux/mod.rs`), subject to
   `delay_close_for_frontend_flush` (`mod.rs`) to avoid truncating TLS. The
   HUP also stands for a client's half-close (`EPOLLRDHUP`, which
-  `Ready::from(&Event)` in `crates/command/src/ready.rs` maps to HUP): while
+  `Ready::from(&Event)` in `crates/command/src/ready.rs` maps to HUP), and for a
+  TLS `close_notify` that comes without one. The client may keep its TCP
+  connection open until it has the `close_notify` of Sōzu (RFC 8446 §6.1), and no
+  event tells that end, so the read that finds it records HUP
+  (`record_close_notify`, `shared.rs`). Without it, both waited for a timeout.
+  Pinned by `a_client_that_says_goodbye_over_tls_is_let_go_at_once` (`mod.rs`) and
+  `test_a_client_that_says_goodbye_over_tls_is_let_go_at_once`
+  (`crates/testing/e2e/src/tests/session_end_tests.rs`). While
   `Mux::frontend_exchange_in_flight` (`mod.rs`) holds — input is still
   unread (`Connection::has_unread_input`), a stream whose request was
   received whole is open, or a page that Sōzu wrote itself has not all left —
