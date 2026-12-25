@@ -7,6 +7,7 @@
 ### Fixed
 
 - An HTTP/2 DATA or HEADERS frame that is too short for the pad length or the priority that its flags announce ends the connection with `FRAME_SIZE_ERROR`, as RFC 9113 §4.2 wants. Sōzu closed it with `PROTOCOL_ERROR`, in its GOAWAY frame and in `h2.goaway.sent.<code>`.
+- `kawa` built with `simd` for a processor with SSE4.2 no longer reads outside its input when a function of `kawa::h1::parser::primitives` is called on an empty slice that points nowhere, such as `&[]`, which crashed the program. Sōzu never does: `kawa::h1::parse` stops before that.
 
 <!-- changelog-slot:head-that-fits-without-its-version -->
 

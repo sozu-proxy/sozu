@@ -973,6 +973,13 @@ jobs:
           RUSTFLAGS: -C target-feature=+sse4.2
         run: cargo test --locked -p kawa --release --verbose
 
+      # The step above scans with SSE4.2 in the tolerant parser, and the step
+      # below does without. This is the parser of a Sōzu built with `simd`.
+      - name: Test kawa (the strict parser with SSE4.2)
+        env:
+          RUSTFLAGS: -C target-feature=+sse4.2
+        run: cargo test --locked -p kawa --no-default-features --features simd --verbose -- --skip bench_
+
       - name: Test kawa (--no-default-features, --all-features)
         run: |
           for features in --no-default-features --all-features; do
