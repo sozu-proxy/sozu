@@ -32,8 +32,9 @@ pub use kawa::field::{TRAILER_FORBIDDEN_FIELDS, is_trailer_forbidden_field};
 use kawa::{
     field::{compare_no_case, has_list_element, is_crlf_free, is_tchar, list_elements},
     h1::connection::{
-        is_h2c_protocol, lists_field, merge_connection_options_into_close, record_upgrade_offer,
-        requests_upgrade, strip_h2c_upgrade, switches_only_to_offered_protocols,
+        has_upgrade_fields, is_h2c_protocol, lists_field, merge_connection_options_into_close,
+        record_upgrade_offer, requests_upgrade, strip_h2c_upgrade,
+        switches_only_to_offered_protocols,
     },
     h1::trailers::{filter_new_trailers, reads_as_request_line},
     response::status_has_no_content,
@@ -655,6 +656,11 @@ pub struct HttpContext {
     /// request (`ConnectionH1::end_stream`, `crates/lib/src/protocol/mux/h1.rs`).
     /// Set by `on_content_length_overridden`.
     pub(crate) response_has_two_framings: bool,
+    /// Sōzu told the backend that the connection closes behind this request,
+    /// which came with a body and the fields of an upgrade: it gets no other
+    /// request (`ConnectionH1::end_stream`, `crates/lib/src/protocol/mux/h1.rs`).
+    /// Written by `record_upgrade_request` only.
+    pub(crate) upgrade_closes_backend: bool,
     /// The client speaks HTTP/1.0. Its connection closes behind the response
     /// unless it asked for `keep-alive` and can tell where the response ends
     /// (RFC 9112 §9.3), and it is sent neither an interim response nor chunks
@@ -1233,6 +1239,7 @@ impl HttpContext {
             request_has_two_framings: false,
             request_has_trailers: false,
             response_has_two_framings: false,
+            upgrade_closes_backend: false,
             client_is_http10: false,
             protocol,
             public_address,
@@ -1294,10 +1301,22 @@ impl HttpContext {
     /// edit replaced is not counted as offered. A request that does not ask
     /// leaves the offer empty and allocates nothing. Only names a forwarded
     /// 101 could switch to are kept, once each and at most
-    /// `MAX_UPGRADE_OFFER_NAMES` of them; the request itself is forwarded
-    /// as the client wrote it.
-    pub(crate) fn record_upgrade_request(&mut self, request: &GenericHttpStream) {
-        self.upgrade_requested = requests_upgrade(request);
+    /// `MAX_UPGRADE_OFFER_NAMES` of them.
+    ///
+    /// The request is forwarded as the client wrote it, unless it also has a
+    /// body: its `Connection` then says `close`, and the backend connection gets
+    /// no other request (`Self::upgrade_closes_backend`). The body comes before
+    /// the new protocol (RFC 9110 §7.8), but some servers end an upgrade request
+    /// at its head and, when they stay in HTTP/1.1, take its body for the next
+    /// request, which Sōzu never routed nor checked (CWE-444, CVE-2026-69243 in
+    /// aiohttp). Both fields are enough, since such a server may not look at the
+    /// version or at the protocol. A server reads no request behind one that says
+    /// `close` (RFC 9112 §9.6), and may still agree to the upgrade: what follows
+    /// its 101 is not a request.
+    pub(crate) fn record_upgrade_request(&mut self, request: &mut GenericHttpStream) {
+        // The only walk over the fields of a request that has no upgrade.
+        let has_both_fields = has_upgrade_fields(request);
+        self.upgrade_requested = has_both_fields && requests_upgrade(request);
         self.upgrade_offer.clear();
         if self.upgrade_requested {
             record_upgrade_offer(request, &mut self.upgrade_offer);
@@ -1306,6 +1325,39 @@ impl HttpContext {
         debug_assert!(
             self.upgrade_requested || self.upgrade_offer.is_empty(),
             "a request that asks for no upgrade offers nothing"
+        );
+        debug_assert!(
+            has_both_fields || !requests_upgrade(request),
+            "a request that asks for an upgrade has both of its fields"
+        );
+
+        let has_body = !matches!(
+            request.body_size,
+            kawa::BodySize::Empty | kawa::BodySize::Length(0)
+        );
+        let announces_close = has_both_fields && has_body;
+        if announces_close {
+            merge_connection_options_into_close(request, false);
+        }
+        // An edit that takes the `Upgrade` away leaves the close announced
+        // before it, unless it takes the `Connection` away too.
+        let says_close = |request: &GenericHttpStream| {
+            lists_field(request, b"connection", |val| {
+                has_list_element(val, b"close")
+            })
+        };
+        self.upgrade_closes_backend =
+            announces_close || (self.upgrade_closes_backend && says_close(request));
+        // Post: a backend that gets no other request was told so.
+        debug_assert!(
+            !self.upgrade_closes_backend || says_close(request),
+            "the close of the backend connection is announced"
+        );
+        // Post: the close takes nothing from the upgrade.
+        debug_assert_eq!(
+            has_both_fields,
+            has_upgrade_fields(request),
+            "a request keeps its upgrade beside the close"
         );
     }
 
@@ -1675,6 +1727,7 @@ impl HttpContext {
         //   (RFC 9110 §7.6.1, RFC 9112 §9.6), as on the response side,
         //   shutting down or not
         // - note a "keep-alive" option (HTTP/1.0)
+        // - remove Proxy-Connection
         // - update value of X-Forwarded-Proto
         // - update value of X-Forwarded-Port
         // - store X-Forwarded-For
@@ -1707,6 +1760,11 @@ impl HttpContext {
                         let val = header.val.data(buf);
                         self.keep_alive_frontend &= !has_list_element(val, b"close");
                         asks_keep_alive |= has_list_element(val, b"keep-alive");
+                    } else if compare_no_case(key, b"proxy-connection") {
+                        // RFC 9110 §7.6.1 has an intermediary remove it. Some
+                        // servers read it as `Connection`, with an `upgrade`
+                        // that `record_upgrade_request` would not see.
+                        header.elide();
                     } else if self.elide_client_forwarding_headers
                         && is_client_forwarding_header(key, &self.sozu_id_header)
                     {
@@ -2764,6 +2822,7 @@ impl HttpContext {
         self.request_has_two_framings = false;
         self.request_has_trailers = false;
         self.response_has_two_framings = false;
+        self.upgrade_closes_backend = false;
         self.client_is_http10 = false;
         self.sticky_session_found = None;
         // The sticky-session answer is request-scoped (#1822):
@@ -2852,6 +2911,7 @@ impl HttpContext {
                 && !self.request_has_two_framings
                 && !self.request_has_trailers
                 && !self.response_has_two_framings
+                && !self.upgrade_closes_backend
                 && !self.client_is_http10
                 && !self.upgrade_requested
                 && self.upgrade_offer.is_empty(),
@@ -8312,6 +8372,167 @@ mod tests {
             "no line is added, got {wire:?}"
         );
         assert!(ctx.upgrade_requested, "the WebSocket upgrade is requested");
+    }
+
+    /// A request with both fields of an upgrade and a body announces the close
+    /// to the backend, which keeps it from reading the body as another request
+    /// (`HttpContext::record_upgrade_request`). The upgrade is still asked for,
+    /// and the client connection is the client's to close.
+    ///
+    /// A row without the two fields, or without a body, is left as it was: a
+    /// proxy in front of Sōzu may well write `Connection: upgrade` in every
+    /// request. `Proxy-Connection` is never forwarded, since some servers read
+    /// it as `Connection`.
+    ///
+    /// TO SEE THIS RED, in `HttpContext::record_upgrade_request`, skip the merge,
+    /// or ask for it on `requests_upgrade` alone; or keep `Proxy-Connection` in
+    /// `HttpContext::on_request_headers`.
+    #[test]
+    fn an_upgrade_request_with_a_body_announces_the_close() {
+        const BODY: &str = "Content-Length: 5\r\n\r\nhello";
+        const LAST_CHUNK: &str = "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        const NO_BODY: &str = "\r\n";
+        // (HTTP/1.x, fields, framing and body, `Connection` as forwarded,
+        //  asks for an upgrade, announces the close, keeps the client)
+        for (minor, fields, body, connection, asks, closes, keeps) in [
+            (
+                1,
+                "Upgrade: a\r\nConnection: Upgrade\r\n",
+                BODY,
+                "upgrade, close",
+                true,
+                true,
+                true,
+            ),
+            (
+                1,
+                "Upgrade: a\r\nConnection: Upgrade\r\n",
+                LAST_CHUNK,
+                "upgrade, close",
+                true,
+                true,
+                true,
+            ),
+            (
+                1,
+                "Connection: keep-alive, X-A\r\nUpgrade: h2c, a\r\nConnection: Upgrade\r\n",
+                BODY,
+                "upgrade, close",
+                true,
+                true,
+                true,
+            ),
+            (
+                1,
+                "Upgrade: a\r\nConnection: close, Upgrade\r\n",
+                BODY,
+                "upgrade, close",
+                true,
+                true,
+                false,
+            ),
+            (
+                1,
+                "Upgrade: ,\r\nConnection: Upgrade\r\n",
+                BODY,
+                "upgrade, close",
+                false,
+                true,
+                true,
+            ),
+            (
+                0,
+                "Upgrade: a\r\nConnection: Upgrade, keep-alive\r\n",
+                BODY,
+                "upgrade, close",
+                false,
+                true,
+                true,
+            ),
+            (
+                1,
+                "Upgrade: a\r\nConnection: Upgrade\r\n",
+                NO_BODY,
+                "upgrade",
+                true,
+                false,
+                true,
+            ),
+            (
+                1,
+                "Upgrade: a\r\nConnection: Upgrade\r\n",
+                "Content-Length: 0\r\n\r\n",
+                "upgrade",
+                true,
+                false,
+                true,
+            ),
+            (
+                1,
+                "Connection: Upgrade\r\n",
+                BODY,
+                "upgrade",
+                false,
+                false,
+                true,
+            ),
+            (
+                1,
+                "Upgrade:\r\nConnection: Upgrade\r\n",
+                BODY,
+                "upgrade",
+                false,
+                false,
+                true,
+            ),
+            (
+                1,
+                "Upgrade: h2c\r\nConnection: Upgrade\r\n",
+                BODY,
+                "",
+                false,
+                false,
+                true,
+            ),
+            (1, "Upgrade: a\r\n", BODY, "", false, false, true),
+            (
+                1,
+                "Upgrade: a\r\nProxy-Connection: Upgrade\r\n",
+                BODY,
+                "",
+                false,
+                false,
+                true,
+            ),
+        ] {
+            let request = format!("POST / HTTP/1.{minor}\r\nHost: example.com\r\n{fields}{body}");
+            let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+            let (mut kawa, mut ctx) = parse_request(&mut pool, request.as_bytes());
+            let wire = serialized_request(&mut kawa);
+            let expected = match connection {
+                "" => Vec::new(),
+                options => vec![format!("connection: {options}")],
+            };
+            assert_eq!(upgrade_lines(&wire).1, expected, "{request:?}: {wire:?}");
+            assert_eq!(
+                (
+                    ctx.upgrade_requested,
+                    ctx.upgrade_closes_backend,
+                    ctx.keep_alive_frontend
+                ),
+                (asks, closes, keeps),
+                "{request:?}"
+            );
+            let is_forwarded = |name| head_lines(&wire).iter().any(|line| line.starts_with(name));
+            assert!(!is_forwarded("proxy-connection:"), "{request:?}: {wire:?}");
+            assert_eq!(
+                is_forwarded("upgrade:"),
+                !fields.contains("Upgrade: h2c\r\n") && fields.contains("Upgrade:"),
+                "{request:?}: {wire:?}"
+            );
+            ctx.reset(Ulid::generate());
+            assert!(!ctx.upgrade_closes_backend, "the next request");
+        }
     }
 
     /// A shutting-down Sōzu announces only the close on an h2c upgrade

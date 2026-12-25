@@ -11,6 +11,11 @@
 //! - The client pauses in a chunked body, and the backend agrees meanwhile. `kawa` must
 //!   not have written more of the body than what came: the tunnel forwards the rest as
 //!   it is.
+//!
+//! A backend may also stay in HTTP/1.1, and some then read the body of the request as
+//! another request, which Sōzu never routed nor checked. It tells them that the connection
+//! closes behind such a request (`HttpContext::record_upgrade_request`,
+//! `crates/lib/src/protocol/kawa_h1/editor.rs`), and sends nothing more there.
 
 use std::{
     io::{Read, Write},
@@ -218,6 +223,110 @@ fn test_upgrade_agreed_between_two_chunks_of_the_request_body() {
             "{LABEL}: no 101 for a client that paused at {paused}"
         );
         assert_eq!(body, Some(text(&sent)), "{LABEL}: paused at {paused}");
+    }
+    assert!(stopped, "{LABEL}: the worker stops");
+}
+
+/// A client hides a request in the body of an upgrade request, and the backend answers in
+/// HTTP/1.1 without closing. The request must say `close`, and the next one of the client
+/// must come on another backend connection, while the client keeps its own.
+///
+/// Without `Upgrade`, or without its option in `Connection`, the backend connection is kept,
+/// and `Proxy-Connection`, which some servers read as `Connection`, does not get through.
+///
+/// TO SEE THIS RED: in `HttpContext::record_upgrade_request`, skip the merge of the close,
+/// or forward `Proxy-Connection`. Drop `upgrade_closes_backend` from
+/// `ConnectionH1::end_stream` (`crates/lib/src/protocol/mux/h1.rs`), and the next request
+/// comes behind the first one.
+#[test]
+fn test_a_refused_upgrade_with_a_body_closes_the_backend_connection() {
+    const LABEL: &str = "UPGRADE-REFUSED";
+    const HIDDEN: &str = "GET /hidden HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    const ANSWER: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
+    let front_address = create_local_address();
+    let back_address = create_local_address();
+    let route = Route {
+        cluster: "app",
+        hostname: "localhost",
+        path: "/",
+        back: back_address,
+        request_edits: &[],
+    };
+    let mut worker = spawn_worker(LABEL, Front::Http, front_address, &[route]);
+    let mut backend = SyncBackend::new(LABEL, back_address, ANSWER);
+    backend.connect();
+
+    let size = HIDDEN.len();
+    let by_length = format!("Content-Length: {size}\r\n\r\n{HIDDEN}");
+    let by_chunks = format!("Transfer-Encoding: chunked\r\n\r\n{size:x}\r\n{HIDDEN}\r\n0\r\n\r\n");
+    let mut seen = Vec::new();
+    let mut accepted = 0;
+    // The fields of the request, its framing and body, the options that the backend reads.
+    for (fields, body, expected) in [
+        (
+            "Upgrade: a\r\nConnection: Upgrade",
+            &by_length,
+            "Upgrade, close",
+        ),
+        (
+            "Upgrade: a\r\nConnection: Upgrade",
+            &by_chunks,
+            "Upgrade, close",
+        ),
+        ("Connection: Upgrade", &by_length, "Upgrade"),
+        ("Upgrade: a\r\nProxy-Connection: Upgrade", &by_length, ""),
+    ] {
+        let mut client = connect_client(Front::Http, front_address);
+        let first = format!("POST /first HTTP/1.1\r\nHost: localhost\r\n{fields}\r\n{body}");
+        client.write_all(first.as_bytes()).expect("send the first");
+        assert!(accept_within(&mut backend, accepted, ARRIVAL), "{fields}");
+        let stream = backend_stream(&mut backend, accepted);
+        let got = read_until(stream, ARRIVAL, |got| got.ends_with(body.as_str()));
+        accepted += 1;
+        stream.write_all(ANSWER.as_bytes()).expect("answer it");
+        let answered = read_until(&mut client, ARRIVAL, |got| got.ends_with("ok"));
+
+        client
+            .write_all(b"GET /second HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("send the second");
+        let is_head = |got: &str| got.contains("\r\n\r\n");
+        let mut next = read_until(stream, ARRIVAL, is_head);
+        let is_kept = !next.is_empty();
+        if !is_kept && accept_within(&mut backend, accepted, ARRIVAL) {
+            next = read_until(backend_stream(&mut backend, accepted), ARRIVAL, is_head);
+            accepted += 1;
+        }
+        let options: Vec<_> = got
+            .lines()
+            .filter_map(|line| line.split_once(": "))
+            .filter(|(name, _)| name.to_ascii_lowercase().ends_with("connection"))
+            .map(|(_, options)| options.to_owned())
+            .collect();
+        seen.push((
+            first,
+            expected,
+            options.join(" | "),
+            answered,
+            is_kept,
+            next,
+        ));
+    }
+
+    backend.disconnect();
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+    for (first, expected, options, answered, is_kept, next) in seen {
+        assert_eq!(options, expected, "what the backend reads of {first:?}");
+        assert!(
+            answered.starts_with("HTTP/1.1 200 ") && !answered.contains("close"),
+            "the answer to {first:?}: {answered:?}"
+        );
+        assert_eq!(is_kept, !expected.contains("close"), "behind {first:?}");
+        assert!(
+            next.starts_with("GET /second "),
+            "behind {first:?}: {next:?}"
+        );
     }
     assert!(stopped, "{LABEL}: the worker stops");
 }

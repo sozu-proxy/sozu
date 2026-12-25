@@ -2,9 +2,9 @@
 //! (RFC 9110 §7.6.1), and the `Upgrade` it announces (RFC 9110 §7.8).
 //!
 //! An intermediary acts on these fields and forwards its own. The functions
-//! here edit a message whose head has just been parsed, from
-//! [`crate::h1::ParserCallbacks::on_headers`]: they elide header lines and push
-//! new ones, before the end of the head is stored. None of them touches the
+//! here edit a message whose head is parsed, from
+//! [`crate::h1::ParserCallbacks::on_headers`] or later: they elide header lines
+//! and add new ones at the end of the header section. None of them touches the
 //! framing of the message: `Content-Length`, `Transfer-Encoding` and the
 //! authority stay what the parser read.
 //!
@@ -12,6 +12,7 @@
 //! which requests it refuses are up to the caller.
 
 use crate::{
+    edit::end_of_headers_index,
     field::{
         cmp_no_case, compare_no_case, has_list_element, is_crlf_free, is_token, list_elements,
     },
@@ -89,6 +90,23 @@ pub fn requests_upgrade<T: AsBuffer>(request: &Kawa<T>) -> bool {
     for (key, val) in request.header_lines() {
         if compare_no_case(key, b"upgrade") {
             has_upgrade_field |= offers_upgrade_protocol(val);
+        } else if compare_no_case(key, b"connection") {
+            nominates_upgrade |= has_list_element(val, b"upgrade");
+        }
+    }
+    has_upgrade_field && nominates_upgrade
+}
+
+/// Whether `request` has both fields of an upgrade: an `Upgrade` that is not
+/// empty, and a `Connection` that lists `upgrade`. A server may look no further,
+/// so this also holds for requests that ask for no upgrade ([`requests_upgrade`]):
+/// those in HTTP/1.0, and those whose `Upgrade` names no protocol.
+pub fn has_upgrade_fields<T: AsBuffer>(request: &Kawa<T>) -> bool {
+    let mut has_upgrade_field = false;
+    let mut nominates_upgrade = false;
+    for (key, val) in request.header_lines() {
+        if compare_no_case(key, b"upgrade") {
+            has_upgrade_field |= !val.is_empty();
         } else if compare_no_case(key, b"connection") {
             nominates_upgrade |= has_list_element(val, b"upgrade");
         }
@@ -198,12 +216,12 @@ pub fn lists_field<T: AsBuffer>(
         .any(|(key, val)| compare_no_case(key, name) && holds(val))
 }
 
-/// Elide every line of the list field `name` in `message` and push one line in
-/// their place, with their elements in order, minus the empty ones and those
-/// that `dropped` accepts, then `last` when given. With no element left and no
-/// `last`, nothing is pushed: the field is gone. Returns whether a line was
-/// pushed. Allocates only to join two or more elements, or one beside `last`; a
-/// lone `last` is static.
+/// Elide every line of the list field `name` in the header section of `message`
+/// and add one line in their place, at its end, with their elements in order,
+/// minus the empty ones and those that `dropped` accepts, then `last` when given.
+/// With no element left and no `last`, nothing is added: the field is gone.
+/// Returns whether a line was added. Allocates only to join two or more elements,
+/// or one beside `last`; a lone `last` is static.
 fn rebuild_list_field<T: AsBuffer>(
     message: &mut Kawa<T>,
     name: &'static [u8],
@@ -214,9 +232,11 @@ fn rebuild_list_field<T: AsBuffer>(
         !name.is_empty() && !last.is_some_and(|last| last.is_empty() || !is_crlf_free(last)),
         "a rebuilt list field needs a name, and a non-empty CR/LF-free last element"
     );
+    // Behind the block that closes the section, a line is body or trailer.
+    let end = end_of_headers_index(message).unwrap_or(message.blocks.len());
     let buf = message.storage.buffer();
     let mut elements = Vec::new();
-    for block in &mut message.blocks {
+    for block in message.blocks.iter_mut().take(end) {
         let Block::Header(header) = block else {
             continue;
         };
@@ -250,14 +270,15 @@ fn rebuild_list_field<T: AsBuffer>(
         is_crlf_free(val.data(message.storage.buffer())),
         "a rebuilt list field must be CR/LF-free (anti-injection)"
     );
-    message.push_block(Block::Header(Pair {
+    let line = Pair {
         key: Store::Static(name),
         val,
-    }));
-    // Post: exactly the one pushed line of `name` survives.
+    };
+    message.blocks.insert(end, Block::Header(line));
+    // Post: exactly the one added line of `name` survives in the section.
     debug_assert_eq!(
         message
-            .header_lines()
+            .lines_among(message.blocks.iter().take(end + 1))
             .filter(|(key, _)| compare_no_case(key, name))
             .count(),
         1,
@@ -456,8 +477,8 @@ pub fn strip_connection_nominated_fields<T: AsBuffer>(
 
 /// Announce that the connection closes after `message` (RFC 9112 §9.6).
 ///
-/// Every `Connection` line is elided, and their options are merged into one
-/// pushed line that ends in a single `close`; the `keep-alive` that the close
+/// Every `Connection` line is elided, and their options are merged into one new
+/// line that ends in a single `close`; the `keep-alive` that the close
 /// contradicts and a `close` already listed are dropped. With `refuse_upgrade`,
 /// the `upgrade` option goes too, with every `Upgrade` field it nominates, so
 /// that the message requests no protocol switch.
@@ -469,11 +490,11 @@ pub fn merge_connection_options_into_close<T: AsBuffer>(
     refuse_upgrade: bool,
 ) {
     if refuse_upgrade {
-        // Every element dropped: the lines are elided and none is pushed.
-        let pushed = rebuild_list_field(message, b"Upgrade", |_| true, None);
-        debug_assert!(!pushed, "a refused upgrade leaves no Upgrade line");
+        // Every element dropped: the lines are elided and none is added.
+        let added = rebuild_list_field(message, b"Upgrade", |_| true, None);
+        debug_assert!(!added, "a refused upgrade leaves no Upgrade line");
     }
-    let pushed = rebuild_list_field(
+    let added = rebuild_list_field(
         message,
         b"Connection",
         |option| {
@@ -483,7 +504,7 @@ pub fn merge_connection_options_into_close<T: AsBuffer>(
         },
         Some(b"close"),
     );
-    debug_assert!(pushed, "the close is always announced");
+    debug_assert!(added, "the close is always announced");
 }
 
 /// Remove the cleartext HTTP/2 upgrade from `request` (h2c smuggling).
@@ -738,6 +759,20 @@ mod tests {
         }
     }
 
+    /// In a message that waits to be sent, body and trailers included, the line is
+    /// added to the header section, and says what that section said.
+    #[test]
+    fn a_close_is_announced_in_a_closed_head() {
+        const HEAD: &str = "Upgrade: ws\r\nConnection: Upgrade\r\nTransfer-Encoding: chunked\r\n";
+        const BODY: &str = "\r\n1\r\na\r\n0\r\nConnection: x\r\n";
+        let lines = format!("{HEAD}{BODY}");
+        let mut kawa = edited(Kind::Request, "POST / HTTP/1.1\r\nHost: a", &lines, |_| {});
+        assert!(kawa.is_terminated(), "the message is whole");
+        merge_connection_options_into_close(&mut kawa, false);
+        let head = HEAD.replace("Connection: Upgrade\r\n", "") + "Connection: Upgrade, close\r\n";
+        assert_eq!(written(kawa), format!("Host: a\r\n{head}{BODY}"));
+    }
+
     #[test]
     fn an_h2c_upgrade_is_removed_and_no_other() {
         for (lines, expected) in [
@@ -798,6 +833,34 @@ mod tests {
             let first = format!("GET / HTTP/{version}\r\nHost: a");
             let kawa = edited(Kind::Request, &first, lines, |_| {});
             assert_eq!(requests_upgrade(&kawa), asks, "HTTP/{version} {lines}");
+        }
+    }
+
+    /// Both fields are there whatever they say, and whatever the version.
+    #[test]
+    fn both_fields_of_an_upgrade_are_found_even_when_it_asks_for_nothing() {
+        for (version, lines, found) in [
+            ("1.1", "Upgrade: ws\r\nConnection: Upgrade\r\n", true),
+            ("1.0", "Upgrade: ws\r\nConnection: Upgrade\r\n", true),
+            ("1.1", "Upgrade: ,\r\nConnection: Upgrade\r\n", true),
+            ("1.1", "Upgrade: h2c\r\nConnection: Upgrade\r\n", true),
+            (
+                "1.1",
+                "Connection: x, upgrade\r\nUpgrade: ws\r\nUpgrade:\r\nConnection: close\r\n",
+                true,
+            ),
+            ("1.1", "Upgrade: ws\r\nConnection: x, close\r\n", false),
+            ("1.1", "Upgrade: ws\r\n", false),
+            ("1.1", "Upgrade: \r\nConnection: Upgrade\r\n", false),
+            ("1.1", "Connection: Upgrade\r\n", false),
+        ] {
+            let first = format!("GET / HTTP/{version}\r\nHost: a");
+            let kawa = edited(Kind::Request, &first, lines, |_| {});
+            assert_eq!(has_upgrade_fields(&kawa), found, "HTTP/{version} {lines}");
+            assert!(
+                found || !requests_upgrade(&kawa),
+                "a request without them asks for none: {lines}"
+            );
         }
     }
 

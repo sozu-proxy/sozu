@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:h1-upgrade-with-a-body -->
+
+### Security
+
+- A client could hide a request from Sōzu in the body of an upgrade request, in front of servers such as aiohttp before 3.14.2 (CVE-2026-69243). These servers end a request that has `Connection: Upgrade` and an `Upgrade` field at its head and, when they stay in HTTP/1.1, read its body as the next request. Sōzu had forwarded that body as content: the hidden request was not routed, met no `required_auth`, and carried the `X-Forwarded-For` of the client's choice. Its response could also be taken for that of the next request on the same backend connection, which may come from another user when a proxy in front of Sōzu shares its connections. Such a request now reaches the backend with `Connection: Upgrade, close`, and Sōzu sends no other request on that connection: a server reads no request behind one that says `close` (RFC 9112 §9.6).
+
+  Every release up to 2.3.8 is affected. There, removing the `Upgrade` field from the requests avoids the issue, on a frontend that serves no upgrade: `[[clusters.<id>.frontends.headers]]` with `position = "request"`, `key = "Upgrade"` and `value = ""`.
+
+  Upgrades still work, with a body or not (`docker exec` sends one), and a WebSocket handshake has none: it is forwarded as before. A client whose upgrade with a body is refused may have to open a new connection for its next request, because most servers answer `close` to `close`.
+
+- Sōzu no longer forwards `Proxy-Connection` to an HTTP/1.1 backend, as RFC 9110 §7.6.1 has a proxy do. Some servers read this field, which was never standard, as `Connection`. An HTTP/2 backend never received it.
+
 <!-- changelog-slot:short-http2-frames -->
 
 ### Fixed

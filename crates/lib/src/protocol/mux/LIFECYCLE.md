@@ -863,7 +863,9 @@ StreamState:     Idle  → Link → Linked(Token) → Unlinked → Recycle
   the rest of it to relay when the next request is written. Its connection is
   closed instead of pooled, whatever the socket holds, and not counted
   (`HttpContext::on_content_length_overridden`,
-  `crates/lib/src/protocol/kawa_h1/LIFECYCLE.md` §2.1).
+  `crates/lib/src/protocol/kawa_h1/LIFECYCLE.md` §2.1). So is a connection that
+  Sōzu said it would close, behind an upgrade request that has a body
+  (`HttpContext::upgrade_closes_backend`, §2.6 there).
 
   The trailers of a request hold it open too: a backend that does not read them
   takes them for the next request, and answers it. The connection that carried

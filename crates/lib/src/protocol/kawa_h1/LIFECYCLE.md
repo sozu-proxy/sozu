@@ -146,7 +146,7 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   cookie, the sticky one included, is read or forwarded. The fields named
   by a kept option (`Keep-Alive`, `Upgrade`) stay nominated for the next
   hop, and the upgrade decisions below still apply to them: they are
-  forwarded. The `Transfer-Encoding` walk of the framing checks also flags
+  forwarded. `Proxy-Connection` never is (§2.6). The `Transfer-Encoding` walk of the framing checks also flags
   a `Connection` line to rewrite, one `keeps_connection_line` (`editor.rs`)
   refuses, testing the field name before it reads the value, and the strip
   runs only then: a request whose every `Connection` line lists only Sōzu's
@@ -1047,7 +1047,8 @@ records it after the shutdown merge, which withdraws an upgrade. The router's
 `apply_request_rewrites_and_headers` (`crates/lib/src/protocol/mux/router.rs`)
 records it again after operator request-header edits, which can add or delete
 either field. `HttpContext::reset` clears it, so one request's upgrade never
-licenses the next request's 101.
+licenses the next request's 101. The same two points decide whether the backend
+connection closes behind the request (§2.6).
 
 Asking is not enough. RFC 9110 §7.8 also has the server send `Upgrade` in its
 101, naming the protocol it switches to, and never switch to one the client
@@ -1064,7 +1065,7 @@ the part of each element before any `/version`, trimmed
 (`upgrade_protocol_name`, same file, which `is_h2c_protocol` also reads),
 kept once whatever its case, in offer order, each followed by a comma. A name
 that is not a token, or h2c, is left out, since no forwarded 101 can name it;
-the request itself is still forwarded as the client wrote it. A request that
+the `Upgrade` lines are still forwarded as the client wrote them. A request that
 asks for nothing leaves the offer empty and allocates nothing for it. The
 offer is read from the request as forwarded, after the h2c strip and the
 shutdown merge, and again after operator edits, which can replace it;
@@ -1247,6 +1248,58 @@ a 101 naming h2c to a lenient spelling
 operator edit offering h2c beside WebSocket
 (`test_an_operator_edit_offering_h2c_beside_websocket_cannot_open_an_h2c_tunnel`).
 
+### 2.6 An upgrade with a body is the last request of its backend connection
+
+A server reads the whole request before it speaks the new protocol (RFC 9110
+§7.8), and may ignore the `Upgrade` and answer in HTTP/1.1. Some servers end an
+upgrade request at its head and, when they stay in HTTP/1.1, read its body as the
+next request of the connection, as aiohttp did before 3.14.2 (CVE-2026-69243).
+Sōzu had forwarded that body as content. The hidden request was therefore routed
+by no frontend, met no `required_auth` and carried the forwarding headers of the
+client's choice, and its response could pass for that of the next request
+(CWE-444).
+
+`HttpContext::record_upgrade_request` (`editor.rs`) therefore announces the close
+in a request that has both fields of an upgrade, an `Upgrade` that is not empty
+and a `Connection` that lists `upgrade` (`has_upgrade_fields`,
+`crates/kawa/src/protocol/h1/connection.rs`), and a body:
+`merge_connection_options_into_close` (same file) merges its `Connection` lines
+into one that ends in `close`. A server reads no request behind one that says so
+(RFC 9112 §9.6), and may still agree to the upgrade, since what follows its 101
+is not a request. `HttpContext::upgrade_closes_backend` has
+`ConnectionH1::end_stream` (`crates/lib/src/protocol/mux/h1.rs`) close the
+backend connection instead of pooling it, even when the response keeps it. The
+client connection closes only when the response says so, like any other
+(`crates/lib/src/protocol/mux/LIFECYCLE.md` §8.4), but most servers answer
+`close` to a request that announces it. Both facts are read again after the
+edits of the operator. One that removes the `Upgrade` alone leaves the close, and
+the backend connection still closes; one that removes the `Connection` takes both
+away.
+
+The condition is wider than that of §2.4 on purpose: an HTTP/1.0 request, or an
+`Upgrade` that names no protocol, asks for nothing, but such a server may not
+look at the version or at the protocol. aiohttp 3.14.1 ended the first at its
+head too. It still needs an `Upgrade`, because a proxy in front of Sōzu may write
+`Connection: upgrade` in every request, and a body, so a WebSocket handshake is
+forwarded as before. So is an upload that offers h2c alone, as `curl --http2`
+sends it: it has lost both fields by then (§2.5).
+
+`Proxy-Connection` is removed from every request, as RFC 9110 §7.6.1 has an
+intermediary do. Some servers read it as `Connection`, so an `upgrade` in it
+would have gone unseen.
+
+Covered by `an_upgrade_request_with_a_body_announces_the_close` (unit, in
+`editor.rs`), `operator_request_edits_decide_whether_an_upgrade_closes_the_backend`
+(unit, in `crates/lib/src/protocol/mux/router.rs`),
+`a_backend_told_that_the_connection_closes_is_not_pooled` (unit, in
+`crates/lib/src/protocol/mux/h1.rs`),
+`both_fields_of_an_upgrade_are_found_even_when_it_asks_for_nothing` and
+`a_close_is_announced_in_a_closed_head` (unit, in
+`crates/kawa/src/protocol/h1/connection.rs`), and end to end by
+`test_a_refused_upgrade_with_a_body_closes_the_backend_connection`
+(`crates/testing/e2e/src/tests/h1_upgrade_request_body_tests.rs`), beside the
+tests of an upgrade that a backend accepts before it took the whole body.
+
 ---
 
 ## 3. Default Answers
@@ -1385,7 +1438,8 @@ a wedged session, or a security regression.
    request's backend switch the connection with a 101 that request never
    asked for, or to a protocol only the previous request offered. `reset`
    clears the offer without freeing it, so a connection allocates for it
-   once.
+   once. It clears `HttpContext::upgrade_closes_backend` (§2.6) too, or the
+   backend connection of the next request would close behind it.
 
 5. **`impl kawa::AsBuffer for Checkout` is unique to this module.** It lives at
    `mod.rs`; the orphan rule permits no second impl **for `Checkout`**, so

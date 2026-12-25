@@ -767,8 +767,9 @@ request, and repeated on every later line of the connection (`memoized_rtt`,
 `Connection: close` also closes the client connection once the response is
 flushed ([#1648](https://github.com/sozu-proxy/sozu/pull/1648)). So does a
 response that some clients end before Sōzu does, such as a 205 with content,
-because they would read the rest as the answer to their next request. On
-keep-alive,
+because they would read the rest as the answer to their next request. The
+backend connection closes behind an upgrade request that has a body, because some
+servers read that body as another request. On keep-alive,
 `HttpContext::reset` clears the request-scoped fields — the sticky-session
 answer among them, so a request to a frontend that does not stick never
 carries the previous request's `Set-Cookie`
