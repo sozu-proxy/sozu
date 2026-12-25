@@ -476,6 +476,8 @@ pub(crate) struct MemoryTransport {
     pub(crate) reset: bool,
     /// Whether that reset came behind the last write: a shutdown finds nobody.
     pub(crate) left: bool,
+    /// Whether it is a Unix socket: its shutdown always succeeds.
+    pub(crate) is_unix: bool,
     pub(crate) peer: Option<SocketAddr>,
     pub(crate) local: Option<SocketAddr>,
 }
@@ -594,7 +596,7 @@ impl Transport for MemoryTransport {
     }
 
     fn shutdown(&self, _how: Shutdown) -> io::Result<()> {
-        match self.left {
+        match (self.reset || self.left) && !self.is_unix {
             true => Err(ErrorKind::NotConnected.into()),
             false => Ok(()),
         }

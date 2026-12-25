@@ -203,7 +203,8 @@ feed none of this.
   connection that dies while a request on it still waits for its response,
   or the rest of it. On an HTTP cluster a response read to its last byte
   resets the count; on a TCP cluster a connection that delivered data and
-  closed without error does.
+  closed without error does. Sōzu judges the connection of a TCP session
+  once, when the session ends.
 - **`layer7`**: everything `layer4` counts, plus every 5xx response the backend
   sends, from an HTTP/1.1 or an HTTP/2 backend. Any final response below 500,
   4xx included, resets the count: the backend answered. A 5xx Sōzu answers
@@ -219,8 +220,10 @@ does — so a single bad response never takes a backend out of rotation and a
 run of them does. A failed connection opens a window each time, as before.
 
 Not counted today: a backend that times out (`back_timeout`, answered 504), a
-backend response Sōzu cannot parse (502), and an HTTP/2 backend resetting one
-stream with `RST_STREAM`. A request replayed after a pooled keep-alive
+backend response Sōzu cannot parse (502), an HTTP/2 backend resetting one
+stream with `RST_STREAM`, and, on a TCP cluster, a reset by a backend behind a
+Unix socket when Sōzu meets it in a read or a write before the kernel reports
+it. A request replayed after a pooled keep-alive
 connection turned out stale (see "Stale-upstream retry" in
 [configure.md](./configure.md)) may count one `layer4` failure against the
 stale backend.

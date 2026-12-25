@@ -61,17 +61,18 @@ use std::{
 use moonpool_walk::{Cx, Model, Phase as Stage, Rng, Walk, sometimes};
 use sozu_command_lib::{
     proto::command::{
-        Cluster, LoadBalancingAlgorithms, ProxyProtocolConfig, RequestTcpFrontend,
+        Cluster, LoadBalancingAlgorithms, ObserveMode, ProxyProtocolConfig, RequestTcpFrontend,
         TcpListenerConfig,
     },
     ready::Ready,
 };
 use sozu_lib::{
     Protocol, Token,
-    backends::{Backend, BackendMap},
+    backends::{Backend, BackendMap, PassiveDetection},
     clock,
     metrics::names::{self, tcp::sni_preread},
     pool::Pool,
+    retry::RetryPolicy,
     server::ListenToken,
     tcp::TcpProxy,
     turn::SharedSession,
@@ -146,6 +147,8 @@ struct Service {
     per_address: Option<u64>,
     /// How long a soft stop leaves to its sessions.
     drain: Option<Duration>,
+    /// Whether the resets of its backends count as failures.
+    observed: bool,
     backends: Vec<Rc<RefCell<Backend>>>,
 }
 
@@ -162,6 +165,8 @@ struct Peer {
     received: usize,
     ended: bool,
     reset: bool,
+    /// The proxy still had its side open when it reset the connection.
+    broke_off: bool,
     /// For a backend, that it did not accept the connect.
     refused: bool,
     /// For a backend, the size of the PROXY header that comes before everything else.
@@ -179,6 +184,7 @@ impl Peer {
             received: 0,
             ended: false,
             reset: false,
+            broke_off: false,
             refused: false,
             header: 0,
         }
@@ -378,6 +384,7 @@ impl World {
             }
             Move::Reset => {
                 peer.reset = true;
+                peer.broke_off = !network.connection(peer.id).send_ended;
                 network.reset(peer.id);
                 Step::Reset
             }
@@ -495,6 +502,7 @@ struct Before {
     back: Option<(Token, usize)>,
     read: usize,
     failures: Vec<usize>,
+    failing: Vec<SocketAddr>,
 }
 
 struct Worker {
@@ -515,6 +523,8 @@ struct Worker {
     /// How many sessions of each service that closed had a backend that accepted, and the
     /// bytes that the proxy read from these backends and wrote to them.
     requests: Vec<[i64; 3]>,
+    /// How many of them had a backend that reset the connection.
+    resets: Vec<i64>,
     unplugged: BTreeSet<SocketAddr>,
 
     buffer: usize,
@@ -549,6 +559,8 @@ const LATE_HELLO: &str = "a session closes because a header or a ClientHello is 
 const LATE_CALL: &str = "a session calls its first backend in a worker that stops";
 const EXPIRED: &str = "a session used up the time that a soft stop leaves it";
 const CUT: &str = "the last bytes for a peer are lost, because it still sends";
+const BROKE_OFF: &str = "a backend resets a connection, and that counts as a failure";
+const RECOVERED: &str = "a backend that failed serves a session";
 
 impl Worker {
     fn view(&self, who: usize) -> ConnectionView {
@@ -709,6 +721,7 @@ impl Worker {
             read: self.view(client).read + back.as_ref().map_or(0, |back| back.read),
             back: back.and_then(|back| Some((back.token?, back.unread))),
             failures: service.failures(),
+            failing: service.failing(),
         }
     }
 
@@ -1006,12 +1019,40 @@ impl Worker {
         );
         self.logged = logged;
         // It is one request of the backend that accepted it.
-        if let (true, Some(back)) = (session.up, back) {
+        if let (true, Some(back), Some(dial)) = (session.up, back, session.dials.last()) {
             let moved = [1, back.read as i64, back.written as i64];
             for (total, more) in self.requests[number].iter_mut().zip(moved) {
                 *total += more;
             }
+            // A failure of this backend when it reset the connection, whatever call of the
+            // proxy met that. Otherwise a success, if it sent something.
+            if service.observed {
+                let broke_off = world.peers[*dial].broke_off;
+                self.resets[number] += i64::from(broke_off);
+                let is_failing = service.failing().contains(&back.peer);
+                assert!(
+                    match broke_off {
+                        true => is_failing,
+                        false => !is_failing || back.read == 0,
+                    },
+                    "client {client}: {} sent {} bytes, it broke off: {broke_off}, and it is failing: \
+                     {is_failing}",
+                    back.peer,
+                    back.read
+                );
+                sometimes!(broke_off, BROKE_OFF);
+                sometimes!(
+                    before.failing.contains(&back.peer) && !is_failing,
+                    RECOVERED
+                );
+            }
         }
+        assert_eq!(
+            event_loop::count_of(&service.cluster, names::backend::PASSIVE_ERRORS_LAYER4),
+            self.resets[number],
+            "resets by the backends of {}, by its counter, once client {client} is closed: {because}",
+            service.cluster
+        );
         let counted = [
             names::backend::REQUESTS,
             names::backend::BYTES_IN,
@@ -1219,6 +1260,13 @@ impl Service {
         let failures = |backend: &Rc<RefCell<Backend>>| backend.borrow().failures;
         self.backends.iter().map(failures).collect()
     }
+
+    /// The backends that failed since their last success, for passive detection.
+    fn failing(&self) -> Vec<SocketAddr> {
+        let backends = self.backends.iter().map(|backend| backend.borrow());
+        let failing = backends.filter(|backend| backend.retry_policy.current_tries() > 0);
+        failing.map(|backend| backend.address).collect()
+    }
 }
 
 /// Few addresses, so that several clients have the same one.
@@ -1357,6 +1405,15 @@ impl Model for Worker {
                 max_connections_per_ip: per_address,
                 ..Default::default()
             });
+            let observed = rng.chance(1, 2);
+            let passive = PassiveDetection {
+                error_limit: *rng.pick(&[2, 1_000]).expect("not empty"),
+                observe: match observed {
+                    true => ObserveMode::Layer4,
+                    false => ObserveMode::Connect,
+                },
+                ..Default::default()
+            };
             proxy
                 .add_tcp_front(RequestTcpFrontend {
                     cluster_id: cluster.clone(),
@@ -1366,6 +1423,7 @@ impl Model for Worker {
                 })
                 .expect("a frontend");
             let mut backends = backends.borrow_mut();
+            backends.set_passive_detection_for_cluster(&cluster, passive);
             for host in 1..=1 + rng.below(3) as u8 {
                 let address = (Ipv4Addr::new(10, 0, index as u8, host), 80).into();
                 let id = format!("backend-{index}-{host}");
@@ -1383,6 +1441,7 @@ impl Model for Worker {
                 outbound,
                 per_address,
                 drain,
+                observed,
             });
         }
 
@@ -1406,6 +1465,7 @@ impl Model for Worker {
         }
         let failed = vec![0; services.len()];
         let requests = vec![[0; 3]; services.len()];
+        let resets = vec![0; services.len()];
         let services = Rc::new(services);
         let world = Rc::new(RefCell::new(World {
             rng: rng.fork(),
@@ -1443,6 +1503,7 @@ impl Model for Worker {
             logged: 0,
             failed,
             requests,
+            resets,
             unplugged: BTreeSet::new(),
             buffer,
             attempts,

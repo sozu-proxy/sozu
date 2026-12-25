@@ -208,8 +208,9 @@ pub struct TcpSession<N: Network = Registry> {
     /// access log, and the `Pipe` receives a clone at upgrade time for the
     /// post-upgrade log.
     tags_key: Option<String>,
-    /// Set when an `ERROR` readiness event reached the established backend
-    /// connection: a reset, or a socket error the kernel reported. Read by
+    /// Set when the established backend connection was reset, or ended by a socket
+    /// error the kernel reported: an `ERROR` readiness event said so, or its
+    /// shutdown found it over ([`Self::close_backend`]). Read by
     /// [`Self::observe_backend_close`] for passive failure detection
     /// (`observe = layer4`), cleared whenever a new backend connection starts.
     backend_socket_error: bool,
@@ -1283,7 +1284,7 @@ impl<N: Network> TcpSession<N> {
 
     /// Passive failure detection of the established backend connection this
     /// session is releasing (`observe = layer4`; the TCP proxy reads no HTTP
-    /// response, so `layer7` observes the same): an `ERROR` event on it
+    /// response, so `layer7` observes the same): a reset or a socket error
     /// counts a layer-4 failure, and a connection that delivered data and
     /// closed without one is a success at the cluster's observed level.
     /// A connection that never delivered a byte proves nothing either way.
@@ -1884,10 +1885,6 @@ impl<N: Network> TcpSession<N> {
                 .slab
                 .try_remove(token.0);
         }
-        // Before `remove_backend` drops the handle the verdict is charged to.
-        self.observe_backend_close();
-        self.remove_backend();
-
         let back_connected = self.back_connected();
         if back_connected != BackendConnectionStatus::NotConnected {
             if let Some(r) = self.back_readiness() {
@@ -1900,16 +1897,25 @@ impl<N: Network> TcpSession<N> {
                 // buffer to truncate, so `Shutdown::Both` is the right call.
                 // If the TCP listener ever gains an inline TLS upgrade,
                 // switch to `Shutdown::Write` here.
-                if let Err(e) = sock.shutdown(Shutdown::Both)
-                    && e.kind() != ErrorKind::NotConnected
-                {
-                    error!(
+                match sock.shutdown(Shutdown::Both) {
+                    Ok(()) => {}
+                    // Sōzu ends its side nowhere else, so this connection did not
+                    // end well: a reset, or the kernel gave it up. A read or a write
+                    // that meets a reset closes the session before the event that
+                    // tells of it.
+                    Err(e) if e.kind() == ErrorKind::NotConnected => {
+                        self.backend_socket_error = true;
+                    }
+                    Err(e) => error!(
                         "{} Error closing back socket({:?}): {:?}",
                         log_context, sock, e
-                    );
+                    ),
                 }
             }
         }
+        // Before `remove_backend` drops the handle the verdict is charged to.
+        self.observe_backend_close();
+        self.remove_backend();
 
         // The -1 here pairs with the +1 in `set_back_connected(Connected)`:
         // we decrement the gauge exactly once, iff this session had actually
@@ -7777,6 +7783,61 @@ mod sni_routing_tests {
                 remaining: Duration::from_secs(20),
             }
         );
+    }
+
+    /// With `observe = layer4`, a backend that resets a connection it had accepted fails
+    /// once, whatever tells the session, and does not get the success of a connection that
+    /// delivered its data. The calls behind an event from before the reset can meet it, and
+    /// close the session before the event that tells of it.
+    ///
+    /// To SEE THIS RED: in `TcpSession::close_backend`, ignore a shutdown that finds the
+    /// connection over. Only a reset that its event told is then a failure, and the others
+    /// are a success once the backend sent something.
+    #[test]
+    fn a_reset_of_the_backend_is_a_failure_whatever_meets_it() {
+        use crate::backends::PassiveDetection;
+
+        let before = Ready::READABLE | Ready::WRITABLE;
+        let its_event = Some(before | Ready::HUP | Ready::ERROR);
+        let resets = [
+            ("its event", its_event, false),
+            ("its event, on a Unix socket", its_event, true),
+            ("a call behind an older event", Some(before), false),
+            ("nothing before the end", None, false),
+        ];
+        let counted = || cluster_count("memory", names::backend::PASSIVE_ERRORS_LAYER4);
+        for response in [&b""[..], b"pong"] {
+            for reset in resets.map(Some).into_iter().chain([None]) {
+                let memory = MemorySession::new(b"ping", 1);
+                let backend = &memory.backends[0];
+                backend
+                    .borrow_mut()
+                    .set_passive_detection(PassiveDetection {
+                        observe: ObserveMode::Layer4,
+                        ..Default::default()
+                    });
+                memory.connect();
+                memory.with_backend(|backend| backend.arrived = response.to_vec());
+                assert!(memory.event(memory.back_token(), Ready::READABLE));
+
+                let failures = counted();
+                if let Some((_, event, is_unix)) = reset {
+                    memory.with_backend(|backend| {
+                        (backend.reset, backend.ended, backend.is_unix) = (true, true, is_unix);
+                        backend.error.set(Some(ErrorKind::ConnectionReset));
+                    });
+                    let is_open =
+                        event.is_none_or(|event| memory.event(memory.back_token(), event));
+                    assert_eq!(is_open, event.is_none(), "{reset:?}");
+                }
+                memory.session.borrow_mut().close();
+
+                let expected = usize::from(reset.is_some());
+                assert_eq!(counted() - failures, expected as i64, "{reset:?}");
+                let failures = backend.borrow().retry_policy.current_tries();
+                assert_eq!(failures, expected, "{reset:?}");
+            }
+        }
     }
 
     /// A backend refuses the connect, and the worker hears of the client's first
