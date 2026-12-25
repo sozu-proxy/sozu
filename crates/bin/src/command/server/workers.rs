@@ -40,7 +40,8 @@ use nix::{
 use sozu_command_lib::{
     channel::Channel,
     proto::command::{
-        ResponseStatus, RunState, Status, WorkerRequest, WorkerResponse, request::RequestType,
+        Event, EventKind, ResponseStatus, RunState, Status, WorkerRequest, WorkerResponse,
+        request::RequestType,
     },
     ready::Ready,
     scm_socket::{ListenerBatchProgress, ListenerBatchSend, Listeners, ScmSocket, ScmSocketError},
@@ -787,6 +788,7 @@ impl Server {
 
         if self.replacement_needs_exit_on_channel_close(worker_id) {
             self.startup_workers.remove(&worker_id);
+            self.announce_dead_worker(token);
         } else if self.close_worker(token).is_proven() {
             return;
         }
@@ -846,6 +848,29 @@ impl Server {
         }
     }
 
+    /// Tell the clients of `sozu events` that a worker died, or is about to be
+    /// killed, without an order to stop. The caller then marks it `Stopped`, so
+    /// that the event goes out once.
+    fn announce_dead_worker(&mut self, token: &Token) {
+        let Some(worker) = self.workers.get(token) else {
+            return;
+        };
+        if self.run_state == ServerState::Running
+            && worker.run_state != RunState::Stopped
+            && !worker.stop_requested
+        {
+            self.push_worker_event(EventKind::WorkerKilled, worker.id);
+        }
+    }
+
+    fn push_worker_event(&mut self, kind: EventKind, worker_id: WorkerId) {
+        self.push_audit_event(Event {
+            kind: kind as i32,
+            worker_id: Some(worker_id),
+            ..Event::default()
+        });
+    }
+
     /// kill the worker process
     ///
     /// The bootstrap membership of the worker survives a termination that is
@@ -860,6 +885,7 @@ impl Server {
         token: &Token,
         mut terminate: impl FnMut(pid_t) -> Result<(), Errno>,
     ) -> WorkerTermination {
+        self.announce_dead_worker(token);
         let worker = match self.workers.get_mut(token) {
             Some(w) => w,
             None => {
@@ -1228,11 +1254,11 @@ impl Server {
             // until its `Status` is answered. Its
             // initialization admits it to the orders queued after that
             // `Status`, or gives it the confirmed protected values first.
-            server
-                .launch_worker_awaiting_status(None, None, |id| {
-                    Box::new(WorkerReadinessTask::new(id))
-                })
-                .map(|_| ())
+            let (id, _) = server.launch_worker_awaiting_status(None, None, |id| {
+                Box::new(WorkerReadinessTask::new(id))
+            })?;
+            server.push_worker_event(EventKind::WorkerRelaunched, id);
+            Ok(())
         });
     }
 
@@ -1417,6 +1443,7 @@ impl CommandHub {
     /// finds no route and counts nothing.
     pub(crate) fn on_worker_channel_closed(&mut self, token: &Token, worker_id: WorkerId) {
         self.handle_worker_close(token);
+        self.flush_pending_audit_events();
         self.fail_in_flight_requests_of_worker(worker_id);
     }
 

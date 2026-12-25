@@ -24,9 +24,10 @@ message Request {
     // separated by a 0 byte, to a file. This file can be used later
     // to bootstrap the proxy. This message is not forwarded to workers.
     // If the specified path is relative, it will be calculated relative to the current
-    // working directory of the proxy.
+    // working directory of the proxy. `sozu state save` sends an absolute one.
     string save_state = 1;
-    // load a state file, given its path
+    // load a state file, given its path. A relative path is read as for
+    // `save_state`; `sozu state load` sends an absolute one.
     string load_state = 2;
     // list the workers and their status
     ListWorkers list_workers = 4;
@@ -45,9 +46,12 @@ message Request {
     uint32 upgrade_worker = 9;
     // subscribe to proxy events
     SubscribeEvents subscribe_events = 10;
-    // reload the configuration from the config file, or a new file
-    // CHECK: this used to be an option. None => use the config file, Some(string) => path_to_file
-    // make sure it works using "" and "path_to_file"
+    // Read a configuration file and apply it. The empty string is the file of
+    // the configuration in use, the one the main process was started with; any
+    // other string is the path of the file to read. A file that does not load
+    // fails the request and changes nothing.
+    // A relative path is read as for `save_state`; `sozu reload --file` sends
+    // an absolute one.
     string reload_configuration = 11;
     // give status of main process and all workers
     Status status = 12;
@@ -423,6 +427,8 @@ message UpdateHttpListenerConfig {
     // identifies the listener to patch (required — used as key)
     required SocketAddress address = 1;
 
+    // the address clients reach, when it differs from `address`: announced to
+    // the backends in `Forwarded` (`by=`), its port in `X-Forwarded-Port`
     optional SocketAddress public_address = 2;
     optional bool expect_proxy = 3;
     optional string sticky_name = 4;
@@ -465,7 +471,8 @@ message UpdateHttpListenerConfig {
     optional uint64 h2_max_rst_stream_abusive_lifetime   = 30;
     // Floor of the cap on peer-provoked RST_STREAM frames the server emits (CVE-2025-8671)
     optional uint64 h2_max_rst_stream_emitted_lifetime   = 31;
-    // Maximum HPACK-decoded header list size per request (RFC 9113 §6.5.2)
+    // Maximum HPACK-decoded header list size per request, announced to the
+    // peer in SETTINGS and enforced (RFC 9113 §6.5.2)
     optional uint32 h2_max_header_list_size          = 32;
     // Maximum HPACK dynamic table size accepted from the peer
     optional uint32 h2_max_header_table_size         = 33;
@@ -516,10 +523,9 @@ message UpdateHttpListenerConfig {
 // Partial-update patch for a running HTTPS listener.
 // Only fields that are `Some` in the patch will be applied;
 // absent fields preserve their current value on the listener.
-// Bind-only fields (tls_versions, cipher_list, cipher_suites,
-// signature_algorithms, groups_list, certificate, certificate_chain, key,
-// send_tls13_tickets, interface, active) are intentionally absent — use
-// RemoveListener + AddHttpsListener to change them.
+// Bind-only fields (tls_versions, cipher_list, groups_list, certificate,
+// certificate_chain, key, send_tls13_tickets, interface, active) are
+// intentionally absent — use RemoveListener + AddHttpsListener to change them.
 // `interface` is bind-only too, and not even a selector here: `address`
 // names the listener, and the main process refuses the patch when several
 // listeners share that address on different interfaces.
@@ -527,6 +533,8 @@ message UpdateHttpsListenerConfig {
     // identifies the listener to patch (required — used as key)
     required SocketAddress address = 1;
 
+    // the address clients reach, when it differs from `address`: announced to
+    // the backends in `Forwarded` (`by=`), its port in `X-Forwarded-Port`
     optional SocketAddress public_address = 2;
     optional bool expect_proxy = 3;
     optional string sticky_name = 4;
@@ -548,7 +556,8 @@ message UpdateHttpsListenerConfig {
     // (reset to default ["h2","http/1.1"]) are unambiguous. Valid values per
     // element: "h2", "http/1.1". Validated server-side.
     optional AlpnProtocols alpn_protocols = 10;
-    // When true, :authority/Host must match the TLS SNI (CWE-346/CWE-444)
+    // When true, :authority/Host must be covered by the certificate served on
+    // the connection (CWE-346/CWE-444). See HttpsListenerConfig.
     optional bool strict_sni_binding = 11;
     // When true, only H2 connections are accepted; HTTP/1.1 is dropped at handshake
     optional bool disable_http11 = 12;
@@ -579,7 +588,8 @@ message UpdateHttpsListenerConfig {
     optional uint64 h2_max_rst_stream_abusive_lifetime   = 30;
     // Floor of the cap on peer-provoked RST_STREAM frames the server emits (CVE-2025-8671)
     optional uint64 h2_max_rst_stream_emitted_lifetime   = 31;
-    // Maximum HPACK-decoded header list size per request (RFC 9113 §6.5.2)
+    // Maximum HPACK-decoded header list size per request, announced to the
+    // peer in SETTINGS and enforced (RFC 9113 §6.5.2)
     optional uint32 h2_max_header_list_size          = 32;
     // Maximum HPACK dynamic table size accepted from the peer
     optional uint32 h2_max_header_table_size         = 33;
@@ -668,9 +678,13 @@ message UpdateTcpListenerConfig {
     // identifies the listener to patch (required — used as key)
     required SocketAddress address = 1;
 
+    // the address clients reach, when it differs from `address`: announced to
+    // the backends as the destination in the PROXY protocol header, for a
+    // cluster whose `proxy_protocol` is `SEND_HEADER`
     optional SocketAddress public_address = 2;
     optional bool expect_proxy = 3;
-    // client inactive time, in seconds
+    // client inactive time, in seconds. See TcpListenerConfig for how it
+    // works with `back_timeout`.
     optional uint32 front_timeout = 4;
     // backend server inactive time, in seconds
     optional uint32 back_timeout = 5;
@@ -697,6 +711,9 @@ message UpdateUdpListenerConfig {
     // identifies the listener to patch (required — used as key)
     required SocketAddress address = 1;
 
+    // the address clients reach, when it differs from `address`: announced to
+    // the backends as the destination in the PROXY protocol header, for a
+    // cluster with `UdpClusterConfig.send_proxy_protocol`
     optional SocketAddress public_address = 2;
     // client flow idle time, in seconds
     optional uint32 front_timeout = 3;
@@ -704,13 +721,16 @@ message UpdateUdpListenerConfig {
     optional uint32 back_timeout = 4;
     // maximum received datagram size, in bytes (capped at buffer_size at runtime)
     optional uint32 max_rx_datagram_size = 5;
-    // maximum number of concurrent flows; 0 = auto (~70% soft RLIMIT_NOFILE)
+    // maximum number of concurrent flows in each worker; 0 = auto (~70% soft
+    // RLIMIT_NOFILE)
     optional uint32 max_flows = 6;
 }
 
 // details of an HTTP listener
 message HttpListenerConfig {
     required SocketAddress address = 1;
+    // the address clients reach, when it differs from `address`: announced to
+    // the backends in `Forwarded` (`by=`), its port in `X-Forwarded-Port`
     optional SocketAddress public_address = 2;
     required bool expect_proxy = 5 [default = false];
     required string sticky_name = 6;
@@ -775,8 +795,9 @@ message HttpListenerConfig {
     // backend-failure INTERNAL_ERROR) and `NoError` resets are not counted.
     // Default: 10000.
     optional uint64 h2_max_rst_stream_emitted_lifetime = 27;
-    // Maximum accumulated HPACK-decoded header list size per request
-    // (SETTINGS_MAX_HEADER_LIST_SIZE, RFC 9113 §6.5.2). Default: 65536.
+    // Maximum accumulated HPACK-decoded header list size per request. Sōzu
+    // announces it to the peer (SETTINGS_MAX_HEADER_LIST_SIZE, RFC 9113
+    // §6.5.2) and enforces it. Default: 65536.
     optional uint32 h2_max_header_list_size = 24;
     // Per-stream idle timeout, in seconds. An open H2 stream that receives
     // no meaningful application data (non-empty DATA or HEADERS frames) for
@@ -892,6 +913,8 @@ message HttpListenerConfig {
 // details of an HTTPS listener
 message HttpsListenerConfig {
     required SocketAddress address = 1;
+    // the address clients reach, when it differs from `address`: announced to
+    // the backends in `Forwarded` (`by=`), its port in `X-Forwarded-Port`
     optional SocketAddress public_address = 2;
     required bool expect_proxy = 5 [default = false];
     required string sticky_name = 6;
@@ -907,8 +930,11 @@ message HttpsListenerConfig {
     required bool active = 11 [default = false];
     // TLS versions
     repeated TlsVersion versions = 12;
+    // the suites of every TLS version, by their rustls name
     repeated string cipher_list = 13;
+    // not read by the workers: cipher_list holds the suites of TLS 1.3 too
     repeated string cipher_suites = 14;
+    // not read by the workers: the crypto provider chooses them
     repeated string signature_algorithms = 15;
     repeated string groups_list = 16;
     optional string certificate = 17;
@@ -972,14 +998,17 @@ message HttpsListenerConfig {
     // backend-failure INTERNAL_ERROR) and `NoError` resets are not counted.
     // Default: 10000.
     optional uint64 h2_max_rst_stream_emitted_lifetime = 39;
-    // Maximum accumulated HPACK-decoded header list size per request
-    // (SETTINGS_MAX_HEADER_LIST_SIZE, RFC 9113 §6.5.2). Default: 65536.
+    // Maximum accumulated HPACK-decoded header list size per request. Sōzu
+    // announces it to the peer (SETTINGS_MAX_HEADER_LIST_SIZE, RFC 9113
+    // §6.5.2) and enforces it. Default: 65536.
     optional uint32 h2_max_header_list_size = 34;
-    // When true, every HTTP request served on this listener must have its
-    // `:authority` / `Host` host exact-match the TLS SNI that was negotiated
-    // at handshake (CWE-346 / CWE-444). Disabling this lifts the per-stream
-    // TLS trust boundary, so leave enabled unless an operational need
-    // requires cross-SNI routing. Default: true.
+    // When true, the `:authority` / `Host` of every HTTP request served on this
+    // listener must be a name the certificate of its TLS connection covers,
+    // wildcards included, or the SNI itself when no certificate covers the SNI
+    // (CWE-346 / CWE-444). So one connection may carry requests for every name
+    // of its certificate. Disabling this lifts the per-stream TLS trust
+    // boundary, so leave enabled unless an operational need requires a
+    // connection to reach names its certificate does not cover. Default: true.
     optional bool strict_sni_binding = 35;
     // When true, this listener only accepts HTTP/2 connections: clients
     // that fail to negotiate `h2` via TLS ALPN (including those that
@@ -1097,9 +1126,14 @@ message HttpsListenerConfig {
 // details of an TCP listener
 message TcpListenerConfig {
     required SocketAddress address = 1;
+    // the address clients reach, when it differs from `address`: announced to
+    // the backends as the destination in the PROXY protocol header, for a
+    // cluster whose `proxy_protocol` is `SEND_HEADER`
     optional SocketAddress public_address = 2;
     required bool expect_proxy = 3 [default = false];
-    // client inactive time, in seconds
+    // client inactive time, in seconds. A byte received from either side
+    // restarts this timeout and `back_timeout`: the shorter of the two closes a
+    // connection on which neither side sends.
     required uint32 front_timeout = 4 [default = 60];
     // backend server inactive time, in seconds
     required uint32 back_timeout = 5 [default = 30];
@@ -1141,6 +1175,9 @@ message TcpListenerConfig {
 // details of a UDP listener
 message UdpListenerConfig {
     required SocketAddress address = 1;
+    // the address clients reach, when it differs from `address`: announced to
+    // the backends as the destination in the PROXY protocol header, for a
+    // cluster with `UdpClusterConfig.send_proxy_protocol`
     optional SocketAddress public_address = 2;
     // client flow idle time, in seconds
     required uint32 front_timeout = 3 [default = 30];
@@ -1148,7 +1185,8 @@ message UdpListenerConfig {
     required uint32 back_timeout = 4 [default = 30];
     // maximum received datagram size, in bytes (capped at buffer_size at runtime)
     required uint32 max_rx_datagram_size = 5 [default = 1500];
-    // maximum number of concurrent flows; 0 = auto (~70% soft RLIMIT_NOFILE)
+    // maximum number of concurrent flows in each worker; 0 = auto (~70% soft
+    // RLIMIT_NOFILE)
     required uint32 max_flows = 6 [default = 0];
     // wether the listener is actively listening on its socket
     required bool active = 7 [default = false];
@@ -1226,7 +1264,7 @@ message CustomHttpAnswers {
     optional string answer_404 = 4;
     // RequestTimeout
     optional string answer_408 = 5;
-    // PayloadTooLarge
+    // PayloadTooLarge: the head of the request does not fit in buffer_size
     optional string answer_413 = 6;
     // MisdirectedRequest (RFC 9110 §15.5.20, TLS SNI ↔ :authority mismatch)
     optional string answer_421 = 11;
@@ -1236,7 +1274,7 @@ message CustomHttpAnswers {
     optional string answer_503 = 8;
     // GatewayTimeout
     optional string answer_504 = 9;
-    // InsufficientStorage
+    // InsufficientStorage: the head of the response does not fit in buffer_size
     optional string answer_507 = 10;
     // TooManyRequests (per-(cluster, source-IP) connection limit hit)
     optional string answer_429 = 12;
@@ -1338,7 +1376,8 @@ enum RedirectPolicy {
     ANSWER = 6;
 }
 
-// Scheme to use when building the `Location` header for a permanent redirect.
+// Scheme to use when building the `Location` header of a redirect (PERMANENT,
+// FOUND or PERMANENT_REDIRECT).
 // USE_SAME preserves the request scheme (default), USE_HTTP forces `http://`,
 // USE_HTTPS forces `https://`.
 enum RedirectScheme {
@@ -1427,10 +1466,10 @@ message RequestHttpFrontend {
     // `Authorization: Basic <user:pass>` header whose hash matches one of
     // `cluster.authorized_hashes`. Default: false.
     optional bool required_auth = 9;
-    // Scheme to use when emitting a 301 `Location` header. Default `USE_SAME`
-    // (preserve the request scheme).
+    // Scheme to use when emitting the `Location` header of a 301, 302 or 308.
+    // Default `USE_SAME` (preserve the request scheme).
     optional RedirectScheme redirect_scheme = 10 [default = USE_SAME];
-    // Optional template applied when emitting a permanent redirect. Supports
+    // Optional template applied when emitting a 301, 302 or 308. Supports
     // `%REDIRECT_LOCATION` and the variables documented in `doc/configure.md`.
     optional string redirect_template = 11;
     // Rewrite host template. Supports `$HOST[n]` / `$PATH[n]` placeholders
@@ -1493,7 +1532,10 @@ message RequestUdpFrontend {
     required string cluster_id = 1;
     // the socket address on which to listen for incoming datagrams
     required SocketAddress address = 2;
-    // custom tags to identify the frontend in the access logs
+    // custom tags describing the frontend. UDP writes no access log: the tags
+    // appear in the lists of frontends and in the tags of the cluster, and they
+    // are part of the identity of the frontend, so `RemoveUdpFrontend` repeats
+    // them.
     map<string, string> tags = 3;
 }
 
@@ -1577,6 +1619,8 @@ message CertificateAndKey {
     required string certificate = 1;
     repeated string certificate_chain = 2;
     required string key = 3;
+    // not applied: the TLS versions are those of the HTTPS listener. They still
+    // count when a worker compares two certificates.
     repeated TlsVersion versions = 4;
     // a list of domain names. Override certificate names
     // if empty, the names of the certificate will be used
@@ -1619,6 +1663,12 @@ message CertificatesByAddress {
 message CertificatesWithFingerprints {
     // a map of fingerprint -> certificate_and_key
     map<string, CertificateAndKey> certs = 1;
+    // The names of the certificates of `certs`, by address of the HTTPS
+    // listeners that hold them: one summary per name, in the order of the
+    // addresses, then of the names. The main process fills it. It is empty in
+    // the answer of a worker, and in the one of a main process that does not
+    // know this field.
+    repeated CertificatesByAddress by_address = 2;
 }
 
 enum TlsVersion {
@@ -1752,8 +1802,8 @@ message Cluster {
     // the cluster-specific limit. Counts are kept per
     // `(cluster_id, source_ip)` pair, so two clusters never share a
     // counter even from the same IP. On a UDP cluster it limits concurrent
-    // flows per datagram source address, per listener; UDP never inherits
-    // the global default.
+    // flows per datagram source address, per listener and per worker; UDP
+    // never inherits the global default.
     optional uint64 max_connections_per_ip = 13;
     // Per-cluster override for the global `retry_after` header value
     // (seconds, HTTP 429 only). `None` inherits the global default.
@@ -1778,7 +1828,7 @@ message Cluster {
     // so two clusters never share a counter. The mask itself comes from
     // the boot-time `ServerConfig.subnet_ipv4_prefix` /
     // `subnet_ipv6_prefix` and is NOT overridable per cluster. A UDP
-    // listener counts flows, as for tag 13.
+    // listener counts flows in each worker, as for tag 13.
     optional uint64 max_connections_per_subnet = 17;
     // Client affinity key of an HTTP/HTTPS cluster whose `load_balancing` is
     // HRW or MAGLEV: the value of this request header, matched
@@ -2018,9 +2068,11 @@ enum ProxyProtocolConfig {
     RELAY_HEADER = 2;
 }
 
-// how sozu measures which backend is less loaded
+// how sozu measures which backend is less loaded. For a UDP flow the three
+// values read the same number: the UDP flows open on the backend, added to its
+// open connections
 enum LoadMetric {
-    // number of open connections to the backend, on every protocol
+    // number of open connections to the backend, on HTTP, HTTPS and TCP
     CONNECTIONS = 0;
     // number of HTTP requests in flight on the backend, plus its open
     // WebSocket connections. A TCP session counts no request: the
@@ -2039,6 +2091,8 @@ message AddBackend {
     required string backend_id = 2;
     // the socket address of the backend
     required SocketAddress address = 3;
+    // the value of the sticky-session cookie that names this backend. Unset,
+    // the cookie holds `backend_id`.
     optional string sticky_id = 4;
     optional LoadBalancingParams load_balancing_parameters = 5;
     optional bool backup = 6;
@@ -2103,13 +2157,16 @@ message QueryMetricsOptions {
     required bool workers = 6;
 }
 
-// options to configure metrics collection
+// What a worker keeps in memory of the metrics of its clusters and of their
+// backends, for `QueryMetrics`. The metrics of the worker itself, and what it
+// sends to statsd, do not depend on it.
 enum MetricsConfiguration {
-    // enable metrics collection
+    // keep the metrics of clusters and backends, from now on
     ENABLED = 0;
-    // disable metrics collection
+    // keep no more metric of a cluster nor of a backend. Those already in memory
+    // stay as they are, until CLEAR
     DISABLED = 1;
-    // wipe the metrics memory
+    // wipe every metric in memory, those of the processes themselves included
     CLEAR = 2;
 }
 
@@ -2233,7 +2290,9 @@ message ClusterInformation {
     repeated RequestUdpFrontend udp_frontends = 6;
 }
 
-// an event produced by a worker to notify about backends status
+// What `SubscribeEvents` streams: a change of the state of a backend, seen by a
+// worker, or something the main process did or saw, such as a change of the
+// configuration or the death of a worker.
 message Event {
     required EventKind kind = 1;
     optional string cluster_id = 2;
@@ -2248,18 +2307,22 @@ message Event {
     // See the `EventKind::METRIC_DETAIL_CHANGED` doc and the
     // `MetricDetailTransition` message below for the trust model.
     optional MetricDetailTransition metric_detail = 5;
+    // The worker that WORKER_KILLED and WORKER_RELAUNCHED are about. The main
+    // process sets it on these two kinds only.
+    optional uint32 worker_id = 6;
 }
 
 // One backend-state transition, as published on the dedicated read-only
 // events socket (the `events_socket` configuration key). This is NOT the
-// message the `SubscribeEvents` bus carries: that bus still carries
-// `Event`, unchanged, and never carries tags.
+// message the `SubscribeEvents` bus carries: that bus carries `Event`,
+// which has no tags.
 //
-// Why a separate message rather than fields on `Event`: `Event` is the
-// worker's message and also carries the 21 control-plane audit kinds, for
-// which "the tags folded from the cluster's frontends" is meaningless;
-// `tags` and `worker_id` are master-side knowledge; and `Event` is
-// serialized into `UpgradeSnapshot.pending_audit_events`.
+// Why a separate message rather than fields on `Event`: `Event` also
+// carries the control-plane audit kinds, for which "the tags folded from
+// the cluster's frontends" is meaningless; only the main process knows
+// `tags` and which worker reported a transition, while `Event.worker_id`
+// is the worker that died or was started; and `Event` is serialized into
+// `UpgradeSnapshot.pending_audit_events`.
 //
 // Delivery is at-most-once per reader: a reader whose queue is full loses
 // events rather than stalling the main process. A gap is detectable
@@ -2337,6 +2400,8 @@ enum EventKind {
     BACKEND_DOWN = 0;
     BACKEND_UP = 1;
     NO_AVAILABLE_BACKENDS = 2;
+    // the last session, UDP flow or connection that used a removed backend
+    // has ended in this worker
     REMOVED_BACKEND_HAS_NO_CONNECTIONS = 3;
     // Control-plane mutation events (audit trail).
     // Emitted by the main process to clients subscribed via SubscribeEvents.
@@ -2403,13 +2468,13 @@ enum EventKind {
     // `MetricsConfiguration` (Enabled/Disabled/Clear), this one fires
     // for cardinality changes.
     //
-    // Emitter scope: operator-initiated transitions emit
-    // `METRIC_DETAIL_CHANGED` via the master-side audit log (see
-    // `crates/bin/src/command/requests.rs` around the `SetMetricDetail`
-    // success path). Worker-local transitions — the polled janitor
-    // expiring a lease, or a worker-local clear/apply after a master
-    // fan-out — are not yet surfaced because the worker has no direct
-    // IPC path to the master's audit sink; follow-up tracked separately.
+    // Emitter scope: the main process emits it, without `metric_detail`,
+    // for each audit line of an operator's `SetMetricDetail`. A worker
+    // emits it with `metric_detail` each time its own effective level
+    // moves: a lease applied, cleared, or expired. The main process
+    // writes the latter in the audit log, under the verb
+    // `metric_detail_changed_worker_local`, and forwards it to the
+    // subscribers.
     METRIC_DETAIL_CHANGED = 30;
 }
 
@@ -2461,9 +2526,10 @@ message AggregatedMetrics {
     // worker_id -> worker_metrics
     map<string, WorkerMetrics> workers = 2;
     // if present, contains metrics of clusters and their backends, merged across all workers.
+    // "Merged value of a gauge" in doc/configure.md says how.
     // cluster_id -> cluster_metrics
     map<string, ClusterMetrics> clusters = 3;
-    // if present, proxying metrics, merged accross all workers.
+    // if present, proxying metrics, merged across all workers in the same way.
     // metric_name -> metric_value
     map<string, FilteredMetrics> proxying = 4;
 }
@@ -2610,7 +2676,7 @@ message WorkerResponse {
 enum MetricDetail {
     // proxy-only counters (legacy default before opt-in landed)
     DETAIL_PROCESS = 0;
-    // adds per-listener (frontend) breakdown for accept/connection counters
+    // reserved for per-listener (frontend) counters; same as DETAIL_PROCESS today
     DETAIL_FRONTEND = 1;
     // adds per-cluster aggregation (current default)
     DETAIL_CLUSTER = 2;
@@ -2642,17 +2708,17 @@ enum MetricDetail {
 //
 // Audit
 // =====
-// Every operator-initiated effective-level transition emits an
-// `EventKind::METRIC_DETAIL_CHANGED` event on `SubscribeEvents` with the
-// previous and new effective levels and the requesting `client_id` plus
-// optional `reason` text. Renewal-no-op (same effective level) is NOT
-// emitted.
+// The main process writes two audit lines for this verb, one when it sends the
+// order to the workers and one when they have answered, with the requesting
+// `client_id` and the optional `reason` text. Each publishes an
+// `EventKind::METRIC_DETAIL_CHANGED` event on `SubscribeEvents`, which has
+// neither of the two.
 //
-// Emitter scope: operator-initiated transitions emit
-// `METRIC_DETAIL_CHANGED` via the master-side audit log. Worker-local
-// transitions — the polled janitor expiring a lease, or a worker-local
-// clear/apply after a master fan-out — are not yet surfaced; follow-up
-// tracked separately.
+// Each worker also emits that event when its effective level moves, because a
+// lease was applied, cleared or expired, with a `MetricDetailTransition` that
+// holds the previous and the new level. The main process writes it in the audit
+// log and forwards it to the subscribers. A renewal that leaves the level as it
+// was emits none.
 //
 // Backwards compatibility
 // =======================
@@ -2681,7 +2747,7 @@ message SetMetricDetail {
     // `detail` and `ttl_seconds` are ignored when `clear` is true.
     optional bool clear = 4;
     // Optional human-readable provenance for the audit log
-    // (e.g. `"sozu top --detail backend"`, `"prometheus-scraper:sozu-1"`).
+    // (e.g. `"sozu top"`, `"prometheus-scraper:sozu-1"`).
     optional string reason = 5;
     // Master-populated peer binding. These fields are NOT set by clients —
     // the master fills them in `crates/bin/src/command/requests.rs::worker_request`
@@ -2870,6 +2936,11 @@ message ServerConfig {
     // Internal replacement bootstrap. Open ingress only on the matching
     // ListenerHandoff resume order, after initial replay and Status succeed.
     optional string paused_listener_transfer = 31;
+    // Colour the access logs of the worker. Absent: same as `log_colored`.
+    optional bool access_logs_colored = 32;
+    // Start with `MetricsConfiguration.DISABLED`: keep no metric of a cluster
+    // or of a backend in memory. Absent: false.
+    optional bool disable_cluster_metrics = 33;
 }
 
 enum ProtobufAccessLogFormat {
@@ -2967,11 +3038,14 @@ message ProtobufAccessLog {
     // unknown to Sōzu.
     optional string tls_cipher = 26;
     // TLS Server Name Indication (SNI) sent by the client at handshake.
-    // Stored pre-lowercased without a port. `None` for plaintext listeners
-    // or when the client omitted the SNI extension.
+    // Stored pre-lowercased without a port. A TCP session routed by its SNI
+    // has it too. `None` for the other cleartext sessions, or when the client
+    // omitted the SNI extension.
     optional string tls_sni = 27;
-    // Negotiated ALPN protocol, short-form (e.g. "h2", "http/1.1"). `None`
-    // for plaintext listeners or when no ALPN was negotiated.
+    // Negotiated ALPN protocol, short-form (e.g. "h2", "http/1.1"). For a TCP
+    // session routed by its SNI, the first protocol the client offered, if it
+    // is one of these two. `None` for the other cleartext sessions, or when no
+    // ALPN was negotiated.
     optional string tls_alpn = 28;
     // Verbatim value of the client-supplied `X-Forwarded-For` header as
     // observed before Sōzu appended its own hop. Comma-separated chain of

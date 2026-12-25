@@ -34,7 +34,7 @@ use crate::{
         remove_backend_stream, set_default_answer,
         shared::{
             EndStreamAction, LingerRead, ShellEndpoint, drain_discard, drain_tls_close_notify,
-            end_stream_decision,
+            end_stream_decision, is_head_over_buffer, refuse_head_over_buffer,
         },
         shutdown_write, update_readiness_after_read, update_readiness_after_write,
     },
@@ -667,7 +667,11 @@ impl ConnectionH1 {
             self.arm_timeout(context.now);
         }
         let stream = &mut context.streams[stream_id];
-        if stream.metrics.start.is_none() {
+        // An answered request that has no start left is logged already: over TLS,
+        // its connection still waits for `close_notify` to leave. What comes is
+        // the rest of it, and `Mux::log_and_recycle_open_streams`
+        // (`crates/lib/src/protocol/mux/mod.rs`) would log it again.
+        if stream.metrics.start.is_none() && stream.state == StreamState::Idle {
             stream.metrics.mark_request_start();
         }
         let kawa = stream.split(&self.position).rbuffer;
@@ -904,7 +908,12 @@ impl ConnectionH1 {
         parts
             .context
             .filter_request_trailers(kawa, blocks_before_parse);
+        // The answer that a request already has ends its connection.
+        if !answered {
+            refuse_head_over_buffer(kawa);
+        }
         if kawa.is_error() {
+            let over_buffer = is_head_over_buffer(kawa);
             match self.position {
                 Position::Client(..) => {
                     incr!(names::http::BACKEND_PARSE_ERRORS);
@@ -999,8 +1008,9 @@ impl ConnectionH1 {
                         endpoint.end_stream(token, stream_id, context);
                     }
                     let stream = &mut context.streams[stream_id];
+                    let status = if over_buffer { 413 } else { 400 };
                     let answers = answers_rc.borrow();
-                    set_default_answer(stream, &mut self.readiness, 400, &answers);
+                    set_default_answer(stream, &mut self.readiness, status, &answers);
                 }
             }
             return H1StepTarget::Done(MuxResult::Continue);
@@ -1799,6 +1809,9 @@ impl ConnectionH1 {
                             stream
                                 .context
                                 .filter_request_trailers(&mut stream.front, blocks_before_parse);
+                            // A read ahead can have filled the buffer with the
+                            // start of this head: no other read comes.
+                            refuse_head_over_buffer(&mut stream.front);
                             let is_error = stream.front.is_error();
                             let is_main = stream.front.is_main_phase();
                             let malformed = is_main
@@ -1808,7 +1821,12 @@ impl ConnectionH1 {
                             if is_error || malformed {
                                 let answers_rc = stream.answers.clone();
                                 let answers = answers_rc.borrow();
-                                set_default_answer(stream, &mut self.readiness, 400, &answers);
+                                let status = if is_head_over_buffer(&stream.front) {
+                                    413
+                                } else {
+                                    400
+                                };
+                                set_default_answer(stream, &mut self.readiness, status, &answers);
                             } else if is_main {
                                 // As in `readable`: the client is not read
                                 // while a request that is whole is in flight.

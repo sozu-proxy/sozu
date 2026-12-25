@@ -1,4 +1,10 @@
-use std::{collections::BTreeMap, fs::File, io::Read as IoRead, os::fd::AsFd, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::Read as IoRead,
+    os::fd::AsFd,
+    path::{Path, PathBuf},
+};
 
 use sozu_command_lib::basic_auth::parse_authorized_hash;
 use sozu_command_lib::{
@@ -6,9 +12,11 @@ use sozu_command_lib::{
         decode_fingerprint, get_fingerprint_from_certificate_path, load_full_certificate,
     },
     config::{
-        ForwardedHeadersMode, HEALTH_CHECK_MAX_HEADER_BYTES, ListenerBuilder,
-        parse_http_status_range, validate_health_check_config, validate_health_check_header_values,
+        DEFAULT_BACKEND_WEIGHT, ForwardedHeadersMode, HEALTH_CHECK_MAX_HEADER_BYTES,
+        ListenerBuilder, parse_http_status_range, parse_redirect_policy, parse_redirect_scheme,
+        validate_health_check_config, validate_health_check_header_values,
     },
+    logging::eprint_line,
     proto::command::{
         ActivateListener, AddBackend, AddCertificate, AlpnProtocols, CloseSessions, Cluster,
         CountRequests, CustomHttpAnswers, DeactivateListener, ForwardedHeaders, FrontendFilters,
@@ -38,6 +46,44 @@ use crate::{
     },
     ctl::CommandManager,
 };
+
+/// The order of a `sozu backend` command.
+fn backend_order(cmd: BackendCmd) -> RequestType {
+    match cmd {
+        BackendCmd::Add {
+            id,
+            backend_id,
+            address,
+            sticky_id,
+            backup,
+            unix_path,
+            max_connections,
+            weight,
+        } => RequestType::add_backend(AddBackend {
+            cluster_id: id,
+            address: address.into(),
+            backend_id,
+            // Spelled out when it is the default, as for a backend of the
+            // configuration file: the two are then one and the same backend.
+            load_balancing_parameters: Some(LoadBalancingParams {
+                weight: weight.unwrap_or(DEFAULT_BACKEND_WEIGHT).into(),
+            }),
+            sticky_id,
+            backup,
+            unix_path,
+            max_connections,
+        }),
+        BackendCmd::Remove {
+            id,
+            backend_id,
+            address,
+        } => RequestType::RemoveBackend(RemoveBackend {
+            cluster_id: id,
+            address: address.into(),
+            backend_id,
+        }),
+    }
+}
 
 /// Where the value of one `--header-file NAME=PATH` is read from.
 enum HeaderSource {
@@ -180,23 +226,57 @@ fn read_header_values(
         .collect()
 }
 
+/// Say that `--tls-versions` does nothing on a certificate. The versions are
+/// sent all the same: a worker counts them when it compares two certificates.
+fn warn_of_certificate_versions(versions: &[TlsVersion]) {
+    if !versions.is_empty() {
+        eprint_line(format_args!(
+            "warning: --tls-versions has no effect on a certificate, the TLS versions are those \
+             of the HTTPS listener"
+        ));
+    }
+}
+
+/// The path to send to the main process for a file named on the command line.
+///
+/// The main process opens the file, and its working directory is not the one the
+/// command is typed in: a relative path starts from the latter. An absolute
+/// one is taken as it is, even if that directory was removed.
+fn absolute_path(path: &str) -> Result<String, CtlError> {
+    if Path::new(path).is_absolute() {
+        return Ok(path.to_owned());
+    }
+    std::env::current_dir()
+        .and_then(|directory| join_path(&directory, path))
+        .map_err(|error| CtlError::ResolvePath(path.to_owned(), error))
+}
+
+/// `path` as seen from `directory`. A result that is not UTF-8 cannot be sent,
+/// and is refused: a lossy conversion would name another file.
+fn join_path(directory: &Path, path: &str) -> std::io::Result<String> {
+    directory
+        .join(path)
+        .into_os_string()
+        .into_string()
+        .map_err(|path| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is not UTF-8", path.display()),
+            )
+        })
+}
+
 impl CommandManager {
     pub fn save_state(&mut self, path: String) -> Result<(), CtlError> {
         debug!("Saving the state to file {}", path);
 
-        let current_directory =
-            std::env::current_dir().map_err(|err| CtlError::ResolvePath(path.to_owned(), err))?;
-
-        let absolute_path = current_directory.join(&path);
-        self.send_request(
-            RequestType::SaveState(String::from(absolute_path.to_string_lossy())).into(),
-        )
+        self.send_request(RequestType::SaveState(absolute_path(&path)?).into())
     }
 
     pub fn load_state(&mut self, path: String) -> Result<(), CtlError> {
         debug!("Loading the state on path {}", path);
 
-        self.send_request(RequestType::LoadState(path).into())
+        self.send_request(RequestType::LoadState(absolute_path(&path)?).into())
     }
 
     pub fn count_requests(&mut self) -> Result<(), CtlError> {
@@ -236,7 +316,13 @@ impl CommandManager {
 
     pub fn reload_configuration(&mut self, path: Option<String>) -> Result<(), CtlError> {
         debug!("Reloading configuration…");
-        self.send_request(RequestType::ReloadConfiguration(path.unwrap_or_default()).into())
+
+        // the empty path is the configuration in use
+        let path = match path {
+            Some(path) if !path.is_empty() => absolute_path(&path)?,
+            _ => String::new(),
+        };
+        self.send_request(RequestType::ReloadConfiguration(path).into())
     }
 
     pub fn list_frontends(
@@ -280,41 +366,7 @@ impl CommandManager {
     }
 
     pub fn backend_command(&mut self, cmd: BackendCmd) -> Result<(), CtlError> {
-        match cmd {
-            BackendCmd::Add {
-                id,
-                backend_id,
-                address,
-                sticky_id,
-                backup,
-                unix_path,
-                max_connections,
-            } => self.send_request(
-                RequestType::add_backend(AddBackend {
-                    cluster_id: id,
-                    address: address.into(),
-                    backend_id,
-                    load_balancing_parameters: Some(LoadBalancingParams::default()),
-                    sticky_id,
-                    backup,
-                    unix_path,
-                    max_connections,
-                })
-                .into(),
-            ),
-            BackendCmd::Remove {
-                id,
-                backend_id,
-                address,
-            } => self.send_request(
-                RequestType::RemoveBackend(RemoveBackend {
-                    cluster_id: id,
-                    address: address.into(),
-                    backend_id,
-                })
-                .into(),
-            ),
-        }
+        self.send_request(backend_order(cmd).into())
     }
 
     pub fn cluster_command(&mut self, cmd: ClusterCmd) -> Result<(), CtlError> {
@@ -1777,6 +1829,7 @@ impl CommandManager {
         key_path: &str,
         versions: Vec<TlsVersion>,
     ) -> Result<(), CtlError> {
+        warn_of_certificate_versions(&versions);
         let new_certificate = load_full_certificate(
             certificate_path,
             certificate_chain_path,
@@ -1823,6 +1876,7 @@ impl CommandManager {
             }
         };
 
+        warn_of_certificate_versions(&versions);
         let new_certificate = load_full_certificate(
             new_certificate_path,
             new_certificate_chain_path,
@@ -1987,9 +2041,8 @@ fn find_cluster_configuration(content_type: ContentType, cluster_id: &str) -> Op
 /// `RequestType::AddHttpFrontend` and `RequestType::AddHttpsFrontend` so
 /// the two `frontend {http,https} add` paths stay in lock-step.
 ///
-/// Validates each policy field up front and returns a typed
-/// [`CtlError::ArgsNeeded`] on a malformed input rather than letting a
-/// silent default reach the worker.
+/// Validates each policy field up front and refuses a malformed input rather
+/// than letting a silent default reach the worker.
 fn build_http_frontend_add(cmd: HttpFrontendCmd) -> Result<RequestHttpFrontend, CtlError> {
     let HttpFrontendCmd::Add {
         hostname,
@@ -2025,25 +2078,12 @@ fn build_http_frontend_add(cmd: HttpFrontendCmd) -> Result<RequestHttpFrontend, 
         ));
     };
 
-    // Map `--redirect <forward|permanent|unauthorized|silent_close|answer>` onto
-    // the proto enum. Unknown / mistyped value surfaces a typed error here.
-    let redirect_proto = match redirect.as_deref() {
-        None => None,
-        Some(s) => Some(match s.to_ascii_lowercase().as_str() {
-            "forward" => sozu_command_lib::proto::command::RedirectPolicy::Forward as i32,
-            "permanent" => sozu_command_lib::proto::command::RedirectPolicy::Permanent as i32,
-            "unauthorized" => sozu_command_lib::proto::command::RedirectPolicy::Unauthorized as i32,
-            "silent_close" => sozu_command_lib::proto::command::RedirectPolicy::SilentClose as i32,
-            "answer" => sozu_command_lib::proto::command::RedirectPolicy::Answer as i32,
-            other => {
-                return Err(CtlError::ArgsNeeded(
-                    "redirect in {forward, permanent, unauthorized, silent_close, answer}"
-                        .to_owned(),
-                    format!("got --redirect={other:?}"),
-                ));
-            }
-        }),
-    };
+    let redirect_proto = redirect
+        .as_deref()
+        .map(parse_redirect_policy)
+        .transpose()
+        .map_err(CtlError::CreateFrontend)?
+        .map(|policy| policy as i32);
 
     // `--redirect answer` and `--answer-status` go together
     // (sozu-proxy/sozu#1962), with the rule the main process and the workers
@@ -2057,26 +2097,12 @@ fn build_http_frontend_add(cmd: HttpFrontendCmd) -> Result<RequestHttpFrontend, 
         },
     )?;
 
-    let redirect_scheme_proto = match redirect_scheme.as_deref() {
-        None => None,
-        Some(s) => Some(match s.to_ascii_lowercase().as_str() {
-            "use-same" | "use_same" => {
-                sozu_command_lib::proto::command::RedirectScheme::UseSame as i32
-            }
-            "use-http" | "use_http" => {
-                sozu_command_lib::proto::command::RedirectScheme::UseHttp as i32
-            }
-            "use-https" | "use_https" => {
-                sozu_command_lib::proto::command::RedirectScheme::UseHttps as i32
-            }
-            other => {
-                return Err(CtlError::ArgsNeeded(
-                    "redirect-scheme in {use-same, use-http, use-https}".to_owned(),
-                    format!("got --redirect-scheme={other:?}"),
-                ));
-            }
-        }),
-    };
+    let redirect_scheme_proto = redirect_scheme
+        .as_deref()
+        .map(parse_redirect_scheme)
+        .transpose()
+        .map_err(CtlError::CreateFrontend)?
+        .map(|scheme| scheme as i32);
 
     if let Some(port) = rewrite_port
         && (port == 0 || port > u16::MAX as u32)
@@ -2809,6 +2835,70 @@ mod tests {
 }
 
 #[cfg(test)]
+mod path_tests {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    use super::*;
+
+    /// TO SEE THIS RED: return `to_string_lossy` from `join_path`. Measured: a
+    /// path that holds the replacement character.
+    #[test]
+    fn a_path_that_cannot_be_sent_is_refused() {
+        let latin1 = Path::new(OsStr::from_bytes(b"/srv/caf\xe9"));
+        let error = join_path(latin1, "state.json").expect_err("the path is not UTF-8");
+        assert!(error.to_string().contains("is not UTF-8"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod backend_order_tests {
+    use clap::Parser;
+
+    use super::*;
+    use crate::cli::{Args, SubCmd};
+
+    fn add(options: &[&str]) -> Result<AddBackend, clap::Error> {
+        let mut argv = vec!["sozu", "backend", "add", "--id", "app"];
+        argv.extend(["--backend-id", "app-0", "--address", "127.0.0.1:8080"]);
+        argv.extend(options);
+        let SubCmd::Backend { cmd } = Args::try_parse_from(argv)?.cmd else {
+            panic!("`backend add` is another command");
+        };
+        match backend_order(cmd) {
+            RequestType::AddBackend(order) => Ok(order),
+            other => panic!("`backend add` sends {other:?}"),
+        }
+    }
+
+    /// A backend added without `--weight` weighs as much as one of the
+    /// configuration file without `weight`, and the option sets any weight a
+    /// file can.
+    ///
+    /// TO SEE THIS RED: send `LoadBalancingParams::default()` in
+    /// `backend_order`, as before.
+    #[test]
+    fn backend_add_sends_the_weight_of_its_option_or_the_one_of_a_file() {
+        for (options, weight) in [
+            (&[][..], 100),
+            (&["--weight", "30"], 30),
+            (&["--weight", "0"], 0),
+            (&["--weight", "255"], 255),
+        ] {
+            assert_eq!(
+                add(options)
+                    .expect("a valid command")
+                    .load_balancing_parameters,
+                Some(LoadBalancingParams { weight }),
+                "{options:?}"
+            );
+        }
+        for refused in ["256", "-1", "heavy"] {
+            assert!(add(&["--weight", refused]).is_err(), "--weight {refused}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod flag_pair_tests {
     use super::*;
 
@@ -2984,6 +3074,63 @@ mod match_header_cli_tests {
                 "{args:?} must be refused"
             );
         }
+    }
+
+    /// `--redirect` takes the values of the file, in any case, and refuses the
+    /// others with the message of the file.
+    ///
+    /// TO SEE THIS RED: remove the arms `found` and `permanent_redirect` from
+    /// `parse_redirect_policy` (`crates/command/src/config.rs`). Measured:
+    /// `--redirect found: CreateFrontend(InvalidRedirectPolicy("found"))`.
+    #[test]
+    fn the_redirect_flag_takes_the_values_of_the_file() {
+        use clap::Parser;
+        use sozu_command_lib::proto::command::{RedirectPolicy, RedirectScheme};
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(subcommand)]
+            cmd: HttpFrontendCmd,
+        }
+        let build = |policy: &str, scheme: &str| {
+            let Wrapper { cmd } = Wrapper::try_parse_from([
+                "frontend",
+                "add",
+                "--address",
+                "127.0.0.1:8080",
+                "--hostname",
+                "example.com",
+                "--redirect",
+                policy,
+                "--redirect-scheme",
+                scheme,
+                "deny",
+            ])
+            .expect("the flags must parse");
+            build_http_frontend_add(cmd)
+        };
+
+        for (value, policy) in [
+            ("permanent", RedirectPolicy::Permanent),
+            ("found", RedirectPolicy::Found),
+            ("Permanent_Redirect", RedirectPolicy::PermanentRedirect),
+        ] {
+            let front = build(value, "use-https")
+                .unwrap_or_else(|error| panic!("--redirect {value}: {error:?}"));
+            assert_eq!(front.redirect, Some(policy as i32));
+            assert_eq!(front.redirect_scheme, Some(RedirectScheme::UseHttps as i32));
+        }
+        let refused = |policy, scheme| build(policy, scheme).expect_err("refused").to_string();
+        let error = refused("fund", "use-https");
+        assert!(
+            error.contains("'fund'") && error.contains("\"found\""),
+            "the error names the value and the accepted ones, got: {error}"
+        );
+        let error = refused("found", "https");
+        assert!(
+            error.contains("'https'") && error.contains("use-https"),
+            "the error names the value and the accepted ones, got: {error}"
+        );
     }
 
     fn parse(raw: &[&str]) -> Result<Vec<HeaderPredicate>, CtlError> {

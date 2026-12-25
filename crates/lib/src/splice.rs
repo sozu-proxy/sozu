@@ -310,12 +310,15 @@ pub fn splice_in(
                 _ => {
                     // A peer reset still answers `Error`, as before, but is
                     // counted beside the plain socket paths' resets
-                    // (sozu-proxy/sozu#434).
+                    // (sozu-proxy/sozu#434), and any other error beside their
+                    // read errors.
                     if matches!(
                         err.kind(),
                         ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
                     ) {
                         incr!(names::tcp::READ_RESET);
+                    } else {
+                        incr!(names::tcp::READ_ERROR);
                     }
                     error!(
                         "SPLICE\terr splicing from fd({}) to pipe({}): {:?}",
@@ -371,12 +374,15 @@ pub fn splice_out(
                 _ => {
                     // A peer reset still answers `Error`, as before, but is
                     // counted beside the plain socket paths' resets
-                    // (sozu-proxy/sozu#434).
+                    // (sozu-proxy/sozu#434), and any other error beside their
+                    // write errors.
                     if matches!(
                         err.kind(),
                         ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
                     ) {
                         incr!(names::tcp::WRITE_RESET);
+                    } else {
+                        incr!(names::tcp::WRITE_ERROR);
                     }
                     error!(
                         "SPLICE\terr splicing from pipe({}) to fd({}): {:?}",
@@ -451,6 +457,57 @@ mod tests {
             (0, SocketResult::Error)
         );
         assert_eq!(proxy_count(names::tcp::WRITE_RESET) - before, 1);
+    }
+
+    /// A `splice(2)` that fails for another reason than a reset counts
+    /// `tcp.read.error` from the socket and `tcp.write.error` towards it. The
+    /// socket here was never connected.
+    ///
+    /// To SEE THIS RED: drop either `incr!(names::tcp::…_ERROR)` from
+    /// `splice_in` / `splice_out`.
+    #[test]
+    fn a_splice_through_a_failed_socket_counts_the_error() {
+        use crate::socket::tests::proxy_count;
+
+        let counts = || {
+            [
+                names::tcp::READ_ERROR,
+                names::tcp::READ_RESET,
+                names::tcp::WRITE_ERROR,
+                names::tcp::WRITE_RESET,
+            ]
+            .map(proxy_count)
+        };
+        let moved = |before: [i64; 4]| {
+            let mut after = counts();
+            for (after, before) in after.iter_mut().zip(before) {
+                *after -= before;
+            }
+            after
+        };
+        let unconnected = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+            .expect("create a TCP socket");
+        let pipe = SplicePipe::new().expect("create splice pipe");
+
+        let before = counts();
+        assert_eq!(
+            splice_in(&unconnected, pipe.in_pipe[1], 4096),
+            (0, SocketResult::Error)
+        );
+        assert_eq!(moved(before), [1, 0, 0, 0]);
+
+        let payload = b"to nobody";
+        // SAFETY: `pipe.in_pipe[1]` is a live pipe fd owned by `pipe`; the
+        // buffer is valid for `payload.len()` bytes.
+        let written =
+            unsafe { libc::write(pipe.in_pipe[1], payload.as_ptr().cast(), payload.len()) };
+        assert_eq!(written, payload.len() as isize);
+        let before = counts();
+        assert_eq!(
+            splice_out(pipe.in_pipe[0], &unconnected, payload.len()),
+            (0, SocketResult::Error)
+        );
+        assert_eq!(moved(before), [0, 0, 1, 0]);
     }
 
     /// A pair returned with both pipes empty is the next pair handed out,

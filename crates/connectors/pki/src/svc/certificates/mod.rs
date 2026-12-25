@@ -4,8 +4,8 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    io,
-    path::PathBuf,
+    io::{self, ErrorKind},
+    path::{Path, PathBuf},
 };
 
 use sozu_command_lib::{
@@ -19,7 +19,7 @@ use tokio::{
     fs,
     task::{JoinError, spawn_blocking as blocking},
 };
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 pub mod diff;
 pub mod message;
@@ -38,6 +38,8 @@ pub enum Error {
     DirectoryName(PathBuf),
     #[error("failed to read path '{0}', {1}")]
     Read(PathBuf, io::Error),
+    #[error("there is no certificate in '{0}'")]
+    NoCertificate(PathBuf),
     #[error("failed to parse pem, '{0}'")]
     ParsePem(CertificateError),
     #[error("failed to parse x509 from pem, '{0}'")]
@@ -63,6 +65,8 @@ pub struct Metadata {
     pub names: HashSet<String>,
     pub path: PathBuf,
     pub chain_fingerprints: HashSet<Fingerprint>,
+    /// The TLS versions of `options.json`
+    pub versions: Vec<i32>,
 }
 
 impl Metadata {
@@ -72,72 +76,121 @@ impl Metadata {
         fingerprint: Fingerprint,
         names: HashSet<String>,
         chain_fingerprints: HashSet<Fingerprint>,
+        versions: Vec<i32>,
     ) -> Self {
         Self {
             path,
             names,
             fingerprint,
             chain_fingerprints,
+            versions,
         }
     }
 }
 
 // -------------------------------------------------------------------------------------
+// Pki
+
+/// What the directories of the pki hold.
+#[derive(Default, Debug)]
+pub struct Pki {
+    /// The certificates that can be sent to Sōzu
+    pub certificates: HashMap<PathBuf, CertificateAndKey>,
+    /// What tells a certificate of `certificates` from the one that was there
+    /// before, under the same paths
+    pub metadata: HashMap<PathBuf, Metadata>,
+    /// The directories that hold a certificate or a key which cannot be used,
+    /// for now at least: a renewal may be writing it
+    pub unusable: HashMap<PathBuf, Error>,
+}
+
+// -------------------------------------------------------------------------------------
 // Helpers
 
-#[tracing::instrument]
-pub async fn find(path: &PathBuf) -> Result<HashMap<PathBuf, CertificateAndKey>, Error> {
+/// Read every directory of the pki at `path`.
+///
+/// `accepted` are the certificates that Sōzu has, whose TLS versions stay when
+/// `options.json` cannot be parsed.
+#[tracing::instrument(skip(accepted))]
+pub async fn find(path: &Path, accepted: &HashMap<PathBuf, Metadata>) -> Result<Pki, Error> {
     let mut scanner = fs::read_dir(path)
         .await
         .map_err(|err| Error::ReadDir(path.to_owned(), err))?;
 
-    let mut acc = HashMap::new();
+    let mut pki = Pki::default();
     while let Some(entry) = scanner.next_entry().await.map_err(Error::ReadEntry)? {
         let path = entry.path();
 
-        if path.is_dir() {
-            debug!(
-                path = path.display().to_string(),
-                "Found certificate directory"
-            );
+        match fs::metadata(&path).await {
+            Ok(entry) if entry.is_dir() => {}
+            // Not there: removed since the directory was listed, or a link to
+            // nothing.
+            Err(err) if err.kind() != ErrorKind::NotFound => {
+                pki.unusable.insert(path.to_owned(), Error::Read(path, err));
+                continue;
+            }
+            _ => {
+                warn!(
+                    path = path.display().to_string(),
+                    "Found a path in certificate directory which is not a directory"
+                );
+                continue;
+            }
+        }
 
-            // Read certificates and key from path
-            let certificate_and_key = match read(path.to_owned()).await {
-                Ok(Some(certificate_and_key)) => certificate_and_key,
-                Ok(None) => {
-                    warn!(
-                        path = path.display().to_string(),
-                        "Could not read certificates and key"
-                    );
+        debug!(
+            path = path.display().to_string(),
+            "Found certificate directory"
+        );
 
-                    continue;
-                }
-                Err(err) => {
-                    warn!(
-                        error = err.to_string(),
-                        path = path.display().to_string(),
-                        "Could not read certificates and key"
-                    );
-
-                    continue;
-                }
-            };
-
-            // Compute there metadata
-            acc.insert(path, certificate_and_key);
-        } else {
-            warn!(
-                path = path.display().to_string(),
-                "Found a path in certificate directory which is not a directory"
-            );
+        match load(&path, accepted.get(&path)).await {
+            Ok(Some((certificate_and_key, metadata))) => {
+                pki.certificates
+                    .insert(path.to_owned(), certificate_and_key);
+                pki.metadata.insert(path, metadata);
+            }
+            Ok(None) => {
+                warn!(
+                    path = path.display().to_string(),
+                    "Found a directory that holds neither a certificate nor a key"
+                );
+            }
+            Err(err) => {
+                pki.unusable.insert(path, err);
+            }
         }
     }
 
-    Ok(acc)
+    debug_assert!(
+        pki.certificates
+            .keys()
+            .all(|path| pki.metadata.contains_key(path) && !pki.unusable.contains_key(path)),
+        "a directory is either loaded, with its metadata, or unusable"
+    );
+
+    Ok(pki)
 }
 
-#[tracing::instrument]
-pub async fn read(path: PathBuf) -> Result<Option<CertificateAndKey>, Error> {
+/// Read the certificate of one directory, and what tells it from another.
+async fn load(
+    path: &Path,
+    accepted: Option<&Metadata>,
+) -> Result<Option<(CertificateAndKey, Metadata)>, Error> {
+    let Some(certificate_and_key) = read(path, accepted).await? else {
+        return Ok(None);
+    };
+    let metadata = metadata(path.to_owned(), &certificate_and_key)?;
+
+    Ok(Some((certificate_and_key, metadata)))
+}
+
+/// Read the certificate, the key and the options of one directory. `None` when
+/// it holds neither the first nor the second.
+#[tracing::instrument(skip(accepted))]
+pub async fn read(
+    path: &Path,
+    accepted: Option<&Metadata>,
+) -> Result<Option<CertificateAndKey>, Error> {
     // ---------------------------------------------------------------------------------
     // Retrieve name of the current directory
     let name = path
@@ -153,51 +206,39 @@ pub async fn read(path: PathBuf) -> Result<Option<CertificateAndKey>, Error> {
 
     // ---------------------------------------------------------------------------------
     // Load certificates, key and optional options
-    let certificates = split_certificate_chain(
-        fs::read_to_string(&certificates_path)
-            .await
-            .map_err(|err| Error::Read(certificates_path, err))?,
-    );
-
-    // Skip if there is no certificate
-    let (certificate, certificate_chain) = match certificates.len() {
-        0 => {
-            warn!(
-                error = "there is no certificate",
-                path = path.display().to_string(),
-                "Could not parse certificates"
-            );
-
+    let certificates = match fs::read_to_string(&certificates_path).await {
+        Ok(certificates) => split_certificate_chain(certificates),
+        Err(_) if is_absent(&certificates_path).await && is_absent(&key_path).await => {
             return Ok(None);
         }
-        1 => (certificates[0].to_string(), vec![]),
-        _ => (certificates[0].to_string(), certificates[1..].to_vec()),
+        Err(err) => return Err(Error::Read(certificates_path, err)),
+    };
+
+    let (certificate, certificate_chain) = match certificates.split_first() {
+        Some((certificate, chain)) => (certificate.to_owned(), chain.to_vec()),
+        None => return Err(Error::NoCertificate(certificates_path)),
     };
 
     let key = fs::read_to_string(&key_path)
         .await
         .map_err(|err| Error::Read(key_path, err))?;
 
-    // Check if the path exists, see [std::path::Path::exists] method
-    let mut versions = vec![];
-    if fs::metadata(&tls_path).await.is_ok() {
-        let options = fs::read_to_string(&tls_path)
-            .await
-            .map_err(|err| Error::Read(tls_path.to_owned(), err))?;
-
-        match blocking(move || serde_json::from_str(&options)).await? {
-            Ok(options) => {
-                versions = options;
-            }
+    let versions = match fs::read_to_string(&tls_path).await {
+        Ok(options) => match blocking(move || serde_json::from_str(&options)).await? {
+            Ok(versions) => versions,
             Err(err) => {
-                warn!(
+                error!(
                     error = err.to_string(),
                     path = tls_path.display().to_string(),
-                    "Could not deserialize TLS versions, skip it.."
+                    "Could not deserialize TLS versions, keep the previous ones if any"
                 );
+
+                accepted.map_or_else(Vec::new, |metadata| metadata.versions.to_owned())
             }
-        }
-    }
+        },
+        Err(err) if err.kind() == ErrorKind::NotFound => vec![],
+        Err(err) => return Err(Error::Read(tls_path, err)),
+    };
 
     // ---------------------------------------------------------------------------------
     // Parse certificate to retrieve SAN and CN attributes from pem
@@ -214,11 +255,16 @@ pub async fn read(path: PathBuf) -> Result<Option<CertificateAndKey>, Error> {
     }))
 }
 
+/// Whether nothing has this name: neither a file that cannot be read, nor a link
+/// to nothing.
+async fn is_absent(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .await
+        .is_err_and(|err| err.kind() == ErrorKind::NotFound)
+}
+
 #[tracing::instrument(skip(certificate_and_key))]
-pub async fn metadata(
-    path: PathBuf,
-    certificate_and_key: &CertificateAndKey,
-) -> Result<Metadata, Error> {
+pub fn metadata(path: PathBuf, certificate_and_key: &CertificateAndKey) -> Result<Metadata, Error> {
     let names = certificate_and_key.names.iter().cloned().collect();
 
     // ---------------------------------------------------------------------------------
@@ -236,5 +282,115 @@ pub async fn metadata(
         );
     }
 
-    Ok(Metadata::new(path, fingerprint, names, chain_fingerprints))
+    Ok(Metadata::new(
+        path,
+        fingerprint,
+        names,
+        chain_fingerprints,
+        certificate_and_key.versions.to_owned(),
+    ))
+}
+
+// -------------------------------------------------------------------------------------
+// Tests
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        sync::{Arc, Mutex},
+    };
+
+    use sozu_command_lib::proto::command::request::RequestType;
+
+    use super::*;
+
+    /// What the connector logs when it finds a certificate whose `options.json`,
+    /// if any, holds `options`, what it logs at the next interval, when nothing
+    /// changed, and the versions of the certificate it sends.
+    async fn log_of_two_lookups(options: Option<&str>) -> (String, String, Vec<i32>) {
+        #[derive(Clone, Default)]
+        struct Lines(Arc<Mutex<Vec<u8>>>);
+        impl io::Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0
+                    .lock()
+                    .expect("the captured lines")
+                    .extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let directory = tempfile::tempdir().expect("a directory");
+        let app = directory.path().join("app");
+        fs::create_dir(&app).expect("the directory of the certificate");
+        let certificate = include_str!("../../../../../lib/assets/local-certificate.pem");
+        let key = include_str!("../../../../../lib/assets/local-key.pem");
+        fs::write(app.join("app.crt"), certificate).expect("the certificate");
+        fs::write(app.join("app.key"), key).expect("the key");
+        if let Some(options) = options {
+            fs::write(app.join("options.json"), options).expect("the options");
+        }
+
+        let lines = Lines::default();
+        let writer = lines.to_owned();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.to_owned())
+            .finish();
+        let _logged = tracing::subscriber::set_default(subscriber);
+        let listener = "127.0.0.1:8443".parse().expect("an address");
+        let mut known = HashMap::new();
+        let mut versions = Vec::new();
+        let mut logs = Vec::new();
+        for _ in 0..2 {
+            let pki = find(directory.path(), &known)
+                .await
+                .expect("the pki is read");
+            for (_, request) in message::create(listener, &known, &pki.metadata, &pki.certificates)
+                .expect("the requests")
+            {
+                let RequestType::AddCertificate(add) = request else {
+                    panic!("the certificate is new, got {request:?}");
+                };
+                versions.extend(add.certificate.versions);
+            }
+            known = pki.metadata;
+            let logged = std::mem::take(&mut *lines.0.lock().expect("the captured lines"));
+            logs.push(String::from_utf8(logged).expect("text"));
+        }
+        let [first, second] = logs.try_into().expect("two lookups");
+        (first, second, versions)
+    }
+
+    /// The versions of `options.json` go to Sōzu, which does not apply them:
+    /// the connector says so when it sends the certificate. It reads the file
+    /// again at each interval, and does not repeat itself.
+    ///
+    /// TO SEE THIS RED: remove the `warn!` of `certificate_to_send`, or give it in
+    /// `read`. Measured: no line at all, and one more line in the second lookup.
+    #[tokio::test]
+    async fn the_versions_of_the_options_file_are_said_to_have_no_effect() {
+        let (lines, next_lines, versions) = log_of_two_lookups(Some("[5]")).await;
+        assert_eq!(versions, [5]);
+        let told: Vec<_> = lines
+            .lines()
+            .filter(|line| line.contains("have no effect"))
+            .collect();
+        assert_eq!(told.len(), 1, "{lines}");
+        assert!(
+            told[0].contains("WARN") && told[0].contains("app/options.json"),
+            "the line names the file: {lines}"
+        );
+        assert!(!next_lines.contains("have no effect"), "{next_lines}");
+
+        for options in [None, Some("[]")] {
+            let (lines, _, versions) = log_of_two_lookups(options).await;
+            assert!(versions.is_empty());
+            assert!(!lines.contains("have no effect"), "{options:?}: {lines}");
+        }
+    }
 }

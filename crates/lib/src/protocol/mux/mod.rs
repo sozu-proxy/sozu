@@ -183,7 +183,8 @@ use crate::{
 
 use crate::protocol::mux::answers::silent_close_answer;
 pub(crate) use crate::protocol::mux::answers::{
-    forcefully_terminate_answer, set_default_answer, set_default_answer_with_retry_after,
+    forcefully_terminate_answer, set_default_answer, set_default_answer_after,
+    set_default_answer_with_retry_after,
 };
 use crate::protocol::mux::connection::{EndpointClient, EndpointServer};
 pub(crate) use crate::protocol::mux::shared::drain_tls_close_notify;
@@ -1210,9 +1211,9 @@ pub struct Context<L: ListenerHandler + L7ListenerHandler> {
     /// from the resolver and frozen for the connection lifetime so H2
     /// stream coalescing (RFC 7540 §9.1.1 / RFC 9113 §9.1.1) accepts any
     /// `:authority` covered by the certificate, with RFC 6125 §6.4.3
-    /// wildcard handling. `None` for plaintext listeners or when SNI was
-    /// absent. `Some(empty)` when the default cert was served — every
-    /// `:authority` is rejected. `Arc` so the snapshot is shared across
+    /// wildcard handling. `None` for plaintext listeners, and when no
+    /// certificate covered the SNI: the router then compares `:authority`
+    /// with `tls_server_name`. `Arc` so the snapshot is shared across
     /// every per-stream `HttpContext` without re-allocation.
     pub tls_cert_names: Option<Arc<Vec<String>>>,
     /// Whether this session's listener speaks HTTPS or plaintext HTTP.
@@ -4974,11 +4975,18 @@ impl<
             // client: the frontend timeout leaves them linked, to their
             // backend's timeout (sozu-proxy/sozu#1906).
             let mut waiting_on_backend: Vec<GlobalStreamId> = Vec::new();
+            // A head has `request_timeout`, the rest `front_timeout`.
+            let front_timeout = self.configured_frontend_timeout;
+            let (first_request, request_timeout) = match &self.frontend {
+                Connection::H1(h1) => (h1.core.requests == 0, h1.core.request_timeout),
+                Connection::H2(_) => (false, front_timeout),
+            };
             let front_readiness = self.frontend.readiness_mut();
             for stream_id in 0..self.context.streams.len() {
                 match self.context.streams[stream_id].state {
                     StreamState::Idle => {
-                        // In h1 an Idle stream is always the first request, so we can send a 408
+                        // In h1 an Idle stream waits for a request, the first of the
+                        // connection or a later one, so we can send a 408.
                         // In h2 an Idle stream doesn't necessarily hold a request yet,
                         // in most cases it was just reserved, so we can just ignore them.
                         if !front_is_h2 {
@@ -4989,7 +4997,18 @@ impl<
                             let answers = answers_rc.borrow();
                             let stream = &mut self.context.streams[stream_id];
                             stream.context.access_log_message = Some("client_timeout");
-                            set_default_answer(stream, front_readiness, 408, &answers);
+                            let elapsed = if first_request || !stream.front.storage.is_empty() {
+                                request_timeout
+                            } else {
+                                front_timeout
+                            };
+                            set_default_answer_after(
+                                stream,
+                                front_readiness,
+                                408,
+                                &answers,
+                                elapsed,
+                            );
                             should_write = true;
                         }
                     }
@@ -5038,7 +5057,13 @@ impl<
                             let stream = &mut self.context.streams[stream_id];
                             stream.context.access_log_message =
                                 Some("client_timeout_during_response");
-                            set_default_answer(stream, front_readiness, 504, &answers);
+                            set_default_answer_after(
+                                stream,
+                                front_readiness,
+                                504,
+                                &answers,
+                                front_timeout,
+                            );
                             should_write = true;
                         } else if self.context.streams[stream_id].back.is_completed()
                             && (holds_whole_response(&self.context.streams[stream_id].back)
@@ -5218,6 +5243,7 @@ impl<
             // timeout leaves it linked, to the frontend's timeout
             // (sozu-proxy/sozu#1906).
             let mut waiting_on_client = false;
+            let back_timeout = self.router.configured_backend_timeout;
             let front_readiness = self.frontend.readiness_mut();
             let linked_ids: Vec<GlobalStreamId> = self
                 .context
@@ -5291,7 +5317,7 @@ impl<
                     let answers = answers_rc.borrow();
                     let stream = &mut self.context.streams[stream_id];
                     stream.context.access_log_message = Some("backend_timeout");
-                    set_default_answer(stream, front_readiness, 504, &answers);
+                    set_default_answer_after(stream, front_readiness, 504, &answers, back_timeout);
                     should_write = true;
                 } else {
                     trace!(
@@ -5715,15 +5741,7 @@ impl router::BackendSelector for RegistrySelector<'_> {
                 .reserve_backend_excluding(cluster_id, key, self.now, self.exclude)?,
         };
         let sticky_session = match affinity {
-            router::Affinity::Sticky(_) => {
-                let chosen = handle.borrow();
-                Some(
-                    chosen
-                        .sticky_id
-                        .clone()
-                        .unwrap_or_else(|| chosen.backend_id.to_owned()),
-                )
-            }
+            router::Affinity::Sticky(_) => Some(handle.borrow().sticky_cookie().to_owned()),
             router::Affinity::Unpinned => None,
         };
         let mut backend = self.registry.id_for(&handle);
@@ -9649,6 +9667,137 @@ mod tests {
         }
     }
 
+    /// The access log of a request that a timer ended names that timer, not
+    /// the place that retired the stream: a 504 sent after `back_timeout`
+    /// reads `backend_timeout`, where `H1::Complete` would read like any
+    /// answered request.
+    ///
+    /// TO SEE THIS RED: in `Stream::generate_access_log`
+    /// (`crates/lib/src/protocol/mux/stream.rs`), prefer the message of the
+    /// caller. The three answers read `H1::Complete` and the two cut
+    /// responses `session close`.
+    #[test]
+    fn the_access_log_names_the_timer_that_ended_an_h1_request() {
+        let output = crate::capture_test_logs(|| {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, _peer) = h1_mux_with_idle_stream(&pool, Duration::from_secs(60));
+            arm_frontend_at(&mut mux, Some(Instant::now() - Duration::from_secs(1)));
+            let _ = mux.timeout(Token(0), &mut SessionMetrics::new(None));
+        });
+        assert!(output.contains(" 408 | client_timeout"), "{output}");
+        assert!(!output.contains("H1::Complete"), "{output}");
+
+        for (backend_fires, started, expected) in [
+            (false, false, " 504 | client_timeout_during_response"),
+            (false, true, " - | client_timeout_during_response"),
+            (true, false, " 504 | backend_timeout"),
+            (true, true, " - | backend_response_timeout"),
+        ] {
+            let output = crate::capture_test_logs(move || {
+                let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+                let due = Instant::now() - Duration::from_secs(1);
+                let later = Instant::now() + Duration::from_secs(20);
+                let (front, back) = if backend_fires {
+                    (later, due)
+                } else {
+                    (due, later)
+                };
+                // A response the client holds up is cut by the frontend's
+                // timer, one the backend holds up by the backend's.
+                let (mut mux, backend_token, _peer, _backend_peer) =
+                    mux_with_response_in_progress(&pool, started && !backend_fires, front, back);
+                mux.reschedule();
+                let stream = &mut mux.context.streams[0];
+                stream.back.consumed = started;
+                stream.metrics.mark_request_start();
+                let token = if backend_fires {
+                    backend_token
+                } else {
+                    Token(0)
+                };
+                let _ = mux.timeout(token, &mut SessionMetrics::new(None));
+                // What `Mux::close` logs of the streams still open.
+                mux.log_and_recycle_open_streams();
+            });
+            assert!(output.contains(expected), "{expected}: {output}");
+            assert_eq!(
+                output.matches(" | ").count(),
+                1,
+                "one request, one access log: {output}"
+            );
+        }
+    }
+
+    /// The page of a timeout gives the time that ran out: `request_timeout` for
+    /// the head of a request, `back_timeout` for a silent backend, and
+    /// `front_timeout` for a connection between two requests, or for a request
+    /// that it ends before `back_timeout` does.
+    ///
+    /// TO SEE THIS RED: in `Mux::timeout_inner`, swap `request_timeout` and
+    /// `front_timeout` in the 408 arm, or `front_timeout` and `back_timeout`
+    /// in the two 504 arms.
+    #[test]
+    fn the_page_of_a_timeout_gives_the_time_that_ran_out() {
+        let due = || Instant::now() - Duration::from_secs(1);
+        let page = |mux: &mut Mux<_, _>, token, client: &mut std::net::TcpStream| {
+            let _ = mux.timeout(token, &mut SessionMetrics::new(None));
+            let mut received = Vec::new();
+            drain_into(client, &mut received);
+            String::from_utf8_lossy(&received).into_owned()
+        };
+
+        for (served, head, expected) in [
+            (false, "", STAGED_REQUEST_TIMEOUT),
+            (false, "GET /", STAGED_REQUEST_TIMEOUT),
+            (true, "", STAGED_FRONT_TIMEOUT),
+            (true, "GET /", STAGED_REQUEST_TIMEOUT),
+        ] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(2, 4, 16384)));
+            let (mut mux, mut client) = h1_mux_with_idle_stream(&pool, STAGED_FRONT_TIMEOUT);
+            if served {
+                mark_served_once(&mut mux);
+            } else if let Connection::H1(h1) = &mut mux.frontend {
+                h1.request_timeout = STAGED_REQUEST_TIMEOUT;
+            }
+            if !head.is_empty() {
+                deliver(&mut mux, Token(0), &mut client, head.as_bytes());
+                serve(&mut mux);
+            }
+            arm_frontend_at(&mut mux, Some(due()));
+            let answer = page(&mut mux, Token(0), &mut client);
+            assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
+            assert!(
+                answer.contains(&format!("Request timed out after {expected:?}.")),
+                "served {served}, head {head:?}: {answer}"
+            );
+        }
+
+        for (backend_fires, expected) in [(false, "60s"), (true, "30s")] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let later = Instant::now() + Duration::from_secs(20);
+            let (front, back) = if backend_fires {
+                (later, due())
+            } else {
+                (due(), later)
+            };
+            let (mut mux, backend_token, mut client, _backend_peer) =
+                mux_with_response_in_progress(&pool, false, front, back);
+            mux.reschedule();
+            mux.context.streams[0].back.consumed = false;
+            let token = if backend_fires {
+                backend_token
+            } else {
+                Token(0)
+            };
+            let answer = page(&mut mux, token, &mut client);
+            assert!(answer.starts_with("HTTP/1.1 504 "), "{answer}");
+            assert!(
+                answer.contains(&format!("Response timed out after {expected}.")),
+                "backend {backend_fires}: {answer}"
+            );
+        }
+    }
+
     // ── a client that stopped reading ─────────────────────────────────
 
     /// A client's socket whose kernel buffer is scripted: it takes `room`
@@ -9662,6 +9811,9 @@ mod tests {
         sent: usize,
         tls: bool,
         held: usize,
+        /// What [`SocketHandler::socket_close`] holds back: the size of a
+        /// `close_notify`.
+        close_notify: usize,
     }
 
     impl MeteredSocket {
@@ -9698,6 +9850,10 @@ mod tests {
 
         fn socket_wants_write(&self) -> bool {
             self.held > 0
+        }
+
+        fn socket_close(&mut self) {
+            self.held += self.close_notify;
         }
 
         fn bytes_sent(&self) -> Option<usize> {
@@ -9766,6 +9922,7 @@ mod tests {
             sent: 0,
             tls,
             held: 0,
+            close_notify: 0,
         };
         let mut frontend =
             Connection::new_h1_server(Ulid::generate(), socket, STAGED_FRONT_TIMEOUT);
@@ -9828,6 +9985,97 @@ mod tests {
             "a session kept past its deadline needs another one"
         );
         true
+    }
+
+    /// A request that Sōzu answers itself is logged once, even when its client
+    /// takes nothing of the answer. The request behind another one of its
+    /// connection had no start of its own, which `Mux::close` took for one that
+    /// was logged.
+    ///
+    /// TO SEE THIS RED: in `set_default_answer_with`
+    /// (`crates/lib/src/protocol/mux/answers.rs`), leave a stream without a
+    /// start as it is: no line is logged.
+    #[test]
+    fn a_request_whose_answer_is_not_taken_is_logged_once() {
+        let output = crate::capture_test_logs(|| {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, _client) = h1_mux_holding_a_page(&pool, false, false);
+            let stream = &mut mux.context.streams[0];
+            stream.state = StreamState::Idle;
+            stream.front.parsing_phase = kawa::ParsingPhase::StatusLine;
+            stream.back.consumed = false;
+            // The request before it has been logged.
+            stream.metrics.reset();
+            front_timeout_elapsed(&mut mux);
+            let _ = mux.timeout(Token(0), &mut SessionMetrics::new(None));
+            assert_eq!(
+                mux.frontend.socket_handler_mut().sent,
+                0,
+                "premise: the client takes nothing"
+            );
+            // What `Mux::close` logs of the streams still open.
+            mux.log_and_recycle_open_streams();
+        });
+        assert_eq!(
+            output.matches(" 408 | client_timeout").count(),
+            1,
+            "{output}"
+        );
+    }
+
+    /// Over TLS, a connection that closes behind an early answer waits until
+    /// its `close_notify` has left. What the client sends meanwhile belongs to
+    /// the request that was answered and logged, and starts no other.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::poll_read_target`
+    /// (`crates/lib/src/protocol/mux/h1.rs`), start the clock of every stream
+    /// that has no start, whatever its state: `session close` is logged behind
+    /// `H1::Complete`.
+    #[test]
+    fn a_request_answered_before_its_end_is_logged_once_while_close_notify_waits() {
+        use std::io::Write;
+
+        let output = crate::capture_test_logs(|| {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, mut client) = h1_mux_holding_a_page(&pool, true, false);
+            // The client is still sending its request.
+            mux.context.streams[0].front.parsing_phase = kawa::ParsingPhase::Headers;
+            // It takes the page, and nothing of what comes behind it.
+            let socket = mux.frontend.socket_handler_mut();
+            socket.room = 1000;
+            socket.close_notify = 24;
+            mux.frontend.readiness_mut().arm_writable();
+            for input in [&b""[..], b"st: localhost\r\n"] {
+                client.write_all(input).expect("the client must send");
+                for _ in 0..200 {
+                    if !input.is_empty() {
+                        mux.update_readiness(Token(0), Ready::READABLE);
+                    }
+                    let result = mux.ready(
+                        Rc::new(RefCell::new(NoDialSession)),
+                        Rc::new(RefCell::new(RemoveOnlyProxy)),
+                        &mut SessionMetrics::new(None),
+                    );
+                    assert_eq!(result, SessionResult::Continue);
+                    if mux.context.streams[0].front.storage.data().len() == input.len() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            assert_eq!(
+                (
+                    mux.frontend.socket_handler_mut().held,
+                    mux.context.streams[0].front.storage.data().len()
+                ),
+                (24, 15),
+                "premise: the alert waits, and the client was read"
+            );
+            // What `Mux::close` logs of the streams still open.
+            mux.log_and_recycle_open_streams();
+        });
+        assert_eq!(output.matches(" | H1::Complete").count(), 1, "{output}");
+        assert_eq!(output.matches(" | ").count(), 1, "{output}");
     }
 
     /// `front_timeout` closes a client that takes nothing of the page Sōzu
@@ -10185,6 +10433,7 @@ mod tests {
             sent: 0,
             tls,
             held: 0,
+            close_notify: 0,
         };
         (h2_mux_past_its_preface_over(pool, socket), peer)
     }
@@ -10375,6 +10624,7 @@ mod tests {
             sent: 0,
             tls: false,
             held: 0,
+            close_notify: 0,
         };
         let h2 = h2::H2Shell::new(
             Ulid::generate(),
@@ -10440,6 +10690,7 @@ mod tests {
                 sent: 0,
                 tls: false,
                 held: 0,
+                close_notify: 0,
             };
             let mut frontend =
                 Connection::new_h1_server(Ulid::generate(), socket, STAGED_FRONT_TIMEOUT);
@@ -11568,6 +11819,52 @@ mod tests {
             mux.router.backends.is_empty(),
             "the backend whose response was cut is closed, not kept attached"
         );
+    }
+
+    /// The H2 half of `the_access_log_names_the_timer_that_ended_an_h1_request`:
+    /// the backend's timer answers one stream 504 and resets another whose
+    /// response had started, and both lines name it.
+    ///
+    /// TO SEE THIS RED: as there. The two lines read `H2::Complete`.
+    #[test]
+    fn the_access_log_names_the_timer_that_ended_an_h2_request() {
+        for (started, expected) in [
+            (false, " 504 | backend_timeout"),
+            (true, " - | backend_response_timeout"),
+        ] {
+            let output = crate::capture_test_logs(move || {
+                let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 16, 16384)));
+                let (mut mux, mut front_peer) = h2_mux_past_preface(&pool);
+                let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+                let request = h2_get_frame(&mut encoder, 1, b"/slow");
+                let slot = read_h2_requests(&mut mux, &mut front_peer, &request, 1)[0];
+                let mut back_peer = link_to_new_h1_backend(&mut mux, slot, Token(1));
+                backend_reads_request(&mut mux, &mut back_peer, "/slow");
+                mux.context.streams[slot].back.consumed = started;
+                let Some(Connection::H1(h1)) = mux.router.backends.get_mut(&Token(1)) else {
+                    unreachable!("the backend just linked is an H1 one")
+                };
+                h1.timeout_deadline = Some(Instant::now() - Duration::from_secs(1));
+                mux.reschedule();
+
+                let _ = mux.timeout(Token(1), &mut SessionMetrics::new(None));
+                let mut received = Vec::new();
+                for _ in 0..2000 {
+                    drain_into(&mut front_peer, &mut received);
+                    if h2_stream_ended(&received, 1) {
+                        break;
+                    }
+                    ready_pass(&mut mux);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert!(
+                    h2_stream_ended(&received, 1),
+                    "premise: the client is told that its request ended"
+                );
+            });
+            assert!(output.contains(expected), "{expected}: {output}");
+            assert!(!output.contains("H2::Complete"), "{output}");
+        }
     }
 
     /// The response a backend sends after the frontend timeout answered its
@@ -13951,6 +14248,277 @@ mod tests {
             0,
             "the request's StreamsStarted charge must be paid back by a StreamsEnded \
              once the session is closed"
+        );
+    }
+
+    /// A request whose head does not fit in the buffer is answered as soon as
+    /// the buffer is full, on a new connection as on one that has served a
+    /// request. Its end could never be read, so it waited for its timeout and
+    /// a 408. One that fits to the last byte is a request like another.
+    ///
+    /// TO SEE THIS RED: drop the call of `refuse_head_over_buffer` in
+    /// `ConnectionH1::handle_read` (`crates/lib/src/protocol/mux/h1.rs`): no
+    /// answer comes. Or compare the space left with 1 instead of 0 in
+    /// `refuse_head_over_buffer`: the head that fits is refused.
+    #[test]
+    fn a_request_head_larger_than_the_buffer_is_answered_413_at_once() {
+        const BUFFER: usize = 2048;
+        const START: &str = "GET / HTTP/1.1\r\nHost: example.com\r\nX-Fill: ";
+
+        for (served, size) in [
+            (false, BUFFER),
+            (true, BUFFER),
+            (false, BUFFER + 1),
+            (true, BUFFER + 1),
+            (false, 4 * BUFFER),
+        ] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(2, 4, BUFFER)));
+            let (mut mux, mut client) = h1_mux_with_idle_stream(&pool, STAGED_FRONT_TIMEOUT);
+            if served {
+                mark_served_once(&mut mux);
+            }
+            let fill = "f".repeat(size - START.len() - 4);
+            let head = format!("{START}{fill}\r\n\r\n");
+            if size == BUFFER {
+                // Its last byte comes alone: until then one byte of room is
+                // left, which is enough.
+                let (start, end) = head.split_at(size - 1);
+                deliver(&mut mux, Token(0), &mut client, start.as_bytes());
+                for _ in 0..200 {
+                    serve(&mut mux);
+                    if mux.context.streams[0].front.storage.data().len() == start.len() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // The helper reads an HTTP/1.1 connection as well.
+                read_h2_requests(&mut mux, &mut client, end.as_bytes(), 1);
+                assert!(!mux.context.streams[0].front.is_error(), "{served}");
+                continue;
+            }
+
+            deliver(&mut mux, Token(0), &mut client, head.as_bytes());
+            let mut received = Vec::new();
+            for _ in 0..200 {
+                let result = mux.ready(
+                    Rc::new(RefCell::new(NoDialSession)),
+                    Rc::new(RefCell::new(RemoveOnlyProxy)),
+                    &mut SessionMetrics::new(None),
+                );
+                drain_into(&mut client, &mut received);
+                if result != SessionResult::Continue || !received.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let answer = String::from_utf8_lossy(&received);
+            assert!(
+                answer.starts_with("HTTP/1.1 413 "),
+                "{served} {size}: {answer:?}"
+            );
+            assert!(
+                answer.contains(
+                    "Request needed more than 2048 bytes to fit. Parser stopped at phase: Headers."
+                ),
+                "{served} {size}: {answer:?}"
+            );
+            assert!(
+                mux.context.pending_links.is_empty() && mux.router.backends.is_empty(),
+                "{served} {size}: the request went no further"
+            );
+        }
+    }
+
+    /// A response whose head does not fit in the buffer ends its request as
+    /// soon as the buffer is full, with a 507, which follows the interim
+    /// response that the client may have. The connection of the backend, which
+    /// holds the rest of that head, is closed, and the request is taken off
+    /// its count.
+    ///
+    /// TO SEE THIS RED: drop the call of `refuse_head_over_buffer` in
+    /// `ConnectionH1::handle_read` (`crates/lib/src/protocol/mux/h1.rs`), and
+    /// neither ends; or the arm of `end_stream_decision`
+    /// (`crates/lib/src/protocol/mux/shared.rs`) that answers 507.
+    #[test]
+    fn a_response_head_larger_than_the_buffer_ends_its_request_at_once() {
+        const BUFFER: usize = 2048;
+        const BACKEND: Token = Token(1);
+        const EARLY_HINTS: &str = "HTTP/1.1 103 Early Hints\r\n\r\n";
+        const START: &str = "HTTP/1.1 200 OK\r\nX-Fill: ";
+
+        for interim in ["", EARLY_HINTS] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, BUFFER)));
+            let (mut mux, mut client) = h1_mux_with_idle_stream(&pool, Duration::from_secs(60));
+            let (connection, mut backend_peer) =
+                test_backend_connection(&mut mux, Duration::from_secs(30));
+            let backend = register_charged_backend_stream(&mut mux, BACKEND, connection);
+            // A request received whole and written to the backend.
+            mux.context.streams[0].front.parsing_phase = kawa::ParsingPhase::Terminated;
+            mux.context.streams[0].front.consumed = true;
+            mux.context.streams[0].metrics.mark_request_start();
+            mux.frontend.readiness_mut().event = Ready::EMPTY;
+
+            let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
+            let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+            let mut metrics = SessionMetrics::new(None);
+            let mut received = Vec::new();
+            if !interim.is_empty() {
+                deliver_to_backend(&mut mux, BACKEND, &mut backend_peer, interim.as_bytes());
+                for _ in 0..200 {
+                    mux.frontend.readiness_mut().event.insert(Ready::WRITABLE);
+                    ready_pass(&mut mux);
+                    drain_into(&mut client, &mut received);
+                    if received.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert!(received.starts_with(b"HTTP/1.1 103 "), "premise");
+            }
+            let behind = received.len();
+            // The buffer does not keep `HTTP/1.1 `, so it takes a little more.
+            let head = format!("{START}{}", "f".repeat(BUFFER));
+            deliver_to_backend(&mut mux, BACKEND, &mut backend_peer, head.as_bytes());
+            let mut closed = false;
+            for _ in 0..200 {
+                mux.frontend.readiness_mut().event.insert(Ready::WRITABLE);
+                closed =
+                    mux.ready(session.clone(), proxy.clone(), &mut metrics) == SessionResult::Close;
+                drain_into(&mut client, &mut received);
+                if closed {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(closed, "the built-in page closes the client connection");
+
+            let answer = String::from_utf8_lossy(&received[behind..]);
+            assert!(
+                answer.starts_with("HTTP/1.1 507 "),
+                "{interim:?}: {answer:?}"
+            );
+            assert!(
+                answer.contains(
+                    "Response needed more than 2048 bytes to fit. Parser stopped at phase: Headers."
+                ),
+                "{interim:?}: {answer:?}"
+            );
+            assert!(
+                match mux.router.backends.get(&BACKEND) {
+                    None => true,
+                    Some(Connection::H1(h1)) => matches!(
+                        h1.position,
+                        Position::Client(_, _, BackendStatus::Disconnecting)
+                    ),
+                    Some(Connection::H2(_)) => false,
+                },
+                "a connection that holds the rest of a head takes no other request"
+            );
+            mux.close(proxy, &mut metrics);
+            assert_eq!(backend.borrow().active_requests, 0);
+        }
+    }
+
+    /// The start of the next head can fill the buffer while a request is served,
+    /// when the READABLE interest outlived that request: it came whole before the
+    /// `100 Continue` it asked for. Nothing more is read then, and the head is
+    /// refused once the response before it has left.
+    ///
+    /// TO SEE THIS RED: drop the call of `refuse_head_over_buffer` in
+    /// `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`): no
+    /// answer comes.
+    #[test]
+    fn a_head_that_filled_the_buffer_behind_a_request_is_answered_413() {
+        const BUFFER: usize = 2048;
+        const BACKEND: Token = Token(1);
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, BUFFER)));
+        let (mut mux, mut client) = h1_mux_with_idle_stream(&pool, Duration::from_secs(60));
+        let Connection::H1(h1) = &mut mux.frontend else {
+            unreachable!("the helper builds an H1 frontend")
+        };
+        h1.stream = Some(0);
+        let first = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+        let slot = read_h2_requests(&mut mux, &mut client, first, 1)[0];
+        let mut back_peer = link_to_new_h1_backend(&mut mux, slot, BACKEND);
+        backend_reads_request(&mut mux, &mut back_peer, "/");
+
+        let head = format!("GET / HTTP/1.1\r\nX: {}", "f".repeat(2 * BUFFER));
+        deliver(&mut mux, Token(0), &mut client, head.as_bytes());
+        for _ in 0..200 {
+            mux.frontend
+                .readiness_mut()
+                .interest
+                .insert(Ready::READABLE);
+            mux.update_readiness(Token(0), Ready::READABLE);
+            serve(&mut mux);
+            if mux.context.streams[slot].front.storage.data().len() == BUFFER {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            mux.context.streams[slot].front.storage.data().len(),
+            BUFFER,
+            "premise: the next head fills the buffer"
+        );
+
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        deliver(&mut mux, BACKEND, &mut back_peer, response);
+        let mut received = Vec::new();
+        for _ in 0..200 {
+            serve(&mut mux);
+            drain_into(&mut client, &mut received);
+            if received.len() > response.len() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let received = String::from_utf8_lossy(&received);
+        assert!(received.contains("\r\n\r\nokHTTP/1.1 413 "), "{received:?}");
+    }
+
+    /// An HTTP/2 client gets the 507 of a response head that does not fit in the
+    /// buffer of its HTTP/1.1 backend, on that stream alone.
+    ///
+    /// TO SEE THIS RED: drop the call of `refuse_head_over_buffer` in
+    /// `ConnectionH1::handle_read` (`crates/lib/src/protocol/mux/h1.rs`): the
+    /// stream does not end.
+    #[test]
+    fn an_h2_client_gets_the_507_of_a_response_head_larger_than_the_buffer() {
+        const BUFFER: usize = 16384;
+        const BACKEND: Token = Token(1);
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 16, BUFFER)));
+        let (mut mux, mut client) = h2_mux_past_preface(&pool);
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let request = h2_get_frame(&mut encoder, 1, b"/large");
+        let slot = read_h2_requests(&mut mux, &mut client, &request, 1)[0];
+        let mut back_peer = link_to_new_h1_backend(&mut mux, slot, BACKEND);
+        backend_reads_request(&mut mux, &mut back_peer, "/large");
+
+        let head = format!("HTTP/1.1 200 OK\r\nX: {}", "f".repeat(BUFFER));
+        deliver(&mut mux, BACKEND, &mut back_peer, head.as_bytes());
+        let mut received = Vec::new();
+        for _ in 0..2000 {
+            mux.update_readiness(BACKEND, Ready::READABLE);
+            // The session goes on: a pass that closes it fails here.
+            ready_pass(&mut mux);
+            drain_into(&mut client, &mut received);
+            if h2_stream_ended(&received, 1) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let page = h2_stream_data(&received, 1);
+        let page = String::from_utf8_lossy(&page);
+        assert!(
+            page.contains("Response needed more than 16384 bytes to fit."),
+            "{page:?}"
+        );
+        assert!(
+            mux.router.backends.is_empty(),
+            "a connection that holds the rest of a head takes no other request"
         );
     }
 

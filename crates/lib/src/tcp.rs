@@ -286,12 +286,10 @@ impl<N: Network> TcpSession<N> {
                 frontend_buffer_session = Some(frontend_buffer);
                 backend_buffer_session = Some(backend_buffer);
                 gauge_add!(names::protocol::PROXY_SEND, 1);
-                TcpStateMachine::SendProxyProtocol(SendProxyProtocol::new(
-                    socket,
-                    frontend_token,
-                    request_id,
-                    None,
-                ))
+                TcpStateMachine::SendProxyProtocol(
+                    SendProxyProtocol::new(socket, frontend_token, request_id, None)
+                        .with_public_address(listener.borrow().configured_public_address()),
+                )
             }
             None => {
                 gauge_add!(names::protocol::TCP, 1);
@@ -951,7 +949,8 @@ impl<N: Network> TcpSession<N> {
                     frontend_token,
                     request_id,
                     Some(backend_socket),
-                );
+                )
+                .with_public_address(self.listener.borrow().configured_public_address());
                 spp.frontend_readiness.event = frontend_event;
                 spp.backend_readiness.event = backend_event;
                 spp.set_back_token(backend_token);
@@ -2549,14 +2548,17 @@ impl ListenerHandler for TcpListener {
     }
 
     fn public_address(&self) -> SocketAddr {
-        self.config
-            .public_address
-            .map(|addr| addr.into())
-            .unwrap_or(self.address)
+        self.configured_public_address().unwrap_or(self.address)
     }
 }
 
 impl TcpListener {
+    /// The `public_address` of this listener, if it has one: the address that
+    /// clients reach, which `SendProxyProtocol` announces to the backend.
+    fn configured_public_address(&self) -> Option<SocketAddr> {
+        self.config.public_address.map(Into::into)
+    }
+
     /// How long a soft stop lets the TCP sessions of this listener keep forwarding,
     /// from its `drain_timeout_seconds`: `None` when unset or `0`, the
     /// historical close on the first pass of the soft stop. Read on every
@@ -7695,6 +7697,181 @@ mod sni_routing_tests {
             "precondition: the routed session dials while still in SniPreread"
         );
         assert_upgraded_pipe_reports_the_dialed_address(&fixture);
+    }
+
+    /// Give the listener of a test the `public_address` `address`, as
+    /// `UpdateTcpListener` does.
+    fn patch_public_address(listener: &RefCell<TcpListener>, address: SocketAddr) {
+        let own_address = listener.borrow().address;
+        listener
+            .borrow_mut()
+            .update_config(&UpdateTcpListenerConfig {
+                address: own_address.into(),
+                public_address: Some(address.into()),
+                ..Default::default()
+            })
+            .expect("a public address alone is a valid patch");
+    }
+
+    /// The two addresses of the PROXY protocol header that the dialed session
+    /// of `fixture` sends to its backend: `(source, destination)`.
+    fn announced_to_the_backend(fixture: &DialFixture) -> (SocketAddr, SocketAddr) {
+        use std::io::Read as _;
+
+        let backend_token = fixture
+            .session
+            .borrow()
+            .backend_token
+            .expect("precondition: the session dialed its backend");
+        fixture
+            .session
+            .borrow_mut()
+            .update_readiness(backend_token, Ready::WRITABLE);
+        let closed = fixture
+            .session
+            .borrow_mut()
+            .ready(fixture.proxy_session.clone());
+        assert!(!closed, "sending the header keeps the session open");
+
+        let (mut backend, _) = fixture
+            ._backend_listener
+            .accept()
+            .expect("the session dialed the backend");
+        backend
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        // The 16-byte prefix and the two IPv4 ends.
+        let mut header = [0u8; 28];
+        backend
+            .read_exact(&mut header)
+            .expect("the backend receives a PROXY protocol v2 header");
+        let (_, header) = crate::protocol::proxy_protocol::parser::parse_v2_header(&header)
+            .expect("a valid PROXY protocol v2 header");
+        (
+            header.addr.source().expect("an announced source"),
+            header.addr.destination().expect("an announced destination"),
+        )
+    }
+
+    /// A cluster with `send_proxy` announces the `public_address` of the
+    /// listener, the one it had when the connection was accepted: a patch
+    /// reaches the next connection, not one already open.
+    ///
+    /// To SEE THIS RED: drop `with_public_address` from the `SendHeader` arm of
+    /// `TcpSession::new`. The backend then reads the local address of the
+    /// accepted socket.
+    #[test]
+    fn a_send_proxy_session_announces_the_public_address_it_was_accepted_under() {
+        let at_accept: SocketAddr = "203.0.113.10:443".parse().unwrap();
+        let after: SocketAddr = "203.0.113.20:443".parse().unwrap();
+
+        let fixture = dial_fixture(
+            false,
+            |back_buffer, front_buffer, token, listener, proxy, socket, peer| {
+                patch_public_address(&listener, at_accept);
+                TcpSession::new(
+                    back_buffer,
+                    None,
+                    Some("cluster-dial".into()),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    front_buffer,
+                    token,
+                    listener,
+                    Some(ProxyProtocolConfig::SendHeader),
+                    proxy,
+                    socket,
+                    peer,
+                    Duration::from_millis(0),
+                )
+            },
+        );
+        patch_public_address(&fixture.session.borrow().listener, after);
+        fixture
+            .session
+            .borrow_mut()
+            .update_readiness(fixture.frontend_token, Ready::WRITABLE);
+        let closed = fixture
+            .session
+            .borrow_mut()
+            .ready(fixture.proxy_session.clone());
+        assert!(!closed, "precondition: the dial keeps the session open");
+
+        let client = fixture.client.local_addr().expect("client address");
+        assert_eq!(announced_to_the_backend(&fixture), (client, at_accept));
+    }
+
+    /// Without a `public_address`, the header names the local address of the
+    /// accepted connection, as it always did.
+    #[test]
+    fn a_send_proxy_session_without_a_public_address_announces_its_local_address() {
+        let fixture = proxy_protocol_session_dialed(ProxyProtocolConfig::SendHeader);
+        let client = fixture.client.local_addr().expect("client address");
+        let contacted = fixture.client.peer_addr().expect("contacted address");
+        assert_eq!(announced_to_the_backend(&fixture), (client, contacted));
+    }
+
+    /// A session routed by its SNI enters the send state from
+    /// `upgrade_sni_preread`, the second place that builds one.
+    ///
+    /// To SEE THIS RED: drop `with_public_address` from the `SendHeader` arm of
+    /// `TcpSession::upgrade_sni_preread`.
+    #[test]
+    fn a_send_proxy_session_routed_by_sni_announces_the_public_address() {
+        use std::io::Write as _;
+
+        let public: SocketAddr = "203.0.113.10:443".parse().unwrap();
+        let mut fixture = dial_fixture(
+            true,
+            |back_buffer, front_buffer, token, listener, proxy, socket, peer| {
+                patch_public_address(&listener, public);
+                proxy.borrow_mut().add_cluster(Cluster {
+                    cluster_id: "cluster-dial".to_owned(),
+                    proxy_protocol: Some(ProxyProtocolConfig::SendHeader as i32),
+                    ..Default::default()
+                });
+                TcpSession::new_sni_preread(
+                    back_buffer,
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    front_buffer,
+                    token,
+                    listener,
+                    proxy,
+                    socket,
+                    peer,
+                    Duration::from_millis(0),
+                    Duration::from_secs(3),
+                    16384,
+                )
+            },
+        );
+        fixture
+            .client
+            .write_all(&minimal_client_hello_wire("example.com"))
+            .expect("write ClientHello");
+        for _ in 0..10 {
+            if fixture.session.borrow().cluster_id.is_some() {
+                break;
+            }
+            let _ = fixture.session.borrow_mut().readable();
+        }
+        let closed = fixture
+            .session
+            .borrow_mut()
+            .ready(fixture.proxy_session.clone());
+        assert!(!closed, "precondition: the dial keeps the session open");
+        assert!(
+            matches!(
+                fixture.session.borrow().state,
+                TcpStateMachine::SniPreread(_)
+            ),
+            "precondition: the routed session dials while still in SniPreread"
+        );
+
+        let client = fixture.client.local_addr().expect("client address");
+        assert_eq!(announced_to_the_backend(&fixture), (client, public));
     }
 
     /// A client that hangs up after its ClientHello was routed, while the

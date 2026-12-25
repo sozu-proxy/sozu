@@ -22,10 +22,10 @@ use sozu_command_lib::{
     config::Config,
     proto::command::{
         AddBackend, CloseSessions, Cluster, Event, EventKind, HealthCheckConfig, MetricDetail,
-        QueryClustersHashes, QueryHealthChecks, QueryMaxConnectionsPerIp,
+        MetricDetailTransition, QueryClustersHashes, QueryHealthChecks, QueryMaxConnectionsPerIp,
         QueryMaxConnectionsPerSubnet, RemoveBackend, RequestHttpFrontend, ResponseStatus, RunState,
         SetHealthCheck, SetMetricDetail, SocketAddress, Status, WorkerRequest, WorkerResponse,
-        filtered_metrics, request::RequestType,
+        filtered_metrics, request::RequestType, response_content::ContentType,
     },
     ready::Ready,
     scm_socket::ScmSocket,
@@ -386,6 +386,74 @@ fn trail_of(
     (lines, rig.hub.server.pending_audit_events.into())
 }
 
+/// The keys of `record`, those of its `actor` included.
+fn keys_of(record: &Value) -> Vec<String> {
+    let keys = |value: &Value| -> Vec<String> {
+        let object = value.as_object().expect("a JSON object");
+        object.keys().map(ToOwned::to_owned).collect()
+    };
+    let actor = keys(&record["actor"]);
+    let actor = actor.into_iter().map(|key| format!("actor.{key}"));
+    let mut keys: Vec<_> = keys(record).into_iter().chain(actor).collect();
+    keys.sort();
+    keys
+}
+
+/// The two records that `doc/observability.md` prints have the keys of those
+/// that the main process writes. An order that names no cluster and no backend
+/// has these keys all the same, without a value, and its `extras` hold only
+/// what there is to say.
+///
+/// TO SEE THIS RED: have `audit_record_to_json`
+/// (`crates/bin/src/command/requests.rs`) leave out a `cluster_id` that is
+/// `None`, or take a key out of the page.
+#[test]
+fn the_documented_records_have_the_keys_of_the_trail() {
+    let page = include_str!("../../../../doc/observability.md");
+    let section = page
+        .split_once("### JSON sink: `audit_logs_json_target`")
+        .and_then(|(_, rest)| rest.split_once("### Retention policy"))
+        .map(|(section, _)| section)
+        .expect("the section of the JSON sink");
+    let documented: Vec<Value> = section
+        .split("```json")
+        .skip(1)
+        .map(|block| block.split("```").next().expect("the end of the block"))
+        .map(|block| serde_json::from_str(block).expect("a JSON record"))
+        .collect();
+
+    let mut rig = Rig::new();
+    let client = rig.connect();
+    rig.send(&client, RequestType::SetMaxConnectionsPerIp(10));
+    let transition = MetricDetailTransition {
+        previous_effective: MetricDetail::DetailBackend.into(),
+        effective: MetricDetail::DetailCluster.into(),
+        transition_kind: "lease_clear".to_owned(),
+        client_id: Some("top:1:cafe".to_owned()),
+    };
+    let event = Event {
+        kind: EventKind::MetricDetailChanged.into(),
+        metric_detail: Some(transition),
+        ..Event::default()
+    };
+    let response = WorkerResponse::ok_with_content("", ContentType::Event(event).into());
+    rig.hub.handle_worker_response(0, response);
+
+    let written = rig.lines();
+    let [order, change] = &written[..] else {
+        panic!("one line for the order and one for the change, got {written:?}");
+    };
+    assert_eq!(
+        written.iter().map(keys_of).collect::<Vec<_>>(),
+        documented.iter().map(keys_of).collect::<Vec<_>>()
+    );
+    assert_eq!(change["verb"], documented[1]["verb"]);
+    assert_eq!(order["cluster_id"], Value::Null);
+    assert_eq!(order["backend_id"], Value::Null);
+    let extras = order["extras"].as_object().expect("the extras");
+    assert_eq!(extras.keys().collect::<Vec<_>>(), ["request_sha256"]);
+}
+
 /// An order goes on when its author leaves, so the trail says how it ended
 /// all the same: the line of the attempt alone says `ok` of an order that the
 /// workers refused, and a state load has no line but its last.
@@ -666,6 +734,28 @@ fn a_reload_that_stops_at_once_says_why() {
         assert!(!outcome.contains("no-such-value"), "{outcome}");
         assert_eq!(rig.hub.server.pending_audit_events.len(), 1);
     }
+}
+
+/// A plain reload of a file that no longer loads leaves the line of a `reload
+/// --file` of that file: the trail names the file, not an empty path.
+///
+/// TO SEE THIS RED: in `load_static_config`
+/// (`crates/bin/src/command/requests.rs`), apply `server.config` for the empty
+/// path. Measured: `nothing sent to the worker`.
+#[test]
+fn a_plain_reload_of_a_broken_file_names_the_file() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let path = configuration(dir.path(), "[clusters");
+    let mut rig = Rig::with(|config| config.config_path = path.to_owned());
+    let client = rig.connect();
+    rig.send(&client, RequestType::ReloadConfiguration(String::new()));
+    assert_eq!(rig.hub.live_task_count(), 0, "nothing sent to the worker");
+
+    let lines = rig.lines();
+    let [outcome] = outcomes(&lines).try_into().expect("one line");
+    let expected = "configuration_reloaded err invalid_input toml decoding error";
+    assert!(outcome.starts_with(expected), "{outcome}");
+    assert_eq!(lines[0]["target"], format!("config:{path}"));
 }
 
 /// The order that `rig` has in flight, as a main upgrade hands it over.

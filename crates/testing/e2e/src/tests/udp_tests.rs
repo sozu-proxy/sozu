@@ -22,7 +22,8 @@ use sozu_command_lib::{
     proto::command::{
         ActivateListener, Cluster, DeactivateListener, ListenerType, LoadBalancingAlgorithms,
         QueryMetricsOptions, RemoveListener, RequestUdpFrontend, ResponseStatus, UdpAffinityKey,
-        UdpClusterConfig, filtered_metrics, request::RequestType, response_content::ContentType,
+        UdpClusterConfig, UpdateUdpListenerConfig, filtered_metrics, request::RequestType,
+        response_content::ContentType,
     },
 };
 
@@ -32,7 +33,7 @@ use crate::{
     tests::{State, repeat_until_error_or},
 };
 
-use super::tests::create_local_address;
+use super::{backend_failover_tests::read_answer, tests::create_local_address};
 
 const CLUSTER: &str = "udp_cluster_0";
 /// Generous deadline for a single round trip on a quiet local loopback.
@@ -279,6 +280,57 @@ fn test_udp_round_robin_distribution() {
             5,
             "UDP round-robin: new flows spread across both backends",
             try_udp_round_robin_distribution,
+        ),
+        State::Success,
+    );
+}
+
+/// `LEAST_LOADED` gives a new client the backend with the fewest open flows:
+/// four clients that keep their flows are split evenly between two backends.
+///
+/// TO SEE THIS RED: make `BackendMap::backend_from_cluster_id_with_key`
+/// (`crates/lib/src/backends.rs`) select in `RequestUnit::Request`.
+fn try_udp_least_loaded_distribution() -> State {
+    let (mut worker, backends, front) = setup_udp_test(
+        "UDP-LEAST-LOADED",
+        udp_cluster(CLUSTER, LoadBalancingAlgorithms::LeastLoaded),
+        2,
+    );
+    let bk0 = UdpBackend::bind("BK0", backends[0], 1).spawn();
+    let bk1 = UdpBackend::bind("BK1", backends[1], 1).spawn();
+
+    let clients: Vec<_> = (0..4)
+        .map(|i| UdpClient::new(format!("C{i}"), front))
+        .collect();
+    let mut served: HashMap<String, usize> = HashMap::new();
+    for client in &clients {
+        if let Some(reply) = client.round_trip(b"query", RT)
+            && let Some((name, _)) = strip_reply_tag(&reply)
+        {
+            *served.entry(name).or_default() += 1;
+        }
+    }
+
+    bk0.stop();
+    bk1.stop();
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+
+    println!("LEAST_LOADED distribution: {served:?}");
+    if served.get("BK0") == Some(&2) && served.get("BK1") == Some(&2) && stopped {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_udp_least_loaded_distribution() {
+    assert_eq!(
+        repeat_until_error_or(
+            5,
+            "UDP least loaded: new flows go to the backend with the fewest",
+            try_udp_least_loaded_distribution,
         ),
         State::Success,
     );
@@ -761,6 +813,75 @@ fn test_udp_proxy_protocol_to_backend() {
     );
 }
 
+/// `public_address` on a UDP listener is the destination its backends read in
+/// the PROXY v2 header, set here with `UpdateUdpListener` as an operator does
+/// with `sozu listener udp update`. The bound address stays the destination
+/// until then, and the client address does not change.
+fn try_udp_public_address_is_announced_to_the_backend() -> State {
+    let cluster = Cluster {
+        udp: Some(UdpClusterConfig {
+            send_proxy_protocol: Some(true),
+            ..Default::default()
+        }),
+        ..udp_cluster(CLUSTER, LoadBalancingAlgorithms::RoundRobin)
+    };
+    let (mut worker, backends, front) = setup_udp_test("UDP-PUBLIC-ADDRESS", cluster, 1);
+    let backend = UdpBackend::bind("BK0", backends[0], 1).spawn();
+    let public: SocketAddr = "203.0.113.10:53".parse().expect("a socket address");
+
+    let before = UdpClient::new("BEFORE", front);
+    let before_replied = before.round_trip(b"before", RT).is_some();
+
+    worker.send_proxy_request_type(RequestType::UpdateUdpListener(UpdateUdpListenerConfig {
+        address: front.into(),
+        public_address: Some(public.into()),
+        ..Default::default()
+    }));
+    worker.read_to_last();
+
+    let after = UdpClient::new("AFTER", front);
+    let after_replied = after.round_trip(b"after", RT).is_some();
+
+    let observed: Vec<_> = backend
+        .observed()
+        .into_iter()
+        .map(|d| {
+            (
+                d.payload,
+                d.proxy_protocol_client,
+                d.proxy_protocol_destination,
+            )
+        })
+        .collect();
+    let expected = [
+        (b"before".to_vec(), Some(before.local_addr()), Some(front)),
+        (b"after".to_vec(), Some(after.local_addr()), Some(public)),
+    ];
+
+    backend.stop();
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+
+    println!("PPv2 public_address: observed={observed:?} expected={expected:?}");
+    if before_replied && after_replied && observed == expected && stopped {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_udp_public_address_is_announced_to_the_backend() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "UDP PPv2: the public_address of the listener is the destination the backend reads",
+            try_udp_public_address_is_announced_to_the_backend,
+        ),
+        State::Success,
+    );
+}
+
 // =========================================================================
 // Test 9: hot reconfig — add + activate + remove a UDP listener at runtime.
 //
@@ -1200,9 +1321,9 @@ fn udp_flow_metrics(worker: &mut Worker) -> (i64, i64, u64) {
         no_clusters: true,
         workers: false,
     }));
-    let response = worker
-        .read_proxy_response()
-        .expect("worker should respond to metrics query");
+    // A removed backend is announced free when its last flow ends, which can be
+    // between the query and its answer.
+    let response = read_answer(worker);
     assert_eq!(response.status, ResponseStatus::Ok as i32, "{response:?}");
     let Some(ContentType::WorkerMetrics(metrics)) =
         response.content.and_then(|content| content.content_type)

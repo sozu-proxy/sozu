@@ -59,6 +59,8 @@ pub enum CtlError {
     BlockChannel(ChannelError),
     #[error("could not display response: {0}")]
     Display(DisplayError),
+    #[error("could not write an event on the standard output: {0}")]
+    WriteEvent(std::io::Error),
     #[error("could not read message on a blocking channel: {0}")]
     ReadBlocking(ChannelError),
     #[error("Request failed: {0}")]
@@ -75,6 +77,8 @@ pub enum CtlError {
     LoadCertificate(CertificateError),
     #[error("wrong input to create listener")]
     CreateListener(ConfigError),
+    #[error("wrong input to create frontend: {0}")]
+    CreateFrontend(ConfigError),
     #[error("domain can not be empty")]
     NeedClusterDomain,
     #[error("wrong response from Sōzu: {0:?}")]
@@ -177,19 +181,25 @@ pub fn ctl(args: cli::Args) -> Result<(), CtlError> {
     let config = match args.cmd {
         SubCmd::Config {
             cmd: ConfigCmd::Check,
-        } => Config::load_from_path(config_path),
+        } => {
+            let (config, warnings) = Config::check_from_path(config_path);
+            // what the proxy logs at its start, on the standard error here:
+            // the standard output holds the verdict
+            for warning in &warnings {
+                eprint_line(format_args!("warning: {warning}"));
+            }
+            config
+        }
         _ => Config::load_from_path_for_control(config_path),
     }
     .map_err(CtlError::LoadConfig)?;
 
-    // prevent logging for json responses for a clean output
-    if !args.json {
-        if runs_as_a_service(&args.cmd) {
-            setup_logging_with_config(&config, "CTL").map_err(CtlError::SetupLogging)?;
-        } else {
-            setup_client_logging(&config, "CTL").map_err(CtlError::SetupLogging)?;
-        }
+    match log_output(&args) {
+        LogOutput::ConfiguredTargets => setup_logging_with_config(&config, "CTL"),
+        LogOutput::StandardOutput => setup_client_logging(&config, "CTL"),
+        LogOutput::Nowhere => Ok(()),
     }
+    .map_err(CtlError::SetupLogging)?;
 
     // If the command is `config check` then exit because if we are here, the configuration is valid
     if let SubCmd::Config {
@@ -361,6 +371,28 @@ fn runs_as_a_service(command: &SubCmd) -> bool {
         #[cfg(feature = "exporter-pulsar")]
         SubCmd::Exporter { .. } => true,
         _ => false,
+    }
+}
+
+/// Where a command writes its log lines.
+#[derive(Debug, PartialEq)]
+enum LogOutput {
+    /// `log_target` and `access_logs_target`, as the proxy.
+    ConfiguredTargets,
+    StandardOutput,
+    Nowhere,
+}
+
+fn log_output(args: &cli::Args) -> LogOutput {
+    if runs_as_a_service(&args.cmd) {
+        // Whether `--json` is given or not: it has no answer to print, and its
+        // log is all that it says.
+        LogOutput::ConfiguredTargets
+    } else if args.json {
+        // Nothing but the answer goes to the standard output.
+        LogOutput::Nowhere
+    } else {
+        LogOutput::StandardOutput
     }
 }
 
@@ -542,9 +574,9 @@ pub fn create_channel(config: &Config) -> Result<Channel<Request, Response>, Ctl
 fn run_connector(cmd: cli::ConnectorCmd) -> Result<(), CtlError> {
     match cmd {
         cli::ConnectorCmd::Pulsar { connector_config } => {
-            // Verbosity 2 == INFO, matching what the standalone binary gives
-            // for `-vv`; the connector configures its own logging from there.
-            sozu_pulsar_connector::run(connector_config, 2).map_err(CtlError::Connector)
+            use sozu_pulsar_connector::svc::logging::Output;
+
+            sozu_pulsar_connector::run(connector_config, Output::Host).map_err(CtlError::Connector)
         }
     }
 }
@@ -558,39 +590,43 @@ fn run_connector(cmd: cli::ConnectorCmd) -> Result<(), CtlError> {
 fn run_exporter(config: &Config, cmd: cli::ExporterCmd) -> Result<(), CtlError> {
     match cmd {
         cli::ExporterCmd::Pulsar { exporter_config } => {
-            use sozu_pulsar_connector::{
-                exporter::{self, ExporterConfiguration},
-                svc::config::ExporterFileConfig,
-            };
-
-            // The socket comes from Sōzu's own configuration — the same
-            // `-c` every other subcommand reads — so the broker is the
-            // only thing the exporter's file has to say.
-            let events_socket = config
-                .events_socket_path()
-                .map_err(CtlError::LoadConfig)?
-                .ok_or(CtlError::NoEventsSocket)?;
-
-            let file =
-                ExporterFileConfig::try_from(exporter_config).map_err(CtlError::ExporterConfig)?;
-
-            exporter::run(ExporterConfiguration {
-                events_socket: std::path::PathBuf::from(events_socket),
-                // Recognisable broker-side across a restart, and distinct
-                // per host when several export the same topic.
-                producer_name: format!(
-                    "sozu-exporter-{}",
-                    hostname::get()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|_| "unknown".to_owned())
-                ),
-                // The whole section, so the exporter honours the same TLS policy
-                // as the connector (#2008) and picks up any key added later.
-                pulsar: file.pulsar,
-            })
-            .map_err(CtlError::Exporter)
+            sozu_pulsar_connector::exporter::run(exporter_configuration(config, exporter_config)?)
+                .map_err(CtlError::Exporter)
         }
     }
+}
+
+#[cfg(feature = "exporter-pulsar")]
+/// What the exporter needs: the events socket of Sōzu's own configuration, the
+/// same `-c` every other subcommand reads, and all that the exporter's file says.
+fn exporter_configuration(
+    config: &Config,
+    exporter_config: std::path::PathBuf,
+) -> Result<sozu_pulsar_connector::exporter::ExporterConfiguration, CtlError> {
+    use sozu_pulsar_connector::{exporter::ExporterConfiguration, svc::config::ExporterFileConfig};
+
+    let events_socket = config
+        .events_socket_path()
+        .map_err(CtlError::LoadConfig)?
+        .ok_or(CtlError::NoEventsSocket)?;
+
+    // Every section is named, so that a new one cannot be read and forgotten.
+    let ExporterFileConfig { pulsar, sentry } =
+        ExporterFileConfig::try_from(exporter_config).map_err(CtlError::ExporterConfig)?;
+
+    Ok(ExporterConfiguration {
+        events_socket: std::path::PathBuf::from(events_socket),
+        // Recognisable broker-side across a restart, and distinct
+        // per host when several export the same topic.
+        producer_name: format!(
+            "sozu-exporter-{}",
+            hostname::get()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "unknown".to_owned())
+        ),
+        pulsar,
+        sentry,
+    })
 }
 
 #[cfg(test)]
@@ -605,6 +641,96 @@ mod tests {
     #[test]
     fn non_zero_timeout_bounds_the_read() {
         assert_eq!(read_timeout(1_000), Some(Duration::from_secs(1)));
+    }
+
+    fn args(line: &str) -> cli::Args {
+        use clap::Parser;
+
+        cli::Args::try_parse_from(line.split(' ')).expect("a command that exists")
+    }
+
+    #[test]
+    fn the_log_of_a_command_leaves_a_json_answer_alone() {
+        assert_eq!(log_output(&args("sozu status")), LogOutput::StandardOutput);
+        assert_eq!(log_output(&args("sozu --json status")), LogOutput::Nowhere);
+    }
+
+    /// A service has no answer to print, and its log is all that it says.
+    #[cfg(all(feature = "connector-pulsar", feature = "exporter-pulsar"))]
+    #[test]
+    fn a_service_logs_to_the_configured_targets_even_with_json() {
+        for line in [
+            "sozu connector pulsar",
+            "sozu --json connector pulsar",
+            "sozu exporter pulsar --exporter-config exporter.toml",
+            "sozu --json exporter pulsar --exporter-config exporter.toml",
+        ] {
+            assert_eq!(
+                log_output(&args(line)),
+                LogOutput::ConfiguredTargets,
+                "{line}"
+            );
+        }
+    }
+
+    /// `[sentry]` was read and dropped: nothing reached Sentry, without a word.
+    #[cfg(feature = "exporter-pulsar")]
+    #[test]
+    fn the_exporter_gets_every_section_of_its_file() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let file = directory.path().join("exporter.toml");
+        std::fs::write(
+            &file,
+            r#"
+                [pulsar]
+                url = "pulsar://localhost:6650"
+                token = "token"
+                topic = "persistent://tenant/namespace/events"
+
+                [pulsar.retry]
+                timeout = 30000
+                keep-alive = 600000
+                min-backoff-duration = 100
+                max-backoff-duration = 600000
+                max-retries = 15
+
+                [sentry]
+                dsn = "https://key@sentry.example.com/1"
+                environment = "production"
+            "#,
+        )
+        .expect("to write the file");
+        let config = Config {
+            config_path: directory
+                .path()
+                .join("sozu.toml")
+                .to_string_lossy()
+                .into_owned(),
+            events_socket: Some("./events.sock".to_owned()),
+            ..Config::default()
+        };
+
+        let exporter = exporter_configuration(&config, file.to_owned()).expect("a valid file");
+
+        assert_eq!(
+            exporter.sentry.expect("the [sentry] section").dsn,
+            "https://key@sentry.example.com/1"
+        );
+        assert_eq!(
+            exporter.pulsar.topic,
+            "persistent://tenant/namespace/events"
+        );
+        assert!(
+            exporter.events_socket.ends_with("events.sock"),
+            "got {:?}",
+            exporter.events_socket
+        );
+
+        let refused = exporter_configuration(&Config::default(), file);
+        assert!(
+            matches!(refused, Err(CtlError::NoEventsSocket)),
+            "an exporter has nothing to read without it, got {refused:?}"
+        );
     }
 
     /// The template of a frontend counts for the policies that redirect, each

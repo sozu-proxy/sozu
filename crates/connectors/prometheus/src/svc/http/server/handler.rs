@@ -1,6 +1,9 @@
 //! # Handler module
 //!
 //! This module provides handlers to use with the server implementation
+//!
+//! Their spans leave the arguments out: a span goes to the log with each line
+//! written in it, and to Sentry, and a request may carry an `Authorization`.
 
 use std::{
     sync::{Arc, LazyLock},
@@ -99,7 +102,7 @@ fn include_worker_metrics(
 // -----------------------------------------------------------------------------
 // Not found
 
-#[tracing::instrument]
+#[tracing::instrument(skip_all)]
 pub async fn not_found(_req: Request<Body>) -> Response<Body> {
     let mut res = Response::default();
 
@@ -110,7 +113,7 @@ pub async fn not_found(_req: Request<Body>) -> Response<Body> {
 // -----------------------------------------------------------------------------
 // Healthz
 
-#[tracing::instrument]
+#[tracing::instrument(skip_all)]
 pub async fn healthz(req: Request<Body>) -> Response<Body> {
     let mut res = Response::default();
 
@@ -282,7 +285,7 @@ fn scrape_response(scrape: &Scrape) -> Response<Body> {
 // -----------------------------------------------------------------------------
 // Telemetry
 
-#[tracing::instrument]
+#[tracing::instrument(skip_all)]
 /// Retrieve Sōzu internals and connector telemetry
 ///
 /// The metrics of Sōzu come through the scrape cache of the server state:
@@ -327,7 +330,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::svc::config::{ConnectorConfiguration, Sozu};
+    use crate::svc::{
+        config::{ConnectorConfiguration, Sozu},
+        logging::{SentryContext, capture},
+    };
 
     const BUFFER_SIZE: u64 = 16_384;
     const MAX_BUFFER_SIZE: u64 = 163_840;
@@ -442,6 +448,40 @@ mod tests {
                 }),
             )
         }
+    }
+
+    /// Nor is the state of the server, which holds the DSN of Sentry.
+    #[tokio::test]
+    async fn a_request_is_not_written_in_the_spans() {
+        capture::start();
+        let sozu = FakeSozu::start(Duration::ZERO);
+        let mut state = sozu.state(0).await;
+        state.config = Arc::new(ConnectorConfiguration {
+            sentry: Some(SentryContext::new(
+                "http://secret-key@127.0.0.1:1/1",
+                "test",
+            )),
+            ..state.config.as_ref().to_owned()
+        });
+        let request = || {
+            Request::builder()
+                .header(header::AUTHORIZATION, "Bearer secret-token")
+                .body(Body::empty())
+                .expect("a request")
+        };
+
+        healthz(request()).await;
+        not_found(request()).await;
+        telemetry(State(state), request()).await;
+
+        let logged = capture::logged();
+        for span in ["healthz", "not_found", "telemetry"] {
+            assert!(
+                logged.contains(span),
+                "the span of {span} is captured, got {logged}"
+            );
+        }
+        assert!(!logged.contains("secret"), "got {logged}");
     }
 
     /// The finding this route was fixed for, at the level of the route: a

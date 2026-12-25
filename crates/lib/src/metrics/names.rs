@@ -15,6 +15,9 @@
 //!    (`incr!(names::h2::FRAMES_TX_DATA)`) instead of repeating the literal.
 //! 3. If the TUI or any scraper reads this metric, reference the same
 //!    constant on the read side too.
+//! 4. The values that the workers give to a gauge are added. If their sum says
+//!    nothing (a percentage, a date), give the gauge its rule in
+//!    [`GaugeMerge::of`](sozu_command::proto::GaugeMerge::of).
 
 /// Accept-queue counters and gauges, fed by the worker accept loop in
 /// `crates/lib/src/server.rs` and its decisions in `crates/lib/src/admission/`.
@@ -401,8 +404,9 @@ pub mod http {
     pub const ERR_503: &str = "http.503.errors";
     pub const ERR_504: &str = "http.504.errors";
     pub const ERR_507: &str = "http.507.errors";
-    /// Catch-all for the default answers that have no dedicated `ERR_*`
-    /// bucket; incremented alongside the per-code counter where one exists.
+    /// A request that got no complete answer (`Stream::generate_access_log`
+    /// called with `error`). The answers that Sōzu makes itself count in the
+    /// `ERR_*` counters instead.
     pub const ERRORS: &str = "http.errors";
     pub const REDIRECTION_301: &str = "http.301.redirection";
     pub const REDIRECTION_302: &str = "http.302.redirection";
@@ -413,6 +417,8 @@ pub mod http {
     pub const BACKEND_PARSE_ERRORS: &str = "http.backend_parse_errors";
     pub const E2E_H2: &str = "http.e2e.h2";
     pub const E2E_HTTP11: &str = "http.e2e.http11";
+    /// Never emitted since 2.0.0. [`CLOSE_REQUEST_INCOMPLETE`] counts a response
+    /// that ends before its request.
     pub const EARLY_RESPONSE_CLOSE: &str = "http.early_response_close";
     /// Cleartext connections an `h2c_prior_knowledge` HTTP listener served as
     /// HTTP/2 because their first bytes were the connection preface — the
@@ -633,6 +639,10 @@ pub mod proxy_protocol {
 
 /// `rustls`-specific counters for read/write infinite-loop guards.
 pub mod rustls {
+    /// A TLS frontend's read failed: its `recv(2)` answered an error other than
+    /// a reset ([`READ_RESET`]), during the handshake or after it, or a record
+    /// received after the handshake did not decrypt or parse. A handshake that
+    /// fails on what the client sent is in `tls.handshake.failed.*`.
     pub const READ_ERROR: &str = "rustls.read.error";
     pub const READ_INFINITE_LOOP_ERROR: &str = "rustls.read.infinite_loop.error";
     /// A TLS frontend's `recv(2)` answered `ECONNRESET`/`ECONNABORTED`: the
@@ -686,6 +696,10 @@ pub mod socket {
 /// TCP protocol counters.
 pub mod tcp {
     pub const INFINITE_LOOP_ERROR: &str = "tcp.infinite_loop.error";
+    /// A plain TCP socket's `recv(2)` or `splice(2)` failed with something
+    /// other than a reset ([`READ_RESET`]) or a refused connection: a peer
+    /// that stopped answering, for instance. Frontend and backend sockets
+    /// alike.
     pub const READ_ERROR: &str = "tcp.read.error";
     /// A plain TCP socket's `recv(2)` or `splice(2)` answered
     /// `ECONNRESET`/`ECONNABORTED`: the peer reset the connection
@@ -697,6 +711,9 @@ pub mod tcp {
     pub const UPGRADE_RELAY_FAILED: &str = "tcp.upgrade.relay.failed";
     pub const UPGRADE_SEND_FAILED: &str = "tcp.upgrade.send.failed";
     pub const UPGRADE_SNI_PREREAD_FAILED: &str = "tcp.upgrade.sni_preread.failed";
+    /// A plain TCP socket's `send(2)`/`writev(2)` failed, a reset included, or
+    /// its `splice(2)` failed with something other than a reset
+    /// ([`WRITE_RESET`]).
     pub const WRITE_ERROR: &str = "tcp.write.error";
     /// A plain TCP socket's `send(2)`/`writev(2)` or `splice(2)` answered
     /// `ECONNRESET`/`ECONNABORTED`. The `send` paths still count it under
@@ -788,9 +805,11 @@ pub mod udp {
     /// `max_connections_per_ip` / `max_connections_per_subnet` flows. Also
     /// counted in [`FLOWS_SHED`].
     pub const FLOWS_SHED_SOURCE_LIMIT: &str = "udp.flows.shed.source_limit";
-    /// Datagrams dropped before allocation (aggregate). Reason-specific
-    /// counters below carry the dotted `.<reason>` suffix; both are emitted
-    /// so dashboards can chart the total or break it down. The `incr!` macro
+    /// Every datagram dropped: refused on arrival, or lost on its way out, in
+    /// which case [`DATAGRAMS_IN`] or [`DATAGRAMS_OUT`] counted it already. The
+    /// total is the sum of the reason-specific counters below, which carry the
+    /// dotted `.<reason>` suffix; both are emitted so dashboards can chart the
+    /// total or break it down. The `incr!` macro
     /// needs `&'static str`, so the by-reason names are fixed constants
     /// rather than a runtime-formatted suffix.
     pub const DATAGRAMS_DROPPED: &str = "udp.datagrams.dropped";
@@ -803,8 +822,8 @@ pub mod udp {
     /// Dropped: flow-table cap reached (shed).
     pub const DROPPED_SHED: &str = "udp.datagrams.dropped.shed";
     /// Dropped: referenced an unknown / already-closed flow, or an egress
-    /// datagram whose socket is gone, including the client-return replies
-    /// discarded when the listener socket is handed off (SCM hand-off).
+    /// datagram whose socket is gone, including those still queued when their
+    /// flow closes, or when the listener stops or hands its socket over.
     pub const DROPPED_UNKNOWN_FLOW: &str = "udp.datagrams.dropped.unknown_flow";
     /// Dropped: the bounded per-flow / client-return write queue was at
     /// capacity (genuine egress-queue overflow under sustained `WouldBlock`).
@@ -836,4 +855,48 @@ pub mod websocket {
 pub mod misc {
     pub const PANIC: &str = "panic";
     pub const ZOMBIES: &str = "zombies";
+}
+
+#[cfg(test)]
+mod tests {
+    use sozu_command::proto::GaugeMerge;
+
+    use super::*;
+
+    /// `GaugeMerge::of` writes these names out, because `sozu-command-lib` does
+    /// not depend on this crate.
+    #[test]
+    fn a_gauge_that_does_not_add_up_has_its_rule() {
+        for (gauge, rule) in [
+            (buffer::USAGE_PERCENT, GaugeMerge::Max),
+            (client::CONNECTIONS_PERCENT, GaugeMerge::Max),
+            (cluster::TOTAL_BACKENDS, GaugeMerge::Max),
+            (slab::ACCEPT_THRESHOLD_PERCENT, GaugeMerge::Max),
+            (slab::USAGE_PERCENT, GaugeMerge::Max),
+            (backend::AVAILABLE, GaugeMerge::Min),
+            (cluster::AVAILABLE_BACKENDS, GaugeMerge::Min),
+            (health_check::HEALTHY_BACKENDS, GaugeMerge::Min),
+            (process::UPTIME_SECONDS, GaugeMerge::Min),
+            (tls::CERT_MIN_EXPIRES_AT_SECONDS, GaugeMerge::Min),
+            (accept_queue::BACKPRESSURE, GaugeMerge::Sum),
+            (client::CONNECTIONS, GaugeMerge::Sum),
+            (server::LIVE, GaugeMerge::Sum),
+        ] {
+            assert_eq!(GaugeMerge::of(gauge), rule, "{gauge}");
+        }
+    }
+
+    #[test]
+    fn the_percentages_of_the_workers_are_not_added() {
+        let percentages: Vec<&str> = include_str!("names.rs")
+            .lines()
+            .filter(|line| line.trim_start().starts_with("pub const "))
+            .filter_map(|line| line.split('"').nth(1))
+            .filter(|name| name.ends_with("percent"))
+            .collect();
+        assert!(!percentages.is_empty());
+        for name in percentages {
+            assert_eq!(GaugeMerge::of(name), GaugeMerge::Max, "{name}");
+        }
+    }
 }

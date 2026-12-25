@@ -44,7 +44,7 @@ reference, including defaults, mutability class, and metric impact:
 | `h2_stream_idle_timeout_seconds`       | http, https    | yes               | Slow-multiplex Slowloris defence                            |
 | `h2_max_header_table_size`             | http, https    | yes               | HPACK dynamic-table cap                                     |
 | `h2_stream_shrink_ratio`               | http, https    | yes               | Per-connection scratch-Vec shrink threshold                 |
-| `expect_proxy`                         | tcp            | yes               | PROXY-v2 ingress                                            |
+| `expect_proxy`                         | http, https, tcp | yes             | PROXY-v2 ingress; new connections only                      |
 | `proxy_protocol_trusted_sources`       | http, https, tcp | yes             | Who may send the PROXY-v2 header; new connections only. `--clear-proxy-protocol-trusted-sources` lets any peer in again |
 
 CLI-level flag-to-field mapping lives in
@@ -142,14 +142,21 @@ sessions on this listener continue until they close.
 
 ## 4. Worked Example — `cluster h2 enable|disable`
 
-The `sozu cluster h2 enable | disable` verb toggles
-`Cluster::http2`, the backend-capability hint that drives "should the
-proxy attempt H2 to this cluster's backends". On `feat/h2-mux` Sōzu
-still speaks H1 to backends, so this knob is forward-looking — it does
-NOT gate frontend H2, which is driven entirely by TLS ALPN.
+The `sozu cluster h2 enable | disable` verb sets `Cluster::http2`, the
+protocol Sōzu speaks to the backends of the cluster: cleartext HTTP/2 (h2c,
+by prior knowledge) when it is on, HTTP/1.1 when it is off, the default. It
+applies to the backend connections opened from then on, and the HTTP health
+checks of the cluster follow it too. Every backend of the cluster must speak
+h2c before you enable it: one that speaks HTTP/1.1 only fails the requests
+it is sent. See
+[HTTP/2 backend connections (h2c)](configure.md#http2-backend-connections-h2c).
+
+The setting does not decide what clients speak. An HTTPS listener offers
+HTTP/2 through ALPN (`alpn_protocols`), and an HTTP listener accepts it with
+`h2c_prior_knowledge = true`.
 
 ```bash
-# Mark a cluster as H2-capable on the backend side.
+# Speak HTTP/2 to the backends of a cluster.
 sozu cluster h2 enable --id my-cluster
 
 # Revert.
@@ -177,10 +184,10 @@ two-step query-then-resubmit pattern.
 
 ---
 
-## 5. Behaviours Added on `feat/h2-mux`
+## 5. Behaviours That Came with HTTP/2
 
-These items were introduced during the `feat/h2-mux` branch and are
-documented here as **operational mechanism** — what they do, when they
+These items came with HTTP/2 support and are documented here as
+**operational mechanism** — what they do, when they
 fire, what to monitor — rather than re-stating the per-field reference
 already in `configure.md`.
 
@@ -279,9 +286,9 @@ refuses while conforming perfectly, and the two `max_command_buffer_size`
 values must therefore be raised in tandem on both ends. The two
 configurations shipped in this repository already disagree tenfold —
 `crates/bin/config.toml` sets `163_840`, `os-build/config.toml` `1_638_400` — so a
-`sozu ctl --config` pointed at one while the supervisor was started from the
+`sozu --config` command pointed at one while the supervisor was started from the
 other overruns it on a large `LoadState`. Two binaries built with different
-`SOZU_CONFIG` defaults diverge the same way: without `--config`, `sozu ctl`
+`SOZU_CONFIG` defaults diverge the same way: without `--config`, a command
 uses the configuration path baked in at build time, and fails outright when
 none was. Closing is still the only correct exit for the end that can
 neither complete nor re-sync the frame, but the repair is to reconcile the

@@ -27,7 +27,6 @@
 extern crate sozu_lib as sozu;
 #[macro_use]
 extern crate sozu_command_lib;
-#[cfg(target_os = "linux")]
 use sozu_lib::metrics::names;
 
 // FreeBSD/NetBSD libc malloc is already jemalloc; the bundled `jemallocator`
@@ -211,7 +210,7 @@ fn register_panic_hook() {
     panic::set_hook(Box::new(move |panic_info| {
         incr!(names::misc::PANIC);
         METRICS.with(|metrics| {
-            (*metrics.borrow_mut()).send_data();
+            (*metrics.borrow_mut()).send_and_flush_last();
         });
 
         (*original_panic_hook)(panic_info)

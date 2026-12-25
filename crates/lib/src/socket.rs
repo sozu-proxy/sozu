@@ -342,7 +342,12 @@ pub(crate) fn plain_socket_read<R: Read>(
                 (0, SocketResult::Closed, Some(e))
             }
             ErrorKind::BrokenPipe | ErrorKind::ConnectionRefused => (0, SocketResult::Closed, None),
-            _ => (0, SocketResult::Error, Some(e)),
+            // Anything else is a failure of the connection, such as a peer
+            // that stopped answering (`ETIMEDOUT`).
+            _ => {
+                incr!(names::tcp::READ_ERROR);
+                (0, SocketResult::Error, Some(e))
+            }
         },
     }
 }
@@ -1316,6 +1321,19 @@ fn rustls_socket_read<R: Read>(
         !(is_error && is_closed),
         "rustls socket_read cannot be both Error and Closed"
     );
+    // The loop guard has a counter of its own. A TLS session that is dead
+    // counts once: the calls that follow answer `Error` from `tls_fatal`,
+    // without a fault.
+    if matches!(
+        fault,
+        Some(
+            RustlsReadFault::ReadTls(_)
+                | RustlsReadFault::ProcessPackets(_)
+                | RustlsReadFault::Plaintext(_)
+        )
+    ) {
+        incr!(names::rustls::READ_ERROR);
+    }
     // Carried to the next call; `FrontRustls::readiness_delivered` clears it.
     memory.drained = drained;
     let result = if is_error {
@@ -3008,6 +3026,52 @@ pub(crate) mod tests {
         );
     }
 
+    /// A transport whose every read answers the same error, or EOF.
+    pub(crate) struct AnswersEveryRead(pub(crate) Option<ErrorKind>);
+
+    impl Read for AnswersEveryRead {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            self.0.map_or(Ok(0), |kind| Err(kind.into()))
+        }
+    }
+
+    /// `tcp.read.error` counts a connection that failed, and only that: a
+    /// close, a reset, an interruption or an empty queue is not an error.
+    ///
+    /// To SEE THIS RED: drop `incr!(names::tcp::READ_ERROR)` from
+    /// `plain_socket_read`.
+    #[test]
+    fn a_plain_read_counts_a_failed_connection_as_an_error() {
+        let read = |answer| {
+            let errors = proxy_count(names::tcp::READ_ERROR);
+            let resets = proxy_count(names::tcp::READ_RESET);
+            let (size, result, fault) =
+                plain_socket_read(&mut AnswersEveryRead(answer), &mut [0u8; 64]);
+            let errors = proxy_count(names::tcp::READ_ERROR) - errors;
+            let resets = proxy_count(names::tcp::READ_RESET) - resets;
+            assert_eq!(size, 0);
+            assert_eq!(fault.is_some(), errors + resets == 1, "{fault:?}");
+            (result, errors, resets)
+        };
+        for failure in [ErrorKind::TimedOut, ErrorKind::HostUnreachable] {
+            assert_eq!(
+                read(Some(failure)),
+                (SocketResult::Error, 1, 0),
+                "{failure:?}"
+            );
+        }
+        for (answer, result, resets) in [
+            (None, SocketResult::Closed, 0),
+            (Some(ErrorKind::ConnectionReset), SocketResult::Closed, 1),
+            (Some(ErrorKind::ConnectionAborted), SocketResult::Closed, 1),
+            (Some(ErrorKind::BrokenPipe), SocketResult::Closed, 0),
+            (Some(ErrorKind::ConnectionRefused), SocketResult::Closed, 0),
+            (Some(ErrorKind::WouldBlock), SocketResult::WouldBlock, 0),
+        ] {
+            assert_eq!(read(answer), (result, 0, resets), "{answer:?}");
+        }
+    }
+
     /// A write that meets the peer's RST answers `Closed`, as it always did,
     /// still counts `tcp.write.error`, and counts `tcp.write.reset` once: the
     /// next write answers `EPIPE`, which is not a reset.
@@ -3223,7 +3287,7 @@ pub(crate) mod rustls_read_tests {
     }
 
     /// Move every pending TLS byte from `from` to `to`, in memory.
-    fn pump_tls<A, B>(
+    pub(crate) fn pump_tls<A, B>(
         from: &mut rustls::ConnectionCommon<A>,
         to: &mut rustls::ConnectionCommon<B>,
     ) {
@@ -3369,7 +3433,7 @@ pub(crate) mod rustls_read_tests {
         /// Same as [`Self::read`], for a pass that is expected to fault.
         fn read_faulting(
             &mut self,
-            transport: &mut CountingTransport,
+            transport: &mut impl Read,
             len: usize,
         ) -> (Vec<u8>, SocketResult) {
             let mut buf = vec![0u8; len];
@@ -3776,6 +3840,61 @@ pub(crate) mod rustls_read_tests {
                 (0, SocketResult::Error),
                 "call {call} after a fatal TLS error must stay (0, Error)"
             );
+        }
+    }
+
+    /// `rustls.read.error` counts a TLS session that fails on what it reads,
+    /// once, however many times the session is read again, and a socket that
+    /// fails under it. A reset, a close and an empty queue are not errors.
+    ///
+    /// To SEE THIS RED: drop `incr!(names::rustls::READ_ERROR)` from
+    /// `rustls_socket_read`.
+    #[test]
+    fn a_tls_read_counts_a_failed_session_once() {
+        let errors = || super::tests::proxy_count(names::rustls::READ_ERROR);
+
+        let (mut front, mut client) = front_and_client();
+        let mut corrupted = seal(&mut client, b"a record that does not decrypt");
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0xff;
+        let mut transport = CountingTransport {
+            wire: corrupted.into(),
+            ..Default::default()
+        };
+        let before = errors();
+        let (_, result) = front.read_faulting(&mut transport, FRAME_HEADER_LEN);
+        assert_eq!(result, SocketResult::Error);
+        assert_eq!(errors() - before, 1);
+        for _ in 0..3 {
+            let (_, result) = front.read_faulting(&mut transport, FRAME_HEADER_LEN);
+            assert_eq!(result, SocketResult::Error);
+        }
+        assert_eq!(errors() - before, 1, "the same failure is counted once");
+
+        let (mut front, _client) = front_and_client();
+        let before = errors();
+        let (_, result) = front.read_faulting(
+            &mut super::tests::AnswersEveryRead(Some(ErrorKind::TimedOut)),
+            FRAME_HEADER_LEN,
+        );
+        assert_eq!(result, SocketResult::Error);
+        assert_eq!(errors() - before, 1, "the socket failed under the session");
+
+        for (eof, reset, expected) in [
+            (true, false, SocketResult::Closed),
+            (false, true, SocketResult::Closed),
+            (false, false, SocketResult::WouldBlock),
+        ] {
+            let (mut front, _client) = front_and_client();
+            let mut transport = CountingTransport {
+                eof,
+                reset,
+                ..Default::default()
+            };
+            let before = errors();
+            let (_, result) = front.read(&mut transport, FRAME_HEADER_LEN);
+            assert_eq!(result, expected);
+            assert_eq!(errors() - before, 0, "{expected:?} is not an error");
         }
     }
 

@@ -7,7 +7,7 @@
 
 use std::{
     fmt,
-    net::{SocketAddr, SocketAddrV4, SocketAddrV6},
+    net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
 };
 
 #[derive(PartialEq, Debug)]
@@ -262,6 +262,43 @@ pub enum ProxyAddr {
     AfUnspec,
 }
 
+/// The destination that a header made by Sōzu names for `client`: the
+/// `public_address` of the listener when it has one, otherwise `bound`, the
+/// local address of the connection (TCP) or of the listener socket (UDP).
+///
+/// A header describes both ends in one address family, and a mixed pair is
+/// written as `AF_UNSPEC` with no address at all ([`ProxyAddr::from`]). The
+/// backend would then lose the client address too, so a `public_address` of
+/// the other family is left out and `bound` is named. One mixed pair has a
+/// common form: a socket bound to `[::]` reports an IPv4 client as an
+/// IPv4-mapped IPv6 address, and an IPv4 `public_address` is mapped the same way
+/// for it.
+pub(crate) fn announced_destination(
+    client: SocketAddr,
+    public_address: Option<SocketAddr>,
+    bound: SocketAddr,
+) -> SocketAddr {
+    let announced = match (client, public_address) {
+        (SocketAddr::V4(_), Some(public @ SocketAddr::V4(_)))
+        | (SocketAddr::V6(_), Some(public @ SocketAddr::V6(_))) => public,
+        (SocketAddr::V6(client), Some(SocketAddr::V4(public)))
+            if client.ip().to_ipv4_mapped().is_some() =>
+        {
+            SocketAddr::new(IpAddr::V6(public.ip().to_ipv6_mapped()), public.port())
+        }
+        _ => bound,
+    };
+    debug_assert!(
+        announced == bound || announced.is_ipv4() == client.is_ipv4(),
+        "a public address is announced only in the family of the client"
+    );
+    debug_assert!(
+        public_address.is_some() || announced == bound,
+        "without a public address the bound one is announced"
+    );
+    announced
+}
+
 impl ProxyAddr {
     pub fn from(addr_src: SocketAddr, addr_dst: SocketAddr) -> Self {
         let addr = match (addr_src, addr_dst) {
@@ -472,7 +509,7 @@ mod test_v2 {
             0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54,
             0x0A, // MAGIC header
             0x20, // Version 2 and command LOCAL
-            0x11, // family AF_UNIX with IPv4
+            0x11, // family AF_INET over STREAM
             0x00, 0x0C, // address sizes = 12
             0x7D, 0x19, 0x0A, 0x01, // source address
             0x0A, 0x04, 0x05, 0x08, // destination address
@@ -493,7 +530,7 @@ mod test_v2 {
             0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54,
             0x0A, // MAGIC header
             0x21, // Version 2 and command PROXY
-            0x21, // family AF_UNIX with IPv6
+            0x21, // family AF_INET6 over STREAM
             0x00, 0x24, // address sizes = 36
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x01, // source address
@@ -504,5 +541,79 @@ mod test_v2 {
         ];
 
         assert_eq!(&expected[..], &header.into_bytes()[..]);
+    }
+
+    fn address(literal: &str) -> SocketAddr {
+        literal.parse().expect("an address literal")
+    }
+
+    #[test]
+    fn a_public_address_of_the_client_family_is_announced() {
+        for (client, public, bound) in [
+            ("192.0.2.1:4321", "203.0.113.10:53", "10.0.0.1:5353"),
+            ("[2001:db8::1]:4321", "[2001:db8::a]:53", "[::]:5353"),
+            // An IPv4 client of a dual-stack socket, and an IPv6 public address.
+            ("[::ffff:192.0.2.1]:4321", "[2001:db8::a]:53", "[::]:5353"),
+        ] {
+            assert_eq!(
+                announced_destination(address(client), Some(address(public)), address(bound)),
+                address(public),
+                "{client} reached {public}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ipv4_public_address_is_mapped_for_an_ipv4_client_of_a_dual_stack_socket() {
+        let client = address("[::ffff:192.0.2.1]:4321");
+        let announced = announced_destination(
+            client,
+            Some(address("203.0.113.10:53")),
+            address("[::]:5353"),
+        );
+        assert_eq!(announced, address("[::ffff:203.0.113.10]:53"));
+        assert!(
+            matches!(
+                HeaderV2::new(Command::Proxy, client, announced).addr,
+                ProxyAddr::Ipv6Addr { .. }
+            ),
+            "the header keeps both addresses"
+        );
+    }
+
+    #[test]
+    fn a_public_address_of_the_other_family_leaves_the_bound_one() {
+        for (client, public, bound) in [
+            ("192.0.2.1:4321", "[2001:db8::a]:53", "10.0.0.1:5353"),
+            (
+                "[2001:db8::1]:4321",
+                "203.0.113.10:53",
+                "[2001:db8::2]:5353",
+            ),
+        ] {
+            let client = address(client);
+            let announced = announced_destination(client, Some(address(public)), address(bound));
+            assert_eq!(announced, address(bound));
+            assert_eq!(
+                HeaderV2::new(Command::Proxy, client, announced)
+                    .addr
+                    .source(),
+                Some(client),
+                "the backend keeps the client address"
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_public_address_the_bound_one_is_announced() {
+        for (client, bound) in [
+            ("192.0.2.1:4321", "0.0.0.0:5353"),
+            ("[2001:db8::1]:4321", "[::]:5353"),
+        ] {
+            assert_eq!(
+                announced_destination(address(client), None, address(bound)),
+                address(bound)
+            );
+        }
     }
 }

@@ -17,6 +17,7 @@ mod requests;
 mod rollback;
 pub mod server;
 pub mod sessions;
+mod state_save;
 pub mod system;
 mod tasks;
 pub mod upgrade;
@@ -32,7 +33,7 @@ use sozu_command_lib::{
     sd_notify,
 };
 
-pub(crate) use self::requests::answer_pages;
+pub(crate) use self::requests::{answer_pages, rfc3339_utc};
 use self::server::{HubError, ServerError};
 use crate::{
     cli::Args,
@@ -90,10 +91,16 @@ pub enum StartError {
 pub fn begin_main_process(args: &Args) -> Result<(), StartError> {
     let config_file_path = get_config_file_path(args).map_err(StartError::GetConfigPath)?;
 
-    let config = Config::load_from_path(config_file_path).map_err(StartError::LoadConfig)?;
+    // The file says where to log, so what the loader finds to say about it
+    // waits for the logger.
+    let (config, warnings) = Config::load_from_path_with_warnings(config_file_path);
+    let config = config.map_err(StartError::LoadConfig)?;
 
     setup_logging_with_config(&config, "MAIN").map_err(StartError::SetupLogging)?;
     info!("Starting up");
+    for warning in &warnings {
+        warn!("{}", warning);
+    }
     warn_on_slow_clocksource();
     setup_metrics(&config).map_err(StartError::SetupMetrics)?;
     write_pid_file(&config).map_err(StartError::WritePidFile)?;

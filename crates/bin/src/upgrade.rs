@@ -659,7 +659,7 @@ pub fn fork_main_into_new_main(
             // running master's version (race-free), but the master that
             // hot-upgrades is by design switching to a different version.
             //
-            // Operator-driven schema mismatch on `upgrade-main` (the new
+            // Operator-driven schema mismatch on `sozu upgrade` (the new
             // binary's proto schema being incompatible with the running
             // master's `UpgradeData` payload) is a separate concern: the
             // newly-execed master will fail to parse the received state

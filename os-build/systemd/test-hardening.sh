@@ -31,7 +31,8 @@
 #     access log belong to `sozu` with the modes the recipe documents;
 #   - root still drives Sōzu through the command socket, `state save` writes
 #     under /var/lib/sozu and is refused, read-only, under /etc/sozu;
-#   - `systemctl reload` succeeds;
+#   - `systemctl reload` applies what changed in the configuration file, and
+#     fails on a file that does not load, without stopping the unit;
 #   - a worker upgrade and a main process upgrade succeed, and the processes
 #     they start hold exactly the same credentials; after the main upgrade
 #     the unit is `active` again, not left `reloading`;
@@ -218,7 +219,7 @@ expect_owner_and_mode() {
 sozu_cli() { /usr/bin/sozu --config "$CONFIG" "$@"; }
 
 scenario() {
-  local started before after saved outside refusal restarts suspicious state error_number
+  local started before after saved outside refusal restarts suspicious state error_number clusters
   pass="$1"
   say "== pass '$pass'"
 
@@ -273,7 +274,15 @@ scenario() {
   [ ! -e "$outside" ] || fail "$outside exists after a refused save"
   say "   files and command socket: owned by sozu, a save under /etc/sozu refused as read-only"
 
+  cp "$CONFIG" "$workdir/config.toml"
+  printf '\n[clusters.reload-%s]\nprotocol = "http"\nfrontends = []\nbackends = []\n' "$pass" >>"$CONFIG"
   systemctl reload "$UNIT" || fail "systemctl reload failed"
+  clusters="$(sozu_cli cluster list)" || fail "'sozu cluster list' failed"
+  [[ "$clusters" == *"reload-$pass"* ]] || fail "systemctl reload did not apply the cluster added to $CONFIG"
+  printf '[clusters\n' >>"$CONFIG"
+  ! systemctl reload "$UNIT" || fail "systemctl reload succeeded with a configuration file that does not load"
+  [ "$(systemctl is-active "$UNIT")" = active ] || fail "the unit is not active after a refused reload"
+  cat "$workdir/config.toml" >"$CONFIG"
   check_traffic "after reload"
 
   before="$(unit_pids | sort | tr '\n' ' ')"

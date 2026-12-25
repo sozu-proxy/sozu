@@ -9,7 +9,7 @@ extern crate serde;
 /// Expands `$callback!($config, <field>, <minimum>)` once per knob, in a fixed
 /// order, so the five doors into a listener configuration share one list
 /// instead of five copies of it: `ListenerBuilder::validate_h2_thresholds`
-/// (`crate::config`, the config file and `sozu ctl add listener`),
+/// (`crate::config`, the config file and `sozu listener <protocol> add`),
 /// `validate_h2_flood_knobs_http`/`_https` (`crate::state`,
 /// `UpdateHttp(s)Listener`) and `validate_h2_flood_knobs_http_listener`/
 /// `_https_listener` (`crate::state`, a raw protobuf

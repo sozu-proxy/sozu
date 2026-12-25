@@ -54,12 +54,15 @@ use crate::metrics::names;
 use crate::{
     CachedTags, ListenerError, ListenerHandler, Protocol, ProxyError, ProxySession,
     SessionIsToBeClosed,
-    backends::BackendMap,
+    backends::{Backend, BackendMap},
     clock,
     pool::Pool,
-    protocol::udp::{
-        CloseReason, ClusterConfig, ConfigEvent, DropReason, FlowId, ManagerInput, MetricEvent,
-        Output, UdpManager,
+    protocol::{
+        proxy_protocol::header::announced_destination,
+        udp::{
+            CloseReason, ClusterConfig, ConfigEvent, DropReason, FlowId, ManagerInput, MetricEvent,
+            Output, UdpManager,
+        },
     },
     server::{SessionManager, TIMER},
     socket::{udp_bind, udp_connect},
@@ -209,6 +212,34 @@ enum SendOutcome {
     Dropped,
 }
 
+/// Why a datagram that the core had accepted was lost on its way out.
+#[derive(Clone, Copy, Debug)]
+enum EgressDrop {
+    /// The bounded write queue of its socket was full.
+    WriteQueueFull,
+    /// Its socket refused it with a hard error.
+    SendError,
+    /// The flow or the socket that had to carry it is gone.
+    SocketGone,
+}
+
+/// Count `datagrams` lost on their way out for `reason`, in the total and in the
+/// counter of the reason, as `UdpListenerSession::record_drop` does for a
+/// datagram that the core refuses. Every loss after the core has accepted a
+/// datagram goes through here, once.
+fn count_egress_drops(reason: EgressDrop, datagrams: usize) {
+    if datagrams == 0 {
+        return;
+    }
+    let counter = match reason {
+        EgressDrop::WriteQueueFull => names::udp::DROPPED_WQ_FULL,
+        EgressDrop::SendError => names::udp::DROPPED_SEND_ERROR,
+        EgressDrop::SocketGone => names::udp::DROPPED_UNKNOWN_FLOW,
+    };
+    count!(names::udp::DATAGRAMS_DROPPED, datagrams as i64);
+    count!(counter, datagrams as i64);
+}
+
 /// A bounded FIFO of datagrams awaiting a writable socket. The egress fast path
 /// (a `send`/`send_to` that succeeds immediately) never touches this; it is only
 /// engaged when the kernel send buffer is full (`WouldBlock`). On overflow the
@@ -243,9 +274,10 @@ impl WriteQueue {
         self.queue.len()
     }
 
-    /// Drop every queued datagram and return how many there were, so the
-    /// caller can count them. Used when the socket the queue was waiting on is
-    /// gone (see `UdpProxy::give_back_listeners`).
+    /// Drop every queued datagram because the socket the queue was waiting on
+    /// is gone, and return how many there were, for the caller to count
+    /// (`EgressDrop::SocketGone`).
+    #[must_use]
     fn discard(&mut self) -> usize {
         let discarded = self.queue.len();
         self.queue.clear();
@@ -287,7 +319,7 @@ impl WriteQueue {
                 }
                 SendOutcome::Dropped => {
                     self.queue.pop_front();
-                    incr!(names::udp::DROPPED_SEND_ERROR);
+                    count_egress_drops(EgressDrop::SendError, 1);
                 }
                 SendOutcome::WouldBlock => break,
             }
@@ -305,8 +337,10 @@ pub struct UdpListener {
     /// The address the registered socket is actually bound to, read once from
     /// `local_addr()` when [`activate`](Self::activate) registers it, so the
     /// receive path does not pay a `getsockname` per datagram. It is the PPv2
-    /// destination of every datagram this listener forwards: the address the
-    /// client contacted, as `SendProxyProtocol::back_writable`
+    /// destination of the datagrams this listener forwards when it has no
+    /// `public_address` that the client's family allows
+    /// ([`announced_destination`]): the address the client contacted, as
+    /// `SendProxyProtocol::back_writable`
     /// (`crates/lib/src/protocol/proxy_protocol/send.rs`) names it for TCP. It differs
     /// from `address` only for an ephemeral port (`:0`) or an inherited socket.
     /// A wildcard bind (`0.0.0.0` / `::`) leaves an unspecified IP here: the
@@ -363,14 +397,18 @@ impl ListenerHandler for UdpListener {
     }
 
     fn public_address(&self) -> SocketAddr {
-        self.config
-            .public_address
-            .map(|addr| addr.into())
-            .unwrap_or(self.address)
+        self.configured_public_address()
+            .unwrap_or(self.local_address)
     }
 }
 
 impl UdpListener {
+    /// The `public_address` of this listener, if it has one: the address that
+    /// clients reach.
+    fn configured_public_address(&self) -> Option<SocketAddr> {
+        self.config.public_address.map(Into::into)
+    }
+
     /// This listener's identity: its address, plus the network interface its
     /// socket is bound to when it has one.
     pub fn key(&self) -> ListenerKey {
@@ -1556,8 +1594,14 @@ pub struct UdpListenerSession {
     flow_to_upstream: HashMap<FlowId, Token>,
     /// `FlowId -> admission Instant` for `udp.flow.duration` on close.
     flow_started: HashMap<FlowId, Instant>,
-    /// `FlowId -> (client, backend)` for the close access log.
+    /// `FlowId -> (client, backend)` for the log line of a closed flow.
     flow_endpoints: HashMap<FlowId, (SocketAddr, Option<SocketAddr>)>,
+    /// `FlowId -> the backend that counts this flow` (`Backend::open_flow`):
+    /// the backend itself, so that a flow is taken off the one it was given,
+    /// even after that backend was removed and another one added under the
+    /// same id. As long as an entry is here the removed backend is not
+    /// dropped, and it is its drop that sends `RemovedBackendHasNoConnections`.
+    flow_backends: HashMap<FlowId, Rc<RefCell<Backend>>>,
     /// The client source whose datagram is currently being drained. Lets
     /// `on_send_to_backend` resolve the right per-flow upstream socket for an
     /// already-established flow (where no `OpenUpstream` precedes the send).
@@ -1623,6 +1667,7 @@ impl UdpListenerSession {
             flow_to_upstream: HashMap::new(),
             flow_started: HashMap::new(),
             flow_endpoints: HashMap::new(),
+            flow_backends: HashMap::new(),
             in_flight_client: None,
             in_flight_flow: None,
             client_key_to_flow: HashMap::new(),
@@ -1661,9 +1706,14 @@ impl UdpListenerSession {
                 let Some(socket) = listener.socket.as_ref() else {
                     return;
                 };
-                socket
-                    .recv_from(&mut self.recv_buf)
-                    .map(|(len, src)| (len, src, listener.local_address))
+                socket.recv_from(&mut self.recv_buf).map(|(len, src)| {
+                    let dst = announced_destination(
+                        src,
+                        listener.configured_public_address(),
+                        listener.local_address,
+                    );
+                    (len, src, dst)
+                })
             };
             match result {
                 Ok((len, src, dst)) => {
@@ -1780,7 +1830,10 @@ impl UdpListenerSession {
                     self.report_table_full(ev, now);
                     Self::record_metric(ev)
                 }
-                Output::CloseFlow(flow) => self.on_close_flow(flow),
+                Output::CloseFlow(flow) => {
+                    let reason = mgr.borrow().last_close_reason();
+                    self.on_close_flow(flow, reason);
+                }
                 // `UdpManager::drop_datagram` announces each drop twice, as
                 // `Output::Metric(MetricEvent::DatagramDropped)` and as this
                 // output. The counters move on the metric event alone
@@ -1792,6 +1845,24 @@ impl UdpListenerSession {
                 Output::Drop(_) => {}
             }
         }
+        self.check_flow_backends();
+    }
+
+    /// A flow is counted on a backend exactly as long as it has an upstream
+    /// socket. Checked once the outputs of the manager are drained, when every
+    /// flow it closed is gone from the maps.
+    fn check_flow_backends(&self) {
+        debug_assert_eq!(
+            self.flow_backends.len(),
+            self.flow_to_upstream.len(),
+            "each flow with an upstream socket is counted on one backend"
+        );
+        debug_assert!(
+            self.flow_backends
+                .keys()
+                .all(|flow| self.flow_to_upstream.contains_key(flow)),
+            "a flow without an upstream socket is counted on no backend"
+        );
     }
 
     /// Say, at most once per [`TABLE_FULL_REPORT_INTERVAL`], that the flow
@@ -1818,6 +1889,11 @@ impl UdpListenerSession {
     }
 
     fn on_open_upstream(&mut self, flow: FlowId, backend: SocketAddr, now: Instant) {
+        // The client source for this flow is the one currently in flight. Kept
+        // before the socket opens, because a flow whose socket does not open
+        // closes too, and the line that says so names both ends.
+        let client = self.in_flight_client.unwrap_or(self.address);
+        self.flow_endpoints.insert(flow, (client, Some(backend)));
         let mut socket = match udp_connect(backend) {
             Ok(socket) => socket,
             Err(e) => {
@@ -1920,9 +1996,6 @@ impl UdpListenerSession {
             "flow_to_upstream must map the flow back to its upstream token"
         );
         self.flow_started.insert(flow, clock::now());
-        // The client source for this flow is the one currently in flight.
-        let client = self.in_flight_client.unwrap_or(self.address);
-        self.flow_endpoints.insert(flow, (client, Some(backend)));
         if let Some(src) = self.in_flight_client {
             self.client_key_to_flow.insert(src, flow);
             // The shadow flow-table only ever holds live flows: the flow we just
@@ -1933,8 +2006,40 @@ impl UdpListenerSession {
                 "client_key_to_flow points at flow {flow} with no live upstream token"
             );
         }
+        self.count_on_backend(flow);
         // This flow's first SendToBackend (if any) follows immediately.
         self.in_flight_flow = Some(flow);
+    }
+
+    /// Count a flow on the backend it was given, now that its upstream socket
+    /// is open, so that the next selections weigh it
+    /// (`crate::load_balancing::RequestUnit::Flow`). `on_close_flow` takes it
+    /// off.
+    fn count_on_backend(&mut self, flow: FlowId) {
+        let backend = {
+            let manager = self.manager.borrow();
+            let backends = self.backends.borrow();
+            manager.flow(flow).and_then(|flow| {
+                backends
+                    .backends
+                    .get(&flow.config.cluster)?
+                    .find_backend_by_identity(flow.backend_id.as_deref()?, &flow.backend_addr?)
+                    .cloned()
+            })
+        };
+        // With `requests = 1` the datagram that opens a flow also ends it: the
+        // manager has forgotten the flow already, and its `CloseFlow` comes
+        // later in this drain. There is nothing to count for the next
+        // selection, nor to take off at the close.
+        let Some(backend) = backend else {
+            return;
+        };
+        backend.borrow_mut().open_flow();
+        let counted_before = self.flow_backends.insert(flow, backend);
+        debug_assert!(
+            counted_before.is_none(),
+            "flow {flow} is counted on a backend already"
+        );
     }
 
     fn on_send_to_backend(&mut self, transmit: crate::protocol::udp::Transmit) {
@@ -1951,13 +2056,13 @@ impl UdpListenerSession {
         let token = flow.and_then(|f| self.flow_to_upstream.get(&f).copied());
         let Some(token) = token else {
             // No resolved flow / upstream socket: this is not a queue-full drop.
-            incr!(names::udp::DROPPED_UNKNOWN_FLOW);
+            count_egress_drops(EgressDrop::SocketGone, 1);
             return;
         };
         let Some(socket) = self.upstream_sockets.get(&token) else {
             // Socket already gone (flow closed mid-drain): unknown-flow, not
             // queue-full.
-            incr!(names::udp::DROPPED_UNKNOWN_FLOW);
+            count_egress_drops(EgressDrop::SocketGone, 1);
             return;
         };
         // If a queue is already backed up for this flow, preserve FIFO order —
@@ -1968,7 +2073,7 @@ impl UdpListenerSession {
         {
             if !q.push(transmit.dst, transmit.payload) {
                 debug!("{} upstream write queue full, dropping", log_context!(self));
-                incr!(names::udp::DROPPED_WQ_FULL);
+                count_egress_drops(EgressDrop::WriteQueueFull, 1);
             }
             return;
         }
@@ -1985,13 +2090,13 @@ impl UdpListenerSession {
                     self.arm_upstream_writable(token);
                 } else {
                     debug!("{} upstream write queue full, dropping", log_context!(self));
-                    incr!(names::udp::DROPPED_WQ_FULL);
+                    count_egress_drops(EgressDrop::WriteQueueFull, 1);
                 }
             }
             Err(e) => {
                 debug!("{} upstream send error: {}", log_context!(self), e);
                 // Hard send error (e.g. ECONNREFUSED), not a queue-full drop.
-                incr!(names::udp::DROPPED_SEND_ERROR);
+                count_egress_drops(EgressDrop::SendError, 1);
             }
         }
     }
@@ -2038,6 +2143,7 @@ impl UdpListenerSession {
         let socket = self.upstream_sockets.get(&token);
         let Some(socket) = socket else {
             // Socket gone (flow closed mid-drain): discard the queue.
+            count_egress_drops(EgressDrop::SocketGone, queue.discard());
             return;
         };
         let emptied = queue.drain(|_dst, payload| match socket.send(payload) {
@@ -2059,13 +2165,16 @@ impl UdpListenerSession {
         if !self.client_write_queue.is_empty() {
             if !self.client_write_queue.push(transmit.dst, transmit.payload) {
                 debug!("{} client write queue full, dropping", log_context!(self));
-                incr!(names::udp::DROPPED_WQ_FULL);
+                count_egress_drops(EgressDrop::WriteQueueFull, 1);
             }
             return;
         }
         let send_result = {
             let listener = self.listener.borrow();
             let Some(socket) = listener.socket.as_ref() else {
+                // The listener handed its socket over and its flows went on
+                // (`UdpProxy::give_back_listeners`): the reply cannot leave.
+                count_egress_drops(EgressDrop::SocketGone, 1);
                 return;
             };
             socket.send_to(&transmit.payload, transmit.dst)
@@ -2079,13 +2188,13 @@ impl UdpListenerSession {
                     self.arm_client_writable();
                 } else {
                     debug!("{} client write queue full, dropping", log_context!(self));
-                    incr!(names::udp::DROPPED_WQ_FULL);
+                    count_egress_drops(EgressDrop::WriteQueueFull, 1);
                 }
             }
             Err(e) => {
                 debug!("{} client send_to error: {}", log_context!(self), e);
                 // Hard send_to error, not a queue-full drop.
-                incr!(names::udp::DROPPED_SEND_ERROR);
+                count_egress_drops(EgressDrop::SendError, 1);
             }
         }
     }
@@ -2133,21 +2242,18 @@ impl UdpListenerSession {
     }
 
     /// Drop the client-return queue because the listener socket it was waiting
-    /// on has left (`UdpProxy::give_back_listeners`), counting each datagram.
+    /// on has left (`UdpProxy::give_back_listeners`) or leaves with the
+    /// listener ([`close_all_flows`](Self::close_all_flows)), counting each
+    /// datagram.
     ///
     /// A queued reply is lost with its socket, as when `send_to` hits a hard
     /// error, and the counter is the one the egress paths already use for a
     /// socket that is gone (`udp.datagrams.dropped.unknown_flow`, see
-    /// `UdpListenerSession::on_send_to_backend`), once per datagram. Only the
-    /// reason counter moves, as for every shell-side egress drop. Nothing here
-    /// touches the registry: the socket has already been taken from the
-    /// listener and its caller deregisters it, so there is no WRITABLE
-    /// interest left to disarm.
+    /// `UdpListenerSession::on_send_to_backend`), once per datagram. Nothing
+    /// here touches the registry: the caller deregisters the socket, so there
+    /// is no WRITABLE interest left to disarm.
     fn discard_client_queue(&mut self) {
-        let discarded = self.client_write_queue.discard();
-        if discarded > 0 {
-            count!(names::udp::DROPPED_UNKNOWN_FLOW, discarded as i64);
-        }
+        count_egress_drops(EgressDrop::SocketGone, self.client_write_queue.discard());
         debug_assert!(
             self.client_write_queue.is_empty(),
             "a discarded client-return queue must be empty"
@@ -2157,25 +2263,19 @@ impl UdpListenerSession {
     /// Drain the client-return write queue on a listener writable event. Re-sends
     /// in FIFO order until `WouldBlock` or empty; on empty, drops WRITABLE.
     fn drain_client_queue(&mut self) {
-        let mut queue = std::mem::replace(&mut self.client_write_queue, WriteQueue::new(0));
-        let emptied = {
-            let listener = self.listener.borrow();
-            let Some(socket) = listener.socket.as_ref() else {
-                // Listener socket gone: discard the queue and restore an empty one.
-                self.client_write_queue = WriteQueue::new(CLIENT_WRITE_QUEUE_CAP);
-                return;
-            };
-            queue.drain(|dst, payload| match socket.send_to(payload, *dst) {
-                Ok(_) => SendOutcome::Sent,
-                Err(ref e) if e.kind() == ErrorKind::WouldBlock => SendOutcome::WouldBlock,
-                Err(_) => SendOutcome::Dropped,
-            })
-        };
-        // Restore the (possibly still-backed-up) queue; preserve its capacity.
-        queue.cap = CLIENT_WRITE_QUEUE_CAP;
-        self.client_write_queue = queue;
-        if emptied {
-            self.disarm_client_writable();
+        let emptied = self.listener.borrow().socket.as_ref().map(|socket| {
+            self.client_write_queue
+                .drain(|dst, payload| match socket.send_to(payload, *dst) {
+                    Ok(_) => SendOutcome::Sent,
+                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => SendOutcome::WouldBlock,
+                    Err(_) => SendOutcome::Dropped,
+                })
+        });
+        match emptied {
+            Some(true) => self.disarm_client_writable(),
+            Some(false) => {}
+            // The listener handed its socket over.
+            None => self.discard_client_queue(),
         }
     }
 
@@ -2225,7 +2325,7 @@ impl UdpListenerSession {
         });
     }
 
-    fn on_close_flow(&mut self, flow: FlowId) {
+    fn on_close_flow(&mut self, flow: FlowId, reason: Option<CloseReason>) {
         if let Some(token) = self.flow_to_upstream.remove(&flow) {
             if let Some(mut socket) = self.upstream_sockets.remove(&token)
                 && let Err(e) = self.registry.deregister(&mut socket)
@@ -2234,8 +2334,12 @@ impl UdpListenerSession {
             }
             // Drop any queued (un-drained) forward datagrams with the socket so
             // the per-flow queue cannot leak; gauge correctness is preserved
-            // because the queue holds bytes, not flow-count state.
-            self.upstream_write_queues.remove(&token);
+            // because the queue holds bytes, not flow-count state. With
+            // `requests` a datagram can be queued by the drain that closes its
+            // flow, so this is a loss that ordinary traffic can meet.
+            if let Some(mut queue) = self.upstream_write_queues.remove(&token) {
+                count_egress_drops(EgressDrop::SocketGone, queue.discard());
+            }
             self.upstream_to_flow.remove(&token);
             self.sessions.borrow_mut().slab.try_remove(token.0);
             // On close, all per-flow maps drop the flow together: neither
@@ -2248,6 +2352,9 @@ impl UdpListenerSession {
                 !self.flow_to_upstream.contains_key(&flow),
                 "on_close_flow left flow_to_upstream entry for closed flow {flow}"
             );
+        }
+        if let Some(backend) = self.flow_backends.remove(&flow) {
+            backend.borrow_mut().close_flow();
         }
         if let Some(started) = self.flow_started.remove(&flow) {
             let duration = clock::now() - started;
@@ -2268,7 +2375,11 @@ impl UdpListenerSession {
             !self.client_key_to_flow.values().any(|&f| f == flow),
             "on_close_flow left client_key_to_flow referencing closed flow {flow}"
         );
-        info!("{} flow closed", log_flow_context!(flow, client, backend));
+        info!(
+            "{} flow closed: {}",
+            log_flow_context!(flow, client, backend),
+            reason.map_or("unknown", CloseReason::as_str)
+        );
     }
 
     fn record_metric(ev: MetricEvent) {
@@ -2340,6 +2451,10 @@ impl UdpListenerSession {
         // `on_close_flow` (frees socket + slab slot + shell maps) per flow.
         self.manager.borrow_mut().close_all(now);
         self.drain_outputs(now);
+        debug_assert!(
+            self.flow_backends.is_empty(),
+            "no backend counts a flow once every flow is closed"
+        );
         // After `close_all`, the manager's flow table is empty and it armed no
         // new timer (an empty table has no deadline, so `reschedule` emits
         // nothing). Cancel any residual shell timer so it can't fire against a
@@ -2349,6 +2464,9 @@ impl UdpListenerSession {
                 let _ = timer.borrow_mut().cancel_timeout(&handle);
             });
         }
+        // Every caller takes the listener out of service with its socket, so
+        // no writable event will drain the replies that wait for it.
+        self.discard_client_queue();
     }
 }
 
@@ -2398,11 +2516,9 @@ impl ProxySession for UdpListenerSession {
         // (`close_all_flows` already ran) the manager has no live flows, so this
         // is a cheap no-op. Also cancels the residual idle timer.
         self.close_all_flows(clock::now());
-        // Any leftover egress queues / shell maps are dropped here (the per-flow
-        // ones were already freed by the manager-driven close above; this only
-        // resets the client-return queue, which is not flow-state).
+        // Any leftover shell maps are dropped here (the manager-driven close
+        // above already freed what each flow held, its egress queue included).
         self.upstream_write_queues.clear();
-        self.client_write_queue = WriteQueue::new(CLIENT_WRITE_QUEUE_CAP);
         self.upstream_to_flow.clear();
         self.flow_to_upstream.clear();
         // Deregister + drop the listener socket. Never shutdown(Both) — UDP has
@@ -3488,6 +3604,465 @@ mod tests {
         );
     }
 
+    /// Route the listener of `proxy` to `cluster` as the control plane does
+    /// (`AddCluster`, `AddUdpFrontend`).
+    fn route_to(proxy: &mut UdpProxy, session: &Rc<RefCell<UdpListenerSession>>, cluster: Cluster) {
+        proxy.apply_cluster(&cluster);
+        proxy
+            .add_udp_front(RequestUdpFrontend {
+                cluster_id: cluster.cluster_id,
+                address: session.borrow().address.into(),
+                ..Default::default()
+            })
+            .expect("could not add the test UDP frontend");
+    }
+
+    /// Bind a loopback backend and add it to `cluster` under `backend_id`.
+    fn add_loopback_backend(
+        session: &Rc<RefCell<UdpListenerSession>>,
+        cluster: &str,
+        backend_id: &str,
+    ) -> std::net::UdpSocket {
+        let backend = loopback_client();
+        let address = backend.local_addr().expect("the backend has an address");
+        session.borrow().backends.borrow_mut().add_backend(
+            cluster,
+            crate::backends::Backend::new(backend_id, address, None, None, None),
+        );
+        backend
+    }
+
+    /// The two addresses, `(source, destination)`, of the PROXY protocol
+    /// header in front of a datagram that `client` sends through the listener.
+    fn announced_through(
+        session: &Rc<RefCell<UdpListenerSession>>,
+        client: &std::net::UdpSocket,
+        backend: &std::net::UdpSocket,
+    ) -> (SocketAddr, SocketAddr) {
+        let (listener_address, listener_token) = {
+            let session = session.borrow();
+            (session.address, session.listener_token)
+        };
+        client
+            .send_to(b"query", listener_address)
+            .expect("the client must reach the listener");
+        session
+            .borrow_mut()
+            .update_readiness(listener_token, Ready::READABLE);
+        let mut buffer = [0u8; 128];
+        let (length, _) = backend
+            .recv_from(&mut buffer)
+            .expect("the backend must receive the datagram the listener forwarded");
+        let (payload, header) =
+            crate::protocol::proxy_protocol::parser::parse_v2_header(&buffer[..length])
+                .expect("the datagram begins with a PROXY protocol v2 header");
+        assert_eq!(payload, b"query", "the payload follows the header");
+        (
+            header.addr.source().expect("an announced source"),
+            header.addr.destination().expect("an announced destination"),
+        )
+    }
+
+    /// The PROXY protocol header of a datagram names the `public_address` of
+    /// the listener as the address the client contacted, the bound address
+    /// while the listener has none, and a patch reaches the next flow.
+    ///
+    /// To SEE THIS RED: in `UdpListenerSession::ingest_client`, pass
+    /// `listener.local_address` to the manager as it is.
+    #[test]
+    fn a_public_address_is_the_destination_announced_to_the_backend() {
+        const CLUSTER: &str = "udp-public-address";
+        let (mut proxy, session) = loopback_listener_session();
+        let listener_address = session.borrow().address;
+        route_to(
+            &mut proxy,
+            &session,
+            Cluster {
+                cluster_id: CLUSTER.to_owned(),
+                udp: Some(sozu_command::proto::command::UdpClusterConfig {
+                    send_proxy_protocol: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let backend = add_loopback_backend(&session, CLUSTER, "backend-1");
+        let mut patch = |public_address: &str| {
+            let public_address: SocketAddr = public_address.parse().unwrap();
+            proxy
+                .update_listener(UpdateUdpListenerConfig {
+                    address: listener_address.into(),
+                    public_address: Some(public_address.into()),
+                    ..Default::default()
+                })
+                .expect("could not patch the test UDP listener");
+            public_address
+        };
+
+        let client = loopback_client();
+        let source = client.local_addr().unwrap();
+        assert_eq!(
+            announced_through(&session, &client, &backend),
+            (source, listener_address),
+            "without a public address the bound one is announced"
+        );
+
+        let public_address = patch("203.0.113.10:53");
+        let client = loopback_client();
+        let source = client.local_addr().unwrap();
+        assert_eq!(
+            announced_through(&session, &client, &backend),
+            (source, public_address)
+        );
+        assert_eq!(
+            session.borrow().listener.borrow().public_address(),
+            public_address
+        );
+
+        // A header has one address family: the other one would cost the
+        // backend the client address.
+        patch("[2001:db8::a]:53");
+        let client = loopback_client();
+        let source = client.local_addr().unwrap();
+        assert_eq!(
+            announced_through(&session, &client, &backend),
+            (source, listener_address)
+        );
+    }
+
+    /// Send one datagram from `client` through the listener, as one readable
+    /// event on the listener socket.
+    fn send_through(session: &Rc<RefCell<UdpListenerSession>>, client: &std::net::UdpSocket) {
+        let (listener_address, listener_token) = {
+            let session = session.borrow();
+            (session.address, session.listener_token)
+        };
+        client
+            .send_to(b"query", listener_address)
+            .expect("the client must reach the listener");
+        session
+            .borrow_mut()
+            .update_readiness(listener_token, Ready::READABLE);
+    }
+
+    /// The flows each backend of `cluster` counts, in the order they were
+    /// added.
+    fn counted_flows(session: &Rc<RefCell<UdpListenerSession>>, cluster: &str) -> Vec<usize> {
+        let session = session.borrow();
+        let backends = session.backends.borrow();
+        backends.backends[cluster]
+            .backends
+            .iter()
+            .map(|backend| backend.borrow().active_flows)
+            .collect()
+    }
+
+    /// A UDP cluster on `LEAST_LOADED` with the UDP settings `udp`.
+    fn least_loaded_cluster(
+        cluster_id: &str,
+        udp: sozu_command::proto::command::UdpClusterConfig,
+    ) -> Cluster {
+        Cluster {
+            cluster_id: cluster_id.to_owned(),
+            load_balancing: LoadBalancingAlgorithms::LeastLoaded as i32,
+            udp: Some(udp),
+            ..Default::default()
+        }
+    }
+
+    /// `LEAST_LOADED` gives each new client the backend with the fewest open
+    /// flows, whatever `load_metric` says: with three backends, three clients
+    /// reach the three of them. A client that sends again keeps its flow and
+    /// is counted once.
+    ///
+    /// To SEE THIS RED: make `BackendMap::backend_from_cluster_id_with_key`
+    /// select in `RequestUnit::Request`, or remove the call to
+    /// `count_on_backend` in `on_open_upstream`. Every client is then given
+    /// `backend-0`.
+    #[test]
+    fn least_loaded_spreads_the_clients_over_every_backend() {
+        const CLUSTER: &str = "udp-least-loaded";
+        for metric in [
+            None,
+            Some(LoadMetric::Connections),
+            Some(LoadMetric::Requests),
+            Some(LoadMetric::ConnectionTime),
+        ] {
+            let (mut proxy, session) = loopback_listener_session();
+            let cluster = Cluster {
+                load_metric: metric.map(|metric| metric as i32),
+                ..least_loaded_cluster(CLUSTER, Default::default())
+            };
+            route_to(&mut proxy, &session, cluster);
+            let backends: Vec<_> = (0..3)
+                .map(|id| add_loopback_backend(&session, CLUSTER, &format!("backend-{id}")))
+                .collect();
+            let clients: Vec<_> = (0..3).map(|_| loopback_client()).collect();
+            for _ in 0..2 {
+                for client in &clients {
+                    send_through(&session, client);
+                }
+            }
+            assert_eq!(counted_flows(&session, CLUSTER), [1, 1, 1], "{metric:?}");
+            for backend in &backends {
+                let mut buffer = [0u8; 16];
+                assert_eq!(
+                    backend.recv(&mut buffer).ok(),
+                    Some(b"query".len()),
+                    "{metric:?}: every backend serves one client"
+                );
+            }
+        }
+    }
+
+    /// Whatever ends a flow, the backend it was given stops counting it.
+    /// Three clients hold a flow each over two backends, then one event of the
+    /// control plane or of the clock ends them all.
+    #[test]
+    fn every_end_of_a_flow_takes_it_off_its_backend() {
+        use sozu_command::proto::command::{HardStop, SoftStop};
+
+        const CLUSTER: &str = "udp-flow-ends";
+        type Ending = fn(&mut UdpProxy, &Rc<RefCell<UdpListenerSession>>);
+        let endings: [(&str, Ending); 6] = [
+            ("the idle timeout", |_, session| {
+                let mut session = session.borrow_mut();
+                let token = session.listener_token;
+                session.timeout_at(token, Instant::now() + Duration::from_secs(3600));
+            }),
+            ("the removal of the listener", |proxy, session| {
+                let key = session.borrow().listener.borrow().key();
+                assert!(proxy.remove_listener(&key));
+            }),
+            ("the deactivation of the listener", |proxy, session| {
+                let key = session.borrow().listener.borrow().key();
+                proxy.give_back_listener(&key).expect("an active listener");
+            }),
+            ("a soft stop", |proxy, _| {
+                proxy.notify(WorkerRequest {
+                    id: "soft-stop".to_owned(),
+                    content: RequestType::SoftStop(SoftStop {}).into(),
+                });
+            }),
+            ("a hard stop", |proxy, _| {
+                proxy.notify(WorkerRequest {
+                    id: "hard-stop".to_owned(),
+                    content: RequestType::HardStop(HardStop {}).into(),
+                });
+            }),
+            ("the close of the listener session", |_, session| {
+                session.borrow_mut().close();
+            }),
+        ];
+        for (ending, end) in endings {
+            let (mut proxy, session) = loopback_listener_session();
+            route_to(
+                &mut proxy,
+                &session,
+                least_loaded_cluster(CLUSTER, Default::default()),
+            );
+            let _backends: Vec<_> = (0..2)
+                .map(|id| add_loopback_backend(&session, CLUSTER, &format!("backend-{id}")))
+                .collect();
+            let clients: Vec<_> = (0..3).map(|_| loopback_client()).collect();
+            for client in &clients {
+                send_through(&session, client);
+            }
+            assert_eq!(counted_flows(&session, CLUSTER), [2, 1], "before {ending}");
+
+            end(&mut proxy, &session);
+
+            assert_eq!(counted_flows(&session, CLUSTER), [0, 0], "after {ending}");
+            assert_eq!(
+                session.borrow().manager.borrow().flow_count(),
+                0,
+                "precondition: {ending} closes every flow"
+            );
+        }
+    }
+
+    /// A flow that reaches its `responses` or its `requests` is taken off its
+    /// backend too. With `requests = 1` the flow is over with the datagram
+    /// that opens it, and the backend never counts it.
+    #[test]
+    fn a_flow_that_reaches_its_responses_or_requests_is_taken_off_its_backend() {
+        use sozu_command::proto::command::UdpClusterConfig;
+
+        const CLUSTER: &str = "udp-flow-budget";
+        let route = |udp| {
+            let (mut proxy, session) = loopback_listener_session();
+            route_to(&mut proxy, &session, least_loaded_cluster(CLUSTER, udp));
+            let backend = add_loopback_backend(&session, CLUSTER, "backend-0");
+            (proxy, session, backend)
+        };
+
+        let (_proxy, session, backend) = route(UdpClusterConfig {
+            responses: Some(1),
+            ..Default::default()
+        });
+        let client = loopback_client();
+        let upstream = query_through(&session, &client, &backend, b"query");
+        assert_eq!(counted_flows(&session, CLUSTER), [1]);
+        reply_through(&session, &backend, upstream, &client, b"reply");
+        assert_eq!(counted_flows(&session, CLUSTER), [0], "responses reached");
+
+        let (_proxy, session, backend) = route(UdpClusterConfig {
+            requests: Some(2),
+            ..Default::default()
+        });
+        let client = loopback_client();
+        query_through(&session, &client, &backend, b"first");
+        assert_eq!(counted_flows(&session, CLUSTER), [1]);
+        query_through(&session, &client, &backend, b"second");
+        assert_eq!(counted_flows(&session, CLUSTER), [0], "requests reached");
+
+        let (_proxy, session, backend) = route(UdpClusterConfig {
+            requests: Some(1),
+            ..Default::default()
+        });
+        query_through(&session, &loopback_client(), &backend, b"only");
+        assert_eq!(
+            counted_flows(&session, CLUSTER),
+            [0],
+            "a flow of one datagram"
+        );
+        assert_eq!(session.borrow().manager.borrow().flow_count(), 0);
+    }
+
+    /// In a full table a new flow takes the slot and the id of another one:
+    /// the backend of the displaced flow counts one flow less, and that of the
+    /// new flow one more.
+    #[test]
+    fn a_displaced_flow_is_taken_off_its_backend() {
+        const CLUSTER: &str = "udp-flow-displaced";
+        let (mut proxy, session) = loopback_listener_session();
+        route_to(
+            &mut proxy,
+            &session,
+            least_loaded_cluster(CLUSTER, Default::default()),
+        );
+        session.borrow().manager.borrow_mut().handle_input(
+            ManagerInput::Config(ConfigEvent::SetMaxFlows(2)),
+            Instant::now(),
+        );
+        let _first = add_loopback_backend(&session, CLUSTER, "backend-0");
+        for expected in [[1].as_slice(), &[2], &[2], &[2]] {
+            send_through(&session, &loopback_client());
+            assert_eq!(counted_flows(&session, CLUSTER), expected);
+        }
+        // The backend is selected before the flow that leaves is chosen, so
+        // the newcomer goes to the empty one.
+        let _second = add_loopback_backend(&session, CLUSTER, "backend-1");
+        send_through(&session, &loopback_client());
+        assert_eq!(counted_flows(&session, CLUSTER), [1, 1]);
+    }
+
+    /// A flow whose upstream socket cannot be opened is over before any
+    /// backend counts it. The kernel refuses to connect a datagram socket to
+    /// the broadcast address without `SO_BROADCAST`.
+    #[test]
+    fn a_flow_without_an_upstream_socket_is_counted_on_no_backend() {
+        const CLUSTER: &str = "udp-flow-refused";
+        let (mut proxy, session) = loopback_listener_session();
+        route_to(
+            &mut proxy,
+            &session,
+            least_loaded_cluster(CLUSTER, Default::default()),
+        );
+        let unreachable = SocketAddr::from(([255, 255, 255, 255], 9));
+        assert!(
+            udp_connect(unreachable).is_err(),
+            "precondition: the upstream socket cannot be opened"
+        );
+        session.borrow().backends.borrow_mut().add_backend(
+            CLUSTER,
+            Backend::new("backend-0", unreachable, None, None, None),
+        );
+        send_through(&session, &loopback_client());
+        assert_eq!(counted_flows(&session, CLUSTER), [0]);
+        assert_eq!(session.borrow().manager.borrow().flow_count(), 0);
+    }
+
+    /// A removed backend keeps its open flows until they end. Added again
+    /// under the same id and address, it starts at zero and is not charged for
+    /// the end of the flows of the removed one, and
+    /// `RemovedBackendHasNoConnections` is sent when the last of those ends.
+    ///
+    /// Before the flows were counted nothing held the removed backend, so the
+    /// event was sent at once: an operator who waits for it to stop the server
+    /// cut the clients that were still using it.
+    ///
+    /// To SEE THIS RED: store no backend in `flow_backends` and look it up by
+    /// id in `on_close_flow`.
+    #[test]
+    fn a_removed_backend_is_announced_free_when_its_last_flow_ends() {
+        use sozu_command::proto::command::{EventKind, response_content::ContentType};
+
+        const CLUSTER: &str = "udp-backend-removed";
+        let announced = || {
+            crate::server::QUEUE.with(|queue| {
+                queue
+                    .borrow()
+                    .iter()
+                    .filter_map(|response| response.content.as_ref()?.content_type.as_ref())
+                    .filter(|content| {
+                        matches!(content, ContentType::Event(event)
+                            if event.kind == EventKind::RemovedBackendHasNoConnections as i32
+                                && event.backend_id.as_deref() == Some("backend-0"))
+                    })
+                    .count()
+            })
+        };
+        let (mut proxy, session) = loopback_listener_session();
+        route_to(
+            &mut proxy,
+            &session,
+            least_loaded_cluster(CLUSTER, Default::default()),
+        );
+        let backend = add_loopback_backend(&session, CLUSTER, "backend-0");
+        let address = backend.local_addr().unwrap();
+        let old: Vec<_> = (0..2)
+            .map(|_| {
+                send_through(&session, &loopback_client());
+                session.borrow().in_flight_flow.expect("a new flow")
+            })
+            .collect();
+        assert_eq!(counted_flows(&session, CLUSTER), [2]);
+
+        {
+            let session = session.borrow();
+            let mut backends = session.backends.borrow_mut();
+            assert!(backends.remove_backend(CLUSTER, "backend-0", &address));
+            backends.add_backend(
+                CLUSTER,
+                Backend::new("backend-0", address, None, None, None),
+            );
+        }
+        assert_eq!(counted_flows(&session, CLUSTER), [0]);
+        send_through(&session, &loopback_client());
+        assert_eq!(counted_flows(&session, CLUSTER), [1]);
+
+        let end = |flow| {
+            let mut session = session.borrow_mut();
+            let now = Instant::now();
+            session
+                .manager
+                .borrow_mut()
+                .abort_flow(flow, now, CloseReason::Idle);
+            session.drain_outputs(now);
+        };
+        end(old[0]);
+        assert_eq!(counted_flows(&session, CLUSTER), [1]);
+        assert_eq!(
+            announced(),
+            0,
+            "one flow is still open on the removed backend"
+        );
+        end(old[1]);
+        assert_eq!(counted_flows(&session, CLUSTER), [1]);
+        assert_eq!(announced(), 1, "the last flow has ended");
+    }
+
     /// With the table at its cap, a new client is served in the slot of a
     /// flow that never became a conversation, through real sockets: the
     /// newcomer's datagram reaches the backend, the reply comes back to the
@@ -3663,6 +4238,73 @@ mod tests {
                 "a conversation must keep its flow when a newcomer is refused"
             );
         }
+    }
+
+    /// The line that says a flow closed says why. Before, a flow that had its
+    /// reply, one that timed out and one closed by a stop read the same.
+    ///
+    /// To SEE THIS RED: write the line without the reason.
+    #[test]
+    fn the_log_says_why_a_flow_closed() {
+        let logs = crate::capture_test_logs(|| {
+            let (_proxy, session) = loopback_listener_session();
+            let backend = loopback_backend(&session, "udp-close-reason", 4);
+            query_through(&session, &loopback_client(), &backend, b"query");
+            let token = session.borrow().listener_token;
+            session
+                .borrow_mut()
+                .timeout_at(token, Instant::now() + Duration::from_secs(3600));
+            query_through(&session, &loopback_client(), &backend, b"query");
+            session.borrow_mut().close();
+        });
+        let reasons: Vec<&str> = logs
+            .lines()
+            .filter_map(|line| line.split_once("flow closed: "))
+            .map(|(_, reason)| reason.trim_end())
+            .collect();
+        assert_eq!(reasons, ["idle", "drain"], "{logs}");
+    }
+
+    /// The line of a flow whose socket to the backend could not be opened
+    /// names the client and the backend, which nothing else in the log tells
+    /// together. The broadcast address is one that a UDP socket may not
+    /// connect to unless it asked for it.
+    ///
+    /// To SEE THIS RED: fill `flow_endpoints` at the end of
+    /// `on_open_upstream`. The line then gives the address of the listener as
+    /// the client, and no backend.
+    #[test]
+    fn the_log_names_both_ends_of_a_flow_that_never_opened() {
+        let client = loopback_client();
+        let source = client.local_addr().expect("the client has an address");
+        let logs = crate::capture_test_logs(move || {
+            const CLUSTER: &str = "udp-never-opened";
+            let (mut proxy, session) = loopback_listener_session();
+            route_to(
+                &mut proxy,
+                &session,
+                least_loaded_cluster(CLUSTER, Default::default()),
+            );
+            session.borrow().backends.borrow_mut().add_backend(
+                CLUSTER,
+                crate::backends::Backend::new(
+                    "broadcast",
+                    SocketAddr::from(([255, 255, 255, 255], 9)),
+                    None,
+                    None,
+                    None,
+                ),
+            );
+            send_through(&session, &client);
+        });
+        let line = logs
+            .lines()
+            .find(|line| line.contains("flow closed: "))
+            .unwrap_or_else(|| panic!("the flow must close: {logs}"));
+        assert!(
+            line.contains(&format!("client={source}, backend=Some(255.255.255.255:9)")),
+            "{line}"
+        );
     }
 
     /// However many new flows a full table displaces, the listener says so in
@@ -3883,11 +4525,155 @@ mod tests {
         );
     }
 
+    /// Hold back `datagrams` in the client-return queue, as a listener
+    /// `send_to` that answered `WouldBlock` leaves them.
+    fn hold_back_replies(session: &Rc<RefCell<UdpListenerSession>>, datagrams: usize) {
+        let client = SocketAddr::from(([127, 0, 0, 1], 41000));
+        for _ in 0..datagrams {
+            assert!(
+                session
+                    .borrow_mut()
+                    .client_write_queue
+                    .push(client, b"queued".to_vec()),
+                "precondition: the queue accepts the datagram"
+            );
+        }
+    }
+
+    /// A listener that hands its socket over keeps its flows, and their
+    /// backends go on answering. Each reply that arrives before the listener
+    /// is activated again is counted as lost, and so are those that a writable
+    /// event finds in the queue once the socket is gone.
+    ///
+    /// To SEE THIS RED: remove `count_egress_drops` from the branch of
+    /// `on_send_to_client` without a listener socket, then the call to
+    /// `discard_client_queue` in `drain_client_queue`.
+    #[test]
+    fn a_reply_is_counted_when_the_listener_socket_is_gone() {
+        let (mut proxy, session) = loopback_listener_session();
+        assert_eq!(
+            proxy.give_back_listeners().len(),
+            1,
+            "precondition: the listener hands its socket over"
+        );
+        let before = proxy_count(names::udp::DROPPED_UNKNOWN_FLOW);
+        let dropped = || proxy_count(names::udp::DROPPED_UNKNOWN_FLOW) - before;
+
+        session
+            .borrow_mut()
+            .on_send_to_client(crate::protocol::udp::Transmit {
+                dst: SocketAddr::from(([127, 0, 0, 1], 41000)),
+                segment_size: None,
+                payload: b"reply".to_vec(),
+            });
+        assert_eq!(dropped(), 1, "the reply has no socket to leave by");
+
+        hold_back_replies(&session, 3);
+        session.borrow_mut().drain_client_queue();
+        assert_eq!(dropped(), 4, "the replies held back are lost with it");
+        assert!(session.borrow().client_write_queue.is_empty());
+    }
+
+    /// The replies that wait for the listener to become writable are lost when
+    /// the listener stops, whatever stops it, and each one is counted.
+    ///
+    /// To SEE THIS RED: remove the call to `discard_client_queue` in
+    /// `close_all_flows`.
+    #[test]
+    fn the_replies_held_back_are_counted_when_the_listener_stops() {
+        use sozu_command::proto::command::{HardStop, SoftStop};
+
+        type Stop = fn(&mut UdpProxy, &Rc<RefCell<UdpListenerSession>>);
+        let stops: [(&str, Stop); 5] = [
+            ("removed", |proxy, session| {
+                let key = session.borrow().listener.borrow().key();
+                assert!(proxy.remove_listener(&key));
+            }),
+            ("deactivated", |proxy, session| {
+                let key = session.borrow().listener.borrow().key();
+                proxy.give_back_listener(&key).expect("an active listener");
+            }),
+            ("stopped softly", |proxy, _| {
+                proxy.notify(WorkerRequest {
+                    id: "soft-stop".to_owned(),
+                    content: RequestType::SoftStop(SoftStop {}).into(),
+                });
+            }),
+            ("stopped at once", |proxy, _| {
+                proxy.notify(WorkerRequest {
+                    id: "hard-stop".to_owned(),
+                    content: RequestType::HardStop(HardStop {}).into(),
+                });
+            }),
+            ("closed", |_, session| session.borrow_mut().close()),
+        ];
+        for (how, stop) in stops {
+            let (mut proxy, session) = loopback_listener_session();
+            hold_back_replies(&session, 3);
+            let before = proxy_count(names::udp::DROPPED_UNKNOWN_FLOW);
+            stop(&mut proxy, &session);
+            assert_eq!(
+                proxy_count(names::udp::DROPPED_UNKNOWN_FLOW) - before,
+                3,
+                "a listener {how}"
+            );
+            assert!(session.borrow().client_write_queue.is_empty());
+        }
+    }
+
+    /// The datagrams that wait for the upstream socket of a flow to become
+    /// writable are lost with the flow, and each one is counted. So are those
+    /// that a writable event finds without a socket.
+    ///
+    /// To SEE THIS RED: in `on_close_flow`, drop the queue without counting
+    /// it, then do the same in `drain_upstream_queue`.
+    #[test]
+    fn the_datagrams_held_back_are_counted_when_the_flow_closes() {
+        let (_proxy, session) = loopback_listener_session();
+        let backend = loopback_backend(&session, "udp-held-back", 4);
+        let backend_address = backend.local_addr().unwrap();
+        let hold_back = |token| {
+            let mut queue = WriteQueue::new(UPSTREAM_WRITE_QUEUE_CAP);
+            for _ in 0..2 {
+                assert!(queue.push(backend_address, b"queued".to_vec()));
+            }
+            session
+                .borrow_mut()
+                .upstream_write_queues
+                .insert(token, queue);
+        };
+        let before = proxy_count(names::udp::DROPPED_UNKNOWN_FLOW);
+        let dropped = || proxy_count(names::udp::DROPPED_UNKNOWN_FLOW) - before;
+
+        query_through(&session, &loopback_client(), &backend, b"query");
+        let (flow, token) = session
+            .borrow()
+            .flow_to_upstream
+            .iter()
+            .map(|(flow, token)| (*flow, *token))
+            .next()
+            .expect("one flow is open");
+        hold_back(token);
+        let now = Instant::now();
+        session
+            .borrow()
+            .manager
+            .borrow_mut()
+            .abort_flow(flow, now, CloseReason::Idle);
+        session.borrow_mut().drain_outputs(now);
+        assert_eq!(dropped(), 2, "the flow took two datagrams with it");
+
+        // The token of the closed flow has no socket any more.
+        hold_back(token);
+        session.borrow_mut().drain_upstream_queue(token);
+        assert_eq!(dropped(), 4, "there is no socket left to send them on");
+        assert!(session.borrow().upstream_write_queues.is_empty());
+    }
+
     /// The datagrams a hand-off discards from the client-return queue are
     /// counted, one per datagram, as `udp.datagrams.dropped.unknown_flow` (the
-    /// egress counter for a socket that is gone), and the queue is empty
-    /// afterwards. The aggregate `udp.datagrams.dropped` is core-side only and
-    /// does not move.
+    /// egress counter for a socket that is gone) and in the total,
+    /// `udp.datagrams.dropped`, and the queue is empty afterwards.
     #[test]
     fn a_handoff_counts_the_client_return_datagrams_it_discards() {
         let (mut proxy, session) = loopback_listener_session();
@@ -3922,9 +4708,85 @@ mod tests {
         );
         assert_eq!(
             proxy_count(names::udp::DATAGRAMS_DROPPED) - total_before,
-            0,
-            "a shell-side egress drop does not move the core-side aggregate"
+            3,
+            "each discarded datagram must be counted once in the total"
         );
+    }
+
+    /// `udp.datagrams.dropped` is the sum of its seven reasons: a datagram lost
+    /// on its way out moves it as much as one that the core refuses.
+    ///
+    /// To SEE THIS RED: stop counting `DATAGRAMS_DROPPED` in
+    /// `count_egress_drops`.
+    #[test]
+    fn the_total_of_dropped_datagrams_is_the_sum_of_its_reasons() {
+        const REASONS: [&str; 7] = [
+            names::udp::DROPPED_INVALID,
+            names::udp::DROPPED_TRUNCATED,
+            names::udp::DROPPED_NO_BACKEND,
+            names::udp::DROPPED_SHED,
+            names::udp::DROPPED_UNKNOWN_FLOW,
+            names::udp::DROPPED_WQ_FULL,
+            names::udp::DROPPED_SEND_ERROR,
+        ];
+        let counts = || REASONS.map(proxy_count);
+        let total = || proxy_count(names::udp::DATAGRAMS_DROPPED);
+        let started = (counts(), total());
+        // Run `lose`, which loses `datagrams` for `reason` and no other one.
+        let check = |reason: &str, datagrams: i64, lose: &mut dyn FnMut()| {
+            let before = (counts(), total());
+            lose();
+            for ((name, before), now) in REASONS.iter().zip(before.0).zip(counts()) {
+                let expected = if *name == reason { datagrams } else { 0 };
+                assert_eq!(now - before, expected, "{name} when {reason} is met");
+            }
+            assert_eq!(total() - before.1, datagrams, "the total for {reason}");
+        };
+
+        for (reason, name) in [
+            (DropReason::Invalid, names::udp::DROPPED_INVALID),
+            (DropReason::Truncated, names::udp::DROPPED_TRUNCATED),
+            (DropReason::NoBackend, names::udp::DROPPED_NO_BACKEND),
+            (DropReason::Shed, names::udp::DROPPED_SHED),
+            (DropReason::UnknownFlow, names::udp::DROPPED_UNKNOWN_FLOW),
+        ] {
+            check(name, 1, &mut || UdpListenerSession::record_drop(reason));
+        }
+
+        let reply = || crate::protocol::udp::Transmit {
+            dst: SocketAddr::from(([127, 0, 0, 1], 41000)),
+            segment_size: None,
+            payload: b"reply".to_vec(),
+        };
+        let (mut proxy, session) = loopback_listener_session();
+        hold_back_replies(&session, CLIENT_WRITE_QUEUE_CAP);
+        check(names::udp::DROPPED_WQ_FULL, 1, &mut || {
+            session.borrow_mut().on_send_to_client(reply())
+        });
+        check(names::udp::DROPPED_SEND_ERROR, 2, &mut || {
+            let mut queue = WriteQueue::new(2);
+            for _ in 0..2 {
+                assert!(queue.push(reply().dst, reply().payload));
+            }
+            assert!(queue.drain(|_, _| SendOutcome::Dropped));
+        });
+        check(
+            names::udp::DROPPED_UNKNOWN_FLOW,
+            CLIENT_WRITE_QUEUE_CAP as i64,
+            &mut || {
+                assert_eq!(proxy.give_back_listeners().len(), 1);
+            },
+        );
+        check(names::udp::DROPPED_UNKNOWN_FLOW, 1, &mut || {
+            session.borrow_mut().on_send_to_client(reply())
+        });
+
+        let lost: i64 = counts()
+            .iter()
+            .zip(started.0)
+            .map(|(now, before)| now - before)
+            .sum();
+        assert_eq!(total() - started.1, lost);
     }
 }
 

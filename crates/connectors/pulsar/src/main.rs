@@ -11,7 +11,7 @@
 use std::path::PathBuf;
 
 use clap::{ArgAction, Parser};
-use sozu_pulsar_connector::Error;
+use sozu_pulsar_connector::{Error, svc::logging::Output};
 
 // -----------------------------------------------------------------------------
 // Args
@@ -45,5 +45,5 @@ impl paw::ParseArgs for Args {
 /// `crates/bin/` also calls from a context that must stay free of `async fn`.
 #[paw::main]
 pub fn main(args: Args) -> Result<(), Error> {
-    sozu_pulsar_connector::run(args.config, args.verbosity as usize)
+    sozu_pulsar_connector::run(args.config, Output::Stdout(args.verbosity.into()))
 }

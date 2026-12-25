@@ -7,7 +7,7 @@
 //! mutating verb. Long-form lifecycle: `crates/bin/src/command/LIFECYCLE.md`.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     env,
     fs::{File, Permissions},
     io::{Error as IoError, ErrorKind, Read},
@@ -30,10 +30,10 @@ use sozu_command_lib::{
     logging,
     parser::parse_several_requests,
     proto::command::{
-        AddCertificate, AggregatedMetrics, AvailableMetrics, CertificateAndKey,
-        CertificatesWithFingerprints, CloseSessions, ClusterHashes, ClusterInformations,
-        CustomHttpAnswers, Event, EventKind, FilteredMetrics, FrontendFilters, HardStop,
-        MetricDetail, MetricDetailStatus, MetricsConfiguration, QueryCertificatesFilters,
+        AddCertificate, AggregatedMetrics, AvailableMetrics, CertificateAndKey, CertificateSummary,
+        CertificatesByAddress, CertificatesWithFingerprints, CloseSessions, ClusterHashes,
+        ClusterInformations, CustomHttpAnswers, Event, EventKind, FilteredMetrics, FrontendFilters,
+        HardStop, MetricDetail, MetricDetailStatus, MetricsConfiguration, QueryCertificatesFilters,
         QueryHealthChecks, QueryMetricsOptions, Request, ResponseContent, ResponseStatus, RunState,
         SetMetricDetail, SoftStop, Status, UpdateHttpListenerConfig, UpdateHttpsListenerConfig,
         UpdateTcpListenerConfig, UpdateUdpListenerConfig, WorkerInfo, WorkerInfos, WorkerRequest,
@@ -288,6 +288,10 @@ pub(crate) struct WorkerTaskSnapshot {
     /// `Server::rollbacks` for itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) rollback_ticket: Option<RollbackTicket>,
+    /// Absent from the snapshot of a main process that did not save its state
+    /// after a change: the order then counts as one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) runtime_only: bool,
 }
 
 #[cfg(test)]
@@ -355,6 +359,7 @@ impl RequestTaskSnapshot {
                     rollback,
                     author,
                     rollback_ticket,
+                    runtime_only,
                 } = *snapshot;
                 Box::new(WorkerTask {
                     client_token: Token(client_token),
@@ -367,6 +372,7 @@ impl RequestTaskSnapshot {
                     clear_master_metrics_on_finish,
                     rollback,
                     rollback_ticket,
+                    runtime_only,
                 })
             }
             Self::SetMetricDetail {
@@ -1036,11 +1042,71 @@ pub fn query_certificates_from_main(
         Some(domain) => certificates_serving_domain(&server.state, &domain),
         None => server.state.get_certificates(filters),
     };
+    let by_address = certificates_by_address(&server.state, &certs);
 
     client.finish_ok_with_content(
-        ContentType::CertificatesWithFingerprints(CertificatesWithFingerprints { certs }).into(),
+        ContentType::CertificatesWithFingerprints(CertificatesWithFingerprints {
+            certs,
+            by_address,
+        })
+        .into(),
         "Successfully queried certificates from the state of main process",
     );
+}
+
+/// The names of the certificates of `certs`, by address of the HTTPS listeners
+/// that hold them. `certs` has one entry per certificate, and says neither
+/// where it is loaded nor that two listeners share it.
+fn certificates_by_address(
+    state: &ConfigState,
+    certs: &BTreeMap<String, CertificateAndKey>,
+) -> Vec<CertificatesByAddress> {
+    let mut listeners: Vec<_> = state.certificates.iter().collect();
+    listeners.sort_by_key(|(address, _)| **address);
+
+    let by_address: Vec<CertificatesByAddress> = listeners
+        .into_iter()
+        .filter_map(|(address, certificates)| {
+            let mut certificate_summaries = Vec::new();
+            for (fingerprint, certificate) in certificates {
+                let fingerprint = fingerprint.to_string();
+                if !certs.contains_key(&fingerprint) {
+                    continue;
+                }
+                if certificate.names.is_empty() {
+                    certificate_summaries.push(CertificateSummary {
+                        domain: "<unknown>".to_owned(),
+                        fingerprint,
+                    });
+                    continue;
+                }
+                for name in &certificate.names {
+                    certificate_summaries.push(CertificateSummary {
+                        domain: name.to_owned(),
+                        fingerprint: fingerprint.to_owned(),
+                    });
+                }
+            }
+            certificate_summaries.sort_by(|left, right| {
+                (&left.domain, &left.fingerprint).cmp(&(&right.domain, &right.fingerprint))
+            });
+            (!certificate_summaries.is_empty()).then(|| CertificatesByAddress {
+                address: (*address).into(),
+                certificate_summaries,
+            })
+        })
+        .collect();
+    debug_assert_eq!(
+        by_address
+            .iter()
+            .flat_map(|listener| &listener.certificate_summaries)
+            .map(|summary| summary.fingerprint.as_str())
+            .collect::<BTreeSet<_>>()
+            .len(),
+        certs.len(),
+        "every certificate of the answer is on one listener at least"
+    );
+    by_address
 }
 
 /// Which certificate would Sōzu present for `domain`, on each HTTPS listener
@@ -1351,7 +1417,7 @@ const STATE_FILE_MODE: u32 = 0o600;
 
 /// Why `write_state_file` produced no file.
 #[derive(thiserror::Error, Debug)]
-enum SaveStateError {
+pub(crate) enum SaveStateError {
     #[error(
         "Refusing to save the state to {0}: it exists and is not a regular file (a symbolic link is not followed)"
     )]
@@ -1378,7 +1444,7 @@ enum SaveStateError {
 /// destination that exists must be a regular file: a symbolic link is not
 /// followed, and a device, a FIFO or a directory is refused instead of being
 /// replaced.
-fn write_state_file(state: &ConfigState, path: &Path) -> Result<usize, SaveStateError> {
+pub(crate) fn write_state_file(state: &ConfigState, path: &Path) -> Result<usize, SaveStateError> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if !metadata.file_type().is_file() => {
             return Err(SaveStateError::NotARegularFile(path.to_owned()));
@@ -2288,7 +2354,14 @@ fn without_header_files(config: &Config, cold: bool) -> Config {
     stripped
 }
 
-/// Reload the static configuration, from `path` or from the one in use.
+/// Reload the static configuration from the file at `path`.
+///
+/// The empty path is the file of the configuration in use, which is read again:
+/// a client reloads to have its changes to that file applied, or a certificate
+/// revocation list that the file names. `None` is the cold start, which applies
+/// the configuration in memory: it was read from that file a moment ago.
+///
+/// A file that does not load leaves everything as it is.
 ///
 /// Returns whether a task now owns the answer: the client, and the systemd
 /// `READY=1` of a client-driven reload, are then answered when it finishes.
@@ -2301,8 +2374,13 @@ pub fn load_static_config(
     let started_at = server.now();
     let new_config;
 
-    let config = match path {
-        Some(path) if !path.is_empty() => {
+    let is_plain_reload = path == Some("");
+    let path = path.map(|path| match path {
+        "" => server.config.config_path.to_owned(),
+        path => path.to_owned(),
+    });
+    let config = match path.as_deref() {
+        Some(path) => {
             info!("loading static configuration at path {}", path);
             match Config::load_from_path(path) {
                 Ok(loaded) => {
@@ -2310,9 +2388,9 @@ pub fn load_static_config(
                     &new_config
                 }
                 Err(config_err) => {
-                    // The path comes from `sozu reload --file <path>`, i.e. from
-                    // the client. Panicking on it took the MAIN process down and
-                    // orphaned every worker over an unreadable or malformed file.
+                    // A client chose the moment, and with `sozu reload --file
+                    // <path>` the file. Panicking on it took the MAIN process down
+                    // and orphaned every worker over an unreadable or malformed file.
                     // Report it the way the `generate_config_messages` failure
                     // below already does: audit the attempt when a client made
                     // it, then fail that client and leave the fleet untouched.
@@ -2330,8 +2408,9 @@ pub fn load_static_config(
                 }
             }
         }
-        _ => {
-            info!("reloading static configuration");
+        None => {
+            debug_assert!(client.is_none(), "a client reloads a file");
+            info!("applying the static configuration read at start");
             &server.config
         }
     };
@@ -2394,7 +2473,7 @@ pub fn load_static_config(
             reload = Some(Box::new(super::protected::ReloadProtected::new(
                 token,
                 orders,
-                config.clone(),
+                (!is_plain_reload).then(|| config.clone()),
             )));
         }
         (Some(orders), None) => server.protected.hold_cold_orders(orders),
@@ -2603,6 +2682,7 @@ impl GatheringTask for LoadStaticConfigTask {
         // whole fleet rejected stayed in the main-process state and was
         // re-persisted by the next `SaveState`.
         let reverted = revert_unacknowledged(server, &self.gatherer, timed_out);
+        server.mark_state_changed(self.client_token.is_some());
         // Snapshot the failure tally before the loop consumes `responses`; the
         // failure-message list built below must contain exactly one entry per
         // counted error. Read only inside the post-loop assert (ungated, E0425).
@@ -3578,6 +3658,7 @@ fn audit_emit(
         // arm transitions only. See `command.proto`'s `Event` and
         // `MetricDetailTransition` comments.
         metric_detail: None,
+        worker_id: None,
     });
 }
 
@@ -3745,9 +3826,11 @@ pub fn audit_worker_metric_detail_transition(
     }
 }
 
-/// Build a single-line JSON record mirroring the audit line. Schema is
-/// stable: every key always present, missing values rendered as JSON
-/// `null`. Used by the dedicated JSON sink (`audit_logs_json_target`).
+/// Build a single-line JSON record mirroring the audit line. Every top-level
+/// key is always present, `null` when it has no value; a key of `extras` is
+/// present only when it has one. Used by the dedicated JSON sink
+/// (`audit_logs_json_target`). [`audit_worker_metric_detail_transition`] writes
+/// a record of another shape there.
 ///
 /// Schema sketch:
 /// ```json
@@ -3765,6 +3848,8 @@ pub fn audit_worker_metric_detail_transition(
 ///   "result": "ok|err",
 ///   "cluster_id": "..." or null,
 ///   "backend_id": "..." or null,
+///   "sozu_version": "...",
+///   "build_git_sha": "...",
 ///   "extras": {...}
 /// }
 /// ```
@@ -3976,6 +4061,9 @@ struct WorkerTask {
     /// order without an inverse, and for a task restored by a main process
     /// upgrade, whose revert then runs on its own.
     rollback_ticket: Option<RollbackTicket>,
+    /// The order changes nothing that a saved state holds
+    /// (`RequestType::is_runtime_only`, `crates/command/src/request.rs`).
+    runtime_only: bool,
 }
 
 /// Carry the per-verb metadata needed to emit a completion-time audit
@@ -4092,13 +4180,13 @@ fn validate_listener_request(request: &RequestType) -> Result<(), String> {
 /// `ConfigState` has no route-grammar check: `add_http_frontend` only converts
 /// the request (the sole failure being an out-of-range `position`), so a
 /// frontend whose hostname every worker's router refuses is still recorded by
-/// the main process. Once recorded it is authoritative — `SaveState` re-
-/// serialises it and every state replay re-injects it, and the replay path has
-/// no rollback at all. Running the worker's OWN insertion path here, against a
-/// disposable empty [`sozu_lib::router::Router`] and BEFORE
-/// `ConfigState::dispatch`, keeps the two in lockstep by construction (same
-/// binary, same code) and stops the poisoned entry at the door. This mirrors
-/// [`validate_listener_request`] (sozu#1301).
+/// the main process. It then goes to every worker, and `SaveState` serialises
+/// it, until the order ends, finds that no worker took it and reverts it.
+/// Running the worker's OWN insertion path here, against a disposable empty
+/// [`sozu_lib::router::Router`] and BEFORE `ConfigState::dispatch`, keeps the
+/// two in lockstep by construction (same binary, same code) and stops the
+/// poisoned entry at the door. This mirrors [`validate_listener_request`]
+/// (sozu#1301).
 ///
 /// The probe costs a `Router::new()` — two empty `Vec`s and a `TrieNode::root()`
 /// — plus exactly the work each worker would have done anyway, bounded by
@@ -4164,7 +4252,7 @@ fn validate_authored_tcp_load_metric(
 /// are the same at both; the H2 knob floors are not (sozu#1418).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RequestOrigin {
-    /// Somebody is stating this value right now — a `sozu ctl` invocation, a
+    /// Somebody is stating this value right now — a `sozu` command, a
     /// raw protobuf request on the command socket, the boot configuration.
     /// An out-of-range knob is a typo, and an error names the key to fix.
     Authored,
@@ -4891,6 +4979,10 @@ pub fn worker_request(
     // the orders were applied, and not in the order their deadlines expire.
     let rollback = undo.as_ref().map(|undo| undo.request.clone());
     let rollback_ticket = server.claim_rollback(&request, undo);
+    let runtime_only = request
+        .request_type
+        .as_ref()
+        .is_some_and(RequestType::is_runtime_only);
     server.scatter(
         request,
         Box::new(WorkerTask {
@@ -4904,6 +4996,7 @@ pub fn worker_request(
             clear_master_metrics_on_finish,
             rollback,
             rollback_ticket,
+            runtime_only,
         }),
         Timeout::Default,
         None,
@@ -4940,6 +5033,7 @@ impl GatheringTask for WorkerTask {
                 rollback: self.rollback.clone(),
                 author: self.author.clone(),
                 rollback_ticket: self.rollback_ticket,
+                runtime_only: self.runtime_only,
             })),
         )))
     }
@@ -5063,6 +5157,9 @@ impl GatheringTask for WorkerTask {
             }
         }
         undo_on_carriers(server, undone);
+        if !self.runtime_only {
+            server.mark_state_changed(true);
+        }
 
         if errors > 0 || timed_out {
             client.finish_failure(failure_of(messages, &self.gatherer, timed_out));
@@ -5159,6 +5256,8 @@ impl GatheringTask for UndoTask {
                 clear_master_metrics_on_finish: false,
                 rollback: None,
                 rollback_ticket: None,
+                // The state holds the revert already.
+                runtime_only: true,
             })),
         )))
     }
@@ -5890,12 +5989,12 @@ fn load_state_from(
                     // sozu#1301: skip an unbuildable listener from the saved
                     // state without reserving its address, so a corrected
                     // reload can add it (mirrors the dispatch-failure skip).
-                    // sozu#1313: skip a frontend the workers' router refuses —
-                    // this replay path has NO rollback, so an entry dispatched
-                    // here stays in the main-process state for good and is re-
-                    // persisted by the next `SaveState`. `warn!`, not `debug!`:
-                    // an entry silently dropped from the state the operator
-                    // saved must be visible at the default log level.
+                    // sozu#1313: skip a frontend the workers' router refuses.
+                    // Dispatched, it would go to every worker, make the load
+                    // end in failure, and only then be reverted
+                    // (`revert_unacknowledged`). `warn!`, not `debug!`: an
+                    // entry silently dropped from the state the operator saved
+                    // must be visible at the default log level.
                     if let Some(request_type) = &request.content.request_type {
                         if let Err(reason) = validate_request(request_type, RequestOrigin::Replayed)
                         {
@@ -5924,7 +6023,7 @@ fn load_state_from(
                             warn!(
                                 "load_state: keeping a listener whose H2 knob is out of range — \
                                  the workers clamp it to the floor: {}. Correct it with \
-                                 `sozu ctl listener http|https update` (or in the configuration \
+                                 `sozu listener http|https update` (or in the configuration \
                                  file) and save the state again.",
                                 reason
                             );
@@ -6009,6 +6108,9 @@ fn load_state_from(
                     },
                 );
             }
+            // The records before the one that cannot be read stay applied, and
+            // `LoadStateTask::on_finish` will not run.
+            server.mark_state_changed(client.is_some());
             client.finish_failure(message);
             server.cancel_task(task_id);
         }
@@ -6155,6 +6257,7 @@ impl GatheringTask for LoadStateTask {
         // frontend/backend gauges reflect the reverted state.
         let reverted = revert_unacknowledged(server, &gatherer, timed_out);
         server.update_counts();
+        server.mark_state_changed(author.is_some());
         // A timeout is a failure, never a success: entries were left
         // unacknowledged, and the reverts above already assume as much.
         let failed = errors > 0 || timed_out;
@@ -8750,7 +8853,7 @@ mod load_state_rollback_tests {
     use sozu_command_lib::config::Config;
     use sozu_command_lib::proto::command::{HttpsListenerConfig, WorkerRequest};
     use std::collections::BTreeMap;
-    use std::{fs::File, io::Write as _};
+    use std::{fs::File, io::Write as _, path::Path};
 
     pub(super) fn create_test_hub() -> (CommandHub, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("Could not create temp dir");
@@ -9481,6 +9584,129 @@ mod load_state_rollback_tests {
             hub.server.state.https_listeners.len(),
             1,
             "the listener is patched in place, not added a second time"
+        );
+    }
+
+    /// A main process that read `file`, in the directory of `hub`, at its start,
+    /// and applied it.
+    fn started_with(file: &Path) -> (CommandHub, tempfile::TempDir) {
+        let (mut hub, dir) = create_test_hub();
+        let path = file.to_str().expect("a UTF-8 temp path");
+        hub.server.config = Config::load_from_path(path).expect("the file loads");
+        load_static_config(&mut hub.server, None, None);
+        (hub, dir)
+    }
+
+    /// `sozu reload` without a file reads the file in use again, as `systemctl
+    /// reload` needs. The start applies what the main process has just read, and
+    /// a file that no longer loads leaves everything as it is.
+    ///
+    /// TO SEE THIS RED: in `load_static_config`, apply `server.config` for the
+    /// empty path. Measured: `left: ["before"]`.
+    #[test]
+    fn a_plain_reload_reads_the_file_in_use_again() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let file = directory.path().join("config.toml");
+        let write = |clusters: &[&str]| {
+            let mut text = "command_socket = \"sozu.sock\"\n".to_owned();
+            for cluster in clusters {
+                text.push_str(&format!(
+                    "[clusters.{cluster}]\nprotocol = \"http\"\nfrontends = []\nbackends = []\n"
+                ));
+            }
+            std::fs::write(&file, text).expect("write the configuration");
+        };
+        let clusters = |hub: &CommandHub| -> Vec<String> {
+            let clusters = hub.server.state.clusters.keys();
+            clusters.map(|id| String::from(id.as_ref())).collect()
+        };
+        write(&["before"]);
+        let (mut hub, _dir) = started_with(&file);
+        assert_eq!(clusters(&hub), ["before"]);
+
+        write(&["after", "before"]);
+        load_static_config(&mut hub.server, None, None);
+        assert_eq!(clusters(&hub), ["before"], "the start reads no file twice");
+
+        let (mut client, _peer) = test_client();
+        load_static_config(&mut hub.server, Some(&mut client), Some(""));
+        assert_eq!(clusters(&hub), ["after", "before"]);
+
+        std::fs::write(&file, "[clusters").expect("break the configuration");
+        let before = hub.server.state.hash_state();
+        let (mut client, _peer) = test_client();
+        load_static_config(&mut hub.server, Some(&mut client), Some(""));
+        let responses = queued_responses(&client);
+        assert!(
+            matches!(responses.as_slice(), [response]
+                if response.status == ResponseStatus::Failure as i32
+                    && response.message.contains(file.to_str().expect("utf-8 path"))),
+            "one failure, which names the file, got {responses:?}"
+        );
+        assert_eq!(hub.server.state.hash_state(), before, "nothing applied");
+    }
+
+    /// The certificate revocation lists are files that the configuration names:
+    /// a plain reload applies a list that changed, although the configuration
+    /// itself did not. After `reload --file` of another configuration, it applies
+    /// the one of the start again.
+    ///
+    /// TO SEE THIS RED: the same change as for
+    /// `a_plain_reload_reads_the_file_in_use_again`. Measured: `the list on the
+    /// disk`.
+    #[test]
+    fn a_plain_reload_applies_a_crl_that_changed() {
+        let assets = concat!(env!("CARGO_MANIFEST_DIR"), "/../lib/assets/mtls");
+        let read = |name: &str| {
+            std::fs::read_to_string(format!("{assets}/{name}")).expect("read a fixture")
+        };
+        let directory = tempfile::tempdir().expect("tempdir");
+        let write_config = |name: &str, crl: &str| {
+            let file = directory.path().join(name);
+            std::fs::write(
+                &file,
+                format!(
+                    "command_socket = \"sozu.sock\"\n[[listeners]]\nprotocol = \"https\"\n\
+                     address = \"127.0.0.1:8443\"\nclient_auth = \"required\"\n\
+                     client_ca_certificates = [\"{assets}/ca-cert.pem\"]\n\
+                     client_ca_crls = [\"{crl}\"]\n"
+                ),
+            )
+            .expect("write the configuration");
+            file
+        };
+        let crl = directory.path().join("crl.pem");
+        let publish = |name: &str| std::fs::write(&crl, read(name)).expect("publish the list");
+        let in_use = |hub: &CommandHub| -> Vec<String> {
+            let listeners = hub.server.state.https_listeners.values();
+            listeners.flat_map(|l| l.client_ca_crls.clone()).collect()
+        };
+        let reload = |hub: &mut CommandHub, path: &str| {
+            let (mut client, _peer) = test_client();
+            load_static_config(&mut hub.server, Some(&mut client), Some(path));
+        };
+
+        publish("crl-current.pem");
+        let file = write_config("config.toml", crl.to_str().expect("utf-8 path"));
+        let (mut hub, _dir) = started_with(&file);
+        assert_eq!(in_use(&hub), [read("crl-current.pem")]);
+
+        publish("crl-revoked.pem");
+        reload(&mut hub, "");
+        assert_eq!(
+            in_use(&hub),
+            [read("crl-revoked.pem")],
+            "the list on the disk"
+        );
+
+        let other = write_config("other.toml", &format!("{assets}/crl-current.pem"));
+        reload(&mut hub, other.to_str().expect("utf-8 path"));
+        assert_eq!(in_use(&hub), [read("crl-current.pem")]);
+        reload(&mut hub, "");
+        assert_eq!(
+            in_use(&hub),
+            [read("crl-revoked.pem")],
+            "the file of the start"
         );
     }
 
@@ -10312,7 +10538,7 @@ mod certificate_domain_filter_tests {
     //! })
     //! ```
     //!
-    //! Five of the seven tests below then fail —
+    //! These tests then fail:
     //! `a_wildcard_certificate_answers_a_query_for_a_covered_host`,
     //! `every_listener_answers_with_its_own_certificate`,
     //! `the_query_and_the_stored_names_are_ascii_folded`,
@@ -10320,22 +10546,31 @@ mod certificate_domain_filter_tests {
     //! answer, which is sozu#1383 as filed, and
     //! `a_name_the_resolver_would_refuse_is_skipped_rather_than_indexed`
     //! answers for a name no handshake can reach, because exact equality does
-    //! not care what the trie can host. The two remaining tests stay green under
-    //! that mutation — they guard the fix from over-reaching, not the bug.
+    //! not care what the trie can host.
+    //! `a_wildcard_certificate_stays_fail_closed_outside_the_hosts_it_serves` and
+    //! `an_exact_name_still_answers_and_an_unrelated_host_still_does_not` stay
+    //! green under that mutation: they guard the fix from over-reaching, not the
+    //! bug.
     //!
     //! The worker-side half of the same question is already correct and is
     //! pinned in `crates/lib/src/https.rs`
     //! (`query_certificate_for_domain_answers_any_spelling_of_the_name`).
 
-    use std::{collections::HashMap, net::SocketAddr};
+    use std::{
+        collections::{BTreeMap, HashMap},
+        net::SocketAddr,
+    };
 
     use sozu_command_lib::{
         certificate::Fingerprint,
-        proto::command::{AddCertificate, CertificateAndKey, SocketAddress, request::RequestType},
+        proto::command::{
+            AddCertificate, CertificateAndKey, QueryCertificatesFilters, SocketAddress,
+            request::RequestType,
+        },
         state::ConfigState,
     };
 
-    use super::{MAX_HOSTNAME_LENGTH, certificates_serving_domain};
+    use super::{MAX_HOSTNAME_LENGTH, certificates_by_address, certificates_serving_domain};
 
     /// One certificate in a fixture: its one-byte fingerprint and its names.
     type TestCertificate<'a> = (u8, &'a [&'a str]);
@@ -10432,6 +10667,56 @@ mod certificate_domain_filter_tests {
             fingerprints_for(&state, "other.st").is_empty(),
             "resolving through the trie must not make an unrelated host match"
         );
+    }
+
+    /// What `sozu top` shows on its CERTS pane: `certs` alone gives one entry
+    /// for a certificate loaded on two listeners, and no address.
+    #[test]
+    fn the_answer_gives_each_name_on_each_listener() {
+        let state = state_with(&[
+            (
+                "127.0.0.1:9443",
+                &[(0xaa, &["www.example.com", "example.com"])],
+            ),
+            (
+                "127.0.0.1:8443",
+                &[
+                    (0xaa, &["www.example.com", "example.com"]),
+                    (0xbb, &["*.example.org"]),
+                    (0xcc, &[]),
+                ],
+            ),
+        ]);
+        let rows = |certs: &BTreeMap<String, CertificateAndKey>| -> Vec<String> {
+            certificates_by_address(&state, certs)
+                .into_iter()
+                .flat_map(|listener| {
+                    let address = SocketAddr::from(listener.address);
+                    listener
+                        .certificate_summaries
+                        .into_iter()
+                        .map(move |row| format!("{address} {} {}", row.domain, row.fingerprint))
+                })
+                .collect()
+        };
+
+        assert_eq!(
+            rows(&state.get_certificates(QueryCertificatesFilters::default())),
+            [
+                "127.0.0.1:8443 *.example.org bb",
+                "127.0.0.1:8443 <unknown> cc",
+                "127.0.0.1:8443 example.com aa",
+                "127.0.0.1:8443 www.example.com aa",
+                "127.0.0.1:9443 example.com aa",
+                "127.0.0.1:9443 www.example.com aa",
+            ]
+        );
+        // The filters of the query hold for this part of the answer too.
+        assert_eq!(
+            rows(&certificates_serving_domain(&state, "sub.example.org")),
+            ["127.0.0.1:8443 *.example.org bb"]
+        );
+        assert!(rows(&certificates_serving_domain(&state, "example.net")).is_empty());
     }
 
     #[test]
@@ -10652,6 +10937,7 @@ mod upgrade_task_snapshot_tests {
                     clear_master_metrics_on_finish: false,
                     rollback: Some(Request::default()),
                     rollback_ticket: None,
+                    runtime_only: false,
                 }),
             ),
             (

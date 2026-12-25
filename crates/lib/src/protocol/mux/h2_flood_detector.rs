@@ -460,7 +460,7 @@ impl H2FloodConfig {
     ///
     /// Every door that STATES a listener configuration now rejects an
     /// out-of-range knob outright — the configuration file and
-    /// `sozu ctl add listener` via `ConfigError::H2ThresholdBelowMinimum`
+    /// `sozu listener <protocol> add` via `ConfigError::H2ThresholdBelowMinimum`
     /// (`crates/command/src/config.rs`), `UpdateHttp(s)Listener` and a raw protobuf
     /// `Add{Http,Https}Listener` via `crates/command/src/state.rs`'s four
     /// `validate_h2_flood_knobs_*` — so the operator is told which key to fix

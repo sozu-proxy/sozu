@@ -66,6 +66,8 @@ Also bump `Version:` in `os-build/linux-rpm/sozu.spec` — its `Source0` resolve
 
 Bump the `[workspace.dependencies]` requirements of the crates of this repository in the root `Cargo.toml` as well — `kawa` among them — since those reqs are what get baked into the published manifests.
 
+Bump the version that the READMEs of the companion crates name: `crates/client/README.md` (the requirements to copy; drop the paragraph on the `git` dependency once the crate is published) and `crates/connectors/{prometheus,pulsar,pki}/README.md` (the Sōzu they target).
+
 The crates published from this repository, in mandatory dependency order, are:
 
 1. `crates/poule/` (`poule`) — MIT, vendored third party. **New since the crates moved in-tree.** `sozu-command-lib` and `sozu-lib` now depend on it by path *and* by `^<version>` req, so the version aligned to this release train must exist on crates.io before step 3 resolves. Publishing `poule` at a sozu version number is a deliberate consequence of that alignment: the crate's own 0.3.x line is abandoned.

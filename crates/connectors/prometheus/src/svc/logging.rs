@@ -19,6 +19,8 @@ pub enum Error {
     GlobalDefaultSubscriber(tracing::subscriber::SetGlobalDefaultError),
     #[error("failed to create a tracing registry")]
     TracingRegistry(tracing_subscriber::util::TryInitError),
+    #[error("the 'dsn' of '[sentry]' is not valid, {0}")]
+    SentryDsn(sentry::types::ParseDsnError),
 }
 
 // -----------------------------------------------------------------------------
@@ -97,7 +99,7 @@ pub fn initialize(verbosity: usize) -> Result<(), Error> {
 ///     )
 /// ).expect("Could not initialize logging together with the sentry hook");
 /// ```
-#[tracing::instrument]
+#[tracing::instrument(skip_all)]
 pub fn initialize_with_sentry(
     verbosity: usize,
     sentry_ctx: SentryContext,
@@ -109,7 +111,7 @@ pub fn initialize_with_sentry(
         .with_thread_ids(true)
         .with_target(true);
 
-    let sentry_guard = LoggingInitGuard::from(sentry_initialize(sentry_ctx.dsn, sentry_ctx.env));
+    let sentry_guard = LoggingInitGuard::from(sentry_initialize(sentry_ctx.dsn, sentry_ctx.env)?);
 
     tracing_subscriber::registry()
         .with(format_layer)
@@ -140,14 +142,105 @@ pub const fn level(verbosity: usize) -> Level {
     }
 }
 
-fn sentry_initialize(dsn: String, environment: String) -> Option<sentry::ClientInitGuard> {
+fn sentry_initialize(
+    dsn: String,
+    environment: String,
+) -> Result<Option<sentry::ClientInitGuard>, Error> {
     if dsn.is_empty() {
-        return None;
+        return Ok(None);
     }
+    // `sentry::init` panics on a text that it cannot parse.
+    let dsn: sentry::types::Dsn = dsn.parse().map_err(Error::SentryDsn)?;
 
     let options = sentry::ClientOptions::new()
         .maybe_release(sentry::release_name!())
         .environment(environment);
 
-    Some(sentry::init((dsn, options)))
+    Ok(Some(sentry::init((dsn, options))))
+}
+
+/// What the code under test logs, spans included.
+#[cfg(test)]
+pub(crate) mod capture {
+    use std::{cell::RefCell, io, sync::Once};
+
+    use tracing::Level;
+    use tracing_subscriber::{filter::Targets, fmt::format::FmtSpan, prelude::*};
+
+    thread_local! {
+        /// Each test has a thread of its own.
+        static LOG: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct Log;
+
+    impl io::Write for Log {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            LOG.with_borrow_mut(|log| log.extend(buffer));
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Keep what this crate logs, in every test from now on.
+    ///
+    /// `tracing` remembers for the whole process whether a line is wanted, so
+    /// that a subscriber of one test would miss the lines that another test,
+    /// which has none, reaches first.
+    pub(crate) fn start() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            tracing_subscriber::registry()
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_ansi(false)
+                        .with_span_events(FmtSpan::NEW)
+                        .with_writer(|| Log),
+                )
+                .with(Targets::new().with_target(env!("CARGO_CRATE_NAME"), Level::TRACE))
+                .init();
+        });
+    }
+
+    /// Everything that the running test logged.
+    pub(crate) fn logged() -> String {
+        LOG.with_borrow(|log| String::from_utf8_lossy(log).into_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The DSN holds the key that lets a program write to the project.
+    #[test]
+    fn the_dsn_is_not_written_in_a_span() {
+        capture::start();
+
+        // Nothing listens on this port, and the subscriber of the test is there
+        // first.
+        let refused = initialize_with_sentry(
+            0,
+            SentryContext::new("http://secret-key@127.0.0.1:1/1", "test"),
+        );
+        assert!(refused.is_err(), "a process has one subscriber");
+
+        let logged = capture::logged();
+        assert!(
+            logged.contains("initialize_with_sentry"),
+            "the span is captured, got {logged}"
+        );
+        assert!(!logged.contains("secret-key"), "got {logged}");
+    }
+
+    /// `example.config.toml` holds this value, and Sentry panics on it.
+    #[test]
+    fn an_invalid_dsn_is_refused_without_a_panic() {
+        let refused = sentry_initialize(String::from("https://..."), String::from("test"));
+
+        assert!(matches!(refused, Err(Error::SentryDsn(_))));
+    }
 }

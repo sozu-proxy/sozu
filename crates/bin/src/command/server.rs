@@ -44,7 +44,7 @@ use sozu_command_lib::{
     tags::ClusterTags,
 };
 
-use sozu_lib::metrics::names;
+use sozu_lib::metrics::{METRICS, names};
 
 use self::workers::ListenerForward;
 #[cfg(test)]
@@ -78,6 +78,7 @@ use crate::{
             PausedWorkerSession, SessionSnapshotError, WorkerResult, WorkerSession,
             display_or_unknown, display_sanitized_kv_or_unknown, wants_to_tick,
         },
+        state_save::StateSave,
         system::{Kernel, System},
         tasks::{
             GatheringTask, Route, TaskContainer, TaskContainerSnapshot, TaskRestoreTiming,
@@ -88,6 +89,12 @@ use crate::{
     util::{UtilError, disable_close_on_exec, enable_close_on_exec, get_executable_path},
     worker::WorkerError,
 };
+
+/// How long the event loop may wait when a metric of the main process is still to
+/// be sent to the statsd collector: a little more than the second that
+/// `Aggregator::send_and_flush` (`crates/lib/src/metrics/mod.rs`) leaves between
+/// two sendings of one metric.
+const METRICS_SEND_INTERVAL: Duration = Duration::from_millis(1010);
 
 /// Token of the read end of the `SIGTERM` self-pipe. `Token(0)` is the
 /// command socket and sessions count up from 1 (`next_session_token`), so the
@@ -486,6 +493,8 @@ impl PausedCommandHub {
         }
         self.server.restored_worker_tokens = self.restored_worker_tokens;
         self.server.update_counts();
+        // The old main process may have held a change that its file did not.
+        self.server.mark_state_changed(true);
         let mut hub = CommandHub {
             server: self.server,
             clients,
@@ -1195,9 +1204,9 @@ impl CommandHub {
 
     /// Drain audit events queued by the [Server] and fan them out to every
     /// subscribed client (same path as worker-emitted backend events). Called
-    /// from the event loop after handling a request, and at the top of every
-    /// iteration right after [`Self::finish_ready_tasks`]: the events a task
-    /// raises when it completes come from no request handler.
+    /// from the event loop after handling a request or the end of a worker, and at
+    /// the top of every iteration right after [`Self::finish_ready_tasks`]: the
+    /// events a task raises when it completes come from no request handler.
     fn flush_pending_audit_events(&mut self) {
         let events: Vec<Event> = self.server.pending_audit_events.drain(..).collect();
         if events.is_empty() {
@@ -1886,6 +1895,7 @@ impl CommandHub {
         debug!("running the command hub: {:?}", self);
         loop {
             if let ControlFlow::Break(upgrading) = self.turn() {
+                METRICS.with(|metrics| metrics.borrow_mut().send_and_flush_last());
                 return upgrading;
             }
         }
@@ -1915,6 +1925,16 @@ impl CommandHub {
         self.collect_unreferenced_restored_stopped_workers();
 
         let mut poll_timeout = self.next_poll_timeout(now);
+        if let Some(wait) = self.server.save_state_when_due(now) {
+            poll_timeout = Some(poll_timeout.map_or(wait, |timeout| timeout.min(wait)));
+        }
+        // No event tells that a metric that changed again within a second of its
+        // last sending is due.
+        if METRICS.with(|metrics| metrics.borrow_mut().send_and_flush()) {
+            poll_timeout = Some(poll_timeout.map_or(METRICS_SEND_INTERVAL, |timeout| {
+                timeout.min(METRICS_SEND_INTERVAL)
+            }));
+        }
         // Process exit does not raise a mio event. Check again soon
         // while a wait status or pidfd readiness is pending.
         if waiting_for_exit {
@@ -1971,6 +1991,7 @@ impl CommandHub {
                 .retain(|_, s| !flush_expired && s.has_unflushed_responses());
             // when all ClientSession are closed, the CommandServer stops
             if self.clients.is_empty() {
+                self.server.save_state_before_exit();
                 return ControlFlow::Break(self.server.upgrading);
             }
             // Nothing wakes the loop for a stuck client: wake it when the
@@ -2479,6 +2500,9 @@ pub struct Server {
     /// How many pauses in a row followed a worker that was not ready when it ended:
     /// each one is longer. Never part of a snapshot either.
     failed_starts: u32,
+    /// The changes that `automatic_state_save` still has to write
+    /// (`crates/bin/src/command/state_save.rs`).
+    pub(super) state_save: StateSave,
 }
 
 /// What a main process still has to see through ([`Server::unsettled`]): the
@@ -2504,6 +2528,8 @@ pub struct Unsettled {
     /// soon as they answer.
     pub deaf_workers: BTreeSet<WorkerId>,
     pub is_stopping: bool,
+    /// The file of `automatic_state_save` does not hold the last changes.
+    pub state_to_save: bool,
 }
 
 impl Server {
@@ -2596,6 +2622,7 @@ impl Server {
             bootstrapping_workers: HashSet::new(),
             spawn_retry_at: None,
             failed_starts: 0,
+            state_save: StateSave::default(),
         })
     }
 
@@ -2647,6 +2674,7 @@ impl Server {
                 .collect(),
             deaf_workers,
             is_stopping: self.pending_stop.is_some(),
+            state_to_save: self.state_save.is_pending(),
         }
     }
 
@@ -2755,8 +2783,8 @@ impl Server {
     }
 
     /// Queue an audit event for fan-out to subscribed clients. Drained by
-    /// `CommandHub::flush_pending_audit_events` after every request handler
-    /// and after every task sweep of the event loop.
+    /// `CommandHub::flush_pending_audit_events` after every request handler,
+    /// after the end of a worker and after every task sweep of the event loop.
     pub fn push_audit_event(&mut self, event: Event) {
         self.pending_audit_events.push_back(event);
     }
@@ -2986,8 +3014,13 @@ impl Server {
         // never an absolute total.
         let in_flight_before = self.task_table.in_flight.len();
 
+        let is_stop = matches!(
+            worker_request.content.request_type,
+            Some(RequestType::SoftStop(_) | RequestType::HardStop(_))
+        );
         for worker in self.workers.values_mut().filter(|w| matches(w)) {
             worker_count += 1;
+            worker.stop_requested |= is_stop;
             worker_request.id = scatter_request_id(worker.id, task_id, request_id);
             debug!("scattering to worker {}: {:?}", worker.id, worker_request);
             match worker.send(&worker_request) {
@@ -8329,6 +8362,56 @@ pub(super) mod tests {
         assert!(alive(&mut child), "the child outlives every fence attempt");
     }
 
+    /// The end of a worker is an event of `sozu events` when nothing asked for it:
+    /// once, however many times its channel is reported closed, and never for a
+    /// worker told to stop, nor while the whole proxy stops.
+    ///
+    /// TO SEE THIS RED: drop the call to `announce_dead_worker` from
+    /// `close_worker_with`, or any one of its three conditions
+    /// (`crates/bin/src/command/server/workers.rs`).
+    #[test]
+    fn only_a_worker_that_was_not_told_to_stop_is_announced_dead() {
+        let mut server = create_test_server();
+        let mut peers = Vec::new();
+        for worker_id in 5..8 {
+            peers.push(register_ready_test_worker(
+                &mut server,
+                worker_id,
+                4096,
+                65536,
+            ));
+        }
+        let task = server.new_task(
+            Box::new(TallyTask {
+                gatherer: DefaultGatherer::default(),
+                seen: Rc::default(),
+            }),
+            Timeout::None,
+        );
+        server.scatter_on(RequestType::SoftStop(SoftStop {}).into(), task, 0, Some(6));
+
+        let close = |server: &mut Server, worker_id: WorkerId| {
+            let token = server
+                .workers
+                .iter()
+                .find_map(|(token, worker)| (worker.id == worker_id).then_some(*token))
+                .expect("a registered worker");
+            server.close_worker_with(&token, |_| Ok(()));
+        };
+        for worker_id in [5, 6, 5] {
+            close(&mut server, worker_id);
+        }
+        server.run_state = ServerState::WorkersStopping;
+        close(&mut server, 7);
+
+        let announced: Vec<_> = server
+            .pending_audit_events
+            .iter()
+            .map(|event| (event.kind(), event.worker_id))
+            .collect();
+        assert_eq!(announced, [(EventKind::WorkerKilled, Some(5))]);
+    }
+
     #[test]
     fn restored_stopped_worker_is_retained_for_a_task_then_closes_both_descriptors() {
         #[derive(Debug)]
@@ -11601,6 +11684,7 @@ pub(super) mod tests {
                             rollback: None,
                             author: None,
                             rollback_ticket: None,
+                            runtime_only: true,
                         },
                     )),
                 )))

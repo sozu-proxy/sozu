@@ -1,6 +1,7 @@
 use std::{
-    io::{ErrorKind, Read},
-    net::SocketAddr,
+    io::{ErrorKind, Read, Write},
+    net::{SocketAddr, TcpStream},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -29,7 +30,7 @@ use crate::{
         client::Client,
         h2_backend::H2Backend,
         https_client::{
-            build_h2_client, build_h2_or_h1_client, build_https_client,
+            Verifier, build_h2_client, build_h2_or_h1_client, build_https_client,
             resolve_concurrent_requests, resolve_post_request, resolve_request,
         },
         sync_backend::Backend as SyncBackend,
@@ -3356,6 +3357,87 @@ pub fn try_stick() -> State {
     State::Success
 }
 
+/// Two backends without a `sticky_id`: the cookie of a response holds the
+/// backend id, and a new connection that sends it back reaches the backend
+/// that answered, against the turn of the round robin.
+///
+/// TO SEE THIS RED: compare `Backend::sticky_id` alone with the cookie in
+/// `BackendList::find_sticky` (`crates/lib/src/backends.rs`). The cookie then
+/// names no backend, and the second client gets the other one with a new cookie.
+pub fn try_sticky_sessions_without_a_sticky_id() -> State {
+    let front_address = create_local_address();
+    let (config, listeners, state) = Worker::empty_config();
+    let (mut worker, mut backends) = setup_sync_test(
+        "STICKY-NO-ID",
+        config,
+        listeners,
+        state,
+        front_address,
+        2,
+        true,
+    );
+    // The same two backends, declared again without their sticky id.
+    for (index, backend) in backends.iter().enumerate() {
+        let declared = Worker::default_backend(
+            "cluster_0",
+            format!("cluster_0-{index}"),
+            backend.address,
+            None,
+        );
+        worker.send_proxy_request_type(RequestType::AddBackend(declared));
+    }
+    worker.read_to_last();
+    let mut other = backends.pop().unwrap();
+    let mut first = backends.pop().unwrap();
+    first.connect();
+    other.connect();
+
+    let mut client = Client::new(
+        "client".to_string(),
+        front_address,
+        "GET /api HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    client.connect();
+    client.send();
+    first.accept(0);
+    if first.receive(0).is_none() {
+        println!("the first request did not reach the first backend");
+        return State::Fail;
+    }
+    first.send(0);
+    let cookie = client
+        .receive()
+        .and_then(|response| h1_header_value(&response, "Set-Cookie"));
+    if cookie.as_deref() != Some("SOZUBALANCEID=cluster_0-0; Path=/") {
+        println!("the cookie must hold the backend id, got {cookie:?}");
+        return State::Fail;
+    }
+
+    client.set_request(
+        "GET /api HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nCookie: SOZUBALANCEID=cluster_0-0\r\n\r\n",
+    );
+    client.connect();
+    client.send();
+    first.accept(1);
+    if first.receive(1).is_none() {
+        println!("the client did not come back to the backend its cookie names");
+        return State::Fail;
+    }
+    first.send(1);
+    let Some(response) = client.receive() else {
+        println!("the client received no response to its second request");
+        return State::Fail;
+    };
+    if let Some(cookie) = h1_header_value(&response, "Set-Cookie") {
+        println!("a cookie that was followed must not be set again, got {cookie}");
+        return State::Fail;
+    }
+
+    worker.soft_stop();
+    worker.wait_for_server_stop();
+    State::Success
+}
+
 /// #1822: one keep-alive client connection sends a request to a sticky
 /// frontend, then one to a frontend that does not stick. The second request
 /// reaches its own cluster, and its response must not carry the sticky
@@ -4217,6 +4299,18 @@ fn test_stick() {
 }
 
 #[test]
+fn test_sticky_sessions_without_a_sticky_id() {
+    assert_eq!(
+        repeat_until_error_or(
+            10,
+            "Sticky cookie: a backend without a sticky id is named by its backend id",
+            try_sticky_sessions_without_a_sticky_id
+        ),
+        State::Success
+    );
+}
+
+#[test]
 fn test_keep_alive_does_not_carry_a_sticky_cookie_over() {
     assert_eq!(
         repeat_until_error_or(
@@ -4958,6 +5052,52 @@ fn try_alpn_prefer_h1_with_h2_client() -> State {
     } else {
         State::Fail
     }
+}
+
+/// `alpn_protocols = ["h2"]` without `disable_http11`, as `doc/configure.md`
+/// describes it: a client that offers `http/1.1` alone fails its handshake,
+/// and one that offers no protocol is served HTTP/1.1.
+#[test]
+fn an_alpn_of_h2_alone_still_serves_a_client_without_alpn() {
+    let (mut worker, mut backends, front_port) =
+        setup_h2_test_with_alpn("ALPN-H2ONLY", 1, vec!["h2".to_owned()]);
+
+    let request = |alpn_protocols: Vec<Vec<u8>>| -> std::io::Result<Vec<u8>> {
+        let mut config = crate::crypto::client_config_builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Verifier))
+            .with_no_client_auth();
+        config.alpn_protocols = alpn_protocols;
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let session = rustls::ClientConnection::new(Arc::new(config), server_name).unwrap();
+        let tcp = TcpStream::connect(("127.0.0.1", front_port))?;
+        tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let mut stream = rustls::StreamOwned::new(session, tcp);
+        stream.write_all(b"GET /api HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response)?;
+        Ok(response)
+    };
+
+    let refused = request(vec![b"http/1.1".to_vec()])
+        .expect_err("a client that offers http/1.1 alone fails its handshake");
+    assert!(
+        !matches!(refused.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+        "the worker ends the handshake, got: {refused}"
+    );
+    let served = request(Vec::new()).expect("a client that offers no protocol is served");
+    assert!(
+        served.starts_with(b"HTTP/1.1 200"),
+        "got: {}",
+        String::from_utf8_lossy(&served)
+    );
+
+    worker.soft_stop();
+    assert!(worker.wait_for_server_stop(), "the worker did not stop");
+    let backend = backends[0]
+        .stop_and_get_aggregator()
+        .expect("the counts of the backend");
+    assert_eq!(backend.requests_received, 1);
 }
 
 #[test]

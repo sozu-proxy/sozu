@@ -14,6 +14,7 @@ use crate::metrics::names;
 use crate::protocol::http::{
     DefaultAnswer,
     answers::{DefaultAnswerStream, HttpAnswers},
+    diagnostics::ParseDetail,
     editor::HttpContext,
     parser::Method,
 };
@@ -186,21 +187,27 @@ fn states_its_length(rendered: &DefaultAnswerStream) -> bool {
     })
 }
 
-/// Build a `DefaultAnswer` variant for the given status code with placeholder fields.
+/// Build a `DefaultAnswer` variant for the given status code.
 ///
-/// The mux layer does not have HTTP/1.1 parse state, so error-detail fields
-/// (`message`, `phase`, `successfully_parsed`, etc.) are filled with neutral
-/// placeholders. The 301 redirect and 401 unauthorized variants take the
-/// caller-supplied context (the `Location` URL and the `WWW-Authenticate`
-/// realm respectively) so the routing layer can drive both `https_redirect`
-/// and the explicit `RedirectPolicy::PERMANENT` /
+/// `front` and `back` are the request and the response that the answer ends or
+/// replaces: a 400 and a 413 say where the parser stopped on the first, a 502
+/// and a 507 where it stopped on the second ([`ParseDetail`]). `elapsed` is the
+/// timeout behind a 408 or a 504. The 301 redirect and 401 unauthorized
+/// variants take the caller-supplied context (the `Location` URL and the
+/// `WWW-Authenticate` realm respectively) so the routing layer can drive both
+/// `https_redirect` and the explicit `RedirectPolicy::PERMANENT` /
 /// `RedirectPolicy::UNAUTHORIZED` policies through the same chokepoint.
 fn default_answer_for_code(
     code: u16,
     redirect_location: Option<&str>,
     www_authenticate: Option<&str>,
     retry_after: Option<u32>,
+    elapsed: Option<Duration>,
+    front: &GenericHttpStream,
+    back: &GenericHttpStream,
 ) -> DefaultAnswer {
+    // `10s`, `500ms`
+    let duration = || elapsed.map_or_else(String::new, |elapsed| format!("{elapsed:?}"));
     match code {
         301 => DefaultAnswer::Answer301 {
             location: redirect_location.unwrap_or_default().to_owned(),
@@ -211,13 +218,19 @@ fn default_answer_for_code(
         308 => DefaultAnswer::Answer308 {
             location: redirect_location.unwrap_or_default().to_owned(),
         },
-        400 => DefaultAnswer::Answer400 {
-            message: String::new(),
-            phase: kawa::ParsingPhaseMarker::Error,
-            successfully_parsed: "null".to_owned(),
-            partially_parsed: "null".to_owned(),
-            invalid: "null".to_owned(),
-        },
+        400 => {
+            let parse = ParseDetail::of(
+                front,
+                "The method, the host or the path of the request is missing or not valid.",
+            );
+            DefaultAnswer::Answer400 {
+                message: parse.message,
+                phase: parse.phase,
+                successfully_parsed: parse.successfully_parsed,
+                partially_parsed: parse.partially_parsed,
+                invalid: parse.invalid,
+            }
+        }
         401 => DefaultAnswer::Answer401 {
             // The realm flows in from `cluster.www_authenticate` via
             // `HttpContext.www_authenticate`. The template engine elides
@@ -229,23 +242,42 @@ fn default_answer_for_code(
         403 => DefaultAnswer::Answer403 {},
         404 => DefaultAnswer::Answer404 {},
         408 => DefaultAnswer::Answer408 {
-            duration: String::new(),
+            duration: duration(),
+        },
+        413 => DefaultAnswer::Answer413 {
+            message: "The request line and the headers must be shorter.".to_owned(),
+            phase: ParseDetail::of(front, "").phase,
+            capacity: front.storage.capacity(),
         },
         421 => DefaultAnswer::Answer421 {},
         429 => DefaultAnswer::Answer429 { retry_after },
         500 => DefaultAnswer::Answer500 {},
-        502 => DefaultAnswer::Answer502 {
-            message: String::new(),
-            phase: kawa::ParsingPhaseMarker::Error,
-            successfully_parsed: "null".to_owned(),
-            partially_parsed: "null".to_owned(),
-            invalid: "null".to_owned(),
-        },
+        502 => {
+            let no_error = if front.is_error() {
+                // `ConnectionH2::fail_request` (`crates/lib/src/protocol/mux/h2.rs`).
+                "The whole request could not be sent to the backend."
+            } else {
+                "The backend did not send a whole response."
+            };
+            let parse = ParseDetail::of(back, no_error);
+            DefaultAnswer::Answer502 {
+                message: parse.message,
+                phase: parse.phase,
+                successfully_parsed: parse.successfully_parsed,
+                partially_parsed: parse.partially_parsed,
+                invalid: parse.invalid,
+            }
+        }
         503 => DefaultAnswer::Answer503 {
-            message: String::new(),
+            message: "No backend took the request.".to_owned(),
         },
         504 => DefaultAnswer::Answer504 {
-            duration: String::new(),
+            duration: duration(),
+        },
+        507 => DefaultAnswer::Answer507 {
+            message: "The status line and the headers must be shorter.".to_owned(),
+            phase: ParseDetail::of(back, "").phase,
+            capacity: back.storage.capacity(),
         },
         _ => DefaultAnswer::Answer503 {
             message: format!("Unexpected error code: {code}"),
@@ -264,7 +296,19 @@ pub(crate) fn set_default_answer(
     code: u16,
     answers: &HttpAnswers,
 ) {
-    set_default_answer_with_retry_after(stream, readiness, code, answers, None);
+    set_default_answer_with(stream, readiness, code, answers, None, None);
+}
+
+/// Variant of [`set_default_answer`] for a 408 or a 504: `elapsed` is the
+/// timeout that ran out, which their pages name.
+pub(crate) fn set_default_answer_after(
+    stream: &mut Stream,
+    readiness: &mut Readiness,
+    code: u16,
+    answers: &HttpAnswers,
+    elapsed: Duration,
+) {
+    set_default_answer_with(stream, readiness, code, answers, None, Some(elapsed));
 }
 
 /// Variant of `set_default_answer` that also threads a `Retry-After` value
@@ -279,11 +323,28 @@ pub(crate) fn set_default_answer_with_retry_after(
     answers: &HttpAnswers,
     retry_after: Option<u32>,
 ) {
+    set_default_answer_with(stream, readiness, code, answers, retry_after, None);
+}
+
+/// The one body of [`set_default_answer`] and of its variants.
+fn set_default_answer_with(
+    stream: &mut Stream,
+    readiness: &mut Readiness,
+    code: u16,
+    answers: &HttpAnswers,
+    retry_after: Option<u32>,
+    elapsed: Option<Duration>,
+) {
     let metric_incarnation = stream.context.cluster_metrics_incarnation();
+    // A request behind another one of its connection can be answered before a
+    // read gives it a start: refused as the parser reaches it, or never sent.
+    // `Mux::close` (`crates/lib/src/protocol/mux/mod.rs`) logs no stream without
+    // one, and the client may not take this answer.
+    if stream.metrics.start.is_none() {
+        stream.metrics.mark_request_start();
+    }
     let context = &mut stream.context;
     let kawa = &mut stream.back;
-    kawa.clear();
-    kawa.storage.clear();
     let key = match code {
         301 => "http.301.redirection",
         302 => "http.302.redirection",
@@ -335,7 +396,13 @@ pub(crate) fn set_default_answer_with_retry_after(
         redirect_location,
         context.www_authenticate.as_deref(),
         retry_after,
+        elapsed,
+        &stream.front,
+        kawa,
     );
+    // The answer has read what it says of the response that it replaces.
+    kawa.clear();
+    kawa.storage.clear();
 
     let request_id = context.id.to_string();
     // The answer to HEAD is the head of the answer to a GET (RFC 9110 §9.3.2).
@@ -464,13 +531,13 @@ pub(super) const SILENT_CLOSE_MESSAGE: &str = "silent_close";
 /// `ConnectionH1::handle_write`, `crates/lib/src/protocol/mux/h1.rs`).
 ///
 /// The access log is emitted here, not left to the path that later retires
-/// the stream, because each of those paths (`Mux::close` in
-/// `crates/lib/src/protocol/mux/mod.rs`, `ConnectionH2::try_recycle_server_stream`
-/// in `crates/lib/src/protocol/mux/h2.rs`) passes its own message, which
-/// `Stream::generate_access_log` prefers over `access_log_message`. Resetting
-/// the metrics afterwards is what both of them read as "already logged". The
-/// line is not an error: the refusal is the frontend's configured policy, like
-/// a 401 or a redirect.
+/// the stream (`Mux::close` in `crates/lib/src/protocol/mux/mod.rs`,
+/// `ConnectionH2::try_recycle_server_stream` in
+/// `crates/lib/src/protocol/mux/h2.rs`), because `Mux::close` logs a response
+/// that ends in error as an error, and counts it in `http.errors`. This line is
+/// not one: the refusal is the frontend's configured policy, like a 401 or a
+/// redirect. Resetting the metrics afterwards is what both of them read as
+/// "already logged".
 #[must_use]
 pub(super) fn silent_close_answer<L>(
     stream: &mut Stream,
@@ -631,7 +698,7 @@ mod tests {
     /// behind any other (RFC 9112 §9.3). An HTTP/1.1 client needs no option.
     ///
     /// To SEE THIS RED: delete the `client_is_http10` branch of
-    /// `set_default_answer_with_retry_after`
+    /// `set_default_answer_with`
     /// (`crates/lib/src/protocol/mux/answers.rs`).
     #[test]
     fn an_answer_without_keep_alive_closes_the_connection_of_an_http10_client() {
@@ -713,7 +780,7 @@ mod tests {
     /// (RFC 9110 §8.6).
     ///
     /// To SEE THIS RED: delete the `route.replacen("HEAD", "GET", 1)` of
-    /// `set_default_answer_with_retry_after`
+    /// `set_default_answer_with`
     /// (`crates/lib/src/protocol/mux/answers.rs`), or hand
     /// `HttpAnswers::render_inline_redirect` the route of the context there.
     #[test]
@@ -763,7 +830,7 @@ mod tests {
     /// to a HEAD request ends with its head, so it closes nothing by itself.
     ///
     /// To SEE THIS RED: replace `states_its_length(&rendered)` with `true` in
-    /// `set_default_answer_with_retry_after`
+    /// `set_default_answer_with`
     /// (`crates/lib/src/protocol/mux/answers.rs`).
     #[test]
     fn an_answer_without_a_length_closes_the_connection() {
@@ -863,6 +930,113 @@ mod tests {
             assert!(
                 !stream.context.keep_alive_frontend,
                 "the built-in {status} template closes the frontend connection"
+            );
+        }
+    }
+
+    /// The pages of a refused message, and of a time that ran out, say what
+    /// happened: the phase and the error of the parser, or one sentence where it
+    /// has none, the octets of a refused request, and the duration.
+    ///
+    /// TO SEE THIS RED: in `set_default_answer_with`, clear `kawa` before
+    /// `default_answer_for_code` reads it, or hand that function `None` for
+    /// `elapsed`.
+    #[test]
+    fn an_answer_says_what_the_parser_or_the_timer_knows_of_its_cause() {
+        let page = |variables: &str| format!("HTTP/1.1 {variables}");
+        let answers = HttpAnswers::new(&std::collections::BTreeMap::from(
+            [
+                (
+                    "400",
+                    "400 a\r\nContent-Type: text/plain\r\n\r\n%PHASE|%MESSAGE|%PARTIALLY_PARSED|%INVALID",
+                ),
+                (
+                    "408",
+                    "408 a\r\nContent-Type: text/plain\r\n\r\n%DURATION",
+                ),
+                (
+                    "502",
+                    "502 a\r\nContent-Type: text/plain\r\n\r\n%PHASE|%MESSAGE|%PARTIALLY_PARSED|%INVALID",
+                ),
+                (
+                    "503",
+                    "503 a\r\nContent-Type: text/plain\r\n\r\n%MESSAGE",
+                ),
+                (
+                    "504",
+                    "504 a\r\nContent-Type: text/plain\r\n\r\n%DURATION",
+                ),
+            ]
+            .map(|(code, answer)| (code.to_owned(), page(answer))),
+        ))
+        .expect("the pages must compile");
+        let body = |request: &[u8], response: &[u8], code| {
+            let (_pool, mut stream) = make_stream();
+            for (kawa, octets) in [(&mut stream.front, request), (&mut stream.back, response)] {
+                kawa.storage.space()[..octets.len()].copy_from_slice(octets);
+                kawa.storage.fill(octets.len());
+                kawa::h1::parse(kawa, &mut kawa::h1::NoCallbacks);
+            }
+            set_default_answer_after(
+                &mut stream,
+                &mut Readiness::new(),
+                code,
+                &answers,
+                Duration::from_secs(10),
+            );
+            stream.back.prepare(&mut kawa::h1::BlockConverter);
+            let bytes = stream
+                .back
+                .as_io_slice()
+                .iter()
+                .flat_map(|slice| slice.to_vec())
+                .collect::<Vec<u8>>();
+            let answer = String::from_utf8_lossy(&bytes).into_owned();
+            let (_, body) = answer.split_once("\r\n\r\n").expect("a whole head");
+            body.to_owned()
+        };
+        let refused = b"GET / HTTP/1.1\r\nX-Na\x01: a";
+        let whole = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+        let failed = b"HTTP/1.1 200 OK\r\nX-Na\x01: a";
+
+        for (request, response, code, start, end) in [
+            (
+                &refused[..],
+                &b""[..],
+                400,
+                "Headers|One header of the request is invalid: ",
+                ".|\"58 2d 4e 61\"|\"01 3a 20 61\"",
+            ),
+            (whole, b"", 400, "Terminated|The method, ", ".|null|null"),
+            (
+                whole,
+                failed,
+                502,
+                "Headers|One header of the response is invalid: ",
+                ".|null|null",
+            ),
+            (
+                whole,
+                b"",
+                502,
+                "StatusLine|The backend did ",
+                ".|null|null",
+            ),
+            (
+                refused,
+                b"",
+                502,
+                "StatusLine|The whole request ",
+                ".|null|null",
+            ),
+            (whole, b"", 503, "No backend took the request.", ""),
+            (whole, b"", 408, "10s", ""),
+            (whole, b"", 504, "10s", ""),
+        ] {
+            let answer = body(request, response, code);
+            assert!(
+                answer.starts_with(start) && answer.ends_with(end),
+                "{code}: {answer}"
             );
         }
     }

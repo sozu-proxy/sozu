@@ -20,9 +20,10 @@ use sozu_command_lib::{
 
 use crate::{machine::Machine, trail::TRAIL};
 
-/// The configuration that the main process starts with.
+/// The configuration that the main process starts with, and that a plain reload reads
+/// again.
 pub const CONFIGURATION: &str = "config.toml";
-/// The one that a client has it read again.
+/// Another one, that a client names in a reload.
 pub const RELOAD: &str = "reload.toml";
 /// The state that it starts with, and that a client has it save.
 pub const SAVED_STATE: &str = "state.json";
@@ -65,7 +66,12 @@ pub fn write_configuration(machine: &Machine, name: &str, rng: &mut Rng, may_be_
     );
     if rng.chance(1, 2) {
         let path = machine.path(SAVED_STATE);
-        writeln!(text, "saved_state = {path:?}").expect("a string takes all");
+        let follows = rng.chance(1, 2);
+        writeln!(
+            text,
+            "saved_state = {path:?}\nautomatic_state_save = {follows}"
+        )
+        .expect("a string takes all");
     }
     let listeners: Vec<(ListenerType, u8)> =
         LISTENERS.into_iter().filter(|_| rng.chance(1, 2)).collect();

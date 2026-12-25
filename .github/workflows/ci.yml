@@ -308,6 +308,8 @@ jobs:
           cargo test -p sozu --locked ${{ matrix.flags }} --test command_socket_mode_e2e -- --ignored
           cargo test -p sozu --locked ${{ matrix.flags }} --test broken_stdout_e2e -- --ignored
           cargo test -p sozu --locked ${{ matrix.flags }} --test process_affinity_e2e -- --ignored
+          cargo test -p sozu --locked ${{ matrix.flags }} --test plain_reload_e2e -- --ignored
+          cargo test -p sozu --locked ${{ matrix.flags }} --test main_process_settings_e2e -- --ignored
 
       # `sozu_top_e2e` adds the `tui` feature, so it runs on the `msrv-full`
       # cell only, after the step above that built the `tui` dependencies: one
@@ -873,7 +875,9 @@ jobs:
   # 23 s and leaves 0.75GB of `target/`, the test step another 36 s and
   # 3.51GB in total — a third of what one `pipeline` cell reaches, well
   # under the 8Gi ephemeral-storage limit described at the top of this file,
-  # so this job needs none of the target-pruning the cells do.
+  # so this job needs none of the target-pruning the cells do. The steps on
+  # `kawa` and on the Pulsar commands of `sozu` came later and are not in
+  # these numbers.
   vendored-crates:
     name: In-tree crates (client, connectors, poule, kawa)
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
@@ -934,15 +938,26 @@ jobs:
       # default-features build does not compile:
       # `test_unpooled_client_failure_preserves_response`,
       # `test_unpooled_connect_retry_uses_its_deadline` and
-      # `test_unpooled_timeout_discards_the_ambiguous_connection`. The step
-      # above runs 48 tests, this one 51. The connectors and `poule` declare
-      # no features at all, so over this package set `--all-features` is
-      # exactly "the default cell plus `unpooled`" and costs one extra check
-      # of one crate.
+      # `test_unpooled_timeout_discards_the_ambiguous_connection`. The
+      # connectors and `poule` declare no features at all, so over this
+      # package set `--all-features` is exactly "the default cell plus
+      # `unpooled`" and costs one extra check of one crate.
       - name: Lint and test (--all-features)
         run: |
           cargo clippy --locked --all-targets --all-features ${{ env.PACKAGES }} -- -D warnings
           cargo test --locked --all-features ${{ env.PACKAGES }} --verbose
+
+      # `sozu exporter pulsar` and `sozu connector pulsar` run the code of
+      # `sozu-pulsar-connector` in the binary of the proxy. No cell of the
+      # matrix enables their two features and `cargo doc` checks no function
+      # body, so this step alone sees a change of the connector break the
+      # binary. It also compiles `sozu-lib`, which the crates above do not
+      # reach. The tests stop at `--lib`: the two features change nothing in
+      # `crates/bin/tests/`, which the cells of the matrix run.
+      - name: Lint and test the Pulsar commands of sozu
+        run: |
+          cargo clippy --locked --all-targets -p sozu --features exporter-pulsar,connector-pulsar -- -D warnings
+          cargo test --locked -p sozu --features exporter-pulsar,connector-pulsar --lib --verbose
 
       - name: Lint kawa
         run: |

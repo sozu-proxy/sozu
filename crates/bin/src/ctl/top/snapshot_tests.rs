@@ -28,11 +28,11 @@ use sozu_command_lib::proto::command::{
 };
 use sozu_lib::metrics::names;
 
-use super::app::{App, SPARKLINE_DEPTH};
+use super::app::{ActiveTab, App, SPARKLINE_DEPTH};
 use super::panes;
 use super::render;
 use super::theme::Skin;
-use super::transport::{ListenersSnapshot, Snapshot};
+use super::transport::{CertRow, CertsSnapshot, ListenersSnapshot, Snapshot};
 
 /// Render `draw` into a `TestBackend` of the given size and return the
 /// character grid as a `\n`-delimited string. Style and colour are
@@ -440,6 +440,53 @@ fn snapshot_clusters_empty_120x40() {
     insta::assert_snapshot!(out);
 }
 
+// ── CERTS pane ────────────────────────────────────────────────────────
+
+fn certs_app(rows: &[(Option<&str>, &str, &str)]) -> App {
+    let mut app = App::new();
+    app.ingest_certs(CertsSnapshot {
+        rows: rows
+            .iter()
+            .map(|(address, domain, fingerprint)| CertRow {
+                address: address.map(|address| address.parse().expect("an address")),
+                domain: (*domain).to_owned(),
+                fingerprint: fingerprint.repeat(32),
+            })
+            .collect(),
+    });
+    app
+}
+
+#[test]
+fn snapshot_certs_80x24() {
+    let app = certs_app(&[
+        (Some("0.0.0.0:8443"), "example.com", "a1"),
+        (Some("0.0.0.0:8443"), "www.example.com", "a1"),
+        (Some("[::1]:8443"), "*.example.org", "b2"),
+        (Some("[::1]:8443"), "example.com", "a1"),
+        (Some("[::1]:8443"), "www.example.com", "a1"),
+    ]);
+    let out = render_to_string(80, 24, &app, |f, area, app, skin| {
+        panes::certs::render(f, area, app, skin)
+    });
+    insta::assert_snapshot!(out);
+}
+
+/// A main process of an older version does not say which listeners hold a
+/// certificate. No address is better than one that looks real.
+#[test]
+fn a_certificate_without_an_address_shows_none() {
+    let app = certs_app(&[(None, "example.com", "a1")]);
+    let out = render_to_string(80, 24, &app, |f, area, app, skin| {
+        panes::certs::render(f, area, app, skin)
+    });
+    let row = out
+        .lines()
+        .find(|line| line.contains("example.com"))
+        .expect("the row of the certificate");
+    assert!(row.starts_with("│- "), "{row}");
+}
+
 // ── BACKENDS pane ─────────────────────────────────────────────────────
 
 #[test]
@@ -449,6 +496,74 @@ fn snapshot_backends_120x40() {
         panes::backends::render(f, area, app, skin)
     });
     insta::assert_snapshot!(out);
+}
+
+/// The name of a cluster has its colour of the palette, the same on both
+/// panes, except on a row whose tint says something.
+#[test]
+fn a_cluster_name_has_its_colour_unless_the_row_is_critical() {
+    let app = fixture_app();
+    let skin = Skin::default_dark();
+    let colour_of = |name: &str, on_clusters: bool| {
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("TestBackend");
+        terminal
+            .draw(|f| {
+                if on_clusters {
+                    panes::clusters::render(f, f.area(), &app, &skin)
+                } else {
+                    panes::backends::render(f, f.area(), &app, &skin)
+                }
+            })
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        let row = (0..40)
+            .find(|y| {
+                let line: String = (1..100).map(|x| buffer[(x, *y)].symbol()).collect();
+                line.starts_with(name)
+            })
+            .expect("a row for the cluster");
+        // The column after the name belongs to the row.
+        (buffer[(1, row)].fg, buffer[(100, row)].fg)
+    };
+    for name in ["api-prod", "static-cdn"] {
+        let colour = skin.category(name);
+        assert_eq!(colour_of(name, true), (colour, skin.secondary), "{name}");
+        assert_eq!(colour_of(name, false), (colour, skin.secondary), "{name}");
+    }
+    // Every backend of this one is down.
+    assert_eq!(colour_of("queue-worker", true), (skin.hot, skin.hot));
+}
+
+/// A cluster and a backend that left the metrics are still in their tables,
+/// marked `gone`, and the count of the title leaves them out.
+#[test]
+fn a_removed_cluster_and_its_backends_are_shown_as_gone() {
+    let mut app = fixture_app();
+    let received_at = app.last_snapshot_at.expect("two snapshots") + Duration::from_secs(1);
+    let mut metrics = fixture_metrics_at(2);
+    metrics.clusters.remove("static-cdn");
+    app.ingest_snapshot(&Snapshot {
+        metrics,
+        received_at,
+    });
+
+    type Pane = fn(&mut ratatui::Frame<'_>, Rect, &App, &Skin);
+    let panes: [(Pane, &str); 2] = [
+        (panes::clusters::render, "2 clusters"),
+        (panes::backends::render, "4 backends"),
+    ];
+    for (pane, count) in panes {
+        let out = render_to_string(120, 40, &app, pane);
+        assert!(out.contains(count), "{count}:\n{out}");
+        for line in out.lines() {
+            assert_eq!(
+                line.contains("static-cdn"),
+                line.contains("gone"),
+                "{line}\n{out}"
+            );
+        }
+        assert!(out.contains("static-cdn"), "{out}");
+    }
 }
 
 // ── LISTENERS pane ────────────────────────────────────────────────────
@@ -471,6 +586,37 @@ fn snapshot_h2_120x40() {
         panes::h2::render(f, area, app, skin)
     });
     insta::assert_snapshot!(out);
+}
+
+/// The streams table and the flow-control table are drawn whole, also on a small
+/// terminal, where the flood mitigations keep their first row.
+#[test]
+fn the_h2_pane_cuts_no_row_of_its_first_two_tables() {
+    let mut app = fixture_app();
+    app.active_tab = ActiveTab::H2;
+    for (width, height) in [(120, 40), (80, 24)] {
+        let out = render_frame(width, height, &app);
+        for label in [
+            "active H2 streams",
+            "active streams",
+            "H2 connections accepted",
+            "HTTP/1.1 accepted",
+            "client.connections (gauge)",
+            "connection.window_bytes",
+            "pending_window_updates",
+            "flow_control_stall",
+            "frames.tx.window_update",
+            "frames.tx.rst_stream",
+            "frames.tx.goaway",
+            "headers.rejected.budget_overrun",
+            "rst_stream_pre_response_lifet",
+        ] {
+            assert!(
+                out.contains(label),
+                "{label} at {width}x{height}, got:\n{out}"
+            );
+        }
+    }
 }
 
 // ── EVENTS pane (empty) ───────────────────────────────────────────────
@@ -559,4 +705,81 @@ fn snapshot_help_overlay_80x24() {
     let mut app = fixture_app();
     app.help_visible = true;
     insta::assert_snapshot!(render_frame(80, 24, &app));
+}
+
+// ── Status bar (last line of the full frame) ──────────────────────────
+
+fn last_line(width: u16, app: &App) -> String {
+    let out = render_frame(width, 24, app);
+    out.lines().last().expect("at least one line").to_owned()
+}
+
+#[test]
+fn the_status_bar_shows_what_the_operator_should_know() {
+    let mut app = fixture_app();
+    let quiet = last_line(80, &app);
+    app.set_status("skin `x` not found; using default".to_owned());
+    for width in [80, 120, 200] {
+        let line = last_line(width, &app);
+        assert!(line.contains("skin `x` not found; using default"), "{line}");
+        assert!(line.contains("F1  Help"), "the keys keep the left: {line}");
+    }
+    app.dismiss_notice();
+    assert_eq!(last_line(80, &app), quiet);
+}
+
+#[test]
+fn an_unknown_palette_command_shows_at_80_columns_and_before_the_status() {
+    let mut app = fixture_app();
+    app.set_status("no lease".to_owned());
+    app.open_palette();
+    app.palette_input = tui_input::Input::new("nope".to_owned());
+    app.apply_palette();
+    let line = last_line(80, &app);
+    assert!(line.contains("unknown command: :nope"), "{line}");
+    assert!(!line.contains("no lease"), "{line}");
+}
+
+/// The message may quote a file or another process: it keeps to its line, to
+/// the width of the terminal and to printable characters.
+#[test]
+fn a_message_that_does_not_fit_is_cut() {
+    let mut app = fixture_app();
+    app.set_status(format!("first\nsecond\u{1b}[31m {}", "宽".repeat(300)));
+    for width in [0u16, 1, 2, 3, 4, 5, 20, 80, 81, 200] {
+        let out = render_frame(width.max(1), 24, &app);
+        let line = out.lines().last().expect("at least one line");
+        assert!(!line.contains('\u{1b}'), "{line:?}");
+        if width >= 20 {
+            assert!(line.contains("first second"), "{line:?}");
+            assert!(line.trim_end().ends_with('…'), "{line:?}");
+        }
+    }
+}
+
+/// The bar names the sort column of the pane on the screen, and none on a pane
+/// that does not sort.
+#[test]
+fn the_status_bar_names_the_sort_column_of_the_active_pane() {
+    let mut app = fixture_app();
+    app.backend_sort = app.backend_sort.cycle();
+    assert_ne!(app.backend_sort.label(), app.cluster_sort.label());
+    for width in [80, 140] {
+        for (tab, label) in [
+            (ActiveTab::Clusters, Some(app.cluster_sort.label())),
+            (ActiveTab::Backends, Some(app.backend_sort.label())),
+            (ActiveTab::Overview, None),
+            (ActiveTab::H2, None),
+        ] {
+            app.active_tab = tab;
+            let line = last_line(width, &app);
+            match label {
+                Some(label) => assert!(
+                    line.trim_end().ends_with(&format!("sort: {label}")),
+                    "{tab:?} at {width}: {line}"
+                ),
+                None => assert!(!line.contains("sort: "), "{tab:?} at {width}: {line}"),
+            }
+        }
+    }
 }

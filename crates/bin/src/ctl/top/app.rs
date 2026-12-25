@@ -10,18 +10,18 @@
 //! - [`SparkRing`] — fixed-capacity VecDeque for sparkline samples (60 by
 //!   default, one per second of history at the default `--refresh-ms = 1000`).
 //! - [`RateCalculator`] — turns Sōzu's cumulative `Count` metrics into
-//!   per-second deltas. Detects the hourly `LocalDrain::clear` (which drops
-//!   `Count`/`Time` while preserving Gauges) by looking for monotonic-decrease
-//!   between samples and emits `0` for that tick instead of a negative spike.
+//!   per-second deltas. A total goes backwards after `sozu metrics clear`, or
+//!   when a worker is replaced and its counts leave the sum: the rate is `0`
+//!   for that tick instead of a negative spike.
 //! - [`ThresholdTable`] — colour-coding rules: any time a value crosses a
 //!   threshold (5xx ratio > 1 %, slab.usage_percent > 80, h2 flood counters
 //!   non-zero) the relevant pane flips to a warning/critical hue.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use sozu_command_lib::proto::command::{
-    AggregatedMetrics, ClusterMetrics, FilteredMetrics, filtered_metrics,
+    AggregatedMetrics, BackendMetrics, ClusterMetrics, FilteredMetrics, filtered_metrics,
 };
 use sozu_lib::metrics::names;
 
@@ -40,15 +40,12 @@ pub const SPARKLINE_DEPTH: usize = 60;
 /// transport to back-pressure on its own bound.
 pub const EVENT_RING_DEPTH: usize = 200;
 
-/// Number of consecutive frames a pulse stays visible. The tick decrement
-/// is `if value == 0 { drop } else { value -= 1 }`, so a pulse inserted
-/// with `N` visits `N → N-1 → … → 1 → 0` (dropped on the next tick).
-/// That is `N + 1` rendered frames; `5` renders ~5 s of background tint
-/// at the default 1 s data-tick cadence — long enough to catch the eye
-/// without monopolising the colour-coding when multiple events land
-/// close together. The name reflects the observed frame count rather
-/// than the seed value to avoid the off-by-one trap.
-pub const PULSE_PERSIST_FRAMES: u32 = 5;
+/// How long the row of a cluster or a backend stays tinted after a
+/// transition, and how long the row of one that is gone stays in its table.
+pub const PULSE_DURATION: Duration = Duration::from_secs(4);
+
+/// How long a message stays in the status bar, unless `Esc` removes it first.
+pub const NOTICE_DURATION: Duration = Duration::from_secs(10);
 
 /// Top-level pane selector mirrored to numbered tabs at the top of the
 /// screen. Numbers match the keymap (`1 OVERVIEW`, `2 CLUSTERS`, …) so
@@ -193,13 +190,11 @@ impl SparkRing {
 }
 
 /// Derives per-second rates from Sōzu's cumulative `Count` metrics. Stores
-/// the previous (value, instant) per metric key. `record` returns the rate
-/// or `None` when:
-///
-/// - this is the first observation (no baseline yet),
-/// - or the new value is less than the stored one (the hourly
-///   `LocalDrain::clear` reset the counter — emit `0` rather than a
-///   negative spike).
+/// the previous (value, instant) per metric key. `record` returns the rate, or
+/// `None` for the first observation, which has no baseline. A value below the
+/// stored one gives a rate of `0`, not a negative one: the counter went
+/// backwards after `sozu metrics clear`, or because a worker was replaced and
+/// its counts left the sum.
 #[derive(Debug, Default)]
 pub struct RateCalculator {
     history: HashMap<String, (i64, Instant)>,
@@ -216,7 +211,7 @@ impl RateCalculator {
                     Some(0.0)
                 }
             }
-            Some(_) => Some(0.0), // hourly reset: emit 0, not a negative
+            Some(_) => Some(0.0), // the counter went backwards
             None => None,         // first observation: caller can show "—"
         };
         self.history.insert(key.to_owned(), (value, sampled_at));
@@ -232,103 +227,140 @@ impl RateCalculator {
     }
 }
 
+/// A transition shown until a date.
+#[derive(Debug)]
+struct Pulse<Row> {
+    until: Instant,
+    /// The last row of a cluster or a backend that is no longer in the
+    /// metrics. Without it the transition would have no row to tint.
+    last_row: Option<Row>,
+}
+
 /// What-changed pulse tracker. Snapshot-to-snapshot diffs surface as a
-/// short-lived tint on the affected rows so the eye catches transitions
-/// even when the operator looked away for a moment.
+/// tint on the affected rows for [`PULSE_DURATION`], so the eye catches
+/// transitions even when the operator looked away for a moment.
 ///
 /// Three classes of pulse:
 ///
-/// - `ClusterDisappeared(cluster_id)` fires when a cluster id present in
-///   the previous `AggregatedMetrics.clusters` map is absent in the new
-///   one. Operationally meaningful: the master reconfig dropped a
-///   cluster, or the worker fleet went silent on it.
-/// - `BackendWentDown(cluster_id, backend_id)` fires when a backend's
-///   `backend.available` gauge transitioned from `>= 1` to `0`. The
-///   companion `EventKind::BackendDown` event lands in the EVENTS pane;
-///   this pulse highlights the BACKENDS row in lockstep.
-/// - `ClusterAppeared(cluster_id)` fires when a new cluster id arrives —
-///   surfaces fresh additions without burying them at the bottom of the
-///   sort order. Lower-priority pulse (uses `cool` tier, not `hot`).
+/// - a cluster id present in the previous `AggregatedMetrics.clusters` map
+///   is absent in the new one: the cluster was removed, or no worker
+///   reports it any more;
+/// - a backend whose `backend.available` gauge was `1` or more reads `0`, or
+///   is gone. The companion `EventKind::BackendDown` event lands in the
+///   EVENTS pane; this pulse highlights the BACKENDS row in lockstep;
+/// - a new cluster id arrives. Lower-priority pulse (uses `cool` tier, not
+///   `hot`).
 #[derive(Debug, Default)]
 pub struct PulseTracker {
-    cluster_disappeared: HashMap<String, u32>,
-    cluster_appeared: HashMap<String, u32>,
-    backend_down: HashMap<(String, String), u32>,
-    last_clusters: HashSet<String>,
-    last_backend_up: HashSet<(String, String)>,
+    cluster_disappeared: HashMap<String, Pulse<ClusterRow>>,
+    cluster_appeared: HashMap<String, Instant>,
+    backend_down: HashMap<(String, String), Pulse<BackendRow>>,
 }
 
 impl PulseTracker {
-    /// Decrement every active pulse by one render frame. Drop entries that
-    /// reach zero. Called once per render tick by `App::tick_pulses`.
-    fn tick(&mut self) {
-        Self::tick_map(&mut self.cluster_disappeared);
-        Self::tick_map(&mut self.cluster_appeared);
-        Self::tick_map(&mut self.backend_down);
+    /// Drop the pulses whose time has passed. Returns whether there was one:
+    /// the screen then has a tint or a row to lose.
+    fn tick(&mut self, now: Instant) -> bool {
+        let before = self.len();
+        self.cluster_disappeared
+            .retain(|_, pulse| pulse.until > now);
+        self.cluster_appeared.retain(|_, until| *until > now);
+        self.backend_down.retain(|_, pulse| pulse.until > now);
+        self.len() < before
     }
 
-    /// In-place retain: zero-aged entries are filtered out and survivors
-    /// decrement by one. Same semantics for all three pulse maps; generic
-    /// over the key so `(String, String)` (backend_down) reuses it.
-    fn tick_map<K>(map: &mut HashMap<K, u32>) {
-        map.retain(|_, v| {
-            if *v == 0 {
-                false
-            } else {
-                *v -= 1;
-                true
+    fn len(&self) -> usize {
+        self.cluster_disappeared.len() + self.cluster_appeared.len() + self.backend_down.len()
+    }
+
+    /// Start a pulse for every transition between two consecutive snapshots.
+    /// A cluster or a backend that is back loses the pulse of its departure.
+    fn diff(&mut self, previous: &AggregatedMetrics, current: &AggregatedMetrics, now: Instant) {
+        let until = now + PULSE_DURATION;
+        for (id, cluster) in &previous.clusters {
+            if !current.clusters.contains_key(id) {
+                self.cluster_appeared.remove(id);
+                let last_row = ClusterRow {
+                    gone: true,
+                    ..cluster_row(id, cluster, 0)
+                };
+                self.cluster_disappeared.insert(
+                    id.to_owned(),
+                    Pulse {
+                        until,
+                        last_row: Some(last_row),
+                    },
+                );
             }
+        }
+        for id in current.clusters.keys() {
+            if !previous.clusters.contains_key(id) {
+                self.cluster_disappeared.remove(id);
+                self.cluster_appeared.insert(id.to_owned(), until);
+            }
+        }
+
+        let present: HashSet<(&str, &str)> = backends_of(current)
+            .map(|(cluster_id, backend)| (cluster_id, backend.backend_id.as_str()))
+            .collect();
+        let up: HashSet<(&str, &str)> = backends_of(current)
+            .filter(|(_, backend)| is_available(backend))
+            .map(|(cluster_id, backend)| (cluster_id, backend.backend_id.as_str()))
+            .collect();
+        self.backend_down.retain(|(cluster_id, backend_id), pulse| {
+            let key = (cluster_id.as_str(), backend_id.as_str());
+            if present.contains(&key) {
+                pulse.last_row = None;
+            }
+            !up.contains(&key)
         });
+        for (cluster_id, backend) in backends_of(previous) {
+            let key = (cluster_id, backend.backend_id.as_str());
+            let last_row = if !present.contains(&key) {
+                Some(BackendRow {
+                    gone: true,
+                    ..backend_row(cluster_id, backend, 0.0, 0.0)
+                })
+            } else if is_available(backend) && !up.contains(&key) {
+                None
+            } else {
+                continue;
+            };
+            self.backend_down.insert(
+                (cluster_id.to_owned(), backend.backend_id.to_owned()),
+                Pulse { until, last_row },
+            );
+        }
+
+        debug_assert!(
+            self.cluster_disappeared
+                .keys()
+                .all(|id| !current.clusters.contains_key(id)),
+            "a cluster of the snapshot has one row, its own"
+        );
+        debug_assert!(
+            self.backend_down
+                .iter()
+                .all(|((cluster_id, backend_id), pulse)| {
+                    pulse.last_row.is_none()
+                        || !present.contains(&(cluster_id.as_str(), backend_id.as_str()))
+                }),
+            "a backend of the snapshot has one row, its own"
+        );
     }
 
-    /// Diff a new snapshot against the previous seen set and emit fresh
-    /// pulses for every transition. Called from `App::ingest_snapshot`
-    /// BEFORE the snapshot replaces `last_metrics`.
-    fn diff(&mut self, m: &AggregatedMetrics) {
-        let mut new_clusters: HashSet<String> = HashSet::new();
-        let mut new_backend_up: HashSet<(String, String)> = HashSet::new();
-        for (cluster_id, cm) in &m.clusters {
-            new_clusters.insert(cluster_id.clone());
-            for bm in &cm.backends {
-                let available = bm
-                    .metrics
-                    .get(names::backend::AVAILABLE)
-                    .and_then(|m| match m.inner.as_ref()? {
-                        filtered_metrics::Inner::Gauge(v) => Some(*v),
-                        _ => None,
-                    })
-                    .unwrap_or(0);
-                if available >= 1 {
-                    new_backend_up.insert((cluster_id.clone(), bm.backend_id.clone()));
-                }
-            }
-        }
-        // Cluster disappear: in last set, not in new set. Skip on the very
-        // first snapshot to avoid pulsing for "every cluster appeared" on
-        // startup (the first `diff` runs against an empty last_clusters).
-        if !self.last_clusters.is_empty() {
-            for missing in self.last_clusters.difference(&new_clusters) {
-                self.cluster_disappeared
-                    .insert(missing.clone(), PULSE_PERSIST_FRAMES);
-            }
-            // Cluster appear: in new set, not in last set.
-            for fresh in new_clusters.difference(&self.last_clusters) {
-                self.cluster_appeared
-                    .insert(fresh.clone(), PULSE_PERSIST_FRAMES);
-            }
-        }
-        // Backend down: was up in last snapshot, not up in new snapshot
-        // (either backend.available dropped to 0 OR the backend row went
-        // missing). Both cases surface as "this backend can't take traffic
-        // right now" so they share a pulse class.
-        for prev_up in &self.last_backend_up {
-            if !new_backend_up.contains(prev_up) {
-                self.backend_down
-                    .insert(prev_up.clone(), PULSE_PERSIST_FRAMES);
-            }
-        }
-        self.last_clusters = new_clusters;
-        self.last_backend_up = new_backend_up;
+    /// The rows of the clusters that disappeared, while their pulse lasts.
+    fn gone_clusters(&self) -> impl Iterator<Item = &ClusterRow> {
+        self.cluster_disappeared
+            .values()
+            .filter_map(|pulse| pulse.last_row.as_ref())
+    }
+
+    /// The rows of the backends that disappeared, while their pulse lasts.
+    fn gone_backends(&self) -> impl Iterator<Item = &BackendRow> {
+        self.backend_down
+            .values()
+            .filter_map(|pulse| pulse.last_row.as_ref())
     }
 
     pub fn cluster_pulse(&self, cluster_id: &str) -> Option<PulseKind> {
@@ -347,17 +379,20 @@ impl PulseTracker {
             .contains_key(&(cluster_id.to_owned(), backend_id.to_owned()))
             .then_some(PulseKind::WentDown)
     }
+}
 
-    /// True when at least one pulse is still animating. The render loop
-    /// uses this together with `App::take_dirty` to decide whether to
-    /// repaint on a frame that received no fresh snapshot or event —
-    /// without it, the fading background tint would freeze on screen
-    /// between snapshots.
-    pub fn has_active(&self) -> bool {
-        !self.cluster_disappeared.is_empty()
-            || !self.cluster_appeared.is_empty()
-            || !self.backend_down.is_empty()
-    }
+/// Every backend of a snapshot, with the id of its cluster.
+fn backends_of(metrics: &AggregatedMetrics) -> impl Iterator<Item = (&str, &BackendMetrics)> {
+    metrics.clusters.iter().flat_map(|(cluster_id, cluster)| {
+        cluster
+            .backends
+            .iter()
+            .map(move |backend| (cluster_id.as_str(), backend))
+    })
+}
+
+fn is_available(backend: &BackendMetrics) -> bool {
+    gauge_value(backend.metrics.get(names::backend::AVAILABLE)).is_some_and(|up| up >= 1)
 }
 
 /// Visual class of a pulse, mapped to a skin tier by the renderer.
@@ -373,9 +408,8 @@ pub enum PulseKind {
 
 /// Threshold table used by the colour-coding rules. Each field is the
 /// boundary above which the relevant pane flips its row/cell into a
-/// warning/critical hue. Defaults are documented in `doc/sozu-top.md`
-/// (week 4); for now we ship sane fixed values and revisit once operators
-/// see the TUI in anger.
+/// warning/critical hue. `doc/sozu-top.md` documents the values, which are
+/// fixed.
 #[derive(Debug, Clone)]
 pub struct ThresholdTable {
     /// % of requests that returned 5xx in the most recent tick. Rows above
@@ -536,7 +570,12 @@ pub struct App {
     /// Polled every 30 s — cert mutations flow through the EVENTS pane
     /// in real time, so the slow refresh is fine for the inventory view.
     pub last_certs: Option<CertsSnapshot>,
-    pub status: String,
+    /// What the operator should know, for instance a skin that does not load
+    /// or a poll that fails; empty when there is nothing. See
+    /// [`App::notice`].
+    status: String,
+    /// When the message returned by [`App::notice`] was first on the screen.
+    notice_since: Option<Instant>,
     pub should_quit: bool,
     pub help_visible: bool,
     /// Cluster-table sort column. Default surfaces unhealthy/error-rate
@@ -567,13 +606,11 @@ pub struct App {
     /// renderer surfaces this on the function-key bar so the operator
     /// sees why their command bounced.
     pub palette_error: Option<String>,
-    /// Dirty flag for the render loop: set whenever an `ingest_*` call
-    /// folds new data into the state OR a pulse decrements in
-    /// `tick_pulses`. The renderer checks this via `take_dirty` and
-    /// skips the synchronized-update + draw cycle when neither path
-    /// produced a visible change AND no pulse is mid-animation. Avoids
-    /// burning ~2-3 % of one core for an idle TUI on a quiet system.
-    /// Initialised `true` so the first frame paints unconditionally.
+    /// Dirty flag for the render loop: set whenever something visible
+    /// changes, a pulse that ends included. The renderer checks this via
+    /// `take_dirty` and skips the synchronized-update + draw cycle
+    /// otherwise. Initialised `true` so the first frame paints
+    /// unconditionally.
     is_dirty: bool,
     rates: RateCalculator,
     /// Per-cluster requests-per-second derived from `names::backend::REQUESTS`
@@ -600,6 +637,46 @@ pub struct App {
     /// ignores incoming `Snapshot`s so the visible state is frozen on
     /// the last frame. Toggled by F5 / `p`.
     pub paused: bool,
+}
+
+/// Direction of a sorted table, as its title and its header show it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortDirection {
+    Ascending,
+    Descending,
+}
+
+impl SortDirection {
+    fn reversed_if(self, reverse: bool) -> Self {
+        match (self, reverse) {
+            (direction, false) => direction,
+            (Self::Ascending, true) => Self::Descending,
+            (Self::Descending, true) => Self::Ascending,
+        }
+    }
+
+    /// `ordering`, that of two values from the smallest to the largest, in
+    /// this direction.
+    fn apply(self, ordering: std::cmp::Ordering) -> std::cmp::Ordering {
+        match self {
+            Self::Ascending => ordering,
+            Self::Descending => ordering.reverse(),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ascending => "asc",
+            Self::Descending => "desc",
+        }
+    }
+
+    pub fn arrow(self) -> &'static str {
+        match self {
+            Self::Ascending => "▲",
+            Self::Descending => "▼",
+        }
+    }
 }
 
 /// Columns the CLUSTERS pane can sort by. Cycled with `s`; reversed with
@@ -629,6 +706,16 @@ impl ClusterSortKey {
             Self::ErrorRate => "err%",
             Self::LatencyP99 => "p99",
             Self::BackendsAvailable => "backends",
+        }
+    }
+
+    /// The direction that puts first what the operator looks for: the ids in
+    /// order, the cluster with the fewest backends, and the largest value of
+    /// the other columns.
+    fn natural_direction(self) -> SortDirection {
+        match self {
+            Self::ClusterId | Self::BackendsAvailable => SortDirection::Ascending,
+            Self::Rps | Self::ErrorRate | Self::LatencyP99 => SortDirection::Descending,
         }
     }
 
@@ -673,6 +760,7 @@ impl App {
             last_listeners: None,
             last_certs: None,
             status: String::new(),
+            notice_since: None,
             should_quit: false,
             help_visible: false,
             cluster_sort: ClusterSortKey::ErrorRate,
@@ -695,19 +783,55 @@ impl App {
     }
 
     /// Read-and-clear the dirty flag for the renderer. Returns `true` when
-    /// the App folded new data or aged a pulse since the last frame; the
-    /// renderer combines this with `PulseTracker::has_active()` to decide
-    /// whether to repaint.
+    /// something visible changed since the last frame.
     pub fn take_dirty(&mut self) -> bool {
         std::mem::replace(&mut self.is_dirty, false)
     }
 
-    /// Force the next frame to redraw. Used by the render loop when it
-    /// drains an out-of-band status message (renewer error) into
-    /// `App::status` and the operator needs the F-key bar repainted on
-    /// the next tick even though no snapshot landed.
+    /// Force the next frame to redraw, even though no snapshot landed.
     pub fn mark_dirty(&mut self) {
         self.is_dirty = true;
+    }
+
+    /// The message to show in the status bar: the error of the palette, which
+    /// answers what the operator just typed, else the status.
+    pub fn notice(&self) -> Option<&str> {
+        let status = (!self.status.is_empty()).then_some(self.status.as_str());
+        self.palette_error.as_deref().or(status)
+    }
+
+    /// Show `message` in the status bar, in place of the previous one. The same
+    /// message again starts its time again: a failure that lasts stays on the
+    /// screen.
+    pub fn set_status(&mut self, message: String) {
+        self.status = message;
+        if self.palette_error.is_none() {
+            self.notice_since = None;
+        }
+        self.is_dirty = true;
+    }
+
+    /// Remove the message of the status bar. A status that waited behind the
+    /// error of the palette takes its place.
+    pub fn dismiss_notice(&mut self) {
+        if self.palette_error.take().is_none() {
+            self.status.clear();
+        }
+        self.notice_since = None;
+        self.is_dirty = true;
+    }
+
+    /// Remove the message of the status bar once it has been there for
+    /// [`NOTICE_DURATION`]. Called by the render loop at every frame. The time
+    /// does not run while the palette covers the bar.
+    pub fn tick_notice(&mut self, now: Instant) {
+        if self.palette_open || self.notice().is_none() {
+            return;
+        }
+        let since = *self.notice_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= NOTICE_DURATION {
+            self.dismiss_notice();
+        }
     }
 
     /// Fold an inbound transport `Snapshot` into the ring buffers. Called by
@@ -723,10 +847,11 @@ impl App {
         self.last_snapshot_at = Some(snap.received_at);
         self.fold_overview(&snap.metrics, snap.received_at);
         self.fold_h2_trends(&snap.metrics);
-        // Diff vs the last seen snapshot BEFORE replacing it, so the
-        // pulse tracker can emit ClusterDisappeared / BackendWentDown
-        // transitions against the previous set.
-        self.pulse.diff(&snap.metrics);
+        // Diff vs the last seen snapshot BEFORE replacing it. The first
+        // snapshot has nothing to be compared with, and tints no row.
+        if let Some(previous) = self.last_metrics.as_ref() {
+            self.pulse.diff(previous, &snap.metrics, snap.received_at);
+        }
         // Keep the latest `AggregatedMetrics` for the CLUSTERS / BACKENDS
         // panes. Cloning isn't cheap for very-high-cardinality fleets
         // (>1000 clusters), but in practice the master already paid this
@@ -766,21 +891,19 @@ impl App {
         }
     }
 
-    /// Advance the pulse tracker by one render frame. Called from the
-    /// render loop's draw step so pulses decay even when no new snapshot
-    /// arrived this frame. Sets the dirty flag when at least one pulse
-    /// was still active before the tick so the next frame paints the
-    /// fading tint instead of freezing it on screen.
-    pub fn tick_pulses(&mut self) {
-        if self.pulse.has_active() {
+    /// End the pulses whose time has passed, and have the next frame drawn
+    /// without them. Called by the render loop at every frame, since no
+    /// snapshot may arrive at that moment.
+    pub fn tick_pulses(&mut self, now: Instant) {
+        if self.pulse.tick(now) {
             self.is_dirty = true;
         }
-        self.pulse.tick();
     }
 
-    /// Build the per-cluster summary rows for the CLUSTERS pane. Computed
-    /// on demand (renderer call) rather than cached so the sort + reverse
-    /// state can change between frames without a full re-fold.
+    /// Build the per-cluster summary rows for the CLUSTERS pane, those of
+    /// the clusters that just disappeared included. Computed on demand
+    /// (renderer call) rather than cached so the sort + reverse state can
+    /// change between frames without a full re-fold.
     pub fn cluster_rows(&self) -> Vec<ClusterRow> {
         let metrics = match self.last_metrics.as_ref() {
             Some(m) => m,
@@ -789,162 +912,80 @@ impl App {
         let mut rows: Vec<ClusterRow> = metrics
             .clusters
             .iter()
-            .map(|(id, cm)| {
-                let requests = cluster_count_total(cm, names::backend::REQUESTS);
-                let errors_5xx: i64 = ERRORS_5XX.iter().map(|k| cluster_count_total(cm, k)).sum();
-                let p99_ms = cluster_p99_max(cm);
-                let p50_ms = cluster_p50_max(cm);
-                // Backends-up vs backends-total. Three reading paths,
-                // tried in order, so the column populates whatever
-                // metric_detail level or worker lifecycle stage the
-                // operator is in.
-                //
-                // 1. `cluster.total_backends` / `cluster.available_backends`
-                //    cluster-level rollup gauges. These are the
-                //    authoritative per-cluster aggregates published by
-                //    `BackendMap::record_cluster_availability` whenever a
-                //    backend registers, transitions, or first serves a
-                //    request. Survives the hourly counter clear.
-                // 2. Per-backend `backend.available` gauge summed across
-                //    `cm.backends[].metrics`. Populated under backend-
-                //    detail filing whenever a backend up/down event
-                //    fires. Independent of the cluster-level rollup so a
-                //    fresh worker before the first `record_cluster_…`
-                //    call still surfaces something.
-                // 3. `cm.backends.len()` as a last-resort total. Under
-                //    backend-detail every backend that emitted any
-                //    metric (bytes, response_time, requests) lands in
-                //    this Vec, so the cardinality is a useful lower
-                //    bound on "backends the worker has seen this
-                //    minute" even before any cluster-level gauge
-                //    arrives.
-                let rollup_total =
-                    gauge_value(cm.cluster.get(names::cluster::TOTAL_BACKENDS)).unwrap_or(0) as u32;
-                let rollup_available =
-                    gauge_value(cm.cluster.get(names::cluster::AVAILABLE_BACKENDS)).unwrap_or(0)
-                        as u32;
-                let backend_available_sum: u32 = cm
-                    .backends
-                    .iter()
-                    .filter_map(|b| gauge_value(b.metrics.get(names::backend::AVAILABLE)))
-                    .map(|v| v as u32)
-                    .sum();
-                let backends_total = if rollup_total > 0 {
-                    rollup_total
-                } else {
-                    cm.backends.len() as u32
-                };
-                // Final fallback: if the rollup gauge hasn't been
-                // published yet and no per-backend gauge is
-                // present either, assume every backend the worker
-                // has observed is up. The first health-check
-                // failure / `record_cluster_availability` call
-                // refreshes this with the authoritative value.
-                let backends_available = if rollup_total == 0 && backend_available_sum == 0 {
-                    cm.backends.len() as u32
-                } else {
-                    rollup_available.max(backend_available_sum)
-                };
-                let error_rate_pct = if requests > 0 {
-                    (errors_5xx as f64 / requests as f64) * 100.0
-                } else {
-                    0.0
-                };
-                ClusterRow {
-                    cluster_id: id.clone(),
-                    rps: self.cluster_rps.get(id).copied().unwrap_or(0),
-                    error_rate_pct,
-                    p50_ms,
-                    p99_ms,
-                    backends_total,
-                    backends_available,
-                }
-            })
+            .map(|(id, cm)| cluster_row(id, cm, self.cluster_rps.get(id).copied().unwrap_or(0)))
+            .chain(self.pulse.gone_clusters().cloned())
             .collect();
+        let direction = self.cluster_sort_direction();
         rows.sort_by(|a, b| {
-            use std::cmp::Ordering;
-            let ord = match self.cluster_sort {
+            let ascending = match self.cluster_sort {
                 ClusterSortKey::ClusterId => a.cluster_id.cmp(&b.cluster_id),
-                ClusterSortKey::Rps => a.rps.cmp(&b.rps).reverse(),
-                ClusterSortKey::ErrorRate => a
-                    .error_rate_pct
-                    .partial_cmp(&b.error_rate_pct)
-                    .unwrap_or(Ordering::Equal)
-                    .reverse(),
-                ClusterSortKey::LatencyP99 => a.p99_ms.cmp(&b.p99_ms).reverse(),
+                ClusterSortKey::Rps => a.rps.cmp(&b.rps),
+                ClusterSortKey::ErrorRate => a.error_rate_pct.total_cmp(&b.error_rate_pct),
+                ClusterSortKey::LatencyP99 => a.p99_ms.cmp(&b.p99_ms),
                 ClusterSortKey::BackendsAvailable => {
                     a.backends_available.cmp(&b.backends_available)
                 }
             };
-            if self.cluster_sort_reverse {
-                ord.reverse()
-            } else {
-                ord
-            }
+            // Rows of equal rank keep one order from frame to frame.
+            direction
+                .apply(ascending)
+                .then_with(|| a.cluster_id.cmp(&b.cluster_id))
         });
         rows
     }
 
+    /// The direction the CLUSTERS table is sorted in.
+    pub fn cluster_sort_direction(&self) -> SortDirection {
+        self.cluster_sort
+            .natural_direction()
+            .reversed_if(self.cluster_sort_reverse)
+    }
+
+    /// The direction the BACKENDS table is sorted in.
+    pub fn backend_sort_direction(&self) -> SortDirection {
+        self.backend_sort
+            .natural_direction()
+            .reversed_if(self.backend_sort_reverse)
+    }
+
     /// Build the per-backend rows for the BACKENDS pane. Flattens every
-    /// `(cluster_id, BackendMetrics)` pair across the freshest snapshot.
+    /// `(cluster_id, BackendMetrics)` pair across the freshest snapshot, and
+    /// adds the backends that just disappeared.
     /// Sorted per `backend_sort` / `backend_sort_reverse`.
     pub fn backend_rows(&self) -> Vec<BackendRow> {
         let metrics = match self.last_metrics.as_ref() {
             Some(m) => m,
             None => return Vec::new(),
         };
-        let mut rows: Vec<BackendRow> = Vec::new();
-        for (cluster_id, cm) in &metrics.clusters {
-            for bm in &cm.backends {
+        let mut rows: Vec<BackendRow> = backends_of(metrics)
+            .map(|(cluster_id, backend)| {
                 // Per-second rate from the cumulative `BYTES_IN`/`OUT`
                 // counters. The rate map is populated by `fold_overview`
                 // on every snapshot so the lookup is constant-time and
                 // the row stays in lock-step with the freshest poll.
-                let key = (cluster_id.clone(), bm.backend_id.clone());
+                let key = (cluster_id.to_owned(), backend.backend_id.to_owned());
                 let bw_in_bps = self.backend_rate_in_bps.get(&key).copied().unwrap_or(0.0);
                 let bw_out_bps = self.backend_rate_out_bps.get(&key).copied().unwrap_or(0.0);
-                rows.push(BackendRow {
-                    cluster_id: cluster_id.clone(),
-                    backend_id: bm.backend_id.clone(),
-                    bw_in_bps,
-                    bw_out_bps,
-                    connections: gauge_value(
-                        bm.metrics.get(names::backend::CONNECTIONS_PER_BACKEND),
-                    )
-                    .unwrap_or(0),
-                    p50_ms: percentile_p50_ms(bm.metrics.get(names::backend::RESPONSE_TIME))
-                        .unwrap_or(0),
-                    p99_ms: percentile_p99_ms(bm.metrics.get(names::backend::RESPONSE_TIME))
-                        .unwrap_or(0),
-                    requests_total: count_value(bm.metrics.get(names::backend::REQUESTS))
-                        .unwrap_or(0) as u64,
-                });
-            }
-        }
+                backend_row(cluster_id, backend, bw_in_bps, bw_out_bps)
+            })
+            .chain(self.pulse.gone_backends().cloned())
+            .collect();
+        let direction = self.backend_sort.natural_direction();
         rows.sort_by(|a, b| {
-            use std::cmp::Ordering;
-            let ord = match self.backend_sort {
-                BackendSortKey::ClusterId => a
-                    .cluster_id
-                    .cmp(&b.cluster_id)
-                    .then(a.backend_id.cmp(&b.backend_id)),
+            let ascending = match self.backend_sort {
+                BackendSortKey::ClusterId => a.cluster_id.cmp(&b.cluster_id),
                 BackendSortKey::BackendId => a.backend_id.cmp(&b.backend_id),
                 BackendSortKey::Bandwidth => {
-                    let abw = a.bw_in_bps + a.bw_out_bps;
-                    let bbw = b.bw_in_bps + b.bw_out_bps;
-                    abw.partial_cmp(&bbw).unwrap_or(Ordering::Equal).reverse()
+                    (a.bw_in_bps + a.bw_out_bps).total_cmp(&(b.bw_in_bps + b.bw_out_bps))
                 }
-                BackendSortKey::Connections => a.connections.cmp(&b.connections).reverse(),
-                BackendSortKey::LatencyP99 => a.p99_ms.cmp(&b.p99_ms).reverse(),
-                BackendSortKey::Requests => a.requests_total.cmp(&b.requests_total).reverse(),
+                BackendSortKey::Connections => a.connections.cmp(&b.connections),
+                BackendSortKey::LatencyP99 => a.p99_ms.cmp(&b.p99_ms),
+                BackendSortKey::Requests => a.requests_total.cmp(&b.requests_total),
             };
-            // `Ordering::reverse` chains nicely with `.then()` above; if all
-            // primary keys tie we drop to (cluster_id, backend_id) lex order
-            // for a deterministic on-screen layout. The comparator MUST
-            // return `Equal` on full-tie; the reverse direction is applied
-            // by `rows.reverse()` after the sort. Returning `Greater` on
-            // self-comparison would violate strict-weak-ordering.
-            ord.then_with(|| a.cluster_id.cmp(&b.cluster_id))
+            // Rows of equal rank keep one order from frame to frame.
+            direction
+                .apply(ascending)
+                .then_with(|| a.cluster_id.cmp(&b.cluster_id))
                 .then_with(|| a.backend_id.cmp(&b.backend_id))
         });
         if self.backend_sort_reverse {
@@ -1061,10 +1102,9 @@ impl App {
         let max_p99_ms = m.clusters.values().map(cluster_p99_max).max().unwrap_or(0);
         self.overview.latency_p99_ms.push(max_p99_ms);
 
-        // Saturation: prefer `slab.usage_percent`; fall back to
-        // `client.connections` / `client.connections_max` ratio when the
-        // gauge isn't surfaced. Both are gauges so they survive the hourly
-        // counter clear unchanged.
+        // The slab of the fullest worker (`GaugeMerge::of` in
+        // `crates/command/src/proto/mod.rs`), or its buffers when no worker
+        // gives the gauge of the slab.
         let saturation = gauge_value(m.proxying.get(names::slab::USAGE_PERCENT))
             .or_else(|| gauge_value(m.proxying.get(names::buffer::USAGE_PERCENT)))
             .map(|v| v.min(100))
@@ -1109,6 +1149,7 @@ impl App {
         self.palette_open = true;
         self.palette_input = tui_input::Input::default();
         self.palette_error = None;
+        self.notice_since = None;
         self.is_dirty = true;
     }
 
@@ -1147,6 +1188,7 @@ impl App {
                 "" => {} // empty command — just close the palette
                 other => {
                     self.palette_error = Some(format!("unknown command: :{other}"));
+                    self.notice_since = None;
                     self.palette_open = false;
                     // Clear the input on the unknown-command path too so
                     // the next `:` keypress opens a fresh palette rather
@@ -1258,7 +1300,7 @@ fn cluster_p50_max(cm: &ClusterMetrics) -> u64 {
 }
 
 /// Per-cluster row produced by `App::cluster_rows`. Pure data; the renderer
-/// turns this into a `Row` widget. Pulse-tint state comes in week 3.
+/// turns this into a `Row` widget.
 #[derive(Debug, Clone)]
 pub struct ClusterRow {
     pub cluster_id: String,
@@ -1271,6 +1313,81 @@ pub struct ClusterRow {
     pub p99_ms: u64,
     pub backends_total: u32,
     pub backends_available: u32,
+    /// The cluster is no longer in the metrics: the row holds its last
+    /// values, and stays for [`PULSE_DURATION`].
+    pub gone: bool,
+}
+
+fn cluster_row(id: &str, cm: &ClusterMetrics, rps: u64) -> ClusterRow {
+    let requests = cluster_count_total(cm, names::backend::REQUESTS);
+    let errors_5xx: i64 = ERRORS_5XX.iter().map(|k| cluster_count_total(cm, k)).sum();
+    let p99_ms = cluster_p99_max(cm);
+    let p50_ms = cluster_p50_max(cm);
+    // Backends-up vs backends-total. Three reading paths,
+    // tried in order, so the column populates whatever
+    // metric_detail level or worker lifecycle stage the
+    // operator is in.
+    //
+    // 1. `cluster.total_backends` / `cluster.available_backends`
+    //    cluster-level rollup gauges. These are the
+    //    authoritative per-cluster aggregates published by
+    //    `BackendMap::record_cluster_availability` whenever a
+    //    backend registers, transitions, or first serves a
+    //    request.
+    // 2. Per-backend `backend.available` gauge summed across
+    //    `cm.backends[].metrics`. Populated under backend-
+    //    detail filing whenever a backend up/down event
+    //    fires. Independent of the cluster-level rollup so a
+    //    fresh worker before the first `record_cluster_…`
+    //    call still surfaces something.
+    // 3. `cm.backends.len()` as a last-resort total. Under
+    //    backend-detail every backend that emitted any
+    //    metric (bytes, response_time, requests) lands in
+    //    this Vec, so the cardinality is a useful lower
+    //    bound on "backends the worker has seen this
+    //    minute" even before any cluster-level gauge
+    //    arrives.
+    let rollup_total =
+        gauge_value(cm.cluster.get(names::cluster::TOTAL_BACKENDS)).unwrap_or(0) as u32;
+    let rollup_available =
+        gauge_value(cm.cluster.get(names::cluster::AVAILABLE_BACKENDS)).unwrap_or(0) as u32;
+    let backend_available_sum: u32 = cm
+        .backends
+        .iter()
+        .filter_map(|b| gauge_value(b.metrics.get(names::backend::AVAILABLE)))
+        .map(|v| v as u32)
+        .sum();
+    let backends_total = if rollup_total > 0 {
+        rollup_total
+    } else {
+        cm.backends.len() as u32
+    };
+    // Final fallback: if the rollup gauge hasn't been
+    // published yet and no per-backend gauge is
+    // present either, assume every backend the worker
+    // has observed is up. The first health-check
+    // failure / `record_cluster_availability` call
+    // refreshes this with the authoritative value.
+    let backends_available = if rollup_total == 0 && backend_available_sum == 0 {
+        cm.backends.len() as u32
+    } else {
+        rollup_available.max(backend_available_sum)
+    };
+    let error_rate_pct = if requests > 0 {
+        (errors_5xx as f64 / requests as f64) * 100.0
+    } else {
+        0.0
+    };
+    ClusterRow {
+        cluster_id: id.to_owned(),
+        rps,
+        error_rate_pct,
+        p50_ms,
+        p99_ms,
+        backends_total,
+        backends_available,
+        gone: false,
+    }
 }
 
 /// Per-backend row produced by `App::backend_rows`. Flattens every
@@ -1281,9 +1398,8 @@ pub struct BackendRow {
     pub backend_id: String,
     /// Per-second bytes received from the backend (`BYTES_IN`). The
     /// renderer scales `× 8` to bits/sec and formats with a Kbps /
-    /// Mbps / Gbps suffix. `0.0` on the first observation and after
-    /// the hourly counter clear (the RateCalculator emits `Some(0.0)`
-    /// on monotonic decrease rather than a negative spike).
+    /// Mbps / Gbps suffix. `0.0` on the first observation, and when the
+    /// counter went backwards (see [`RateCalculator`]).
     pub bw_in_bps: f64,
     /// Per-second bytes sent to the backend (`BYTES_OUT`).
     pub bw_out_bps: f64,
@@ -1291,6 +1407,30 @@ pub struct BackendRow {
     pub p50_ms: u64,
     pub p99_ms: u64,
     pub requests_total: u64,
+    /// The backend is no longer in the metrics: the row holds its last
+    /// values, and stays for [`PULSE_DURATION`].
+    pub gone: bool,
+}
+
+fn backend_row(
+    cluster_id: &str,
+    bm: &BackendMetrics,
+    bw_in_bps: f64,
+    bw_out_bps: f64,
+) -> BackendRow {
+    let response_time = bm.metrics.get(names::backend::RESPONSE_TIME);
+    BackendRow {
+        cluster_id: cluster_id.to_owned(),
+        backend_id: bm.backend_id.to_owned(),
+        bw_in_bps,
+        bw_out_bps,
+        connections: gauge_value(bm.metrics.get(names::backend::CONNECTIONS_PER_BACKEND))
+            .unwrap_or(0),
+        p50_ms: percentile_p50_ms(response_time).unwrap_or(0),
+        p99_ms: percentile_p99_ms(response_time).unwrap_or(0),
+        requests_total: count_value(bm.metrics.get(names::backend::REQUESTS)).unwrap_or(0) as u64,
+        gone: false,
+    }
 }
 
 /// Sort columns for the BACKENDS pane. Default `Bandwidth` (back_bytes_out
@@ -1326,6 +1466,17 @@ impl BackendSortKey {
         }
     }
 
+    /// The direction that puts first what the operator looks for: the ids in
+    /// order, and the largest value of the other columns.
+    fn natural_direction(self) -> SortDirection {
+        match self {
+            Self::ClusterId | Self::BackendId => SortDirection::Ascending,
+            Self::Bandwidth | Self::Connections | Self::LatencyP99 | Self::Requests => {
+                SortDirection::Descending
+            }
+        }
+    }
+
     pub fn cycle(self) -> Self {
         let idx = Self::ALL.iter().position(|k| *k == self).unwrap_or(0);
         Self::ALL[(idx + 1) % Self::ALL.len()]
@@ -1334,6 +1485,8 @@ impl BackendSortKey {
 
 #[cfg(test)]
 mod tests {
+    use sozu_command_lib::proto::command::WorkerMetrics;
+
     use super::*;
 
     #[test]
@@ -1504,14 +1657,332 @@ mod tests {
 
     #[test]
     fn rate_calculator_emits_zero_on_hourly_reset() {
-        // Sōzu's `LocalDrain::clear` drops `Count`/`Time` every hour; a
-        // counter going backwards must not produce a negative rate.
+        // `sozu metrics clear` empties the counters, and the counts of a
+        // worker that is replaced leave the sum: a counter going backwards
+        // must not produce a negative rate.
         let mut rc = RateCalculator::default();
         let t0 = Instant::now();
         let _ = rc.record("k", 500, t0);
         let t1 = t0 + std::time::Duration::from_secs(1);
         let r = rc.record("k", 10, t1).unwrap();
         assert_eq!(r, 0.0);
+    }
+
+    /// A snapshot received at `at`. Each cluster has one backend, `b1`, whose
+    /// availability is given; `None` is a cluster without a backend.
+    fn snapshot(at: Instant, clusters: &[(&str, Option<u64>)]) -> Snapshot {
+        let gauge = |value| FilteredMetrics {
+            inner: Some(filtered_metrics::Inner::Gauge(value)),
+        };
+        let mut metrics = AggregatedMetrics::default();
+        for (id, available) in clusters {
+            let mut cluster = ClusterMetrics::default();
+            if let Some(available) = *available {
+                cluster.backends.push(BackendMetrics {
+                    backend_id: "b1".to_owned(),
+                    metrics: [(names::backend::AVAILABLE.to_owned(), gauge(available))].into(),
+                });
+            }
+            metrics.clusters.insert((*id).to_owned(), cluster);
+        }
+        Snapshot {
+            metrics,
+            received_at: at,
+        }
+    }
+
+    const JUST_BEFORE: Duration = Duration::from_millis(3_900);
+
+    #[test]
+    fn a_tint_lasts_four_seconds() {
+        let mut app = App::new();
+        let start = Instant::now();
+        app.ingest_snapshot(&snapshot(start, &[("a", None)]));
+        assert_eq!(app.pulse.len(), 0, "the first snapshot changes nothing");
+
+        let added = start + Duration::from_secs(1);
+        app.ingest_snapshot(&snapshot(added, &[("a", None), ("b", None)]));
+        assert_eq!(app.pulse.cluster_pulse("a"), None);
+        let _ = app.take_dirty();
+
+        // The render loop calls it at each frame, some 120 times in 4 s.
+        for millis in (0..=3_900).step_by(33) {
+            app.tick_pulses(added + Duration::from_millis(millis));
+        }
+        assert_eq!(app.pulse.cluster_pulse("b"), Some(PulseKind::Appeared));
+        assert!(!app.take_dirty(), "a tint that stays is not drawn again");
+
+        app.tick_pulses(added + PULSE_DURATION);
+        assert_eq!(app.pulse.cluster_pulse("b"), None);
+        assert!(app.take_dirty(), "the frame without the tint is to draw");
+    }
+
+    #[test]
+    fn a_cluster_that_disappeared_keeps_its_row_for_four_seconds() {
+        let mut app = App::new();
+        let start = Instant::now();
+        app.ingest_snapshot(&snapshot(start, &[("a", None), ("b", Some(1))]));
+        let removed = start + Duration::from_secs(1);
+        app.ingest_snapshot(&snapshot(removed, &[("a", None)]));
+
+        // The snapshots go on, and the row outlives them.
+        app.ingest_snapshot(&snapshot(removed + Duration::from_secs(1), &[("a", None)]));
+        app.tick_pulses(removed + JUST_BEFORE);
+        let rows = app.cluster_rows();
+        assert_eq!(rows.len(), 2);
+        let gone: Vec<&ClusterRow> = rows.iter().filter(|row| row.gone).collect();
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].cluster_id, "b");
+        assert_eq!(gone[0].backends_total, 1, "the row holds the last values");
+        assert_eq!(app.pulse.cluster_pulse("b"), Some(PulseKind::Disappeared));
+        // Its backend went with it.
+        let rows = app.backend_rows();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].gone);
+        assert_eq!(
+            app.pulse.backend_pulse("b", "b1"),
+            Some(PulseKind::WentDown)
+        );
+
+        app.tick_pulses(removed + PULSE_DURATION);
+        assert_eq!(app.cluster_rows().len(), 1);
+        assert!(app.backend_rows().is_empty());
+        assert_eq!(app.pulse.len(), 0);
+    }
+
+    #[test]
+    fn a_cluster_that_is_back_has_one_row() {
+        let mut app = App::new();
+        let start = Instant::now();
+        let second = |n| start + Duration::from_secs(n);
+        app.ingest_snapshot(&snapshot(second(0), &[("a", Some(1))]));
+        app.ingest_snapshot(&snapshot(second(1), &[]));
+        app.ingest_snapshot(&snapshot(second(2), &[("a", Some(1))]));
+        let rows = app.cluster_rows();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].gone);
+        assert_eq!(app.pulse.cluster_pulse("a"), Some(PulseKind::Appeared));
+        assert_eq!(app.backend_rows().len(), 1);
+        assert_eq!(app.pulse.backend_pulse("a", "b1"), None, "it is up");
+    }
+
+    #[test]
+    fn a_backend_that_is_back_and_down_has_one_row() {
+        let mut app = App::new();
+        let start = Instant::now();
+        let second = |n| start + Duration::from_secs(n);
+        app.ingest_snapshot(&snapshot(second(0), &[("a", Some(1))]));
+        app.ingest_snapshot(&snapshot(second(1), &[("a", None)]));
+        assert!(app.backend_rows()[0].gone);
+        app.ingest_snapshot(&snapshot(second(2), &[("a", Some(0))]));
+        let rows = app.backend_rows();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].gone);
+        assert_eq!(
+            app.pulse.backend_pulse("a", "b1"),
+            Some(PulseKind::WentDown),
+            "it is still down"
+        );
+    }
+
+    /// Two clusters and two backends of which every sortable value differs, so
+    /// that each column has one ascending order.
+    fn sortable_app() -> App {
+        let count = |value| FilteredMetrics {
+            inner: Some(filtered_metrics::Inner::Count(value)),
+        };
+        let gauge = |value| FilteredMetrics {
+            inner: Some(filtered_metrics::Inner::Gauge(value)),
+        };
+        let percentiles = |p_99| FilteredMetrics {
+            inner: Some(filtered_metrics::Inner::Percentiles(
+                sozu_command_lib::proto::command::Percentiles {
+                    p_99,
+                    ..Default::default()
+                },
+            )),
+        };
+        let mut app = App::new();
+        let start = Instant::now();
+        for tick in 0..2 {
+            let mut metrics = AggregatedMetrics::default();
+            for (id, rank) in [("a", 1), ("b", 2)] {
+                let values = [
+                    (names::backend::REQUESTS, count(rank * 10 * tick)),
+                    (names::backend::BYTES_IN, count(rank * 1_000 * tick)),
+                    (names::backend::RESPONSE_TIME, percentiles(rank as u64)),
+                    (names::backend::CONNECTIONS_PER_BACKEND, gauge(rank as u64)),
+                ];
+                let backend = BackendMetrics {
+                    backend_id: format!("{id}1"),
+                    metrics: values.map(|(k, v)| (k.to_owned(), v)).into(),
+                };
+                let cluster = [
+                    (names::http_status::S500, count(rank * rank)),
+                    (names::cluster::TOTAL_BACKENDS, gauge(2)),
+                    (names::cluster::AVAILABLE_BACKENDS, gauge(rank as u64)),
+                ];
+                metrics.clusters.insert(
+                    id.to_owned(),
+                    ClusterMetrics {
+                        cluster: cluster.map(|(k, v)| (k.to_owned(), v)).into(),
+                        backends: vec![backend],
+                    },
+                );
+            }
+            app.ingest_snapshot(&Snapshot {
+                metrics,
+                received_at: start + Duration::from_secs(tick as u64),
+            });
+        }
+        app
+    }
+
+    /// The title and the arrow of a table say in which direction it is sorted,
+    /// for each column and once reversed.
+    #[test]
+    fn the_direction_of_a_table_is_the_one_of_its_rows() {
+        let mut app = sortable_app();
+        // "a" has the smallest value of every column.
+        let direction_of = |first: &str| match first {
+            "a" => SortDirection::Ascending,
+            _ => SortDirection::Descending,
+        };
+        for reverse in [false, true] {
+            for &key in ClusterSortKey::ALL {
+                app.cluster_sort = key;
+                app.cluster_sort_reverse = reverse;
+                let rows = app.cluster_rows();
+                assert_eq!(
+                    app.cluster_sort_direction(),
+                    direction_of(&rows[0].cluster_id),
+                    "clusters by {}, reverse: {reverse}",
+                    key.label()
+                );
+            }
+            for &key in BackendSortKey::ALL {
+                app.backend_sort = key;
+                app.backend_sort_reverse = reverse;
+                let rows = app.backend_rows();
+                assert_eq!(
+                    app.backend_sort_direction(),
+                    direction_of(&rows[0].cluster_id),
+                    "backends by {}, reverse: {reverse}",
+                    key.label()
+                );
+            }
+        }
+        app.cluster_sort = ClusterSortKey::ClusterId;
+        app.cluster_sort_reverse = false;
+        assert_eq!(app.cluster_sort_direction().label(), "asc");
+        assert_eq!(app.cluster_sort_direction().arrow(), "▲");
+    }
+
+    /// The snapshot of workers that give these gauges: `slab.usage_percent`, and
+    /// the backends of the cluster `demo` that they find available, out of two.
+    fn snapshot_of_workers(workers: &[(u64, u64)]) -> Snapshot {
+        let gauge = |name: &str, value| {
+            let inner = Some(filtered_metrics::Inner::Gauge(value));
+            (name.to_owned(), FilteredMetrics { inner })
+        };
+        let mut metrics = AggregatedMetrics::default();
+        for (id, (slab, available)) in workers.iter().enumerate() {
+            let demo = ClusterMetrics {
+                cluster: [
+                    gauge(names::cluster::AVAILABLE_BACKENDS, *available),
+                    gauge(names::cluster::TOTAL_BACKENDS, 2),
+                ]
+                .into(),
+                backends: Vec::new(),
+            };
+            let worker = WorkerMetrics {
+                proxy: [gauge(names::slab::USAGE_PERCENT, *slab)].into(),
+                clusters: [("demo".to_owned(), demo)].into(),
+            };
+            metrics.workers.insert(id.to_string(), worker);
+        }
+        metrics.merge_metrics();
+        Snapshot {
+            metrics,
+            received_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn four_workers_at_a_fifth_of_their_slab_are_not_saturated() {
+        let mut app = App::new();
+        app.ingest_snapshot(&snapshot_of_workers(&[(20, 2), (20, 2), (20, 2), (20, 2)]));
+        assert_eq!(app.overview.saturation_pct.last(), Some(20));
+        assert_eq!(app.thresholds.critical_message(&app.overview), None);
+
+        app.ingest_snapshot(&snapshot_of_workers(&[(20, 2), (85, 2), (20, 2), (20, 2)]));
+        assert_eq!(app.overview.saturation_pct.last(), Some(85));
+        assert_eq!(
+            app.thresholds.critical_message(&app.overview),
+            Some("SATURATION")
+        );
+    }
+
+    #[test]
+    fn a_cluster_shows_its_backends_once_with_several_workers() {
+        let mut app = App::new();
+        app.ingest_snapshot(&snapshot_of_workers(&[(20, 2), (20, 2)]));
+        let rows = app.cluster_rows();
+        assert_eq!((rows[0].backends_available, rows[0].backends_total), (2, 2));
+
+        app.ingest_snapshot(&snapshot_of_workers(&[(20, 2), (20, 1)]));
+        let rows = app.cluster_rows();
+        assert_eq!((rows[0].backends_available, rows[0].backends_total), (1, 2));
+    }
+
+    #[test]
+    fn a_status_stays_for_ten_seconds() {
+        let mut app = App::new();
+        app.set_status("no lease".to_owned());
+        let shown = Instant::now();
+        app.tick_notice(shown);
+        let _ = app.take_dirty();
+
+        app.tick_notice(shown + Duration::from_millis(9_900));
+        assert_eq!(app.notice(), Some("no lease"));
+        assert!(!app.take_dirty(), "nothing changed on the screen");
+        app.tick_notice(shown + NOTICE_DURATION);
+        assert_eq!(app.notice(), None);
+        assert!(app.take_dirty(), "the frame without the message is to draw");
+    }
+
+    #[test]
+    fn a_status_that_repeats_itself_stays() {
+        let mut app = App::new();
+        let start = Instant::now();
+        for second in 0..30 {
+            app.set_status("snapshot poll error".to_owned());
+            app.tick_notice(start + Duration::from_secs(second));
+            assert_eq!(app.notice(), Some("snapshot poll error"));
+        }
+    }
+
+    /// An error of the palette comes first, goes like any other message, and
+    /// the status behind it then has its ten seconds.
+    #[test]
+    fn a_palette_error_does_not_hide_the_status_for_good() {
+        let mut app = App::new();
+        let start = Instant::now();
+        app.set_status("no lease".to_owned());
+        app.tick_notice(start);
+        app.open_palette();
+        app.palette_input = tui_input::Input::new("nope".to_owned());
+        app.apply_palette();
+        assert_eq!(app.notice(), Some("unknown command: :nope"));
+
+        let typed = start + Duration::from_secs(5);
+        app.tick_notice(typed);
+        app.tick_notice(typed + NOTICE_DURATION);
+        assert_eq!(app.notice(), Some("no lease"));
+        app.tick_notice(typed + NOTICE_DURATION);
+        assert_eq!(app.notice(), Some("no lease"), "its time starts now");
+        app.dismiss_notice();
+        assert_eq!(app.notice(), None);
     }
 
     #[test]

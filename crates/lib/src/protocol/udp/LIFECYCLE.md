@@ -61,7 +61,7 @@ The two halves talk over a narrow message contract in `mod.rs`:
 
 - **`ManagerInput<'a>`** (`mod.rs`) — what the shell feeds in:
   `ClientDatagram { src, dst, payload, backends }` (`mod.rs`; `dst` is the
-  address the datagram arrived on, the PPv2 destination; `backends` is the
+  address announced as the PPv2 destination, §8; `backends` is the
   `BackendSource` view the core selects from, lent for this datagram only),
   `BackendDatagram { flow, payload }` (`mod.rs`, already tagged with the owning
   flow) and `Config(ConfigEvent)` (`mod.rs`). Inputs **borrow** the recv buffer.
@@ -75,7 +75,9 @@ The two halves talk over a narrow message contract in `mod.rs`:
   announced twice, `Metric(DatagramDropped(reason))` and `Drop(reason)`
   (`UdpManager::drop_datagram`, `manager.rs`); the shell counts the metric
   event and ignores the `Drop` output (`drain_outputs`, `udp.rs`), so one drop
-  moves `udp.datagrams.dropped` and its reason counter once.
+  moves `udp.datagrams.dropped` and its reason counter once. A datagram that the
+  core accepted and that is then lost on its way out moves the same two, once
+  (§12 item 4).
 
 The **single owned copy** the design permits is the admission copy: the borrowed
 recv buffer is materialised into an owned `Transmit::payload: Vec<u8>`
@@ -216,12 +218,14 @@ an exchange is over.
 conversation (`displaceable`, exact by `check_invariants` (9)), so a table of
 conversations sheds a newcomer without looking at the slab, as a full table
 always did: what refusing a datagram costs does not grow with the table. When
-there is a flow to displace, choosing it is one pass over the slab
-(`UdpManager::displaceable_flow`), on top of the one `UdpManager::reschedule`
-makes for the admission, as it does for every forwarded datagram: a
-displacement costs two passes where a forward costs one. The displaced flow is
-removed without a pass of its own (`UdpManager::remove_flow`), since the
-admission reschedules over the table the shell will see.
+there is a flow to displace, `UdpManager::displaceable_flow` searches the deadline
+index (§7), whose order is the one asked for, up to the first flow that is not a
+conversation: it looks at the conversations that time out before that flow, and
+at no other flow of the table
+(`prop_the_flow_displaced_is_the_one_a_pass_over_the_slab_finds` compares it with
+a pass over the whole slab). `UdpManager::remove_flow` removes the displaced flow
+without arming the timer, since the admission reschedules over the table the
+shell will see.
 
 **What the operator sees.** `udp.flows.evicted.table_full` counts each
 displacement (also in `udp.flows.evicted`), `udp.flows.shed` each refusal, and
@@ -399,7 +403,7 @@ table holds (§13). The index is kept in step at the three places a deadline
 is born, moves or dies: admission (`UdpManager::on_client_datagram`), a
 forwarded datagram in either direction (`move_deadline`, which
 `UdpManager::forward_on_existing_flow` and `UdpManager::on_backend_datagram`
-call around `UdpFlow::touch`), and `UdpManager::close_flow`. A reply can move a
+call around `UdpFlow::touch`), and `UdpManager::remove_flow`. A reply can move a
 deadline EARLIER, since `back_timeout` may be shorter than `front_timeout`,
 and the index follows it either way
 (`a_reply_that_shortens_a_deadline_moves_the_timer_with_it`). Two flows that
@@ -463,7 +467,10 @@ so host load cannot move the arming or the early fire past the deadline.)
 Every close path emits `FlowEvicted` then `CloseFlow` (`UdpManager::close_flow`,
 `manager.rs`); the shell's `on_close_flow` (`udp.rs`) closes the
 upstream socket, drops the token maps, frees the slab slot and decrements
-`udp.active_flows` **exactly once**. `abort_flow` / `close_all` reuse the same
+`udp.active_flows` **exactly once**. It then writes one `info` line, `flow closed: `
+followed by the reason (`idle`, `responses reached`, `requests reached`, `drain`,
+`aborted`, `displaced`: `CloseReason::as_str`, `flow.rs`), which it reads from
+`UdpManager::last_close_reason` (`manager.rs`). `abort_flow` / `close_all` reuse the same
 path, so the gauge cannot leak on listener remove / deactivate / soft-stop
 (`UdpProxy::remove_listener` / `give_back_listener` / `notify`'s stop arms, `udp.rs`,
 all through `close_all_flows`). Idempotent:
@@ -484,26 +491,37 @@ version+command byte (offset 12) is `0x21` and the family+transport byte
 the **real (pre-NAT) client** as the PPv2 source and the **address the client
 contacted** as the destination, as the spec defines it and as the TCP serializer
 does (`SendProxyProtocol::back_writable` in
-`crates/lib/src/protocol/proxy_protocol/send.rs` uses the accepted socket's
-`local_addr()`). The backend the datagram is forwarded to never appears in the
-header. `prepend_dgram_header` (`proxy_protocol.rs`) splices it in front of the
-owned payload. Mixed-family (a v4/v6 mismatch the datapath never produces, since
-a datagram's source and the socket it arrived on share a family) falls back to an
-`AF_UNSPEC` zero-length block per the spec (the mixed-family arm of `dgram_header`).
+`crates/lib/src/protocol/proxy_protocol/send.rs`). The backend the datagram is
+forwarded to never appears in the header. `prepend_dgram_header`
+(`proxy_protocol.rs`) splices it in front of the owned payload. A mixed-family
+pair falls back to an `AF_UNSPEC` zero-length block per the spec (the mixed-family
+arm of `dgram_header`), which costs the backend the client address. The datapath
+never produces one: a datagram's source and the socket it arrived on share a
+family, and `announced_destination` keeps that family when it answers the
+listener's `public_address`.
 
 The destination reaches the core per datagram, as `ManagerInput::ClientDatagram`'s
 `dst` (`mod.rs`), and `UdpManager::forward_admission_datagram` and
 `UdpManager::forward_on_existing_flow` (`manager.rs`) pass it to
-`prepend_dgram_header`, so both modes below carry it. The shell fills it from
-`UdpListener::local_address` (`crates/lib/src/udp.rs`), the bound address read once
-from `local_addr()` when `UdpListener::activate` registers the socket.
+`prepend_dgram_header`, so both modes below carry it. The shell
+(`UdpListenerSession::ingest_client`, `crates/lib/src/udp.rs`) fills it with
+`announced_destination`
+(`crates/lib/src/protocol/proxy_protocol/header.rs`), which the TCP `send` state
+shares: the listener's `public_address` when it is set and of the client's family,
+otherwise `UdpListener::local_address`, the bound address read once from
+`local_addr()` when `UdpListener::activate` registers the socket. An IPv4
+`public_address` is announced to the IPv4 clients of a dual-stack `[::]` socket in
+its IPv4-mapped form, as their own address is. It is computed for each datagram, so
+a patched `public_address` reaches the flows already open when
+`proxy_protocol_every_datagram` is set, and new flows only when it is not.
 
 **Wildcard binds.** A listener bound to `0.0.0.0` or `::` has no single address
 the client contacted, and Sōzu does not read the datagram's real destination
 from the packet (`IP_PKTINFO` / `IPV6_RECVPKTINFO` ancillary data on
-`recvmsg(2)`). On such a listener the PPv2 destination is the bound address as
-it is: the right port, an unspecified IP (`0.0.0.0` / `::`). Bind the listener to
-the address clients reach when the backend needs the destination IP. The
+`recvmsg(2)`). Without a `public_address`, the PPv2 destination of such a listener
+is the bound address as it is: the right port, an unspecified IP (`0.0.0.0` /
+`::`). Set `public_address`, or bind the listener to the address clients reach,
+when the backend needs the destination IP. The
 return path has the matching limitation: `send_to` on a wildcard socket lets the
 kernel choose the reply's source address.
 
@@ -534,12 +552,33 @@ simulator substitute its own backend set.
 A single `key: Option<u64>` threaded through the LB trait selects the algorithm
 per cluster:
 
-- **Round-robin** — `key = None`.
-- **HRW / rendezvous (default)** — health-aware highest-random-weight; stable
-  under backend-set churn.
+- **Round-robin (the default)** — rotates over the backends and ignores the key.
+- **HRW / rendezvous (opt-in, recommended for UDP)** — health-aware
+  highest-random-weight; stable under backend-set churn.
 - **Maglev (opt-in)** — lookup table rebuilt **only on backend-set change**,
   never per datagram (a per-packet rebuild was a DoS amplifier caught in review
   — see the PR description and `CHANGELOG.md`).
+- **Random, least loaded, power of two (opt-in)** — accepted too, and they ignore
+  the key. The last two weigh the flows open on each backend.
+
+**The flows open on a backend are counted by the shell**, in
+`Backend::active_flows` (`crates/lib/src/backends.rs`), for the selections that
+read a load: `BackendMap::backend_from_cluster_id_with_key` selects in
+`RequestUnit::Flow` (`crates/lib/src/load_balancing.rs`), where every load metric
+reads that count plus the connections the backend carries for TCP and HTTP. The
+count stays apart from `Backend::active_connections`, so a flow neither uses up
+`max_connections` nor weighs in the selection of a TCP or HTTP backend.
+`UdpListenerSession::on_open_upstream` counts a flow once its upstream socket is
+registered and keeps the backend in `flow_backends`; `on_close_flow` takes it off
+the backend it finds there. `UdpListenerSession::check_flow_backends` holds, after
+each drain, that the counted flows are exactly those with an upstream socket.
+
+The entry is the backend, not its id, because a flow outlives the removal of its
+backend. A backend added again under the same id is another one, which starts at
+zero and is not charged for the end of the old flows
+(`a_removed_backend_is_announced_free_when_its_last_flow_ends`). It also keeps
+the removed backend alive until its last flow ends, which is when
+`Drop for Backend` sends `REMOVED_BACKEND_HAS_NO_CONNECTIONS`.
 
 Health-aware selection skips unhealthy backends but **fails open**: if every
 backend reads unhealthy, selection routes over the full set rather than
@@ -572,17 +611,19 @@ worker was out of descriptors (`EMFILE`).
 
 The prober outlives an `AddCluster`. `UdpProxy::apply_cluster` (`crates/lib/src/udp.rs`)
 re-arms it from `udp_health_settings` (`crates/lib/src/udp.rs`) and only replaces its
-settings, and the verdict it wrote into the shared `Backend::health` stays. A UDP
-cluster carries no `health_check`, so `Server::add_cluster` (`crates/lib/src/server.rs`)
-clears the cluster's HTTP/TCP health check on every `AddCluster`, and clearing it
-resets the backends' health, since no probe would mark a backend UP again. That
-premise is false while a prober is armed: `Server::add_cluster` records the answer
-of `udp_health_settings` with `BackendMap::set_udp_health_prober`
-(`crates/lib/src/backends.rs`) first, and `BackendMap::reset_cluster_health` leaves the
-state of such a cluster alone. A backend the prober marked DOWN, such as by a
-reload that re-sends the cluster, stays DOWN until `rise` successful probes mark
-it UP, whichever way the HTTP/TCP health check goes away (an `AddCluster`, a
-`RemoveHealthCheck`, the abort of a protected change). A cluster with no
+settings, and the verdict it wrote into the shared `Backend::health` stays. The
+health of a UDP cluster usually comes from its `udp.health` block alone. It may
+carry a `health_check` too; without one, `Server::add_cluster`
+(`crates/lib/src/server.rs`) clears the cluster's HTTP/TCP health check on every
+`AddCluster`, and clearing it resets the backends' health, since no probe would
+mark a backend UP again. That premise is false while a prober is armed:
+`Server::add_cluster` records the answer of `udp_health_settings` with
+`BackendMap::set_udp_health_prober` (`crates/lib/src/backends.rs`) first, and
+`BackendMap::reset_cluster_health` leaves the state of such a cluster alone. A
+backend the prober marked DOWN, such as by a reload that re-sends the cluster,
+stays DOWN until `rise` successful probes mark it UP, whichever way the HTTP/TCP
+health check goes away (an `AddCluster`, a `RemoveHealthCheck`, the abort of a
+protected change). A cluster with no
 `udp.health` block, or with `mode = HEALTH_OFF`, has no prober and is reset as
 before.
 
@@ -670,9 +711,10 @@ Worker requests reach UDP via `UdpProxy::notify` (`udp.rs`), routed from
   session's client-return write queue: the WRITABLE interest that queue waits on belongs to
   the socket leaving, `UdpListener::activate` registers the fresh one `READABLE`
   only, and a datagram left in the queue would divert every later reply into it
-  with nothing to drain it. Each discarded datagram is counted once as
-  `udp.datagrams.dropped.unknown_flow`, the egress counter for a socket that is
-  gone (`UdpListenerSession::discard_client_queue`, `udp.rs`).
+  with nothing to drain it. Each discarded datagram is counted once in
+  `udp.datagrams.dropped` and as `udp.datagrams.dropped.unknown_flow`, the egress
+  counter for a socket that is gone (`UdpListenerSession::discard_client_queue`,
+  `udp.rs`).
 - **Hot-upgrade resets flows.** Only the **listener fd** is handed off — flow
   state is **not** migrated (`UdpProxy::give_back_listener`'s `close_all_flows` on
   hand-off, `udp.rs`). In-flight flows reset on upgrade. This is a deliberate
@@ -721,9 +763,17 @@ model.
    queued datagram that then hits a hard send error (`ECONNREFUSED` from a
    pending ICMP error, say) is popped and counted as
    `udp.datagrams.dropped.send_error` by `WriteQueue::drain`, the same counter
-   the immediate send paths move for that error. A client-return queue whose
-   listener socket is handed off is discarded, not carried over, and counted
-   as `udp.datagrams.dropped.unknown_flow` (the SCM fd hand-off note in §11). Writable re-arm
+   the immediate send paths move for that error. A queue whose socket is gone is
+   discarded and each datagram in it counted as
+   `udp.datagrams.dropped.unknown_flow`: the upstream queue of a flow that closes
+   (`on_close_flow`), and the client-return queue of a listener that hands its
+   socket over (the SCM fd hand-off note in §11) or stops (`close_all_flows`). So is
+   a reply that finds no listener socket (`on_send_to_client`). Every loss on the way
+   out goes through `count_egress_drops` (`udp.rs`), once, which moves the reason
+   counter and `udp.datagrams.dropped`: the total is the sum of its seven reasons
+   (`the_total_of_dropped_datagrams_is_the_sum_of_its_reasons`). Such a datagram
+   is in `udp.datagrams.in` or `udp.datagrams.out` as well, since the core counts
+   it there when it accepts it, before the send. Writable re-arm
    (`arm_upstream_writable` / `drain_upstream_queue`; client side
    `arm_client_writable` / `drain_client_queue`; all `udp.rs`) is the UDP analog
    of `signal_pending_write` on the edge-triggered loop.
@@ -736,7 +786,9 @@ model.
    close — idle, responses/requests reached, drain, soft/hard-stop, listener
    remove/deactivate, and upstream-open failure (`UdpManager::abort_flow`, `manager.rs`;
    `on_close_flow`, `udp.rs`). Gauge underflow is a correctness bug, not a
-   rounding issue (repo `CLAUDE.md`).
+   rounding issue (repo `CLAUDE.md`). The flows counted on each backend (§9) are
+   taken off on the same paths
+   (`every_end_of_a_flow_takes_it_off_its_backend`).
 7. **`EMFILE`/`ENFILE` → shed, never panic.** `udp_connect` errors bubble up
    (`socket.rs`); the shell aborts the just-admitted flow
    (`on_open_upstream` failure path, `udp.rs`) rather than panicking,
@@ -781,7 +833,9 @@ session sockets only, and it was not re-examined for the upstream sockets here.
 **None of these rows grows with the table.** In the core, a forwarded datagram
 or a reply is a table lookup, a refresh of the flow's deadline and its move in
 the deadline index (§7), which is logarithmic in the number of flows; a new
-flow adds an entry and a closed one removes its own. The index is a
+flow adds an entry and a closed one removes its own. In a full table a new flow
+also searches the index for the one it displaces, past the conversations that
+time out before it (§3.1). The index is a
 `BTreeSet`, so on top of the allocations above a datagram that moves a deadline
 pays for a tree node now and then, when a leaf splits or two merge, and not
 on every datagram. `UdpManager::reschedule` used to recompute the earliest

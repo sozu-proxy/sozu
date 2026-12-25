@@ -7,7 +7,9 @@
 //! `BeginSynchronizedUpdate` / `EndSynchronizedUpdate`) wraps each frame
 //! so tmux + iTerm2 see a single atomic paint instead of per-cell flicker.
 
-use std::io;
+use std::fs::File;
+use std::io::{self, IsTerminal};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -42,6 +44,37 @@ use super::transport::{CertsSnapshot, ListenersSnapshot, Snapshot, TopEvent};
 /// terminals; 33 ms is the documented btop-style upper bound.
 const RENDER_INTERVAL: Duration = Duration::from_millis(33);
 
+/// Tells the render loop when the next frame is due, one per
+/// [`RENDER_INTERVAL`] at most.
+struct FrameClock {
+    next_frame: Instant,
+}
+
+impl FrameClock {
+    /// The first frame is due at once.
+    fn new(now: Instant) -> Self {
+        Self { next_frame: now }
+    }
+
+    /// How long the loop may wait for input before a frame is due.
+    fn wait(&self, now: Instant) -> Duration {
+        self.next_frame.saturating_duration_since(now)
+    }
+
+    /// Whether a frame is due, which sets the date of the next one even when
+    /// the caller then has nothing to draw. A date that only moved with a
+    /// drawn frame would stay in the past on a quiet system, and the loop
+    /// would turn without waiting until the next snapshot.
+    fn due(&mut self, now: Instant) -> bool {
+        if now < self.next_frame {
+            return false;
+        }
+        self.next_frame = now + RENDER_INTERVAL;
+        debug_assert!(!self.wait(now).is_zero(), "the loop waits after a frame");
+        true
+    }
+}
+
 /// Fixed frame size for `--snapshot` runs, which render to stdout without
 /// terminal control: stdout may be a pipe or a file, so there is no terminal
 /// to ask for its size. 80x24 matches the smaller of the two sizes the
@@ -57,6 +90,9 @@ pub struct RenderConfig {
     pub mouse: bool,
     pub tick_once: bool,
     pub snapshot_frames: Option<u32>,
+    /// How long `tick_once` and `snapshot_frames` wait for the first metrics
+    /// before they give up.
+    pub first_snapshot_timeout: Duration,
     /// Optional `--skin <name>` override, threaded through from clap so
     /// the renderer can call `Skin::resolve` once at startup. `None`
     /// resolves to the built-in default unless `SOZU_TOP_SKIN` overrides.
@@ -64,21 +100,136 @@ pub struct RenderConfig {
     /// Optional `--glyphs` clap override. `None` runs `GlyphMode::resolve`
     /// auto-detect against `TERM` / `LC_ALL` / `LC_CTYPE` / `LANG`.
     pub glyphs: Option<crate::cli::TopGlyphs>,
-    /// Pre-seed for `App.status`. The caller threads any
-    /// terminal-entry-time diagnostic (e.g. lease elevation failure)
-    /// through here so the renderer surfaces it on the first frame
-    /// instead of writing to `stderr` (which the alt-screen wipes).
-    pub initial_status: Option<String>,
+    /// What went wrong before the first frame (e.g. a lease that was
+    /// refused). The status bar shows it, since the alt-screen wipes what
+    /// is written to `stderr`.
+    pub startup_notes: Vec<String>,
     /// Shared status slot the lease renewer (and, in the future, the
     /// four transport collectors) push degraded-mode notes into. The
-    /// render loop drains it once per tick and feeds `App::status` so
+    /// render loop drains it once per tick into `App::set_status` so
     /// the operator sees the message on the F-key bar instead of the
     /// wiped alt-screen. See `cardinality::StatusSlot` for the type.
     pub lease_status: crate::ctl::top::cardinality::StatusSlot,
 }
 
-/// Drive the TUI to completion. Returns when the user quits, the data
-/// channels close, or `tick_once` / `snapshot_frames` exhausts.
+/// Whether a frame can be drawn. `--snapshot` and `--tick-once` (`scripted`)
+/// draw a given number of frames and leave: a frame without data would count
+/// and say nothing. An interactive session shows its frame at once.
+fn ready_to_draw(app: &App, scripted: bool) -> bool {
+    !scripted || app.last_snapshot_at.is_some()
+}
+
+/// The end of a scripted run that has waited `waited` for its first metrics
+/// and got none within `limit`, with what the status bar would have said.
+fn check_first_snapshot(app: &App, waited: Duration, limit: Duration) -> io::Result<()> {
+    if app.last_snapshot_at.is_some() || waited < limit {
+        return Ok(());
+    }
+    let why = app
+        .notice()
+        .map(|notice| format!(": {notice}"))
+        .unwrap_or_default();
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("no metrics from the main process within {limit:?}{why}"),
+    ))
+}
+
+/// What [`wait_for_input`] found on the terminal.
+#[derive(Debug, PartialEq, Eq)]
+enum Input {
+    /// Nothing to read yet.
+    None,
+    /// `crossterm` has an event to give.
+    Event,
+    /// The terminal was closed, see [`is_gone`].
+    Gone,
+}
+
+/// The descriptor that `crossterm` reads the keys from: the standard input when
+/// it is a terminal, else the controlling terminal.
+fn open_input() -> io::Result<OwnedFd> {
+    let stdin = io::stdin();
+    if stdin.is_terminal() {
+        stdin.as_fd().try_clone_to_owned()
+    } else {
+        File::open("/dev/tty").map(OwnedFd::from)
+    }
+}
+
+/// Wait at most `timeout` for something to read on the terminal `input`, and
+/// return the events of `poll(2)`: none when there is nothing, or when a signal
+/// ended the wait.
+fn poll_terminal(input: BorrowedFd<'_>, timeout: Duration) -> libc::c_short {
+    let mut descriptor = libc::pollfd {
+        fd: input.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // Rounded up: the rest of a millisecond is not a wait of zero.
+    let millis = libc::c_int::try_from(timeout.as_micros().div_ceil(1000)).unwrap_or(i32::MAX);
+    // SAFETY: the pointer is to one `pollfd`, which lives until the call
+    // returns, and `input` keeps its descriptor open.
+    let ready = unsafe { libc::poll(&mut descriptor, 1, millis) };
+    if ready > 0 { descriptor.revents } else { 0 }
+}
+
+/// Whether [`poll_terminal`] found that nobody holds the other end any more: the
+/// window was closed, or the connection that carried the session dropped.
+fn is_gone(found: libc::c_short) -> bool {
+    found & libc::POLLHUP != 0
+}
+
+/// Wait at most `timeout` for an event of the terminal `input`.
+///
+/// `crossterm` must neither wait nor read once the terminal is gone: its `poll`
+/// reads the end of the terminal again and again, and does not return. The
+/// process then kept a processor core and its lease until `kill -9`, since a
+/// signal only sets a flag that the render loop has to read.
+fn wait_for_input(input: BorrowedFd<'_>, timeout: Duration) -> io::Result<Input> {
+    // First without waiting, for the events that `crossterm` read earlier along
+    // with another one: the descriptor no longer announces them.
+    for timeout in [Duration::ZERO, timeout] {
+        let found = poll_terminal(input, timeout);
+        if is_gone(found) {
+            return Ok(Input::Gone);
+        }
+        // macOS cannot wait on `/dev/tty` with `poll(2)`, and `crossterm` can.
+        let rest = if found & libc::POLLNVAL != 0 {
+            timeout
+        } else {
+            Duration::ZERO
+        };
+        // Even when there is nothing to read: a resize comes as a signal, which
+        // `crossterm` keeps for its next `poll`.
+        if poll(rest)? {
+            return Ok(Input::Event);
+        }
+    }
+    Ok(Input::None)
+}
+
+/// Draw one frame, in one synchronized update when `sync_output`.
+fn draw_frame(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &App,
+    skin: &Skin,
+    sync_output: bool,
+) -> io::Result<()> {
+    if sync_output {
+        execute!(io::stdout(), BeginSynchronizedUpdate)?;
+    }
+    terminal.draw(|f| draw(f, app, skin))?;
+    if sync_output {
+        execute!(io::stdout(), EndSynchronizedUpdate)?;
+    }
+    Ok(())
+}
+
+/// Drive the TUI to completion. Returns when the user quits, the terminal is
+/// gone, the data channels close, or `tick_once` / `snapshot_frames` exhausts.
+/// The last two only count the frames that show metrics, and fail when none
+/// come.
 pub fn run(
     cfg: RenderConfig,
     snapshots: Receiver<Snapshot>,
@@ -134,27 +285,30 @@ pub fn run(
     let (skin, skin_status) = Skin::resolve(cfg.skin.as_deref());
     let glyphs = GlyphMode::resolve(cfg.glyphs);
     app.glyphs = glyphs;
-    // Status-bar precedence: an `--skin` parse failure is a direct
-    // response to the operator's explicit override and overrides the
-    // pre-seeded lease diagnostic; otherwise the lease-elevation note
-    // wins. Either way we never reach `enable_raw_mode` without a
-    // chance to surface the message on frame one.
-    // Precedence: skin status > lease-elevation note > signal-handler
-    // diagnostic. Status-bar real estate is one line; we surface the
-    // signal-handler issue only when nothing more operator-relevant is
-    // queued.
-    if let Some(msg) = skin_status {
-        app.status = msg;
-    } else if let Some(msg) = cfg.initial_status {
-        app.status = msg;
-    } else if let Some(msg) = signal_handler_status {
-        app.status = msg;
+    // The status bar is one line and a narrow terminal cuts it, so what
+    // answers an option of the operator comes first, and what costs nothing
+    // to miss comes last.
+    let notes: Vec<String> = skin_status
+        .into_iter()
+        .chain(cfg.startup_notes)
+        .chain(crate::ctl::top::cardinality::take_status(&cfg.lease_status))
+        .chain(signal_handler_status)
+        .collect();
+    if !notes.is_empty() {
+        app.set_status(notes.join(" · "));
     }
 
     let _guard = if snapshot_mode {
         None
     } else {
         Some(RawModeGuard::install(cfg.mouse)?)
+    };
+    // A snapshot run reads no input: `crossterm` would open the controlling
+    // terminal, which may not exist.
+    let input = if snapshot_mode {
+        None
+    } else {
+        Some(open_input()?)
     };
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = if snapshot_mode {
@@ -176,9 +330,11 @@ pub fn run(
     // sequence or silently ignores it.
     let sync_output = std::env::var("SOZU_TOP_SYNC").ok().as_deref() != Some("0");
 
-    let mut last_render = Instant::now() - RENDER_INTERVAL;
+    let mut frame_clock = FrameClock::new(Instant::now());
     let mut frames_drawn: u32 = 0;
     let snapshot_frames_target = cfg.snapshot_frames;
+    let scripted = cfg.tick_once || snapshot_frames_target.is_some();
+    let started = Instant::now();
 
     loop {
         if signal_quit.load(Ordering::SeqCst) || app.should_quit {
@@ -205,68 +361,68 @@ pub fn run(
         // operator sees the resulting message on the F-key bar instead
         // of the wiped alt-screen.
         if let Some(msg) = crate::ctl::top::cardinality::take_status(&cfg.lease_status) {
-            app.status = msg;
-            app.mark_dirty();
+            app.set_status(msg);
         }
 
-        // Poll for input or sleep until the next render tick. The timeout
-        // is whichever is sooner: the next render or 50 ms (so we drain
-        // channels at least 20 times per second when the user is idle).
-        let now = Instant::now();
-        let next_render = last_render + RENDER_INTERVAL;
-        let timeout = next_render
-            .saturating_duration_since(now)
-            .min(Duration::from_millis(50));
-
-        if snapshot_mode {
-            // crossterm's event reader opens the controlling terminal, so a
-            // snapshot run reads no input and only paces the loop.
-            std::thread::sleep(timeout);
-        } else if poll(timeout)? {
-            match read()? {
-                CtEvent::Key(key) if key.kind == KeyEventKind::Press => {
-                    handle_key(&mut app, key);
-                }
-                CtEvent::Resize(_, _) => {
-                    // ratatui re-queries the size on the next draw, but the
-                    // render loop's dirty-gate (`take_dirty || pulse.has_active`)
-                    // would otherwise skip that draw on a quiet system — the
-                    // resize event itself does not advance the snapshot tick
-                    // or any pulse. Mark the App dirty so the next frame
-                    // re-flows every pane into the new terminal area.
-                    app.mark_dirty();
-                }
-                _ => {}
-            }
+        if scripted {
+            check_first_snapshot(&app, started.elapsed(), cfg.first_snapshot_timeout)?;
         }
 
-        // Frame cap: only redraw if RENDER_INTERVAL has elapsed since the
-        // last paint. Synchronized output wraps the draw to give tmux a
-        // single atomic frame.
-        if last_render.elapsed() >= RENDER_INTERVAL {
-            // Age each active pulse before the dirty check so a pulse that
-            // just decremented contributes to "is the frame dirty?". Calling
-            // tick_pulses unconditionally also keeps animations fading
-            // smoothly when no fresh snapshot arrived this frame.
-            app.tick_pulses();
+        // Poll for input or sleep until the next frame is due, which also
+        // drains the channels about 30 times per second.
+        let timeout = frame_clock.wait(Instant::now());
+
+        match &input {
+            None => std::thread::sleep(timeout),
+            Some(input) => match wait_for_input(input.as_fd(), timeout)? {
+                Input::None => {}
+                Input::Gone => {
+                    // As when the operator quits. When it is dropped, `terminal`
+                    // reports with `eprintln!` that it cannot show the cursor,
+                    // which panics if the standard error was the same terminal.
+                    std::mem::forget(terminal);
+                    return Ok(());
+                }
+                Input::Event => match read()? {
+                    CtEvent::Key(key) if key.kind == KeyEventKind::Press => {
+                        handle_key(&mut app, key);
+                    }
+                    CtEvent::Resize(_, _) => {
+                        // ratatui re-queries the size on the next draw, but the
+                        // render loop's dirty-gate would otherwise skip that draw
+                        // on a quiet system. Mark the App dirty so the next frame
+                        // re-flows every pane into the new terminal area.
+                        app.mark_dirty();
+                    }
+                    _ => {}
+                },
+            },
+        }
+
+        // Frame cap: look at most once per RENDER_INTERVAL whether there is
+        // something to draw. Synchronized output wraps the draw to give tmux
+        // a single atomic frame.
+        if frame_clock.due(Instant::now()) {
+            // Before the dirty check: a pulse or a message that ends is a
+            // change to draw.
+            let now = Instant::now();
+            app.tick_pulses(now);
+            app.tick_notice(now);
             // Dirty-gate: skip the synchronized-update + draw when nothing
-            // visible changed AND no pulse is mid-animation. `take_dirty`
-            // is read-and-clear so the flag won't strand for the next
-            // frame; `has_active` keeps the fading tint painting until
-            // the pulse retires. Quiet-system CPU drops from ~2-3 % to
-            // near-zero between snapshots.
-            let dirty = app.take_dirty() || app.pulse.has_active();
-            if !dirty {
+            // visible changed. `take_dirty` is read-and-clear so the flag
+            // won't strand for the next frame.
+            if !ready_to_draw(&app, scripted) || !app.take_dirty() {
                 continue;
             }
-            if sync_output {
-                execute!(io::stdout(), BeginSynchronizedUpdate)?;
+            if let Err(error) = draw_frame(&mut terminal, &app, &skin, sync_output) {
+                match &input {
+                    // The next wait finds it too, and ends the loop.
+                    Some(input) if is_gone(poll_terminal(input.as_fd(), Duration::ZERO)) => {
+                        continue;
+                    }
+                    _ => return Err(error),
+                }
             }
-            terminal.draw(|f| draw(f, &app, &skin))?;
-            if sync_output {
-                execute!(io::stdout(), EndSynchronizedUpdate)?;
-            }
-            last_render = Instant::now();
             frames_drawn += 1;
 
             if cfg.tick_once && frames_drawn >= 1 {
@@ -321,6 +477,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             app.help_visible = false;
             app.mark_dirty();
         }
+        KeyCode::Esc if app.notice().is_some() => app.dismiss_notice(),
         KeyCode::Char('?') | KeyCode::F(1) => {
             app.help_visible = !app.help_visible;
             app.mark_dirty();
@@ -671,27 +828,59 @@ fn draw_fkey_bar(f: &mut ratatui::Frame<'_>, area: Rect, app: &App, skin: &Skin)
         spans.push(Span::styled(format!(" {a} "), skin.fkey_action()));
     }
     spans.push(Span::raw("  "));
-    if let Some(err) = app.palette_error.as_ref() {
-        spans.push(Span::styled(
-            format!(" {err} "),
-            Style::default().fg(skin.hot).add_modifier(Modifier::BOLD),
-        ));
+    spans.push(Span::styled(
+        " : palette ",
+        Style::default()
+            .fg(skin.accent)
+            .add_modifier(Modifier::BOLD),
+    ));
+
+    // The strip is wider than a common terminal: what changes gets its own
+    // columns on the right, and the strip what remains.
+    let right = right_of_the_bar(app, skin, area.width);
+    let width = u16::try_from(right.width()).unwrap_or(u16::MAX);
+    let [strip, side] =
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(width)]).areas(area);
+    f.render_widget(Paragraph::new(Line::from(spans)), strip);
+    f.render_widget(Paragraph::new(right), side);
+}
+
+/// The right-hand end of the function-key bar: the message of
+/// [`App::notice`], else the sort column of a pane that sorts, else nothing.
+/// At most `width - 1` columns, the ellipsis of a message cut short included.
+fn right_of_the_bar(app: &App, skin: &Skin, width: u16) -> Line<'static> {
+    let Some(notice) = app.notice() else {
+        let label = match app.active_tab {
+            ActiveTab::Clusters => app.cluster_sort.label(),
+            ActiveTab::Backends => app.backend_sort.label(),
+            _ => return Line::default(),
+        };
+        return Line::styled(
+            format!(" sort: {label} "),
+            Style::default()
+                .fg(skin.accent)
+                .add_modifier(Modifier::BOLD),
+        );
+    };
+
+    let color = if app.palette_error.is_some() {
+        skin.hot
     } else {
-        spans.push(Span::styled(
-            " : palette ",
-            Style::default()
-                .fg(skin.accent)
-                .add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::styled(
-            format!(" sort: {} ", app.cluster_sort.label()),
-            Style::default()
-                .fg(skin.accent)
-                .add_modifier(Modifier::BOLD),
-        ));
+        skin.warm
+    };
+    // One column for the strip and one on each side of the message, which may
+    // quote a file or the answer of another process.
+    let room = usize::from(width).saturating_sub(3);
+    let printable = |c: char| if c.is_control() { ' ' } else { c };
+    let mut text: String = notice.chars().map(printable).take(room).collect();
+    if notice.chars().nth(room).is_some() || Span::raw(text.as_str()).width() > room {
+        while Span::raw(text.as_str()).width() >= room && text.pop().is_some() {}
+        text.push('…');
     }
-    let para = Paragraph::new(Line::from(spans)).alignment(Alignment::Left);
-    f.render_widget(para, area);
+    Line::styled(
+        format!(" {text} "),
+        Style::default().fg(color).add_modifier(Modifier::BOLD),
+    )
 }
 
 fn draw_palette(f: &mut ratatui::Frame<'_>, area: Rect, app: &App, skin: &Skin) {
@@ -809,6 +998,12 @@ impl PanicHookGuard {
 
 impl Drop for PanicHookGuard {
     fn drop(&mut self) {
+        // `set_hook` panics on a thread that panics already, and that second
+        // panic would wait for ever, in the hook, for the lock taken below.
+        // The hook stays: it still calls the prior one.
+        if std::thread::panicking() {
+            return;
+        }
         if let Ok(mut g) = self.prior.lock()
             && let Some(prior) = g.take()
         {
@@ -819,6 +1014,8 @@ impl Drop for PanicHookGuard {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
 
     fn press(code: KeyCode) -> KeyEvent {
@@ -831,6 +1028,79 @@ mod tests {
         let mut app = App::new();
         let _ = app.take_dirty();
         app
+    }
+
+    /// A panic in the render loop ends its thread, so that `sozu top` leaves
+    /// with the message of the panic.
+    ///
+    /// TO SEE THIS RED: remove the look at `panicking` in the `Drop` of
+    /// `PanicHookGuard`.
+    #[test]
+    fn a_panic_while_the_hook_is_installed_ends_the_thread() {
+        let (ended, end) = crossbeam_channel::bounded::<()>(0);
+        let drawing = std::thread::spawn(move || {
+            let _ended = ended;
+            let _guard = PanicHookGuard::install(|| {});
+            panic!("this panic is the one of a test");
+        });
+        let ended = end.recv_timeout(Duration::from_secs(10));
+        if ended == Err(crossbeam_channel::RecvTimeoutError::Timeout) {
+            // The other thread keeps the lock that the hook takes, so an
+            // assertion that fails here would wait for it too.
+            let _ = io::stderr().write_all(b"the thread that panicked never ended\n");
+            std::process::exit(1);
+        }
+        assert!(drawing.join().is_err());
+    }
+
+    /// TO SEE THIS RED: move `next_frame` in `FrameClock::due` only when the
+    /// caller draws.
+    #[test]
+    fn a_frame_with_nothing_to_draw_still_makes_the_loop_wait() {
+        let start = Instant::now();
+        let mut clock = FrameClock::new(start);
+        assert_eq!(clock.wait(start), Duration::ZERO, "the first is due");
+        assert!(clock.due(start));
+
+        // Nothing has been drawn since, and the loop is told to sleep.
+        assert_eq!(clock.wait(start), RENDER_INTERVAL);
+        let halfway = start + RENDER_INTERVAL / 2;
+        assert!(!clock.due(halfway));
+        assert_eq!(clock.wait(halfway), RENDER_INTERVAL - RENDER_INTERVAL / 2);
+
+        // A quiet second takes some thirty passes.
+        let (mut now, mut passes) = (start, 0);
+        while now < start + Duration::from_secs(1) {
+            now += clock.wait(now);
+            assert!(clock.due(now), "the wait ends when a frame is due");
+            passes += 1;
+        }
+        assert!((29..=32).contains(&passes), "{passes} passes");
+    }
+
+    /// `sozu top --tick-once` used to count the empty frame it drew before the
+    /// first poll had answered.
+    #[test]
+    fn a_scripted_run_waits_for_its_first_metrics() {
+        let mut app = settled_app();
+        assert!(ready_to_draw(&app, false), "a session draws at once");
+        assert!(!ready_to_draw(&app, true));
+
+        let limit = Duration::from_secs(6);
+        assert!(check_first_snapshot(&app, Duration::from_secs(5), limit).is_ok());
+        app.set_status("snapshot poll error: closed".to_owned());
+        let error = check_first_snapshot(&app, limit, limit).expect_err("it took too long");
+        assert_eq!(
+            error.to_string(),
+            "no metrics from the main process within 6s: snapshot poll error: closed"
+        );
+
+        app.ingest_snapshot(&Snapshot {
+            metrics: Default::default(),
+            received_at: Instant::now(),
+        });
+        assert!(ready_to_draw(&app, true));
+        assert!(check_first_snapshot(&app, limit, limit).is_ok());
     }
 
     #[test]
@@ -870,6 +1140,18 @@ mod tests {
         handle_key(&mut app, press(KeyCode::Esc));
         assert!(!app.help_visible, "Esc must never open the help overlay");
         assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn esc_removes_the_message_of_the_status_bar() {
+        let mut app = settled_app();
+        app.set_status("no lease".to_owned());
+        app.help_visible = true;
+        handle_key(&mut app, press(KeyCode::Esc));
+        assert_eq!(app.notice(), Some("no lease"), "the help closes first");
+        handle_key(&mut app, press(KeyCode::Esc));
+        assert_eq!(app.notice(), None);
+        assert!(app.take_dirty(), "removing it must repaint the frame");
     }
 
     #[test]

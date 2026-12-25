@@ -28,17 +28,44 @@ Set the values. You can set these things:
 - the path to Sōzu's configuration
 - the address of the HTTPS listener where Sōzu will load it's certificates
 
+Without `--config`, the connector looks for a file named `config.toml` in these
+directories: `/usr/share/sozu-pki-connector`, `/etc/sozu-pki-connector`,
+`$HOME/.config/sozu-pki-connector`, `$HOME/.local/share/sozu-pki-connector` and
+the working directory. It reads every one that exists, in this order, and merges
+them: a key of a later file replaces the same key of an earlier one. With
+`--config`, it reads that file only.
+
 ## Updates
 
 At each `interval`, the connector sends Sōzu the certificates that were added,
 renewed or deleted in the pki directory since the last check. A request that
 Sōzu refuses is sent again at the next one.
 
+A certificate is deleted when its directory is removed, or holds neither the
+`.crt` nor the `.key` any more. A directory that has one of them and cannot be
+loaded, because a file is missing, cannot be read or is not a certificate, keeps
+in Sōzu the certificate it had: a renewal may be writing it. The connector logs
+an error with the path and the cause at each check until it can load it, and
+goes on with the other directories.
+
 When Sōzu restarted since the last check, the connector sends it every
 certificate again, because a Sōzu without a saved state has lost them, and
 removes the ones deleted from the directory in the meantime. Until that check,
 HTTPS clients are served the default certificate of Sōzu. To avoid it, have
 Sōzu save its state (`saved_state` and `automatic_state_save`).
+
+An `options.json` beside a certificate, a list of TLS versions, has no effect:
+the TLS versions are those of the HTTPS listener (`tls_versions` in the
+configuration of Sōzu). The connector sends the list with the certificate, and
+again when it changes alone, and warns of it each time. If the file cannot be
+parsed, the connector logs an error and leaves the list Sōzu was given.
+
+## Metrics
+
+The connector serves `/metrics`, in the Prometheus format, on `listening-address`.
+`http_access_requests_count` and `http_access_requests_duration` are the number of
+requests that this HTTP server answered and the time they took, in microseconds,
+for each method and status.
 
 ## Usage
 

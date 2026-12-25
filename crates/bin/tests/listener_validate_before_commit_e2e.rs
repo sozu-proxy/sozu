@@ -84,10 +84,8 @@ buffer_size = 16393
     let address = format!("127.0.0.1:{}", free_port());
     let cfg = config_path.to_str().unwrap();
     let bad_answer_path = bad_answer.to_str().unwrap();
-    // A bare `listener https add` leaves the TLS version set empty, which
-    // rustls rejects on its own ("no usable cipher suites"); pass a real
-    // version set so the ONLY invalid thing about the first add is its answer
-    // template, and the corrected add is genuinely buildable.
+    // The ONLY invalid thing about the first add is its answer template, and
+    // the corrected add is genuinely buildable.
     let tls = ["--tls-versions", "TLS_V12", "--tls-versions", "TLS_V13"];
 
     // 1) An unbuildable HTTPS listener (malformed 404 answer template) is

@@ -11,6 +11,8 @@
 //!
 //! - [`DefaultAnswer`] — the catalogue of synthesised replies, rendered by
 //!   `answers::HttpAnswers` and selected by `mux::answers`;
+//! - `diagnostics::ParseDetail` — what the 400 and 502 pages say of a message
+//!   Sōzu could not parse;
 //! - `editor::HttpContext` — per-request state plus the Kawa parser
 //!   callbacks that rewrite `Forwarded` / `X-Forwarded-*` / `Sozu-Id`;
 //! - `parser::hostname_and_port` — the authority splitter used by the mux
@@ -19,6 +21,7 @@
 //! Long-form map: `crates/lib/src/protocol/kawa_h1/LIFECYCLE.md`.
 
 pub mod answers;
+pub(crate) mod diagnostics;
 pub mod editor;
 pub mod parser;
 

@@ -5,19 +5,22 @@ packages the responses in a Prometheus format and sends them back in a HTTP resp
 
 ## Compatibility
 
-The current branch targets Sōzu 2.3.8
-(`sozu-command-lib` 2.3.8 and `sozu-client` 0.7.2) and requires Rust 1.98.0 or
-newer. Upgrade the connector together with the Sōzu runtime so the command
-protocol types stay aligned. The exporter passes through every metric Sōzu
+The current branch targets Sōzu 2.3.8, with the `sozu-command-lib` and the
+`sozu-client` of this repository, and requires Rust 1.98.0 or newer. Upgrade the
+connector together with the Sōzu runtime so the command protocol types stay
+aligned. The exporter passes through every metric Sōzu
 reports generically, without a connector-side allow-list.
 
 ## Configure
 
 The connector is configured through a TOML file (see [`example.config.toml`](./example.config.toml)).
-It is loaded either from the path given with `--config`, or from the first of the
-following locations that exists: `/usr/share/sozu-prometheus-connector/config`,
-`/etc/sozu-prometheus-connector/config`, `$HOME/.config/sozu-prometheus-connector/config`,
-`$HOME/.local/share/sozu-prometheus-connector/config`, or `config` in the working directory.
+
+Without `--config`, the connector looks for a file named `config.toml` in these
+directories: `/usr/share/sozu-prometheus-connector`,
+`/etc/sozu-prometheus-connector`, `$HOME/.config/sozu-prometheus-connector`,
+`$HOME/.local/share/sozu-prometheus-connector` and the working directory. It reads
+every one that exists, in this order, and merges them: a key of a later file
+replaces the same key of an earlier one. With `--config`, it reads that file only.
 
 ```toml
 # Socket address on which to listen. Must be parsable to a SocketAddr.
@@ -68,8 +71,9 @@ therefore never lets HTTP requests decide how many queries Sōzu receives:
   up before the answer, which neither cancels the query nor starts another.
 - **One query per `metrics-cache-ttl-seconds`** (default 5). A request that
   arrives less than that after a query completed is answered with its outcome,
-  a failure included. The connector's own metrics (`http_access_requests_*`,
-  `sozu_metrics_queries_count`) are read at each request and are never cached.
+  a failure included. The connector's own metrics (`http_access_requests_count`,
+  `http_access_requests_duration` in microseconds, `sozu_metrics_queries_count`)
+  are read at each request and are never cached.
 
 A Prometheus server that scrapes less often than the time to live, which is
 the case of every usual scrape interval, always gets metrics queried for it.
@@ -86,7 +90,10 @@ how many requests were answered from an outcome already there.
 
 By default the connector exports only the metrics Sōzu aggregates across all of
 its workers (the `main`, `proxying`, and per-`cluster_id`/`backend_id` series),
-which keeps cardinality low and the output stable across releases.
+which keeps cardinality low and the output stable across releases. Most are the
+sum of the workers. A percentage is that of the fullest worker, the availability
+of the backends that of the worker that finds the fewest, and a date the
+earliest: `doc/configure.md`, "Merged value of a gauge", has the list.
 
 Setting `per-worker-metrics = true` additionally requests the per-worker
 breakdown from Sōzu and exports it. The aggregate and worker breakdown come

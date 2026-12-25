@@ -5,7 +5,7 @@
 //! TCP/TLS payload begins. Used when the front-end accepted a non-PROXY
 //! connection but the configured backend expects PROXY-v2 metadata.
 
-use std::{cell::RefCell, io::ErrorKind, rc::Rc};
+use std::{cell::RefCell, io::ErrorKind, net::SocketAddr, rc::Rc};
 
 use rusty_ulid::Ulid;
 use sozu_command::logging::ansi_palette;
@@ -16,7 +16,7 @@ use crate::{
     pool::Checkout,
     protocol::{
         pipe::{Pipe, WebSocketContext},
-        proxy_protocol::header::{Command, HeaderV2, ProxyProtocolHeader},
+        proxy_protocol::header::{Command, HeaderV2, ProxyProtocolHeader, announced_destination},
     },
     sozu_command::ready::Ready,
     tcp::TcpListener,
@@ -69,6 +69,10 @@ pub struct SendProxyProtocol<S: Transport> {
     pub frontend: S,
     pub header: Option<Vec<u8>>,
     pub request_id: Ulid,
+    /// The `public_address` of the listener, which the header names as its
+    /// destination instead of the local address of the connection
+    /// ([`announced_destination`]).
+    public_address: Option<SocketAddr>,
 }
 
 impl<S: Transport> SendProxyProtocol<S> {
@@ -94,7 +98,15 @@ impl<S: Transport> SendProxyProtocol<S> {
                 event: Ready::EMPTY,
             },
             cursor_header: 0,
+            public_address: None,
         }
+    }
+
+    /// This state, announcing `public_address` as the address the client
+    /// connected to.
+    pub fn with_public_address(mut self, public_address: Option<SocketAddr>) -> Self {
+        self.public_address = public_address;
+        self
     }
 
     // The header is send immediately at once upon the connection is establish
@@ -112,7 +124,8 @@ impl<S: Transport> SendProxyProtocol<S> {
             let Some(frontend_addr) = self.frontend.peer_addr() else {
                 return SessionResult::Close;
             };
-            let v2 = HeaderV2::new(Command::Proxy, frontend_addr, local_addr);
+            let destination = announced_destination(frontend_addr, self.public_address, local_addr);
+            let v2 = HeaderV2::new(Command::Proxy, frontend_addr, destination);
             let declared_len = v2.len();
             let serialized = ProxyProtocolHeader::V2(v2).into_bytes();
             // Send postcondition: the byte vector we will stream out is
@@ -313,6 +326,65 @@ mod send_test {
         }
         assert_eq!(writes, header.len().div_ceil(3));
         assert_eq!(send_pp.back_socket().expect("a backend").sent, header);
+    }
+
+    /// The header a session between `client` and `local` sends to its backend
+    /// when its listener has `public_address`.
+    fn header_sent(client: &str, local: &str, public_address: Option<&str>) -> HeaderV2 {
+        let parse = |address: &str| -> SocketAddr { address.parse().expect("an address") };
+        let mut send_pp = SendProxyProtocol::new(
+            MemoryTransport {
+                peer: Some(parse(client)),
+                local: Some(parse(local)),
+                ..Default::default()
+            },
+            Token(0),
+            Ulid::generate(),
+            Some(MemoryTransport {
+                room: 1024,
+                ..Default::default()
+            }),
+        )
+        .with_public_address(public_address.map(parse));
+        send_pp.set_back_connected(BackendConnectionStatus::Connected);
+        assert_eq!(
+            send_pp.back_writable(&mut SessionMetrics::new(None)),
+            SessionResult::Upgrade
+        );
+        let sent = &send_pp.back_socket().expect("a backend").sent;
+        let (rest, header) = parse_v2_header(sent).expect("a whole header");
+        assert!(rest.is_empty(), "nothing follows the header");
+        header
+    }
+
+    /// TO SEE THIS RED: pass `local_addr` to `HeaderV2::new` in
+    /// `SendProxyProtocol::back_writable`.
+    #[test]
+    fn a_public_address_is_the_destination_of_the_header() {
+        let header = header_sent("192.0.2.1:4321", "10.0.0.7:8443", Some("203.0.113.10:443"));
+        assert_eq!(header.command, Command::Proxy);
+        assert_eq!(
+            header.addr.source(),
+            Some("192.0.2.1:4321".parse().unwrap()),
+            "the source stays the client"
+        );
+        assert_eq!(
+            header.addr.destination(),
+            Some("203.0.113.10:443".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn a_public_address_of_the_other_family_does_not_cost_the_client_address() {
+        let header = header_sent("192.0.2.1:4321", "10.0.0.7:8443", Some("[2001:db8::a]:443"));
+        assert_eq!(
+            header.addr.source(),
+            Some("192.0.2.1:4321".parse().unwrap())
+        );
+        assert_eq!(
+            header.addr.destination(),
+            Some("10.0.0.7:8443".parse().unwrap())
+        );
     }
 
     #[test]

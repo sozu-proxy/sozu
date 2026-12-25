@@ -1,0 +1,14 @@
+# `sozu listener http add` and `sozu listener https add` take the address with
+# `--address` too, as every other command that takes one. `-a` stays.
+
+[[surface]]
+was = "cli HttpListenerCmd::Add.address short='a'"
+now = "cli HttpListenerCmd::Add.address short='a' long=\"address\""
+reason = "The long name is added, and nothing is removed."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-25)"
+
+[[surface]]
+was = "cli HttpsListenerCmd::Add.address short='a'"
+now = "cli HttpsListenerCmd::Add.address short='a' long=\"address\""
+reason = "The long name is added, and nothing is removed."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-25)"

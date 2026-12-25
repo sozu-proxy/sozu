@@ -45,6 +45,7 @@
 //! running — a single transient socket error never crashes the UI.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,9 +56,10 @@ use sozu_command_lib::{
     channel::ChannelError,
     config::Config,
     proto::command::{
-        AggregatedMetrics, Event, EventKind, ListListeners, ListOfCertificatesByAddress,
-        ListenersList, QueryCertificatesFilters, QueryMetricsOptions, Request, Response,
-        ResponseStatus, SubscribeEvents, request::RequestType, response_content::ContentType,
+        AggregatedMetrics, CertificatesByAddress, CertificatesWithFingerprints, Event, EventKind,
+        ListListeners, ListenersList, QueryCertificatesFilters, QueryMetricsOptions, Request,
+        Response, ResponseStatus, SubscribeEvents, request::RequestType,
+        response_content::ContentType,
     },
 };
 
@@ -127,7 +129,19 @@ pub struct ListenersSnapshot {
 /// pane renders the absolute set without per-tick rates.
 #[derive(Debug, Clone)]
 pub struct CertsSnapshot {
-    pub list: ListOfCertificatesByAddress,
+    /// In the order of the addresses, then of the names.
+    pub rows: Vec<CertRow>,
+}
+
+/// One name of one certificate on one HTTPS listener. The order of the fields
+/// is the one of the rows.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CertRow {
+    /// `None` when the main process is of a version that does not say which
+    /// listeners hold a certificate.
+    pub address: Option<SocketAddr>,
+    pub domain: String,
+    pub fingerprint: String,
 }
 
 /// Capacity of the events channel. 64 is generous for the operator-pace
@@ -146,6 +160,9 @@ const EVENTS_CAP: usize = 64;
 /// bounded by a single round-trip without burning CPU on idle traffic
 /// (the master is event-pace; quiet seconds are the common case).
 const EVENTS_READ_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long a collector waits for each message of an answer.
+pub(super) const POLL_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `Snapshot` channel capacity. 1 with publish-or-skip on backpressure is
 /// intentional: while the UI is rendering a frame, a fresh snapshot is
@@ -166,12 +183,12 @@ const SNAPSHOT_CAP: usize = 1;
 /// 2. call the per-thread `poll` closure
 /// 3. on `Ok(v)`: `try_send(v)` — `Full` is dropped (publish-or-skip),
 ///    `Disconnected` exits the thread cleanly when the UI drops `rx`
-/// 4. on `Err(_)`: `eprintln!` and keep going (a transient socket error
-///    never kills the thread; the next tick reconnects via the shared
+/// 4. on `Err(_)`: publish it to `status` and keep going (a transient socket
+///    error never kills the thread; the next tick reconnects via the shared
 ///    `Channel` retry path inside `poll`)
-/// 5. wait out the remainder of `interval` on `wake` if the round-trip was
-///    faster; `run_top` dropping the wake sender ends the wait and the thread
-///    at once, instead of after up to a whole interval
+/// 5. wait out the remainder of `interval` on `wake`; `run_top` dropping the
+///    wake sender ends the wait and the thread at once, instead of after up to
+///    a whole interval
 ///
 /// The events thread (`spawn_events`) has a different shape (single
 /// `SubscribeEvents` write + open-ended drain loop) and intentionally does
@@ -207,13 +224,12 @@ fn poll_loop<T, F>(
         // than `interval`, fire the next one immediately. The wait is on the
         // wake channel, not `thread::sleep`: nothing is ever sent on it, so
         // the only early return is `Disconnected`, when `run_top` drops the
-        // sender on its way out and is about to join this thread.
-        let elapsed = started.elapsed();
-        if elapsed < interval {
-            match wake.recv_timeout(interval - elapsed) {
-                Err(RecvTimeoutError::Timeout) => {}
-                Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
-            }
+        // sender on its way out and is about to join this thread. Look at the
+        // channel even without time left to wait: when the main process does
+        // not answer, every poll outlasts a short interval.
+        match wake.recv_timeout(interval.saturating_sub(started.elapsed())) {
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
         }
     }
 }
@@ -273,7 +289,7 @@ fn poll_metrics(
     // `crates/bin/src/ctl/command.rs::get_metrics` loop.
     loop {
         let resp = channel
-            .read_message_blocking_timeout(Some(Duration::from_secs(5)))
+            .read_message_blocking_timeout(Some(POLL_READ_TIMEOUT))
             .map_err(|e| format!("read QueryMetrics response: {e}"))?;
         match resp.status() {
             ResponseStatus::Processing => continue,
@@ -347,7 +363,7 @@ fn poll_listeners(
         .map_err(|e| format!("write ListListeners: {e}"))?;
     loop {
         let resp = channel
-            .read_message_blocking_timeout(Some(Duration::from_secs(5)))
+            .read_message_blocking_timeout(Some(POLL_READ_TIMEOUT))
             .map_err(|e| format!("read ListListeners response: {e}"))?;
         match resp.status() {
             ResponseStatus::Processing => continue,
@@ -386,9 +402,15 @@ pub fn spawn_certs(
     let handle = std::thread::Builder::new()
         .name("sozu-top-certs".into())
         .spawn(move || {
-            poll_loop("certs", CERTS_INTERVAL, tx, status, wake, channel, |ch| {
-                poll_certs(ch).map(|list| CertsSnapshot { list })
-            })
+            poll_loop(
+                "certs",
+                CERTS_INTERVAL,
+                tx,
+                status,
+                wake,
+                channel,
+                poll_certs,
+            )
         })
         .map_err(|source| CtlError::SpawnFailed {
             label: "sozu-top-certs",
@@ -399,7 +421,7 @@ pub fn spawn_certs(
 
 fn poll_certs(
     channel: &mut sozu_command_lib::channel::Channel<Request, Response>,
-) -> Result<ListOfCertificatesByAddress, String> {
+) -> Result<CertsSnapshot, String> {
     let req = Request {
         request_type: Some(RequestType::QueryCertificatesFromTheState(
             QueryCertificatesFilters {
@@ -413,7 +435,7 @@ fn poll_certs(
         .map_err(|e| format!("write QueryCertificatesFromTheState: {e}"))?;
     loop {
         let resp = channel
-            .read_message_blocking_timeout(Some(Duration::from_secs(5)))
+            .read_message_blocking_timeout(Some(POLL_READ_TIMEOUT))
             .map_err(|e| format!("read QueryCertificatesFromTheState response: {e}"))?;
         match resp.status() {
             ResponseStatus::Processing => continue,
@@ -425,19 +447,11 @@ fn poll_certs(
             }
             ResponseStatus::Ok => match resp.content {
                 Some(content) => match content.content_type {
-                    Some(ContentType::CertificatesByAddress(l)) => return Ok(l),
+                    Some(ContentType::CertificatesByAddress(list)) => {
+                        return Ok(certs_from_addresses(list.certificates));
+                    }
+                    // What `query_certificates_from_main` answers.
                     Some(ContentType::CertificatesWithFingerprints(map)) => {
-                        // `query_certificates_from_main` answers with the
-                        // fingerprint-keyed map (the same shape `sozu
-                        // certificate query` consumes). The CERTS pane
-                        // wants per-address rows; synthesise them here,
-                        // dropping the PEM + private-key fields
-                        // immediately because the TUI only needs the
-                        // (domain, fingerprint) pair. NEVER let the key
-                        // material flow further than this conversion —
-                        // an `eprintln!` / log line downstream would
-                        // otherwise leak the operator's private key to
-                        // the renderer's alt-screen or scrollback.
                         return Ok(certs_from_fingerprint_map(map));
                     }
                     other => {
@@ -453,53 +467,50 @@ fn poll_certs(
     }
 }
 
-/// Convert the fingerprint-keyed `CertificatesWithFingerprints` payload
-/// (which carries cert PEM + private key) into the by-address
-/// `ListOfCertificatesByAddress` shape the CERTS pane consumes (which
-/// carries only the `(domain, fingerprint)` pair). Drops the key + cert
-/// PEM fields IMMEDIATELY so private-key material never reaches the
-/// renderer, the error log, the alt-screen scrollback, or any
-/// downstream `eprintln!`. The address is synthesised because the
-/// fingerprint-keyed response doesn't carry one; `0.0.0.0:0` renders
-/// as `0.0.0.0:0` in the table and signals "no per-address grouping
-/// available". A follow-up could plumb the actual listener address
-/// from the state, but the inventory shape is correct.
-fn certs_from_fingerprint_map(
-    payload: sozu_command_lib::proto::command::CertificatesWithFingerprints,
-) -> ListOfCertificatesByAddress {
-    use sozu_command_lib::proto::command::{
-        CertificateSummary, CertificatesByAddress, SocketAddress,
-    };
-    let mut summaries: Vec<CertificateSummary> = Vec::with_capacity(payload.certs.len());
+/// The rows of the CERTS pane from the answer of the main process.
+///
+/// `payload` carries the certificates in PEM and their private keys. They are
+/// dropped here, with `payload.certs`, so that no later code can draw or log
+/// them: only the name, the fingerprint and the address go further.
+fn certs_from_fingerprint_map(payload: CertificatesWithFingerprints) -> CertsSnapshot {
+    if !payload.by_address.is_empty() {
+        return certs_from_addresses(payload.by_address);
+    }
+    // An older main process says nothing of the listeners.
+    let mut rows = Vec::with_capacity(payload.certs.len());
     for (fingerprint, cert) in payload.certs {
-        // The cert's first SNI is the operator-facing identifier. If
-        // `names` is empty (legacy certs without an SNI override)
-        // fall back to a `<unknown>` placeholder so the row still
-        // shows up rather than disappearing silently.
-        let domain = cert
-            .names
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| "<unknown>".to_owned());
-        summaries.push(CertificateSummary {
-            fingerprint,
+        let mut names = cert.names;
+        if names.is_empty() {
+            names.push("<unknown>".to_owned());
+        }
+        rows.extend(names.into_iter().map(|domain| CertRow {
+            address: None,
             domain,
-        });
-        // `cert.certificate`, `cert.certificate_chain`, `cert.key`
-        // drop here as `cert` goes out of scope — never copied
-        // forward, never logged.
+            fingerprint: fingerprint.to_owned(),
+        }));
     }
-    ListOfCertificatesByAddress {
-        certificates: vec![CertificatesByAddress {
-            address: SocketAddress {
-                ip: sozu_command_lib::proto::command::IpAddress {
-                    inner: Some(sozu_command_lib::proto::command::ip_address::Inner::V4(0)),
-                },
-                port: 0,
-            },
-            certificate_summaries: summaries,
-        }],
+    rows.sort();
+    CertsSnapshot { rows }
+}
+
+/// One row per name of each certificate of each listener.
+fn certs_from_addresses(listeners: Vec<CertificatesByAddress>) -> CertsSnapshot {
+    let mut rows = Vec::new();
+    for listener in listeners {
+        let address = SocketAddr::from(listener.address);
+        rows.extend(
+            listener
+                .certificate_summaries
+                .into_iter()
+                .map(|summary| CertRow {
+                    address: Some(address),
+                    domain: summary.domain,
+                    fingerprint: summary.fingerprint,
+                }),
+        );
     }
+    rows.sort();
+    CertsSnapshot { rows }
 }
 
 /// Stable short name for a `ContentType` variant, used in error
@@ -547,7 +558,7 @@ fn content_type_name(ct: Option<&ContentType>) -> &'static str {
 /// when `events_socket` is configured — a second on the dedicated socket.
 ///
 /// **Both** sources are read, because they do not overlap in coverage. The bus
-/// carries all 43 `EventKind`s, the whole control-plane trail included, which
+/// carries every `EventKind`, the whole control-plane trail included, which
 /// the EVENTS pane shows. The socket carries only the six backend-health kinds,
 /// but carries them enriched with the cluster's tags and the reporting worker.
 /// Reading only the socket would silently empty most of the pane.
@@ -725,6 +736,7 @@ fn unwrap_backend_event(payload: &[u8]) -> Option<TopEvent> {
             backend_id: backend_event.backend_id.clone(),
             address: backend_event.address,
             metric_detail: None,
+            worker_id: None,
         },
         received_at: Instant::now(),
         extras: Some(EventExtras {
@@ -801,6 +813,157 @@ fn unwrap_event(resp: Response) -> Option<Event> {
     match resp.content?.content_type? {
         ContentType::Event(ev) => Some(ev),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod poll_loop_tests {
+    use super::*;
+    use crate::ctl::top::cardinality::new_status_slot;
+
+    /// Every poll of a main process that does not answer lasts as long as the
+    /// read timeout, more than the interval. The collector must stop all the
+    /// same, since `run_top` joins it.
+    ///
+    /// TO SEE THIS RED: look at the wake channel only when the poll was faster
+    /// than the interval.
+    #[test]
+    fn a_collector_whose_polls_outlast_the_interval_stops() {
+        let (ours, _main) =
+            sozu_command_lib::channel::Channel::<Request, Response>::generate(4096, 65536)
+                .expect("a pair of channels");
+        let (tx, _rx) = bounded::<()>(1);
+        let (wake, wake_rx) = bounded::<()>(0);
+        drop(wake);
+
+        let mut polls = 0;
+        poll_loop(
+            "test",
+            Duration::ZERO,
+            tx,
+            new_status_slot(),
+            wake_rx,
+            ours,
+            |_| {
+                polls += 1;
+                assert_eq!(
+                    polls, 1,
+                    "the collector goes on after the end of `sozu top`"
+                );
+                Err("no answer".to_owned())
+            },
+        );
+        assert_eq!(polls, 1);
+    }
+
+    /// Without a word from `run_top`, it polls again at once.
+    #[test]
+    fn a_collector_whose_polls_outlast_the_interval_goes_on() {
+        let (ours, _main) =
+            sozu_command_lib::channel::Channel::<Request, Response>::generate(4096, 65536)
+                .expect("a pair of channels");
+        let (tx, _rx) = bounded::<()>(1);
+        let (wake, wake_rx) = bounded::<()>(0);
+        let mut wake = Some(wake);
+
+        let mut polls = 0;
+        poll_loop(
+            "test",
+            Duration::ZERO,
+            tx,
+            new_status_slot(),
+            wake_rx,
+            ours,
+            |_| {
+                polls += 1;
+                assert!(polls <= 3, "the collector goes on after its end");
+                if polls == 3 {
+                    wake = None;
+                }
+                Err("no answer".to_owned())
+            },
+        );
+        assert_eq!(polls, 3);
+    }
+}
+
+#[cfg(test)]
+mod certs_tests {
+    use super::*;
+    use sozu_command_lib::proto::command::{CertificateAndKey, CertificateSummary};
+
+    fn certificate(names: &[&str]) -> CertificateAndKey {
+        CertificateAndKey {
+            certificate: "PEM-SENTINEL".to_owned(),
+            certificate_chain: vec!["PEM-SENTINEL".to_owned()],
+            key: "KEY-SENTINEL".to_owned(),
+            versions: Vec::new(),
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+        }
+    }
+
+    fn row(address: Option<&str>, domain: &str, fingerprint: &str) -> CertRow {
+        CertRow {
+            address: address.map(|address| address.parse().expect("an address")),
+            domain: domain.to_owned(),
+            fingerprint: fingerprint.to_owned(),
+        }
+    }
+
+    #[test]
+    fn each_name_of_a_certificate_has_its_row_on_each_listener() {
+        let summary = |domain: &str| CertificateSummary {
+            domain: domain.to_owned(),
+            fingerprint: "aa".to_owned(),
+        };
+        let listener = |address: &str| CertificatesByAddress {
+            address: address.parse::<SocketAddr>().expect("an address").into(),
+            certificate_summaries: vec![summary("example.com"), summary("www.example.com")],
+        };
+        let snapshot = certs_from_fingerprint_map(CertificatesWithFingerprints {
+            certs: [(
+                "aa".to_owned(),
+                certificate(&["www.example.com", "example.com"]),
+            )]
+            .into(),
+            by_address: vec![listener("127.0.0.1:8443"), listener("[::1]:8443")],
+        });
+
+        assert_eq!(
+            snapshot.rows,
+            [
+                row(Some("127.0.0.1:8443"), "example.com", "aa"),
+                row(Some("127.0.0.1:8443"), "www.example.com", "aa"),
+                row(Some("[::1]:8443"), "example.com", "aa"),
+                row(Some("[::1]:8443"), "www.example.com", "aa"),
+            ]
+        );
+        assert!(!format!("{snapshot:?}").contains("SENTINEL"));
+    }
+
+    #[test]
+    fn an_older_main_process_gives_every_name_and_no_address() {
+        let snapshot = certs_from_fingerprint_map(CertificatesWithFingerprints {
+            certs: [
+                (
+                    "aa".to_owned(),
+                    certificate(&["www.example.com", "example.com"]),
+                ),
+                ("bb".to_owned(), certificate(&[])),
+            ]
+            .into(),
+            by_address: Vec::new(),
+        });
+
+        assert_eq!(
+            snapshot.rows,
+            [
+                row(None, "<unknown>", "bb"),
+                row(None, "example.com", "aa"),
+                row(None, "www.example.com", "aa"),
+            ]
+        );
+        assert!(!format!("{snapshot:?}").contains("SENTINEL"));
     }
 }
 

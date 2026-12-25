@@ -50,7 +50,7 @@ static ACCESS_REQUEST: LazyLock<IntCounterVec> = LazyLock::new(|| {
 static ACCESS_REQUEST_DURATION: LazyLock<IntCounterVec> = LazyLock::new(|| {
     register_int_counter_vec!(
         "http_access_requests_duration",
-        "Duration of access request",
+        "Duration of access requests, in microseconds",
         &ACCESS_LABELS
     )
     .expect("'http_access_requests_duration' to not be already registered")
@@ -172,7 +172,7 @@ mod tests {
         Router, middleware,
         routing::{any, get},
     };
-    use prometheus::{Encoder, TextEncoder};
+    use prometheus::{Encoder, TextEncoder, core::Collector};
     use tokio::net::TcpListener;
 
     use super::*;
@@ -181,6 +181,9 @@ mod tests {
     /// Requests per kind in `a_client_cannot_add_a_series_to_the_access_counters`:
     /// enough for a label read from the request to show as dozens of series.
     const WAVE: usize = 64;
+
+    /// How long each of these requests takes at least.
+    const THINK: Duration = Duration::from_millis(2);
 
     /// The labels of one series, as (name, value) pairs.
     type Labels = Vec<(String, String)>;
@@ -276,6 +279,10 @@ mod tests {
         let router = Router::new()
             .route("/healthz", get(handler::healthz))
             .fallback(any(handler::not_found))
+            .layer(middleware::from_fn(|req, next: Next| async {
+                tokio::time::sleep(THINK).await;
+                next.run(req).await
+            }))
             .layer(middleware::from_fn(access));
 
         let server =
@@ -346,6 +353,19 @@ mod tests {
                 (labels(OTHER_METHOD, "405"), WAVE as u64),
             ]
         );
+
+        // The durations are in the unit that the help text gives.
+        let durations: u64 = series("http_access_requests_duration")
+            .into_iter()
+            .map(|(_, duration)| duration)
+            .sum();
+        assert!(
+            durations >= 3 * WAVE as u64 * THINK.as_micros() as u64,
+            "{} requests of {THINK:?} at least are {durations} microseconds",
+            3 * WAVE
+        );
+        let help = ACCESS_REQUEST_DURATION.desc()[0].help.to_owned();
+        assert!(help.contains("microseconds"), "got {help:?}");
 
         // And nothing the client wrote is in what a scrape returns.
         let mut exposition = Vec::new();

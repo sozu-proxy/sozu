@@ -29,6 +29,7 @@ use super::{
 };
 use crate::{
     mock::{aggregator::SimpleAggregator, async_backend::BackendHandle as AsyncBackend},
+    port_registry::bind_std_listener,
     sozu::{log_capture::WorkerLogCapture, worker::Worker},
     tests::{State, repeat_until_error_or},
 };
@@ -609,6 +610,116 @@ fn test_access_log_of_a_404_names_no_backend() {
             2,
             "the access log of a 404 behind a request that a backend served",
             try_access_log_of_a_404_names_no_backend
+        ),
+        State::Success
+    );
+}
+
+/// The access log says which timer ended a request: the head of the first
+/// one never ends, and the backend of the second one never answers. The 504
+/// page leaves out `Connection: close`, so the third request comes on the
+/// connection of the second, and its line says that it completed.
+fn try_access_log_names_the_timer_that_ended_a_request() -> State {
+    let front_address = create_local_address();
+    let capture = WorkerLogCapture::new("access-log-timeouts");
+    let (config, listeners, state) = Worker::empty_http_config(front_address);
+    let mut worker = Worker::start_new_worker_owned_with_logging(
+        WORKER_TAG,
+        config,
+        listeners,
+        state,
+        &capture.target(),
+        "info",
+    );
+    let mut listener = ListenerBuilder::new_http(front_address.into())
+        .with_request_timeout(Some(1))
+        .with_back_timeout(Some(1))
+        .to_http(None)
+        .expect("valid HTTP listener");
+    listener.answers.insert(
+        "504".to_owned(),
+        "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n".to_owned(),
+    );
+    worker.send_proxy_request_type(RequestType::AddHttpListener(listener));
+    worker.send_proxy_request_type(RequestType::ActivateListener(ActivateListener {
+        interface: None,
+        address: front_address.into(),
+        proxy: ListenerType::Http.into(),
+        from_scm: false,
+    }));
+    worker.send_proxy_request_type(RequestType::AddCluster(Worker::default_cluster(
+        "cluster_0",
+    )));
+    worker.send_proxy_request_type(RequestType::AddHttpFrontend(RequestHttpFrontend {
+        hostname: String::from("localhost"),
+        ..Worker::default_http_frontend("cluster_0", front_address)
+    }));
+    let back_address = create_local_address();
+    worker.send_proxy_request_type(RequestType::AddBackend(Worker::default_backend(
+        "cluster_0",
+        "cluster_0-0",
+        back_address,
+        None,
+    )));
+    // The kernel accepts the connection of Sōzu, and nobody reads it.
+    let _silent_backend = bind_std_listener(back_address, "silent backend");
+    worker.read_to_last();
+
+    let late = h1_status(front_address, b"GET /late HTTP/1.1\r\nHost: loc");
+
+    let mut client = TcpStream::connect(front_address).expect("connect to sozu");
+    let mut exchange = |request: &[u8]| {
+        client.write_all(request).expect("send the request");
+        let answer = read_until(&mut client, |received| {
+            received.windows(4).any(|window| window == b"\r\n\r\n")
+        });
+        String::from_utf8_lossy(&answer).into_owned()
+    };
+    let silent = exchange(b"GET /silent HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let next = exchange(b"GET /next HTTP/1.1\r\nHost: unknown\r\n\r\n");
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+
+    let answers_ok = late == Some(408)
+        && silent.starts_with("HTTP/1.1 504 ")
+        && next.starts_with("HTTP/1.1 404 ");
+    let lines = capture.lines_containing("-ACCESS");
+    let lines_ok = lines.len() == 3
+        && lines
+            .iter()
+            .zip([
+                " 408 | client_timeout",
+                " localhost GET /silent 504 | backend_timeout",
+                " unknown GET /next 404 | H1::Complete",
+            ])
+            .all(|(line, end)| line.ends_with(end));
+    if answers_ok && lines_ok && stopped {
+        State::Success
+    } else {
+        println!(
+            "{WORKER_TAG} - late={late:?} silent={silent:?} next={next:?} stopped={stopped} \
+             lines={lines:#?}"
+        );
+        State::Fail
+    }
+}
+
+/// An operator who looks for `client_timeout` or `backend_timeout` in the
+/// access log finds the requests a timer ended, and none but those.
+///
+/// TO SEE THIS RED: in `Stream::generate_access_log`
+/// (`crates/lib/src/protocol/mux/stream.rs`), prefer the message of the
+/// caller: the first two lines end with `H1::Complete`. Or drop
+/// `self.access_log_message = None` from `HttpContext::reset`
+/// (`crates/lib/src/protocol/kawa_h1/editor.rs`), with the assertion that
+/// names it: the third line ends with `backend_timeout`.
+#[test]
+fn test_access_log_names_the_timer_that_ended_a_request() {
+    assert_eq!(
+        repeat_until_error_or(
+            1,
+            "Access log: the timer that ended a request",
+            try_access_log_names_the_timer_that_ended_a_request,
         ),
         State::Success
     );

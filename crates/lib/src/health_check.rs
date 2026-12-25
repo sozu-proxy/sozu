@@ -785,6 +785,7 @@ impl<N: Network> HealthChecker<N> {
                     backend_id: Some(backend_id.to_owned()),
                     address: Some(address.into()),
                     metric_detail: None,
+                    worker_id: None,
                 });
             }
             // Passive detection `on_error = mark_down` (sozu-proxy/sozu#1985):
@@ -860,6 +861,7 @@ impl<N: Network> HealthChecker<N> {
                     backend_id: Some(backend_id.to_owned()),
                     address: Some(address.into()),
                     metric_detail: None,
+                    worker_id: None,
                 });
             }
             count!(names::health_check::FAILURE, 1);

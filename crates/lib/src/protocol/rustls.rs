@@ -157,12 +157,17 @@ fn handshake_read<R: Read>(
             }
             Err(e) => {
                 // A reset during the handshake is counted with the ones after
-                // it (sozu-proxy/sozu#434); the session closes either way.
+                // it (sozu-proxy/sozu#434), and so is any other failure of the
+                // socket; the session closes either way. A handshake that fails
+                // on what the client sent is counted by
+                // `TlsHandshake::log_handshake_error`.
                 if matches!(
                     e.kind(),
                     ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
                 ) {
                     incr!(names::rustls::READ_RESET);
+                } else {
+                    incr!(names::rustls::READ_ERROR);
                 }
                 return Err(HandshakeReadFault::ReadTls(e));
             }
@@ -927,6 +932,50 @@ mod tests {
             "the reset surfaces as a read fault, got {fault:?}"
         );
         assert_eq!(tests::proxy_count(names::rustls::READ_RESET) - before, 1);
+    }
+
+    /// A socket that fails during the handshake counts `rustls.read.error`. A
+    /// ClientHello that does not parse does not: it is a failed handshake,
+    /// which `tls.handshake.failed.*` counts.
+    ///
+    /// To SEE THIS RED: drop `incr!(names::rustls::READ_ERROR)` from
+    /// `handshake_read`.
+    #[test]
+    fn a_socket_error_during_the_handshake_counts_a_read_error() {
+        use crate::socket::{
+            rustls_read_tests::{CountingTransport, fresh_pair},
+            tests::{AnswersEveryRead, proxy_count},
+        };
+
+        let errors = || proxy_count(names::rustls::READ_ERROR);
+        let resets = proxy_count(names::rustls::READ_RESET);
+        let mut event = Ready::READABLE;
+
+        let (mut server, _client) = fresh_pair(Vec::new());
+        let before = errors();
+        let fault = handshake_read(
+            &mut server,
+            &mut AnswersEveryRead(Some(ErrorKind::TimedOut)),
+            &mut event,
+        )
+        .expect_err("a dead socket cannot carry a handshake");
+        assert!(matches!(fault, HandshakeReadFault::ReadTls(_)), "{fault:?}");
+        assert_eq!(errors() - before, 1);
+        assert_eq!(proxy_count(names::rustls::READ_RESET) - resets, 0);
+
+        let (mut server, _client) = fresh_pair(Vec::new());
+        let mut transport = CountingTransport {
+            wire: b"GET / HTTP/1.1\r\n\r\n".iter().copied().collect(),
+            ..Default::default()
+        };
+        let before = errors();
+        let fault = handshake_read(&mut server, &mut transport, &mut event)
+            .expect_err("a plain HTTP request is no ClientHello");
+        assert!(
+            matches!(fault, HandshakeReadFault::ProcessPackets(_)),
+            "{fault:?}"
+        );
+        assert_eq!(errors() - before, 0);
     }
 
     /// A read that fills the 4096 bytes rustls offered is not a short read:

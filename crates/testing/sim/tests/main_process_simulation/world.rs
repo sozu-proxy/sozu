@@ -22,8 +22,8 @@ use sozu_command_lib::{
 };
 
 use crate::{
-    LEASED_BY_SOME, LISTENS_AGAIN, LOADED, MAIN_STOPPED, MAIN_UPGRADED, NEVER_ANSWERED,
-    NONE_STARTS, STOP_GIVEN_UP, TWO_AT_ONCE, UNDONE_LATE, UPGRADED,
+    FOLLOWED, LEASED_BY_SOME, LISTENS_AGAIN, LOADED, MAIN_STOPPED, MAIN_UPGRADED, NEVER_ANSWERED,
+    NONE_STARTS, SAVED_LAST, STOP_GIVEN_UP, TWO_AT_ONCE, UNDONE_LATE, UPGRADED,
     files::{self, CONFIGURATION, SAVED_STATE, read_records},
     history::{History, Kind, STOP_TASK, Tally},
     machine::{
@@ -167,6 +167,9 @@ pub struct World {
     pub is_stirred: bool,
     /// The configuration may have changed since it was last looked at.
     has_moved: bool,
+    /// A client changed it since the main process started, or this one replaced
+    /// another. With `automatic_state_save`, the file of `saved_state` then follows.
+    has_diverged: bool,
     /// For each worker, the objects on which it may differ from the main process,
     /// because they did not decide alike.
     pub excused: BTreeMap<u32, BTreeSet<String>>,
@@ -222,6 +225,7 @@ impl World {
             unsettled: Unsettled::default(),
             is_stirred: true,
             has_moved: true,
+            has_diverged: false,
             excused: BTreeMap::new(),
         };
         world.has_booted();
@@ -239,6 +243,9 @@ impl World {
             if !is_whole {
                 self.history.forget(order);
             }
+        }
+        for order in &mut self.history.orders {
+            order.is_of_start = true;
         }
         self.unsettled = self.hub.unsettled();
         let first = self.unsettled.tasks.keys().next();
@@ -282,6 +289,7 @@ impl World {
         self.tokens.clear();
         self.trail.restart(self.arrivals);
         self.history = History::default();
+        self.has_diverged = false;
         self.tasks.clear();
         self.upkeep.clear();
         self.stop = None;
@@ -298,8 +306,8 @@ impl World {
         self.history.push(kind, requests, now, self.timeout)
     }
 
-    /// The main process ends the orders that are over at the time `now`, or all of them
-    /// if it stops.
+    /// The main process ends the orders that are over at the time `now`, or all those of
+    /// its clients if it stops.
     fn conclude(&mut self, now: Duration, stops: bool) {
         for order in self.history.conclude(now, stops, &self.machine) {
             self.has_moved = true;
@@ -352,6 +360,9 @@ impl World {
         self.trail.check();
         self.machine.is_stopping.set(self.stop.is_some());
         if flow == ControlFlow::Break(false) {
+            sometimes!(self.doubts.state_to_save, SAVED_LAST);
+            assert!(!self.unsettled.state_to_save, "a change is lost");
+            self.check_followed();
             self.restart();
         }
         let workers = self.machine.workers.borrow();
@@ -392,6 +403,7 @@ impl World {
         let is_busy = self.history.open_entries().next().is_some();
         sometimes!(is_busy, MAIN_UPGRADED);
         self.history.hand_over(self.machine.restored_at.get());
+        self.has_diverged = true;
         self.machine.note(Event::TookOver);
         self.machine.next_generation(false);
         self.has_a_start();
@@ -538,21 +550,24 @@ impl World {
             RequestType::SetMetricDetail(_) => Kind::Lease,
             RequestType::LoadState(path) => return self.main_loads(path, now),
             RequestType::ReloadConfiguration(path) => {
-                let config = if path.is_empty() {
-                    Some(self.config.to_owned())
-                } else {
-                    Config::load_from_path(path).ok()
+                let path = match path.as_str() {
+                    "" => &self.config.config_path,
+                    path => path,
                 };
-                let Some(config) = config else {
+                let Ok(config) = Config::load_from_path(path) else {
                     return refusal;
                 };
                 let orders = files::orders_of(&config);
+                self.has_diverged = true;
                 return Waiting::Order(self.push(Kind::Configuration, orders, now));
             }
             _ => {
                 let state = &self.history.state;
                 match state.clone().dispatch(&request) {
-                    Ok(()) => Kind::Change,
+                    Ok(()) => {
+                        self.has_diverged = true;
+                        Kind::Change
+                    }
                     Err(error) if state.removed_with_its_cluster(&request, &error) => {
                         return Waiting::Known(ResponseStatus::Ok);
                     }
@@ -570,6 +585,7 @@ impl World {
             return Waiting::Known(ResponseStatus::Failure);
         };
         let order = self.push(Kind::SavedState, requests, now);
+        self.has_diverged = true;
         if is_whole {
             sometimes!(!self.history.orders[order].entries.is_empty(), LOADED);
             return Waiting::Order(order);
@@ -857,6 +873,17 @@ impl World {
             rules(expected),
             "the order of the saved rules"
         );
+    }
+
+    /// With `automatic_state_save`, the file holds what the clients made of the
+    /// configuration.
+    fn check_followed(&self) {
+        let path = self.config.saved_state.as_ref();
+        let path = path.filter(|_| self.config.automatic_state_save && self.has_diverged);
+        if let Some(path) = path {
+            sometimes!(true, FOLLOWED);
+            self.check_saved(path);
+        }
     }
 
     /// The main process stays although it was told to stop, if a worker has not ended
@@ -1367,6 +1394,7 @@ impl World {
             return;
         }
         assert_eq!(*unsettled, Unsettled::default(), "it sleeps for ever");
+        self.check_followed();
         for (id, client) in &self.clients {
             assert!(client.waiting.is_none(), "client {id} waits for ever");
         }

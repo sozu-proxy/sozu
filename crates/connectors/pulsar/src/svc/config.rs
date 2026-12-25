@@ -135,7 +135,6 @@ pub struct ConnectorConfiguration {
 impl TryFrom<PathBuf> for ConnectorConfiguration {
     type Error = Error;
 
-    #[tracing::instrument]
     fn try_from(path: PathBuf) -> Result<Self, Self::Error> {
         Config::builder()
             .add_source(File::from(path).required(true))
@@ -147,7 +146,6 @@ impl TryFrom<PathBuf> for ConnectorConfiguration {
 }
 
 impl ConnectorConfiguration {
-    #[tracing::instrument]
     pub fn try_new() -> Result<Self, Error> {
         let homedir = env::var("HOME").map_err(|err| Error::EnvironmentVariable("HOME", err))?;
 
@@ -213,7 +211,6 @@ pub struct ExporterFileConfig {
 impl TryFrom<PathBuf> for ExporterFileConfig {
     type Error = Error;
 
-    #[tracing::instrument]
     fn try_from(path: PathBuf) -> Result<Self, Self::Error> {
         Config::builder()
             .add_source(File::from(path).required(true))
@@ -275,5 +272,18 @@ mod tests {
             Some(PathBuf::from("/etc/sozu-pulsar-connector/ca.pem"))
         );
         assert!(pulsar.tls_allow_insecure_connection);
+    }
+
+    /// The README tells to start from it.
+    #[test]
+    fn the_example_is_a_file_for_the_connector_and_for_the_exporter() {
+        let example = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/example.config.toml"));
+
+        let connector =
+            ConnectorConfiguration::try_from(example.to_owned()).expect("a file for the connector");
+        let exporter = ExporterFileConfig::try_from(example).expect("a file for the exporter");
+
+        assert_eq!(connector.pulsar, exporter.pulsar);
+        assert!(exporter.sentry.is_some(), "it has a [sentry] section");
     }
 }

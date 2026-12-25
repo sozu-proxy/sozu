@@ -184,9 +184,9 @@ client                                      master
   | … indefinite stream of events                  |
 ```
 
-Event delivery uses the same frame format. The 22 `EventKind` variants
+Event delivery uses the same frame format. The `EventKind` variants
 emitted by the audit-log family (`CLUSTER_ADDED`, `FRONTEND_REMOVED`,
-`HEALTH_CHECK_HEALTHY`, `MAIN_UPGRADED`, etc.) are described in
+`LISTENER_UPDATED`, `MAIN_UPGRADED`, etc.) are described in
 [`doc/observability.md`](observability.md).
 
 ### Disconnect

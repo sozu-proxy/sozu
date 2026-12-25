@@ -836,6 +836,9 @@ pub struct WorkerSession<S: ChannelStream = MioUnixStream> {
     /// of a snapshot: a main started by an upgrade logs the first close it sees
     /// itself.
     pub(super) channel_close_handled: bool,
+    /// The main ordered this worker to stop: its end is no event of its own
+    /// (`Server::announce_dead_worker`, `crates/bin/src/command/server/workers.rs`).
+    pub(super) stop_requested: bool,
     pub token: Token,
 }
 
@@ -863,6 +866,8 @@ pub struct WorkerSessionSnapshot {
     process_stop_proven: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     has_exit_handle: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stop_requested: bool,
     scm_fd: RawFd,
     token: usize,
     requires_post_commit_tick: bool,
@@ -949,6 +954,7 @@ pub struct PausedWorkerSession<S: ChannelStream = MioUnixStream> {
     run_state: RunState,
     process_stop_proven: bool,
     pub(crate) exit_handle: Option<OwnedFd>,
+    stop_requested: bool,
     scm_fd: OwnedFd,
     token: Token,
     requires_post_commit_tick: bool,
@@ -1013,6 +1019,7 @@ impl<S: ChannelStream> PausedWorkerSession<S> {
             scm_socket: Some(scm_socket),
             listener_handoff_recovery: None,
             channel_close_handled: false,
+            stop_requested: self.stop_requested,
             token: self.token,
         })
     }
@@ -1122,6 +1129,7 @@ impl<S: ChannelStream> WorkerSession<S> {
             scm_socket: Some(scm_socket),
             listener_handoff_recovery: None,
             channel_close_handled: false,
+            stop_requested: false,
             token,
         }
     }
@@ -1138,6 +1146,7 @@ impl<S: ChannelStream> WorkerSession<S> {
             run_state: self.run_state,
             process_stop_proven: self.exit_is_confirmed(),
             has_exit_handle: self.exit_handle.is_some() && !self.exit_is_confirmed(),
+            stop_requested: self.stop_requested,
             scm_fd: self
                 .scm_fd()
                 .expect("only sessions with an SCM descriptor are snapshotted"),
@@ -1195,6 +1204,7 @@ impl<S: ChannelStream> WorkerSession<S> {
             run_state: snapshot.run_state,
             process_stop_proven,
             exit_handle: None,
+            stop_requested: snapshot.stop_requested,
             scm_fd: received_scm_fd,
             token: Token(snapshot.token),
             requires_post_commit_tick: snapshot.requires_post_commit_tick,
@@ -1261,6 +1271,7 @@ impl WorkerSession {
             run_state: worker.run_state,
             process_stop_proven: false,
             exit_handle: None,
+            stop_requested: worker.run_state == RunState::Stopping,
             scm_fd: received_scm_fd,
             token,
             requires_post_commit_tick: true,
@@ -2633,6 +2644,7 @@ mod tests {
             ScmSocket::new(source_scm_owner.as_raw_fd()).expect("could not create SCM socket");
         let mut worker = WorkerSession::new(channel, 17, 4242, Token(91), scm_socket);
         worker.run_state = RunState::Stopping;
+        worker.stop_requested = true;
         worker.pending.extend([
             worker_request("first"),
             worker_request("second"),
@@ -2709,6 +2721,10 @@ mod tests {
         assert_eq!(restored.id, 17);
         assert_eq!(restored.pid, 4242);
         assert_eq!(restored.run_state, RunState::Stopping);
+        assert!(
+            restored.stop_requested,
+            "the new main knows that the worker was told to stop"
+        );
         assert_eq!(restored.token, Token(91));
         assert_eq!(restored.scm_fd(), Some(received_scm_fd));
         assert_eq!(restored.channel.front_buf.data(), expected_front);

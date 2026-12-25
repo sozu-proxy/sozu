@@ -702,7 +702,7 @@ mod tests {
     /// clears the latch, so if READABLE also stays in
     /// `frontend_readiness.interest`, `front_interest = interest & event`
     /// (`crates/lib/src/tcp.rs`, the loop's re-entry predicate, mirrored below)
-    /// stays readable on every pass until the 10 000-iteration guard closes
+    /// stays readable on every pass until the 100 000-iteration guard closes
     /// the connection with `bin` stuck at the cap and `bout == 0`.
     ///
     /// The latched *event* must SURVIVE. `upgrade_sni_preread` hands
@@ -773,7 +773,7 @@ mod tests {
 
         // `TcpSession::ready_inner`'s re-entry predicate, bounded far below
         // `MAX_LOOP_ITERATIONS` so the spin is a failed assertion in
-        // milliseconds rather than a 10 000-iteration burn.
+        // milliseconds rather than a 100 000-iteration burn.
         const DISPATCH_BUDGET: usize = 4;
         let mut dispatches = 0usize;
         while (preread.frontend_readiness.interest & preread.frontend_readiness.event).is_readable()

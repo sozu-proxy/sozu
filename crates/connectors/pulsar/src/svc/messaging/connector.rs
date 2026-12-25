@@ -11,7 +11,7 @@ use std::{
 use magnetar::{
     ClientBuilder, PulsarClient, PulsarError,
     proto::{
-        IncomingMessage, MessageId, OperationRetryConfig, TokenAuth,
+        IncomingMessage, MessageId, OperationRetryConfig, SupervisorConfig, TokenAuth,
         pb::command_subscribe::{InitialPosition, SubType},
     },
     runtime_tokio::{ClientError, Consumer},
@@ -32,7 +32,7 @@ use tempfile::TempDir;
 use tokio::{
     fs::File,
     io::{AsyncWriteExt, BufWriter},
-    task::{JoinError, spawn_blocking as blocking},
+    task::{JoinError, JoinSet, spawn_blocking as blocking},
     time::{Instant, sleep_until},
 };
 use tracing::{Instrument, debug, error, info, info_span, trace, warn};
@@ -118,8 +118,8 @@ impl From<JoinError> for ConnectorError {
 pub enum BatchingState {
     /// Receiving a request to be added to the batch
     ///
-    /// If the payload option is None, it means the stream of messages has ended,
-    /// which is normal behaviour
+    /// If the payload option is None, the topic is terminated and every message
+    /// of it was received, which is normal behaviour. A lost broker is an error
     Receiving(Option<Box<IncomingMessage>>),
     /// Tick has been reached, the batch should be sent
     Ticked,
@@ -139,8 +139,17 @@ pub struct PulsarConnector {
     config: Arc<ConnectorConfiguration>,
     /// Pooled client to Sōzu
     client: Client,
+    /// The client the consumer comes from. It has to live as long: the consumer
+    /// finds through it the broker that serves the topic, each time the topic
+    /// moves to another one.
+    pulsar_client: PulsarClient,
     /// Pulsar consumer
     consumer: Consumer,
+    /// Whether the last turn of the loop saw a connection to a broker down
+    broker_lost: bool,
+    /// The subscription tried from `url` meanwhile, see
+    /// [`PulsarConnector::look_up_again`]. One at a time
+    lookup: JoinSet<Result<(PulsarClient, Consumer), ConnectorError>>,
     /// A Sōzu state to filter redundant requests.
     ///
     /// In order to deduplicate the requests, we feed them to a Sōzu state,
@@ -185,6 +194,10 @@ pub struct PulsarConnector {
 /// interval are set directly on the builder. They are gathered here rather than
 /// applied inline so that the mapping of every field stays assertable in one
 /// unit test, as it was when the client took a single struct.
+///
+/// `pulsar` also applied them to a connection lost later. `magnetar` opens one
+/// again only if it is told to, with settings of their own: `reconnect`, which
+/// the exporter leaves out because it ends when it loses the broker.
 pub(crate) struct ClientRetryTuning {
     /// `[pulsar.retry] timeout`, onto `ClientBuilder::operation_timeout`.
     pub(crate) operation_timeout: Duration,
@@ -192,6 +205,9 @@ pub(crate) struct ClientRetryTuning {
     pub(crate) keep_alive: Duration,
     /// The backoff bounds and the retry cap, onto `ClientBuilder::operation_retry`.
     pub(crate) operation_retry: OperationRetryConfig,
+    /// The same bounds and cap for a connection that was lost, onto
+    /// `ClientBuilder::enable_reconnect`. `None` with no retry.
+    pub(crate) reconnect: Option<SupervisorConfig>,
 }
 
 /// Apply the `[pulsar]` TLS settings to `builder`.
@@ -233,19 +249,80 @@ pub(crate) async fn configure_tls(
 
 /// Map the `[pulsar.retry]` configuration onto [`ClientRetryTuning`].
 pub(crate) fn client_retry_tuning(retry: &Retry) -> ClientRetryTuning {
+    let min_backoff = Duration::from_millis(retry.min_backoff_duration);
+    let max_backoff = Duration::from_millis(retry.max_backoff_duration);
+
     ClientRetryTuning {
         operation_timeout: Duration::from_millis(retry.timeout),
         keep_alive: Duration::from_millis(retry.keep_alive),
         operation_retry: OperationRetryConfig {
-            initial_backoff: Duration::from_millis(retry.min_backoff_duration),
-            max_backoff: Duration::from_millis(retry.max_backoff_duration),
+            initial_backoff: min_backoff,
+            max_backoff,
             // `pulsar` took a bare `u32`; `magnetar` takes an `Option<u32>`
             // where `None` means "no count cap". The configuration file has no
             // way to express that, so every value stays a cap, `0` included
             // (which `magnetar` documents as "no retries").
             max_retries: Some(retry.max_retries),
         },
+        reconnect: (retry.max_retries > 0).then(|| SupervisorConfig {
+            initial_backoff: min_backoff,
+            max_backoff,
+            max_attempts: Some(retry.max_retries),
+            ..SupervisorConfig::default()
+        }),
     }
+}
+
+/// Connect to the broker of `url`, ask it which one serves the topic, and
+/// subscribe there.
+#[tracing::instrument(skip_all)]
+async fn subscribe(pulsar: &Pulsar) -> Result<(PulsarClient, Consumer), ConnectorError> {
+    let hostname = hostname::get()
+        .map(|str| str.to_string_lossy().to_string())
+        .map_err(ConnectorError::Hostname)?;
+
+    let tuning = client_retry_tuning(&pulsar.retry);
+
+    let mut builder = PulsarClient::builder().service_url(pulsar.url.to_owned());
+    if let Some(reconnect) = tuning.reconnect {
+        builder = builder.enable_reconnect(reconnect);
+    }
+    let client = configure_tls(builder, pulsar)
+        .await?
+        .auth(Arc::new(TokenAuth::from_string(pulsar.token.to_owned())))
+        .operation_timeout(tuning.operation_timeout)
+        .keepalive(tuning.keep_alive)
+        .operation_retry(tuning.operation_retry)
+        .build()
+        .instrument(info_span!("PulsarClient::builder.build"))
+        .await
+        .map_err(ConnectorError::CreatePulsarClient)?;
+
+    let consumer = client
+        .consumer(&pulsar.topic)
+        .subscription("sozu-pulsar-connector")
+        .subscription_type(SubType::Failover)
+        .name(hostname)
+        .initial_position(InitialPosition::Earliest)
+        .read_compacted(false)
+        .subscribe()
+        .instrument(info_span!("ConsumerBuilder.subscribe"))
+        .await;
+
+    match consumer {
+        Ok(consumer) => Ok((client, consumer)),
+        Err(err) => {
+            discard(client);
+            Err(ConnectorError::CreateConsumer(err))
+        }
+    }
+}
+
+/// Close a client that nothing uses any more. Without this, `magnetar` keeps
+/// its connections and goes on opening a lost one again. The close waits for
+/// the attempt in progress, so it runs in a task of its own.
+fn discard(client: PulsarClient) {
+    tokio::spawn(client.close());
 }
 
 impl PulsarConnector {
@@ -286,42 +363,15 @@ impl PulsarConnector {
         // ---------------------------------------------------------------------
         // Create pulsar consumer
         info!("Create pulsar consumer");
-        let hostname = hostname::get()
-            .map(|str| str.to_string_lossy().to_string())
-            .map_err(ConnectorError::Hostname)?;
-
-        let tuning = client_retry_tuning(&config.pulsar.retry);
-
-        let builder = PulsarClient::builder().service_url(config.pulsar.url.to_owned());
-        let pulsar_client = configure_tls(builder, &config.pulsar)
-            .await?
-            .auth(Arc::new(TokenAuth::from_string(
-                config.pulsar.token.to_owned(),
-            )))
-            .operation_timeout(tuning.operation_timeout)
-            .keepalive(tuning.keep_alive)
-            .operation_retry(tuning.operation_retry)
-            .build()
-            .instrument(info_span!("PulsarClient::builder.build"))
-            .await
-            .map_err(ConnectorError::CreatePulsarClient)?;
-
-        let consumer = pulsar_client
-            .consumer(&config.pulsar.topic)
-            .subscription("sozu-pulsar-connector")
-            .subscription_type(SubType::Failover)
-            .name(hostname)
-            .initial_position(InitialPosition::Earliest)
-            .read_compacted(false)
-            .subscribe()
-            .instrument(info_span!("ConsumerBuilder.subscribe"))
-            .await
-            .map_err(ConnectorError::CreateConsumer)?;
+        let (pulsar_client, consumer) = subscribe(&config.pulsar).await?;
 
         Ok(Self {
             config,
             client,
+            pulsar_client,
             consumer,
+            broker_lost: false,
+            lookup: JoinSet::new(),
             config_state: ConfigState::new(),
             batching_state: BatchingState::default(),
             requests_received: 0,
@@ -506,7 +556,7 @@ impl PulsarConnector {
                     },
             }) => Request::from(request_type),
             Ok(_) => {
-                warn!("Received a request that do not have content, skipping...");
+                error!("Received a request that do not have content, skipping...");
                 return Ok(());
             }
             Err(err) => {
@@ -519,7 +569,7 @@ impl PulsarConnector {
         };
 
         if !is_batchable(&request) {
-            warn!(
+            error!(
                 request = request.short_name(),
                 "Received an order on running workers, which a batch of state cannot carry, skipping..."
             );
@@ -536,6 +586,73 @@ impl PulsarConnector {
         self.write_request_on_batch_file(&request).await
     }
 
+    /// Whether a connection is down: the one that brings the messages, or the
+    /// one to the broker of `url`, which tells where the topic moved.
+    fn is_broker_lost(&self) -> bool {
+        !self.consumer.is_connected() || !self.pulsar_client.is_connected()
+    }
+
+    /// Say that the broker is lost, once, and that it is back.
+    ///
+    /// `magnetar` connects again on its own and `receive` just waits meanwhile,
+    /// so that nothing else would tell an operator why Sōzu gets no change.
+    fn follow_connection(&mut self) {
+        let lost = self.is_broker_lost();
+        match (self.broker_lost, lost) {
+            (false, true) => error!(
+                url = self.config.pulsar.url,
+                "Lost the connection to the pulsar broker, trying to connect again"
+            ),
+            (true, false) => info!(
+                url = self.config.pulsar.url,
+                "Connected to the pulsar broker again"
+            ),
+            _ => {}
+        }
+        self.broker_lost = lost;
+    }
+
+    /// Ask the broker of `url` again which one serves the topic, and subscribe
+    /// there, while the current connections are tried again.
+    ///
+    /// `magnetar` opens a lost connection to the same address again, whatever
+    /// happens to the topic meanwhile. A broker that is gone for good would
+    /// keep the connector waiting while another one serves its topic. The other
+    /// way round, the consumer may still be connected when the broker of `url`
+    /// is the lost one, hence a task that the loop does not wait for.
+    fn look_up_again(&mut self) {
+        if self.lookup.is_empty() {
+            let config = self.config.to_owned();
+            self.lookup
+                .spawn(async move { subscribe(&config.pulsar).await });
+        }
+    }
+
+    /// Read the topic through the connection that
+    /// [`PulsarConnector::look_up_again`] found, if it found one and the
+    /// current ones are not back.
+    #[tracing::instrument(skip_all)]
+    async fn change_connection(
+        &mut self,
+        found: Result<(PulsarClient, Consumer), ConnectorError>,
+    ) -> Result<(), ConnectorError> {
+        match found {
+            Ok((pulsar_client, _)) if !self.is_broker_lost() => discard(pulsar_client),
+            Ok((pulsar_client, consumer)) => {
+                // The new connection receives again what is not acknowledged.
+                self.settle_batch().await?;
+                self.consumer = consumer;
+                discard(std::mem::replace(&mut self.pulsar_client, pulsar_client));
+            }
+            Err(err) => warn!(
+                error = err.to_string(),
+                "Could not subscribe to the topic through another connection"
+            ),
+        }
+
+        Ok(())
+    }
+
     /// Consume the pulsar topic, batch the requests by writing them in a temporary file
     /// and periodically tell Sōzu to load this file as state
     #[tracing::instrument(skip_all)]
@@ -546,26 +663,35 @@ impl PulsarConnector {
             self.batching_state = tokio::select! {
                 r = self.consumer.receive() => match r {
                     Ok(message) => BatchingState::Receiving(Some(Box::new(message))),
-                    // `pulsar` exposed the consumer as a stream, which yielded
-                    // `None` once it ended; the batching loop below treats that
-                    // as "drain what is batched, then return". `magnetar` has
-                    // no stream — `receive` reports the two terminal conditions
-                    // as errors instead, so they are mapped back onto that
-                    // `None` to keep the shutdown path identical. Every other
-                    // error still aborts, as `try_next`'s did.
-                    Err(ClientError::EndOfTopic | ClientError::Closed) => {
-                        BatchingState::Receiving(None)
+                    // The topic was terminated: what is batched is sent,
+                    // then the connector is done.
+                    Err(ClientError::EndOfTopic) => BatchingState::Receiving(None),
+                    // The connector never closes its consumer, so the broker
+                    // is lost, after `max-retries` attempts to reach it again.
+                    // Sōzu gets what was received all the same: the broker
+                    // sends it again on the next start, whenever that is.
+                    Err(err @ ClientError::Closed) => {
+                        self.settle_batch().await?;
+                        return Err(ConnectorError::Consume(err));
                     }
                     Err(err) => return Err(ConnectorError::Consume(err)),
                 },
+                Some(found) = self.lookup.join_next() => {
+                    self.change_connection(found?).await?;
+                    continue;
+                }
                 _ = sleep_until(self.instant) => BatchingState::Ticked,
             };
+            self.follow_connection();
 
             // -----------------------------------------------------------------
             // either send a batch
             // (a tick also settles messages that were all left out of the batch)
             if self.should_send_batch() || matches!(self.batching_state, BatchingState::Ticked) {
                 self.settle_batch().await?;
+            }
+            if self.broker_lost && matches!(self.batching_state, BatchingState::Ticked) {
+                self.look_up_again();
             }
 
             // -----------------------------------------------------------------
@@ -685,6 +811,11 @@ mod tests {
             Duration::from_millis(600_000)
         );
         assert_eq!(tuning.operation_retry.max_retries, Some(15));
+
+        let reconnect = tuning.reconnect.expect("a lost broker to be tried again");
+        assert_eq!(reconnect.initial_backoff, Duration::from_millis(100));
+        assert_eq!(reconnect.max_backoff, Duration::from_millis(600_000));
+        assert_eq!(reconnect.max_attempts, Some(15));
     }
 
     #[test]
@@ -701,6 +832,10 @@ mod tests {
         });
 
         assert_eq!(tuning.operation_retry.max_retries, Some(0));
+        assert!(
+            tuning.reconnect.is_none(),
+            "no retry means that a lost broker ends the connector"
+        );
     }
 
     // -------------------------------------------------------------------------

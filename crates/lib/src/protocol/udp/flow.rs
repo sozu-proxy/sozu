@@ -16,7 +16,9 @@ use std::{net::SocketAddr, time::Instant};
 
 use crate::protocol::udp::{BackendId, ClusterConfig};
 
-/// Why a flow reached teardown. Surfaces in the access log on close.
+/// Why a flow reached teardown. The worker log names it in the line it writes
+/// when the flow closes (`UdpManager::last_close_reason`,
+/// `crates/lib/src/protocol/udp/manager.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseReason {
     /// Idle timeout elapsed (no datagram in either direction).
@@ -25,17 +27,32 @@ pub enum CloseReason {
     ResponsesReached,
     /// The configured `requests` count was reached.
     RequestsReached,
-    /// The listener is draining.
+    /// The listener was removed or deactivated, or the worker stops: every
+    /// flow was closed at once (`UdpManager::close_all`).
     Drain,
     /// The flow was aborted by the shell before it could serve traffic — the
     /// upstream `connect()` failed (EMFILE / refused) or no backend resolved.
-    /// Distinct from `Idle` so the access log shows the flow never established,
-    /// rather than implying it timed out.
+    /// Distinct from `Idle` so the log shows that the flow never established,
+    /// rather than implying that it timed out.
     Aborted,
     /// The flow table was full and this flow, which was not yet a
     /// conversation ([`UdpFlow::is_conversation`]), gave its slot to a new
     /// flow (`UdpManager::displaceable_flow`, `crates/lib/src/protocol/udp/manager.rs`).
     Displaced,
+}
+
+impl CloseReason {
+    /// The reason as the log line of a closed flow writes it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CloseReason::Idle => "idle",
+            CloseReason::ResponsesReached => "responses reached",
+            CloseReason::RequestsReached => "requests reached",
+            CloseReason::Drain => "drain",
+            CloseReason::Aborted => "aborted",
+            CloseReason::Displaced => "displaced",
+        }
+    }
 }
 
 /// The lifecycle of a flow w.r.t. its backend. A flow is admitted already

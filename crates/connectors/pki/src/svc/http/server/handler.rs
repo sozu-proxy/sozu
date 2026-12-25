@@ -1,6 +1,9 @@
 //! # Handler module
 //!
 //! This module provides handlers to use with the server implementation
+//!
+//! Their spans leave the arguments out: a span goes to the log with each line
+//! written in it, and to Sentry, and a request may carry an `Authorization`.
 
 use std::time::SystemTime;
 
@@ -19,7 +22,7 @@ pub const X_TIMESTAMP: &str = "X-Timestamp";
 // -----------------------------------------------------------------------------
 // Not found
 
-#[tracing::instrument]
+#[tracing::instrument(skip_all)]
 pub async fn not_found(_req: Request<Body>) -> Response<Body> {
     let mut res = Response::default();
 
@@ -30,7 +33,7 @@ pub async fn not_found(_req: Request<Body>) -> Response<Body> {
 // -----------------------------------------------------------------------------
 // Healthz
 
-#[tracing::instrument]
+#[tracing::instrument(skip_all)]
 pub async fn healthz(req: Request<Body>) -> Response<Body> {
     let mut res = Response::default();
 
@@ -69,7 +72,7 @@ pub async fn healthz(req: Request<Body>) -> Response<Body> {
 // -----------------------------------------------------------------------------
 // Telemetry
 
-#[tracing::instrument]
+#[tracing::instrument(skip_all)]
 /// Retrieve Sōzu internals and connector telemetry
 pub async fn telemetry(_req: Request<Body>) -> Response<Body> {
     let mut res = Response::default();
@@ -119,4 +122,34 @@ pub async fn telemetry(_req: Request<Body>) -> Response<Body> {
     }
 
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::svc::logging::capture;
+
+    #[tokio::test]
+    async fn a_request_is_not_written_in_the_spans() {
+        capture::start();
+        let request = || {
+            Request::builder()
+                .header(header::AUTHORIZATION, "Bearer secret-token")
+                .body(Body::empty())
+                .expect("a request")
+        };
+
+        healthz(request()).await;
+        not_found(request()).await;
+        telemetry(request()).await;
+
+        let logged = capture::logged();
+        for span in ["healthz", "not_found", "telemetry"] {
+            assert!(
+                logged.contains(span),
+                "the span of {span} is captured, got {logged}"
+            );
+        }
+        assert!(!logged.contains("secret"), "got {logged}");
+    }
 }

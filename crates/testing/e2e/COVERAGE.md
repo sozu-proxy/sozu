@@ -286,7 +286,7 @@ is recorded here so the next person does not re-derive it.
      is the worker thread's thread-local teardown, so read the capture
      only after `Worker::wait_for_server_stop`, which joins it.
   4. *Not the UDP drain.* Do **not** reuse `capture_test_logs_at_level`
-     (`crates/lib/src/lib.rs:1682`): it drains only once the run has finished
+     (`crates/lib/src/lib.rs`): it drains only once the run has finished
      and so depends on the kernel socket buffer having held every
      datagram — true for the handful of lines a unit test emits, false
      under an H2 conversation at `trace`. It drops lines silently and

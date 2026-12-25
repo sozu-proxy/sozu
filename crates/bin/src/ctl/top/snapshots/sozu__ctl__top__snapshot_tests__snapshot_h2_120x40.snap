@@ -9,7 +9,6 @@ expression: out
 │H2 connections accepted                            1100             ▇█                                                │
 │HTTP/1.1 accepted                                  550              ▇█                                                │
 │client.connections (gauge)                         312              ██                                                │
-│                                                                                                                      │
 │flow control                                       value            trend (60 s)                                      │
 │connection.window_bytes                            65535            ██                                                │
 │pending_window_updates                             0                ▁▁                                                │
@@ -17,6 +16,7 @@ expression: out
 │frames.tx.window_update                            42               ██                                                │
 │frames.tx.rst_stream                               0                ▁▁                                                │
 │frames.tx.goaway                                   0                ▁▁                                                │
+│headers.rejected.budget_overrun                    0                ▁▁                                                │
 │╭ flood mitigations · CVE-2023-44487 / CVE-2024-27316 / CVE-2025-8671 ───────────────────────────────────────────────╮│
 ││counter                                           value            trend (60 s)                                     ││
 ││rst_stream_pre_response_lifetime                  0                ▁▁                                               ││

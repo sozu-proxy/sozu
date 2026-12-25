@@ -47,7 +47,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/1, reused connections](#http1-reused-connections) | 30 | 31 | 24 |  | 1 |
 | [HTTP/1, timeouts and closing](#http1-timeouts-and-closing) | 65 | 58 | 40 |  | 1 |
 | [HTTP/2, frames and preface](#http2-frames-and-preface) | 36 | 60 | 20 | 5 | 1 |
-| [HTTP/2, settings](#http2-settings) | 9 | 11 | 4 |  | 2 |
+| [HTTP/2, settings](#http2-settings) | 10 | 11 | 4 |  | 3 |
 | [HPACK](#hpack) | 25 | 47 | 8 | 1 |  |
 | [HTTP/2, reading headers](#http2-reading-headers) | 50 | 74 | 31 | 1 | 5 |
 | [HTTP/2, bodies](#http2-bodies) | 22 | 16 | 32 |  | 1 |
@@ -68,14 +68,14 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/2, logs and metrics](#http2-logs-and-metrics) | 33 | 37 | 3 |  | 6 |
 | [HTTP, every pair of protocols](#http-every-pair-of-protocols) | 16 | 2 | 42 |  |  |
 | [HTTP, choosing a backend](#http-choosing-a-backend) | 23 | 38 | 4 |  | 2 |
-| [HTTP, sticky sessions](#http-sticky-sessions) | 10 | 9 |  |  | 1 |
+| [HTTP, sticky sessions](#http-sticky-sessions) | 11 | 9 |  |  | 2 |
 | [HTTP, frontend policies](#http-frontend-policies) | 42 | 40 | 21 |  | 3 |
 | [HTTP, forwarded and correlation headers](#http-forwarded-and-correlation-headers) | 37 | 43 | 15 | 1 | 2 |
-| [HTTP, answers from Sōzu](#http-answers-from-sōzu) | 37 | 34 | 12 |  | 3 |
+| [HTTP, answers from Sōzu](#http-answers-from-sōzu) | 38 | 34 | 12 |  | 4 |
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 54 | 45 | 75 |  | 16 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1333 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1336 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -523,7 +523,7 @@ The request line, the headers and what the parser refuses, before any routing.
 | A request target that is not a path, an absolute URL, * or the authority of a CONNECT is refused<br><sub>**Gap:** The parser tests cover only valid targets; no test sends one that ends in the parser's 'Invalid URI' error.</sub> |  |  |  |  |
 | A request line with an HTTP version other than 1.0 or 1.1, such as HTTP/1.2, is refused<br><sub>**Gap:** Only the HTTP/2 preface sent to a cleartext listener is tested; no test sends a request with another version number.</sub> |  |  |  |  |
 | An HTTP/0.9 request line is answered with an error status and never forwarded<br><sub>**Gap:** The only test (test_h1_http09_request_rejection) accepts any answer and only checks that the worker still serves.</sub> |  |  |  |  |
-| A request head larger than the buffer is never forwarded, and is answered 408 once the request timeout elapses<br><sub>**Gap:** The only test (test_h1_oversized_headers) accepts any answer and only checks that the worker still serves.</sub> |  |  |  |  |
+| A request head larger than the buffer is never forwarded, and is answered 413 as soon as the buffer is full; a response head larger than the buffer is replaced with a 507<br><sub>**Gap:** In the initial state the one waited for the request timeout and a 408, the other for the backend timeout and a 504, and the only test (test_h1_oversized_headers) accepts any answer. `test_a_request_head_over_the_buffer_is_answered_413` and `test_a_response_head_over_the_buffer_is_answered_507` came with the change.</sub> |  |  |  |  |
 | A request head that arrives in many pieces, cut inside its lines, is forwarded once it is complete, and the request is answered<br><sub>`sozu_e2e::tests::tests::test_status_header_split`</sub> |  | 1 |  |  |
 
 ## HTTP/1, reading responses
@@ -853,6 +853,7 @@ What each side announces, and when it applies.
 |---|--:|--:|--:|--:|
 | HTTP/2 connection settings left unset take their defaults, and the ones that are set replace them<br><sub>`sozu_lib::protocol::mux::h2::tests::test_h2_connection_config_defaults`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::test_h2_connection_config_from_optional_overrides`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::test_h2_connection_config_from_optional_uses_defaults`</sub> | 3 |  |  |  |
 | A configured maximum of concurrent streams below one, or stream shrink ratio below two, is raised to that minimum<br><sub>`sozu_lib::protocol::mux::h2::tests::test_h2_connection_config_clamp_concurrent_streams`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::test_h2_connection_config_clamp_shrink_ratio`</sub> | 2 |  |  |  |
+| The limit a listener sets on the size of a header list is announced to the client in SETTINGS, and enforced<br><sub>**Gap:** The initial state enforced the configured limit and announced 65536 whatever it was. `the_header_list_limit_of_the_listener_is_announced_in_settings` and `test_h2_hpack_header_list_limit_is_announced` came with the fix.</sub> |  |  |  |  |
 | A SETTINGS frame is read as its list of settings, in order<br><sub>`sozu_lib::protocol::mux::parser::tests::test_parse_settings_frame_with_values`</sub> | 1 |  |  |  |
 | SETTINGS a client sends in the middle of a connection are acknowledged, and the connection goes on serving requests<br><sub>`sozu_e2e::tests::h2_tests::test_h2_settings_change_mid_connection`</sub> |  | 1 |  |  |
 | A SETTINGS acknowledgement is accepted when empty, and ends the connection with GOAWAY(FRAME_SIZE_ERROR) when it carries a payload<br><sub>`sozu_e2e::tests::h2_tests::test_h2_settings_ack_with_payload_rejected`</sub><br><sub>`sozu_lib::protocol::mux::parser::tests::test_settings_ack_empty_accepted`</sub><br><sub>`sozu_lib::protocol::mux::parser::tests::test_settings_ack_with_payload_rejected`</sub> | 2 | 1 |  |  |
@@ -1603,6 +1604,7 @@ A client that stays with its backend.
 | A response to a client without a sticky cookie sets one that names the chosen backend<br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::reset_clears_the_sticky_session_answer_of_the_previous_request`</sub> | 1 |  |  |  |
 | A sticky-session cookie set for one request is not sent again on the next response of the same connection<br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::reset_clears_the_sticky_session_answer_of_the_previous_request`</sub> | 1 |  |  |  |
 | A sticky cookie chooses the backend only on a frontend with sticky sessions<br><sub>`sozu_lib::protocol::mux::router::backend_selector_tests::a_cookie_pins_only_a_frontend_that_sticks`</sub> | 1 |  |  |  |
+| The sticky cookie of a response brings the client back to the backend that answered, whether or not that backend has a sticky id<br><sub>**Gap:** The initial state wrote the backend id in the cookie of a backend without a sticky id, and compared the cookie of a request with sticky ids alone: such a client got any backend. `the_cookie_of_a_response_brings_the_client_back_to_its_backend` and `test_sticky_sessions_without_a_sticky_id` came with the fix, and the simulation `backend_selection_sim` asks for it since.</sub> |  |  |  |  |
 | A sticky cookie that names a live backend wins over the affinity key<br><sub>`sozu_lib::protocol::mux::router::backend_selector_tests::a_sticky_cookie_wins_over_the_affinity_key`</sub> | 1 |  |  |  |
 | Requests with the same affinity key go to the same backend<br><sub>`sozu_lib::protocol::mux::router::backend_selector_tests::a_keyed_request_stays_on_one_backend_under_hrw`</sub> | 1 |  |  |  |
 | A cluster can choose the backend from a request header, or from the source IP when it is missing or empty<br><sub>`sozu_lib::protocol::mux::router::affinity_key_tests::a_configured_header_keys_the_request_and_the_source_ip_is_the_fallback`</sub> | 1 |  |  |  |
@@ -1724,6 +1726,7 @@ The pages Sōzu writes itself, and their templates.
 | A page that uses a header-only variable in its body is refused<br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::template_new_rejects_header_only_in_body`</sub> | 1 |  |  |  |
 | A page that uses a single-use variable twice is refused<br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::template_new_rejects_variable_once_reused`</sub> | 1 |  |  |  |
 | The variables of a page's body are replaced with the values of the request, even when they follow each other<br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::template_fill_adjacent_body_variables`</sub><br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::template_fill_substitutes_body_variable`</sub><br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::template_new_accepts_known_variable`</sub> | 3 |  |  |  |
+| The page of a 400, 408, 502, 503 or 504 says what went wrong: the reason, where the parser stopped, the timeout that ran out, and the refused octets of a request but never those of a backend<br><sub>**Gap:** The initial state left all of it empty in these pages. `an_answer_says_what_the_parser_or_the_timer_knows_of_its_cause`, `the_page_of_a_timeout_gives_the_time_that_ran_out` and `test_a_default_answer_says_what_went_wrong` came with the fix.</sub> |  |  |  |  |
 | A page's header whose variable is empty is left out of the answer (WWW-Authenticate without a realm)<br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::template_fill_elides_header_when_empty`</sub> | 1 |  |  |  |
 | A Content-Length written in a page is recomputed from the rendered body and sent exactly once<br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::a_markup_body_escapes_the_bytes_the_client_chose`</sub><br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::template_new_accepts_literal_content_length`</sub> | 2 |  |  |  |
 | A page without Content-Length is sent without one<br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::template_new_does_not_synthesise_content_length`</sub> | 1 |  |  |  |

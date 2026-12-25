@@ -651,7 +651,8 @@ The head has `request_timeout` to come whole, however its bytes are spaced:
 from the start of the connection (the end of the handshake over TLS) for the
 first request, from its own first byte for a later one. Past that deadline Sōzu
 answers a 408 and closes. The body has no such deadline: `front_timeout` bounds
-the silence between two of its bytes (`mux/LIFECYCLE.md` §7.1).
+the silence between two of its bytes (`mux/LIFECYCLE.md` §7.1). A head that
+fills the buffer (`buffer_size`) before its end is answered a 413 at once.
 
 ### 6.2 Route and gate
 
@@ -978,6 +979,17 @@ in it, so a TCP session gives it an empty container; a clone of the session's
 would share its wheel handle but not its entry, and a reset only the session
 performs would leave that entry live as a second one, fired later at whichever
 session has inherited the token.
+
+Once the backend is connected, `front_timeout` and `back_timeout` form one idle
+timeout. A read from either side restarts both timers
+(`TcpSession::readable`, `TcpSession::back_readable`, and
+`Pipe::reset_timeouts` for a WebSocket), and the first one to fire closes the
+session, so the shorter value applies: 30 seconds with the defaults. Sōzu does
+not know the protocol it copies, and a connection on which only one side talks is
+not idle. An operator who wants to keep idle connections longer raises both.
+`test_tcp_idle_session_ends_at_the_shorter_timeout` and
+`test_tcp_session_stays_open_while_one_side_sends`
+(`crates/testing/e2e/src/tests/tcp_tests.rs`) hold the rule.
 
 `TcpSession::front_hup` closes every state before the `Pipe`, so `TcpSession::ready_inner`
 reads the pending bytes of the three states that decide on what the client sent

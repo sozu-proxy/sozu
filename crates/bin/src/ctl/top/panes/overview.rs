@@ -140,8 +140,7 @@ fn render_cell(
     // the whole sparkline at the position of its newest column. That is the
     // newest sample on a cell at least 60 columns wide, and the peak of the
     // newest samples sharing the column on a narrower one, so the colour
-    // always agrees with the rightmost bar. Per-bar gradient lands in week 3
-    // once the Canvas-backed renderer is in place.
+    // always agrees with the rightmost bar.
     let last = columns.last().copied().unwrap_or(0);
     let pos = (last as f32 / max as f32).clamp(0.0, 1.0);
     let spark = Sparkline::default()

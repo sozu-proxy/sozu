@@ -1287,7 +1287,7 @@ fn format_tags_to_string(tags: &BTreeMap<String, String>) -> String {
 
 /// Render an HTTPS listener's mTLS client-authentication policy.
 ///
-/// An operator reading `sozu listeners` must be able to tell a listener that
+/// An operator reading `sozu listener list` must be able to tell a listener that
 /// requires a client certificate from one that does not: the two are otherwise
 /// indistinguishable in this table, which is exactly the confusion that turns a
 /// misapplied policy into silent unauthenticated access. The rows are emitted
@@ -1503,9 +1503,12 @@ impl Display for HttpsListenerConfig {
         }
         table.add_row(row!["versions", tls_versions]);
         table.add_row(row!["cipher list", list_string_vec(&self.cipher_list),]);
-        table.add_row(row!["cipher suites", list_string_vec(&self.cipher_suites),]);
         table.add_row(row![
-            "signature algorithms",
+            "cipher suites (unused)",
+            list_string_vec(&self.cipher_suites),
+        ]);
+        table.add_row(row![
+            "signature algorithms (unused)",
             list_string_vec(&self.signature_algorithms),
         ]);
         table.add_row(row!["groups list", list_string_vec(&self.groups_list),]);
@@ -1727,40 +1730,84 @@ impl CustomHttpAnswers {
     }
 }
 
+/// One event on one line, as `sozu events` prints it. `time` is the date at
+/// which the command received the event, `source` the process that sent it: a
+/// worker id, or `main`.
+///
+/// With `json`, the line is an object that always has the same keys.
+pub fn event_line(
+    time: &str,
+    source: &str,
+    event: &Event,
+    json: bool,
+) -> Result<String, DisplayError> {
+    #[derive(serde::Serialize)]
+    struct EventLine<'a> {
+        time: &'a str,
+        source: &'a str,
+        /// The name of the [`EventKind`], or its number when this version does
+        /// not know it.
+        kind: String,
+        cluster_id: Option<&'a str>,
+        backend_id: Option<&'a str>,
+        address: Option<String>,
+        worker_id: Option<u32>,
+        metric_detail: Option<MetricDetailLine<'a>>,
+    }
+
+    #[derive(serde::Serialize)]
+    struct MetricDetailLine<'a> {
+        previous_effective: &'static str,
+        effective: &'static str,
+        transition_kind: &'a str,
+        client_id: Option<&'a str>,
+    }
+
+    let line = if json {
+        let line = serde_json::to_string(&EventLine {
+            time,
+            source,
+            kind: EventKind::try_from(event.kind).map_or_else(
+                |_| event.kind.to_string(),
+                |kind| kind.as_str_name().to_owned(),
+            ),
+            cluster_id: event.cluster_id.as_deref(),
+            backend_id: event.backend_id.as_deref(),
+            address: event.address.map(|address| address.to_string()),
+            worker_id: event.worker_id,
+            metric_detail: event.metric_detail.as_ref().map(|detail| MetricDetailLine {
+                previous_effective: detail.previous_effective().as_str_name(),
+                effective: detail.effective().as_str_name(),
+                transition_kind: &detail.transition_kind,
+                client_id: detail.client_id.as_deref(),
+            }),
+        })
+        .map_err(DisplayError::Json)?;
+        // `serde_json` escapes the control characters below U+0020 only. A
+        // terminal obeys the others too, as U+009B, which begins a sequence.
+        line.chars().fold(String::new(), |mut line, c| {
+            if c.is_control() {
+                line.push_str(&format!("\\u{:04x}", u32::from(c)));
+            } else {
+                line.push(c);
+            }
+            line
+        })
+    } else {
+        // An id is free text: a line feed in it would make two lines.
+        format!("{time} {source}, {event}").replace(char::is_control, " ")
+    };
+    debug_assert!(!line.contains(char::is_control), "one event is one line");
+    Ok(line)
+}
+
 impl Display for Event {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let kind = match self.kind() {
-            EventKind::BackendDown => "backend down",
-            EventKind::BackendUp => "backend up",
-            EventKind::NoAvailableBackends => "no available backends",
-            EventKind::RemovedBackendHasNoConnections => "removed backend has no connections",
-            EventKind::ClusterAdded => "cluster added",
-            EventKind::ClusterRemoved => "cluster removed",
-            EventKind::FrontendAdded => "frontend added",
-            EventKind::FrontendRemoved => "frontend removed",
-            EventKind::CertificateAdded => "certificate added",
-            EventKind::CertificateRemoved => "certificate removed",
-            EventKind::CertificateReplaced => "certificate replaced",
-            EventKind::ListenerActivated => "listener activated",
-            EventKind::ListenerDeactivated => "listener deactivated",
-            EventKind::ConfigurationReloaded => "configuration reloaded",
-            EventKind::WorkerKilled => "worker killed",
-            EventKind::WorkerRelaunched => "worker relaunched",
-            EventKind::LoggingLevelChanged => "logging level changed",
-            EventKind::MetricsConfigured => "metrics configured",
-            EventKind::ListenerUpdated => "listener updated",
-            EventKind::StateLoaded => "state loaded",
-            EventKind::StateSaved => "state saved",
-            EventKind::ListenerAdded => "listener added",
-            EventKind::ListenerRemoved => "listener removed",
-            EventKind::SozuStopRequested => "stop requested",
-            EventKind::MainUpgraded => "main upgraded",
-            EventKind::WorkerUpgraded => "worker upgraded",
-            EventKind::EventsSubscribed => "events subscribed",
-            EventKind::HealthCheckHealthy => "health check: backend healthy",
-            EventKind::HealthCheckUnhealthy => "health check: backend unhealthy",
-            EventKind::ClusterRecovered => "cluster recovered",
-            EventKind::MetricDetailChanged => "metric detail changed",
+        // `Event::kind` gives the first kind, `BackendDown`, for a number that
+        // this version does not know.
+        let kind = match EventKind::try_from(self.kind) {
+            Ok(kind) => event_kind_name(kind).to_owned(),
+            Err(_) => format!("unknown event {}", self.kind),
         };
         let address = match &self.address {
             Some(a) => a.to_string(),
@@ -1773,7 +1820,47 @@ impl Display for Event {
             self.backend_id(),
             self.cluster_id(),
             address,
-        )
+        )?;
+        match self.worker_id {
+            Some(worker_id) => write!(f, ", worker={worker_id}"),
+            None => Ok(()),
+        }
+    }
+}
+
+fn event_kind_name(kind: EventKind) -> &'static str {
+    match kind {
+        EventKind::BackendDown => "backend down",
+        EventKind::BackendUp => "backend up",
+        EventKind::NoAvailableBackends => "no available backends",
+        EventKind::RemovedBackendHasNoConnections => "removed backend has no connections",
+        EventKind::ClusterAdded => "cluster added",
+        EventKind::ClusterRemoved => "cluster removed",
+        EventKind::FrontendAdded => "frontend added",
+        EventKind::FrontendRemoved => "frontend removed",
+        EventKind::CertificateAdded => "certificate added",
+        EventKind::CertificateRemoved => "certificate removed",
+        EventKind::CertificateReplaced => "certificate replaced",
+        EventKind::ListenerActivated => "listener activated",
+        EventKind::ListenerDeactivated => "listener deactivated",
+        EventKind::ConfigurationReloaded => "configuration reloaded",
+        EventKind::WorkerKilled => "worker killed",
+        EventKind::WorkerRelaunched => "worker relaunched",
+        EventKind::LoggingLevelChanged => "logging level changed",
+        EventKind::MetricsConfigured => "metrics configured",
+        EventKind::ListenerUpdated => "listener updated",
+        EventKind::StateLoaded => "state loaded",
+        EventKind::StateSaved => "state saved",
+        EventKind::ListenerAdded => "listener added",
+        EventKind::ListenerRemoved => "listener removed",
+        EventKind::SozuStopRequested => "stop requested",
+        EventKind::MainUpgraded => "main upgraded",
+        EventKind::WorkerUpgraded => "worker upgraded",
+        EventKind::EventsSubscribed => "events subscribed",
+        EventKind::HealthCheckHealthy => "health check: backend healthy",
+        EventKind::HealthCheckUnhealthy => "health check: backend unhealthy",
+        EventKind::ClusterRecovered => "cluster recovered",
+        EventKind::MetricDetailChanged => "metric detail changed",
     }
 }
 
@@ -1784,16 +1871,36 @@ mod tests {
     use prettytable::Table;
 
     use crate::proto::command::{
-        ClientAuthMode, ClusterHashes, ClusterMetrics, FilteredMetrics, HeaderMatchKind,
-        HeaderPredicate, HttpsListenerConfig, PathRule, RequestHttpFrontend, ResponseContent,
-        SocketAddress, WorkerMetrics, WorkerResponses, filtered_metrics::Inner,
-        response_content::ContentType,
+        ClientAuthMode, ClusterHashes, ClusterMetrics, Event, EventKind, FilteredMetrics,
+        HeaderMatchKind, HeaderPredicate, HttpsListenerConfig, MetricDetail,
+        MetricDetailTransition, PathRule, RequestHttpFrontend, ResponseContent, SocketAddress,
+        WorkerMetrics, WorkerResponses, filtered_metrics::Inner, response_content::ContentType,
     };
 
     use super::{
-        cluster_hashes_table, cluster_http_frontends_table, http_frontends_table,
+        cluster_hashes_table, cluster_http_frontends_table, event_line, http_frontends_table,
         worker_has_metrics,
     };
+
+    /// Only an event about a worker names one, and the line of any other is what it
+    /// was before the field existed.
+    #[test]
+    fn an_event_names_the_worker_it_is_about() {
+        let mut event = Event {
+            kind: EventKind::WorkerKilled as i32,
+            worker_id: Some(3),
+            ..Event::default()
+        };
+        assert_eq!(
+            event.to_string(),
+            "worker killed, backend=, cluster=, address=, worker=3"
+        );
+        event.worker_id = None;
+        assert_eq!(
+            event.to_string(),
+            "worker killed, backend=, cluster=, address="
+        );
+    }
 
     const CA_PEM_SENTINEL: &str = "CLIENT_CA_PEM_BODY_SENTINEL";
     const CRL_PEM_SENTINEL: &str = "CLIENT_CRL_PEM_BODY_SENTINEL";
@@ -2087,5 +2194,79 @@ mod tests {
             .map(|row| row[4..].to_vec())
             .collect();
         assert_eq!(marks, [["", "", "X"], ["X", "", ""]]);
+    }
+
+    #[test]
+    fn an_event_is_one_line() {
+        let time = "2026-01-02T03:04:05.000006Z";
+        let down = Event {
+            kind: EventKind::BackendDown as i32,
+            cluster_id: Some("api".to_owned()),
+            backend_id: Some("api-0\nfake".to_owned()),
+            address: Some(SocketAddress::new_v4(127, 0, 0, 1, 8080)),
+            ..Default::default()
+        };
+        assert_eq!(
+            event_line(time, "2", &down, false).expect("a line"),
+            "2026-01-02T03:04:05.000006Z 2, backend down, \
+             backend=api-0 fake, cluster=api, address=127.0.0.1:8080"
+        );
+        assert_eq!(
+            event_line(time, "2", &down, true).expect("a line"),
+            r#"{"time":"2026-01-02T03:04:05.000006Z","source":"2","kind":"BACKEND_DOWN","cluster_id":"api","backend_id":"api-0\nfake","address":"127.0.0.1:8080","worker_id":null,"metric_detail":null}"#
+        );
+
+        // DEL, and a sequence for the terminal in one character.
+        let id = "api\u{7f}\u{9b}31m\u{1b}[0m";
+        let hostile = Event {
+            cluster_id: Some(id.to_owned()),
+            ..down
+        };
+        for json in [false, true] {
+            let line = event_line(time, "2", &hostile, json).expect("a line");
+            assert!(!line.contains(char::is_control), "{line:?}");
+        }
+        let line = event_line(time, "2", &hostile, true).expect("a line");
+        let read: serde_json::Value = serde_json::from_str(&line).expect("a JSON value");
+        assert_eq!(read["cluster_id"], id);
+
+        let detail = Event {
+            kind: EventKind::MetricDetailChanged as i32,
+            metric_detail: Some(MetricDetailTransition {
+                previous_effective: MetricDetail::DetailCluster as i32,
+                effective: MetricDetail::DetailBackend as i32,
+                transition_kind: "lease_apply".to_owned(),
+                client_id: Some("top:1:ab".to_owned()),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            event_line(time, "main", &detail, true).expect("a line"),
+            r#"{"time":"2026-01-02T03:04:05.000006Z","source":"main","kind":"METRIC_DETAIL_CHANGED","cluster_id":null,"backend_id":null,"address":null,"worker_id":null,"metric_detail":{"previous_effective":"DETAIL_CLUSTER","effective":"DETAIL_BACKEND","transition_kind":"lease_apply","client_id":"top:1:ab"}}"#
+        );
+
+        let killed = Event {
+            kind: EventKind::WorkerKilled as i32,
+            worker_id: Some(3),
+            ..Default::default()
+        };
+        let line = event_line(time, "main", &killed, false).expect("a line");
+        assert!(
+            line.ends_with("main, worker killed, backend=, cluster=, address=, worker=3"),
+            "{line}"
+        );
+        let line = event_line(time, "main", &killed, true).expect("a line");
+        assert!(line.contains(r#""worker_id":3"#), "{line}");
+
+        // A main process of a later version may send a kind this one lacks.
+        // The first kind is `BACKEND_DOWN`: it must not be the answer.
+        let unknown = Event {
+            kind: 4000,
+            ..Default::default()
+        };
+        let line = event_line(time, "main", &unknown, true).expect("a line");
+        assert!(line.contains(r#""kind":"4000""#), "{line}");
+        let line = event_line(time, "main", &unknown, false).expect("a line");
+        assert!(line.contains("unknown event 4000"), "{line}");
     }
 }

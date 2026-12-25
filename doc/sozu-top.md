@@ -35,7 +35,7 @@ sozu --version       # reports `+tui` when the subcommand is linked
   iTerm2 see one atomic paint per frame.
 - The TUI auto-elevates the worker's metric cardinality to `Backend`
   by leasing it through a `SetMetricDetail` runtime verb. The lease
-  is `client_id`-keyed, TTL-bounded (default 60 s, clamp 300 s), and
+  is `client_id`-keyed, TTL-bounded (default 60 s, at most 300 s), and
   self-expires server-side if the TUI crashes — within TTL plus the
   worker's 5 s janitor cadence and 1 s poll timeout, without any further
   command — so a dead `sozu top` cannot permanently elevate cardinality. Renewal runs at half-TTL.
@@ -46,11 +46,11 @@ Numbered tabs at the top of the screen; key digits map directly.
 
 | Tab | Pane | Drives |
 |-----|------|--------|
-| `1` | OVERVIEW | Four sparklines (REQUESTS/SEC, p99 LATENCY, SERVICE TIME p99, SATURATION) with big numerals + trend glyphs (`▲ ▼ ●`). Each sparkline covers the last 60 samples whatever the terminal width (60 s at the default `--refresh-ms` of 1000), oldest sample on the left and newest on the right edge: a fresh session fills it from the right, a full ring spans the whole cell, and a cell narrower than 60 columns keeps the peak of the samples that share a column. |
-| `2` | CLUSTERS | Sortable per-cluster table (cluster_id, rps, err%, p50, p99, backends_available/total). Default sort: error-rate desc. |
+| `1` | OVERVIEW | Four sparklines (REQUESTS/SEC, p99 LATENCY, SERVICE TIME p99, SATURATION) with big numerals + trend glyphs (`▲ ▼ ●`). Each sparkline covers the last 60 samples whatever the terminal width (60 s at the default `--refresh-ms` of 1000), oldest sample on the left and newest on the right edge: a fresh session fills it from the right, a full ring spans the whole cell, and a cell narrower than 60 columns keeps the peak of the samples that share a column. SATURATION is the slab of the fullest worker. |
+| `2` | CLUSTERS | Sortable per-cluster table (cluster_id, rps, err%, p50, p99, backends_available/total). The available backends are those of the worker that finds the fewest. Default sort: error-rate desc. |
 | `3` | BACKENDS | Sortable per-backend table (cluster, backend, bw down/up, connections, p50, p99, requests). Default sort: bandwidth desc. |
-| `4` | LISTENERS | HTTP / HTTPS / TCP listener inventory; refreshed every 5 s. |
-| `5` | CERTS | Certificate inventory by listener address + fingerprint + names; refreshed every 30 s. |
+| `4` | LISTENERS | HTTP / HTTPS / TCP / UDP listener inventory; refreshed every 5 s. |
+| `5` | CERTS | The certificates of each HTTPS listener: address, name and end of the fingerprint, one row per name; refreshed every 30 s. The address is `-` when the main process is of a version that does not give it. |
 | `6` | H2 | Active streams, ALPN H2 share, flow-control gauges, frame counters, and CVE flood-mitigation counters: every `h2.flood.violation.*` key the H2 flood detector emits (see [HTTP/2 flood mitigations](configure.md#http2-flood-mitigations)), plus `h2.flood.stream_refused`. |
 | `7` | EVENTS | Colour-coded tail of `SubscribeEvents`. BACKEND_DOWN / NO_AVAILABLE_BACKENDS / WORKER_KILLED in hot, BACKEND_UP / CLUSTER_RECOVERED in cool, METRIC_DETAIL_CHANGED in accent. |
 
@@ -59,10 +59,11 @@ Threshold-driven row tinting is consistent across all panes:
 - **Critical (hot, bold)**: p99 over `latency_p99_critical_ms` (500 ms
   default), 5xx ratio over `error_ratio_critical_pct` (1 %), all
   backends down for a cluster.
-- **Pulse (background tint, 4 ticks ≈ 4 s)**: cluster appeared, cluster
+- **Pulse (background tint, 4 s)**: cluster appeared, cluster
   disappeared, backend went down. Pulses take precedence over the
   steady threshold tint so transitions catch the eye on rows that are
-  already red.
+  already red. A cluster or a backend that leaves the metrics keeps its
+  row for that time, marked `gone` and with its last values.
 
 A 5-line big-text alert banner overlays the active pane when the
 threshold table is critical, with a copyable side strip for tmux
@@ -80,8 +81,8 @@ scrollback and screen readers.
 | `F2` | Cycle the glyph mode (Block, Braille, TTY). |
 | `:` / `F3` / `F4` | Open the command palette. |
 | `?` / `F1` | Toggle the help overlay: a popup listing these key bindings and the palette commands, drawn over the active pane. |
-| `Esc` | Close the help overlay; with the palette open, cancel the palette first. |
-| `q` / `Q` / `Ctrl-C` / `F10` | Quit. SIGINT / SIGTERM also restore the terminal cleanly. |
+| `Esc` | Cancel the palette, else close the help overlay, else remove the message of the status bar. |
+| `q` / `Q` / `Ctrl-C` / `F10` | Quit. SIGINT / SIGTERM also restore the terminal cleanly, and `sozu top` leaves when its terminal is closed. |
 
 The command palette (`:`) accepts `:overview`, `:cluster`, `:backend`,
 `:listener`, `:cert`, `:h2` and `:event` to jump to a tab (the plural
@@ -93,7 +94,14 @@ window.
 The bottom function-key bar (`F1 Help · F2 Glyphs · F3 Find · F4 Filter
 · F5 Pause · F6 Sort · F7 · F8 · F9 · F10 Quit`) leaves `F7`-`F9` as
 reserved slots that do nothing yet; `F3` and `F4` both open the command
-palette. The currently active sort column appears on the right of the bar.
+palette. On CLUSTERS and BACKENDS the right of the bar names the active
+sort column.
+
+The bar is also the status bar. A message takes its right-hand part for
+10 seconds, or until `Esc`: an unknown palette command, a skin that does
+not load, a metric detail lease that was refused, a poll that failed. A
+poll that keeps failing says so at each attempt. Several messages at
+startup share the line, and a narrow terminal cuts what does not fit.
 
 ## Cardinality (`SetMetricDetail` lease)
 
@@ -101,7 +109,8 @@ The TUI auto-applies a `Backend`-level lease on startup so the
 BACKENDS / per-backend rows on CLUSTERS and OVERVIEW carry real
 data. The lease appears as an `EventKind::METRIC_DETAIL_CHANGED` event
 in the EVENTS pane. Override with `--detail process|frontend|cluster|
-backend` or `--lease-ttl-seconds N`. Workers that pre-date the verb
+backend` or `--lease-ttl-seconds N`; `frontend` gives the metrics of
+`process` today. Workers that pre-date the verb
 (e.g. inherited from a prior master across an `UpgradeMain`) reply
 with the standard `unknown request type` error; the remaining workers
 still apply the lease normally, and the status bar says what the others
@@ -119,12 +128,15 @@ resolves a TOML skin file from one of:
 2. `/etc/sozu/skins/<name>.toml` for system-wide skins.
 
 Schema (all `#RRGGBB` hex strings; `categorical` is optional and falls
-back to the built-in Okabe-Ito + Viridis high-end palette):
+back to the built-in Okabe-Ito + Viridis high-end palette). `categorical`
+colours the names of the clusters on CLUSTERS and BACKENDS: a name always
+gets the same colour of the list, on both panes, and a row with a critical
+or a pulse tint keeps that tint.
 
 ```toml
 primary   = "#e8e8f0"   # headings, focused tab, big-text numerals
 secondary = "#b4b8c0"   # status text, function-key labels
-accent    = "#56c0f0"   # active sort column, selected row
+accent    = "#56c0f0"   # active sort column, popups, palette prompt
 cool      = "#39ad98"   # "all is well" sparkline tails
 warm      = "#f5bf4f"   # mid-high sparkline tails
 hot       = "#e8545a"   # alert peaks + row-critical
@@ -145,11 +157,12 @@ the status bar and falls back to the built-in palette.
 Three sparkline / bar ramp modes resolve via this cascade unless
 `--glyphs braille|block|tty` is passed explicitly:
 
-1. `TERM` reports `dumb`, `linux`, `xterm-old`, or `*-mono*` →
-   7-bit ASCII (`. : - = + * # @`).
+1. `TERM` is not set, or reports `dumb`, `linux`, `xterm-old`, or `*-mono*` →
+   7-bit ASCII (`. , - = + * o #` for the trends of the H2 pane, a part of
+   them for the sparklines).
 2. `LC_ALL` / `LC_CTYPE` / `LANG` ends in `UTF-8`/`UTF8` AND is not
    `C` / `POSIX` / `C.UTF-8` → Braille mosaics
-   (`⠀ ⡀ ⣀ ⣄ ⣤ ⣦ ⣶ ⣷ ⣿`).
+   (`⡀ ⡄ ⡆ ⡇ ⣇ ⣧ ⣷ ⣿`).
 3. Otherwise: Unicode block elements (`▁ ▂ ▃ ▄ ▅ ▆ ▇ █`). Broadest
    Unicode-terminal compatibility without nerd-font dependency.
 
@@ -172,15 +185,18 @@ even after a hard crash.
 
 ## Test affordances
 
-- `--tick-once` drives one data tick + one render tick and exits.
-  Useful for smoke tests and CI snapshots.
+- `--tick-once` waits for the first metrics, draws one frame with them
+  and exits. Useful for smoke tests and CI snapshots.
 - `--snapshot N` renders `N` frames to stdout and exits. It takes no
   terminal control: no raw mode, no alternate screen, no mouse capture,
   no keyboard input, and a fixed 80x24 frame instead of the terminal's
   size. It therefore runs without a controlling terminal (CI, a pipe,
   `ssh -T`); stdout receives the frames' ANSI escape sequences.
+- Neither draws a frame before it has metrics. When the main process sends
+  none within 5 seconds and one `--refresh-ms`, they say why on the standard
+  error and exit with a status other than 0.
 - The `insta` snapshot tests under `crates/bin/src/ctl/top/snapshots/`
-  exercise every pane at 80x24 and 120x40; run with `cargo test
+  draw the panes at 80x24 or 120x40; run with `cargo test
   -p sozu --features tui snapshot_tests`. Accept changes with
   `cargo insta review`.
 
@@ -197,22 +213,18 @@ even after a hard crash.
   series at the StatsD / Prometheus sink. If you see operator-side
   metric pipelines saturate, override with `--detail cluster` and
   lease at the lower tier.
-- The render loop pauses redraws when state is unchanged AND no
-  pulse is active; on a quiet system `sozu top` consumes ~2-3 % of
-  one core on a Linux 6.x kernel + alacritty.
-- Transport layout: four synchronous threads (snapshots, listeners,
-  certs, events) open six unix-socket connections to the master per
-  invocation. The four polling threads keep one connection each; the
-  cardinality renewer holds a fifth for its half-TTL apply renewals
-  and a sixth parked for the final clear-on-exit. Sized for a single
-  operator on one terminal; spawning many concurrent `sozu top`
-  invocations from a wrapper script saturates the master's accept
-  backlog (`listen(2)` default = 128).
-- Privacy: whatever you type in `--reason` lands in the audit log
-  (text + JSON sinks) AND fans out via `SubscribeEvents` to any
-  same-UID subscriber. Avoid embedding PII, customer IDs, or ticket
-  references that should not leave the host's audit boundary.
-  `client_id` and `reason` are length-capped server-side (64 / 256
+- The render loop looks at its input 30 times a second, and draws only when
+  something on the screen changed.
+- Transport layout: `sozu top` opens five connections to the command socket,
+  one for each of its four transport threads and one for the cardinality
+  lease, and a sixth to the events socket when `events_socket` is
+  configured. Sized for a single operator on one terminal: each one also
+  polls the metrics of every worker once per `--refresh-ms`.
+- Privacy: `sozu top` writes `sozu top` as the reason of its lease in the
+  audit log (text + JSON sinks). Another client that sends
+  `SetMetricDetail` chooses its own text. Avoid embedding PII, customer
+  IDs, or ticket references that should not leave the host's audit
+  boundary. `client_id` and `reason` are length-capped server-side (64 / 256
   bytes) and stripped of `,`/`=`/control bytes before being rendered
   into the audit columns, so the values cannot smuggle adjacent KV
   columns into a SIEM that ingests on `, ` / `=`.

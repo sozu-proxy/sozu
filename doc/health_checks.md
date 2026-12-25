@@ -33,12 +33,12 @@ would be ambiguous. Without `port`, a `unix_path` backend is probed through its 
 > silently runs the default probe instead — `GET <uri>` (`/` when the TOML or
 > CLI left `uri` unset) accepting only 2xx — and marks down every backend that
 > answers 3xx, 404 or 500. That happens with an older worker still running
-> between `sozu upgrade main` and `sozu upgrade worker`; with an older `sozu`
-> CLI that patches a cluster by read-modify-write (`QueryClusterById` →
-> `AddCluster`, as `sozu cluster h2 enable|disable` does), which re-sends the
-> health check without the two fields and so switches it back to that default
-> on every worker; and with an older binary loading a saved state written by a
-> newer one. Downgrading while a cluster uses either field is not supported.
+> while `sozu upgrade` replaces the workers; with an older `sozu` CLI that
+> patches a cluster by read-modify-write (`QueryClusterById` → `AddCluster`, as
+> `sozu cluster h2 enable|disable` does), which re-sends the health check
+> without the two fields and so switches it back to that default on every
+> worker; and with an older binary loading a saved state written by a newer
+> one. Downgrading while a cluster uses either field is not supported.
 
 > **Before setting `port`, upgrade the main process and every worker to 2.3.2,
 > and use the new `sozu` CLI.** `port` is `HealthCheckConfig` field 9, an
@@ -734,14 +734,19 @@ backend routing is not changed by it. In `health-check list`, the epoch (the
 third colon-separated field of a fingerprint) of such a header differs from the
 one of headers provided since the start.
 
-There are two ways to provide the values again, and they differ. An operator or
-controller can explicitly re-inject the exact ordered headers with
+There are two ways to provide the values again. An operator or controller can
+explicitly re-inject the exact ordered headers with
 `sozu cluster health-check set ... --header-file ...`; a value is applied
 together with the complete health check it belongs to, never because a name
 happens to match, and that creates the key and epoch the fingerprints are made
-under. The `value_file` intent of the configuration, on the other hand, only
-applies to a cluster the saved state leaves alone, as described above. Neither
-way writes a value to the saved state.
+under. When the configuration file declares the headers, `sozu reload` does it for
+every cluster of the file: at the start, their `value_file` only applies to a
+cluster the saved state leaves alone, as described above, and the reload that
+follows reads them again. Neither way writes a value to the saved state.
+
+With `automatic_state_save = true`, the saved state exists as soon as something
+changed, so this step belongs to every restart of an instance whose health checks
+send such headers.
 
 ### Upgrades and rollback
 
@@ -818,7 +823,7 @@ not required for the surface to function.
 ## Events
 
 Health state transitions emit events that can be consumed by subscribers (via
-`sozu events subscribe`):
+`sozu events`):
 
 - `HealthCheckHealthy` — a backend transitioned to healthy
 - `HealthCheckUnhealthy` — a backend transitioned to unhealthy
@@ -839,7 +844,8 @@ identity is moot — the event is about the cluster as a whole).
 health: it mixes those transitions with the whole control-plane audit trail
 (`CLUSTER_ADDED` through `EVENTS_SUBSCRIBED`), it requires a command-socket
 connection, which can also *change* the configuration, and its `Event` carries
-no tags and no worker identity.
+no tags. Its `worker_id` is that of a worker that died or was started, never that
+of the worker that saw a backend change.
 
 Setting [`events_socket`](configure.md) makes the main process publish the six
 backend-health transitions above — and only those — on a dedicated read-only

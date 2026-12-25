@@ -75,7 +75,7 @@ mutually exclusive at runtime via the precedence chain in
 | `tolerant-http1-parser` | `lib`, `bin` | Relaxes H1 parsing via `kawa/tolerant-parsing`. |
 | `simd` | `lib`, `bin` | Enables `kawa/simd` SIMD acceleration of the H1 parser. It only takes effect on an `x86_64` target compiled with SSE4.2: build with `RUSTFLAGS="-C target-feature=+sse4.2"`, or the scalar parser is used. |
 | `splice` | `lib`, `bin` | Linux-only zero-copy TCP forwarding via `splice(2)`. Default 64 KiB kernel-pipe per session per direction; tunable via `splice_pipe_capacity_bytes` (clamped at `/proc/sys/fs/pipe-max-size`). Applies to `Protocol::TCP` listeners only. |
-| `opentelemetry` | `lib`, `bin` | Compiles in OpenTelemetry export. |
+| `opentelemetry` | `lib`, `bin` | Forwards the W3C `traceparent` header and writes the trace ids in the access log. It exports nothing: see [OpenTelemetry traceparent passthrough](configure.md#opentelemetry-traceparent-passthrough). |
 | `logs-debug` | all | Compiles in `DEBUG` logs (release strips them otherwise). |
 | `logs-trace` | all | Compiles in `TRACE` logs (release strips them otherwise). |
 | `e2e-hooks` | `lib` | Test-injection APIs — never enable in production builds. |
@@ -168,6 +168,12 @@ cd crates/bin && cargo build --release --locked --no-default-features --features
 > build that always carries the AWS-LC of the locked crate version, as the
 > release workflow, the Dockerfile and the RPM and Arch packages do, set
 > `AWS_LC_SYS_USE_SYSTEM=0` (`AWS_LC_FIPS_SYS_USE_SYSTEM=0` for `fips`).
+>
+> CI builds and tests Sōzu on Linux only. The code has branches for FreeBSD,
+> NetBSD, OpenBSD and macOS, which nobody runs for the project. On 2026-12-24,
+> `cargo check` with the `crypto-ring` provider, run on Linux, found no error for
+> `x86_64-unknown-freebsd`, `x86_64-unknown-netbsd` and `x86_64-apple-darwin`. It
+> does not link and it runs no test, so you may still have to fix the build.
 >
 > On FreeBSD and NetBSD the bundled jemalloc is never linked, even with the
 > default feature set: the `jemallocator` Cargo dep is filtered out at the

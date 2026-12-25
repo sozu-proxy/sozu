@@ -48,14 +48,15 @@
 //! 2. values defined globally in the TOML file, like timeouts or buffer size
 //! 3. if a variable has not been set in the TOML file, it will be set to a default defined here
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
     env, fmt,
-    fs::{File, OpenOptions, create_dir_all, metadata},
+    fs::{File, OpenOptions, metadata},
     io::{ErrorKind, Read},
     net::{SocketAddr, ToSocketAddrs},
     ops::Range,
     os::unix::fs::OpenOptionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use crate::{
@@ -77,6 +78,46 @@ use crate::{
     },
     trusted_sources::{TrustedSourceError, TrustedSources},
 };
+
+thread_local! {
+    /// The warnings of the load that runs on this thread, when its caller
+    /// asked for them: see [`Config::load_from_path_with_warnings`].
+    static KEPT_WARNINGS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+/// Hides the `warn!` of the crate in the rest of this file, so that every
+/// warning written here goes through [`keep_warning`] first: the file says
+/// which logger to start, so it is read before any logger can print them.
+macro_rules! warn {
+    ($($message:tt)+) => {
+        if !keep_warning(format_args!($($message)+)) {
+            $crate::warn!($($message)+);
+        }
+    };
+}
+
+/// Put `message` aside for the caller of the load, or return `false` when
+/// nobody asked for it: it then goes to the logger.
+fn keep_warning(message: fmt::Arguments) -> bool {
+    if KEPT_WARNINGS.with_borrow(Option::is_none) {
+        return false;
+    }
+    let message = message.to_string();
+    KEPT_WARNINGS.with_borrow_mut(|kept| kept.get_or_insert_default().push(message));
+    true
+}
+
+/// Run `load` and return the warnings it gave, instead of logging them.
+fn collect_warnings<T>(load: impl FnOnce() -> T) -> (T, Vec<String>) {
+    let before = KEPT_WARNINGS.replace(Some(Vec::new()));
+    let loaded = load();
+    let kept = KEPT_WARNINGS.replace(before);
+    debug_assert!(
+        kept.is_some(),
+        "the warnings of a load stay kept until it ends"
+    );
+    (loaded, kept.unwrap_or_default())
+}
 
 /// Authoritative list of default cipher suites for all rustls-based TLS providers.
 ///
@@ -321,6 +362,10 @@ pub const DEFAULT_RETRY_AFTER: u32 = 60;
 /// routed prefix takes a fresh address per connection
 /// (sozu-proxy/sozu#1270). Both gates are consulted and both must admit.
 pub const DEFAULT_MAX_CONNECTIONS_PER_SUBNET: u64 = 0;
+
+/// Weight of a backend that sets none, in the configuration file and on the
+/// command line.
+pub const DEFAULT_BACKEND_WEIGHT: u8 = 100;
 
 /// Default backend connection attempt budget of a request: how many backend
 /// connections it may try, the first included, before it is answered `503`
@@ -576,7 +621,7 @@ pub enum ConfigError {
     Missing(MissingKind),
     #[error("could not get parent directory for file {0}")]
     NoFileParent(String),
-    #[error("Could not get the path of the saved state")]
+    #[error("Could not use the `saved_state` file: {0}")]
     SaveStatePath(String),
     #[error("Can not determine path to sozu socket: {0}")]
     SocketPathError(String),
@@ -584,6 +629,16 @@ pub enum ConfigError {
     DeserializeToml(String),
     #[error("Can not set this frontend on a {0:?} listener")]
     WrongFrontendProtocol(ListenerProtocol),
+    /// A frontend on an HTTPS listener has no certificate, neither its own nor
+    /// the one of the listener.
+    #[error(
+        "the frontend {hostname} on the HTTPS listener {address} has no certificate: set \
+         `certificate` and `key` on the frontend, or on the listener, to files that can be read"
+    )]
+    MissingCertificate {
+        address: SocketAddr,
+        hostname: String,
+    },
     #[error("Can not build a {expected:?} listener from a {found:?} config")]
     WrongListenerProtocol {
         expected: ListenerProtocol,
@@ -775,8 +830,8 @@ pub enum ConfigError {
     /// sees which key to fix instead of the mistake being rewritten out from
     /// under them. `UpdateHttp(s)Listener` already refuses the same values via
     /// `validate_h2_flood_knobs_http`/`_https` (`crates/command/src/state.rs`); this
-    /// is the matching gate on the config-file / `sozu ctl add listener` path
-    /// (sozu-proxy/sozu#1418).
+    /// is the matching gate on the path of the config file and of `sozu listener
+    /// <protocol> add` (sozu-proxy/sozu#1418).
     #[error(
         "listener {address}: {key} = {value} is below the minimum of {minimum} the runtime can \
          honour. Below the minimum the value does not relax the limit, it breaks it: the H2 flood \
@@ -796,10 +851,9 @@ pub enum ConfigError {
         minimum: u64,
     },
     /// `redirect = "<value>"` on a frontend used a value the parser doesn't
-    /// recognise. Accepted values are `forward`, `permanent`, `unauthorized`,
-    /// `silent_close`, `answer` (case-insensitive).
+    /// recognise. [`parse_redirect_policy`] holds the accepted values.
     #[error(
-        "invalid redirect policy '{0}'. Valid values: \"forward\", \"permanent\", \"unauthorized\", \"silent_close\", \"answer\""
+        "invalid redirect policy '{0}'. Valid values: \"forward\", \"permanent\", \"found\", \"permanent_redirect\", \"unauthorized\", \"silent_close\", \"answer\""
     )]
     InvalidRedirectPolicy(String),
     /// A frontend's `redirect = "answer"` and `answer_status` do not agree
@@ -1027,7 +1081,7 @@ pub enum ConfigError {
     /// A backend `address` of the configuration file is neither a socket
     /// address nor a `host:port` that resolves to at least one address
     /// (sozu-proxy/sozu#347). Names are resolved once, when the file is
-    /// loaded at startup or by `sozu reload --file`.
+    /// loaded at startup or by `sozu reload`.
     #[error(
         "cluster {cluster_id}: cannot resolve backend address {address:?}: {reason}. \
          Expected an IP:port socket address or a resolvable host:port"
@@ -1132,8 +1186,14 @@ pub struct ListenerBuilder {
     /// like the other deprecated `answer_NNN` fields: copies into the
     /// listener-level `answers` map at the matching status.
     pub answer_429: Option<String>,
+    /// TLS 1.2 and TLS 1.3 when it is absent or empty.
     pub tls_versions: Option<Vec<TlsVersion>>,
+    /// The suites of every TLS version, by their rustls name:
+    /// [`DEFAULT_CIPHER_LIST`] when it is absent or empty.
     pub cipher_list: Option<Vec<String>>,
+    /// Has no effect, and [`ListenerBuilder::to_tls`] says so when it is set.
+    /// It listed the TLS 1.3 suites when Sōzu used OpenSSL, which takes them
+    /// apart from the others.
     pub cipher_suites: Option<Vec<String>>,
     pub groups_list: Option<Vec<String>>,
     pub expect_proxy: Option<bool>,
@@ -1207,7 +1267,9 @@ pub struct ListenerBuilder {
     /// Default: 10000.
     pub h2_max_rst_stream_emitted_lifetime: Option<u64>,
     /// H2 flood detection: maximum accumulated HPACK-decoded header list
-    /// size per request (SETTINGS_MAX_HEADER_LIST_SIZE, RFC 9113 §6.5.2).
+    /// size per request. Sōzu announces it to the peer
+    /// (SETTINGS_MAX_HEADER_LIST_SIZE, RFC 9113 §6.5.2) and enforces it. The
+    /// head of a request must also fit in `buffer_size`.
     /// Default: 65536.
     pub h2_max_header_list_size: Option<u32>,
     /// Maximum HPACK dynamic table size (SETTINGS_HEADER_TABLE_SIZE) accepted
@@ -1251,10 +1313,10 @@ pub struct ListenerBuilder {
     /// load balancer only. See [`crate::trusted_sources`]. Not supported on
     /// UDP listeners.
     pub proxy_protocol_trusted_sources: Option<Vec<String>>,
-    /// When true, every HTTP request served on this listener must have its
-    /// `:authority` / `Host` host exact-match the TLS SNI negotiated at
-    /// handshake (CWE-346 / CWE-444). Applies to HTTPS listeners only;
-    /// plaintext HTTP listeners never have an SNI to compare against.
+    /// When true, the `:authority` / `Host` of every HTTP request served on
+    /// this listener must be a name the certificate of its TLS connection
+    /// covers, wildcards included, or the SNI itself when no certificate
+    /// covers the SNI (CWE-346 / CWE-444). Applies to HTTPS listeners only.
     /// Default: true.
     pub strict_sni_binding: Option<bool>,
     /// When true, this HTTPS listener only accepts HTTP/2 connections;
@@ -1291,10 +1353,10 @@ pub struct ListenerBuilder {
     pub elide_client_forwarding_headers: Option<bool>,
     /// Per-status HTTP answer templates at listener scope — the **global
     /// default** that fires whenever no cluster-level override matches.
-    /// Map key is the HTTP status code (e.g. `"503"`); map value is
-    /// either a filesystem path or an `inline:<body>` literal, see
-    /// [`resolve_answer_source`]. Loaded into
-    /// [`HttpListenerConfig::answers`] / [`HttpsListenerConfig::answers`]
+    /// Map key is the HTTP status code (e.g. `"503"`). A `file://<path>`
+    /// value names a file, read when the configuration loads; any other
+    /// value is the template itself, see [`resolve_answer_source`]. Loaded
+    /// into [`HttpListenerConfig::answers`] / [`HttpsListenerConfig::answers`]
     /// at build time via [`load_answers`].
     ///
     /// Cluster-level [`FileClusterConfig::answers`] entries override the
@@ -1513,6 +1575,7 @@ impl ListenerBuilder {
         self
     }
 
+    /// Has no effect on the suites: see [`ListenerBuilder::cipher_suites`].
     pub fn with_cipher_suites(&mut self, cipher_suites: Option<Vec<String>>) -> &mut Self {
         self.cipher_suites = cipher_suites;
         self
@@ -1576,6 +1639,11 @@ impl ListenerBuilder {
         self
     }
 
+    /// The path of the PEM file of the default certificate, which
+    /// [`ListenerBuilder::to_tls`] reads. A worker does not serve the
+    /// certificate of a listener: the configuration file gives it to the HTTPS
+    /// frontends of the same address that have none, and a program that sends the
+    /// listener itself adds its certificates with `AddCertificate`.
     pub fn with_certificate<S>(&mut self, certificate: S) -> &mut Self
     where
         S: ToString,
@@ -1584,16 +1652,22 @@ impl ListenerBuilder {
         self
     }
 
+    /// The path of the PEM file of the certificates that link the one of
+    /// [`ListenerBuilder::with_certificate`] to its authority, which
+    /// [`ListenerBuilder::to_tls`] reads.
     pub fn with_certificate_chain(&mut self, certificate_chain: String) -> &mut Self {
-        self.certificate = Some(certificate_chain);
+        self.certificate_chain = Some(certificate_chain);
         self
     }
 
-    pub fn with_key<S>(&mut self, key: String) -> &mut Self
+    /// The path of the PEM file of the private key of
+    /// [`ListenerBuilder::with_certificate`], which [`ListenerBuilder::to_tls`]
+    /// reads.
+    pub fn with_key<S>(&mut self, key: S) -> &mut Self
     where
         S: ToString,
     {
-        self.key = Some(key);
+        self.key = Some(key.to_string());
         self
     }
 
@@ -1752,7 +1826,7 @@ impl ListenerBuilder {
     ///
     /// `UpdateHttp(s)Listener` has refused these values since the knobs
     /// existed (`validate_h2_flood_knobs_http`/`_https`, `crates/command/src/state.rs`)
-    /// — the config file and `sozu ctl add listener` did not, so the same `0`
+    /// — the config file and `sozu listener <protocol> add` did not, so the same `0`
     /// an operator could not patch in, they could boot with. It reached
     /// `HttpListenerConfig` untouched, and `crates/lib/src/http.rs::get_h2_flood_config`
     /// handed it to the flood detector, whose `check_flood` compares
@@ -1917,6 +1991,13 @@ impl ListenerBuilder {
 
         let cipher_list = self.cipher_list.clone().unwrap_or(default_cipher_list);
 
+        if self.cipher_suites.is_some() {
+            warn!(
+                "HTTPS listener {}: cipher_suites has no effect, cipher_list alone chooses the \
+                 suites of TLS 1.2 and TLS 1.3: name them there",
+                self.address
+            );
+        }
         let cipher_suites = self
             .cipher_suites
             .clone()
@@ -1949,9 +2030,13 @@ impl ListenerBuilder {
                         address: self.address.to_string(),
                     });
                 }
-                if !protos.iter().any(|p| p == "http/1.1") {
+                if !protos.iter().any(|p| p == "http/1.1") && self.disable_http11 != Some(true) {
                     warn!(
-                        "ALPN protocols do not include 'http/1.1'. Clients without H2 support will fail TLS negotiation."
+                        "HTTPS listener {}: alpn_protocols holds no \"http/1.1\". A client that \
+                         offers protocols without \"h2\" fails its TLS handshake, but one that \
+                         offers none is still served HTTP/1.1: set disable_http11 = true to \
+                         refuse it too",
+                        self.address
                     );
                 }
                 // Deduplicate while preserving order
@@ -1980,9 +2065,11 @@ impl ListenerBuilder {
             }
         };
 
-        let versions = match self.tls_versions {
-            None => vec![TlsVersion::TlsV12 as i32, TlsVersion::TlsV13 as i32],
-            Some(ref v) => v.iter().map(|v| *v as i32).collect(),
+        // An empty list is what a caller that gathers the versions of a command
+        // line has when none was typed. No listener can serve without one.
+        let versions = match self.tls_versions.as_deref() {
+            None | Some([]) => vec![TlsVersion::TlsV12 as i32, TlsVersion::TlsV13 as i32],
+            Some(versions) => versions.iter().map(|version| *version as i32).collect(),
         };
 
         let key = self.key.as_ref().and_then(|path| {
@@ -2243,8 +2330,8 @@ impl ListenerBuilder {
         Ok(tcp_listener_config)
     }
 
-    /// build a UDP listener. UDP has no `expect_proxy` / `connect_timeout`;
-    /// flows are keyed by 4-tuple and torn down on idle.
+    /// build a UDP listener. UDP has no `connect_timeout`; flows are keyed by
+    /// 4-tuple and torn down on idle.
     ///
     /// Timeouts: an unset `front_timeout` / `back_timeout` falls back to the
     /// UDP-specific defaults ([`DEFAULT_UDP_FRONT_TIMEOUT`] /
@@ -2255,6 +2342,8 @@ impl ListenerBuilder {
     /// only for `buffer_size` (the `max_rx_datagram_size` cap).
     ///
     /// Validation:
+    /// * `expect_proxy = true` emits a warning and does nothing: a UDP
+    ///   listener reads no PROXY protocol header from its clients.
     /// * `max_rx_datagram_size` is clamped to the effective `buffer_size`
     ///   (with a warning) so a datagram can never exceed the pool buffer.
     /// * an explicit non-zero `max_flows` that exceeds ~70% of the soft
@@ -2287,6 +2376,15 @@ impl ListenerBuilder {
             return Err(ConfigError::ProxyProtocolTrustedSourcesOnUdp(
                 self.address.to_string(),
             ));
+        }
+        // Warned about and not refused, unlike the two keys above: files that
+        // set it have always been loaded.
+        if self.expect_proxy == Some(true) {
+            warn!(
+                "UDP listener {}: expect_proxy = true is ignored, a UDP listener reads no PROXY \
+                     protocol header. One sent by a client reaches the backend as payload",
+                self.address
+            );
         }
 
         let mut max_rx_datagram_size = self
@@ -2342,9 +2440,9 @@ fn soft_rlimit_nofile() -> Option<u64> {
     // case we ignore the (uninitialised-by-contract) value and return None.
     let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
     if rc == 0 {
-        // `rlim_cur` is `rlim_t`, which is `u64` on the Tier-1 targets sozu
-        // builds for, so it already matches the `Option<u64>` return type.
-        Some(limit.rlim_cur)
+        // `rlim_t` is a signed integer on FreeBSD, and `u64` on Linux.
+        #[allow(clippy::useless_conversion)]
+        u64::try_from(limit.rlim_cur).ok()
     } else {
         None
     }
@@ -2376,8 +2474,9 @@ fn read_http_answer_file(path: &Option<String>) -> Result<Option<String>, Config
 /// the proto layer expects.
 ///
 /// The same resolution rule applies to entries at every layer:
-/// * **Listener-level** `[listeners.<id>.answers]` — the global default
-///   that fires whenever no more specific override matches.
+/// * **Listener-level** `[listeners.answers]`, under the `[[listeners]]`
+///   entry it belongs to — the global default that fires whenever no more
+///   specific override matches.
 /// * **Cluster-level** `[clusters.<id>.answers]` — overrides the
 ///   listener-level default for the matching status code on requests
 ///   routed to that cluster.
@@ -2413,8 +2512,8 @@ pub fn resolve_answer_source(value: &str) -> Result<String, ConfigError> {
 
 /// Load every per-status template referenced by `answers`.
 ///
-/// `answers` maps an HTTP status code (e.g. `"503"`) to either a
-/// filesystem path or an `inline:<body>` literal — see
+/// `answers` maps an HTTP status code (e.g. `"503"`) to the `file://<path>`
+/// of a template or to the template itself — see
 /// [`resolve_answer_source`] for the resolution rules. Each entry is
 /// resolved into a body string and inserted into the returned map
 /// under the same key, ready to be assigned to the proto-level
@@ -2458,7 +2557,7 @@ pub fn load_answers(
 /// the keyspace stays bounded. Each level is a SUPERSET of the previous one:
 ///
 /// - `process` — proxy-only counters (no listener, cluster, or backend label).
-/// - `frontend` — adds per-listener (frontend) breakdown.
+/// - `frontend` — reserved for per-listener counters; same as `process` today.
 /// - `cluster` — adds per-cluster aggregation. **Default** (preserves the
 ///   pre-knob behaviour).
 /// - `backend` — adds per-backend aggregation (cluster + backend, highest
@@ -2597,6 +2696,9 @@ pub struct FileClusterFrontendConfig {
     pub certificate: Option<String>,
     pub key: Option<String>,
     pub certificate_chain: Option<String>,
+    /// Has no effect, and the load says so when it holds a version. The TLS
+    /// versions are those of the listener: a TLS session is opened with them,
+    /// before the name the client asks for is read.
     #[serde(default)]
     pub tls_versions: Vec<TlsVersion>,
     /// `PRE`, `POST` or `TREE`; absent means `TREE`, see
@@ -2605,18 +2707,19 @@ pub struct FileClusterFrontendConfig {
     pub position: RulePosition,
     pub tags: Option<BTreeMap<String, String>>,
     /// Frontend-level redirect policy. Accepted values are `forward`
-    /// (default — route to the backend), `permanent` (return 301 with the
-    /// computed `Location`), `unauthorized` (return 401 with
+    /// (default — route to the backend), `permanent`, `found` or
+    /// `permanent_redirect` (return 301, 302 or 308 with the computed
+    /// `Location`), `unauthorized` (return 401 with
     /// `WWW-Authenticate: Basic realm=…`), `silent_close` (close without a
     /// response) or `answer` (return `answer_status`). Case-insensitive.
     pub redirect: Option<String>,
-    /// Scheme used when emitting a permanent redirect's `Location`. Accepted
-    /// values are `use-same` (default — preserve request scheme), `use-http`,
+    /// Scheme of the `Location` of a 301, 302 or 308. Accepted values are
+    /// `use-same` (default — preserve request scheme), `use-http`,
     /// `use-https`. Case-insensitive.
     pub redirect_scheme: Option<String>,
-    /// Optional template applied to the emitted permanent-redirect response
-    /// body. Supports the `%REDIRECT_LOCATION` and other variables
-    /// documented in `doc/configure.md`.
+    /// Optional template of the 301, 302 or 308 this frontend answers.
+    /// Supports the `%REDIRECT_LOCATION` and other variables documented in
+    /// `doc/configure.md`.
     pub redirect_template: Option<String>,
     /// Rewrite host template. Supports `$HOST[n]` / `$PATH[n]` placeholders
     /// populated from regex captures collected during routing.
@@ -2848,6 +2951,14 @@ impl FileClusterFrontendConfig {
             ));
         }
 
+        if !self.tls_versions.is_empty() {
+            warn!(
+                "TCP frontend {}: tls_versions has no effect, the client and the backend \
+                 choose the TLS version of a TCP connection",
+                self.address
+            );
+        }
+
         // `hostname` maps to the TCP frontend's `sni` (sozu-proxy/sozu#1279):
         // an SNI-scoped frontend reads the same TOML key HTTP frontends use
         // for their routing hostname, validated for the TCP-specific
@@ -2912,6 +3023,14 @@ impl FileClusterFrontendConfig {
                 )));
             }
         };
+
+        if !self.tls_versions.is_empty() {
+            warn!(
+                "frontend {}/{} on {}: tls_versions has no effect on a frontend, the TLS \
+                 versions are those of its HTTPS listener: set tls_versions there",
+                _cluster_id, hostname, self.address
+            );
+        }
 
         let key_opt = match self.key.as_ref() {
             None => None,
@@ -3112,11 +3231,14 @@ pub fn validate_sni_pattern(sni: &str) -> Result<String, ConfigError> {
     Ok(normalized)
 }
 
-/// Parse a `redirect` TOML value (case-insensitive) into the proto enum.
-pub(crate) fn parse_redirect_policy(value: &str) -> Result<RedirectPolicy, ConfigError> {
+/// Parse a redirect policy, in any case, into the proto enum: the value of
+/// `redirect` in the file, or of `--redirect` on the command line.
+pub fn parse_redirect_policy(value: &str) -> Result<RedirectPolicy, ConfigError> {
     match value.to_ascii_lowercase().as_str() {
         "forward" => Ok(RedirectPolicy::Forward),
         "permanent" => Ok(RedirectPolicy::Permanent),
+        "found" => Ok(RedirectPolicy::Found),
+        "permanent_redirect" => Ok(RedirectPolicy::PermanentRedirect),
         "unauthorized" => Ok(RedirectPolicy::Unauthorized),
         "silent_close" => Ok(RedirectPolicy::SilentClose),
         "answer" => Ok(RedirectPolicy::Answer),
@@ -3124,8 +3246,10 @@ pub(crate) fn parse_redirect_policy(value: &str) -> Result<RedirectPolicy, Confi
     }
 }
 
-/// Parse a `redirect_scheme` TOML value (case-insensitive) into the proto enum.
-pub(crate) fn parse_redirect_scheme(value: &str) -> Result<RedirectScheme, ConfigError> {
+/// Parse the scheme of a redirect, in any case, into the proto enum: the value
+/// of `redirect_scheme` in the file, or of `--redirect-scheme` on the command
+/// line.
+pub fn parse_redirect_scheme(value: &str) -> Result<RedirectScheme, ConfigError> {
     match value.to_ascii_lowercase().as_str() {
         "use-same" | "use_same" => Ok(RedirectScheme::UseSame),
         "use-http" | "use_http" => Ok(RedirectScheme::UseHttp),
@@ -3968,12 +4092,12 @@ pub struct FileClusterConfig {
     /// Does NOT gate H2 at the frontend — frontend H2 is ALPN-negotiated independently (see `alpn_protocols`).
     pub http2: Option<bool>,
     /// Per-cluster HTTP answer template overrides keyed by HTTP status
-    /// code (e.g. `"503"`). Each value is either a filesystem path or an
-    /// `inline:<body>` literal — see [`resolve_answer_source`]. Loaded
+    /// code (e.g. `"503"`). A `file://<path>` value names a file, any other
+    /// value is the template itself — see [`resolve_answer_source`]. Loaded
     /// into [`Cluster::answers`] at build time via [`load_answers`].
     ///
     /// Layering: an entry here overrides the listener-level
-    /// `[listeners.<id>.answers]` default for the matching status on
+    /// `[listeners.answers]` default for the matching status on
     /// requests routed to this cluster. The listener-level map is the
     /// global default; the cluster-level map is the per-cluster
     /// override.
@@ -4997,7 +5121,7 @@ impl HttpClusterConfig {
 
         for (backend_count, backend) in self.backends.iter().enumerate() {
             let load_balancing_parameters = Some(LoadBalancingParams {
-                weight: backend.weight.unwrap_or(100) as i32,
+                weight: backend.weight.unwrap_or(DEFAULT_BACKEND_WEIGHT).into(),
             });
 
             v.push(
@@ -5220,7 +5344,7 @@ impl TcpClusterConfig {
 
         for (backend_count, backend) in self.backends.iter().enumerate() {
             let load_balancing_parameters = Some(LoadBalancingParams {
-                weight: backend.weight.unwrap_or(100) as i32,
+                weight: backend.weight.unwrap_or(DEFAULT_BACKEND_WEIGHT).into(),
             });
 
             v.push(
@@ -5811,9 +5935,10 @@ impl ConfigBuilder {
                                     if frontend.certificate.is_none() {
                                         debug!("known addresses: {:?}", self.known_addresses);
                                         debug!("frontend: {:?}", frontend);
-                                        return Err(ConfigError::WrongFrontendProtocol(
-                                            ListenerProtocol::Https,
-                                        ));
+                                        return Err(ConfigError::MissingCertificate {
+                                            address: frontend.address,
+                                            hostname: frontend.hostname.to_owned(),
+                                        });
                                     }
                                 }
                             }
@@ -6654,29 +6779,58 @@ fn default_max_connection_attempts() -> u32 {
 }
 
 impl Config {
-    /// Parse a TOML file and build a config out of it
+    /// Parse a TOML file and build a config out of it, for the proxy that runs
+    /// on it: the backend names are resolved, and the `saved_state` file is
+    /// created when it is missing.
     pub fn load_from_path(path: &str) -> Result<Config, ConfigError> {
-        let file_config = FileConfig::load_from_path(path)?;
-
-        let mut config = ConfigBuilder::new(file_config, path).into_config()?;
-
-        // replace saved_state with a verified path
-        config.saved_state = config.saved_state_path()?;
-
+        let config = Config::build_from_path(path, true)?;
+        if let Some(saved_state) = &config.saved_state {
+            create_saved_state(saved_state)?;
+        }
         Ok(config)
     }
 
+    /// [`Config::load_from_path`], for a caller whose logger is not started:
+    /// the warnings about the file are returned instead of logged, because a
+    /// logger that is not started drops them. They come even with an error,
+    /// in the order of the load. The caller tells them once.
+    pub fn load_from_path_with_warnings(path: &str) -> (Result<Config, ConfigError>, Vec<String>) {
+        collect_warnings(|| Config::load_from_path(path))
+    }
+
+    /// Like [`Config::load_from_path_with_warnings`], for `sozu config check`,
+    /// which is not the proxy: it creates nothing, and refuses a `saved_state`
+    /// file that no account can create.
+    pub fn check_from_path(path: &str) -> (Result<Config, ConfigError>, Vec<String>) {
+        collect_warnings(|| {
+            let config = Config::build_from_path(path, true)?;
+            if let Some(saved_state) = &config.saved_state {
+                check_saved_state(saved_state)?;
+            }
+            Ok(config)
+        })
+    }
+
     /// Like [`Config::load_from_path`], but `host:port` backends are not
-    /// resolved: for the control commands, which read the scalar settings and
-    /// must not depend on DNS. The rest of the file is validated as usual.
+    /// resolved and the `saved_state` file is not looked at: for the control
+    /// commands, which read the scalar settings and must not depend on DNS.
+    /// Root types them most of the time, so a command that created the file
+    /// left the proxy one it could not read, or followed a link that the
+    /// account of the proxy had put there. The rest of the file is validated
+    /// as usual.
     pub fn load_from_path_for_control(path: &str) -> Result<Config, ConfigError> {
-        let file_config = FileConfig::load_from_path(path)?;
+        Config::build_from_path(path, false)
+    }
 
-        let mut config = ConfigBuilder::new(file_config, path)
-            .without_backend_resolution()
-            .into_config()?;
+    /// Parse and validate the file at `path`. This touches no other file than
+    /// those it names to be read.
+    fn build_from_path(path: &str, resolve_backends: bool) -> Result<Config, ConfigError> {
+        let mut builder = ConfigBuilder::new(FileConfig::load_from_path(path)?, path);
+        if !resolve_backends {
+            builder = builder.without_backend_resolution();
+        }
+        let mut config = builder.into_config()?;
         config.saved_state = config.saved_state_path()?;
-
         Ok(config)
     }
 
@@ -6843,6 +6997,11 @@ impl Config {
             Some(path) => {
                 // concatenate the config directory and the relative path of the socket
                 config_dir.push(path);
+                // Both are empty for `-c config.toml` and `sozu.sock`, and
+                // the empty path is no directory to `canonicalize`.
+                if config_dir.as_os_str().is_empty() {
+                    config_dir.push(".");
+                }
                 // canonicalize to remove double dots like /path/to/config/directory/../../path/to/socket/directory/
                 config_dir.canonicalize().map_err(|io_error| {
                     ConfigError::SocketPathError(format!(
@@ -6871,73 +7030,26 @@ impl Config {
         Ok(command_socket_path)
     }
 
-    /// Get the path of where the state will be saved
+    /// The path of the `saved_state` file: a relative one starts from the
+    /// directory of the configuration file, an absolute one is kept.
     fn saved_state_path(&self) -> Result<Option<String>, ConfigError> {
-        let path = match self.saved_state.as_ref() {
-            Some(path) => path,
-            None => return Ok(None),
+        let Some(path) = &self.saved_state else {
+            return Ok(None);
         };
+        // joined to a directory, it would name that directory
+        if path.is_empty() {
+            return Err(ConfigError::SaveStatePath("the path is empty".to_owned()));
+        }
 
-        debug!("saved_stated path in the config: {}", path);
-        let config_path = PathBuf::from(self.config_path.clone());
-
-        debug!("Config path buffer: {:?}", config_path);
-        let config_dir = config_path
+        let config_dir = Path::new(&self.config_path)
             .parent()
-            .ok_or(ConfigError::SaveStatePath(format!(
-                "Could get parent directory of config file {config_path:?}"
-            )))?;
+            .ok_or_else(|| ConfigError::NoFileParent(self.config_path.to_owned()))?;
+        let saved_state_path = config_dir.join(path);
 
-        debug!("Config folder: {:?}", config_dir);
-        if !config_dir.exists() {
-            create_dir_all(config_dir).map_err(|io_error| {
-                ConfigError::SaveStatePath(format!(
-                    "failed to create state parent directory '{config_dir:?}': {io_error}"
-                ))
-            })?;
-        }
-
-        let mut saved_state_path_raw = config_dir.to_path_buf();
-        saved_state_path_raw.push(path);
-        debug!(
-            "Looking for saved state on the path {:?}",
-            saved_state_path_raw
-        );
-
-        match metadata(path) {
-            Err(err) if matches!(err.kind(), ErrorKind::NotFound) => {
-                info!("Create an empty state file at '{}'", path);
-                // `sozu state save` fills this file with TLS private keys:
-                // it is its owner's only, from its first byte.
-                OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .mode(0o600)
-                    .open(path)
-                    .map_err(|io_error| {
-                        ConfigError::SaveStatePath(format!(
-                            "failed to create state file '{path:?}': {io_error}"
-                        ))
-                    })?;
-            }
-            _ => {}
-        }
-
-        saved_state_path_raw.canonicalize().map_err(|io_error| {
-            ConfigError::SaveStatePath(format!(
-                "could not get saved state path from config file input {path:?}: {io_error}"
-            ))
-        })?;
-
-        let stringified_path = saved_state_path_raw
+        saved_state_path
             .to_str()
-            .ok_or(ConfigError::SaveStatePath(format!(
-                "Invalid path {saved_state_path_raw:?}"
-            )))?
-            .to_string();
-
-        Ok(Some(stringified_path))
+            .map(|path| Some(path.to_owned()))
+            .ok_or_else(|| ConfigError::SaveStatePath(format!("invalid path {saved_state_path:?}")))
     }
 
     /// read any file to a string
@@ -6955,6 +7067,58 @@ impl Config {
             io_error,
         })
     }
+}
+
+/// Create the `saved_state` file at `path`, empty, when it is missing.
+fn create_saved_state(path: &str) -> Result<(), ConfigError> {
+    match metadata(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            info!("Create an empty state file at '{}'", path);
+            // `sozu state save` fills this file with TLS private keys:
+            // it is its owner's only, from its first byte.
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)
+                .map(drop)
+                .map_err(|io_error| {
+                    ConfigError::SaveStatePath(format!(
+                        "failed to create state file {path:?}: {io_error}"
+                    ))
+                })
+        }
+        Err(io_error) => Err(unreachable_saved_state(path, &io_error)),
+    }
+}
+
+/// Tell what can be told of the `saved_state` file at `path` without creating
+/// it: [`create_saved_state`] refuses every path this refuses.
+fn check_saved_state(path: &str) -> Result<(), ConfigError> {
+    let seen = match metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => match Path::new(path).parent() {
+            // a bare file name, created in the working directory
+            Some(directory) if directory.as_os_str().is_empty() => Ok(()),
+            // the proxy creates the file, in a directory that has to exist
+            Some(directory) => metadata(directory).map(drop),
+            None => Err(error),
+        },
+        seen => seen.map(drop),
+    };
+    match seen {
+        // the account that checks may not look there, which says nothing of
+        // the account the proxy runs as
+        Err(error) if error.kind() != ErrorKind::PermissionDenied => {
+            Err(unreachable_saved_state(path, &error))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn unreachable_saved_state(path: &str, io_error: &std::io::Error) -> ConfigError {
+    ConfigError::SaveStatePath(format!("could not reach state file {path:?}: {io_error}"))
 }
 
 impl fmt::Debug for Config {
@@ -7283,6 +7447,8 @@ impl From<&Config> for ServerConfig {
             max_connection_attempts: Some(config.max_connection_attempts),
             listener_scm_batches: None,
             paused_listener_transfer: None,
+            access_logs_colored: config.access_logs_colored,
+            disable_cluster_metrics: Some(config.disable_cluster_metrics),
         };
 
         // POST: the worker-facing config preserves the buffer-pool invariant
@@ -7326,6 +7492,53 @@ mod tests {
         assert!(matches!(
             parse_redirect_policy("silent-close"),
             Err(ConfigError::InvalidRedirectPolicy(value)) if value == "silent-close"
+        ));
+    }
+
+    /// A frontend of the file reaches the worker with the policy it names, for
+    /// every policy: the page listed `found` and `permanent_redirect`, the
+    /// worker answers 302 and 308 for them, and the file was refused.
+    ///
+    /// TO SEE THIS RED: remove the two arms from `parse_redirect_policy`.
+    /// Measured: `redirect = "found" loads: InvalidRedirectPolicy("found")`.
+    #[test]
+    fn a_frontend_of_the_file_holds_every_redirect_policy() {
+        for (value, extra, expected) in [
+            ("forward", "", RedirectPolicy::Forward),
+            ("permanent", "", RedirectPolicy::Permanent),
+            ("found", "", RedirectPolicy::Found),
+            ("Found", "", RedirectPolicy::Found),
+            ("permanent_redirect", "", RedirectPolicy::PermanentRedirect),
+            ("PERMANENT_REDIRECT", "", RedirectPolicy::PermanentRedirect),
+            ("unauthorized", "", RedirectPolicy::Unauthorized),
+            ("silent_close", "", RedirectPolicy::SilentClose),
+            ("answer", "answer_status = 404", RedirectPolicy::Answer),
+        ] {
+            let config = build_toml(&format!(
+                "[[listeners]]\nprotocol = \"http\"\naddress = \"127.0.0.1:8080\"\n\
+                 [clusters.app]\nprotocol = \"http\"\nbackends = []\n\
+                 [[clusters.app.frontends]]\naddress = \"127.0.0.1:8080\"\n\
+                 hostname = \"app.test\"\nredirect = \"{value}\"\n{extra}"
+            ))
+            .unwrap_or_else(|error| panic!("redirect = \"{value}\" loads: {error:?}"));
+            let sent: Vec<Option<i32>> = config
+                .generate_config_messages()
+                .expect("the messages of the configuration")
+                .into_iter()
+                .filter_map(|message| match message.content.request_type {
+                    Some(
+                        RequestType::AddHttpFrontend(front)
+                        | RequestType::AddHttpFrontendWithSilentClose(front)
+                        | RequestType::AddHttpFrontendWithAnswer(front),
+                    ) => Some(front.redirect),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(sent, [Some(expected as i32)], "redirect = \"{value}\"");
+        }
+        assert!(matches!(
+            parse_redirect_policy("permanent-redirect"),
+            Err(ConfigError::InvalidRedirectPolicy(value)) if value == "permanent-redirect"
         ));
     }
 
@@ -8060,6 +8273,56 @@ mod tests {
         }
     }
 
+    /// The first TOML examples of these sections of `doc/configure.md` load
+    /// as they are printed, but for the files they name, which this test
+    /// writes and points them at.
+    ///
+    /// To SEE THIS RED: remove `protocol = "http"` from the first example of
+    /// "PROXY Protocol". The file is refused: its listener has no protocol.
+    #[test]
+    fn the_documented_configuration_examples_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let files = dir.path().to_str().expect("utf-8 path");
+        let copy = |asset: &str, name: &str| {
+            std::fs::copy(format!("../lib/assets/{asset}"), dir.path().join(name))
+                .unwrap_or_else(|error| panic!("copy {asset} to {name}: {error}"));
+        };
+        copy("certificate.pem", "certificate.pem");
+        copy("certificate_chain.pem", "chain.pem");
+        copy("key.pem", "private-key.pem");
+        copy("certificate.pem", "example.com.pem");
+        copy("key.pem", "example.com.key");
+        for name in ["my-404-answer.http", "my-503-answer.http"] {
+            std::fs::write(dir.path().join(name), name).expect("write an answer page");
+        }
+
+        for (heading, examples) in [
+            ("#### Options specific to HTTP and HTTPS listeners", 2),
+            ("##### Certificates", 2),
+            ("### Clusters", 1),
+            ("## PROXY Protocol", 4),
+        ] {
+            let blocks = configure_md_toml_blocks(heading);
+            assert!(blocks.len() >= examples, "{heading}: {} left", blocks.len());
+            for block in &blocks[..examples] {
+                let block = block.replace("/path/to", files);
+                let table: toml::Table = toml::from_str(&block)
+                    .unwrap_or_else(|error| panic!("{block}\nmust be valid TOML: {error}"));
+                let config = build_file(&block)
+                    .0
+                    .unwrap_or_else(|error| panic!("{block}\nmust load, got {error}"));
+                let clusters = table.get("clusters").map_or(0, |clusters| {
+                    clusters.as_table().expect("a table of clusters").len()
+                });
+                assert_eq!(config.clusters.len(), clusters, "{block}");
+                assert!(
+                    clusters + config.http_listeners.len() + config.https_listeners.len() > 0,
+                    "{block}\nconfigures nothing"
+                );
+            }
+        }
+    }
+
     /// The ```toml blocks of the `heading` section of `doc/configure.md`, read
     /// from the file, up to the next heading of the same or a higher level.
     fn configure_md_toml_blocks(heading: &str) -> Vec<String> {
@@ -8136,6 +8399,96 @@ mod tests {
             listener_examples, 3,
             "the inline, sub-table and redirect examples"
         );
+    }
+
+    /// The example of the section on custom answers loads as it is written,
+    /// with its template files: the listener has its three pages, two read
+    /// from a file and one given in place, and the cluster has its own.
+    ///
+    /// TO SEE THIS RED: write `[listeners.https.answers]` in place of the
+    /// `[[listeners]]` entry and its `[listeners.answers]`, as the page did.
+    /// Measured: `invalid type: map, expected a sequence`.
+    #[test]
+    fn the_documented_answers_example_loads() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        for name in ["401", "404", "MyCluster.503"] {
+            std::fs::write(directory.path().join(format!("{name}.http")), name)
+                .expect("write the template");
+        }
+        let blocks = configure_md_toml_blocks("## Custom HTTP answer templates");
+        let [example] = blocks.as_slice() else {
+            panic!("one TOML example is expected, got {blocks:?}");
+        };
+        let templates = directory.path().to_str().expect("utf-8 path");
+        let example = example.replace("/etc/sozu/templates", templates);
+        let config = build_toml(&format!(
+            "{example}\n[clusters.MyCluster]\nprotocol = \"http\"\nfrontends = []\nbackends = []\n"
+        ))
+        .unwrap_or_else(|error| panic!("{example}\nmust load: {error}"));
+
+        let listener = &config.https_listeners[0].answers;
+        assert_eq!(listener["401"], "401");
+        assert_eq!(listener["404"], "404");
+        assert!(
+            listener["503"].starts_with("HTTP/1.1 503 ") && listener["503"].ends_with("busy"),
+            "{listener:?}"
+        );
+        let ClusterConfig::Http(cluster) = &config.clusters["MyCluster"] else {
+            panic!("MyCluster is an HTTP cluster");
+        };
+        assert_eq!(cluster.answers["503"], "MyCluster.503");
+    }
+
+    /// The example of the section on HTTPS listeners loads as it is written,
+    /// with its certificate files: two listeners, and one frontend on each.
+    /// Without the certificate, the error names the frontend and the two keys.
+    ///
+    /// TO SEE THIS RED: remove the certificate from the example, as the page
+    /// had it. Measured: `must load: the frontend subdomain.domain.tld on the
+    /// HTTPS listener [::]:443 has no certificate`. For the error, return
+    /// `WrongFrontendProtocol` from `ConfigBuilder::populate_clusters`:
+    /// `got: Can not set this frontend on a Https listener`.
+    #[test]
+    fn the_documented_https_listener_example_loads() {
+        let blocks =
+            configure_md_toml_blocks("### HTTPS listener pairing — frontends and cluster protocol");
+        let [example] = blocks.as_slice() else {
+            panic!("one TOML example is expected, got {blocks:?}");
+        };
+        let assets = concat!(env!("CARGO_MANIFEST_DIR"), "/../lib/assets");
+        let example = example.replace("/etc/sozu/certificates/subdomain.domain.tld", assets);
+
+        let config =
+            build_toml(&example).unwrap_or_else(|error| panic!("{example}\nmust load: {error}"));
+
+        assert_eq!(config.http_listeners.len(), 1);
+        assert_eq!(config.https_listeners.len(), 1);
+        let ClusterConfig::Http(cluster) = &config.clusters["example"] else {
+            panic!("the example is an HTTP cluster");
+        };
+        let ports: Vec<(u16, bool)> = cluster
+            .frontends
+            .iter()
+            .map(|front| (front.address.port(), front.certificate.is_some()))
+            .collect();
+        assert_eq!(ports, [(80, false), (443, true)]);
+
+        let bare: String = example
+            .lines()
+            .filter(|line| !line.contains("certificate") && !line.starts_with("key"))
+            .flat_map(|line| [line, "\n"])
+            .collect();
+        let error = build_toml(&bare).expect_err("a frontend without a certificate");
+        for part in [
+            "subdomain.domain.tld",
+            "[::]:443",
+            "`certificate` and `key`",
+        ] {
+            assert!(
+                error.to_string().contains(part),
+                "the error says {part}, got: {error}"
+            );
+        }
     }
 
     /// The three configuration files the repository ships carry no root
@@ -8770,6 +9123,33 @@ mod tests {
             .with_proxy_protocol_trusted_sources(Some(Vec::new()))
             .to_udp(None)
             .expect("an empty list names nobody, accepted everywhere");
+    }
+
+    /// A UDP listener reads no PROXY protocol header. `expect_proxy = true`
+    /// on it was dropped without a word, while the documentation said that the
+    /// file is refused: it is now warned about, and the file still loads.
+    ///
+    /// To SEE THIS RED: remove the `warn!` about `expect_proxy` from
+    /// `ListenerBuilder::to_udp`.
+    #[test]
+    fn expect_proxy_on_a_udp_listener_is_warned_about() {
+        let warnings_about = |expect_proxy: Option<bool>| {
+            let logs = crate::state::tests::capture_test_logs(move || {
+                let mut listener = ListenerBuilder::new_udp(
+                    "127.0.0.1:5353".parse::<SocketAddr>().unwrap().into(),
+                );
+                listener.expect_proxy = expect_proxy;
+                listener.to_udp(None).expect("the listener is built");
+                info!("the end of the capture");
+            });
+            logs.lines()
+                .filter(|line| line.contains("WARN") && line.contains("expect_proxy"))
+                .map(|line| line.contains("127.0.0.1:5353"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(warnings_about(Some(true)), [true], "the listener is named");
+        assert!(warnings_about(Some(false)).is_empty());
+        assert!(warnings_about(None).is_empty());
     }
 
     /// #347: builds the HTTP cluster `cluster` from a TOML backend list.
@@ -11395,6 +11775,38 @@ mod tests {
         );
     }
 
+    /// Each of the three files given to the builder is found in its own field
+    /// of the listener.
+    ///
+    /// TO SEE THIS RED: write to `certificate` in
+    /// `ListenerBuilder::with_certificate_chain`. The listener then has the
+    /// chain as its certificate, and no chain.
+    #[test]
+    fn a_listener_built_with_a_certificate_a_chain_and_a_key_holds_all_three() {
+        let pem =
+            |body: &str| format!("-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = |name: &str| dir.path().join(name).display().to_string();
+        std::fs::write(path("certificate.pem"), pem("bGVhZg==")).expect("write the certificate");
+        std::fs::write(
+            path("chain.pem"),
+            format!("{}\n{}\n", pem("b25l"), pem("dHdv")),
+        )
+        .expect("write the chain");
+        std::fs::write(path("key.pem"), "the key").expect("write the key");
+
+        let mut builder = ListenerBuilder::new_https(SocketAddress::new_v4(127, 0, 0, 1, 8443));
+        builder
+            .with_certificate(path("certificate.pem"))
+            .with_certificate_chain(path("chain.pem"))
+            .with_key(path("key.pem"));
+        let listener = builder.to_tls(None).expect("to_tls should succeed");
+
+        assert_eq!(listener.certificate, Some(pem("bGVhZg==")));
+        assert_eq!(listener.certificate_chain, [pem("b25l"), pem("dHdv")]);
+        assert_eq!(listener.key.as_deref(), Some("the key"));
+    }
+
     #[test]
     fn alpn_protocols_default() {
         let mut builder = ListenerBuilder::new_https(SocketAddress::new_v4(127, 0, 0, 1, 8443));
@@ -12965,6 +13377,42 @@ mod tests {
         assert_eq!(add_cluster_attempts(&set), Some(7));
     }
 
+    /// A worker learns both keys at launch: `access_logs_colored` as it is, since
+    /// an absent key falls back to `log_colored`, and `disable_cluster_metrics`.
+    #[test]
+    fn a_worker_receives_the_colour_of_access_logs_and_the_cluster_metrics_switch() {
+        let launch = |keys: &str| {
+            let file_config = toml::from_str(&format!(
+                "command_buffer_size = 16384\nworker_count = 2\n{keys}"
+            ))
+            .expect("Could not parse TOML config");
+            let config = ConfigBuilder::new(file_config, "/tmp/test_config.toml")
+                .into_config()
+                .expect("a valid configuration");
+            ServerConfig::from(&config)
+        };
+        for (keys, access_logs_colored) in [
+            ("log_colored = true", None),
+            (
+                "log_colored = true\naccess_logs_colored = false",
+                Some(false),
+            ),
+            (
+                "log_colored = false\naccess_logs_colored = true",
+                Some(true),
+            ),
+        ] {
+            assert_eq!(launch(keys).access_logs_colored, access_logs_colored);
+        }
+        for (keys, disabled) in [
+            ("", false),
+            ("disable_cluster_metrics = false", false),
+            ("disable_cluster_metrics = true", true),
+        ] {
+            assert_eq!(launch(keys).disable_cluster_metrics, Some(disabled));
+        }
+    }
+
     /// `fail_open` is unset by default and read from the cluster table of an
     /// HTTP, a TCP and a UDP cluster; on a UDP cluster the legacy
     /// `udp.health.fail_open` decides only while the cluster key is unset
@@ -13655,6 +14103,38 @@ mod tests {
         );
     }
 
+    /// `sozu -c config.toml`, run from the directory of the file, with
+    /// `command_socket = "sozu.sock"`: no path names a directory.
+    #[test]
+    fn a_socket_and_a_configuration_file_without_a_directory_are_in_the_current_one() {
+        let here = std::env::current_dir()
+            .and_then(|path| path.canonicalize())
+            .expect("the current directory");
+        let resolve = |config_path: &str, command_socket: &str| {
+            Config {
+                config_path: config_path.to_owned(),
+                command_socket: command_socket.to_owned(),
+                ..Config::default()
+            }
+            .command_socket_path()
+            .expect("a command socket path")
+        };
+
+        let expected = here.join("sozu.sock").display().to_string();
+        for (config_path, command_socket) in [
+            ("config.toml", "sozu.sock"),
+            ("config.toml", "./sozu.sock"),
+            ("./config.toml", "sozu.sock"),
+        ] {
+            assert_eq!(
+                resolve(config_path, command_socket),
+                expected,
+                "{config_path} and {command_socket}"
+            );
+        }
+        assert_eq!(resolve("config.toml", "/run/sozu.sock"), "/run/sozu.sock");
+    }
+
     /// The events socket resolves relative to the configuration file's
     /// directory, exactly as the command socket does.
     #[test]
@@ -13721,5 +14201,292 @@ mod tests {
             DEFAULT_EVENTS_SOCKET_MAX_READERS
         );
         assert!(config.events_socket_allowed_uids.is_none());
+    }
+
+    /// Every warning of a load comes back to the caller, once and in the order
+    /// of the load: of the listeners, of the frontends, and of the file as a
+    /// whole. A load that ends with an error gives those it had. A load that
+    /// did not ask for them keeps none.
+    ///
+    /// TO SEE THIS RED: remove the `warn!` that `config.rs` defines after its
+    /// `use`. Measured: `left: []`.
+    #[test]
+    fn a_load_returns_its_warnings() {
+        const LISTENER: &str = r#"
+evict_on_queue_full = true
+max_connections = 50
+
+[[listeners]]
+protocol = "https"
+address = "127.0.0.1:8443"
+client_auth = "none"
+client_ca_certificates = ["/nowhere/ca.pem"]
+hsts = { enabled = true, max_age = 60 }
+"#;
+        const WRONG_CLUSTER: &str = r#"
+[clusters.app]
+protocol = "tcp"
+frontends = [{ address = "127.0.0.1:8443" }]
+backends = []
+"#;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let load = |toml_content: &str| {
+            let path = dir.path().join("config.toml");
+            std::fs::write(&path, toml_content).expect("write config");
+            Config::load_from_path_with_warnings(path.to_str().expect("utf-8 path"))
+        };
+        let starts = |warnings: &[String]| -> Vec<String> {
+            warnings
+                .iter()
+                .map(|warning| warning.chars().take(38).collect())
+                .collect()
+        };
+        let client_auth = "HTTPS listener 127.0.0.1:8443: client_";
+        let hsts = "HSTS max_age = 60s on listener is belo";
+        let eviction = "evict_on_queue_full enabled with a cap";
+
+        let (loaded, warnings) = load(LISTENER);
+        loaded.expect("a file with warnings loads");
+        assert_eq!(starts(&warnings), [client_auth, hsts, eviction]);
+
+        // the second load starts from nothing
+        let (loaded, warnings) = load(&format!("{LISTENER}{WRONG_CLUSTER}"));
+        loaded.expect_err("a TCP frontend on an HTTPS listener is refused");
+        assert_eq!(starts(&warnings), [client_auth, hsts]);
+
+        assert!(
+            KEPT_WARNINGS.with_borrow(Option::is_none),
+            "a warning written after the load goes to the logger"
+        );
+    }
+
+    /// A `saved_state` that no test of another process creates.
+    fn state_file_name(test: &str) -> String {
+        format!("{test}-{}.json", std::process::id())
+    }
+
+    /// A configuration file in `directory` with this `saved_state`.
+    fn file_with_saved_state(directory: &Path, saved_state: &str) -> String {
+        let path = directory.join("config.toml");
+        std::fs::write(&path, format!("saved_state = {saved_state:?}\n")).expect("write config");
+        path.to_str().expect("utf-8 path").to_owned()
+    }
+
+    /// A relative `saved_state` starts from the directory of the
+    /// configuration file, whatever the working directory: the proxy creates
+    /// the file there, for its owner alone. An absolute one is kept.
+    ///
+    /// TO SEE THIS RED: create the path as the file writes it, as releases up
+    /// to 2.3.8. Measured: the load fails with `could not get saved state path
+    /// from config file input`, and the empty file is in the working directory.
+    #[test]
+    fn a_saved_state_starts_from_the_directory_of_the_configuration() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let elsewhere = tempfile::tempdir().expect("tempdir");
+        let name = state_file_name("beside-the-configuration");
+        let absolute = elsewhere.path().join(&name).display().to_string();
+
+        for (saved_state, expected) in [
+            (format!("./{name}"), dir.path().join(format!("./{name}"))),
+            (absolute.to_owned(), PathBuf::from(&absolute)),
+        ] {
+            let config = file_with_saved_state(dir.path(), &saved_state);
+            let config = Config::load_from_path(&config).expect("the configuration loads");
+            assert_eq!(config.saved_state.as_deref(), expected.to_str());
+            let created = metadata(&expected).expect("the state file is created");
+            assert_eq!(created.permissions().mode() & 0o777, 0o600);
+            assert_eq!(created.len(), 0);
+        }
+        assert!(
+            !Path::new(&name).exists(),
+            "the working directory holds no state file"
+        );
+    }
+
+    /// Only the proxy creates its state file. A control command and the check
+    /// give the same path and leave the directory as it was, a dangling link
+    /// at the path included.
+    ///
+    /// TO SEE THIS RED: create the file in every load, as releases up to 2.3.8.
+    #[test]
+    fn only_the_proxy_creates_its_state_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let name = state_file_name("not-created");
+        let config = file_with_saved_state(dir.path(), &name);
+        let state_file = dir.path().join(&name);
+
+        let control = Config::load_from_path_for_control(&config).expect("the control load");
+        assert_eq!(control.saved_state.as_deref(), state_file.to_str());
+        assert!(
+            !state_file.exists(),
+            "a control command creates no state file"
+        );
+        let (checked, warnings) = Config::check_from_path(&config);
+        assert_eq!(checked.expect("the check").saved_state, control.saved_state);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!state_file.exists(), "the check creates no state file");
+
+        let target = dir.path().join("target-of-the-link");
+        std::os::unix::fs::symlink(&target, &state_file).expect("plant the link");
+        Config::load_from_path_for_control(&config).expect("the control load");
+        Config::check_from_path(&config).0.expect("the check");
+        assert!(!target.exists(), "neither follows a link to create a file");
+    }
+
+    /// The check refuses the state file that no account can create, and says
+    /// which. A control command, which does not use it, does not mind. An
+    /// empty path names no file for any of them.
+    ///
+    /// TO SEE THIS RED: remove the call to `check_saved_state`, or create the
+    /// file in every load, as releases up to 2.3.8.
+    #[test]
+    fn a_check_refuses_a_state_file_nobody_can_create() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = file_with_saved_state(dir.path(), "missing/state.json");
+
+        let started = Config::load_from_path(&config).expect_err("the start fails");
+        let checked = Config::check_from_path(&config)
+            .0
+            .expect_err("the start fails, so does the check");
+        for error in [started, checked] {
+            let error = error.to_string();
+            assert!(
+                error.contains("missing/state.json") && error.contains("No such file"),
+                "the error names the file and the reason, got: {error}"
+            );
+        }
+        Config::load_from_path_for_control(&config).expect("a control command goes on");
+
+        let config = file_with_saved_state(dir.path(), "");
+        for refused in [
+            Config::load_from_path(&config),
+            Config::load_from_path_for_control(&config),
+            Config::check_from_path(&config).0,
+        ] {
+            assert!(matches!(refused, Err(ConfigError::SaveStatePath(_))));
+        }
+    }
+
+    /// The TLS settings that load and do nothing are said to, once each, with
+    /// the listener or the frontend that holds them. They change nothing to
+    /// the listener, and a file without them says nothing.
+    ///
+    /// TO SEE THIS RED: remove the `warn!` of `cipher_suites` and the two of
+    /// `tls_versions`. Measured: no warning, where three are expected.
+    #[test]
+    fn a_tls_setting_without_effect_is_told() {
+        let load = |suites: &str, versions: &str| {
+            let (config, warnings) = collect_warnings(|| {
+                build_toml(&format!(
+                    r#"
+[[listeners]]
+protocol = "https"
+address = "127.0.0.1:8443"
+{suites}
+
+[clusters.app]
+protocol = "http"
+backends = []
+[[clusters.app.frontends]]
+address = "127.0.0.1:8443"
+hostname = "app.test"
+certificate = "../lib/assets/certificate.pem"
+key = "../lib/assets/key.pem"
+{versions}
+
+[clusters.relay]
+protocol = "tcp"
+backends = []
+[[clusters.relay.frontends]]
+address = "127.0.0.1:9443"
+{versions}
+"#
+                ))
+            });
+            (config.expect("the file loads"), warnings)
+        };
+
+        let (plain, warnings) = load("", "");
+        assert_eq!(warnings, Vec::<String>::new());
+
+        let (config, mut warnings) = load(
+            r#"cipher_suites = ["TLS13_AES_256_GCM_SHA384"]"#,
+            r#"tls_versions = ["TLS_V13"]"#,
+        );
+        // the clusters come in the order of a `HashMap`
+        warnings.sort();
+        let expected = [
+            "HTTPS listener 127.0.0.1:8443: cipher_suites has no effect",
+            "TCP frontend 127.0.0.1:9443: tls_versions has no effect",
+            "frontend app/app.test on 127.0.0.1:8443: tls_versions has no effect",
+        ];
+        assert_eq!(warnings.len(), expected.len(), "{warnings:?}");
+        for (warning, expected) in warnings.iter().zip(expected) {
+            assert!(warning.starts_with(expected), "{warning}");
+        }
+
+        let [listener] = config.https_listeners.as_slice() else {
+            panic!("one HTTPS listener: {:?}", config.https_listeners);
+        };
+        assert_eq!(listener.cipher_list, plain.https_listeners[0].cipher_list);
+        assert_eq!(listener.cipher_list, DEFAULT_CIPHER_LIST);
+        assert_eq!(listener.versions, plain.https_listeners[0].versions);
+    }
+
+    /// An empty `tls_versions` means the default versions, like an absent one:
+    /// `sozu listener https add` without `--tls-versions` builds its listener
+    /// with an empty list, which the workers refused.
+    ///
+    /// TO SEE THIS RED: take the list as it is when it is empty. Measured:
+    /// `left: []`.
+    #[test]
+    fn an_empty_list_of_tls_versions_means_the_default_ones() {
+        let versions = |tls_versions: Option<Vec<TlsVersion>>| {
+            let mut listener =
+                ListenerBuilder::new_https(SocketAddress::new_v4(127, 0, 0, 1, 8443));
+            listener.tls_versions = tls_versions;
+            listener.to_tls(None).expect("the listener builds").versions
+        };
+        let both = [TlsVersion::TlsV12 as i32, TlsVersion::TlsV13 as i32];
+        assert_eq!(versions(Some(Vec::new())), both);
+        assert_eq!(versions(None), both);
+        assert_eq!(
+            versions(Some(vec![TlsVersion::TlsV13])),
+            [TlsVersion::TlsV13 as i32]
+        );
+    }
+
+    /// `alpn_protocols = ["h2"]` alone does not require HTTP/2, and the load
+    /// says so. With `disable_http11` it does, and there is nothing to say.
+    ///
+    /// TO SEE THIS RED: give the warning whatever `disable_http11` is.
+    /// Measured: `the listener requires HTTP/2`.
+    #[test]
+    fn an_alpn_of_h2_alone_is_told_unless_http11_is_disabled() {
+        let warnings = |alpn_protocols: &str| {
+            let (config, warnings) = collect_warnings(|| {
+                build_toml(&format!(
+                    "[[listeners]]\nprotocol = \"https\"\naddress = \"127.0.0.1:8443\"\n{alpn_protocols}"
+                ))
+            });
+            config.expect("the file loads");
+            warnings
+        };
+        let told = warnings("alpn_protocols = [\"h2\"]");
+        assert_eq!(told.len(), 1, "{told:?}");
+        for part in [
+            "127.0.0.1:8443",
+            "is still served HTTP/1.1",
+            "disable_http11 = true",
+        ] {
+            assert!(told[0].contains(part), "{part:?} is missing: {told:?}");
+        }
+        assert!(
+            warnings("alpn_protocols = [\"h2\"]\ndisable_http11 = true").is_empty(),
+            "the listener requires HTTP/2"
+        );
+        assert!(warnings("").is_empty());
     }
 }

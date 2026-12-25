@@ -21,6 +21,8 @@ axum = { workspace = true, features = ["http2", "tokio"] }
 config = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 hostname = { workspace = true }
+# The logger of the process that runs the library, Sōzu's in `crates/bin/`.
+log = { workspace = true }
 # `magnetar`, not `pulsar`: see CHANGELOG. `crypto-aws-lc-rs` because Cargo
 # unifies features per crate and magnetar's provider features turn into
 # features on `rustls` itself: declaring `crypto-ring` here put

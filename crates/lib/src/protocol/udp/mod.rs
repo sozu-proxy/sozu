@@ -140,11 +140,12 @@ pub enum ManagerInput<'a> {
     ClientDatagram {
         /// Real (pre-NAT) client source address.
         src: SocketAddr,
-        /// The local address the datagram arrived on: the address the client
-        /// contacted, which the PPv2 header names as its destination. The shell
-        /// passes the listener socket's bound address; on a wildcard bind
-        /// (`0.0.0.0` / `::`) that address carries an unspecified IP, because the
-        /// datagram's real destination is not read from the packet.
+        /// The address the client contacted, which the PPv2 header names as its
+        /// destination. The shell passes the listener's `public_address` when it
+        /// has one of the client's family, otherwise the address its socket is
+        /// bound to; on a wildcard bind (`0.0.0.0` / `::`) the latter carries an
+        /// unspecified IP, because the datagram's real destination is not read
+        /// from the packet.
         dst: SocketAddr,
         /// Borrowed datagram bytes.
         payload: &'a [u8],
@@ -206,9 +207,8 @@ pub enum Output {
     ArmTimer(std::time::Instant),
     /// A metric event for the shell to translate into `udp.*` counters/gauges.
     Metric(MetricEvent),
-    /// Tear down a flow (idle / responses-reached / requests-reached / drain).
-    /// The shell closes the upstream socket, frees the slab slot, and
-    /// decrements `udp.active_flows`.
+    /// Tear down a flow. The shell closes the upstream socket and frees the
+    /// slab slot; `UdpManager::last_close_reason` tells it why ([`CloseReason`]).
     CloseFlow(FlowId),
     /// A datagram was dropped before allocating any flow/buffer/socket
     /// ("silence is a virtue"). Carries the reason for whoever observes the

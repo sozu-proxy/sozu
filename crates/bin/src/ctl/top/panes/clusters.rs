@@ -2,8 +2,8 @@
 //! Default sort: 5xx error rate descending, then RPS — operators want the
 //! unhealthy clusters at the top so the eye lands on them first.
 //!
-//! Pulse-tint on cluster disappearance and new-unhealthy-backend transitions
-//! is driven by [`crate::ctl::top::app::PulseTracker`].
+//! A cluster that appears is tinted, and one that disappears keeps its row,
+//! marked `gone`, for as long: see [`crate::ctl::top::app::PulseTracker`].
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};
@@ -16,19 +16,16 @@ use super::sort_header;
 
 pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
     let rows = app.cluster_rows();
+    let count = rows.iter().filter(|row| !row.gone).count();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .title(format!(
             " CLUSTERS · sort: {} {} · {} cluster{} ",
             app.cluster_sort.label(),
-            if app.cluster_sort_reverse {
-                "asc"
-            } else {
-                "desc"
-            },
-            rows.len(),
-            if rows.len() == 1 { "" } else { "s" },
+            app.cluster_sort_direction().label(),
+            count,
+            if count == 1 { "" } else { "s" },
         ))
         .style(Style::default().fg(skin.muted));
 
@@ -46,23 +43,23 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
         return;
     }
 
-    let reverse = app.cluster_sort_reverse;
+    let direction = app.cluster_sort_direction();
     let active = |key: ClusterSortKey| app.cluster_sort == key;
     let header = Row::new(vec![
         sort_header(
             "cluster_id",
             active(ClusterSortKey::ClusterId),
-            reverse,
+            direction,
             skin,
         ),
-        sort_header("rps", active(ClusterSortKey::Rps), reverse, skin),
-        sort_header("err %", active(ClusterSortKey::ErrorRate), reverse, skin),
-        sort_header("p50", active(ClusterSortKey::LatencyP99), reverse, skin),
-        sort_header("p99", active(ClusterSortKey::LatencyP99), reverse, skin),
+        sort_header("rps", active(ClusterSortKey::Rps), direction, skin),
+        sort_header("err %", active(ClusterSortKey::ErrorRate), direction, skin),
+        sort_header("p50", active(ClusterSortKey::LatencyP99), direction, skin),
+        sort_header("p99", active(ClusterSortKey::LatencyP99), direction, skin),
         sort_header(
             "backends",
             active(ClusterSortKey::BackendsAvailable),
-            reverse,
+            direction,
             skin,
         ),
     ])
@@ -80,19 +77,31 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
                 || (row.backends_total > 0 && row.backends_available == 0);
             // Pulse takes precedence over the steady "critical" tint so a
             // transition catches the eye even on a row that's already red.
-            let row_style = match app.pulse.cluster_pulse(&row.cluster_id) {
+            let pulse = app.pulse.cluster_pulse(&row.cluster_id);
+            let row_style = match pulse {
                 Some(PulseKind::Disappeared) | Some(PulseKind::WentDown) => skin.pulse_hot(),
                 Some(PulseKind::Appeared) => skin.pulse_cool(),
                 None if row_critical => skin.row_critical(),
                 None => Style::default().fg(skin.secondary),
             };
+            // A name keeps its colour from tick to tick, unless the row has a
+            // tint of its own to show.
+            let name_style = if pulse.is_none() && !row_critical {
+                Style::default().fg(skin.category(&row.cluster_id))
+            } else {
+                Style::default()
+            };
             Row::new(vec![
-                Cell::from(row.cluster_id.clone()),
+                Cell::from(row.cluster_id.clone()).style(name_style),
                 Cell::from(format!("{} req/s", format_rate_count(row.rps))),
                 Cell::from(format!("{:.2}", row.error_rate_pct)),
                 Cell::from(format!("{}", row.p50_ms)),
                 Cell::from(format!("{}", row.p99_ms)),
-                Cell::from(format!("{}/{}", row.backends_available, row.backends_total)),
+                Cell::from(if row.gone {
+                    "gone".to_owned()
+                } else {
+                    format!("{}/{}", row.backends_available, row.backends_total)
+                }),
             ])
             .style(row_style)
         })

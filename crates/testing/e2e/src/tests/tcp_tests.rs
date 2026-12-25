@@ -22,7 +22,8 @@ use sozu_command_lib::{
     config::ListenerBuilder,
     proto::command::{
         ActivateListener, ListenerType, ProxyProtocolConfig, QueryMetricsOptions, ResponseStatus,
-        filtered_metrics, request::RequestType, response_content::ContentType,
+        UpdateTcpListenerConfig, filtered_metrics, request::RequestType,
+        response_content::ContentType,
     },
 };
 
@@ -1918,6 +1919,200 @@ fn test_tcp_expect_proxy_zero_bytes_keeps_the_worker_alive() {
             3,
             "TCP expect-header: a client that sends zero bytes does not kill the worker",
             try_tcp_expect_proxy_zero_bytes_keeps_the_worker_alive,
+        ),
+        State::Success,
+    );
+}
+
+// =========================================================================
+// `public_address` of a TCP listener in front of a `send_proxy` cluster
+// =========================================================================
+
+/// Open one session through `front_address` and return the address of its
+/// client with the first `expected_len` bytes the backend read.
+fn session_through_send_header(
+    listener: &std::net::TcpListener,
+    front_address: SocketAddr,
+    payload: &[u8],
+    expected_len: usize,
+) -> (SocketAddr, Vec<u8>) {
+    let mut client = raw_connect(front_address);
+    client.write_all(payload).expect("write the request");
+    let (mut stream, _) = listener.accept().expect("backend accept failed");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set backend read timeout");
+    let received =
+        super::h2_utils::read_at_least(&mut stream, expected_len, Duration::from_secs(2));
+    (client.local_addr().expect("client local address"), received)
+}
+
+/// The backend of a `send_proxy` cluster reads the `public_address` of the
+/// listener as the destination of the PROXY v2 header, once
+/// `UpdateTcpListener` has set it, and the address the client connected to
+/// before that.
+fn try_tcp_public_address_is_announced_to_the_backend() -> State {
+    const PAYLOAD: &[u8] = b"behind-a-nat";
+    let (mut worker, front_address, back_address) = setup_tcp_proxy_mode_cluster_test(
+        "TCP-PUBLIC-ADDRESS",
+        Some(ProxyProtocolConfig::SendHeader),
+    );
+    let listener = bind_std_listener(back_address, "tcp public_address backend");
+    let public: SocketAddr = "203.0.113.10:853".parse().expect("a socket address");
+    let expected_len = pp_v2_proxy_ipv4(0, 0).len() + PAYLOAD.len();
+
+    let (client, before) =
+        session_through_send_header(&listener, front_address, PAYLOAD, expected_len);
+    let mut expected_before = pp_v2_proxy_ipv4(client.port(), front_address.port());
+    expected_before.extend_from_slice(PAYLOAD);
+
+    worker.send_proxy_request_type(RequestType::UpdateTcpListener(UpdateTcpListenerConfig {
+        address: front_address.into(),
+        public_address: Some(public.into()),
+        ..Default::default()
+    }));
+    worker.read_to_last();
+
+    let (client, after) =
+        session_through_send_header(&listener, front_address, PAYLOAD, expected_len);
+    let mut expected_after = pp_v2_proxy_ipv4(client.port(), public.port());
+    // The destination address follows the 16 bytes of the preamble and the 4
+    // bytes of the source address.
+    expected_after[20..24].copy_from_slice(&[203, 0, 113, 10]);
+    expected_after.extend_from_slice(PAYLOAD);
+
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+
+    println!("TCP public_address: before={before:?} after={after:?} stopped={stopped}");
+    if before == expected_before && after == expected_after && stopped {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_tcp_public_address_is_announced_to_the_backend() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "TCP send_proxy: the public_address of the listener is the destination the backend reads",
+            try_tcp_public_address_is_announced_to_the_backend,
+        ),
+        State::Success,
+    );
+}
+
+// =========================================================================
+// Idle timeout of a TCP session: the shorter of `front_timeout` and
+// `back_timeout`, restarted by a byte from either side
+// =========================================================================
+
+/// Set up a worker whose TCP listener has the given timeouts, and open one
+/// session through it. Returns the worker, the client and the backend's end of
+/// the session, once a byte went both ways.
+fn open_session_with_timeouts(
+    name: &str,
+    front_timeout: u32,
+    back_timeout: u32,
+) -> (Worker, TcpStream, TcpStream) {
+    let (mut worker, backends, front_address) = setup_tcp_test(name, 1);
+    worker.send_proxy_request_type(RequestType::UpdateTcpListener(UpdateTcpListenerConfig {
+        address: front_address.into(),
+        front_timeout: Some(front_timeout),
+        back_timeout: Some(back_timeout),
+        ..Default::default()
+    }));
+    worker.read_to_last();
+
+    let listener = bind_std_listener(backends[0], "tcp idle timeout backend");
+    let mut client = raw_connect(front_address);
+    client.write_all(b"?").expect("write the request");
+    let (mut backend, _) = listener.accept().expect("backend accept failed");
+    set_timeouts(&client);
+    set_timeouts(&backend);
+    let mut byte = [0u8; 1];
+    backend.read_exact(&mut byte).expect("read the request");
+    backend.write_all(b"!").expect("write the response");
+    client.read_exact(&mut byte).expect("read the response");
+    (worker, client, backend)
+}
+
+/// A session on which neither side sends ends at the shorter of the two
+/// timeouts, whichever it is: the other one is ten times the time a read waits
+/// here, so it cannot be what closed the session. The short one leaves the test
+/// two seconds for each step of the exchange that opens the session.
+fn try_tcp_idle_session_ends_at_the_shorter_timeout() -> State {
+    for (front_timeout, back_timeout) in [(50, 2), (2, 50)] {
+        let (mut worker, mut client, _backend) =
+            open_session_with_timeouts("TCP-IDLE-TIMEOUT", front_timeout, back_timeout);
+        let idle_since = Instant::now();
+        let closed = wait_for_proxy_close(&mut client);
+        let idle = idle_since.elapsed();
+        worker.soft_stop();
+        let stopped = worker.wait_for_server_stop();
+        println!(
+            "TCP idle: front={front_timeout} back={back_timeout} closed={closed} after {idle:?} stopped={stopped}"
+        );
+        if !closed || !stopped {
+            return State::Fail;
+        }
+    }
+    State::Success
+}
+
+#[test]
+fn test_tcp_idle_session_ends_at_the_shorter_timeout() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "TCP: an idle session ends at the shorter of front_timeout and back_timeout",
+            try_tcp_idle_session_ends_at_the_shorter_timeout,
+        ),
+        State::Success,
+    );
+}
+
+/// A session on which one side only sends stays open past both timeouts: each
+/// byte restarts the timer of the silent side too.
+fn try_tcp_session_stays_open_while_one_side_sends() -> State {
+    const TIMEOUT: u32 = 2;
+    for client_sends in [false, true] {
+        let (mut worker, mut client, mut backend) =
+            open_session_with_timeouts("TCP-ONE-WAY", TIMEOUT, TIMEOUT);
+        let (sender, receiver) = if client_sends {
+            (&mut client, &mut backend)
+        } else {
+            (&mut backend, &mut client)
+        };
+        let started = Instant::now();
+        let mut open = true;
+        while open && started.elapsed() < Duration::from_secs(2 * u64::from(TIMEOUT) + 1) {
+            let mut byte = [0u8; 1];
+            open = sender.write_all(b".").is_ok() && receiver.read_exact(&mut byte).is_ok();
+            thread::sleep(Duration::from_millis(200));
+        }
+        let lasted = started.elapsed();
+        worker.soft_stop();
+        let stopped = worker.wait_for_server_stop();
+        println!(
+            "TCP one-way: client_sends={client_sends} open={open} after {lasted:?} stopped={stopped}"
+        );
+        if !open || !stopped {
+            return State::Fail;
+        }
+    }
+    State::Success
+}
+
+#[test]
+fn test_tcp_session_stays_open_while_one_side_sends() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "TCP: a session on which one side sends stays open past both timeouts",
+            try_tcp_session_stays_open_while_one_side_sends,
         ),
         State::Success,
     );

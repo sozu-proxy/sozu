@@ -10,9 +10,9 @@ It is useful to gather information on the configuration state in a production sy
 Here are some commands you can use to take a snapshot of the current state:
 
 ```bash
-sozu -c /etc/config.toml status"
-sozu -c /etc/config.toml metrics get"
-sozu -c /etc/config.toml clusters list"
+sozu -c /etc/config.toml status
+sozu -c /etc/config.toml metrics get
+sozu -c /etc/config.toml cluster list
 sozu -c /etc/config.toml state save -f "sozu-state-$(date -Iseconds).txt"
 ```
 
@@ -122,7 +122,7 @@ From left to right:
 
 #### HTTP status metrics
 
-The following metrics track requests that are correctly sent to the backend servers:
+The following metrics count the responses by status, those that Sōzu answers itself included:
 
 * `sozu.http.status.1xx`: counts requests with 100 to 199 status
 * `sozu.http.status.2xx`: counts requests with 200 to 299 status
@@ -171,13 +171,18 @@ Sozu has a way of answering to invalid traffic with minimal resource usage, send
 It does that for invalid traffic (not standard compliant) and routing issues (unknown host and/or path,
 unresponsive backend server).
 
-The `sozu.http.errors` counter is the sum of failed requests. It contains the following:
+These counters tell why a request failed:
 
 * `sozu.http.frontend_parse_errors`: sozu received some invalid traffic
 * `sozu.http.400.errors`: cannot parse hostname
 * `sozu.http.404.errors`: unknown hostname and/or path
-* `sozu.http.413.errors`: request too large
+* `sozu.http.413.errors`: the head of the request does not fit in `buffer_size`
 * `sozu.http.503.errors`: could not connect to backend server, or no backend server available for the corresponding cluster
+
+`sozu.http.errors` is not their sum. It counts the requests that got no complete answer, for instance because
+an HTTP/2 stream was reset by the client or by sozu. A request that sozu answers itself is counted under the status
+of the answer only, and a backend's own error response is not counted as an error at all: follow `sozu.http.status.5xx`
+for these.
 
 Going further, backend connections issues are tracked by the following metrics:
 
@@ -280,13 +285,13 @@ Normal traffic (`sozu.http.requests`) drops while 404 (`sozu.http.404.errors`) a
 Check the configuration state with;
 
 ```bash
-sozu -c /etc/config.toml clusters list
+sozu -c /etc/config.toml cluster list
 ```
 
 And, for the complete configuration for a specific cluster id:
 
 ```bash
-sozu -c /etc/config.toml clusters list -i cluster_id
+sozu -c /etc/config.toml cluster list --id <cluster_id>
 ```
 
 ### Backend server unavailable

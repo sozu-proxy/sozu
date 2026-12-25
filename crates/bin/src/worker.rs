@@ -1,5 +1,3 @@
-#[cfg(target_os = "freebsd")]
-use std::{ffi::c_void, iter::repeat, mem::size_of};
 use std::{
     fs::File,
     io::{Error as IoError, Seek},
@@ -22,7 +20,9 @@ use sozu_command_lib::{
     channel::{Channel, ChannelError},
     config::{Config, MetricDetailLevel},
     logging::{AccessLogFormat, LOGGER, LogError, setup_logging},
-    proto::command::{MetricDetail, ServerConfig, WorkerRequest, WorkerResponse},
+    proto::command::{
+        MetricDetail, MetricsConfiguration, ServerConfig, WorkerRequest, WorkerResponse,
+    },
     ready::Ready,
     request::{RequestError, read_initial_state_from_file},
     scm_socket::{Listeners, ScmSocket, ScmSocketError},
@@ -203,7 +203,7 @@ pub(crate) fn begin_worker_process(
         worker_config.log_colored,
         worker_config.access_logs_target.as_deref(),
         Some(access_log_format),
-        Some(worker_config.log_colored),
+        worker_config.access_logs_colored,
         &worker_config.log_level,
         &worker_id,
     )
@@ -255,6 +255,16 @@ pub(crate) fn begin_worker_process(
             detail,
         )
         .map_err(WorkerError::SetupMetrics)?;
+    }
+    // Every worker reads the key here, the replacement of a dead one included.
+    // The order that carries it (`Config::generate_config_messages`) goes only to
+    // the workers that run when the main process loads its configuration file.
+    if worker_config.disable_cluster_metrics == Some(true) {
+        metrics::METRICS.with(|metrics| {
+            metrics
+                .borrow_mut()
+                .configure(&MetricsConfiguration::Disabled)
+        });
     }
 
     let worker_to_main_scm_socket =

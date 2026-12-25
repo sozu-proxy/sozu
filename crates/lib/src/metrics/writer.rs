@@ -40,7 +40,7 @@ const PACKET_SIZE: usize = 502;
 ///
 /// The lines wait in `buf`, cut into packets that end on a line boundary, and one
 /// `sendmmsg(2)` sends every packet that is closed. The packet that is still open stays in
-/// `buf` until a later line closes it.
+/// `buf` until a later line closes it, or `MetricsWriter::flush_lines` does.
 ///
 /// `packet_indexes`, `last_packet_start` and `last_newline` are offsets into `buf`. Whatever
 /// removes bytes from the front of `buf` moves all three back by as much, and only
@@ -84,6 +84,20 @@ impl MetricsWriter {
 
     pub fn get_mut(&mut self) -> &mut MetricSocket {
         self.inner.as_mut().unwrap()
+    }
+
+    /// Close the open packet at its last line, and send every packet. `Write::flush` leaves
+    /// the open one in `buf`, for the lines to come.
+    pub fn flush_lines(&mut self) -> io::Result<()> {
+        if self.last_newline > self.last_packet_start {
+            self.packet_indexes.push(self.last_newline);
+            self.last_packet_start = self.last_newline;
+        }
+
+        #[cfg(debug_assertions)]
+        self.check_invariants();
+
+        self.flush()
     }
 
     /// Send every closed packet on the socket.
@@ -710,6 +724,77 @@ mod tests {
                 capacity,
                 "round {round}: the buffer must not grow"
             );
+        }
+    }
+
+    /// `flush_lines` sends the line just written, which `flush` keeps for the packet to
+    /// fill up, and sends no line twice.
+    ///
+    /// TO SEE THIS RED: in `MetricsWriter::flush_lines`, call `flush` and nothing else. The
+    /// first datagram never comes.
+    #[test]
+    fn flush_lines_sends_the_open_packet() {
+        let collector = collector();
+        let mut writer = unconnected_writer();
+        connect(&writer, &collector);
+        let mut taken = Vec::new();
+
+        for value in 0..3 {
+            taken.extend(write_line(&mut writer, "one.line", value).expect("room"));
+            let before = writer.buf.clone();
+            writer.flush().expect("no packet is closed");
+            assert_eq!(writer.buf, before, "`flush` keeps the open packet");
+
+            writer.flush_lines().expect("the collector takes it");
+            assert_eq!(
+                writer.buf, b"\n",
+                "only the newline that opens a packet is left"
+            );
+            writer.flush_lines().expect("nothing to send");
+        }
+
+        let received = datagrams(&collector, 3);
+        assert_whole_lines(&received, &writer.buf, &taken);
+        collector.set_nonblocking(true).unwrap();
+        let more = collector.recv(&mut [0; 16]).map_err(|e| e.kind());
+        assert_eq!(more, Err(ErrorKind::WouldBlock), "a datagram too many");
+    }
+
+    /// Both flushes, at random between lines of every length: what the collector receives
+    /// is what was written, cut on lines.
+    ///
+    /// TO SEE THIS RED: in `MetricsWriter::flush_lines`, leave `last_packet_start` where it
+    /// is. The case then stops on `the open packet must start where the last closed one
+    /// ends`.
+    #[test]
+    fn the_two_flushes_never_change_what_leaves() {
+        for seed in 1..=50u64 {
+            let collector = collector();
+            let mut writer = unconnected_writer();
+            connect(&writer, &collector);
+            let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut taken = Vec::new();
+            let mut received = Vec::new();
+
+            for value in 0..200 {
+                let key = "k".repeat(1 + random.below(PACKET_SIZE + 100));
+                taken.extend(write_line(&mut writer, &key, value).expect("room"));
+                let closed = writer.packet_indexes.len();
+                match random.below(4) {
+                    0 => {
+                        writer.flush().expect("the collector takes everything");
+                        received.extend(datagrams(&collector, closed));
+                    }
+                    1 => {
+                        writer
+                            .flush_lines()
+                            .expect("the collector takes everything");
+                        received.extend(datagrams(&collector, closed + 1));
+                    }
+                    _ => {}
+                }
+            }
+            assert_whole_lines(&received, &writer.buf, &taken);
         }
     }
 

@@ -3,8 +3,8 @@
 //! The TUI surfaces metrics already collected by Sōzu (`QueryMetrics` over
 //! the existing unix command socket) plus an `Event` stream subscription,
 //! in a btop/htop-style layout — sparklines, sortable tables, function-key
-//! bar, vim navigation, k9s-style colon palette, three glyph modes
-//! (Braille / Block / TTY-ASCII).
+//! bar, k9s-style colon palette, three glyph modes (Braille / Block /
+//! TTY-ASCII).
 //!
 //! # Architecture
 //!
@@ -105,6 +105,12 @@ impl CommandManager {
             std::sync::Arc::clone(&shutdown),
             std::sync::Arc::clone(&lease_status_slot),
         )?;
+        // The slot holds one message and nothing drains it before the render
+        // loop: set aside what the events transport said, or the lease below
+        // may overwrite it.
+        let mut startup_notes: Vec<String> = cardinality::take_status(&lease_status_slot)
+            .into_iter()
+            .collect();
         let (listeners_rx, listeners) = spawn_listeners(
             self.config.clone(),
             std::sync::Arc::clone(&lease_status_slot),
@@ -121,37 +127,40 @@ impl CommandManager {
         // the TUI running — operators on degraded fleets still get the
         // cluster-level data the worker is already emitting.
         //
-        // The failure path stashes a diagnostic into a string that the
-        // renderer surfaces via `App.status`, rather than writing to
-        // `stderr` directly: an `eprintln!` from this site would land
+        // The failure path stashes a diagnostic that the renderer shows in
+        // the status bar, rather than writing to `stderr` directly: an
+        // `eprintln!` from this site would land
         // *between* the spawn calls above and `enable_raw_mode` inside the
         // renderer, leaving a one-line warning the operator never sees
         // (alt-screen wipes it on entry) and that pollutes the shell
         // scrollback on exit.
         let detail = args.detail.unwrap_or(TopDetail::Backend);
-        let (lease, lease_status) = match DetailGuard::apply(
+        let lease = match DetailGuard::apply(
             &self.config,
             detail,
             args.lease_ttl_seconds,
             "sozu top",
             std::sync::Arc::clone(&lease_status_slot),
         ) {
-            Ok(g) => (Some(g), None),
-            Err(e) => (
-                None,
-                Some(format!(
-                    "could not elevate metric detail (continuing without lease): {e}"
-                )),
-            ),
+            Ok(guard) => Some(guard),
+            Err(error) => {
+                startup_notes.push(format!(
+                    "no metric detail lease: {}",
+                    cardinality::why(&error)
+                ));
+                None
+            }
         };
 
         let render_cfg = RenderConfig {
             mouse: !args.no_mouse,
             tick_once: args.tick_once,
             snapshot_frames: args.snapshot,
+            first_snapshot_timeout: transport::POLL_READ_TIMEOUT
+                + std::time::Duration::from_millis(args.refresh_ms),
             skin: args.skin.clone(),
             glyphs: args.glyphs,
-            initial_status: lease_status,
+            startup_notes,
             lease_status: lease_status_slot,
         };
         let result = render::run(render_cfg, snapshot_rx, events_rx, listeners_rx, certs_rx);

@@ -15,6 +15,46 @@ Sōzu configuration process involves 3 major sources of parameters:
 - The definition of the protocols like `https`, `http`, `tcp`.
 - The clusters sections under: `[clusters]`.
 
+A file can be valid and still hold something to look at, such as a key that
+has no effect or a limit that is easy to misread. Sōzu logs a warning for each
+when it starts, and when `sozu reload` makes it read a file. `sozu config
+check` writes the same warnings on its standard error, one per line after
+`warning: `, and still finds the file valid. The other `sozu` commands read the
+file to find the command socket and do not repeat them.
+
+### Reloading the file
+
+`sozu reload`, which `systemctl reload sozu` runs, makes the main process read
+again the file it was started with, and the files that it names: certificates
+and keys, client CAs and CRLs, answer pages. The host names of the backends are
+resolved again. `sozu reload --file <path>` reads that file instead.
+
+A file that does not load changes nothing: a syntax error, a CRL that cannot be
+read or a name that does not resolve fails the command with a non-zero exit
+status and the reason, and the proxy keeps the configuration it runs.
+`sozu config check` finds the same errors beforehand.
+
+The main process answers no other command while it reads the files and resolves
+the names. When that takes longer than `ctl_command_timeout` (1 second by
+default), `sozu reload` fails with a timeout although the reload goes on: raise
+that key, or give the command a longer `--timeout`, in milliseconds.
+
+A reload sends the listeners and the clusters of the file. It removes nothing
+that the file no longer holds, it does not apply again a frontend that is
+already there (see [When declaration order decides](#when-declaration-order-decides)),
+and it changes nothing in a running listener but its client authentication (see
+"Refreshing CRLs and CAs"). The global parameters keep the values they had at
+the start, except that `disable_cluster_metrics = true` in the file that is read
+also applies to the running workers.
+
+`sozu reload --file <path>` does not change which file a plain `sozu reload`
+reads. A plain `sozu reload` that follows it applies the file of the start
+again: the clusters of that file take back the settings they have there, and the
+clusters that only `<path>` holds stay. One case differs. If a health check in
+`<path>` has a header with a `value_file`, that file becomes the configuration
+in use once the workers have confirmed the headers: a plain `sozu reload` then
+reads `<path>`, and a worker started later takes its global parameters from it.
+
 ### Global parameters
 
 Parameters in the global section allow you to define the global settings shared
@@ -22,12 +62,12 @@ by the main process and workers (like the log level):
 
 | parameter                     | description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | possible values                           |
 | ----------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
-| `saved_state`                 | path from which sozu tries to load its state at startup                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |                                           |
-| `automatic_state_save`        | if `saved_state` is set, persists state to it whenever a command changes routing. Defaults to `false`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | `true`, `false`                           |
+| `saved_state`                 | path from which sozu tries to load its state at startup. A relative path starts from the directory of the configuration file. Sōzu creates the file, empty and readable by its owner only, if it is missing when it starts or when `sozu reload` reads the configuration file; the other `sozu` commands do not                                                                                                                                                                                                                                                                                                                                                                                                                            |                                           |
+| `automatic_state_save`        | if `true`, writes the state to the file of `saved_state` each time a client changes it, so that the next start has the change: see [Saving the state after each change](#saving-the-state-after-each-change). Refused at config-load without `saved_state`. Defaults to `false`                                                                                                                                                                                                                                                                                                                                                                                                                                                            | `true`, `false`                           |
 | `log_level`                   | possible values are                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | `debug`, `trace`, `error`, `warn`, `info` |
-| `log_target`                  | possible values are                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | `stdout, tcp or udp address`              |
-| `log_colored`                 | emit ANSI colour codes on the main log stream. Only honoured when `log_target` is `stdout` (tcp / udp / file sinks ignore this flag). Defaults to `false`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | `true`, `false`                           |
-| `access_logs_target`          | possible values are (if activated, sends access logs to a separate target)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | `stdout`, `tcp` or `udp address`          |
+| `log_target`                  | possible values are                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | `stdout`, `udp://<ip>:<port>`, `tcp://<host>:<port>`, `unix://<path>`, `file://<path>` |
+| `log_colored`                 | emit ANSI colour codes on the main log stream. Only honoured when `log_target` is `stdout` (tcp / udp / unix / file sinks ignore this flag). Defaults to `false`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | `true`, `false`                           |
+| `access_logs_target`          | possible values are (if activated, sends access logs to a separate target)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | `stdout`, `udp://<ip>:<port>`, `tcp://<host>:<port>`, `unix://<path>`, `file://<path>` |
 | `access_logs_format`          | wire format of access logs. Defaults to `ascii`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | `ascii`, `protobuf`                       |
 | `access_logs_colored`         | emit ANSI colour codes on access logs. Only honoured when the access-log target is `stdout`. If unset, inherits `log_colored`. Defaults to `false`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | `true`, `false`                           |
 | `command_socket`              | path to the unix socket command                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |                                           |
@@ -38,24 +78,24 @@ by the main process and workers (like the log level):
 | `events_socket_max_readers`   | readers admitted on the events socket at once; beyond it a connection is accepted and immediately closed, so the peer sees EOF rather than a silent backlog. In `1..=256`, default `8`. Each reader owns a channel whose buffer may grow to `max_command_buffer_size`, with its queue behind that, so the two add up per reader: Sōzu warns at startup when `events_socket_max_readers * (max_command_buffer_size + queue budget)` becomes large. | `4` |
 | `events_socket_allowed_uids`  | optional allowlist of POSIX UIDs permitted to connect to the events socket, checked at `accept(2)` via `SO_PEERCRED`. Omitted lets every peer the socket mode admits connect, which is the default. Unlike `command_allowed_uids` this is an *accept-time* gate, because a read-only socket has no request layer to gate instead. An empty list is refused, since it would mean nobody. A peer whose credentials cannot be read is refused while a list is set. Refusals increment `events_socket.refused`. | TOML array of integers, e.g. `[1000]` |
 | `events_socket_allowed_gids`  | the same gate on the peer's primary GID. Both lists, when set, must admit the peer. | TOML array of integers, e.g. `[1000]` |
-| `command_buffer_size`         | initial size, in bytes, of a command channel's two buffers, and the size a grown one shrinks back to. Must not exceed `max_command_buffer_size`; config load is rejected otherwise (`ConfigError::CommandBufferSizeExceedsMax`, sozu-proxy/sozu#1416). It sizes the supervisor↔worker channels and `sozu ctl`'s end of the command socket, but **not** the main process's end: `CommandHub::register_client` passes `CLIENT_CHANNEL_INITIAL_BUFFER_SIZE` (4096 bytes) instead, which no key configures — see `doc/configure_admin_ops.md` §5.2. Only `max_command_buffer_size` applies there, and below 4096 it clamps: `Channel::new` starts the channel at that ceiling, with a warning, never above. Defaults to `1000000`              |                                           |
+| `command_buffer_size`         | initial size, in bytes, of a command channel's two buffers, and the size a grown one shrinks back to. Must not exceed `max_command_buffer_size`; config load is rejected otherwise (`ConfigError::CommandBufferSizeExceedsMax`, sozu-proxy/sozu#1416). It sizes the supervisor↔worker channels and the end of the command socket that a `sozu` command holds, but **not** the main process's end: `CommandHub::register_client` passes `CLIENT_CHANNEL_INITIAL_BUFFER_SIZE` (4096 bytes) instead, which no key configures — see `doc/configure_admin_ops.md` §5.2. Only `max_command_buffer_size` applies there, and below 4096 it clamps: `Channel::new` starts the channel at that ceiling, with a warning, never above. Defaults to `1000000`              |                                           |
 | `max_command_buffer_size`     | ceiling every command channel buffer may grow to by doubling, **and** the bound a peer-declared message length is rejected against. Unlike the row above, it applies to all three channel kinds — the main process's command-socket client channels included. Defaults to `2000000`. Also the size of the buffer `sozu state load` and the boot-time `saved_state` load parse records with (never below 200 kB), so it bounds the largest saved record, an HTTPS listener with its client CA and CRL contents included.                                                                                                                                                                                                                                                                                                                                                                                                                                                        |                                           |
 | `worker_count`                | number of workers                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |                                           |
 | `worker_automatic_restart`    | if activated, workers that panicked or crashed are restarted (activated by default). When a worker cannot start, the next one waits for a second, then twice as long each time, up to 30 seconds                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |                                           |
 | `worker_timeout`              | maximum time (in seconds) the main process waits for a worker reply before marking it `NotAnswering`, and, once the main process is stopping, how long it keeps waiting for a command client to read the responses it was owed before closing that client (at least one second). Defaults to `10`                                                                                                                                                                                                                                                                                                                                                                                                                                          | seconds                                   |
-| `disable_cluster_metrics`     | if `true`, per-cluster metrics are not registered. Defaults to `false` (cluster metrics enabled)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | `true`, `false`                           |
+| `disable_cluster_metrics`     | if `true`, the workers keep no metric of a cluster nor of a backend in memory, and `sozu metrics get` shows none. Each worker applies the key when it starts, the replacement of a dead one included. What goes to statsd does not change: the `detail` key of [`[metrics]`](#metrics) decides it, and `process` drops the cluster and the backend. `sozu metrics enable` and `sozu metrics disable` change it for the workers that run, and a worker started later applies the key again. A `sozu reload` of a file where the key is `true` applies it to the workers that run. After a `sozu reload` of a file where the key is back to `false`, they keep these metrics again only once `sozu metrics enable` is sent. In both cases a worker started later can still apply the previous value: restart Sōzu to change the key for all of them. Defaults to `false` | `true`, `false`                           |
 | `handle_process_affinity`     | pin each worker to one of the CPUs the main process may run on, Linux only ([details](#cpu-affinity-of-the-workers)). Defaults to `false`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |                                           |
 | `max_connections`             | maximum number of simultaneous frontend connections per worker. `0` does not mean unlimited: the worker would close every connection, so it is refused at load in a file with an HTTP, HTTPS or TCP listener (UDP flows do not count, see `max_flows`). A connection counts from the moment it is accepted, whether or not its client has sent anything yet. It is one of three caps on the accept gate, with the slab and the buffer pool (`max_buffers`); the first one reached closes the gate, and at the defaults the pool is reached first. A connection whose client has sent nothing is evicted to make room for a new one once the worker is full, see `evict_on_queue_full` |                                           |
 | `max_buffers`                 | maximum number of buffers used for proxying. A session holds two of them before it can serve anything: a plain HTTP or TCP connection takes them when it is accepted, an HTTPS one (or an HTTP one that expects a PROXY header or sniffs an h2c preface) when that first stage ends. The pool therefore backs `max_buffers / 2` sessions, and a worker refuses new connections (it closes its accept gate and counts `listener.connection_capped`) once fewer than two buffers are free, whatever `max_connections` allows: at the defaults, 1000 buffers back 500 sessions against a `max_connections` of 10000. The lowest value is therefore `2`: `1` is refused at load in a file with an HTTP, HTTPS or TCP listener, and `0` in any file, since a worker cannot start without a buffer. An HTTP/2 connection, to a client or to a backend, holds one more buffer of its own, so `2` serves HTTP/1.1 and TCP only. The pool starts with `min_buffers` buffers and doubles each time it runs out, up to this value. When the system refuses it the memory first (`RLIMIT_DATA`, strict overcommit), the worker logs an error and does with the buffers it has. It is also the real bound on the stale-upstream replay captures: a capture lives only on a request stream and `Stream::new` performs exactly two `BufferSource::checkout` calls, each served by the worker's `Pool`, so at most `(max_buffers / 2) * buffer_size` bytes of captured request exist at once, on the global allocator, where no buffer accounting sees them. At the defaults (1000, 16393) that is ~8.2 MB carried; the obvious `max_connections * buffer_size` estimate gives ~160 MB, wrong by 20x. A worker-wide ceiling of 512 armed captures makes that heap a constant instead, ~16.8 MB allocated at worst, however high this value is raised. See "Capture budget" |                                           |
 | `min_buffers`                 | number of buffers preallocated for proxying, `0` for none. The pool then grows on demand, up to `max_buffers`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |                                           |
-| `buffer_size`                 | size, in bytes, of requests buffer used by the workers. Must be at least 16393 for HTTP/2 (16384 max frame size + 9 byte frame header). A buffer is cleared, every byte of it, each time it goes back to the pool, so that no session finds the bytes of the one before it; a buffer therefore keeps its whole size resident once it has served a session, and a worker's pool keeps as many buffers resident as it once had in use at the same time, at most `max_buffers * buffer_size` (16.4 MB at the defaults) |                                           |
+| `buffer_size`                 | size, in bytes, of requests buffer used by the workers. Must be at least 16393 for HTTP/2 (16384 max frame size + 9 byte frame header). The head of an HTTP/1.1 message, its first line and its headers, must fit in it: a request with a larger one is answered `413`, and a response with a larger one is replaced with a `507`. A buffer is cleared, every byte of it, each time it goes back to the pool, so that no session finds the bytes of the one before it; a buffer therefore keeps its whole size resident once it has served a session, and a worker's pool keeps as many buffers resident as it once had in use at the same time, at most `max_buffers * buffer_size` (16.4 MB at the defaults) | |
 | `slab_entries_per_connection` | how many slab entries each `max_connections` reserves. Defaults to 4 (1 frontend + up to 3 backend H2 connections). Raise for fan-out topologies that exceed 4 backends per session; clamped to [2, 32]. Slab capacity starts at `10 + slab_entries_per_connection * max_connections`. Listener headroom is reserved above it in powers of two (1, 2, 4, …), independently from the session allocation; listener slots are not charged to `max_connections`.                                                                                                                                                                                                              | integer 2-32                              |
 | `splice_pipe_capacity_bytes`  | requested kernel-pipe capacity, in bytes, per `splice(2)` direction on `Protocol::TCP` listeners (Linux only, requires the `splice` cargo feature). Omitted or `None` keeps the kernel default of 64 KiB. Applied via `fcntl(F_SETPIPE_SZ)` per pipe at session start; the kernel rounds up to a page boundary and clamps at `/proc/sys/fs/pipe-max-size` (default 1 MiB unprivileged; CAP_SYS_RESOURCE goes higher). The realised capacity is read back via `fcntl(F_GETPIPE_SZ)` and used as the per-call `len` for `splice_in`. Larger values amortise syscalls and reduce wakeups for bulk-transfer workloads at the cost of per-session pinned memory; raise `/proc/sys/fs/pipe-max-size` first if you want above 1 MiB without root. | integer (bytes), e.g. `262144`            |
 | `command_allowed_uids`        | optional allowlist of POSIX UIDs permitted to invoke command-socket requests (PR #1209). Omitted or `None` lets every process the socket mode admits (`command_socket_mode`: the same UID by default, plus the socket's group or every account with a wider mode) send any request. When set, every request from a UID outside the list is rejected, reads included — e.g. `[<operator_uid>]` even when other same-UID daemons coexist (CI runners, monitoring scrapers). Rejected requests appear in the audit trail, one line a minute at most for the same UID and the same request, and increment `config.request_refused` ([refused requests](observability.md#refused-requests)).                                                                                                                                                                                                                                                                                                                                                          | TOML array of integers, e.g. `[1000]`     |
 | `ctl_command_timeout`         | maximum time the command line will wait for a command to complete, `0` disables it; a soft `shutdown` ignores it and waits for the drain                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |                                           |
-| `pid_file_path`               | stores the pid in a specific file location                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |                                           |
-| `front_timeout`               | maximum time of inactivity for a front socket (seconds). Defaults to `60`. On an HTTP/1.1 frontend it also bounds a request's whole backend connection failover; see "Backend connection failover". While a response is in progress and the client has taken every byte so far, the client is waiting on the backend: this timeout then leaves the response to `back_timeout` instead of cutting it (#1906). A client that stops reading is closed too, once it has taken nothing, during a whole `front_timeout`, of the output Sōzu holds for it. What an HTTP/1.1 client sends behind a complete request is not activity until the response has ended                                                                                                                                                                                                                                                                                            |                                           |
-| `back_timeout`                | maximum time of inactivity for a backend socket (seconds). Defaults to `30`. Can be overridden per listener. While Sōzu still holds response bytes the client has not taken, it stops reading the backend itself: this timeout then leaves the response to `front_timeout` instead of cutting it, so a slow client is never charged to the backend (#1906). A pooled backend connection with no request in flight (an HTTP/2 connection whose last stream has ended, an HTTP/1.1 keep-alive connection) is not bounded by this timeout: the timeout neither closes that connection nor ends the client session, which keeps serving its other requests.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | seconds                                   |
+| `pid_file_path`               | path of a file that holds the pid of the main process. When the key is absent, the path is the value of the `SOZU_PID_FILE_PATH` environment variable when Sōzu was built, for a package that sets it, and otherwise no file is written. Sōzu does not start if it cannot write the file                                                                                                                                                                                                                                                                                                                                                                                                                                                   |                                           |
+| `front_timeout`               | maximum time of inactivity for a front socket (seconds). Defaults to `60`. On an HTTP/1.1 frontend it also bounds a request's whole backend connection failover; see "Backend connection failover". While a response is in progress and the client has taken every byte so far, the client is waiting on the backend: this timeout then leaves the response to `back_timeout` instead of cutting it (#1906). A client that stops reading is closed too, once it has taken nothing, during a whole `front_timeout`, of the output Sōzu holds for it. What an HTTP/1.1 client sends behind a complete request is not activity until the response has ended. On a TCP listener, and after a WebSocket upgrade, `front_timeout` and `back_timeout` form one idle timeout: a byte received from either side restarts both, and the shorter one closes the connection. To keep idle connections longer, raise both.                                       |                                           |
+| `back_timeout`                | maximum time of inactivity for a backend socket (seconds). Defaults to `30`. Can be overridden per listener. While Sōzu still holds response bytes the client has not taken, it stops reading the backend itself: this timeout then leaves the response to `front_timeout` instead of cutting it, so a slow client is never charged to the backend (#1906). A pooled backend connection with no request in flight (an HTTP/2 connection whose last stream has ended, an HTTP/1.1 keep-alive connection) is not bounded by this timeout: the timeout neither closes that connection nor ends the client session, which keeps serving its other requests. On a TCP listener, and after a WebSocket upgrade, the shorter of `front_timeout` and `back_timeout` applies: see `front_timeout`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | seconds                                   |
 | `connect_timeout`             | maximum time to establish a backend connection (seconds). Defaults to `3`; on expiry an HTTP request fails over to another backend while `max_connection_attempts` lasts, a TCP session is closed; either way the timeout is counted against the backend |                                           |
 | `max_connection_attempts`     | how many backend connections a request may try, the first included, before it is answered `503` (HTTP) or closed (TCP). A failed connection — refused, timed out on `connect_timeout`, or reporting a socket error — is counted against its backend and the request goes to another backend while attempts remain. Defaults to `5` (the hard-coded `CONN_RETRIES` of earlier versions allowed `3`). Must lie in `1`-`255`; a value outside it is rejected at config-load time. Each cluster may override it, and `sozu connection-attempts set` changes it on running workers. See "Backend connection failover". | integer (1-255, default 5)                |
 | `accept_queue_timeout`        | maximum time (in seconds) a TCP connection stays in sozu's accept queue before being dropped. Defaults to `60`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | seconds                                   |
@@ -84,6 +124,57 @@ max_buffers = 500
 buffer_size = 16393
 activate_listeners = true
 ```
+
+#### Saving the state after each change
+
+With `automatic_state_save = true`, the main process writes its state to the
+file of `saved_state` after each order that changes a listener, a cluster, a
+frontend, a backend, a certificate or a health check, whether it comes from the
+command line or from a connector, and after `sozu state load` and `sozu reload`.
+The main process that `sozu upgrade` starts writes it once too. An order that
+changes none of these, such as `sozu logging` or `sozu metrics enable`, is not
+saved, as with `sozu state save`.
+
+A change is written at once, and those of the following second are written
+together when it is over: a main process that is killed can lose the changes of
+its last second. One that stops (`sozu shutdown`, `SIGTERM`) writes them before
+it ends. An order that the workers have not answered yet may be in the file. When
+the main process undoes it because none of them accepted it, the file is written
+again without it. The main process answers no command while it writes: about 0.2
+seconds for 5,000 clusters, 10,000 backends and 20,000 HTTP frontends, and longer when
+the disk is slow. The traffic goes on.
+
+The file replaces the previous one and holds the whole state, with the objects of
+the configuration file. The next start loads the configuration file first, then the
+saved state:
+
+- a listener, a cluster, a frontend or a backend that you delete from the
+  configuration file is still there, until you remove it with the command line too;
+- a cluster of the configuration file that a client removed is back;
+- a cluster or a backend that both files hold takes the settings of the saved state.
+  When you change these settings in the configuration file, run `sozu reload`
+  before you restart Sōzu: the change is then in the saved state too, and otherwise
+  the restart ignores it;
+- a cluster whose health check has a header with a `value_file` is not probed: the
+  saved state holds the fingerprint of the value, never the value, and only the
+  process that made the fingerprint can check it. Run `sozu reload` after each
+  restart to give the values again. `health_check.missing_secret` counts the probes
+  that were not sent (see
+  [After a cold restart](health_checks.md#after-a-cold-restart));
+- a listener or a frontend that both files hold keeps the settings of the
+  configuration file, and the main process logs a warning for each one
+  (`skipping an entry the state refused`).
+
+It is written like the file of `sozu state save`. It holds the TLS private keys
+and the Basic-auth hashes, so its mode is `0600`. It is a new file, renamed over the
+previous one, so the account Sōzu runs as needs write access to its directory,
+and a `saved_state` that is a symbolic link is refused. When the main process cannot
+write it, it logs an error, keeps running, and tries again every 10 seconds.
+
+Nothing is written at the start. A record of the file that Sōzu refuses then is
+logged. It stays in the file, like one that no worker accepts, until the first change
+or the first `sozu upgrade`, which replaces the whole file: keep a copy of a file that
+you wrote yourself.
 
 #### CPU affinity of the workers
 
@@ -130,6 +221,7 @@ Retention of the live log stream depends on the sink:
 - `tcp://` / `udp://`: forwarded to the remote collector; retention becomes the
   collector's responsibility. Confirm DPA coverage before routing logs to a
   third party.
+- `unix://`: the process that reads the socket retains them.
 - `file://`: Sōzu appends to the file and keeps it open. Rotating and
   retaining it are the operator's to arrange.
 
@@ -148,17 +240,21 @@ write that directory can make Sōzu append its log to another file.
 The `sozu` commands (`sozu status`, `sozu state save`, …) never open these
 targets: a command writes its own log lines to its standard output, at
 `log_level`. `sozu connector pulsar` and `sozu exporter pulsar` run as
-services and do use them.
+services and do use them, with `--json` too. Their errors, warnings and
+information lines go there as `log_level` says; their debug and trace lines are
+never written, even with `log_level = "trace"`.
 
 `sozu config check` reads the two targets without opening them, so it creates
 no file and connects to no collector. It tells what the proxy will do at its
 start with a target that is not written as one (an unknown scheme, a `udp://`
-address that is not one), and with a `file://` path that is a directory or
-lies in a directory that does not exist: such a `log_target` is reported on
-the standard error and the configuration stays valid, because the proxy then
-logs to its standard output; such an `access_logs_target` is an error, because
-the proxy does not start. A file the proxy has no right to write, and a
-collector that does not answer, only show when the proxy starts.
+address that is not one, a `tcp://` target without a host or a port, a
+`unix://` path that is empty or too long for a socket), and with a `file://`
+path that is a directory or lies in a directory that does not exist: such a
+`log_target` is reported on the standard error and the configuration stays
+valid, because the proxy then logs to its standard output; such an
+`access_logs_target` is an error, because the proxy does not start. A file the
+proxy has no right to write, a host name that does not exist, and a collector
+that does not answer, only show when the proxy starts.
 
 If logs egress beyond Clever Cloud infrastructure, the per-session ULID plus
 peer IP plus SNI combination is a durable cross-system correlator — treat it
@@ -180,8 +276,14 @@ protocol = "http"
 address = "0.0.0.0:8080"
 # address = "[::]:8080"
 
-# specify a different IP than the one the socket sees, for logs and forwarded headers
-# public_address = "1.2.3.4:80
+# the address clients reach, when it differs from the listening address (behind a
+# NAT or a load balancer, for instance). HTTP and HTTPS listeners announce it to
+# the backends in `Forwarded` (`by=`), and its port in `X-Forwarded-Port`. TCP and
+# UDP listeners announce it as the destination of the PROXY protocol header they
+# send (see "Configuring Sōzu to send a PROXY Protocol header"). It appears in no
+# log. Unset, HTTP, HTTPS and UDP listeners announce the listening address, and TCP
+# listeners the local address of the client's connection.
+# public_address = "1.2.3.4:80"
 
 # Configures the client socket to receive a PROXY protocol header
 # (TCP listeners only — not supported on UDP listeners)
@@ -354,15 +456,27 @@ listeners.
 These answers are customizable:
 
 - 301 Moved Permanently
+- 302 Found
+- 308 Permanent Redirect
 - 400 Bad Request
 - 401 Unauthorized
+- 403 Forbidden
 - 404 Not Found
 - 408 Request Timeout
 - 413 Payload Too Large
+- 421 Misdirected Request
+- 429 Too Many Requests
+- 500 Internal Server Error
 - 502 Bad Gateway
 - 503 Service Unavailable
 - 504 Gateway Timeout
 - 507 Insufficient Storage
+
+Each of them can be set in the `answers` map of the listener. The section
+[Custom HTTP answer templates](#custom-http-answer-templates) describes that map
+and the one of a cluster. All but 302, 308, 403 and 500 also have a listener key
+of their own, the path of a file: `answer_404` for the 404. When a listener sets
+both for one status, the entry of the map wins.
 
 These answers are to be provided in plain text files of whichever extension (we
 recommend `.http` for clarity) and may look like this:
@@ -392,12 +506,11 @@ Sozu-Id: %REQUEST_ID
 
 <pre>
 {
-    \"route\": \"%ROUTE\",
-    \"request_id\": \"%REQUEST_ID\",
+    "route": "%ROUTE",
+    "request_id": "%REQUEST_ID",
 }
 </pre>
 <footer>This is an automatic answer by Sozu.</footer>
-",
 ```
 
 There are a number of available template variables, like `REQUEST_ID` or
@@ -416,6 +529,9 @@ symbol(s) you use.
 Then, for each listener, provide the absolute paths of each custom answer.
 
 ```toml
+[[listeners]]
+protocol = "http"
+address = "0.0.0.0:8080"
 # a 404 response is sent when sozu does not know about the requested domain or path
 answer_404 = "/path/to/my-404-answer.http"
 # a 503 response is sent if there are no backend servers available
@@ -441,14 +557,24 @@ cluster whose templates do not compile (one accepted while the worker had no
 listener of that kind) is logged and served the listener's own pages, and the
 listener is still added.
 
-If a frontend has a `sticky_session`, the sticky name is defined at the listener
-level.
+`sticky_session` is a key of the cluster (`sticky_session = true`); the name of
+the cookie is a key of the listener:
 
 ```toml
-# defines the sticky session cookie's name, if `sticky_session` is activated format
+[[listeners]]
+protocol = "http"
+address = "0.0.0.0:8080"
+# defines the sticky session cookie's name, if `sticky_session` is activated for
 # a cluster. Defaults to "SOZUBALANCEID"
 sticky_name = "SOZUBALANCEID"
 ```
+
+The cookie holds the `sticky_id` of the backend that answered, or its backend id
+when it has none, and the client comes back to that backend as long as it is
+available. The default backend id, `<cluster_id>-<index>-<address>`, shows the
+client the internal address of the backend: set a `sticky_id` to hide it. When
+the `address` of a backend is a host name, the address it resolves to is at the
+end of both, whatever they are set to.
 
 #### Options specific to HTTP listeners
 
@@ -521,10 +647,21 @@ it on a new listener. Each connection served as HTTP/2 this way increments
 > for build instructions.
 
 ```toml
-# supported TLS versions. Possible values are "SSL_V2", "SSL_V3",
-# "TLS_V12", "TLS_V13". Defaults to "TLS_V12" and "TLS_V13"
+# TLS versions the listener accepts: "TLS_V12", "TLS_V13" or both, the default.
+# An empty list means the default
 tls_versions = ["TLS_V12", "TLS_V13"]
 ```
+
+The TLS versions hold for every frontend of the listener: Sōzu opens a TLS
+session with them before it reads the name the client asks for. The key loads
+on a frontend but has no effect there, like `--tls-versions` on `sozu
+certificate add` and `sozu certificate replace`, and Sōzu warns of both. To
+accept other versions for some hostnames, give them a listener on another
+address.
+
+The names of older versions (`SSL_V2`, `SSL_V3`, `TLS_V10`, `TLS_V11`) load,
+but Sōzu does not implement them: the workers log `unsupported TLS version` for
+each and leave it out, and a listener left without any version is refused.
 
 #### HSTS — HTTP Strict Transport Security (RFC 6797)
 
@@ -657,7 +794,8 @@ sozu frontend https add \
   --address 0.0.0.0:443 \
   --hostname api.example.com \
   --hsts-max-age 31536000 \
-  --hsts-include-subdomains
+  --hsts-include-subdomains \
+  id <my_cluster_id>
 ```
 
 Listener-default patch (replaces the policy for every frontend that inherits from the listener):
@@ -849,7 +987,7 @@ every client it covers is rejected until a reload brings a current one.
 # Sets the cipher suites the listener accepts. The order is not a preference:
 # the listener takes the first suite of the client's list that this one holds
 # and that fits the negotiated TLS version and the certificate's key type.
-# If omitted, the following default list is used (written in ANSSI's order):
+# If omitted or empty, the following default list is used (written in ANSSI's order):
 cipher_list = [
     # TLS 1.3 cipher suites
     "TLS13_AES_256_GCM_SHA384",
@@ -864,6 +1002,18 @@ cipher_list = [
     "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
 ]
 ```
+
+`cipher_list` holds the suites of both TLS versions, by their rustls name. The
+default list holds every name Sōzu knows. The workers log an error for another
+name, such as `TLS_AES_256_GCM_SHA384` for `TLS13_AES_256_GCM_SHA384`, and skip
+it; a listener left without any suite is refused. A list without a `TLS13_…`
+name turns TLS 1.3 off.
+
+`cipher_suites` has no effect: it dates from OpenSSL, which takes the TLS 1.3
+suites apart from the others. The key still loads, with a warning, and `sozu
+listener list` shows its value as `cipher suites (unused)`: move its names to
+`cipher_list`. The signature algorithms are those of the crypto provider, and no
+key chooses them.
 
 #### HTTP/2 support and ALPN protocols
 
@@ -893,8 +1043,9 @@ entry is the most preferred protocol.
 # HTTP/1.1 only — disables HTTP/2 on this listener
 alpn_protocols = ["http/1.1"]
 
-# HTTP/2 only — clients without H2 support will fail TLS negotiation
+# HTTP/2 only: see below what each of the two keys refuses
 alpn_protocols = ["h2"]
+disable_http11 = true
 
 # Prefer HTTP/1.1 over HTTP/2
 alpn_protocols = ["http/1.1", "h2"]
@@ -903,8 +1054,16 @@ alpn_protocols = ["http/1.1", "h2"]
 When `alpn_protocols` is omitted or empty, the default `["h2", "http/1.1"]` is
 used. Clients that do not send an ALPN extension default to HTTP/1.1.
 
-> **Note:** HTTP/2 is only supported over TLS (HTTPS listeners). Plain HTTP
-> listeners always use HTTP/1.1.
+`alpn_protocols = ["h2"]` alone does not require HTTP/2. It refuses, during the
+TLS handshake, a client that offers protocols without `h2`. A client that sends
+no ALPN extension is still served HTTP/1.1, unless `disable_http11 = true`
+closes its connection (see "Security and protocol settings"). Sōzu logs a
+warning at start for a listener with the first key and not the second.
+
+> **Note:** ALPN belongs to TLS. An HTTP listener serves HTTP/1.1, and with
+> `h2c_prior_knowledge = true` it also serves HTTP/2 to a client that opens the
+> connection with the HTTP/2 preface: see
+> [HTTP/2 over cleartext (h2c) by prior knowledge](#http2-over-cleartext-h2c-by-prior-knowledge).
 
 > **Note**: When using the `fips` crypto provider, CHACHA20_POLY1305 cipher
 > suites are not available. Only AES-GCM suites are FIPS-approved. Sōzu's
@@ -1070,9 +1229,17 @@ groups_list = ["P-256", "P-384"]
 
 ##### Certificates
 
+Sōzu chooses the certificate of a connection by the server name (SNI) the
+client sends. A client that sends none is refused, whatever the configuration,
+and one that asks for a name no certificate covers gets a generated certificate
+(see [A name no certificate covers](#a-name-no-certificate-covers)).
+
 TLS certificates can be configured in two ways:
 
-**1. Default certificate on the HTTPS listener** (without SNI):
+**1. On the HTTPS listener**, for the frontends of that listener that declare
+none of their own. Loading the file copies the certificate, its chain and its
+key to each of them; when every frontend has its own, or the listener has no
+frontend in the file, the one of the listener is never served:
 
 ```toml
 [[listeners]]
@@ -1081,22 +1248,36 @@ address = "0.0.0.0:8443"
 certificate = "/path/to/certificate.pem"
 certificate_chain = "/path/to/chain.pem"
 key = "/path/to/private-key.pem"
-```
 
-**2. Per-frontend certificates** (with SNI, recommended):
-
-```toml
 [clusters.MyCluster]
 protocol = "http"
 frontends = [
-    { address = "0.0.0.0:8443", hostname = "example.com",
-      certificate = "/path/to/example.com.pem",
-      certificate_chain = "/path/to/chain.pem",
-      key = "/path/to/example.com.key" },
+    { address = "0.0.0.0:8443", hostname = "example.com" },
 ]
 backends = [
     { address = "127.0.0.1:8080" }
 ]
+```
+
+**2. On each frontend** (recommended):
+
+```toml
+[[listeners]]
+protocol = "https"
+address = "0.0.0.0:8443"
+
+[clusters.MyCluster]
+protocol = "http"
+backends = [
+    { address = "127.0.0.1:8080" }
+]
+
+[[clusters.MyCluster.frontends]]
+address = "0.0.0.0:8443"
+hostname = "example.com"
+certificate = "/path/to/example.com.pem"
+certificate_chain = "/path/to/chain.pem"
+key = "/path/to/example.com.key"
 ```
 
 Sōzu supports the following certificate and key types:
@@ -1422,7 +1603,8 @@ values the frontend was added with (same string, same wildcard shape, same
 `--sni-preread-timeout`/`--sni-preread-max-bytes` are **add-only**: the
 `UpdateTcpListenerConfig` hot-reconfig message has no fields for them, so
 `sozu listener tcp update` cannot patch either knob on a live listener —
-remove and re-add the listener (or edit the TOML and reload) to change them.
+remove the listener and add it again to change them. A reload does not change
+them on a listener that exists.
 
 `--drain-timeout-seconds` sets the listener's `drain_timeout_seconds` (see
 "Draining TCP and WebSocket sessions on soft stop") on `add`, and patches it
@@ -1446,13 +1628,17 @@ sozu listener tcp update --address 0.0.0.0:8443 --clear-proxy-protocol-trusted-s
 #### Options specific to UDP listeners
 
 A `protocol = "udp"` listener load-balances datagram traffic (DNS, syslog, NTP,
-generic UDP) to a cluster's backends. UDP is **plaintext only** and is served by
-exactly one worker per listener (see [Limitations](#udp-limitations) below).
+generic UDP) to a cluster's backends. UDP is **plaintext only**. Every worker
+listens on the address, and the limits below apply in each worker (see
+[Limitations](#udp-limitations) below).
 
 ```toml
 [[listeners]]
 protocol       = "udp"
 address        = "0.0.0.0:53"
+# the address clients reach, announced to the backends of a cluster with
+# `send_proxy_protocol` as the destination of the PROXY v2 header. Unset, the
+# header carries the address the listener is bound to, here 0.0.0.0:53.
 # public_address = "203.0.113.10:53"
 
 # client / upstream flow idle timeout, in seconds. A flow is reaped once it has
@@ -1472,7 +1658,8 @@ back_timeout   = 30
 # it for large EDNS0 / DNS responses; keep responses within PMTU where possible.
 max_rx_datagram_size = 1500
 
-# maximum number of concurrent flows on this listener. `0` (the default)
+# maximum number of concurrent flows on this listener, in each worker: with
+# `worker_count = 4` it holds up to four times as many. `0` (the default)
 # auto-derives a cap from ~70% of the soft RLIMIT_NOFILE, because every flow
 # owns one connected upstream socket (one fd). An explicit value above that
 # bound is accepted but warns at config-load. At the cap, a new flow takes the
@@ -1482,11 +1669,14 @@ max_rx_datagram_size = 1500
 max_flows      = 0
 ```
 
-> **Note:** inbound UDP PROXY-protocol decode (`expect_proxy`) is **not
-> supported** on UDP listeners — the field is rejected. (Sōzu can still *send* a
-> PROXY v2 header to UDP backends; see the cluster `send_proxy_protocol` knob
-> below.) UDP listeners also have no `connect_timeout` (there is no connect
-> handshake) and no `request_timeout`.
+> **Note:** a UDP listener does **not** read a PROXY protocol header from its
+> clients. `expect_proxy = true` on it is ignored, and Sōzu writes a warning when
+> it loads the file. A header that a load balancer in front of Sōzu puts before a
+> datagram therefore reaches the backend as part of the payload, and Sōzu takes
+> the load balancer for the client: its affinity and its per-source limits apply
+> to that one address. (Sōzu can still *send* a PROXY v2 header to UDP backends;
+> see the cluster `send_proxy_protocol` knob below.) UDP listeners also have no
+> `connect_timeout` (there is no connect handshake) and no `request_timeout`.
 
 <a id="a-full-udp-flow-table"></a>
 
@@ -1605,7 +1795,12 @@ added with.
 > **Note:** UDP emits no access log today, and nothing in the UDP datapath reads
 > a frontend's tags. On a UDP frontend `--tags` is identity and metadata only —
 > it is carried by `sozu frontend list` and `sozu cluster tags`, and it names
-> which frontend a `frontend udp remove` drops.
+> which frontend a `frontend udp remove` drops. The worker log has one line for
+> each flow that ends, at level `info`, which names the client, the backend and
+> why the flow ended: `idle` (it timed out), `responses reached`,
+> `requests reached`, `displaced` (it gave its slot in a full table), `aborted`
+> (its socket to the backend could not be opened) or `drain` (its listener was
+> removed or deactivated, or the worker stops).
 
 ###### Upgrading from a configuration with two frontends on one UDP address
 
@@ -1628,7 +1823,7 @@ refused` at `warn`, and count it — `LoadState` reports
 `load_state: skipped N invalid entries`. Every other entry still applies.
 
 **Delete the duplicate before you upgrade the main process.** A hot main-process
-upgrade (`sozu upgrade main`) does not re-validate the state: the new main
+upgrade (`sozu upgrade`) does not re-validate the state: the new main
 process inherits the serialized state verbatim, so an existing pair arrives
 intact. What happens next depends on the build:
 
@@ -1658,10 +1853,15 @@ ambiguity this rule exists to reject.
 
 ##### UDP limitations
 
-- **One worker per UDP listener.** A UDP listener is bound and served by exactly
-  one worker, so per-listener throughput is one core. Scale across cores by
-  running **multiple UDP listeners** (each owned by one worker) rather than
-  expecting a single listener to span workers.
+- **Limits and state are per worker.** Every worker binds the listener
+  (`SO_REUSEPORT`), and the Linux kernel gives each client address and port to
+  one of them. The flow table, `max_flows`, the per-source flow counters and the
+  position of `ROUND_ROBIN` belong to one worker. With N workers, a listener
+  holds up to N times `max_flows` flows, and one source address that uses many
+  source ports holds up to N times its limit. `HRW` and `MAGLEV` give a client
+  the same backend in every worker, as long as the workers agree on which
+  backends are up. When a worker stops or starts, the kernel spreads the clients
+  again, and a client that reaches another worker opens a new flow there.
 - **Flows reset on hot-upgrade.** On a zero-downtime upgrade the **listener
   socket** is handed to the new worker over SCM_RIGHTS, but per-flow state (the
   flow table and the per-flow connected upstream sockets) lives in the old
@@ -1673,9 +1873,9 @@ ambiguity this rule exists to reject.
 - **Plaintext only.** No DTLS termination, no QUIC/HTTP3 CID-aware routing, no
   UDP-over-HTTP tunnelling.
 - **Other non-goals:** Direct Server Return (DSR), io_uring / XDP / eBPF
-  datapaths, eBPF `SK_REUSEPORT` single-listener multi-core, inbound UDP
-  PROXY-protocol decode, and transparent (`IP_TRANSPARENT`) return are all out
-  of scope.
+  datapaths, choosing the worker of a datagram with an eBPF `SK_REUSEPORT`
+  program, inbound UDP PROXY-protocol decode, and transparent
+  (`IP_TRANSPARENT`) return are all out of scope.
 
 ### Clusters
 
@@ -1710,6 +1910,10 @@ protocol = "http"
 # force cluster to redirect http traffic to https
 # https_redirect = true
 
+# keep each client on the backend that answered it first, with a cookie named
+# by the `sticky_name` of the listener (HTTP clusters only)
+# sticky_session = true
+
 # when health checks mark every backend down, refuse (HTTP 503, TCP close,
 # no new UDP flow) instead of routing to them anyway. Defaults to true; see
 # "Fail-open and fail-closed" under "Backend health checks"
@@ -1724,7 +1928,7 @@ frontends = [
   { address = "0.0.0.0:8080", hostname = "lolcatho.st" },
   { address = "0.0.0.0:8443", hostname = "lolcatho.st", certificate = "../lib/assets/certificate.pem", key = "../lib/assets/key.pem", certificate_chain = "../lib/assets/certificate_chain.pem" }
 ]
-# additional options for frontends: sticky_session (boolean)
+# additional options for frontends:
 # position: "TREE" (default), "PRE" or "POST", in upper case — see
 # "Catch-all hostname" below for `hostname = "*"` with `position = "POST"`
 
@@ -1740,11 +1944,10 @@ A backend `address` is either a socket address (`"127.0.0.1:1026"`,
 `"[::1]:1026"`) or a `host:port` such as `"ingress.internal:1026"`
 ([#347](https://github.com/sozu-proxy/sozu/issues/347)). A name is resolved
 **once, when the configuration file is loaded** — at startup, and when
-`sozu reload --file <path>` reads a file — with the system resolver
+`sozu reload` reads it again (see
+[Reloading the file](#reloading-the-file)) — with the system resolver
 (`/etc/hosts`, then DNS, as `getaddrinfo` does). Sōzu does not re-resolve it
-while running, and a plain `sozu reload` replays the configuration loaded at
-startup without reading the file again, so it does not re-resolve either: a
-DNS change reaches the proxy only through `sozu reload --file <path>` or a
+while running: a DNS change reaches the proxy only through `sozu reload` or a
 restart. Workers and the command channel only ever see socket addresses;
 `sozu backend add` still takes one. The other `sozu` control commands (status,
 shutdown, `backend remove`, …) read the file for their own settings only and
@@ -1771,13 +1974,13 @@ resolves to N addresses therefore makes N backends, each with its own identity
 and its own load-balancing share, that all dial the same UNIX socket.
 Uniqueness of a unix backend's address is checked after resolution: a resolved
 address that collides with another backend of the cluster refuses the whole
-file, and a `sozu reload --file <path>` of it is rejected.
+file, and a `sozu reload` of it is rejected.
 
 A name that does not resolve, or an address with no port, refuses the whole
 file with an error naming the cluster and the entry, for example
 `cluster MyCluster: cannot resolve backend address "ingress.internal:1026": …`.
-A `sozu reload --file <path>` of such a file is rejected and the running
-configuration stays in place.
+A `sozu reload` of such a file is rejected and the running configuration stays
+in place.
 
 A cluster owns the frontends and backends declared under it. Removing the
 cluster at runtime (`sozu cluster remove`, the `RemoveCluster` order) removes
@@ -2140,7 +2343,7 @@ before the key is derived, so keying on it falls back to the source IP.
 
 Three behaviours to know:
 
-- **A sticky session wins.** On a frontend with `sticky_session`, a cookie
+- **A sticky session wins.** On a cluster with `sticky_session`, a cookie
   naming a live backend is honoured; the key decides only where a client
   without a usable sticky cookie lands.
 - **Connection reuse wins; the key applies only when a new backend connection
@@ -2248,7 +2451,7 @@ How it composes with the rest of selection:
   with a shard at least as large as the budget, that request exhausts its
   attempts inside the shard and is answered 503, and the next request, finding
   the members in back-off, spills over or is refused at once.
-- **A sticky session wins.** On a frontend with `sticky_session`, a cookie
+- **A sticky session wins.** On a cluster with `sticky_session`, a cookie
   naming a live backend is honoured even outside the client's shard; a client
   without a usable cookie selects inside its shard.
 - **Connection reuse wins.** As for the client key, a request that reuses a
@@ -2340,6 +2543,18 @@ load_metric = "REQUESTS"
   a peak-weighted moving average that rises at once on a slow connect and
   decays back over time, multiplied by one more than its open connections, so
   a slow or busy backend reads as loaded. HTTP, HTTPS and TCP all record it.
+- On a UDP cluster the load of a backend is the flows open on it, whatever the
+  metric: a UDP flow opens no connection, carries no request Sōzu can count and
+  has no connect time. The connections that the same cluster holds to the
+  backend for a TCP or HTTP frontend are added to its flows. A flow counts from
+  its first datagram until it ends, by the listener's idle timeout or by
+  `responses` or `requests` (see "UDP clusters"), so a short timeout makes the
+  count follow the clients that are really there. With `requests = 1` a flow ends
+  with the datagram that opens it, and no flow is ever open to count:
+  `LEAST_LOADED` then gives every datagram to the first healthy backend and
+  `POWER_OF_TWO` draws at random. Use `ROUND_ROBIN` there. A configuration file
+  declares a UDP cluster with `protocol = "tcp"`, so it refuses
+  `load_metric = "REQUESTS"` on it as on a TCP cluster: leave the key out.
 
 Each worker counts on its own: a load is what that worker holds to the
 backend, never a sum across workers. Every count is divided by the backend's
@@ -2357,8 +2572,8 @@ of the client's shard when the cluster shards), whatever the weights, and
   `protocol = "tcp"` cluster is refused at load, whatever the policy, as
   `affinity_header` and `affinity_cookie` are, with
   `cluster <id>: a TCP session counts no request: load_metric = "REQUESTS" applies to HTTP clusters only; …`.
-  Sōzu does not start with such a file, `sozu reload --file <path>` rejects it
-  and keeps the running configuration, and the `sozu` commands that read the
+  Sōzu does not start with such a file, `sozu reload` rejects it and keeps the
+  running configuration, and the `sozu` commands that read the
   file, `sozu config check` and `sozu upgrade` included, report the same error
   until it is fixed.
 - **The main process refuses it on the command socket.** A cluster order
@@ -2374,7 +2589,7 @@ of the client's shard when the cluster shards), whatever the weights, and
   `cluster reads load_metric = "REQUESTS", which a TCP session never counts: …`.
   The cluster's HTTP and HTTPS frontends, if any, still count requests. Set
   `load_metric = "CONNECTIONS"` on the cluster and send it again, for instance
-  with `sozu reload --file <path>`, to clear the warning.
+  with `sozu reload`, to clear the warning.
 
 #### Per-backend connection caps
 
@@ -2464,7 +2679,7 @@ How it composes with the rest of selection:
   it already tried and those at their cap; when only a tried backend has room,
   it retries that one.
 - **UDP.** The cap does not apply to UDP clusters: a UDP flow opens no backend
-  connection and is not counted. Use `max_connections_per_ip` and the
+  connection and is not counted against it. Use `max_connections_per_ip` and the
   listener's `max_flows` to bound UDP load.
 
 Two counters, labelled with the cluster, report the cap at work:
@@ -2546,9 +2761,10 @@ also valid for HTTP, HTTPS and TCP clusters, see "Client affinity"):
 
 | `load_balancing` | Affinity | Notes                                                                                                                                  |
 | ---------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `ROUND_ROBIN`    | none     | Rotate through backends, each in proportion to `weight`. The existing default; no source affinity.                                     |
-| `HRW`            | yes      | Highest-Random-Weight / rendezvous hashing — the recommended UDP default. `O(N)` per selection, no precomputed table, so no rebuild stall on hot-reconfig and provably-minimal flow remapping when backends change. |
+| `ROUND_ROBIN`    | none     | Rotate through backends, each in proportion to `weight`. The default; no source affinity.                                     |
+| `HRW`            | yes      | Highest-Random-Weight / rendezvous hashing. Recommended for UDP, but not the default: set it explicitly. `O(N)` per selection, no precomputed table, so no rebuild stall on hot-reconfig and provably-minimal flow remapping when backends change. |
 | `MAGLEV`         | yes      | Maglev consistent hashing — `O(1)` per-packet table lookup, near-perfect balance, for large backend sets / high pps. The lookup table is rebuilt in the control-plane reconcile step on a backend-set change (not per-packet) and remaps ~2× more keys than HRW on churn. |
+| `LEAST_LOADED`, `POWER_OF_TWO` | none | Give each new flow to the backend with the fewest open flows per unit of `weight`: of the whole set, or of two backends drawn at random. See "Load metric". |
 
 > **Note:** the `load_balancing` enum is parsed in `SCREAMING_SNAKE_CASE`
 > (`"ROUND_ROBIN"`, `"HRW"`, `"MAGLEV"`, …) — the same casing as every other
@@ -2561,7 +2777,7 @@ The `[clusters.<id>.udp]` block:
 | `affinity_key`                  | `SOURCE_IP`  | Backend affinity key for hash LBs. `SOURCE_IP` pins every port from one client to one backend; `SOURCE_IP_PORT` keys on the full source 2-tuple. It only selects the backend: a flow is always one client source IP and port, with its own upstream socket, and replies return to that source. |
 | `responses`                     | `0`          | Expected replies per flow. A DNS flow sets `responses = 1` so the flow closes immediately after its single reply; `0` = unlimited (syslog-style fire-and-forget). |
 | `requests`                      | `0`          | Maximum client datagrams per flow before teardown. `0` = unlimited.                                                                           |
-| `send_proxy_protocol`           | `false`      | Prepend a PROXY protocol **v2** header to the backend, carrying the real client `SocketAddr` as source and the listener address the client contacted as destination (on a listener bound to `0.0.0.0` or `::`, that wildcard address with the listener port: the datagram's real destination IP is not read). By default it is sent on the **first** datagram of the flow only. Backend PPv2-over-UDP parse support is not guaranteed by the spec — verify per backend. |
+| `send_proxy_protocol`           | `false`      | Prepend a PROXY protocol **v2** header to the backend, carrying the real client `SocketAddr` as source and the listener address the client contacted as destination: the listener's `public_address` when it is set, otherwise the address it is bound to (on `0.0.0.0` or `::`, that wildcard address with the listener port: the datagram's real destination IP is not read). A `public_address` of the other IP family than the client is not announced, because one header cannot carry both families. By default it is sent on the **first** datagram of the flow only. Backend PPv2-over-UDP parse support is not guaranteed by the spec — verify per backend. |
 | `proxy_protocol_every_datagram` | `false`      | When `true`, prepend the PPv2 header to **every** datagram instead of the first only. Useful when a flow may be re-created after idle eviction and the backend needs the client context on each datagram. |
 
 Per-source flow limits (opt-in): each client source IP and port is its own
@@ -2573,8 +2789,9 @@ source address, or one source subnet, holds on the cluster. The global
 apply to UDP: a cluster without its own value has no per-source limit. A datagram that would open a flow over either limit is dropped
 (`udp.flows.shed`, `udp.flows.shed.source_limit`); datagrams of existing
 flows are not affected, and a closed flow frees its slot. The source is the
-datagram's source address. The counters are kept per UDP listener and are
-separate from the TCP/HTTP connection counters.
+datagram's source address. The counters are kept per UDP listener and per
+worker (see [UDP limitations](#udp-limitations)), and are separate from the
+TCP/HTTP connection counters.
 
 ```toml
 [clusters.dns]
@@ -2729,7 +2946,7 @@ also the HPACK decode budget, so `0` refuses *every* request with
 `ENHANCE_YOUR_CALM` — per stream for a header block that fits one HEADERS
 frame, and as a connection `GOAWAY` for one that spans CONTINUATION frames.)
 
-A `0` is refused when the configuration is loaded, refused by `sozu ctl` on a
+A `0` is refused when the configuration is loaded, refused by the command line on a
 listener update, and refused on a raw `AddHttpListener` / `AddHttpsListener`
 sent straight to the command socket, so the value is never silently rewritten.
 Replaying a state file saved before those checks existed is the one exception:
@@ -2821,9 +3038,9 @@ per-listener with safe compile-time defaults:
 | Parameter                               | Default                 | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | --------------------------------------- | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `h2_initial_connection_window`          | 16777216 (16 MiB)       | Connection-level receive window size in bytes (RFC 9113 §6.9.2). Clamped to [65535, 2^31-1]. **Advertised to the peer, not enforced**: it sizes the one-shot `WINDOW_UPDATE(0, …)` grant and the grant-back cadence (one stream-0 `WINDOW_UPDATE` per half window received; a small window makes that hundreds per second at LAN speed, which peers' flood detection may refuse), and raising it raises no bound on inbound DATA. User-space memory is bounded by the buffer pool instead, which refuses one stream with `RST_STREAM(REFUSED_STREAM)` rather than failing the connection. The kernel is not: when Sōzu stops reading a connection, the peer may still send up to min(this window, `h2_max_concurrent_streams` × 65535) octets, about 6.25 MiB at the default 100 streams, which wait in that socket's receive buffer (Sōzu sets no `SO_RCVBUF`; autotuning caps it at `net.ipv4.tcp_rmem[2]`). See `doc/h2_mux_internals.md`, "The advertised connection-level receive window is not enforced" (sozu-proxy/sozu#1488).                  |
-| `h2_max_concurrent_streams`             | 100                     | Maximum concurrent H2 streams the proxy accepts (`SETTINGS_MAX_CONCURRENT_STREAMS`). Minimum: 1.                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `h2_max_concurrent_streams`             | 100                     | Maximum concurrent H2 streams the proxy accepts (`SETTINGS_MAX_CONCURRENT_STREAMS`). Minimum: 1. A connection that has 1000 streams refused within 60 seconds, by this limit or for want of buffers, is held to half of this limit until it closes, once, with a `warn!`; the client is not told and sees `REFUSED_STREAM` earlier.                                                                                                                                                                                                                        |
 | `h2_stream_shrink_ratio`                | 2                       | Shrink threshold ratio for recycled stream slots, each of which holds two pool buffers. The internal stream Vec is shrunk when `total_slots > active_streams * ratio`, checked when a stream is created and at the end of every pass over the connection; a connection with no stream open keeps `ratio` slots. Minimum: 2. |
-| `h2_max_header_list_size`               | 65536                   | Maximum accumulated HPACK-decoded header list size per request (`SETTINGS_MAX_HEADER_LIST_SIZE`, RFC 9113 §6.5.2). Accounted as name + value + 32 octets per field, per §6.5.2; the per-field overhead also bounds the field count.                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `h2_max_header_list_size`               | 65536                   | Maximum accumulated HPACK-decoded header list size per request. Sōzu announces it to the peer (`SETTINGS_MAX_HEADER_LIST_SIZE`, RFC 9113 §6.5.2) and refuses a header block that passes it. Accounted as name + value + 32 octets per field, per §6.5.2; the per-field overhead also bounds the field count. The head of a request must also fit in `buffer_size`, which a client is not told: with the default 16393, a request is refused well before 65536.                                                                                                                                                                                                              |
 | `h2_stream_idle_timeout_seconds`        | `max(30, back_timeout)` | Per-stream idle timeout in seconds. An open H2 stream that receives no meaningful application data (non-empty DATA or HEADERS) for this duration is cancelled (`RST_STREAM` / `CANCEL`, or `NO_ERROR` behind a complete response) to defend against slow-multiplex Slowloris. When unset the listener inherits `back_timeout` (floored at 30 s) so streams are not cancelled before the backend socket budget elapses; set explicitly to cap the per-stream deadline below `back_timeout` when under a slow-multiplex attack. Active uploads that trickle DATA frames reset the timer on each frame. The same deadline also governs a second, independent guard: a stream whose buffered response cannot drain because the peer keeps its receive window exhausted (HTTP/2 window-stall / `WINDOW_UPDATE`-drip) is reaped too. That flow-control-stall guard is NOT refreshed by inbound activity, so neither an inbound DATA drip nor a `WINDOW_UPDATE(+1)` drip can keep a window-stalled stream alive: the deadline clears only on a genuinely open send window or once cumulative outbound progress reaches one max DATA frame (16 KiB), so a trickle below that floor ages out and is reaped, while legitimate slow-but-steady transfers (sustaining more than ~0.5 KiB/s at the 30 s default) are unaffected. The guard is bidirectional — it also reaps a stalled request **upload** to a slow H2 backend (returning the client a 502), so raise this timeout if you proxy large uploads to slow H2 backends. A continuously window-blocked peer sustaining less than ~0.5 KiB/s for a full timeout is the one disclosed residual (raise the timeout to tolerate it). |
 | `h2_max_header_table_size`              | 65536                   | Maximum HPACK dynamic table size (`SETTINGS_HEADER_TABLE_SIZE`) accepted from the peer. Caps the peer-advertised value to prevent unbounded HPACK encoder memory growth.                                                                                                                                                                                                                                                                                                                                                                                   |
 | `h2_max_header_fields`                  | 128                     | Maximum number of materialized header fields, enforced per HEADERS block and (independently) per trailers block — HPACK fields plus expanded cookie crumbs (RFC 9113 §8.2.3). Bounds the HPACK indexed-reference "header bomb", where 1-byte indexed references amplify into per-entry bookkeeping; cookie crumbs are counted individually (cf. Apache CVE-2026-49975). The same value bounds the trailer section of an HTTP/1.1 chunked request, where one field more is answered 400 (#1701). Minimum: 1. |
@@ -2989,7 +3206,7 @@ h2_stream_refusal_percent = 50
 
 | Parameter            | Default | Description                                                                                                                                                                                                            |
 | -------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `strict_sni_binding` | true    | Every HTTP request must have its `:authority` / `Host` covered by a SAN dNSName entry of the certificate served on this TLS session, with RFC 6125 §6.4.3 wildcard handling (CWE-346 / CWE-444). Per RFC 6125 §6.4.4, when the SAN dNSName list is present the Common Name is ignored; CN is only consulted as a fallback identity when the cert omits the SAN extension. Applies to HTTPS listeners only; plaintext listeners never have an SNI to compare against. Default-cert handshakes (rustls fell back to the bundled cert because no SAN matched the SNI) fall back to the legacy SNI exact-match check — pre-fix posture. Misses are answered with 421 Misdirected Request (RFC 9110 §15.5.20). This matches Firefox / Chrome HTTP/2 connection-coalescing semantics (RFC 7540 §9.1.1 / RFC 9113 §9.1.1) — browsers reuse one H2 connection for any origin covered by the served cert. |
+| `strict_sni_binding` | true    | Every HTTP request must have its `:authority` / `Host` covered by a SAN dNSName entry of the certificate served on this TLS session, with RFC 6125 §6.4.3 wildcard handling (CWE-346 / CWE-444). Per RFC 6125 §6.4.4, when the SAN dNSName list is present the Common Name is ignored; CN is only consulted as a fallback identity when the cert omits the SAN extension. Applies to HTTPS listeners only; plaintext listeners never have an SNI to compare against. When no certificate covers the SNI, the client got the generated certificate (see "A name no certificate covers"), and the host must then be the SNI itself. Misses are answered with 421 Misdirected Request (RFC 9110 §15.5.20). This matches Firefox / Chrome HTTP/2 connection-coalescing semantics (RFC 7540 §9.1.1 / RFC 9113 §9.1.1) — browsers reuse one H2 connection for any origin covered by the served cert. |
 | `disable_http11`     | false   | Only accept HTTP/2 connections; clients that do not negotiate `h2` via TLS ALPN (including those that omit ALPN entirely) are dropped at handshake instead of silently downgrading to HTTP/1.1.                        |
 
 _Configuration example:_
@@ -3091,12 +3308,12 @@ makes it a hint the sender need not follow through. Every other trailer field,
 such as `grpc-status`, is forwarded.
 
 Both knobs are runtime-patchable via `UpdateHttpListenerConfig` /
-`UpdateHttpsListenerConfig`. Patches apply immediately to all H1 sessions and to
-**new** H2 connections; **already-open H2 connections continue using the values
-captured at their handshake** (same connection-scoped-capture semantic as
-`strict_sni_binding`). Long-lived H2 connections (CDN-style, mobile keep-alive)
-therefore observe a delayed flag flip — this is the established mux precedent,
-not a new defect.
+`UpdateHttpsListenerConfig`. Each HTTP/2 stream reads them when it opens, so an
+open HTTP/2 connection uses the new values from its next request on. An
+HTTP/1.1 connection reads them once, when it starts: one that is already open
+keeps the old values for all its requests until it closes. Before you rely on
+`elide_x_real_ip` against forged addresses, make sure that the keep-alive
+connections opened before the patch are gone.
 
 The main process records both patched values in its `ConfigState`
 (`ConfigState::update_http_listener` / `ConfigState::update_https_listener`,
@@ -3364,24 +3581,34 @@ address = "[::]:80"
 [[listeners]]
 protocol = "https"
 address = "[::]:443"
-# Certificates are loaded via the runtime API or [listeners.https.certificates]
-# (see "Listeners" §Certificates and TLS).
 
 [clusters.example]
 protocol = "http"  # plaintext after TLS termination at the listener
-frontends = [
-  { address = "[::]:80",  hostname = "subdomain.domain.tld" },
-  { address = "[::]:443", hostname = "subdomain.domain.tld" },
-]
 backends = [
   { address = "[::1]:8080" },
 ]
+
+[[clusters.example.frontends]]
+address = "[::]:80"
+hostname = "subdomain.domain.tld"
+
+[[clusters.example.frontends]]
+address = "[::]:443"
+hostname = "subdomain.domain.tld"
+certificate = "/etc/sozu/certificates/subdomain.domain.tld/certificate.pem"
+certificate_chain = "/etc/sozu/certificates/subdomain.domain.tld/certificate_chain.pem"
+key = "/etc/sozu/certificates/subdomain.domain.tld/key.pem"
 ```
 
-Sōzu refuses to start when an HTTPS listener has no matching frontend — no
-graceful fallback. The listener-end-to-end design is intentional: TLS settings
-(cipher list, ALPN, SNI binding, X-Real-IP elision) live on the listener;
-per-cluster TLS-to-backend remains a separate v2.1.0 feature
+A frontend of the file on an HTTPS listener needs a certificate: its own
+`certificate` and `key`, or those of the listener. Sōzu refuses a file that
+gives neither, and names the frontend. An HTTPS listener without any frontend
+does start: it answers 404 to every request until frontends are added through
+the command socket.
+
+The listener-end-to-end design is intentional: TLS settings (cipher list, ALPN,
+SNI binding, X-Real-IP elision) live on the listener; per-cluster TLS-to-backend
+remains a separate v2.1.0 feature
 ([#1218](https://github.com/sozu-proxy/sozu/issues/1218)).
 
 ### Path matching precedence within a frontend
@@ -3800,8 +4027,8 @@ ends one at a `#`, which would hand the router `#/../admin/secret.txt` for
 `GET http://example.com#/../admin/secret.txt`, but that target holds a `#` and
 is refused before routing, so this refusal is only a second line behind it
 there. No reading applies to such a path, a frontend whose `path` is omitted
-matches it, and the target would be forwarded as sent. A `CONNECT` request is
-routed on the path `/`, so it is unaffected.
+matches it, and the target would be forwarded as sent. A `CONNECT` request has
+no path to look up: Sōzu refuses it before routing.
 
 The canonical form follows RFC 3986 §6.2.2 and §5.2.4:
 
@@ -4589,7 +4816,7 @@ for the request's path or method, `any-suffixed` answers it even when
 Before the fix shipped in the current release, declaring the deeper
 `foo./test[0-9]/.example.com` first made the leftmost
 `/test[0-9]/.example.com` un-addable for as long as the worker lived:
-`sozu frontend http add` reported success and `sozu query frontends` listed it,
+`sozu frontend http add` reported success and `sozu frontend list` listed it,
 but the routing trie never served it, so requests for `test4.example.com`
 missed the route.
 
@@ -4600,7 +4827,7 @@ then commits it to its `ConfigState` before fanning it out to the workers. In a
 release build the worker reported success, so the safety net that reverts an add
 no worker acknowledged never fired — it only triggers when *no* worker answers
 `Ok`. The frontend is therefore recorded in the main process's authoritative
-state, which is exactly why `sozu query frontends` lists it, and that state is
+state, which is exactly why `sozu frontend list` lists it, and that state is
 what is replayed into every worker at launch.
 
 That replay walks the trie hostnames that cross one regex segment in map-key
@@ -4611,7 +4838,7 @@ are created in the order they entered the trie, within one hostname the trie
 rules follow the order they were added, and the `PRE` and `POST` rules follow
 it whatever their hostname, see "Rule order within `PRE` and `POST`".)
 That is why the divergence never survives a restart: it lasts exactly as long as
-the worker that took the adds in the unlucky order. A `sozu worker upgrade`, a
+the worker that took the adds in the unlucky order. A `sozu upgrade --worker`, a
 `sozu upgrade`, an automatic respawn after a worker death, or a full restart all
 heal it, on the fixed build and on an older one alike. Upgrading is simply one
 way to restart, not the thing that activates the route. Re-adding the frontend
@@ -4622,13 +4849,13 @@ instead of reporting success, so nothing was recorded and there is nothing to
 inherit.)
 
 To find the shape before that restart: an HTTP/HTTPS frontend whose hostname
-carries a regex segment, that `sozu query frontends` lists, and that is not
+carries a regex segment, that `sozu frontend list` lists, and that is not
 actually serving traffic. Each one will start routing at the next restart, so
 remove the ones you do not want live — that is the only way to keep them off.
 **Confirm each candidate before deleting it.** That predicate cannot tell a
 route dormant because of this bug from one that is simply idle, and the fact
 that separates them — that a deeper sibling sharing the regex segment was added
-to that worker first — is not recoverable from `sozu query frontends`. A quiet
+to that worker first — is not recoverable from `sozu frontend list`. A quiet
 but healthy route looks identical.
 
 Every branch of an alternation inside a segment is anchored, not just the first
@@ -4700,8 +4927,8 @@ normalisation *whole*, regex source included, and that ASCII-lowercases:
 `/[^\D]/.example.com` as `/[^\d]/.example.com`. Lowercasing an uppercase escape
 **inverts the character class it names** — `\D` is "not a digit", `\d` is "a
 digit" — so the installed rule matched the exact **complement** of what was
-written. It was invisible from configuration: the frontend loads, `sozu query
-frontends` echoes the original spelling, and only the traffic disagrees. A
+written. It was invisible from configuration: the frontend loads, `sozu frontend
+list` echoes the original spelling, and only the traffic disagrees. A
 frontend written `/\D+/.example.com` served `777.example.com` and not
 `abc.example.com`; after this change it serves `abc.example.com` and not
 `777.example.com`. `\W`/`\w` and `\S`/`\s` inverted the same way.
@@ -4851,13 +5078,16 @@ is not currently a Sōzu dependency.
 [#1222](https://github.com/sozu-proxy/sozu/issues/1222) tracks the discussion if
 look-around becomes a real operator constraint.
 
-### `send_proxy` and `expect_proxy` apply to TCP only
+### `send_proxy` applies to TCP clusters only
 
-The PROXY-protocol forwarding/expecting flags `send_proxy = true` and
-`expect_proxy = true` on a backend or frontend are valid **only** for clusters
-with `protocol = "tcp"`. HTTP/HTTPS clusters use the forwarding HTTP headers
-(`X-Forwarded-For`, `X-Real-IP` and RFC 7239 `Forwarded`, chosen per listener by
-`forwarded_headers`) instead.
+`send_proxy = true`, a key of the cluster, sends a PROXY protocol header to the
+backends of a cluster with `protocol = "tcp"`. HTTP/HTTPS clusters use the
+forwarding HTTP headers (`X-Forwarded-For`, `X-Real-IP` and RFC 7239
+`Forwarded`, chosen per listener by `forwarded_headers`) instead.
+
+`expect_proxy = true` is a key of the listener, and HTTP, HTTPS and TCP
+listeners all support it: Sōzu then reads a PROXY protocol header at the start
+of each connection the listener accepts.
 
 Setting `send_proxy = true` on an HTTP/HTTPS cluster is silently ignored at
 runtime. This contradicts a literal reading of
@@ -4870,20 +5100,24 @@ See [#PROXY Protocol](#proxy-protocol) below for the supported TCP-mode shape.
 ## Custom HTTP answer templates
 
 Sōzu lets operators replace any default error response with a templated body.
-Templates are specified as a `[listeners.<id>.answers]` map at listener scope —
-the **global default** that fires whenever no cluster-level override matches —
-or as a `[clusters.<id>.answers]` map at cluster scope, which overrides the
-matching listener entry on requests routed through that cluster. Both layers
-accept the same key/value shape: the key is the HTTP status code (e.g. `"503"`);
-the value is **either** an inline literal body (the default — the value is taken
-verbatim) **or** `file://<path>` to load the body off disk. The inline form is
-convenient for short canned responses, secrets-free containers where mounting a
-template directory is awkward, and test rigs that want to avoid disk
-dependencies.
+Templates are specified as a `[listeners.answers]` map after the keys of a
+`[[listeners]]` entry — the **global default** of that listener, which fires
+whenever no cluster-level override matches — or as a `[clusters.<id>.answers]`
+map at cluster scope, which overrides the matching listener entry on requests
+routed through that cluster. Both layers accept the same key/value shape: the
+key is the HTTP status code (e.g. `"503"`); the value is **either** an inline
+literal body (the default — the value is taken verbatim) **or** `file://<path>`
+to load the body off disk. The inline form is convenient for short canned
+responses, secrets-free containers where mounting a template directory is
+awkward, and test rigs that want to avoid disk dependencies.
 
 ```toml
 # listener-level: global default for every status not overridden by a cluster.
-[listeners.https.answers]
+[[listeners]]
+protocol = "https"
+address = "0.0.0.0:443"
+
+[listeners.answers]
 "401" = "file:///etc/sozu/templates/401.http"        # load from disk
 "404" = "file:///etc/sozu/templates/404.http"
 "503" = """HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 4\r\n\r\nbusy"""  # inline literal (no prefix)
@@ -4896,15 +5130,38 @@ dependencies.
 Each template is a complete HTTP response (status line + headers + body) with
 optional placeholders. Sōzu substitutes the placeholders at render time:
 
-| Placeholder                                                                                             | Scope         | Meaning                                             |
-| ------------------------------------------------------------------------------------------------------- | ------------- | --------------------------------------------------- |
-| `%REQUEST_ID`                                                                                           | header & body | Per-request ULID (matches `Sozu-Id`)                |
-| `%CLUSTER_ID`                                                                                           | header & body | Cluster the request was routed to (or empty)        |
-| `%BACKEND_ID`                                                                                           | header & body | Backend the request was forwarded to (or empty)     |
-| `%ROUTE`                                                                                                | header & body | Request method + authority + path                   |
-| `%REDIRECT_LOCATION`                                                                                    | header & body | Resolved `Location` URL (301 only)                  |
-| `%WWW_AUTHENTICATE`                                                                                     | header only   | Realm string for 401 (header is elided when empty)  |
-| `%MESSAGE`, `%PHASE`, `%SUCCESSFULLY_PARSED`, `%PARTIALLY_PARSED`, `%INVALID`, `%CAPACITY`, `%DURATION` | varies        | Diagnostic detail for parse / size / timeout errors |
+| Placeholder                                                  | Statuses                 | Scope         | Meaning                                                                |
+| ------------------------------------------------------------ | ------------------------ | ------------- | ---------------------------------------------------------------------- |
+| `%REQUEST_ID`                                                | all                      | header & body | Per-request ULID (matches `Sozu-Id`)                                   |
+| `%ROUTE`                                                     | all                      | header & body | Request method + authority + path                                      |
+| `%CLUSTER_ID`                                                | 429, 502, 503, 504, 507  | header & body | Cluster the request was routed to (or empty)                           |
+| `%BACKEND_ID`                                                | 502, 503, 504, 507       | header & body | Backend the request was forwarded to (or empty)                        |
+| `%REDIRECT_LOCATION`                                         | 301, 302, 308            | header & body | Resolved `Location` URL                                                |
+| `%WWW_AUTHENTICATE`                                          | 401                      | header only   | The cluster's `www_authenticate`, such as `Basic realm="MyCluster"` (header is elided when empty) |
+| `%RETRY_AFTER`                                               | 429                      | header only   | The cluster's `retry_after`, or the global one, in seconds (header is elided when it is `0`) |
+| `%MESSAGE`                                                   | 400, 413, 502, 503, 507  | body only     | One sentence on what went wrong                                        |
+| `%PHASE`                                                     | 400, 413, 502, 507       | header & body | Where the parser was in the request (400, 413) or in the response (502, 507): `StatusLine`, `Headers`, `Cookies`, `Body`, `Chunks`, `Trailers` or `Terminated` |
+| `%SUCCESSFULLY_PARSED`, `%PARTIALLY_PARSED`, `%INVALID`      | 400, 502                 | body only     | The first line of the request, the octets of the header or cookie that the parser refused before the one at fault, and those from the fault to the end of its line. A long part keeps its first and its last 16 octets. `null` when no octet of the head is at fault, and always on a 502 |
+| `%DURATION`                                                  | 408, 504                 | header & body | The timeout that ran out, such as `10s`                                |
+| `%CAPACITY`                                                  | 413, 507                 | header & body | Size of the buffer that was full, in bytes: `buffer_size`, which can be rounded up by a few |
+
+A placeholder that a status does not offer is left in the answer as it is
+written: `%DURATION` in a 503 reads `%DURATION`. One that is used outside its
+scope makes Sōzu refuse the template.
+
+`%REDIRECT_LOCATION`, `%WWW_AUTHENTICATE`, `%RETRY_AFTER` and `%MESSAGE` can be
+used once in a template: a template that repeats one is refused too. In a header,
+a placeholder must be the whole value: `X-Request: %REQUEST_ID` is replaced and
+`X-Request: id-%REQUEST_ID` is not.
+
+The page of a 502 says where the parser stopped and why, and shows no octet of
+the response: a client must not read there what the backend sent by mistake. The
+page of a 400 shows the client two lines that it sent, the first one and the one
+that was refused. It shows no other: a proxy in front of Sōzu can add a secret to
+a request, and send that of another client behind it. The value of a refused
+`Cookie`, `Authorization` or `Proxy-Authorization` is replaced by `*` (`2a`): a
+browser hides them from the scripts of a page, and a script can read the answer
+to the request that it made.
 
 A value substituted into the **body** is escaped for the kind of document the
 template declares, because some values carry bytes the client chose: `%ROUTE`
@@ -4922,9 +5179,10 @@ A template with no `Content-Type` is escaped as markup, because a browser
 sniffs such a body and may render it as HTML; so is a template whose
 `Content-Type` lines disagree. A value substituted into a **header** is never
 escaped. `%SUCCESSFULLY_PARSED`, `%PARTIALLY_PARSED` and `%INVALID` are never
-escaped either: Sōzu writes each as a literal, `null` or a quoted string of
-hexadecimal digits, to be used without quotes as a value in a script or a JSON
-document, as the built-in 400 and 502 pages do.
+escaped either: Sōzu writes each as a literal, `null` or a quoted string, to be
+used without quotes as a value in a script or a JSON document, as the built-in
+400 and 502 pages do. The string holds two hexadecimal digits for each octet,
+separated by a space, and ` … ` in place of the octets left out of a long part.
 
 The markup escaping makes a value inert as the text of an element and inside a
 quoted attribute value. It does not make it safe inside a `<script>` or
@@ -4972,10 +5230,10 @@ had a built-in template, a `"403"` or `"500"` entry was accepted with any
 status line and never rendered; one whose status line differs from its key is
 now refused when the listener loads.
 
-The legacy `answer_NNN = "/path"` per-status fields under `[listeners.<name>]`
+The legacy `answer_NNN = "/path"` per-status fields of a `[[listeners]]` entry
 continue to work — they are merged into the new map at load time so existing
 state files round-trip cleanly. New configs should prefer the
-`[listeners.<name>.answers]` shape.
+`[listeners.answers]` shape.
 
 `sozu config check` compiles every template of the configuration file, as the
 proxy does when it starts: the `answers` maps of the listeners and of the
@@ -5026,6 +5284,8 @@ e.g. an API endpoint relocation. Pick `found` (302) for short-lived forwards
 (login flows, A/B-testing gates). `redirect = "unauthorized"` returns 401
 unconditionally — useful for blanket deny-by-default frontends that still want
 to surface a login prompt with the cluster's `www_authenticate` realm.
+`--redirect`, on `sozu frontend http add` and `sozu frontend https add`, takes
+the values of `redirect`.
 
 `redirect = "silent_close"` refuses the request without sending any response,
 the equivalent of nginx's `return 444`: on an HTTP/1.x frontend Sōzu closes the
@@ -5101,8 +5361,8 @@ answer_status = 500
   `worker_timeout` expires. An older binary cannot decode the answer frontend
   of a saved state either. Upgrade the main process and every worker before
   adding one. It is removed with the ordinary `RemoveHttpFrontend` /
-  `RemoveHttpsFrontend`, and a reload that changes its `answer_status` removes
-  the old frontend, then adds the new one.
+  `RemoveHttpsFrontend`. A reload does not change the `answer_status` of a
+  frontend that is already there: remove the frontend first.
 
 `rewrite_host` and `rewrite_path` accept a small template grammar: `$HOST[n]`
 references the n-th host capture (0 is the full hostname; 1+ are regex /
@@ -5142,10 +5402,9 @@ absolute-form target on a frontend that rewrites no authority, where it names
 the same authority as `Host`. HTTP/2 requests have no absolute form and are
 unchanged.
 
-This does not cover `CONNECT`. Its target is in authority form, the client's
-authority and nothing else, and it still reaches the backend on the request
-line beside the rewritten `Host`, so a server that reads it (Go's `net/http`
-sets `r.Host` from it) still sees the client's name.
+A `CONNECT` request, whose target is an authority and nothing else, never
+reaches this step. Sōzu sets up no tunnel and refuses it before routing, with a
+400 in HTTP/1.1 and a stream reset in HTTP/2.
 
 The path `rewrite_path` produces is the request target sent to the backend and
 the path of the `Location` of a `permanent` / `found` / `permanent_redirect`
@@ -5505,14 +5764,14 @@ request/response framing pushes the buffer toward back-pressure under load. The
 warning is informational only — operators with a deliberate trade-off can keep
 the value, but the surprise stays visible in the boot log.
 
-## Runtime patch — `sozu listener update`
+## Runtime patch — `sozu listener <protocol> update`
 
 `sozu listener {http,https,tcp} update` patches a live listener **in place**
 without cycling the listening socket. Only the fields you pass are written; all
-others are preserved exactly as they are. Existing sessions continue with their
-configuration snapshot; only new sessions, connections, or TLS handshakes —
-depending on the field — pick up the new values. Use `sozu listener list` to
-inspect current values before patching.
+others are preserved exactly as they are. Depending on the field, the new value
+is used from the next connection, the next TLS handshake or the next HTTP/2
+request on; the tables below say which. Use `sozu listener list` to inspect
+current values before patching.
 
 A patch is **all-or-nothing**. When any field is refused — an invalid
 `sozu_id_header`, an unknown `forwarded_headers` mode or ALPN value, a flood
@@ -5534,32 +5793,36 @@ unchanged, but the main process has already recorded the patch.
 > sozu listener https add --address 0.0.0.0:8443 [...]
 > ```
 >
-> Bind-only fields: `address`, `tls_versions`, `cipher_list`, `cipher_suites`,
-> `signature_algorithms`, `groups_list`, `certificate`, `certificate_chain`,
-> `key`, `send_tls13_tickets`, `active`.
+> Bind-only fields: `address`, `tls_versions`, `cipher_list`, `groups_list`,
+> `certificate`, `certificate_chain`, `key`, `send_tls13_tickets`, `active`.
 
 ### Updatable fields
 
-Fields are grouped by the earliest point at which a patched value takes effect
-for connections already in progress. All fields apply to new sessions
-immediately after the patch is acknowledged.
+The mutability class of a field is the earliest point at which a patched value
+takes effect for connections already in progress. All fields apply to new
+sessions immediately after the patch is acknowledged. With `next H2 request /
+H1 connection`, an open HTTP/2 connection uses the new value from its next
+request on, while an open HTTP/1.1 connection keeps the old one until it closes
+([When a patch takes effect on traffic already in flight](configure_admin_ops.md#11-when-a-patch-takes-effect-on-traffic-already-in-flight)).
 
 #### HTTP and HTTPS listeners
 
 | Field                                     | Type            | Mutability class     | Default                 | Notes                                                                                                                                                        |
 | ----------------------------------------- | --------------- | -------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `public_address`                          | `SocketAddr`    | session-at-accept    | —                       | Source address reported to backends / logs                                                                                                                   |
+| `public_address`                          | `SocketAddr`    | session-at-accept    | —                       | Address announced to the backends in `Forwarded` (`by=`), its port in `X-Forwarded-Port`; unset, the listening address                                       |
 | `expect_proxy`                            | `bool`          | session-at-accept    | `false`                 | Enable PROXY protocol v2 on new sessions                                                                                                                     |
 | `proxy_protocol_trusted_sources`          | `string[]`      | session-at-accept    | `[]` (any peer)         | The peers allowed to send the PROXY protocol header; replaced whole, an empty list lets any peer in again. Requires `expect_proxy` (see "Restricting who may send a PROXY protocol header") |
-| `sticky_name`                             | `string`        | session-at-accept    | `"SOZUBALANCEID"`       | Sticky-session cookie name                                                                                                                                   |
-| `front_timeout`                           | `u32` (seconds) | session-at-accept    | `60`                    | Max idle time on the client socket                                                                                                                           |
-| `back_timeout`                            | `u32` (seconds) | session-at-accept    | `30`                    | Max idle time on the backend socket                                                                                                                          |
+| `sticky_name`                             | `string`        | next H2 request / H1 connection | `"SOZUBALANCEID"`       | Sticky-session cookie name                                                                                                                                   |
+| `front_timeout`                           | `u32` (seconds) | session-at-accept    | `60`                    | Max idle time on the client socket. After a WebSocket upgrade, the shorter of the two timeouts applies, as on a TCP listener                                 |
+| `back_timeout`                            | `u32` (seconds) | session-at-accept    | `30`                    | Max idle time on the backend socket. After a WebSocket upgrade, the shorter of the two timeouts applies, as on a TCP listener                                |
 | `connect_timeout`                         | `u32` (seconds) | session-at-accept    | `3`                     | Max time to establish a backend connection                                                                                                                   |
 | `request_timeout`                         | `u32` (seconds) | session-at-accept    | `10`                    | Max time to send the head of an HTTP/1.1 request, which its bytes do not push out; also bounds the lingering close of an H1 connection answered before its request was received whole, or ahead of another one (RFC 9112 §9.6), and of an H2 connection after its final GOAWAY(NO_ERROR); one whose final GOAWAY carries an error code lingers at most 1 s and 256 KiB, never longer than this |
-| `http_answers`                            | file paths      | session-at-accept    | built-in defaults       | Listener-default HTTP error bodies (301/401/404/408/413/421/502/503/504/507). Per-cluster `answer_503` overrides are preserved.                              |
-| `sozu_id_header`                          | `string`        | session-at-accept    | `"Sozu-Id"`             | Correlation header name (RFC 9110 §5.1 token; reject empty or containing CR/LF/colon/space)                                                                  |
-| `forwarded_headers`                       | enum            | session-at-accept    | `both`                  | `both` \| `x_forwarded` \| `rfc7239` \| `none` — forwarding header family added to requests (see "Forwarding headers")                                       |
-| `elide_client_forwarding_headers`         | `bool`          | session-at-accept    | `false`                 | Remove the client's `X-Forwarded-Proto`, `-Port`, `-Host`, `X-Real-IP` and correlation header, and their `_` spellings, instead of trusting them (see "Headers a client sends to pose as a proxy") |
+| `http_answers`                            | file paths      | next H2 request / H1 connection | built-in defaults       | The listener's pages, one `--answer-<status> <path>` flag each: 301, 401, 404, 408, 413, 421, 429, 502, 503, 504 and 507. A client of the command socket can also patch the 400, and every status of the `answers` map. Per-cluster `answer_503` overrides are preserved. |
+| `sozu_id_header`                          | `string`        | next H2 request / H1 connection | `"Sozu-Id"`             | Correlation header name (RFC 9110 §5.1 token; reject empty or containing CR/LF/colon/space)                                                                  |
+| `forwarded_headers`                       | enum            | next H2 request / H1 connection | `both`                  | `both` \| `x_forwarded` \| `rfc7239` \| `none` — forwarding header family added to requests (see "Forwarding headers")                                       |
+| `elide_client_forwarding_headers`         | `bool`          | next H2 request / H1 connection | `false`                 | Remove the client's `X-Forwarded-Proto`, `-Port`, `-Host`, `X-Real-IP` and correlation header, and their `_` spellings, instead of trusting them (see "Headers a client sends to pose as a proxy") |
+| `elide_x_real_ip`                         | `bool`          | next H2 request / H1 connection | `false`          | Remove the client's `X-Real-IP` (see "`X-Real-IP` injection and anti-spoof elision"). Patched through the command socket: `sozu listener http\|https update` has no flag for it |
+| `send_x_real_ip`                          | `bool`          | next H2 request / H1 connection | `false`          | Add an `X-Real-IP` with the address of the client. Patched through the command socket, like `elide_x_real_ip` |
 | `h2_max_rst_stream_per_window`            | `u32` (≥ 1)     | per-connection setup | `2000`                  | RST_STREAM flood cap — CVE-2023-44487, CVE-2019-9514                                                                                                         |
 | `h2_max_ping_per_window`                  | `u32` (≥ 1)     | per-connection setup | `2000`                  | PING flood cap — CVE-2019-9512                                                                                                                               |
 | `h2_max_settings_per_window`              | `u32` (≥ 1)     | per-connection setup | `1000`                  | SETTINGS flood cap — CVE-2019-9515                                                                                                                           |
@@ -5574,7 +5837,7 @@ immediately after the patch is acknowledged.
 | `h2_initial_connection_window`            | `u32`           | per-connection setup | `16777216`              | Connection receive window advertised to the peer (bytes, RFC 9113 §6.9.2); not enforced on inbound DATA                                                      |
 | `h2_max_concurrent_streams`               | `u32` (≥ 1)     | per-connection setup | `100`                   | `SETTINGS_MAX_CONCURRENT_STREAMS`                                                                                                                            |
 | `h2_stream_shrink_ratio`                  | `u32` (≥ 2)     | per-connection setup | `2`                     | Stream-slot Vec shrink threshold                                                                                                                             |
-| `h2_max_header_list_size`                 | `u32` (≥ 1)     | per-connection setup | `65536`                 | HPACK decoded header budget (`SETTINGS_MAX_HEADER_LIST_SIZE`). `0` refuses every request.                                                                    |
+| `h2_max_header_list_size`                 | `u32` (≥ 1)     | per-connection setup | `65536`                 | HPACK decoded header budget, announced in `SETTINGS_MAX_HEADER_LIST_SIZE` and enforced. `0` refuses every request.                                           |
 | `h2_max_header_table_size`                | `u32` (≥ 1)     | per-connection setup | `65536`                 | HPACK dynamic table size cap (`SETTINGS_HEADER_TABLE_SIZE`)                                                                                                  |
 | `h2_max_header_fields`                    | `u32` (≥ 1)     | per-connection setup | `128`                   | Materialized header fields per HEADERS/trailers block, cookie crumbs included (RFC 9113 §8.2.3); also the H1 chunked request trailer bound. `0` refuses every request. |
 | `h2_stream_idle_timeout_seconds`          | `u32`           | per-connection setup | `max(30, back_timeout)` | Per-stream idle timeout (slow-multiplex Slowloris defence). When unset, inherits `back_timeout` floored at 30 s; set explicitly to cap below `back_timeout`. |
@@ -5592,7 +5855,7 @@ immediately after the patch is acknowledged.
 | Field                | Type       | Mutability class | Default             | Notes                                                                                                                                     |
 | -------------------- | ---------- | ---------------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | `alpn_protocols`     | `string[]` | per-handshake    | `["h2","http/1.1"]` | Rebuilds the rustls `ServerConfig`. In-flight handshakes finish on the old config. Pass `--reset-alpn` on the CLI to restore the default. |
-| `strict_sni_binding` | `bool`     | per-handshake    | `true`              | Require `:authority`/`Host` covered by served cert SAN dNSName (RFC 6125 §6.4.3/6.4.4, CWE-346/CWE-444). Default-cert handshakes fall back to legacy SNI exact-match. Miss → 421 (RFC 9110 §15.5.20). |
+| `strict_sni_binding` | `bool`     | next H2 request / H1 connection | `true`              | Require `:authority`/`Host` covered by served cert SAN dNSName (RFC 6125 §6.4.3/6.4.4, CWE-346/CWE-444). When no certificate covers the SNI, the host must be the SNI itself. Miss → 421 (RFC 9110 §15.5.20). |
 | `disable_http11`     | `bool`     | per-handshake    | `false`             | Drop clients that do not negotiate `h2` via ALPN                                                                                          |
 
 The mTLS keys (`client_auth`, `client_ca_certificates`, `client_ca_crls`) change only together, through `client_auth_policy`. That field replaces the mode, the CAs and the CRLs in full, and is sent by `sozu reload` or by a client. The main process validates the new policy before it commits it. The patch travels on `UpdateHttpsListenerWithClientAuth`, which a worker that predates mutual TLS fails. A replacement can lower the policy, down to `none`, and it applies to new handshakes only. See [Refreshing CRLs and CAs](#refreshing-crls-and-cas).
@@ -5601,11 +5864,11 @@ The mTLS keys (`client_auth`, `client_ca_certificates`, `client_ca_crls`) change
 
 | Field             | Type            | Mutability class  | Default | Notes |
 | ----------------- | --------------- | ----------------- | ------- | ----- |
-| `public_address`  | `SocketAddr`    | session-at-accept | —       |       |
+| `public_address`  | `SocketAddr`    | session-at-accept | —       | Destination announced to the backends in the PROXY v2 header of a cluster with `send_proxy`; unset, the address the client connected to. On a listener that reads the ClientHello for SNI, the value is read once the backend is connected |
 | `expect_proxy`    | `bool`          | session-at-accept | `false` |       |
 | `proxy_protocol_trusted_sources` | `string[]` | session-at-accept | `[]` (any peer) | The peers allowed to send the PROXY protocol header; replaced whole, an empty list lets any peer in again. Requires `expect_proxy` |
-| `front_timeout`   | `u32` (seconds) | session-at-accept | `60`    |       |
-| `back_timeout`    | `u32` (seconds) | session-at-accept | `30`    |       |
+| `front_timeout`   | `u32` (seconds) | session-at-accept | `60`    | Forms one idle timeout with `back_timeout`: a byte received from either side restarts both, and the shorter one closes the connection |
+| `back_timeout`    | `u32` (seconds) | session-at-accept | `30`    | See `front_timeout`. To keep idle connections longer than 30 seconds, raise both |
 | `connect_timeout` | `u32` (seconds) | session-at-accept | `3`     |       |
 | `drain_timeout_seconds` | `u32` (seconds) | at soft stop | `0` | How long a TCP session keeps forwarding after a soft stop; `0` closes it at once. Read when the soft stop runs, so it applies to sessions already open |
 
@@ -5617,7 +5880,7 @@ captured value. `address` and `active` are bind-only — change them with
 
 | Field                  | Type            | Mutability class | Default | Notes                                                                 |
 | ---------------------- | --------------- | ---------------- | ------- | --------------------------------------------------------------------- |
-| `public_address`       | `SocketAddr`    | flow-at-admit    | —       | Source address reported to backends / logs                            |
+| `public_address`       | `SocketAddr`    | flow-at-admit    | —       | Destination announced to the backends in the PROXY v2 header of a cluster with `send_proxy_protocol`; unset, the bound address. With `proxy_protocol_every_datagram`, the next datagram of an open flow already carries the new value |
 | `front_timeout`        | `u32` (seconds) | flow-at-admit    | `30`    | Client flow idle timeout                                              |
 | `back_timeout`         | `u32` (seconds) | flow-at-admit    | `30`    | Upstream flow idle timeout                                            |
 | `max_rx_datagram_size` | `u32` (bytes)   | flow-at-admit    | `1500`  | Clamped to the effective `buffer_size`                                |
@@ -5664,24 +5927,30 @@ sozu listener http  update -a 0.0.0.0:80   --sozu-id-header "X-Edge-Id"
 sozu listener https update -a 0.0.0.0:8443 --sozu-id-header "X-Edge-Id"
 ```
 
-The new header name takes effect for sessions accepted after the patch.
-Previously accepted sessions continue to inject the old `Sozu-Id` header until
-they close.
+New connections use the new header name at once, and an open HTTP/2 connection
+uses it from its next request on. An HTTP/1.1 connection opened before the patch
+keeps `Sozu-Id` until it closes.
 
 ### Observability
 
-Two worker metrics track update outcomes:
-
-| Metric                   | Description                                                 |
-| ------------------------ | ----------------------------------------------------------- |
-| `listener.updated`       | Incremented each time a worker successfully applies a patch |
-| `listener.update_failed` | Incremented when the worker-side apply returns an error     |
-
-The control-plane command server also emits a `LISTENER_UPDATED` event on the
-`SubscribeEvents` bus (carrying the listener address and type) and writes a
-structured audit log line at `info!` level in the MUX `Session(...)` layout. See
+The main process writes what became of an update in its audit log, at `info!`
+level and in the `Command(...)` layout. An update it accepts has two lines, one
+when it is sent to the workers and one when they have answered; an update it
+refuses has one. A failure is a line with `result=err`, whose `error_code` and
+`fanout` tell where it failed: no metric counts the failures alone. See
 [`observability.md`](observability.md#control-plane-audit-trail) for the full
 format.
+
+Each of these lines also publishes a `LISTENER_UPDATED` event on the
+`SubscribeEvents` bus, which carries the address of the listener, and counts once
+in a metric of the main process:
+
+| Metric                          | Incremented for each audit line of |
+| ------------------------------- | ---------------------------------- |
+| `config.http_listener_updated`  | `sozu listener http update`        |
+| `config.https_listener_updated` | `sozu listener https update`       |
+| `config.tcp_listener_updated`   | `sozu listener tcp update`         |
+| `config.udp_listener_updated`   | `sozu listener udp update`         |
 
 The same bus carries `EventKind::ClusterRecovered` (proto tag 29) on the
 `AllDown → Available` transition for any cluster that previously emitted
@@ -5691,25 +5960,34 @@ event get the recovery side for free without polling
 
 #### Access-log `message` field on timeout
 
-When a session terminates on a timeout, Sōzu populates the access-log `message`
-field with a stable, structured token so dashboards and log-pipeline rules can
-attribute the outcome without inspecting the HTTP status. The vocabulary is
-closed (operator-visible API once shipped):
+When a timeout ends a request, the `message` field of its access log is a fixed
+token that names the timeout, so that dashboards and log rules can tell which
+side was late without reading the HTTP status:
 
-| Token                            | Trigger                                                                                                                                                                                                                                                                                                                                       | Status seen by client                      |
-| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
-| `client_timeout`                 | Frontend timer fired while waiting for the request to arrive (`StreamState::Idle` in the mux path, which serves both H1 and H2)                                                                                                                                                                                                   | `408 Request Timeout`                      |
-| `client_timeout_during_response` | Frontend timer fired while the request was linked to a backend that had not yet answered, including during connection failover before any backend accepted — ambiguous case where timeout responsibility should already have switched. Mapped to gateway-timeout for client clarity | `504 Gateway Timeout`                      |
-| `backend_timeout`                | Backend timer fired on an established backend connection before any response byte arrived — backend stuck pre-headers (a connection still being established fails over to another backend instead, see `max_connection_attempts`). The invariant-break arm (an idle stream on the backend side) collapses into the same token because the operator-visible cause is identical; the internal `error!` log keeps the diagnostic signal for sozu maintainers | `504 Gateway Timeout`                      |
-| `backend_response_timeout`       | Backend timer fired while the response body was streaming — partial response in flight. Mux replies with `RST_STREAM` (`H2Error::InternalError`); H1 forcibly closes the session because no default-answer can replace an in-flight response body                                                                                             | `RST_STREAM` (mux) / connection close (H1) |
+| Token                            | Trigger | Status seen by client |
+| -------------------------------- | ------- | --------------------- |
+| `client_timeout`                 | Frontend timer of an HTTP/1.1 connection that waits for a request: its head did not arrive whole within `request_timeout`, or a kept-alive connection sent nothing for `front_timeout`. An HTTP/2 connection that waits for a request is closed without an access log | `408 Request Timeout` |
+| `client_timeout_during_response` | Frontend timer while the request waits on a backend that has sent no response byte, including while the connections to the backends fail over; or while part of the response waits for a client that takes none of it | `504 Gateway Timeout`, or a cut response once it has started |
+| `backend_timeout`                | Backend timer on an established backend connection before any response byte arrived (a connection still being established fails over to another backend instead, see `max_connection_attempts`) | `504 Gateway Timeout` |
+| `backend_response_timeout`       | Backend timer after the response started. No answer can replace a response under way: HTTP/2 resets the stream with `RST_STREAM(INTERNAL_ERROR)`, HTTP/1.1 closes the connection | a cut response |
+| `H2::IdleTimeout`                | An HTTP/2 stream moved no byte in either direction for `h2_stream_idle_timeout_seconds` | `RST_STREAM(CANCEL)` |
+| `H2::WindowStall`                | An HTTP/2 client kept its receive window closed on a response for `h2_stream_idle_timeout_seconds` | `RST_STREAM(CANCEL)` |
 
-Non-timeout default-answer paths (e.g. 503 from `Router::route_from_request`,
-401 from auth, 301 from redirects) leave the field as `None` and the access log
-emits `message: None` exactly as before. One non-timeout outcome carries its own token: a request
-refused by a `redirect = "silent_close"` frontend is logged with message
-`silent_close` and status `444`, a status that never reaches the wire (the
-client gets a closed connection or an `RST_STREAM(CANCEL)`). Sessions that complete normally are
-also unaffected.
+Every other HTTP request has a message too, which says how it ended:
+
+| Message                         | Meaning |
+| ------------------------------- | ------- |
+| `H1::Complete`, `H2::Complete`  | The response has been written, whether a backend sent it or Sōzu answered itself (301, 401, 404, 503...). Read the status to tell a success from a failure |
+| `H1::Upgrade`                   | The client has the `101` of an upgrade; the tunnel that follows logs its own line when it ends |
+| `H1::Interim`                   | The backend was lost behind an interim response (`1xx`), and the connection closes without a final one |
+| `H2::ResetFrame`                | The client reset the stream |
+| `H2::Reset`                     | Sōzu reset the stream, for a request it refuses for example |
+| `session close`                 | The client connection closed, or was closed, before the end of the response |
+| `silent_close`                  | A `redirect = "silent_close"` frontend refused the request. The status is `444`, which never reaches the wire: the client gets a closed connection or an `RST_STREAM(CANCEL)` |
+
+A TCP or WebSocket session that ends normally has no message; one that ends on
+an error or a timeout has a text that describes it, such as
+`backend socket timeout`.
 
 #### Backend health checks
 
@@ -5793,10 +6071,11 @@ are provided again with a complete ordered match. A saved state is authoritative
 at startup, on reload and for `LoadState`, `RemoveCluster` included: for a
 cluster it adds, removes or rewrites, a foreign or stale epoch cannot activate a
 value by carrying the same cluster name, and the same-name `value_file` entry of
-the configuration cannot resurrect a removed health check. Re-injecting the
-exact ordered headers with `--header-file` is how the values come back; the saved
-state never contains them. A value never appears in the
-saved state, in a query response, in a log line or in `Debug` output.
+the configuration cannot resurrect a removed health check. The values come back
+with `sozu reload`, when the configuration file declares the headers, or with
+`--header-file` and the exact ordered headers; the saved state never contains
+them. A value never appears in the saved state, in a query response, in a log line
+or in `Debug` output.
 
 ##### Fail-open and fail-closed
 
@@ -5908,11 +6187,19 @@ Metrics are sent at most once per second per key (if updated). Cluster/backend
 metrics that have not been updated for 10 minutes are automatically dropped from
 the network drain.
 
+A name says which process sends the metric: `sozu.WRK-00.<key>` for the first
+worker, `sozu.MAIN.<key>` for the main process, or the tag `origin=WRK-00` or
+`origin=MAIN` with `tagged_metrics = true`. The main process sends the
+`config.*` counters, the `configuration.*` gauges and the `events_socket.*`
+metrics.
+
 A datagram holds whole lines and at most 502 bytes, unless one line is longer.
-On Linux, each process keeps up to 16 kB of lines in memory and sends them in
-batches. While the collector refuses datagrams or the socket buffer is full, a
-line that does not fit is refused whole. A counter or a gauge then stays pending
-and is written again on a later turn of the event loop; the timing samples
+On Linux, a worker keeps up to 16 kB of lines in memory and sends them in
+batches; the main process, which has few, sends each line at once. A worker that
+ends a soft stop and a main process that stops send the last values of their
+metrics first. While the collector refuses datagrams or the socket buffer is
+full, a line that does not fit is refused whole. A counter or a gauge then stays
+pending and is written again on a later turn of the event loop; the timing samples
 queued at that moment are dropped.
 
 #### Metrics scopes (local CLI vs network drain)
@@ -5949,6 +6236,30 @@ queued at that moment are dropped.
   successive snapshots as windowed counts. Histograms accumulate every
   sample since worker start, so percentiles in the CLI snapshot are
   lifetime values, not windowed.
+
+#### Merged value of a gauge
+
+`sozu metrics get`, `sozu top` and the Prometheus connector show one value for
+all the workers. Counters and histograms are added, and a percentile is the
+highest of the workers. A gauge is added too, except these:
+
+| Gauge                                                                                                       | Merged value                                                    |
+| ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `slab.usage_percent`, `slab.accept_threshold_percent`, `buffer.usage_percent`, `client.connections_percent` | the highest: the fullest worker                                 |
+| `cluster.total_backends`                                                                                    | the highest: every worker has the same backends                 |
+| `cluster.available_backends`, `health_check.healthy_backends`, `backend.available`                          | the lowest: the worker that finds the fewest backends available |
+| `tls.cert.min_expires_at_seconds`                                                                           | the lowest: the first certificate to expire                     |
+| `process.uptime_seconds`                                                                                    | the lowest: the worker started last                             |
+
+A worker that has not given a gauge yet does not count. `server.live` and
+`accept_queue.backpressure` are `0` or `1` on each worker, so their merged value
+is the number of workers that accept traffic, or whose accept gate is closed.
+A worker counts the available backends of a cluster again when it routes a request
+to it, when a health check ends and when the configuration changes. Without a
+health check, a worker that receives no request for the cluster keeps its last
+value, so a merged `0` can come from that worker alone.
+`sozu metrics get --workers` shows the value of each worker, and the network
+drain sends the metrics of each worker unmerged.
 
 #### Cardinality knob (`metrics.detail`)
 
@@ -6221,7 +6532,7 @@ once.
 | `http.active_requests` | gauge   | proxy                   | Currently in-flight requests                                                                                                                                                                                                   |
 | `http.e2e.http11`      | counter | proxy                   | Completed HTTP/1.1 request/response cycles                                                                                                                                                                                     |
 | `http.e2e.h2`          | counter | proxy                   | Completed HTTP/2 request/response cycles                                                                                                                                                                                       |
-| `http.errors`          | counter | proxy, cluster, backend | General HTTP processing errors. Labels are filtered centrally per `metrics.detail`: `process` / `frontend` collapse to a proxy-wide counter, `cluster` (default) attributes per cluster, `backend` keeps the per-backend split |
+| `http.errors`          | counter | proxy, cluster, backend | Requests that got no complete answer: an HTTP/2 stream reset by the client or by Sōzu, or an HTTP/1.1 connection closed after a parse error or behind a response that its backend cut. The answers Sōzu makes itself count in `http.<status>.errors` instead. Labels are filtered centrally per `metrics.detail`: `process` / `frontend` collapse to a proxy-wide counter, `cluster` (default) attributes per cluster, `backend` keeps the per-backend split |
 | `tcp.requests`         | counter | proxy                   | TCP proxy connection requests                                                                                                                                                                                                  |
 
 #### Byte counters
@@ -6250,7 +6561,9 @@ p90, p99, p99.9, p99.99, p99.999, p100) and sent as `|ms` values over StatsD.
 
 #### Response status classes
 
-Incremented per backend response (scope: cluster + backend for `1xx`–`5xx`).
+Incremented for each response, whether a backend sent it or Sōzu answered itself.
+It counts under the cluster and the backend of the request, and for the whole
+proxy when the request has none, such as the 404 of an unknown host.
 Buckets are emitted for every response with a status; per-code counters below
 are emitted in addition to the bucket for the eighteen short-listed codes Sōzu
 either generates as a default answer or that operators routinely chart. Status
@@ -6273,39 +6586,44 @@ stays bounded.
 
 #### Default answer / error responses
 
-Incremented when Sōzu generates a default error response instead of proxying:
+Incremented when Sōzu generates a default error response instead of proxying. An
+answer given while the request has no cluster counts for the whole proxy: no
+frontend matches, or the frontend itself refuses or redirects. Once the request
+has a cluster, and then a backend, the answer counts under them instead, as far
+as [`metrics.detail`](#cardinality-knob-metricsdetail) keeps them.
 
 | Metric                                 | Type    | Scope | Description                                                                                                              |
 | -------------------------------------- | ------- | ----- | ------------------------------------------------------------------------------------------------------------------------ |
-| `http.301.redirection`                 | counter | proxy | 301 Moved Permanently (HTTP→HTTPS redirect, `RedirectPolicy::Permanent`)                                                 |
+| `http.301.redirection`                 | counter | proxy, cluster | 301 Moved Permanently: `https_redirect` of a cluster, counted under it, or `RedirectPolicy::Permanent` of a frontend, counted for the proxy |
 | `http.302.redirection`                 | counter | proxy | 302 Found (`RedirectPolicy::Found` — UA may rewrite POST → GET)                                                          |
 | `http.308.redirection`                 | counter | proxy | 308 Permanent Redirect (`RedirectPolicy::PermanentRedirect` — method MUST be preserved)                                  |
 | `http.redirect_template.compile_error` | counter | proxy | Operator-supplied per-frontend `redirect_template` failed to compile at request time; the listener default fired instead |
-| `http.400.errors`                      | counter | proxy | 400 Bad Request (cannot parse hostname)                                                                                  |
+| `http.400.errors`                      | counter | proxy, cluster, backend | 400 Bad Request (cannot parse hostname)                                                                                  |
 | `http.rewritten_path_refused`          | counter | proxy | Request answered 400 because the path its frontend's `rewrite_path` produced does not start with `/` once an empty path or a query alone is given its `/`, carries a segment named `.` or `..` (`%2e`-encoded included, the name ending at `;`, `%3b` or `#`) before its first `?`, or holds a CR, LF, NUL or SP byte; see "Frontend redirect, URL rewrite, and custom headers". Also counted in `http.400.errors` |
 | `http.rewritten_host_refused`          | counter | proxy | Request answered 400 because the host its frontend's `rewrite_host` produced is not `host[:port]`: a name of ASCII letter, digit, `-` and `_` labels (at most 253 bytes) or a bracketed IPv6 literal, then an optional port 1..=65535; see "Frontend redirect, URL rewrite, and custom headers". Also counted in `http.400.errors` |
 | `http.401.errors`                      | counter | proxy | 401 Unauthorized                                                                                                         |
 | `http.403.errors`                      | counter | proxy | 403 Forbidden (a `redirect = "answer"` frontend with `answer_status = 403`)                                              |
 | `http.404.errors`                      | counter | proxy | 404 Not Found (no matching cluster)                                                                                      |
 | `http.408.errors`                      | counter | proxy | 408 Request Timeout                                                                                                      |
-| `http.413.errors`                      | counter | proxy | 413 Payload Too Large                                                                                                    |
+| `http.413.errors`                      | counter | proxy | 413 Payload Too Large (the head of an HTTP/1.1 request does not fit in `buffer_size`)                                    |
+| `http.421.errors`                      | counter | proxy | 421 Misdirected Request (the request names a host that the certificate of its connection does not cover, see `strict_sni_binding`) |
 | `http.500.errors`                      | counter | proxy | 500 Internal Server Error (a `redirect = "answer"` frontend with `answer_status = 500`)                                  |
-| `http.502.errors`                      | counter | proxy | 502 Bad Gateway                                                                                                          |
-| `http.503.errors`                      | counter | proxy | 503 Service Unavailable (no backend available, or `max_connection_attempts` spent on failed connections)                 |
-| `http.504.errors`                      | counter | proxy | 504 Gateway Timeout                                                                                                      |
-| `http.507.errors`                      | counter | proxy | 507 Insufficient Storage (buffer full)                                                                                   |
+| `http.502.errors`                      | counter | proxy, cluster, backend | 502 Bad Gateway                                                                                                          |
+| `http.503.errors`                      | counter | proxy, cluster, backend | 503 Service Unavailable (no backend available, or `max_connection_attempts` spent on failed connections)                 |
+| `http.504.errors`                      | counter | proxy, cluster, backend | 504 Gateway Timeout                                                                                                      |
+| `http.507.errors`                      | counter | proxy, cluster, backend | 507 Insufficient Storage (the head of a response of an HTTP/1.1 backend does not fit in `buffer_size`)                   |
 | `http.other.errors`                    | counter | proxy | Non-standard error response code (mux path only)                                                                         |
 
 #### Parse errors
 
 | Metric                                      | Type    | Scope | Description                                                                                                                                                                                     |
 | -------------------------------------------- | ------- | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `http.frontend_parse_errors`                 | counter | proxy | Frontend request parsing failures (malformed HTTP/1.1 or HPACK decode errors in HTTP/2)                                                                                                        |
+| `http.frontend_parse_errors`                 | counter | proxy | Frontend request parsing failures (malformed HTTP/1.1, an HTTP/1.1 head that does not fit in `buffer_size`, or HPACK decode errors in HTTP/2)                                                  |
 | `http.frontend.transfer_encoding_smuggling`  | counter | proxy | H1 request rejected (400) for ambiguous `Transfer-Encoding` framing: more than one non-elided `Transfer-Encoding` header, or one that lists `chunked` more than once (e.g. `chunked, chunked`), or one in an HTTP/1.0 request, or one whose final coding is not `chunked` (e.g. `chunked, gzip`), or one present without kawa adopting chunked framing (RFC 9110 §7.6 / RFC 9112 §6.1; #726). Whitespace around a coding is not ambiguity — kawa >= 0.7.1 excludes it from the field value (RFC 9112 §5), so `chunked\t` frames as chunked and is forwarded canonically rather than counted here |
 | `http.frontend.content_length_invalid`      | counter | proxy | H1 request rejected (400) by Sōzu's own check because its forwarded `Content-Length` value is not `1*DIGIT` — e.g. `+5`, which kawa 0.7.1 framed as 5 and forwarded verbatim (RFC 9110 §8.6 / RFC 9112 §6.3; #1652). Since kawa 0.7.2 the parser refuses such a value first, so the request is still answered 400 but this counter stays at zero unless kawa regresses (defense in depth). A leading-zero value such as `005` is `1*DIGIT` and is not counted. Also counted in `http.frontend_parse_errors` |
 | `http.frontend.request_target_fragment`     | counter | proxy | H1 request rejected (400) before routing because its request-target carries a `#`, in any form: `/panel#`, `/a?b#c`, `http://host/panel#`, `http://host#/x`. RFC 9112 §3.2 leaves the fragment out of a request-target; routed raw, `/panel#` missed an `EQUALS`, an anchored `REGEX` or a `REGEX_PATH` rule for `/panel` and reached a broader frontend of the same host without its `required_auth` or deny. A percent-encoded `%23` is not a fragment and is not counted. The HTTP/2 counterpart is `h2.headers.rejected.invalid_path`. Also counted in `http.frontend_parse_errors`, except for a request read pipelined behind the previous one on a keep-alive connection, which is answered 400 without that increment |
 | `http.frontend.connect_method`              | counter | proxy | H1 request rejected (400) before routing because its method is `CONNECT`, in any case. `CONNECT` asks for a tunnel (RFC 9110 §9.3.6) and Sōzu sets up none: the request used to be forwarded as any other, to the cluster its authority routed to, and the backend's answer relayed as an ordinary response. The HTTP/2 counterpart is `h2.headers.rejected.connect_method`. Also counted in `http.frontend_parse_errors`, except for a request read pipelined behind the previous one on a keep-alive connection, which is answered 400 without that increment |
-| `http.backend_parse_errors`                  | counter | proxy | Backend response parsing failures                                                                                                                                                              |
+| `http.backend_parse_errors`                  | counter | proxy | Backend response parsing failures, the HTTP/1.1 head that does not fit in `buffer_size` included                                                                                               |
 | `http.trailer.field_limit_exceeded`       | counter | proxy | H1 chunked requests refused because their trailer section carried more fields than the listener's `h2_max_header_fields`, elided fields included (#1701). One increment per request; the request is answered 400, or its response cut if the backend already started it |
 | `http.trailer.forbidden_field_elided`     | counter | proxy | Trailer fields elided from an H1 chunked request because RFC 9110 §6.5.1 keeps their name out of trailers: framing, routing, request modifiers, authentication, content processing or connection-specific fields, the list `TRAILER_FORBIDDEN_FIELDS` (#1701). One increment per field; the request is still forwarded. The H2 frontend counts the same drop in `h2.trailer.forbidden_field_elided` |
 | `http.trailer.spoof_vector_elided`          | counter | proxy | Trailer fields elided from an H1 chunked request because their name is a forwarding header a trailer must not carry — `X-Real-IP`, `X-Forwarded-For`, `Forwarded`, `X-Request-Id`, `X-Forwarded-Proto`, `X-Forwarded-Port` or `X-Forwarded-Host`, in any case (RFC 9110 §6.5.1; #1689). One increment per field; the request is still forwarded. The H2 frontend counts the same drop in `h2.trailer.spoof_vector_elided` |
@@ -6818,20 +7136,27 @@ The `x_request_id` access-log field (wire tag `ProtobufAccessLog.x_request_id`
 
 Five additional access-log fields surface the negotiated TLS metadata and the
 upstream-attested forwarded chain. They are wire-compatible appends to
-`ProtobufAccessLog` (tags 25–29) and are populated end-to-end on H1 and H2 mux
-paths, plus the WSS post-upgrade pipe. Pure plaintext paths (HTTP, WS, TCP) emit
-`None` for all five.
+`ProtobufAccessLog` (tags 25–29). Which of them are filled depends on the session:
+
+- an HTTP request, over HTTP/1.1 or HTTP/2, has the five on an HTTPS listener,
+  and only `xff_chain` on an HTTP listener;
+- a WebSocket has no `xff_chain` on the line written when it ends, and has the
+  four others if it runs over TLS;
+- a TCP session routed by its SNI has the `tls_sni` it was routed on and, in
+  `tls_alpn`, the first protocol the client offered. Sōzu does not terminate that
+  TLS session, so `tls_version` and `tls_cipher` stay empty;
+- any other TCP session has none.
 
 | Field         | Wire tag                            | Source                                                                  | Notes                                                                                                                                                                                                                               |
 | ------------- | ----------------------------------- | ----------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `tls_version` | `ProtobufAccessLog.tls_version` #25 | `rustls_version_label(handshake.session.protocol_version())`            | Short form (e.g. `TLSv1.3`). Captured once at handshake completion in `crates/lib/src/https.rs::upgrade_handshake`. `None` when rustls reports an unknown variant.                                                                         |
 | `tls_cipher`  | `ProtobufAccessLog.tls_cipher` #26  | `rustls_ciphersuite_label(handshake.session.negotiated_cipher_suite())` | Short form (e.g. `TLS_AES_128_GCM_SHA256`). `None` when rustls reports an unsupported cipher.                                                                                                                                       |
-| `tls_sni`     | `ProtobufAccessLog.tls_sni` #27     | `handshake.session.server_name()`                                       | Pre-lowercased, no port. Same value the routing layer uses to enforce the SNI ↔ `:authority` binding. `None` when the client omitted SNI.                                                                                           |
-| `tls_alpn`    | `ProtobufAccessLog.tls_alpn` #28    | ALPN negotiation in `upgrade_handshake`                                 | `h2`, `http/1.1`, or `None` when no ALPN was negotiated.                                                                                                                                                                            |
+| `tls_sni`     | `ProtobufAccessLog.tls_sni` #27     | `handshake.session.server_name()`                                       | Pre-lowercased, no port. Same value the routing layer uses to enforce the SNI ↔ `:authority` binding. `None` when the client omitted SNI. On an SNI-routed TCP session, the name read in the ClientHello.                           |
+| `tls_alpn`    | `ProtobufAccessLog.tls_alpn` #28    | ALPN negotiation in `upgrade_handshake`                                 | `h2`, `http/1.1`, or `None` when no ALPN was negotiated. On an SNI-routed TCP session, the first protocol the client offered, when it is one of these two.                                                                          |
 | `xff_chain`   | `ProtobufAccessLog.xff_chain` #29   | Verbatim `X-Forwarded-For` header value                                 | Snapshotted in `editor.rs::on_request_headers` _before_ Sōzu appends its own peer hop, so the log records the upstream-attested chain (e.g. `203.0.113.5, 198.51.100.10`). `None` when the request has no `X-Forwarded-For` header. |
 
-TLS fields are connection-scoped: they are stamped once on the mux `Context` at
-handshake time and propagated to every per-stream `HttpContext` via
+On an HTTPS listener the TLS fields are connection-scoped: they are stamped once
+on the mux `Context` at handshake time and propagated to every per-stream `HttpContext` via
 `Context::create_stream`, so an H2 connection multiplexing N streams pays the
 cost once. The labels are `&'static str` borrows into rustls's static label
 tables — no per-request allocation.
@@ -6852,8 +7177,7 @@ helper multiplies by 1000 before exposing the same `Duration`.
 
 `None` on AF_UNIX or any FSM state where `TCP_INFO` is not usable
 (pre-handshake, dead socket). Real implementations exist for Linux, FreeBSD,
-NetBSD, OpenBSD, DragonFly, macOS and iOS; non-Unix stub builds short-circuit
-to `None`.
+NetBSD, OpenBSD, macOS and iOS; non-Unix stub builds short-circuit to `None`.
 
 ##### When each cell is measured
 
@@ -6987,9 +7311,9 @@ behind each reject reason.
 > writing a large request in one go — kept the frontend selected as readable
 > while its backend was still connecting, even though a routed preread
 > deliberately reads nothing more. The event loop re-entered that dispatch
-> until the 10 000-iteration safety breaker tripped: the worker logged
-> `Handling session went through 10000 iterations, there's a probable infinite
-> loop bug`, incremented `tcp.infinite_loop.error`, and closed a healthy
+> until the limit of 100 000 passes was reached: the worker logged
+> `Handling session went through 100000 iterations, there's a probable infinite
+> loop bug, closing the connection`, incremented `tcp.infinite_loop.error`, and closed a healthy
 > connection that had delivered none of the client's bytes. The symptom is a
 > `tcp.infinite_loop.error` rising in step with `tcp.sni_preread.routed` while
 > `tcp.read.error` and `tcp.write.error` stay flat. Nothing to configure: the fix is in the datapath,
@@ -7001,12 +7325,12 @@ behind each reject reason.
 | Metric                             | Type    | Scope | Description                                                                             |
 | ---------------------------------- | ------- | ----- | --------------------------------------------------------------------------------------- |
 | `socket.write.infinite_loop.error` | counter | proxy | TCP socket write loop safety breaker triggered                                          |
-| `tcp.read.error`                   | counter | proxy | TCP socket read error                                                                   |
+| `tcp.read.error`                   | counter | proxy | Read or splice that failed on a plain TCP socket, frontend or backend, with an error other than a peer reset (`tcp.read.reset`) or a refused connection: a peer that stopped answering, for instance |
 | `tcp.read.reset`                   | counter | proxy | Peer reset seen by a plain TCP read or splice from the socket                           |
-| `tcp.write.error`                  | counter | proxy | TCP socket write error, a peer reset met by a `send` included                           |
+| `tcp.write.error`                  | counter | proxy | Write or splice that failed on a plain TCP socket, a peer reset met by a `send` included (one met by a splice is in `tcp.write.reset` alone) |
 | `tcp.write.reset`                  | counter | proxy | Peer reset seen by a plain TCP write or splice to the socket                            |
 | `tcp.infinite_loop.error`          | counter | proxy | TCP session event loop safety breaker triggered                                         |
-| `rustls.read.error`                | counter | proxy | TLS read error                                                                          |
+| `rustls.read.error`                | counter | proxy | TLS frontend read that failed: an error of the socket other than a peer reset (`rustls.read.reset`), or, after the handshake, a record that does not decrypt or parse or a fatal alert from the client. A handshake that fails on what the client sent is in `tls.handshake.failed.*` |
 | `rustls.read.reset`                | counter | proxy | Peer reset seen by a TLS frontend read, during the handshake or after it                |
 | `rustls.write.error`               | counter | proxy | TLS write error, a peer reset included                                                  |
 | `rustls.write.reset`               | counter | proxy | Peer reset seen by a TLS frontend write, during the handshake or after it               |
@@ -7030,19 +7354,20 @@ guaranteed not to underflow on close / timeout / shed / error paths.
 
 | Metric                   | Type    | Scope            | Description                                                                                                                          |
 | ------------------------ | ------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `udp.datagrams.in`       | counter | cluster, backend | Client datagrams received                                                                                                           |
-| `udp.datagrams.out`      | counter | cluster, backend | Datagrams forwarded (to backend) and returned (to client)                                                                          |
-| `udp.bytes.in`           | counter | cluster, backend | Bytes received from clients                                                                                                         |
-| `udp.bytes.out`          | counter | cluster, backend | Bytes sent (to backend and back to client)                                                                                         |
+| `udp.datagrams.in`       | counter | proxy            | Client datagrams forwarded to a backend. The ones Sōzu drops on arrival are in `udp.datagrams.dropped`                              |
+| `udp.datagrams.out`      | counter | proxy            | Backend datagrams returned to the client                                                                                           |
+| `udp.bytes.in`           | counter | proxy            | Payload bytes of the datagrams counted in `udp.datagrams.in`, without the PROXY protocol header Sōzu adds                           |
+| `udp.bytes.out`          | counter | proxy            | Payload bytes of the datagrams counted in `udp.datagrams.out`                                                                      |
 | `udp.active_flows`       | gauge   | proxy            | Currently tracked flows (one connected upstream socket each). Never underflows                                                     |
-| `udp.flows.created`      | counter | cluster, backend | Flows admitted and tracked                                                                                                          |
-| `udp.flows.evicted`      | counter | cluster, backend | Flows torn down (idle timeout / `responses` reached / `requests` reached / drain / listener removal or soft-stop / an admitted flow whose upstream connect failed or found no backend / displaced from a full table) |
+| `udp.flows.created`      | counter | proxy            | Flows admitted and tracked                                                                                                          |
+| `udp.flows.evicted`      | counter | proxy            | Flows torn down (idle timeout / `responses` reached / `requests` reached / drain / listener removal or soft-stop / an admitted flow whose upstream connect failed or found no backend / displaced from a full table) |
 | `udp.flows.evicted.table_full` | counter | proxy      | Flows that were not yet a conversation and gave their slot to a new flow because the table was at `max_flows` (also counted in `udp.flows.evicted`). One per new flow admitted on a full table. See [A full UDP flow table](#a-full-udp-flow-table) |
 | `udp.flows.shed`         | counter | proxy            | New flows dropped: at the `max_flows` cap when every flow of the table is a conversation (or the table is over a cap that was lowered), at a per-source flow limit, or on `EMFILE`/`ENFILE`. No existing flow is closed for a flow counted here |
 | `udp.flows.shed.source_limit` | counter | proxy       | New flows dropped at the cluster's `max_connections_per_ip` / `max_connections_per_subnet` flow limit (also counted in `udp.flows.shed`) |
-| `udp.datagrams.dropped`  | counter | proxy            | Datagrams dropped, by reason: `invalid` / `truncated` / `no-backend` / `shed` / `wq-full` (write-queue full) / `unknown-flow` / `send-error` |
+| `udp.datagrams.dropped`  | counter | proxy            | Datagrams dropped on arrival or lost on their way out: the sum of the reasons in the next row. One lost on its way out (`wq_full`, `send_error`, and `unknown_flow` when its socket is gone) is also in `udp.datagrams.in` or `udp.datagrams.out`, which count a datagram before it is sent |
+| `udp.datagrams.dropped.<reason>` | counter | proxy    | Datagrams dropped for one reason: `invalid` (empty), `truncated` (larger than `max_rx_datagram_size`), `no_backend` (no cluster on the listener, or no backend to send to), `shed` (it would have opened a flow over a limit, or on a worker that is stopping), `unknown_flow` (its flow or its socket is gone), `wq_full` (too many datagrams already waited for the same socket to become writable), `send_error` (the system refused to send it) |
 | `udp.backend.health`     | counter | proxy            | Transitions seen by the `udp.health` probers: a backend marked UP or DOWN. The `backend.available` gauge says which backends are up    |
-| `udp.flow.duration`      | time    | cluster, backend | Flow lifetime, from admission to teardown                                                                                          |
+| `udp.flow.duration`      | time    | proxy            | Flow lifetime, from admission to teardown                                                                                          |
 
 #### Other
 
@@ -7052,7 +7377,7 @@ guaranteed not to underflow on close / timeout / shed / error paths.
 | `http.mux.loop_budget_yield`   | counter | proxy            | HTTP session paused at its loop iteration budget while moving bytes; the event loop resumes it after the next poll (not an error) |
 | `http.failed_backend_matching` | counter | proxy            | Frontend matched but no backend could be selected            |
 | `http.path_divergence`         | counter | proxy            | Request answered 400 because a reading of its path (a canonical form or a partial normalization, after one of the decodings of its escapes, of the path as sent or as a WHATWG URL parser leaves it) selects another frontend than the path as received, which selected one (a path that selects no frontend is answered 404 and not checked), or because its path does not start with `/` (other than an empty path, a bare query and `OPTIONS *`) (see "Non-canonical request paths"); not counted in `http.failed_backend_matching`. Increment site: `crates/lib/src/protocol/mux/router.rs` |
-| `http.early_response_close`    | counter | proxy            | Client closed before response was fully sent                 |
+| `http.early_response_close`    | counter | proxy            | Never emitted since 2.0.0: `http.close.request_incomplete` counts a response that ends before its request |
 | `http.close.request_incomplete` | counter | proxy          | H1 client connection closed because the response completed before the request was received whole (the rest of the body is never read as a request; it is drained and dropped for up to `request_timeout` and 4 MiB before the close) |
 | `http.forwarded_malformed_elided` | counter | proxy          | Client `Forwarded` line removed as not RFC 7239 §4, once per line (`both` and `rfc7239` only) |
 | `http.client_forwarding_header_elided` | counter | proxy     | Client forwarding header removed because the listener sets `elide_client_forwarding_headers`, once per field |
@@ -7092,7 +7417,7 @@ Or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-sozu-lib = { path = "lib", features = ["opentelemetry"] }
+sozu-lib = { path = "crates/lib", features = ["opentelemetry"] }
 ```
 
 ### How it works
@@ -7191,10 +7516,19 @@ before any byte sent by the client is read from the socket.
 
 It is supported by HTTP, HTTPS and TCP proxies.
 
+The header may carry IPv4 or IPv6 addresses. A header of another address family,
+`AF_UNIX` included, closes the connection and is counted in
+`proxy_protocol.errors`, or in `tcp.sni_preread.rejected.proxy_header_invalid` on
+a TCP listener that reads the ClientHello for SNI. A header without an address
+(the family `AF_UNSPEC`, or the `LOCAL` command that a load balancer sends for
+its own health checks) is accepted on a TCP listener, where the client is then
+the peer of the connection. An HTTP or HTTPS listener closes the connection.
+
 _Configuration:_
 
 ```toml
 [[listeners]]
+protocol = "http"
 address = "0.0.0.0:80"
 expect_proxy = true
 ```
@@ -7281,18 +7615,35 @@ _Configuration:_
 
 ```toml
 [[listeners]]
+protocol = "tcp"
 address = "0.0.0.0:81"
 
 [clusters]
 [clusters.NameOfYourTcpCluster]
+protocol = "tcp"
 send_proxy = true
 frontends = [
   { address = "0.0.0.0:81" }
+]
+backends = [
+  { address = "127.0.0.1:1026" }
 ]
 ```
 
 NOTE: Only for TCP clusters (HTTP and HTTPS proxies will use the forwarding
 headers).
+
+The header carries the address of the client as source. Its destination is the
+`public_address` of the listener when the key is set, otherwise the local address
+of the client's connection. Behind a NAT or a load balancer the local address is
+a private one, so set `public_address` when the backend needs the address the
+client reached. One header holds addresses of a single IP family: for a client of
+the other family than `public_address`, the local address is announced. For an
+IPv4 client that a listener bound to `[::]` accepted, an IPv4 `public_address` is
+written in its IPv4-mapped form, as the client address is.
+
+UDP clusters have the same rule, with their own key: see `send_proxy_protocol` in
+the settings of UDP clusters.
 
 ### Configuring Sōzu to _relay_ a PROXY Protocol header to an upstream
 
@@ -7318,14 +7669,19 @@ expect mode, and will use the forwarding headers).
 
 ```toml
 [[listeners]]
+protocol = "tcp"
 address = "0.0.0.0:80"
 expect_proxy = true
 
 [clusters]
 
 [clusters.NameOfYourCluster]
+protocol = "tcp"
 send_proxy = true
 frontends = [
   { address = "0.0.0.0:80" }
+]
+backends = [
+  { address = "127.0.0.1:1026" }
 ]
 ```

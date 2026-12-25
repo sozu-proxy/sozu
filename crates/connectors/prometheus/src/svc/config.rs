@@ -176,4 +176,14 @@ mod tests {
         let thirty = parse(&format!("metrics-cache-ttl-seconds = 30\n{MINIMAL}"));
         assert_eq!(thirty.metrics_cache_ttl_seconds, 30);
     }
+
+    /// The README tells to start from it.
+    #[test]
+    fn the_example_is_a_valid_file() {
+        let example = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/example.config.toml"));
+
+        let config = ConnectorConfiguration::try_from(example).expect("a file for the connector");
+
+        assert!(config.sentry.is_some(), "it has a [sentry] section");
+    }
 }

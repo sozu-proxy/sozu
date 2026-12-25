@@ -1,12 +1,19 @@
-use std::time::{Duration, Instant};
+use std::io::Write;
+use std::time::{Duration, Instant, SystemTime};
 
-use sozu_command_lib::proto::command::{
-    ListWorkers, ProtectedHealthCheckPhase, QueryMetricsOptions, QueryProtectedHealthCheckSupport,
-    Request, Response, ResponseContent, ResponseStatus, RunState, UpgradeMain,
-    request::RequestType, response_content::ContentType,
+use sozu_command_lib::proto::{
+    command::{
+        ListWorkers, ProtectedHealthCheckPhase, QueryMetricsOptions,
+        QueryProtectedHealthCheckSupport, Request, Response, ResponseContent, ResponseStatus,
+        RunState, UpgradeMain, request::RequestType, response_content::ContentType,
+    },
+    display::event_line,
 };
 
-use crate::ctl::{CommandManager, CtlError, create_channel, setup_client_logging};
+use crate::{
+    command::rfc3339_utc,
+    ctl::{CommandManager, CtlError, create_channel, setup_client_logging},
+};
 
 /// Total time the main process has to confirm the protected health check
 /// protocol. It is its own budget: the global command timeout, which `0`
@@ -66,7 +73,14 @@ impl CommandManager {
                         content_type: Some(ContentType::Event(event)),
                     }) = response.content
                     {
-                        info!("{}, {}", response.message, event);
+                        // On the standard output, and not through the logger:
+                        // `log_level` would filter the events, and `--json`
+                        // sets no logger up.
+                        let time = rfc3339_utc(SystemTime::now());
+                        let line = event_line(&time, &response.message, &event, self.json)
+                            .map_err(CtlError::Display)?;
+                        writeln!(std::io::stdout().lock(), "{line}")
+                            .map_err(CtlError::WriteEvent)?;
                     }
                 }
                 ResponseStatus::Failure => return Err(CtlError::Failure(response.message)),

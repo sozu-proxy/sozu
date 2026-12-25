@@ -5733,6 +5733,7 @@ dependencies = [
  "clap",
  "config",
  "hostname",
+ "log",
  "magnetar-driver",
  "mime",
  "mio",

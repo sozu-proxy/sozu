@@ -1,0 +1,28 @@
+---
+source: crates/bin/src/ctl/top/snapshot_tests.rs
+expression: out
+---
+╭ CERTS · refresh 30 s · live ─────────────────────────────────────────────────╮
+│address · 2 cert(s)          domain (SNI) · 5 row(s)      fingerprint (suffix)│
+│0.0.0.0:8443                 example.com                  …a1a1a1a1a1a1       │
+│0.0.0.0:8443                 www.example.com              …a1a1a1a1a1a1       │
+│[::1]:8443                   *.example.org                …b2b2b2b2b2b2       │
+│[::1]:8443                   example.com                  …a1a1a1a1a1a1       │
+│[::1]:8443                   www.example.com              …a1a1a1a1a1a1       │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+╰──────────────────────────────────────────────────────────────────────────────╯

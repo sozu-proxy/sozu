@@ -6,7 +6,7 @@ use std::{
     io::{Error as IoError, ErrorKind as IoErrorKind, Stdout, StdoutLock, Write, stderr, stdout},
     net::{SocketAddr, TcpStream, UdpSocket},
     ops::{Deref, DerefMut},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::{fs::OpenOptionsExt, net::SocketAddr as UnixSocketAddr},
     path::Path,
     str::FromStr,
 };
@@ -924,10 +924,25 @@ fn parse_target(target: &str) -> Result<LogTarget<'_>, LogError> {
     }
 
     if let Some(addr) = target.strip_prefix("tcp://") {
+        if !names_a_host_and_a_port(addr) {
+            return Err(LogError::InvalidLogTarget(
+                target.to_owned(),
+                "a TCP target is tcp://<host>:<port>",
+            ));
+        }
         return Ok(LogTarget::Tcp(addr));
     }
 
     if let Some(addr) = target.strip_prefix("unix://") {
+        // the empty path is an unnamed address for `from_pathname`, and
+        // nothing can be connected to it
+        if addr.is_empty() || UnixSocketAddr::from_pathname(addr).is_err() {
+            return Err(LogError::InvalidLogTarget(
+                target.to_owned(),
+                "a UNIX target is unix://<path of a socket>, and that path fits in \
+                 the address of a socket (107 bytes on Linux)",
+            ));
+        }
         return Ok(LogTarget::Unix(addr));
     }
 
@@ -939,6 +954,16 @@ fn parse_target(target: &str) -> Result<LogTarget<'_>, LogError> {
         target.to_owned(),
         "Log target is not parseable",
     ))
+}
+
+/// Whether `TcpStream::connect` would find a host and a port in this text. It
+/// asks no resolver about the host: whether a name exists is for the proxy to
+/// find out, when it connects.
+fn names_a_host_and_a_port(addr: &str) -> bool {
+    addr.parse::<SocketAddr>().is_ok()
+        || addr
+            .rsplit_once(':')
+            .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
 }
 
 pub fn target_to_backend(target: &str) -> Result<LoggerBackend, LogError> {
@@ -2140,6 +2165,14 @@ mod log_file_tests {
             target_to_backend(&socket).is_err(),
             "the proxy itself cannot use a socket that does not exist"
         );
+        // a host is not looked up, and an address is taken as it is
+        for target in [
+            "tcp://collector.example:514",
+            "tcp://[::1]:514",
+            "unix:///dev/log",
+        ] {
+            check_target(target).unwrap_or_else(|error| panic!("{target}: {error}"));
+        }
         check_target("stdout").expect("the standard output");
         check_target("udp://127.0.0.1:9").expect("a UDP collector");
 
@@ -2157,7 +2190,9 @@ mod log_file_tests {
     /// directory is missing (`Some(parent) => Ok(())` in place of the `stat`
     /// of the parent). Measured: `file://…/missing/access.log must be
     /// refused`. Dropping the `is_dir` arm gives the same line for the
-    /// directory, and `None => Ok(())` for the empty path.
+    /// directory, and `None => Ok(())` for the empty path. Without the two
+    /// refusals of `parse_target` for `tcp://` and `unix://`: `tcp://collector
+    /// must be refused`, and `unix:// must be refused`.
     #[test]
     fn a_check_refuses_what_no_account_can_open() {
         let directory = tempfile::tempdir().expect("tempdir");
@@ -2168,6 +2203,11 @@ mod log_file_tests {
         let refused = [
             "gopher://collector".to_owned(),
             "udp://not-an-address".to_owned(),
+            "tcp://collector".to_owned(),
+            "tcp://:514".to_owned(),
+            "tcp://collector:99999".to_owned(),
+            "unix://".to_owned(),
+            format!("unix:///{}", "a".repeat(200)),
             "file://".to_owned(),
             at("missing/access.log"),
             at("a-directory"),

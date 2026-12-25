@@ -1,19 +1,18 @@
-//! CERTS pane — TLS certificate inventory grouped by bound address.
+//! CERTS pane: the TLS certificates of each HTTPS listener.
 //!
 //! Pulled from `QueryCertificatesFromTheState` on a 30 s ticker (cert
 //! lifecycle is operator-paced; every transition also lands as a
 //! `CERTIFICATE_ADDED` / `CERTIFICATE_REMOVED` / `CERTIFICATE_REPLACED`
-//! event on the EVENTS pane). Each row is one certificate with the bound
-//! address, the SNI it serves, and a truncated fingerprint suffix the
-//! operator can match against `sozu certificate list` output.
+//! event on the EVENTS pane). Each row is one name of one certificate on one
+//! listener: the address, the name, and the end of the fingerprint, which the
+//! operator can match against `sozu certificate list`.
 
-use std::net::SocketAddr;
+use std::collections::BTreeSet;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table};
-use sozu_command_lib::proto::command::SocketAddress;
 
 use super::super::app::App;
 use super::super::theme::Skin;
@@ -32,7 +31,7 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
         .style(Style::default().fg(skin.muted));
 
     let certs = match app.last_certs.as_ref() {
-        Some(c) => &c.list,
+        Some(c) => &c.rows,
         None => {
             let inner = block.inner(area);
             f.render_widget(block, area);
@@ -50,32 +49,33 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
         }
     };
 
-    // Flatten every (address, summary) pair so the table sorts naturally
-    // by address. Fingerprint suffix only — long hex digests bury the
-    // domain column on narrow terminals and the operator can always
-    // match against `sozu certificate list` for the full hash.
-    let mut rows: Vec<Row<'_>> = Vec::new();
-    let mut total_certs = 0u32;
-    for by_address in &certs.certificates {
-        let addr = format_socket_address(&by_address.address);
-        for summary in &by_address.certificate_summaries {
-            let fp_suffix = if summary.fingerprint.len() > 12 {
-                let tail = summary.fingerprint.len() - 12;
-                format!("…{}", &summary.fingerprint[tail..])
-            } else {
-                summary.fingerprint.to_owned()
+    // Fingerprint suffix only: long hex digests bury the domain column on
+    // narrow terminals and the operator can always match against `sozu
+    // certificate list` for the full hash.
+    let rows: Vec<Row<'_>> = certs
+        .iter()
+        .map(|row| {
+            let cut = row.fingerprint.len().saturating_sub(12);
+            let fp_suffix = match row.fingerprint.get(cut..) {
+                Some(suffix) if cut > 0 => format!("…{suffix}"),
+                _ => row.fingerprint.to_owned(),
             };
-            rows.push(
-                Row::new(vec![
-                    Cell::from(addr.to_owned()),
-                    Cell::from(summary.domain.to_owned()),
-                    Cell::from(fp_suffix),
-                ])
-                .style(Style::default().fg(skin.secondary)),
-            );
-            total_certs += 1;
-        }
-    }
+            Row::new(vec![
+                Cell::from(
+                    row.address
+                        .map_or_else(|| "-".to_owned(), |address| address.to_string()),
+                ),
+                Cell::from(row.domain.to_owned()),
+                Cell::from(fp_suffix),
+            ])
+            .style(Style::default().fg(skin.secondary))
+        })
+        .collect();
+    let total_certs = certs
+        .iter()
+        .map(|row| &row.fingerprint)
+        .collect::<BTreeSet<_>>()
+        .len();
 
     if rows.is_empty() {
         let inner = block.inner(area);
@@ -89,7 +89,7 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
 
     let header = Row::new(vec![
         Cell::from(format!("address · {total_certs} cert(s)")),
-        Cell::from("domain (SNI)"),
+        Cell::from(format!("domain (SNI) · {} row(s)", certs.len())),
         Cell::from("fingerprint (suffix)"),
     ])
     .style(
@@ -104,14 +104,4 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
     ];
     let table = Table::new(rows, widths).header(header).block(block);
     f.render_widget(table, area);
-}
-
-/// Render a proto `SocketAddress` as the familiar `ip:port` shape. The
-/// proto carries an IP oneof and a port; falling back to `Debug` would
-/// dump the proto struct fields (`SocketAddress { ip: IpAddress { … } }`)
-/// which is unreadable. `From<SocketAddress> for SocketAddr` already
-/// exists in `crates/command/src/request.rs` and prints v4 as `1.2.3.4:443`
-/// and v6 as `[::1]:443`.
-fn format_socket_address(address: &SocketAddress) -> String {
-    SocketAddr::from(*address).to_string()
 }

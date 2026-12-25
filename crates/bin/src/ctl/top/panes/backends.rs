@@ -1,9 +1,7 @@
 //! BACKENDS pane — flat sortable table across every cluster's backends.
 //!
-//! Week-3 scope is a flat list; in-table cluster-scope filter (drill-down
-//! from the CLUSTERS row) is week 4. The flat view already answers the
-//! "which backend is on fire" question at a glance because the default
-//! sort is bandwidth descending — the busiest backend lands at the top.
+//! The default sort is bandwidth descending, so the busiest backend is at the
+//! top. There is no filter by cluster.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};
@@ -16,19 +14,16 @@ use super::sort_header;
 
 pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
     let rows = app.backend_rows();
+    let count = rows.iter().filter(|row| !row.gone).count();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .title(format!(
             " BACKENDS · sort: {} {} · {} backend{} ",
             app.backend_sort.label(),
-            if app.backend_sort_reverse {
-                "asc"
-            } else {
-                "desc"
-            },
-            rows.len(),
-            if rows.len() == 1 { "" } else { "s" },
+            app.backend_sort_direction().label(),
+            count,
+            if count == 1 { "" } else { "s" },
         ))
         .style(Style::default().fg(skin.muted));
 
@@ -46,21 +41,31 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
         return;
     }
 
-    let reverse = app.backend_sort_reverse;
+    let direction = app.backend_sort_direction();
     let active = |key: BackendSortKey| app.backend_sort == key;
     let header = Row::new(vec![
-        sort_header("cluster", active(BackendSortKey::ClusterId), reverse, skin),
-        sort_header("backend", active(BackendSortKey::BackendId), reverse, skin),
+        sort_header(
+            "cluster",
+            active(BackendSortKey::ClusterId),
+            direction,
+            skin,
+        ),
+        sort_header(
+            "backend",
+            active(BackendSortKey::BackendId),
+            direction,
+            skin,
+        ),
         sort_header(
             "bw down/up Mbps",
             active(BackendSortKey::Bandwidth),
-            reverse,
+            direction,
             skin,
         ),
-        sort_header("conn", active(BackendSortKey::Connections), reverse, skin),
-        sort_header("p50", active(BackendSortKey::LatencyP99), reverse, skin),
-        sort_header("p99", active(BackendSortKey::LatencyP99), reverse, skin),
-        sort_header("req", active(BackendSortKey::Requests), reverse, skin),
+        sort_header("conn", active(BackendSortKey::Connections), direction, skin),
+        sort_header("p50", active(BackendSortKey::LatencyP99), direction, skin),
+        sort_header("p99", active(BackendSortKey::LatencyP99), direction, skin),
+        sort_header("req", active(BackendSortKey::Requests), direction, skin),
     ])
     .style(
         Style::default()
@@ -74,21 +79,33 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
             let critical = row.p99_ms as f64 >= app.thresholds.latency_p99_critical_ms;
             // Pulse takes precedence over the steady tint so transitions
             // catch the eye even on rows that are already red.
-            let row_style = match app.pulse.backend_pulse(&row.cluster_id, &row.backend_id) {
+            let pulse = app.pulse.backend_pulse(&row.cluster_id, &row.backend_id);
+            let row_style = match pulse {
                 Some(PulseKind::WentDown) | Some(PulseKind::Disappeared) => skin.pulse_hot(),
                 Some(PulseKind::Appeared) => skin.pulse_cool(),
                 None if critical => skin.row_critical(),
                 None => Style::default().fg(skin.secondary),
             };
+            // The colour of the cluster on CLUSTERS, unless the row has a tint
+            // of its own to show.
+            let cluster_style = if pulse.is_none() && !critical {
+                Style::default().fg(skin.category(&row.cluster_id))
+            } else {
+                Style::default()
+            };
             Row::new(vec![
-                Cell::from(row.cluster_id.clone()),
+                Cell::from(row.cluster_id.clone()).style(cluster_style),
                 Cell::from(row.backend_id.clone()),
                 Cell::from(format!(
                     "{}/{}",
                     format_rate_bps(row.bw_in_bps),
                     format_rate_bps(row.bw_out_bps),
                 )),
-                Cell::from(format!("{}", row.connections)),
+                Cell::from(if row.gone {
+                    "gone".to_owned()
+                } else {
+                    format!("{}", row.connections)
+                }),
                 Cell::from(format!("{}", row.p50_ms)),
                 Cell::from(format!("{}", row.p99_ms)),
                 Cell::from(format!("{}", row.requests_total)),

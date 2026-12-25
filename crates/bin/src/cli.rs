@@ -174,10 +174,13 @@ pub enum SubCmd {
     },
     #[clap(
         name = "upgrade",
-        about = "upgrade the main process OR a specific worker. Specify a longer timeout."
+        about = "upgrade the main process, then every worker; with --worker, that worker only. Give a longer --timeout."
     )]
     Upgrade {
-        #[clap(long = "worker", help = "upgrade a specific worker")]
+        #[clap(
+            long = "worker",
+            help = "upgrade this worker only, not the main process"
+        )]
         worker: Option<u32>,
     },
 
@@ -203,13 +206,13 @@ pub enum SubCmd {
     },
     #[clap(
         name = "reload",
-        about = "Reloads routing configuration (clusters, frontends and backends)"
+        about = "Reads the configuration file of the proxy again and applies its routing configuration (listeners, clusters, frontends and backends)"
     )]
     Reload {
         #[clap(
             short = 'f',
             long = "file",
-            help = "use a different configuration file from the current one"
+            help = "use a different configuration file from the current one. A relative path starts from the current directory"
         )]
         file: Option<String>,
     },
@@ -245,7 +248,7 @@ pub enum SubCmd {
     },
     #[clap(
         name = "events",
-        about = "receive sozu events about the status of backends"
+        about = "follow the events of Sōzu, one line each: backends that go down and come back, workers that die, changes of the configuration"
     )]
     Events,
     #[clap(
@@ -322,15 +325,22 @@ pub enum SubCmd {
         /// (auto-elevate, lease self-expires server-side).
         #[clap(long = "detail", value_enum)]
         detail: Option<TopDetail>,
-        /// Lease TTL in seconds; the renewer halves this for renewals.
-        /// Server clamps at 300s.
-        #[clap(long = "lease-ttl-seconds", default_value_t = 60)]
+        /// Lease TTL in seconds, at most 300; renewed at half of it. 0 uses
+        /// the default of the workers.
+        #[clap(
+            long = "lease-ttl-seconds",
+            default_value_t = 60,
+            value_parser = clap::value_parser!(u32)
+                .range(..=sozu_lib::metrics::LEASE_TTL_MAX.as_secs() as i64)
+        )]
         lease_ttl_seconds: u32,
         /// Render N frames to stdout and exit (test affordance, no terminal
-        /// control). Mutually exclusive with interactive mode.
+        /// control). The first frame waits for metrics, and the command fails
+        /// when none come within 5 seconds and a poll interval.
         #[clap(long = "snapshot")]
         snapshot: Option<u32>,
-        /// Drive one data tick + one render tick and exit (test affordance).
+        /// Draw one frame with the first metrics and exit (test affordance).
+        /// Fails like `--snapshot` when none come.
         #[clap(long = "tick-once")]
         tick_once: bool,
         /// Force a glyph mode; auto-detect by default
@@ -347,7 +357,7 @@ pub enum SubCmd {
 pub enum TopDetail {
     /// Proxy-only counters (smallest keyspace).
     Process,
-    /// Adds per-listener (frontend) breakdown.
+    /// Same as `process` today; reserved for per-listener (frontend) counters.
     Frontend,
     /// Adds per-cluster aggregation (current Sōzu default).
     Cluster,
@@ -568,9 +578,15 @@ pub enum ClusterConnectionAttemptsCmd {
 
 #[derive(Subcommand, PartialEq, Eq, Clone, Debug)]
 pub enum MetricsCmd {
-    #[clap(name = "enable", about = "Enables local metrics collection")]
+    #[clap(
+        name = "enable",
+        about = "Keep the metrics of clusters and backends in the memory of the workers, as Sōzu does by default"
+    )]
     Enable,
-    #[clap(name = "disable", about = "Disables local metrics collection")]
+    #[clap(
+        name = "disable",
+        about = "Stop keeping the metrics of clusters and backends in the memory of the workers. The other metrics, and what goes to statsd, do not change"
+    )]
     Disable,
     #[clap(name = "clear", about = "Deletes local metrics data")]
     Clear,
@@ -613,7 +629,9 @@ pub enum MetricsCmd {
         #[clap(
             short = 'w',
             long = "workers",
-            help = "display metrics of each worker, without merging by metric name or cluster id (takes more space)"
+            help = "display metrics of each worker, without merging by metric name or cluster id (takes more space). \
+                Merged, a metric is the sum of the workers, except gauges such as percentages and dates: \
+                see \"Merged value of a gauge\" in doc/configure.md"
         )]
         workers: bool,
     },
@@ -623,12 +641,20 @@ pub enum MetricsCmd {
 pub enum StateCmd {
     #[clap(name = "save", about = "Save state to that file")]
     Save {
-        #[clap(short = 'f', long = "file")]
+        #[clap(
+            short = 'f',
+            long = "file",
+            help = "path to the file. A relative path starts from the current directory"
+        )]
         file: String,
     },
     #[clap(name = "load", about = "Load state from that file")]
     Load {
-        #[clap(short = 'f', long = "file")]
+        #[clap(
+            short = 'f',
+            long = "file",
+            help = "path to the file. A relative path starts from the current directory"
+        )]
         file: String,
     },
     #[clap(
@@ -955,7 +981,7 @@ pub enum BackendCmd {
         #[clap(
             short = 's',
             long = "sticky-id",
-            help = "value for the sticky session cookie"
+            help = "value for the sticky session cookie (default: the backend id)"
         )]
         sticky_id: Option<String>,
         #[clap(short = 'b', long = "backup", help = "set backend as a backup backend")]
@@ -972,6 +998,11 @@ pub enum BackendCmd {
             help = "Cap on the connections each worker keeps open to this backend. At its cap the backend takes no new connection until one closes. Unset: inherit the cluster's max_connections_per_backend; 0: unlimited."
         )]
         max_connections: Option<u32>,
+        #[clap(
+            long = "weight",
+            help = "Share of the traffic, against the weights of the other backends of the cluster: 0 to 255. Default: 100"
+        )]
+        weight: Option<u8>,
     },
 }
 
@@ -1090,7 +1121,7 @@ pub enum HttpFrontendCmd {
         tags: Option<BTreeMap<String, String>>,
         #[clap(
             long = "redirect",
-            help = "Redirect policy. Possible values: 'forward' (default), 'permanent', 'unauthorized', 'silent_close' (close without any response), 'answer' (answer --answer-status without contacting a backend)"
+            help = "Redirect policy. Possible values: 'forward' (default), 'permanent' (301), 'found' (302), 'permanent_redirect' (308), 'unauthorized' (401), 'silent_close' (close without any response), 'answer' (answer --answer-status without contacting a backend)"
         )]
         redirect: Option<String>,
         #[clap(
@@ -1100,12 +1131,12 @@ pub enum HttpFrontendCmd {
         answer_status: Option<u32>,
         #[clap(
             long = "redirect-scheme",
-            help = "Scheme for permanent-redirect Location URLs. Possible values: 'use-same' (default), 'use-http', 'use-https'"
+            help = "Scheme of the Location of a 301, 302 or 308 redirect. Possible values: 'use-same' (default), 'use-http', 'use-https'"
         )]
         redirect_scheme: Option<String>,
         #[clap(
             long = "redirect-template",
-            help = "Optional template applied when emitting a permanent redirect. Supports %REDIRECT_LOCATION."
+            help = "Optional template of the 301, 302 or 308 answer. Supports %REDIRECT_LOCATION."
         )]
         redirect_template: Option<String>,
         #[clap(
@@ -1353,7 +1384,11 @@ pub enum ListenerCmd {
 pub enum HttpListenerCmd {
     #[clap(name = "add")]
     Add {
-        #[clap(short = 'a')]
+        #[clap(
+            short = 'a',
+            long = "address",
+            help = "listener address, format: IP:port"
+        )]
         address: SocketAddr,
         #[clap(
             long = "interface",
@@ -1362,7 +1397,7 @@ pub enum HttpListenerCmd {
         interface: Option<String>,
         #[clap(
             long = "public-address",
-            help = "a different IP than the one the socket sees, for logs and forwarded headers"
+            help = "the address clients reach, when it differs from the listening address: announced to the backends in Forwarded (by=) and X-Forwarded-Port"
         )]
         public_address: Option<SocketAddr>,
         #[clap(
@@ -1486,7 +1521,7 @@ pub enum HttpListenerCmd {
         address: SocketAddr,
         #[clap(
             long = "public-address",
-            help = "a different IP than the one the socket sees, for logs and forwarded headers"
+            help = "the address clients reach, when it differs from the listening address: announced to the backends in Forwarded (by=) and X-Forwarded-Port"
         )]
         public_address: Option<SocketAddr>,
         #[clap(long = "sticky-name", help = "sticky session cookie name")]
@@ -1602,7 +1637,7 @@ pub enum HttpListenerCmd {
         h2_max_rst_stream_emitted_lifetime: Option<u64>,
         #[clap(
             long,
-            help = "Maximum HPACK-decoded header list size per request (RFC 9113 §6.5.2)"
+            help = "Maximum HPACK-decoded header list size per request, announced in SETTINGS and enforced (RFC 9113 §6.5.2)"
         )]
         h2_max_header_list_size: Option<u32>,
         #[clap(long, help = "Maximum HPACK dynamic table size accepted from the peer")]
@@ -1663,7 +1698,10 @@ pub enum HttpListenerCmd {
         answer_404: Option<PathBuf>,
         #[clap(long, help = "path to file for the 408 answer body")]
         answer_408: Option<PathBuf>,
-        #[clap(long, help = "path to file for the 413 answer body")]
+        #[clap(
+            long,
+            help = "path to file for the 413 answer body (request head larger than buffer_size)"
+        )]
         answer_413: Option<PathBuf>,
         #[clap(long, help = "path to file for the 421 answer body")]
         answer_421: Option<PathBuf>,
@@ -1678,7 +1716,10 @@ pub enum HttpListenerCmd {
         answer_503: Option<PathBuf>,
         #[clap(long, help = "path to file for the 504 answer body")]
         answer_504: Option<PathBuf>,
-        #[clap(long, help = "path to file for the 507 answer body")]
+        #[clap(
+            long,
+            help = "path to file for the 507 answer body (response head larger than buffer_size)"
+        )]
         answer_507: Option<PathBuf>,
     },
 }
@@ -1688,7 +1729,11 @@ pub enum HttpListenerCmd {
 pub enum HttpsListenerCmd {
     #[clap(name = "add")]
     Add {
-        #[clap(short = 'a')]
+        #[clap(
+            short = 'a',
+            long = "address",
+            help = "listener address, format: IP:port"
+        )]
         address: SocketAddr,
         #[clap(
             long = "interface",
@@ -1697,7 +1742,7 @@ pub enum HttpsListenerCmd {
         interface: Option<String>,
         #[clap(
             long = "public-address",
-            help = "a different IP than the one the socket sees, for logs and forwarded headers"
+            help = "the address clients reach, when it differs from the listening address: announced to the backends in Forwarded (by=) and X-Forwarded-Port"
         )]
         public_address: Option<SocketAddr>,
         #[clap(
@@ -1710,7 +1755,10 @@ pub enum HttpsListenerCmd {
             help = "path to file of the 503 answer sent to the client when a cluster has no backends available"
         )]
         answer_503: Option<String>,
-        #[clap(long = "tls-versions", help = "list of TLS versions to use")]
+        #[clap(
+            long = "tls-versions",
+            help = "TLS version to accept, TLS_V12 or TLS_V13; repeat the option for several. Default: both"
+        )]
         tls_versions: Vec<TlsVersion>,
         #[clap(
             long = "tls-cipher-list",
@@ -1738,7 +1786,7 @@ pub enum HttpsListenerCmd {
         front_timeout: Option<u32>,
         #[clap(
             long = "back-timeout",
-            help = "maximum time of inactivity for a frontend socket"
+            help = "maximum time of inactivity for a backend socket"
         )]
         back_timeout: Option<u32>,
         #[clap(
@@ -1823,7 +1871,7 @@ pub enum HttpsListenerCmd {
         address: SocketAddr,
         #[clap(
             long = "public-address",
-            help = "a different IP than the one the socket sees, for logs and forwarded headers"
+            help = "the address clients reach, when it differs from the listening address: announced to the backends in Forwarded (by=) and X-Forwarded-Port"
         )]
         public_address: Option<SocketAddr>,
         #[clap(long = "sticky-name", help = "sticky session cookie name")]
@@ -1870,10 +1918,10 @@ pub enum HttpsListenerCmd {
                help = "Let any peer send this listener a PROXY protocol header again")]
         clear_proxy_protocol_trusted_sources: bool,
         #[clap(long = "strict-sni-binding", action = ArgAction::SetTrue, overrides_with = "no_strict_sni_binding",
-               help = "Require :authority/Host to match the TLS SNI (CWE-346/CWE-444)")]
+               help = "Require :authority/Host to be covered by the certificate served on the connection, wildcards included, or to equal the TLS SNI when no certificate covers it (CWE-346/CWE-444)")]
         strict_sni_binding: bool,
         #[clap(long = "no-strict-sni-binding", action = ArgAction::SetTrue, overrides_with = "strict_sni_binding",
-               help = "Allow :authority/Host to differ from the TLS SNI")]
+               help = "Accept any :authority/Host, whatever the certificate of the connection covers")]
         no_strict_sni_binding: bool,
         #[clap(long = "disable-http11", action = ArgAction::SetTrue, overrides_with = "enable_http11",
                help = "Only accept H2 connections; HTTP/1.1 is dropped at handshake")]
@@ -1957,7 +2005,7 @@ pub enum HttpsListenerCmd {
         h2_max_rst_stream_emitted_lifetime: Option<u64>,
         #[clap(
             long,
-            help = "Maximum HPACK-decoded header list size per request (RFC 9113 §6.5.2)"
+            help = "Maximum HPACK-decoded header list size per request, announced in SETTINGS and enforced (RFC 9113 §6.5.2)"
         )]
         h2_max_header_list_size: Option<u32>,
         #[clap(long, help = "Maximum HPACK dynamic table size accepted from the peer")]
@@ -2018,7 +2066,10 @@ pub enum HttpsListenerCmd {
         answer_404: Option<PathBuf>,
         #[clap(long, help = "path to file for the 408 answer body")]
         answer_408: Option<PathBuf>,
-        #[clap(long, help = "path to file for the 413 answer body")]
+        #[clap(
+            long,
+            help = "path to file for the 413 answer body (request head larger than buffer_size)"
+        )]
         answer_413: Option<PathBuf>,
         #[clap(long, help = "path to file for the 421 answer body")]
         answer_421: Option<PathBuf>,
@@ -2033,7 +2084,10 @@ pub enum HttpsListenerCmd {
         answer_503: Option<PathBuf>,
         #[clap(long, help = "path to file for the 504 answer body")]
         answer_504: Option<PathBuf>,
-        #[clap(long, help = "path to file for the 507 answer body")]
+        #[clap(
+            long,
+            help = "path to file for the 507 answer body (response head larger than buffer_size)"
+        )]
         answer_507: Option<PathBuf>,
 
         // ── HSTS (RFC 6797) listener-default knobs ──
@@ -2091,7 +2145,7 @@ pub enum TcpListenerCmd {
         interface: Option<String>,
         #[clap(
             long = "public-address",
-            help = "a different IP than the one the socket sees, for logs and forwarded headers"
+            help = "the address clients reach, when it differs from the listening address: the destination announced to the backends in a PROXY protocol header"
         )]
         public_address: Option<SocketAddr>,
         #[clap(
@@ -2174,12 +2228,12 @@ pub enum TcpListenerCmd {
         address: SocketAddr,
         #[clap(
             long = "public-address",
-            help = "a different IP than the one the socket sees, for logs and forwarded headers"
+            help = "the address clients reach, when it differs from the listening address: the destination announced to the backends in a PROXY protocol header"
         )]
         public_address: Option<SocketAddr>,
         #[clap(
             long = "front-timeout",
-            help = "maximum time of inactivity for a frontend socket, in seconds"
+            help = "maximum time of inactivity for a frontend socket, in seconds. A byte received from either side restarts this timeout and --back-timeout: the shorter of the two closes a connection on which neither side sends"
         )]
         front_timeout: Option<u32>,
         #[clap(
@@ -2239,7 +2293,7 @@ pub enum UdpListenerCmd {
         interface: Option<String>,
         #[clap(
             long = "public-address",
-            help = "a different IP than the one the socket sees, for logs and forwarded headers"
+            help = "the address clients reach, when it differs from the listening address: the destination announced to the backends in a PROXY protocol header"
         )]
         public_address: Option<SocketAddr>,
         #[clap(
@@ -2259,7 +2313,7 @@ pub enum UdpListenerCmd {
         max_rx_datagram_size: Option<u32>,
         #[clap(
             long = "max-flows",
-            help = "maximum number of concurrent flows; 0 = auto (~70% soft RLIMIT_NOFILE) (default 0)"
+            help = "maximum number of concurrent flows in each worker; 0 = auto (~70% soft RLIMIT_NOFILE) (default 0)"
         )]
         max_flows: Option<u32>,
     },
@@ -2315,7 +2369,7 @@ pub enum UdpListenerCmd {
         address: SocketAddr,
         #[clap(
             long = "public-address",
-            help = "a different IP than the one the socket sees, for logs and forwarded headers"
+            help = "the address clients reach, when it differs from the listening address: the destination announced to the backends in a PROXY protocol header"
         )]
         public_address: Option<SocketAddr>,
         #[clap(
@@ -2335,7 +2389,7 @@ pub enum UdpListenerCmd {
         max_rx_datagram_size: Option<u32>,
         #[clap(
             long = "max-flows",
-            help = "maximum number of concurrent flows; 0 = auto (~70% soft RLIMIT_NOFILE)"
+            help = "maximum number of concurrent flows in each worker; 0 = auto (~70% soft RLIMIT_NOFILE)"
         )]
         max_flows: Option<u32>,
     },
@@ -2386,7 +2440,7 @@ Use the --json option to get a much more verbose result, with certificate conten
         chain: String,
         #[clap(long = "key", help = "path to the key")]
         key: String,
-        #[clap(long = "tls-versions", help = "accepted TLS versions for this certificate",
+        #[clap(long = "tls-versions", help = "has no effect: the TLS versions are those of the HTTPS listener, see 'listener https add --tls-versions'",
                 value_parser = parse_tls_versions)]
         tls_versions: Vec<TlsVersion>,
     },
@@ -2432,7 +2486,7 @@ Use the --json option to get a much more verbose result, with certificate conten
             help = "old certificate fingerprint"
         )]
         old_fingerprint: Option<String>,
-        #[clap(long = "tls-versions", help = "accepted TLS versions for this certificate",
+        #[clap(long = "tls-versions", help = "has no effect: the TLS versions are those of the HTTPS listener, see 'listener https add --tls-versions'",
                 value_parser = parse_tls_versions)]
         tls_versions: Vec<TlsVersion>,
     },
@@ -2545,6 +2599,37 @@ mod tests {
         ));
     }
 
+    /// The workers refuse a longer lease, so the command line does too, before
+    /// `sozu top` starts without the metrics of the backends.
+    #[cfg(feature = "tui")]
+    #[test]
+    fn top_refuses_a_lease_that_the_workers_refuse() {
+        use clap::{CommandFactory, Parser};
+
+        let ttl = |value: &str| {
+            super::Args::try_parse_from(["sozu", "top", "--lease-ttl-seconds", value]).map(|args| {
+                match args.cmd {
+                    super::SubCmd::Top {
+                        lease_ttl_seconds, ..
+                    } => lease_ttl_seconds,
+                    other => panic!("expected the top subcommand, got {other:?}"),
+                }
+            })
+        };
+        let max = sozu_lib::metrics::LEASE_TTL_MAX.as_secs();
+        assert_eq!(ttl(&max.to_string()).expect("the longest lease"), 300);
+        assert_eq!(ttl("0").expect("the default of the workers"), 0);
+        let error = ttl(&(max + 1).to_string()).expect_err("longer than the longest");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+
+        let help = super::Args::command()
+            .find_subcommand_mut("top")
+            .expect("the top subcommand")
+            .render_long_help()
+            .to_string();
+        assert!(help.contains(&format!("at most {max};")), "{help}");
+    }
+
     #[test]
     fn parse_tags_from_string() {
         use super::*;
@@ -2578,6 +2663,61 @@ mod tests {
                 cmd: super::ListenerCmd::Https { cmd },
             } => cmd,
             other => panic!("expected listener https subcommand, got {other:?}"),
+        }
+    }
+
+    /// `-a` and `--address` give the address of any command that takes one.
+    #[test]
+    fn an_address_has_a_short_and_a_long_name() {
+        use clap::CommandFactory;
+
+        fn check(command: &clap::Command, path: &str, seen: &mut usize) {
+            for argument in command.get_arguments() {
+                if argument.get_id() == "address" {
+                    *seen += 1;
+                    assert_eq!(argument.get_short(), Some('a'), "{path}");
+                    assert_eq!(argument.get_long(), Some("address"), "{path}");
+                    assert!(argument.get_help().is_some(), "{path}");
+                }
+            }
+            for subcommand in command.get_subcommands() {
+                check(
+                    subcommand,
+                    &format!("{path} {}", subcommand.get_name()),
+                    seen,
+                );
+            }
+        }
+
+        let mut seen = 0;
+        check(&super::Args::command(), "sozu", &mut seen);
+        assert!(seen > 0, "no command takes an address");
+    }
+
+    #[test]
+    fn a_listener_is_added_with_either_name_of_the_address() {
+        use super::*;
+
+        let expected: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        for protocol in ["http", "https"] {
+            for name in ["-a", "--address"] {
+                let args = ["sozu", "listener", protocol, "add", name, "127.0.0.1:8080"];
+                let args = Args::try_parse_from(args)
+                    .unwrap_or_else(|error| panic!("{protocol} {name}: {error}"));
+                let address = match args.cmd {
+                    SubCmd::Listener {
+                        cmd:
+                            ListenerCmd::Http {
+                                cmd: HttpListenerCmd::Add { address, .. },
+                            }
+                            | ListenerCmd::Https {
+                                cmd: HttpsListenerCmd::Add { address, .. },
+                            },
+                    } => address,
+                    other => panic!("unexpected {other:?}"),
+                };
+                assert_eq!(address, expected, "{protocol} {name}");
+            }
         }
     }
 
@@ -3382,6 +3522,34 @@ mod tests {
         }
     }
 
+    /// `sozu --version` says of each feature of `Cargo.toml` whether it is in the
+    /// binary. `crates/bin/build.rs` has the list of those it names.
+    #[test]
+    fn the_version_names_every_cargo_feature() {
+        let (_, section) = include_str!("../Cargo.toml")
+            .split_once("\n[features]\n")
+            .expect("the manifest has features");
+        let features: Vec<&str> = section
+            .lines()
+            .take_while(|line| !line.starts_with('['))
+            .filter_map(|line| line.split_once(" = ["))
+            .map(|(name, _)| name)
+            .filter(|name| *name != "default" && !name.starts_with('#'))
+            .collect();
+        assert!(features.contains(&"tui"), "{features:?}");
+
+        let named: Vec<&str> = env!("SOZU_BUILD_FEATURES")
+            .split(' ')
+            .map(|flag| flag.trim_start_matches(['+', '-']))
+            .collect();
+        for feature in features {
+            assert!(
+                named.contains(&feature),
+                "`{feature}` is not in the output of `sozu --version`: {named:?}"
+            );
+        }
+    }
+
     /// `sozu backend add --max-connections` and `sozu cluster add
     /// --max-connections-per-backend` reach their parsed command, and both
     /// stay unset when not given, so a backend inherits the cluster default
@@ -3468,6 +3636,28 @@ mod tests {
             Some(32)
         );
     }
+
+    /// `--config` is the file of Sōzu: the help of the exporter named it for
+    /// the exporter's own.
+    #[cfg(all(feature = "connector-pulsar", feature = "exporter-pulsar"))]
+    #[test]
+    fn the_help_of_a_service_names_the_option_of_its_file() {
+        use clap::Parser;
+
+        for (service, option) in [
+            ("exporter", "--exporter-config"),
+            ("connector", "--connector-config"),
+        ] {
+            let help = super::Args::try_parse_from(["sozu", service, "pulsar", "--help"])
+                .expect_err("a help text")
+                .to_string();
+
+            assert!(help.contains(option), "got {help}");
+            for note in ["the exporter's own `--config`", "clap"] {
+                assert!(!help.contains(note), "got {help}");
+            }
+        }
+    }
 }
 
 /// Exporters available in this build. One variant per `exporter-*` feature.
@@ -3477,23 +3667,24 @@ pub enum ExporterCmd {
     /// Read the dedicated events socket and publish every backend state
     /// change to a Pulsar topic.
     ///
-    /// Needs `events_socket` set in the Sōzu configuration this command is
-    /// given with the global `-c`; the exporter's own `--config` carries only
-    /// the Pulsar broker, token and topic, in the same `[pulsar]` shape
-    /// `sozu-pulsar-connector` uses.
+    /// Needs `events_socket` set in the Sōzu configuration, which the global
+    /// `-c` names. The file of `--exporter-config` (`-e`) says where to
+    /// publish, in the same `[pulsar]` section as the one of
+    /// `sozu-pulsar-connector`.
     #[clap(name = "pulsar", about = "publish backend events to a Pulsar topic")]
     Pulsar {
         /// Path to the exporter's configuration file: a `[pulsar]` section
-        /// with `url`, `token` and `topic`, plus `[pulsar.retry]`.
-        ///
-        /// Deliberately NOT `--config`: `sozu` already has a global
-        /// `-c/--config` for its own configuration, typed as a `String`, and a
-        /// second `--config` of another type makes clap panic at access time
-        /// with "Mismatch between definition and access of `config`".
-        ///
-        /// The FIELD name matters as much as the flag: clap identifies an
-        /// argument by its field id, so a second field named `config` collides
-        /// with the global one whatever the flag is called.
+        /// with `url`, `token` and `topic`, plus `[pulsar.retry]`, and
+        /// optionally `[sentry]`.
+        //
+        // Deliberately NOT `--config`: `sozu` already has a global
+        // `-c/--config` for its own configuration, typed as a `String`, and a
+        // second `--config` of another type makes clap panic at access time
+        // with "Mismatch between definition and access of `config`".
+        //
+        // The FIELD name matters as much as the flag: clap identifies an
+        // argument by its field id, so a second field named `config` collides
+        // with the global one whatever the flag is called.
         #[clap(short = 'e', long = "exporter-config")]
         exporter_config: PathBuf,
     },
@@ -3511,10 +3702,10 @@ pub enum ConnectorCmd {
     Pulsar {
         /// Path to the connector's configuration file. Omitted, the connector
         /// searches its usual locations, as the standalone binary does.
-        ///
-        /// Named `--connector-config`, not `--config`: clap identifies an
-        /// argument by its field id, and `sozu` already has a global
-        /// `-c/--config` of a different type.
+        //
+        // Named `--connector-config`, not `--config`: clap identifies an
+        // argument by its field id, and `sozu` already has a global
+        // `-c/--config` of a different type.
         #[clap(short = 'n', long = "connector-config")]
         connector_config: Option<PathBuf>,
     },

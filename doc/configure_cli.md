@@ -9,7 +9,7 @@ You can specify its path by adding to your `config.toml`:
 command_socket = "path/to/your/command_folder/sock"
 ```
 
-A command writes its own log lines to its standard output, at the `log_level` of the configuration. It never opens `log_target` or `access_logs_target`, which are where the proxy writes: a command typed by root creates no log file and follows no symbolic link there. `sozu config check` reads the two targets without opening them; what it can and cannot tell of them is in [`configure.md`](configure.md#privacy-note-on-logs-and-retention).
+A command writes its own log lines to its standard output, at the `log_level` of the configuration. It never opens `log_target` or `access_logs_target`, which are where the proxy writes: a command typed by root creates no log file and follows no symbolic link there. Only [the two commands for Apache Pulsar](#exchange-with-apache-pulsar), which run as services, write there. `sozu config check` reads the two targets without opening them; what it can and cannot tell of them is in [`configure.md`](configure.md#privacy-note-on-logs-and-retention). It also writes on its standard error the warnings that the proxy logs about its configuration file when it starts, which no other command repeats.
 
 ## Add a cluster with an http and https frontends
 
@@ -50,7 +50,7 @@ sozu --config /etc/sozu/config.toml cluster add --id <my_cluster_id> --load-bala
 It won't show anything but you can verify that the cluster has been added successfully by querying sozu:
 
 ```bash
-sozu --config /etc/sozu/config.toml query clusters
+sozu --config /etc/sozu/config.toml cluster list
 ```
 
 Then you need to add a backend:
@@ -93,8 +93,19 @@ sozu --config /etc/sozu/config.toml cluster add --id <my_cluster_id> --load-bala
 sozu --config /etc/sozu/config.toml backend add --address 127.0.0.1:3001 --backend-id <my_backend_id> --id <my_cluster_id> --max-connections 16
 ```
 
-Re-sending `backend add` for the same id and address replaces the backend's
-cap in place, and re-sending `cluster add` replaces the cluster default: a
+`--weight <n>`, from `0` to `255`, is the share of the traffic of the backend
+against the other backends of its cluster. Without the option it is `100`, as for
+a backend of the configuration file that sets no `weight` (see "load balancing
+policies" in `doc/configure.md`).
+
+A command line without this option sent a weight of `0`. A backend that it added
+keeps it, also in the saved state, and one of weight `100` beside it gets nearly all
+the traffic of the cluster. Before you add a backend to such a cluster, send the
+`backend add` of the earlier ones again, or give the new one `--weight 0` too.
+
+Re-sending `backend add` for the same id and address replaces the whole backend
+in place, with its weight, sticky id, backup flag, socket path and cap: give again
+every option it needs. Re-sending `cluster add` replaces the cluster default: a
 `cluster add` without `--max-connections-per-backend` leaves the backends
 without a cap of their own unlimited.
 
@@ -103,8 +114,13 @@ without a cap of their own unlimited.
 And an http listener:
 
 ```bash
-sozu --config /etc/sozu/config.toml listener http add --address 0.0.0.0:80 --tls-versions TLSv1.2 --tls-cipher-list ECDHE-ECDSA-AES256-GCM-SHA384 --tls-cipher-suites TLS_AES_256_GCM_SHA384 --tls-signature-algorithms ECDSA+SHA512 --tls-groups-list x25519 --expect-proxy
+sozu --config /etc/sozu/config.toml listener http add --address 0.0.0.0:80
+sozu --config /etc/sozu/config.toml listener http activate --address 0.0.0.0:80
 ```
+
+The listener accepts connections once it is active. Give `--expect-proxy` to
+`listener http add` when what stands in front of Sōzu sends the PROXY protocol
+header.
 
 Finally you have to create a frontend to allow sozu to send traffic from the listener to your backend:
 
@@ -157,6 +173,14 @@ And an https listener:
 
 ```bash
 sozu --config /etc/sozu/config.toml listener https add --address 0.0.0.0:443
+sozu --config /etc/sozu/config.toml listener https activate --address 0.0.0.0:443
+```
+
+It accepts TLS 1.2 and TLS 1.3. To choose, give one `--tls-versions` per
+version, `TLS_V12` or `TLS_V13`:
+
+```bash
+sozu --config /etc/sozu/config.toml listener https add --address 0.0.0.0:443 --tls-versions TLS_V13
 ```
 
 Finally you have to create a frontend to allow sozu to send traffic from the listener to your backend:
@@ -311,7 +335,7 @@ sozu --config /etc/sozu/config.toml status
 It will show global statistics about sozu, workers and clusters metrics.
 
 ```bash
-sozu --config /etc/sozu/config.toml query metrics
+sozu --config /etc/sozu/config.toml metrics get
 ```
 
 ## Query certificates
@@ -330,6 +354,10 @@ sozu --config /etc/sozu/config.toml certificate list --domain foo.example.com
 sozu --config /etc/sozu/config.toml certificate list --domain foo.example.com --workers
 ```
 
+With `--json`, the answer of the main process also has `by_address`: the names
+and the fingerprints of the same certificates, under the address of each HTTPS
+listener that holds them.
+
 `--domain` answers **"which certificate would Sōzu present for this host?"**,
 not "which certificates carry this exact SAN?". The host is resolved through
 the same SNI trie the TLS resolver uses, so a `*.example.com` certificate
@@ -346,10 +374,10 @@ answers a query for `foo.example.com`. Consequences of that reading:
 - **At most one certificate per HTTPS listener** comes back, because a trie
   lookup resolves to a single entry — the answer is the union over listeners,
   one entry each. A host served by two certificates on the *same* listener
-  therefore reports one of them. The main process does not retain certificate
-  expiry, so it cannot reproduce the worker resolver's longest-lived tie-break
-  and reports a reproducible choice instead; add `--workers` to see the
-  certificate each worker's resolver actually selected.
+  therefore reports one of them: the one that expires last (`expired_at` when
+  it was given, else the end of its validity), and the one added last when they
+  expire together, which is the choice of the workers. Add `--workers` to ask
+  the resolver of each worker, for instance when one may have missed an order.
 - Passing `--fingerprint` and `--domain` together is not a conjunction:
   `--domain` wins and `--fingerprint` is ignored. The one exception is
   `--fingerprint <hex> --domain <host> --workers`, where the worker answers
@@ -369,7 +397,7 @@ If sozu configurations (clusters, frontends & backends) are not written in the c
 sozu --config /etc/sozu/config.toml state save --file state.json
 ```
 
-The main process writes the file, not the CLI: a relative path is resolved against the main process's working directory. The dump holds every TLS private key and every cluster's Basic-auth hashes, so it is written to a new file with mode `0600`, then renamed over the destination. The main process therefore needs write access to the destination's directory, and a destination that exists must be a regular file: a symbolic link is not followed, and a device, a FIFO or a directory is refused.
+The main process writes the file, not the CLI. A relative path starts from the directory where the command is typed: the CLI sends the main process an absolute path. The dump holds every TLS private key and every cluster's Basic-auth hashes, so it is written to a new file with mode `0600`, then renamed over the destination. The main process therefore needs write access to the destination's directory, and a destination that exists must be a regular file: a symbolic link is not followed, and a device, a FIFO or a directory is refused.
 
 Then shutdown gracefully sozu:
 
@@ -440,17 +468,17 @@ Releases up to 2.3.8 fanned such a record out to every worker like the configura
 
 ### Who may name a file
 
-`state save --file`, `state load --file` and `reload --file` send a path, and it is the main process that opens it, with its own rights: root in the default deployment. A client that is root, or the user Sōzu runs as, names any path. Any other client that `command_socket_mode` admits (`"0660"` or wider) is confined, or it would borrow those rights to write or read a file it cannot reach by itself:
+`state save --file`, `state load --file` and `reload --file` send a path, and it is the main process that opens it, with its own rights: root in the default deployment. The CLI makes a relative path absolute, from the directory where the command is typed; a client of the command socket that sends a relative path names a file in the working directory of the main process. A client that is root, or the user Sōzu runs as, names any path. Any other client that `command_socket_mode` admits (`"0660"` or wider) is confined, or it would borrow those rights to write or read a file it cannot reach by itself:
 
 | Command | Path such a client may name |
 |---------|-----------------------------|
 | `state save --file` | the `saved_state` file of the configuration |
 | `state load --file` | the `saved_state` file of the configuration, or a regular file the client's user owns |
-| `reload --file` | the configuration file in use, the one a plain `reload` replays (and a plain `reload` needs no path) |
+| `reload --file` | the configuration file in use, the one a plain `reload` reads (and a plain `reload` needs no path) |
 
 Anything else is refused before the main process reads, creates or writes anything, with the same message whether or not the path exists, and recorded in the audit log with `error_code=path_not_permitted`. The configured files are opened under the path of the configuration, never under the client's spelling of it. A state file owned by the client is how `sozu-client` batches requests, and keeps working for a connector that runs under its own account. Where the peer's user cannot be read (a platform without `SO_PEERCRED`), a socket only its owner can connect to (`0600`, the default) is taken to be reached by that owner, and a wider one confines every client.
 
-### Monitor status of backends with events
+### Watch events
 
 This CLI command:
 
@@ -458,8 +486,115 @@ This CLI command:
 sozu --config /path/to/config.toml events
 ```
 
-listens to events sent by Sōzu workers whenever a backend is down, up again,
-or when no backend is available.
+prints each event of Sōzu on its standard output, one line each, until it is
+stopped:
+
+- a worker saw a backend go down or come back, or a cluster run out of available
+  backends or recover;
+- a health check found a backend healthy or unhealthy;
+- the main process received an order that changes the configuration;
+- a worker died without being told to stop (`worker killed`), or the main process
+  started one in its place (`worker relaunched`). The line ends with the
+  identifier of that worker.
+
+The kinds are the ones of `EventKind` in `crates/command/src/command.proto`. A line
+has the date, the process that sent the event (`main`, or the id of a worker)
+and what happened:
+
+```
+2026-01-02T03:04:05.000006Z 0, backend down, backend=api-0, cluster=api, address=127.0.0.1:8080
+2026-01-02T03:04:07.000008Z main, worker killed, backend=, cluster=, address=, worker=0
+```
+
+With `--json`, a line is an object with the same information, always under the
+same keys:
+
+```json
+{"time":"2026-01-02T03:04:05.000006Z","source":"0","kind":"BACKEND_DOWN","cluster_id":"api","backend_id":"api-0","address":"127.0.0.1:8080","worker_id":null,"metric_detail":null}
+```
+
+`log_level` and `RUST_LOG` have no effect on the events.
+
+## Exchange with Apache Pulsar
+
+Two commands link Sōzu and a Pulsar topic. `sozu exporter pulsar` publishes the
+health events of the backends to a topic, and `sozu connector pulsar` applies the
+requests it reads from a topic to Sōzu. Both run until they are stopped: give
+each one a unit of its service manager, beside the one of the proxy, with
+`Restart=on-failure`. Both write to the `log_target` of Sōzu's configuration (see
+[`doc/configure.md`](configure.md#privacy-note-on-logs-and-retention)).
+
+A default build has neither. Ask for the ones you need:
+
+```bash
+cargo build -p sozu --release --locked --features exporter-pulsar,connector-pulsar
+```
+
+### Publish the events of the backends
+
+Set `events_socket` in the configuration of Sōzu, and write a file for the
+exporter:
+
+```toml
+[pulsar]
+url = "pulsar+ssl://pulsar.example.com:6651"
+token = "..."
+# The topic that receives the events
+topic = "persistent://tenant/namespace/sozu-events"
+
+# In milliseconds. The two backoff durations are also the shortest and the longest
+# wait between two attempts to connect to the events socket.
+[pulsar.retry]
+timeout = 30_000
+keep-alive = 600_000
+min-backoff-duration = 100
+max-backoff-duration = 10_000
+max-retries = 15
+
+# Optional: report the errors to Sentry
+# [sentry]
+# dsn = "https://key@sentry.example.com/1"
+# environment = "production"
+```
+
+The section `[pulsar]` takes the same keys as the one of the connector, those for
+[the certificate of the broker](../crates/connectors/pulsar/README.md#broker-tls)
+included.
+
+```bash
+sozu --config /etc/sozu/config.toml exporter pulsar --exporter-config /etc/sozu/exporter.toml
+```
+
+Each message is a `BackendEvent` of `crates/command/src/command.proto`, and its
+key is the cluster, which keeps the events of one cluster in order.
+[`doc/health_checks.md`](health_checks.md#the-dedicated-events-socket) lists the
+events and what they carry.
+
+- While Sōzu is stopped, the exporter logs one warning and tries again until the
+  socket is there. What happens meanwhile is not published.
+- When the events come faster than Pulsar takes them, Sōzu drops some rather than
+  wait. The exporter logs how many are missing.
+- When it loses the broker, or cannot reach it at its start, the exporter logs an
+  error and exits with code 1. The events that come before it runs again are not
+  published.
+
+### Apply requests from a topic
+
+This is the connector of `crates/connectors/pulsar`, in the binary of Sōzu.
+[Its README](../crates/connectors/pulsar/README.md) says how it batches and
+acknowledges the messages, what it does when it loses the broker, and what the
+keys mean; start from its
+[`example.config.toml`](../crates/connectors/pulsar/example.config.toml), where
+`configuration`, in the section `[sozu]`, is the path of Sōzu's configuration.
+
+```bash
+sozu --config /etc/sozu/config.toml connector pulsar --connector-config /etc/sozu/pulsar.toml
+```
+
+A message is a `Request` of `crates/command/src/command.proto`. Whoever can
+publish to the topic configures the proxy. The connector has to run on the
+machine of Sōzu, which reads each batch from a file, and under an account that
+may use the command socket.
 
 ## Live operator TUI (`sozu top`)
 
@@ -478,12 +613,12 @@ Common flags:
 | Flag | Effect |
 |------|--------|
 | `--refresh-ms <N>` | Data poll cadence in milliseconds (default `1000`). |
-| `--detail <DETAIL>` | Cardinality lease level (`process|frontend|cluster|backend`, default `backend`). |
-| `--lease-ttl-seconds <N>` | Lease TTL; auto-renewed at half-TTL (default `60`, server clamps at `300`). |
+| `--detail <DETAIL>` | Cardinality lease level (`process|frontend|cluster|backend`, default `backend`). `frontend` gives the metrics of `process` today. |
+| `--lease-ttl-seconds <N>` | Lease TTL, at most `300` (default `60`); auto-renewed at half-TTL. `0` uses the default of the workers. A larger value is an error of the command line. |
 | `--skin <NAME>` | Resolve `$XDG_CONFIG_HOME/sozu/skins/<NAME>.toml` (`SOZU_TOP_SKIN` env wins). |
 | `--glyphs <MODE>` | Force a glyph mode (`braille|block|tty`); auto-detect by default. |
 | `--no-mouse` | Disable SGR mouse capture (helps with multiplexers that mis-route mouse events). |
-| `--snapshot <N>`, `--tick-once` | Render N frames / one tick and exit (test affordances). `--snapshot` takes no terminal control and renders fixed 80x24 frames to stdout. |
+| `--snapshot <N>`, `--tick-once` | Render N frames / one frame and exit (test affordances). The first frame waits for the metrics of the main process; without any within 5 seconds and a `--refresh-ms`, the exit status is not 0. `--snapshot` takes no terminal control and renders fixed 80x24 frames to stdout. |
 
 Key bindings (operator quick reference; see `doc/sozu-top.md` for the
 full list):

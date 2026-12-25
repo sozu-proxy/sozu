@@ -914,6 +914,30 @@ impl Aggregator {
         }
     }
 
+    /// Send what changed to the statsd collector, now: a process whose event loop
+    /// turns seldom would otherwise keep its lines until they fill the buffer.
+    /// Answers whether a metric that changed is still to be sent, since each goes
+    /// once per second at most: call this again a second later.
+    pub fn send_and_flush(&mut self) -> bool {
+        self.network.as_mut().is_some_and(|net| {
+            // A socket that was full is tried again: no event reports it here.
+            net.writable();
+            net.send_metrics();
+            net.flush();
+            net.has_pending()
+        })
+    }
+
+    /// [`Self::send_and_flush`] for a process that stops: everything that changed
+    /// leaves, even what was sent less than a second ago.
+    pub fn send_and_flush_last(&mut self) {
+        if let Some(net) = self.network.as_mut() {
+            net.writable();
+            net.send_last_metrics();
+            net.flush();
+        }
+    }
+
     pub fn dump_local_proxy_metrics(&mut self) -> BTreeMap<String, FilteredMetrics> {
         self.local.dump_proxy_metrics(&Vec::new())
     }

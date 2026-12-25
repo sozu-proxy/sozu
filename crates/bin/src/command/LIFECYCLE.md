@@ -25,7 +25,10 @@ Entry point: `begin_main_process` (`crates/bin/src/command/mod.rs`), called from
    `crates/bin/src/command/mod.rs`, one `#[cfg]` arm per target) — RLIMIT_NOFILE
    in particular must be high enough for the configured listener count plus
    per-worker per-session sockets.
-2. Initialises logging (`logging::setup_logging`).
+2. Initialises logging (`logging::setup_logging`), then logs the warnings the
+   loader had for the configuration. The file says where to log, so it is read
+   first (`Config::load_from_path_with_warnings`,
+   `crates/command/src/config.rs`).
 3. Constructs the `Server` (`crates/bin/src/command/server.rs`) and binds the
    unix command socket (`UnixListener` per the configured `command_socket`
    path, then `chmod` to `command_socket_mode`, `0o600` by default).
@@ -105,11 +108,12 @@ turn:
   client answer it would give a real rejection: an old worker that closes
   before answering the `SoftStop` of an `upgrade --worker` fails that
   upgrade (§4).
-- serves the audit-event subscribers (`sozu events subscribe`). Audit events
+- serves the audit-event subscribers (`sozu events`). Audit events
   are queued on `Server::pending_audit_events` and reach the subscribers only
   through `CommandHub::flush_pending_audit_events`, which the loop calls right
   after the task sweep (`CommandHub::finish_ready_tasks`) at the top of every
-  iteration and after each handled client request. The sweep call is what
+  iteration, after each handled client request and once the channel of a worker
+  is closed (`CommandHub::on_worker_channel_closed`). The sweep call is what
   delivers the completion line of a task (`WorkerTask`, `LoadStateTask`, and
   `STATE_LOADED`, which a successful `load_state` raises at no other time):
   `GatheringTask::on_finish` runs only from that sweep, outside any request
@@ -117,7 +121,16 @@ turn:
   subscribers get the event in the iteration that finished the task, not at
   the next request. A worker's own `Event` answer is not queued there: it is
   forwarded to the subscribers as soon as `CommandHub::handle_worker_response`
-  routes it;
+  routes it. Two of the queued events are about a worker, and name it:
+  `WORKER_KILLED` when one dies, or is killed, without an order to stop
+  (`Server::announce_dead_worker`, which reads `WorkerSession::stop_requested`),
+  and `WORKER_RELAUNCHED` when `Server::automatic_worker_spawn` has started
+  another one;
+- sends the metrics of the main process to the statsd collector, when the
+  configuration names one (`Aggregator::send_and_flush`,
+  `crates/lib/src/metrics/mod.rs`). A metric is sent once per second at most:
+  while one that changed is waiting for that, `poll` blocks for a second at most.
+  `CommandHub::run` sends the last values when the loop ends;
 - forgets the sessions of workers with proven termination
   (`CommandHub::collect_unreferenced_restored_stopped_workers`, at the top of
   every iteration, after the task sweep). A `Stopped` session is removed, its
@@ -457,6 +470,30 @@ for `RequestOrigin::Replayed`): the record is skipped, logged at `warn`,
 counted in `config.load_skipped_invalid` and in the tally the client is sent.
 Replayed, one `HARD_STOP` or `SOFT_STOP` record stopped every worker of the
 instance, and at each start when the file was its `saved_state`.
+
+With `automatic_state_save`, the main process writes the file of `saved_state`
+itself (`crates/bin/src/command/state_save.rs`). `Server::mark_state_changed` is
+called where a change that a client asked for ends, after the revert of an order
+that no worker acknowledged: in `WorkerTask::on_finish`, unless the order is
+runtime-only, in `LoadStateTask::on_finish` and `LoadStaticConfigTask::on_finish`,
+at the end of a protected health check and of the protected part of a reload, and
+in `load_state_from` when the file cannot be read to its end, because the records
+before stay applied. What a cold start loads marks the state only once a client has
+changed something: until then, a record that the start refused stays in the file,
+and from then on, the file loses one that the start undoes. `CommandHub::turn` calls
+`Server::save_state_when_due` after the task sweep and bounds the wait of `poll` by
+what it returns. The first change is written at once, the next ones at most once a
+second, and a write that failed is tried again every ten seconds, with one error
+in the log. A main process that stops writes what still waits just before
+`CommandHub::turn` ends its loop. The snapshot of a main upgrade does not say
+whether a change waits, so `PausedCommandHub::activate` marks the state it takes
+over.
+
+An order still in flight is in `ConfigState`, so a write made for another change
+puts it in the file, as `SaveState` does. Its end marks the state again, also when
+the main process stops and ends the orders in flight itself
+(`CommandHub::end_orders_in_flight`): it undoes a change that no worker accepted,
+and then writes the file without it.
 
 `load_state` and `load_static_config` are the two BULK apply paths: they
 scatter hundreds of independent entries onto ONE `GatheringTask`. Both

@@ -193,13 +193,24 @@ pub fn setup_metrics(config: &Config) -> Result<(), UtilError> {
     Ok(())
 }
 
-pub fn write_pid_file(config: &Config) -> Result<(), UtilError> {
-    let pid_file_path: Option<&str> = config
-        .pid_file_path
-        .as_ref()
-        .map(|pid_file_path| pid_file_path.as_ref());
+/// Where the main process writes its pid, if anywhere: the `pid_file_path` of the
+/// configuration, or the path the package was built with (`SOZU_PID_FILE_PATH`,
+/// exported by `crates/bin/build.rs`).
+fn pid_file_path(config: &Config) -> Option<&str> {
+    choose_pid_file(
+        config.pid_file_path.as_deref(),
+        option_env!("SOZU_PID_FILE_PATH"),
+    )
+}
 
-    if let Some(path) = pid_file_path {
+/// The path `configured` by the operator, or the one `built_in` the binary. A
+/// variable that was empty at build time names no file.
+fn choose_pid_file<'a>(configured: Option<&'a str>, built_in: Option<&'a str>) -> Option<&'a str> {
+    configured.or(built_in.filter(|path| !path.is_empty()))
+}
+
+pub fn write_pid_file(config: &Config) -> Result<(), UtilError> {
+    if let Some(path) = pid_file_path(config) {
         let mut file = File::create(path)
             .map_err(|io_err| UtilError::CreatePidFile(path.to_owned(), io_err))?;
 
@@ -240,7 +251,7 @@ const MAX_SYMLINKS: usize = 40;
 /// can no longer roll back, so they are logged and the new main keeps running
 /// (systemd still learns its pid through `MAINPID=`).
 pub fn open_pid_file(config: &Config) -> Result<Option<(String, Option<File>)>, UtilError> {
-    let Some(path) = config.pid_file_path.as_deref() else {
+    let Some(path) = pid_file_path(config) else {
         return Ok(None);
     };
     match OpenOptions::new().write(true).truncate(false).open(path) {
@@ -316,6 +327,7 @@ pub fn get_config_file_path(args: &cli::Args) -> Result<&str, UtilError> {
 pub unsafe fn get_executable_path() -> Result<String, UtilError> {
     use libc::{CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, PATH_MAX};
     use libc::{c_void, sysctl};
+    use std::os::unix::ffi::OsStringExt;
 
     let mut capacity = PATH_MAX as usize;
     let mut path = vec![0; capacity];
@@ -336,11 +348,9 @@ pub unsafe fn get_executable_path() -> Result<String, UtilError> {
         panic!("Could not retrieve the path of the executable");
     }
 
-    Ok(String::from_raw_parts(
-        path.as_mut_ptr(),
-        capacity - 1,
-        path.len(),
-    ))
+    // `sysctl` counts the NUL that ends the path.
+    path.truncate(capacity.saturating_sub(1));
+    utf8_path(PathBuf::from(OsString::from_vec(path)))
 }
 
 #[cfg(target_os = "linux")]
@@ -405,8 +415,8 @@ pub unsafe fn get_executable_path() -> Result<String, UtilError> {
 /// attempts — the helper is called inside the child immediately before
 /// `execve(2)`, never in the long-running master.
 ///
-/// On non-Linux platforms (FreeBSD, macOS) we fall back to the historical
-/// path-string approach. The race window is identical to before; the
+/// On every other platform we fall back to the historical path-string
+/// approach. The race window is identical to before; the
 /// migration target is Linux operators who hit #515 in production.
 ///
 /// [#515]: https://github.com/sozu-proxy/sozu/issues/515
@@ -437,7 +447,7 @@ pub fn get_executable_exec_path() -> Result<String, UtilError> {
 
 #[cfg(not(target_os = "linux"))]
 pub fn get_executable_exec_path() -> Result<String, UtilError> {
-    // FreeBSD / macOS keep the path-string approach. /proc/self/exe is
+    // Other platforms keep the path-string approach. /proc/self/exe is
     // not portable; the existing race window is unchanged on these
     // platforms (out of scope for #515 / v2.0.0).
     // SAFETY: see `get_executable_path` — the path is the running
@@ -445,19 +455,28 @@ pub fn get_executable_exec_path() -> Result<String, UtilError> {
     unsafe { get_executable_path() }
 }
 
-#[cfg(target_os = "macos")]
-unsafe extern "C" {
-    pub fn _NSGetExecutablePath(buf: *mut libc::c_char, size: *mut u32) -> i32;
-}
-
-#[cfg(target_os = "macos")]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 /// # Safety
 ///
-/// This is marked unsafe to keep the platform-specific API consistent with other implementations.
+/// Nothing in it is unsafe. It is marked so because it is on Linux.
 pub unsafe fn get_executable_path() -> Result<String, UtilError> {
-    let path = std::env::current_exe().map_err(|io_err| UtilError::CurrentExe(io_err))?;
+    current_executable_path()
+}
 
-    Ok(path.to_string_lossy().to_string())
+/// The path of the running executable, as the standard library finds it. For the
+/// systems that have no `get_executable_path` of their own, and for its test.
+#[cfg(any(test, not(any(target_os = "linux", target_os = "freebsd"))))]
+fn current_executable_path() -> Result<String, UtilError> {
+    utf8_path(std::env::current_exe().map_err(UtilError::CurrentExe)?)
+}
+
+/// `path` as text, since it is an argument of the processes that Sōzu starts.
+#[cfg(any(test, not(target_os = "linux")))]
+fn utf8_path(path: PathBuf) -> Result<String, UtilError> {
+    path.clone()
+        .into_os_string()
+        .into_string()
+        .map_err(|string_err| UtilError::OsString(path, string_err))
 }
 
 /// The CPU each worker is pinned to when `handle_process_affinity` is on.
@@ -680,6 +699,24 @@ mod tests {
         );
     }
 
+    /// The path a system without `/proc/self/exe` gives: that of this very test.
+    #[test]
+    fn the_executable_path_names_the_running_binary() {
+        // SAFETY: it is marked unsafe for its other implementations only.
+        let on_this_system = unsafe { get_executable_path() }.expect("a path");
+        let elsewhere = current_executable_path().expect("a path");
+        for path in [on_this_system, elsewhere] {
+            assert!(
+                std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()),
+                "{path} is not a file"
+            );
+            assert_eq!(
+                std::path::Path::new(&path),
+                std::env::current_exe().expect("this test")
+            );
+        }
+    }
+
     /// Closes [#515]: `get_executable_exec_path` returns a path string that
     /// resolves to the running binary even when the on-disk file at
     /// `/proc/self/exe`'s symlink target has been replaced.
@@ -765,6 +802,17 @@ mod tests {
             pid_file_path: Some(path.to_str().expect("utf-8 temp path").to_owned()),
             ..Default::default()
         }
+    }
+
+    /// The path of the build serves a configuration without `pid_file_path`.
+    #[test]
+    fn the_configured_pid_file_wins_over_the_one_of_the_build() {
+        let (configured, built_in) = (Some("/run/a.pid"), Some("/run/b.pid"));
+        assert_eq!(choose_pid_file(configured, built_in), configured);
+        assert_eq!(choose_pid_file(configured, None), configured);
+        assert_eq!(choose_pid_file(None, built_in), built_in);
+        assert_eq!(choose_pid_file(None, Some("")), None);
+        assert_eq!(choose_pid_file(None, None), None);
     }
 
     /// A rolled-back main upgrade must not leave an empty pid file behind:

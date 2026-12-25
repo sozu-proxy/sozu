@@ -215,6 +215,7 @@ fn push_metric_detail_transition(
             transition_kind: transition_kind.to_owned(),
             client_id,
         }),
+        worker_id: None,
     });
 }
 
@@ -1413,10 +1414,11 @@ impl Server {
         if new_sessions_count <= self.base_sessions_count {
             info!("last session stopped, shutting down!");
             // The run loop sends the metrics at the top of its next turn,
-            // which this worker will not take: send the drain gauges' last
-            // values now, so they do not stay at their previous count.
+            // which this worker will not take: send the last values now, so
+            // that `server.live` and the drain gauges do not stay at their
+            // previous ones.
             METRICS.with(|metrics| {
-                (*metrics.borrow_mut()).send_data();
+                (*metrics.borrow_mut()).send_and_flush_last();
             });
             if let Err(e) = self.channel.run() {
                 error!("Error while running the server channel: {}", e);
@@ -1831,10 +1833,10 @@ impl Server {
                 // proto contract on `SetMetricDetail.ttl_seconds` says the
                 // worker rejects values larger than `LEASE_TTL_MAX` so a
                 // stuck operator-side renewer (or a buggy third-party client)
-                // cannot lock the worker into elevated cardinality. The
-                // `Aggregator::lease_apply` clamp is still in place as a
-                // defence-in-depth net for code paths that bypass this
-                // dispatch (proto fuzzing, future internal callers).
+                // cannot lock the worker into elevated cardinality.
+                // `Aggregator::lease_apply` refuses them too, for code paths
+                // that bypass this dispatch (proto fuzzing, future internal
+                // callers).
                 if let Some(t) = req.ttl_seconds
                     && u64::from(t) > crate::metrics::LEASE_TTL_MAX.as_secs()
                 {
@@ -2114,6 +2116,7 @@ impl Server {
                         message.id.clone(),
                         ContentType::CertificatesWithFingerprints(CertificatesWithFingerprints {
                             certs,
+                            by_address: Vec::new(),
                         })
                         .into(),
                     )
@@ -2568,11 +2571,12 @@ impl Server {
             &cluster.cluster_id,
             cluster.max_connections_per_backend,
         );
-        // A UDP cluster carries no `health_check`: its health lives in
-        // `udp.health`, so every `AddCluster` it receives clears the HTTP/TCP
-        // health check, and clearing it resets the backends its probes marked
-        // DOWN, since no probe would ever mark them UP again (#1811). That
-        // premise fails for a cluster whose UDP prober is armed: the prober
+        // The health of a UDP cluster usually lives in `udp.health` alone. It
+        // may carry a `health_check` too; without one, every `AddCluster` it
+        // receives clears the HTTP/TCP health check, and clearing it resets the
+        // backends its probes marked DOWN, since no probe would ever mark them
+        // UP again (#1811). That premise fails for a cluster whose UDP prober is
+        // armed: the prober
         // keeps running across the upsert (`UdpProxy::apply_cluster` in
         // `crates/lib/src/udp.rs`) and writes the same `Backend.health`. Record it
         // first, so that the reset leaves that state, and its rise/fall
@@ -9136,7 +9140,7 @@ mod remove_health_check_tests {
         );
     }
 
-    /// A UDP cluster carries no `health_check`: its health lives in
+    /// This UDP cluster carries no `health_check`: its health lives in
     /// `udp.health` and is owned by the UDP prober, which keeps probing across
     /// an `AddCluster` and writes the verdict into the same shared
     /// `Backend.health`. The reset an `AddCluster` without a `health_check`

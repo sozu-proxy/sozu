@@ -5,9 +5,8 @@
 //! TTY-ASCII). The `--skin <name>` flag (with `SOZU_TOP_SKIN` env override,
 //! k9s parity) resolves to a TOML file under `$XDG_CONFIG_HOME/sozu/skins/
 //! <name>.toml`, falling back to `/etc/sozu/skins/` for system-wide skins.
-//! Auto-detection of terminal capabilities (`COLORTERM=truecolor`, `tput
-//! colors`, `LANG`, `TERM=linux/dumb`) lands separately in the glyph
-//! cascade follow-up.
+//! Without `--glyphs`, `TERM` and the locale choose the glyph mode
+//! ([`GlyphMode::resolve`]).
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -18,7 +17,7 @@ use serde::Deserialize;
 use crate::cli::TopGlyphs;
 
 /// Categorical palette + accent colours used across every pane. Defaults to
-/// Okabe-Ito categorical for cluster colour assignment + a Viridis-shaped
+/// Okabe-Ito categorical for the names of the clusters + a Viridis-shaped
 /// continuous ramp for sparkline gradients. The colour-blind safe choice is
 /// the hard-coded fallback; a `--skin` override only swaps the palette, never
 /// overrides the structural rules (red/green is never the only signal —
@@ -29,7 +28,8 @@ pub struct Skin {
     pub primary: Color,
     /// Secondary foreground for status text, function-key labels.
     pub secondary: Color,
-    /// Accent colour for sortable column headers + selected row.
+    /// Accent colour for the active sort column, the borders of the popups and
+    /// the prompt of the palette.
     pub accent: Color,
     /// Cool tint for "all is well" sparkline tails (low values).
     pub cool: Color,
@@ -39,12 +39,9 @@ pub struct Skin {
     pub hot: Color,
     /// Dim grey for tab labels not in focus, rule lines.
     pub muted: Color,
-    /// Categorical palette assigned in cluster-table-row order. Cycles when
-    /// the cluster count exceeds the palette length. Okabe-Ito 7-colour set
-    /// extended with two Viridis points at the warm end for cluster counts
-    /// above 7. Not yet consumed by a pane; reserved for cluster-row tinting
-    /// when the CLUSTERS pane gets categorical row colours.
-    #[allow(dead_code)]
+    /// Colours of the cluster names on CLUSTERS and BACKENDS, see
+    /// [`Skin::category`]. Okabe-Ito 7-colour set extended with two Viridis
+    /// points at the warm end.
     pub categorical: Vec<Color>,
 }
 
@@ -198,6 +195,22 @@ impl Skin {
         }
         paths.push(PathBuf::from("/etc/sozu/skins").join(format!("{name}.toml")));
         paths
+    }
+
+    /// The colour of a name, always the same one for a given skin. It depends
+    /// on the name and not on its row, since the rows are sorted again at each
+    /// snapshot. Two names may share a colour.
+    pub fn category(&self, name: &str) -> Color {
+        // FNV-1a: `DefaultHasher` does not promise the same value in the next
+        // version of Rust.
+        let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        let len = self.categorical.len().max(1) as u64;
+        self.categorical
+            .get((hash % len) as usize)
+            .copied()
+            .unwrap_or(self.secondary)
     }
 
     /// Style for the focused tab label in the numbered tab row.
@@ -356,16 +369,14 @@ const OKABE_ITO_PLUS: &[Color] = &[
 ];
 
 /// Resolved glyph mode for sparklines and bar fills. `TopGlyphs` from clap
-/// is the user override; `GlyphMode::resolve` collapses `None` to a default
-/// (`Block`) until the auto-detect cascade lands in week 3.
+/// is the user override; without it, [`GlyphMode::resolve`] reads the terminal.
 #[derive(Debug, Clone, Copy)]
 pub enum GlyphMode {
     /// Highest-density Unicode Braille mosaics; lifts each bar with sub-cell
-    /// resolution. Default once auto-detect lands and the terminal reports
-    /// Unicode-capable locale + an adequate font.
+    /// resolution. The choice of [`GlyphMode::resolve`] with a UTF-8 locale.
     Braille,
     /// Plain Unicode block elements (`▁▂▃▄▅▆▇█`). Broadest Unicode terminal
-    /// compatibility; the safe v1 default.
+    /// compatibility; the choice without a UTF-8 locale.
     Block,
     /// 7-bit ASCII fallback for `linux`/`dumb` TERMs and serial consoles.
     Tty,
@@ -380,7 +391,7 @@ impl GlyphMode {
     ///   on font-stacks that anti-alias the block ramp into a single
     ///   solid bar.
     /// - `Tty` falls back to 7-bit ASCII so a `linux`/`dumb` console
-    ///   renders the sparkline as `. , - = + #` instead of `?` boxes.
+    ///   renders the sparkline as `. - = + #` instead of `?` boxes.
     pub fn sparkline_set(self) -> ratatui::symbols::bar::Set<'static> {
         use ratatui::symbols::bar::{NINE_LEVELS, Set};
         match self {
@@ -546,6 +557,27 @@ mod tests {
         let raw: RawSkin = toml::from_str(toml).unwrap();
         let skin = raw.into_skin().unwrap();
         assert_eq!(skin.categorical.len(), OKABE_ITO_PLUS.len());
+    }
+
+    #[test]
+    fn the_colour_of_a_name_is_stable_and_from_the_palette() {
+        let mut skin = Skin::default_dark();
+        let names: Vec<String> = (0..200).map(|n| format!("cluster-{n}")).collect();
+        for name in &names {
+            assert!(skin.categorical.contains(&skin.category(name)), "{name}");
+        }
+        // The value itself: another hash would change the colours that an
+        // operator is used to at the next upgrade.
+        assert_eq!(skin.category("api-prod"), skin.categorical[6]);
+        for color in &skin.categorical {
+            assert!(
+                names.iter().any(|name| skin.category(name) == *color),
+                "{color:?} serves no name out of 200"
+            );
+        }
+
+        skin.categorical.clear();
+        assert_eq!(skin.category("api-prod"), skin.secondary);
     }
 
     #[test]

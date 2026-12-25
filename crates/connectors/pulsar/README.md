@@ -8,8 +8,8 @@ It subscribes to a pulsar topic, consumes Sōzu
 [Request](https://docs.rs/sozu-command-lib/2.3.8/sozu_command_lib/proto/command/struct.Request.html)s,
 batches them in a file, and send them to the Sōzu main process for execution.
 
-The current branch targets Sōzu 2.3.8 with `sozu-command-lib` 2.3.8 and
-`sozu-client` 0.7.2, and requires Rust 1.98.0 or newer.
+The current branch targets Sōzu 2.3.8, with the `sozu-command-lib` and the
+`sozu-client` of this repository, and requires Rust 1.98.0 or newer.
 
 ### Batching requests
 
@@ -51,23 +51,46 @@ let your service manager restart it (`Restart=on-failure` with systemd).
   `automatic_state_save` off) does not get the batches of before its restart
   again: the broker forgot them.
 
+### Losing the broker
+
+When the connection to the broker is lost, the connector logs an error, keeps
+running and connects again, as `[pulsar.retry]` says: it waits
+`min-backoff-duration` before the first attempt, twice as long before each of
+the next ones up to `max-backoff-duration`, and gives up after `max-retries`
+attempts. With the values of `example.config.toml` it gives up within the hour.
+Meanwhile the messages already received still go to Sōzu, and those it could
+not acknowledge come again once it is connected.
+
+The connector also follows a topic that the cluster moves to another broker.
+While a connection is down, it asks the broker of `url` every `max-wait-time`
+which one serves the topic, so that it does not wait for a broker that is gone
+for good.
+
+When it gives up, or at once with `max-retries = 0`, the connector stops with an
+error and exit code 1, so that the service manager restarts it
+(`Restart=on-failure` with systemd). It exits with code 0 after SIGTERM or
+SIGINT, or once it has read a terminated topic to its end.
+
 ### Prometheus metrics
 
 Accessible on the `/metrics` path, they offer insights on the requests transmitted to Sōzu,
 for instance:
 
 ```text
-# HELP proxy_manager_request_emitted Number of request emitted by the manager daemon
-# TYPE proxy_manager_request_emitted counter
-proxy_manager_request_emitted{kind="AddBackend"} 1340
-proxy_manager_request_emitted{kind="AddCluster"} 670
-proxy_manager_request_emitted{kind="AddHttpFrontend"} 670
-proxy_manager_request_emitted{kind="AddHttpListener"} 1
-proxy_manager_request_emitted{kind="LoadState"} 5
-proxy_manager_request_emitted{kind="Status"} 14
+# HELP pulsar_connector_request_emitted Number of request emitted by the pulsar connector
+# TYPE pulsar_connector_request_emitted counter
+pulsar_connector_request_emitted{kind="AddBackend"} 1340
+pulsar_connector_request_emitted{kind="AddCluster"} 670
+pulsar_connector_request_emitted{kind="AddHttpFrontend"} 670
+pulsar_connector_request_emitted{kind="AddHttpListener"} 1
+pulsar_connector_request_emitted{kind="LoadState"} 5
 ```
 
-Be sure to set the value of `metrics_address` in `config.toml`.
+`http_access_requests_count` and `http_access_requests_duration` are the number
+of requests that this HTTP server answered and the time they took, in
+microseconds, for each method and status.
+
+The address of this server is `listening-address` in `config.toml`.
 
 ## Configure
 
@@ -78,6 +101,29 @@ cp example.config.toml config.toml
 ```
 
 Tune the values to match the credentials of your pulsar broker, and to link to your Sōzu instance.
+
+Without `--config`, the connector looks for a file named `config.toml` in these
+directories: `/usr/share/sozu-pulsar-connector`, `/etc/sozu-pulsar-connector`,
+`$HOME/.config/sozu-pulsar-connector`, `$HOME/.local/share/sozu-pulsar-connector`
+and the working directory. It reads every one that exists, in this order, and
+merges them: a key of a later file replaces the same key of an earlier one. With
+`--config`, it reads that file only.
+
+### Redundant requests
+
+`deduplicate`, in the section `[sozu]`, is required:
+
+```toml
+[sozu]
+deduplicate = true
+```
+
+With `true`, the connector applies each request to a
+[Sōzu state](https://docs.rs/sozu-command-lib/latest/sozu_command_lib/state/struct.ConfigState.html)
+of its own, and leaves out of the batch the ones that this state refuses, such as
+a cluster that is already there. The state starts empty with the connector: it
+knows the requests received since then, and not what Sōzu had before. With
+`false`, every request goes to Sōzu.
 
 ### Broker TLS
 
@@ -98,16 +144,6 @@ the token and inject requests. It cannot be combined with `tls-trust-certs`.
 
 A `pulsar://` URL is plaintext whatever these settings say; use
 `pulsar+ssl://` whenever the broker is not on the same host.
-
-The `check_request_redundancy` enables a feature of the Sōzu pulsar connector that is usefull when
-receiving a lot of redundant requests. This feature recreates a
-[Sōzu state](https://docs.rs/sozu-command-lib/latest/sozu_command_lib/state/struct.ConfigState.html)
-by feeding it with the requests to forward. Thus, the pulsar connector keeps track of the proxy's state,
-and can check wether incoming requests are redundant with it.
-
-```toml
-check_request_redundancy = true
-```
 
 ## How to run
 

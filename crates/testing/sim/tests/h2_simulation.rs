@@ -1874,7 +1874,7 @@ fn check_invariants(
     // CONSTRUCTION input of this run; `stream_count` is the core's live count.
     let live = harness.connection.stream_count();
     // The comparison is against the CONFIGURED ceiling, not against the limit
-    // the core advertises at any instant: `ConnectionH2::apply_mcs_backpressure`
+    // the core enforces at any instant: `ConnectionH2::apply_mcs_backpressure`
     // lowers `local_settings.settings_max_concurrent_streams` below the
     // configured value under refusal pressure, so a `MAX CONCURRENT STREAMS:
     // limit=3, current=7` log line during a sweep is the adaptive limit doing

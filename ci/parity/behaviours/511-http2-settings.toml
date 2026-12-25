@@ -17,6 +17,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "The limit a listener sets on the size of a header list is announced to the client in SETTINGS, and enforced"
+tests = []
+gap = "The initial state enforced the configured limit and announced 65536 whatever it was. `the_header_list_limit_of_the_listener_is_announced_in_settings` and `test_h2_hpack_header_list_limit_is_announced` came with the fix."
+
+[[behaviour]]
 name = "A SETTINGS frame is read as its list of settings, in order"
 tests = ["sozu_lib::protocol::mux::parser::tests::test_parse_settings_frame_with_values"]
 

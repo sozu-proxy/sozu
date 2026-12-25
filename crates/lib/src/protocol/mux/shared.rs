@@ -26,7 +26,7 @@ use crate::{
     L7ListenerHandler, ListenerHandler, Readiness, socket::SocketResult, transport::Transport,
 };
 
-use super::{Context, Endpoint, GlobalStreamId, Stream, memoized_rtt};
+use super::{Context, Endpoint, GenericHttpStream, GlobalStreamId, Stream, memoized_rtt};
 
 /// Most request bytes a lingering close reads and discards before it closes
 /// anyway (RFC 9112 §9.6).
@@ -143,6 +143,45 @@ pub(super) fn drain_discard<S: Transport>(
     }
 }
 
+/// The error of a head that does not fit in the buffer. See
+/// [`refuse_head_over_buffer`].
+const HEAD_OVER_BUFFER: &str = "The head does not fit in the buffer";
+
+/// Put a message in error when its head takes the whole buffer and is not whole.
+///
+/// The parser needs that head in one piece, and nothing of it is forwarded
+/// before its end: no write makes room for the rest, which is never read. A
+/// buffer that holds something else besides, such as the request before this
+/// one, is shifted first, and one whose output is still to be written waits
+/// for that write.
+pub(super) fn refuse_head_over_buffer(kawa: &mut GenericHttpStream) {
+    if kawa.is_main_phase() || kawa.is_error() || kawa.storage.available_space() > 0 {
+        return;
+    }
+    kawa.make_room();
+    if kawa.storage.available_space() == 0 && kawa.out.is_empty() {
+        debug_assert_eq!(
+            kawa.storage.data().len(),
+            kawa.storage.capacity(),
+            "a head is refused only when it has the buffer for itself"
+        );
+        kawa.parsing_phase.error(HEAD_OVER_BUFFER.into());
+    }
+}
+
+/// Whether [`refuse_head_over_buffer`] refused this message.
+pub(super) fn is_head_over_buffer(kawa: &GenericHttpStream) -> bool {
+    matches!(
+        kawa.parsing_phase,
+        kawa::ParsingPhase::Error {
+            kind: kawa::ParsingErrorKind::Processing {
+                message: HEAD_OVER_BUFFER
+            },
+            ..
+        }
+    )
+}
+
 /// Decision returned by [`end_stream_decision`] for the server-side end-of-stream path.
 ///
 /// Both H1 and H2 must take the same action when a server-side stream ends, based
@@ -223,6 +262,8 @@ pub(super) fn end_stream_decision(stream: &Stream) -> EndStreamAction {
         // bytes were captured for exactly this. Every other shape stays 502.
         if stream.can_replay_on_fresh_upstream() {
             EndStreamAction::ReplayOnFreshBackend
+        } else if is_head_over_buffer(&stream.back) {
+            EndStreamAction::SendDefault(507)
         } else {
             EndStreamAction::SendDefault(502)
         }

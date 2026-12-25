@@ -12,8 +12,8 @@
 //! - **Reconnect on EOF.** A main upgrade drops every reader at COMMIT, so the
 //!   reader sees EOF. The listener itself is inherited by the replacement
 //!   main, so the path does not disappear and the reconnect succeeds at once;
-//!   a `connect(2)` failure only happens against a proxy that is not up yet,
-//!   which is why it is logged at `debug` rather than as an error.
+//!   a `connect(2)` failure only happens against a proxy that is not up, or
+//!   that has no `events_socket`, and is logged once until it is over.
 //! - **A partial trailing frame followed by EOF is a clean reconnect signal**,
 //!   not a protocol error: a short write at handoff can truncate mid-frame.
 //! - **A `sequence` that goes backwards means the publisher restarted**, as
@@ -22,7 +22,10 @@
 //! The Pulsar message key is the cluster id, so every event of one cluster
 //! keeps its relative order on the topic.
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use magnetar::{
     OutgoingMessage, PulsarClient, proto::TokenAuth, runtime_tokio::Producer,
@@ -41,6 +44,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::svc::{
     config::Pulsar,
+    logging::{self, Output, SentryContext},
     messaging::connector::{client_retry_tuning, configure_tls},
 };
 
@@ -54,12 +58,17 @@ const LENGTH_PREFIX: usize = size_of::<u64>();
 /// so a corrupted prefix cannot make the exporter allocate without limit.
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
+/// How much is read from the events socket at a time.
+const READ_BYTES: usize = 16 * 1024;
+
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
     #[error("failed to create the pulsar client, {0}")]
     CreateClient(magnetar::PulsarError),
     #[error("failed to create the pulsar producer, {0}")]
     CreateProducer(magnetar::PulsarError),
+    #[error("failed to initialize the logging system, {0}")]
+    Logging(logging::Error),
     #[error("failed to publish an event to pulsar, {0}")]
     Publish(magnetar::PulsarError),
     #[error("failed to build the tokio runtime, {0}")]
@@ -81,24 +90,41 @@ pub struct ExporterConfiguration {
     /// out of it is what keeps the two directions from drifting when a key is
     /// added.
     pub pulsar: Pulsar,
+    /// Where to report the errors, besides the log.
+    pub sentry: Option<SentryContext>,
 }
 
 /// Blocking entry point.
 ///
 /// Builds its own current-thread runtime, so the caller — `crates/bin/`, which must
-/// stay free of `async fn` — only parses arguments and calls this.
+/// stay free of `async fn` — only parses arguments and calls this. It logs
+/// through the `log` logger the caller has installed.
 pub fn run(config: ExporterConfiguration) -> Result<(), Error> {
-    tokio::runtime::Builder::new_current_thread()
+    let _guard = logging::start(Output::Host, config.sentry.to_owned()).map_err(Error::Logging)?;
+
+    let outcome = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(Error::Runtime)?
-        .block_on(export(config))
+        .map_err(Error::Runtime)
+        .and_then(|runtime| runtime.block_on(export(config)));
+    if let Err(error) = &outcome {
+        // The caller prints it on the standard error, where neither the log
+        // target nor Sentry gets it.
+        error!(
+            error = error.to_string(),
+            "Could not export the backend events to Pulsar"
+        );
+    }
+
+    outcome
 }
 
 /// Connect to Pulsar once, then read the socket forever, reconnecting to it as
 /// needed.
 async fn export(config: ExporterConfiguration) -> Result<(), Error> {
     let tuning = client_retry_tuning(&config.pulsar.retry);
+    let min_backoff = Duration::from_millis(config.pulsar.retry.min_backoff_duration.max(1));
+    let max_backoff = Duration::from_millis(config.pulsar.retry.max_backoff_duration.max(1));
 
     let builder = PulsarClient::builder()
         .service_url(config.pulsar.url.to_owned())
@@ -135,31 +161,44 @@ async fn export(config: ExporterConfiguration) -> Result<(), Error> {
         "Exporting Sōzu backend events to Pulsar"
     );
 
-    // Backoff for the events socket only. A Pulsar failure is returned to the
-    // caller: losing the broker is not something this process can paper over,
-    // and a supervisor restart is the honest response.
-    let min_backoff = Duration::from_millis(config.pulsar.retry.min_backoff_duration.max(1));
-    let max_backoff = Duration::from_millis(config.pulsar.retry.max_backoff_duration.max(1));
-    let mut backoff = min_backoff;
     let mut last_sequence: Option<u64> = None;
 
+    // A Pulsar failure is returned to the caller: losing the broker is not
+    // something this process can paper over, and a supervisor restart is the
+    // honest response. The events socket is waited for.
     loop {
-        match UnixStream::connect(&config.events_socket).await {
+        let stream = connect(&config.events_socket, min_backoff, max_backoff).await;
+        // Returns on EOF, which a main upgrade causes routinely.
+        pump(stream, &producer, &mut last_sequence).await?;
+        info!("The connection to the events socket is over, reconnecting");
+        sleep(min_backoff).await;
+    }
+}
+
+/// Connect to the events socket, however long Sōzu takes to open it.
+async fn connect(socket: &Path, min_backoff: Duration, max_backoff: Duration) -> UnixStream {
+    let mut backoff = min_backoff;
+    let mut absent = false;
+
+    loop {
+        match UnixStream::connect(socket).await {
             Ok(stream) => {
-                backoff = min_backoff;
-                // Returns on EOF, which a main upgrade causes routinely.
-                pump(stream, &producer, &mut last_sequence).await?;
-                info!("Sōzu closed the events socket, reconnecting");
+                if absent {
+                    info!("Connected to the events socket");
+                }
+                return stream;
             }
-            Err(error) => {
-                // Expected during a main upgrade: the path is briefly absent
-                // between the old main's exit and the new main's bind.
-                debug!(
+            // Once, not at each attempt: the line says why nothing is exported,
+            // and stays true until the one above.
+            Err(error) if !absent => {
+                absent = true;
+                warn!(
                     error = error.to_string(),
-                    socket = config.events_socket.display().to_string(),
-                    "Could not connect to the events socket, retrying"
+                    socket = socket.display().to_string(),
+                    "Could not connect to the events socket, trying again until it is there"
                 );
             }
+            Err(_) => {}
         }
 
         sleep(backoff).await;
@@ -167,39 +206,17 @@ async fn export(config: ExporterConfiguration) -> Result<(), Error> {
     }
 }
 
-/// Read frames off one connection and publish each, until EOF.
+/// Read frames off one connection and publish each, until it is over.
 async fn pump(
     mut stream: UnixStream,
     producer: &Producer,
     last_sequence: &mut Option<u64>,
 ) -> Result<(), Error> {
     let mut buffer = Vec::new();
-    let mut scratch = [0u8; 16 * 1024];
 
     loop {
-        let read = match stream.read(&mut scratch).await {
-            Ok(0) => {
-                if !buffer.is_empty() {
-                    // A short write at the upgrade COMMIT can truncate the
-                    // last frame. Per the contract this is a reconnect
-                    // signal, not corruption — logging it as an error on every
-                    // `sozu upgrade` would train operators to ignore it.
-                    debug!(
-                        bytes = buffer.len(),
-                        "events socket closed mid-frame, discarding the partial frame"
-                    );
-                }
-                return Ok(());
-            }
-            Ok(read) => read,
-            Err(error) => {
-                warn!(error = error.to_string(), "events socket read failed");
-                return Ok(());
-            }
-        };
-        buffer.extend_from_slice(&scratch[..read]);
-
-        while let Some(payload) = next_frame(&mut buffer)? {
+        let read = read_frames(&mut stream, &mut buffer).await?;
+        for payload in read.frames {
             match decode(&payload) {
                 Some(event) => {
                     note_sequence(&event, last_sequence);
@@ -210,6 +227,62 @@ async fn pump(
                     // socket today, so this means a version skew worth seeing.
                     warn!("ignoring a frame on the events socket that is not a BackendEvent");
                 }
+            }
+        }
+        if read.over {
+            return Ok(());
+        }
+    }
+}
+
+/// What one read of the events socket gave.
+#[derive(Debug, Default, PartialEq)]
+struct Read {
+    /// The payloads of the frames that are now complete, in order.
+    frames: Vec<Vec<u8>>,
+    /// Nothing more can be read from this connection.
+    over: bool,
+}
+
+/// Wait for bytes on `stream` and split the frames they complete off `buffer`,
+/// where the start of the next one stays.
+async fn read_frames(stream: &mut UnixStream, buffer: &mut Vec<u8>) -> Result<Read, Error> {
+    let mut read = Read::default();
+
+    buffer.reserve(READ_BYTES);
+    match stream.read_buf(buffer).await {
+        Ok(0) => {
+            if !buffer.is_empty() {
+                // A short write at the upgrade COMMIT can truncate the
+                // last frame. Per the contract this is a reconnect
+                // signal, not corruption — logging it as an error on every
+                // `sozu upgrade` would train operators to ignore it.
+                debug!(
+                    bytes = buffer.len(),
+                    "events socket closed mid-frame, discarding the partial frame"
+                );
+            }
+            read.over = true;
+            return Ok(read);
+        }
+        Ok(_) => {}
+        Err(error) => {
+            warn!(error = error.to_string(), "events socket read failed");
+            read.over = true;
+            return Ok(read);
+        }
+    }
+
+    loop {
+        let pending = buffer.len();
+        match next_frame(buffer)? {
+            Some(payload) => read.frames.push(payload),
+            None => {
+                // `next_frame` keeps the bytes of an incomplete frame and
+                // drops those of one it refuses. Where the next frame starts
+                // is then unknown, and so is the length of everything after.
+                read.over = buffer.len() < pending;
+                return Ok(read);
             }
         }
     }
@@ -298,7 +371,10 @@ async fn publish(producer: &Producer, event: &BackendEvent) -> Result<(), Error>
 
 #[cfg(test)]
 mod tests {
+    use tokio::{io::AsyncWriteExt, net::UnixListener, time::timeout};
+
     use super::*;
+    use crate::svc::logging::capture;
 
     fn frame(payload: &[u8]) -> Vec<u8> {
         let total = (payload.len() + LENGTH_PREFIX) as u64;
@@ -348,6 +424,96 @@ mod tests {
             );
             assert!(buffer.is_empty(), "the connection's buffer is discarded");
         }
+    }
+
+    /// It is the first thing to look for when nothing is exported.
+    #[tokio::test]
+    async fn a_missing_events_socket_is_logged_once_and_waited_for() {
+        const ABSENT: &str = "Could not connect to the events socket";
+        const FOUND: &str = "Connected to the events socket";
+        capture::start();
+        let count = |text| capture::logged().matches(text).count();
+        let directory = tempfile::tempdir().expect("a directory");
+        let socket = directory.path().join("events.sock");
+        let backoff = Duration::from_millis(1);
+
+        let (_, listener) = timeout(Duration::from_secs(10), async {
+            tokio::join!(connect(&socket, backoff, backoff), async {
+                while count(ABSENT) == 0 {
+                    sleep(backoff).await;
+                }
+                // Several other attempts, which say nothing.
+                sleep(backoff * 50).await;
+                UnixListener::bind(&socket).expect("to open the socket")
+            })
+        })
+        .await
+        .expect("to connect once the socket is there");
+        assert_eq!((count(ABSENT), count(FOUND)), (1, 1));
+
+        connect(&socket, backoff, backoff).await;
+        assert_eq!(
+            (count(ABSENT), count(FOUND)),
+            (1, 1),
+            "a socket that is there is nothing to talk about"
+        );
+        drop(listener);
+    }
+
+    /// The bytes that follow a refused length are the middle of something: read
+    /// as frames, they gave one wrong length after the other.
+    #[tokio::test]
+    async fn a_refused_frame_ends_the_connection() {
+        let (mut reader, mut writer) = UnixStream::pair().expect("a pair of sockets");
+        let mut buffer = Vec::new();
+
+        let whole = frame(b"first");
+        writer.write_all(&whole[..10]).await.expect("to write");
+        assert_eq!(
+            read_frames(&mut reader, &mut buffer).await.expect("bytes"),
+            Read::default(),
+            "a frame that is not whole yet is waited for"
+        );
+        assert_eq!(buffer, whole[..10]);
+
+        let mut rest = whole[10..].to_vec();
+        rest.extend_from_slice(&(MAX_FRAME_BYTES as u64 + 1).to_le_bytes());
+        rest.extend_from_slice(&frame(b"second"));
+        writer.write_all(&rest).await.expect("to write");
+        assert_eq!(
+            read_frames(&mut reader, &mut buffer).await.expect("bytes"),
+            Read {
+                frames: vec![b"first".to_vec()],
+                over: true,
+            },
+            "nothing is read past the refused frame"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_socket_ends_the_connection() {
+        let (mut reader, mut writer) = UnixStream::pair().expect("a pair of sockets");
+        let mut buffer = Vec::new();
+
+        let mut bytes = frame(b"first");
+        bytes.extend_from_slice(&frame(b"cut short")[..12]);
+        writer.write_all(&bytes).await.expect("to write");
+        drop(writer);
+
+        assert_eq!(
+            read_frames(&mut reader, &mut buffer).await.expect("bytes"),
+            Read {
+                frames: vec![b"first".to_vec()],
+                over: false,
+            }
+        );
+        assert_eq!(
+            read_frames(&mut reader, &mut buffer).await.expect("an end"),
+            Read {
+                frames: Vec::new(),
+                over: true,
+            }
+        );
     }
 
     #[test]

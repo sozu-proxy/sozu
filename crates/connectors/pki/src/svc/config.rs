@@ -119,3 +119,18 @@ impl ConnectorConfiguration {
             .map_err(Error::Serialize)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The README tells to start from it.
+    #[test]
+    fn the_example_is_a_valid_file() {
+        let example = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/example.config.toml"));
+
+        let config = ConnectorConfiguration::try_from(example).expect("a file for the connector");
+
+        assert!(config.sentry.is_some(), "it has a [sentry] section");
+    }
+}

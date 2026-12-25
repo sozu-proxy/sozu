@@ -1357,9 +1357,11 @@ pub(crate) struct ReloadProtected {
     audit: Option<ReloadAudit>,
     /// What a failure is put down to, as in [`OrderAudit`].
     cause: AuditErrorCode,
-    /// The configuration the reload loaded: the source of the next reload once
-    /// every change is confirmed, and not before. `None` at startup, where the
-    /// loaded configuration already is the source.
+    /// The configuration of another file that the reload loaded: the source of
+    /// the next reload once every change is confirmed, and not before. `None`
+    /// when the configuration in use stays the source, at startup and for a
+    /// plain reload: the latter reads the file again for its listeners and its
+    /// clusters, and the global parameters keep the values of the start.
     new_config: Option<Config>,
 }
 
@@ -1376,7 +1378,7 @@ impl ReloadProtected {
     pub(crate) fn new(
         client_token: Token,
         orders: VecDeque<SetProtectedHealthCheck>,
-        new_config: Config,
+        new_config: Option<Config>,
     ) -> Self {
         Self {
             client_token: Some(client_token),
@@ -1386,7 +1388,7 @@ impl ReloadProtected {
             summary: String::new(),
             audit: None,
             cause: AuditErrorCode::DispatchError,
-            new_config: Some(new_config),
+            new_config,
         }
     }
 
@@ -1414,6 +1416,7 @@ impl ReloadProtected {
     /// its systemd window.
     fn finish(self, server: &mut Server, client: &mut OptionalClient, result: Result<(), String>) {
         let Self {
+            client_token,
             summary,
             applied,
             current_cluster,
@@ -1422,7 +1425,7 @@ impl ReloadProtected {
             new_config,
             ..
         } = self;
-        let Some(new_config) = new_config else {
+        if client_token.is_none() {
             // A cold start answers no client and owes systemd nothing here:
             // the cold `READY=1` gate reads the outcome.
             match result {
@@ -1444,8 +1447,9 @@ impl ReloadProtected {
                 }
             }
             server.update_counts();
+            server.mark_state_changed(false);
             return;
-        };
+        }
         if let Some(mut audit) = audit {
             if let Err(reason) = &result {
                 let cluster = sanitize_for_audit_kv(current_cluster.as_deref().unwrap_or("-"));
@@ -1457,7 +1461,9 @@ impl ReloadProtected {
             Ok(()) => {
                 // Every change is confirmed: the reloaded file is now the
                 // source of the next reload.
-                server.config = new_config;
+                if let Some(new_config) = new_config {
+                    server.config = new_config;
+                }
                 if let Some(client) = client.as_deref_mut() {
                     client.finish_ok(format!(
                         "Successfully loaded the config: {summary}; protected health check headers applied on {} cluster(s)",
@@ -1478,6 +1484,8 @@ impl ReloadProtected {
             }
         }
         server.update_counts();
+        // The clusters changed before a failure keep their new headers.
+        server.mark_state_changed(true);
         // A reload exists only for a client-driven `RELOADING=1`.
         crate::command::requests::notify_ready();
     }
@@ -1534,6 +1542,7 @@ fn next_reload_step(
 fn conclude_ok(server: &mut Server, client: &mut OptionalClient, origin: Origin, message: String) {
     match origin {
         Origin::Order(order) => {
+            server.mark_state_changed(true);
             order.write(server, Ok(()));
             if let Some(client) = client.as_deref_mut() {
                 client.finish_ok(message);
@@ -4679,6 +4688,80 @@ mod tests {
         }
     }
 
+    /// A plain reload takes the values of the file in use again, and not its
+    /// global parameters: an edited `worker_count` or `command_allowed_uids`
+    /// waits for a restart, as it does when no header comes from a file.
+    ///
+    /// TO SEE THIS RED: in `load_static_config`
+    /// (`crates/bin/src/command/requests.rs`), give `ReloadProtected::new` the
+    /// configuration it loaded for the empty path too. Measured: `left: 7`.
+    #[test]
+    fn a_plain_reload_of_file_backed_headers_keeps_the_global_parameters() {
+        let mut rig = cold_rig(2);
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = cold_auth_config(dir.path());
+        rig.cold_load(&path);
+        rig.cold_pump();
+        let held = |value: &str| Some(vec![value.as_bytes().to_vec()]);
+        assert_eq!(
+            rig.hub.server.protected.held_values(CLUSTER),
+            held(COLD_VALUE)
+        );
+
+        std::fs::write(dir.path().join("auth.val"), B_ONE).expect("another value");
+        let file = std::fs::read_to_string(&path).expect("the configuration");
+        std::fs::write(&path, format!("worker_count = 7\n{file}")).expect("edit it");
+        rig.reload("");
+        rig.pump();
+
+        assert_eq!(rig.terminals(), vec![ResponseStatus::Ok]);
+        assert_eq!(rig.hub.server.protected.held_values(CLUSTER), held(B_ONE));
+        for worker in &rig.workers {
+            assert_eq!(worker.held_values(), held(B_ONE));
+        }
+        assert_eq!(rig.hub.server.config.worker_count, 2);
+        assert_eq!(rig.hub.server.config.config_path, path);
+    }
+
+    /// `automatic_state_save` writes a protected health check when it is confirmed, that
+    /// of a client and that of a reload, whose other orders ended before. The file names
+    /// the headers and never holds a value.
+    ///
+    /// TO SEE THIS RED: remove the call of `Server::mark_state_changed`
+    /// (`crates/bin/src/command/state_save.rs`) from [`conclude_ok`] or from
+    /// [`ReloadProtected::finish`].
+    #[test]
+    fn a_confirmed_protected_health_check_is_saved_without_its_values() {
+        let mut rig = running_rig(1);
+        let dir = tempfile::tempdir().expect("a directory");
+        let saved_state = dir.path().join("state.json");
+        rig.hub.server.config.automatic_state_save = true;
+        rig.hub.server.config.saved_state = Some(saved_state.display().to_string());
+        let saved = |rig: &mut Rig| {
+            let late = rig.hub.server.now() + Duration::from_secs(100);
+            assert_eq!(rig.hub.server.save_state_when_due(late), None);
+            std::fs::read_to_string(&saved_state).expect("the state file")
+        };
+        install_a(&mut rig);
+        let content = saved(&mut rig);
+        assert!(content.contains("x-a") && !content.contains(A_VALUE));
+
+        let clusters = [(CLUSTER, vec![("x-b", "b.val", B_ONE.as_bytes())])];
+        let path = write_reload_config(dir.path(), &clusters);
+        let clusters = std::fs::read_to_string(&path).expect("the configuration");
+        let keys = format!("saved_state = {saved_state:?}\nautomatic_state_save = true\n");
+        std::fs::write(&path, keys + &clusters).expect("the configuration");
+        rig.workers[0].holds = Some(ProtectedHealthCheckPhase::ProtectedHealthCheckCapability);
+        rig.reload(&path);
+        rig.pump();
+        assert!(!saved(&mut rig).contains("x-b"), "not confirmed yet");
+
+        rig.workers[0].release_held();
+        rig.pump();
+        let content = saved(&mut rig);
+        assert!(content.contains("x-b") && !content.contains(B_ONE));
+    }
+
     #[test]
     fn a_headerless_reload_of_a_confirmed_cluster_removes_a_from_every_holder() {
         let mut rig = running_rig(2);
@@ -5201,6 +5284,48 @@ mod tests {
         let observable = format!("{}{:?}", rig.observable(), rig.hub.server.config);
         for secret in [COLD_VALUE, "auth.val"] {
             assert!(!observable.contains(secret), "leaked {secret}");
+        }
+    }
+
+    /// `automatic_state_save` writes nothing of a cold start, its protected health checks
+    /// included, unless a client changed something before they were confirmed.
+    ///
+    /// TO SEE THIS RED: in [`ReloadProtected::finish`], for a cold start, call
+    /// `Server::mark_state_changed` (`crates/bin/src/command/state_save.rs`) with `true`,
+    /// or do not call it.
+    #[test]
+    fn a_cold_protected_health_check_is_saved_once_a_client_changed_something() {
+        for is_changed in [false, true] {
+            let mut rig = cold_rig(1);
+            let dir = tempfile::tempdir().expect("a directory");
+            let saved_state = dir.path().join("state.json");
+            rig.workers[0].holds = Some(ProtectedHealthCheckPhase::ProtectedHealthCheckCommit);
+            rig.cold_load(&cold_auth_config(dir.path()));
+            rig.hub.server.config.automatic_state_save = true;
+            rig.hub.server.config.saved_state = Some(saved_state.display().to_string());
+            rig.cold_pump();
+            if is_changed {
+                let other = Cluster {
+                    cluster_id: "other".to_owned(),
+                    ..Cluster::default()
+                };
+                public(&mut rig, RequestType::AddCluster(other));
+                rig.cold_pump();
+            }
+            let save = |rig: &mut Rig| {
+                let late = rig.hub.server.now() + Duration::from_secs(100);
+                assert_eq!(rig.hub.server.save_state_when_due(late), None);
+            };
+            save(&mut rig);
+            assert_eq!(saved_state.exists(), is_changed);
+
+            rig.workers[0].release_held();
+            rig.cold_pump();
+            assert_eq!(names(&rig.main_headers()), vec!["Authorization"]);
+            save(&mut rig);
+            let content = std::fs::read_to_string(&saved_state).unwrap_or_default();
+            assert_eq!(content.contains("Authorization"), is_changed);
+            assert!(!content.contains(COLD_VALUE));
         }
     }
 

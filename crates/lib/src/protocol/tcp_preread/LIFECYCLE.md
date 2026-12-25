@@ -492,7 +492,7 @@ and `sni_preread_last_fragment_and_fin_in_one_event_is_routed_not_rejected`
    `frontend_readiness.interest`, `front_interest = interest & event` in
    `TcpSession::ready_inner` (`tcp.rs`) selected a dispatch that could never
    make progress on every pass, so the session burned `MAX_LOOP_ITERATIONS`
-   (10 000) and closed with `bin` stuck at the cap and `bout == 0` -- the
+   (100 000) and closed with `bin` stuck at the cap and `bout == 0` -- the
    `tcp.infinite_loop.error` signature of sozu-proxy/sozu#1373.
    Deterministic under `--release`, where the payload write outruns the
    backend connect every time; usually won under debug, which is why it

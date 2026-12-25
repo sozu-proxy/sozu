@@ -156,16 +156,16 @@ impl BackendSelector for SimSelector<'_> {
                 self.map.reserve_backend(cluster_id, key, self.now)?
             }
         };
-        let (backend_id, address, sticky_id) = {
+        let (backend_id, address, cookie) = {
             let backend = handle.borrow();
             (
                 backend.backend_id.clone(),
                 backend.address,
-                backend.sticky_id.clone(),
+                backend.sticky_cookie().to_owned(),
             )
         };
         let sticky_session = match affinity {
-            Affinity::Sticky(_) => Some(sticky_id.unwrap_or_else(|| backend_id.clone())),
+            Affinity::Sticky(_) => Some(cookie),
             Affinity::Unpinned => None,
         };
         // Slots in minting order, one per distinct backend, as the mux's
@@ -204,6 +204,8 @@ struct RunRecord {
     failed_dials: usize,
     closes: usize,
     sticky_answers: usize,
+    /// Cookies that led a request to a backend without a sticky id.
+    followed_backend_ids: usize,
     backend_adds: usize,
     backend_removes: usize,
     backend_upserts: usize,
@@ -349,6 +351,24 @@ impl Harness {
         context.sticky_session_found = cookie.clone();
 
         let now = self.now();
+        // The backend the cookie names, by its sticky id or, when it has
+        // none, by its backend id. No backend here has a connection cap.
+        let named = cookie.as_deref().filter(|_| sticks).and_then(|cookie| {
+            self.map
+                .backends
+                .get(cluster)?
+                .backends()
+                .iter()
+                .find(|backend| {
+                    let backend = backend.borrow();
+                    match &backend.sticky_id {
+                        Some(sticky_id) => sticky_id == cookie,
+                        None => backend.backend_id == cookie,
+                    }
+                })
+                .filter(|backend| backend.borrow().can_open(now))
+                .cloned()
+        });
         let mut selected_slot = None;
         let selected = {
             let mut selector = SimSelector {
@@ -371,6 +391,15 @@ impl Harness {
             }
         };
         let slot = selected_slot.expect("the selector records the slot it minted");
+        if let Some(named) = named {
+            assert!(
+                Rc::ptr_eq(&named, &self.slots[slot]),
+                "seed={:#x}: the cookie {cookie:?} names a live backend, and {} was selected",
+                current_sim_seed(),
+                backend.backend_id
+            );
+            self.record.followed_backend_ids += usize::from(named.borrow().sticky_id.is_none());
+        }
         self.pending.push(slot);
         *self.shadow.entry(slot).or_default() += 1;
         self.record.selections += 1;
@@ -448,11 +477,15 @@ impl Harness {
     fn reserve_random_request(&mut self, ctx: &SimContext) -> Option<usize> {
         let cluster = CLUSTERS[ctx.random().random_range(0..CLUSTERS.len())];
         let sticks = ctx.random().random_bool(0.4);
-        let cookie = match ctx.random().random_range(0..3u8) {
+        let cookie = match ctx.random().random_range(0..4u8) {
             0 => None,
             1 => Some(format!(
                 "{cluster}-sticky-{}",
                 2 * ctx.random().random_range(0..BACKENDS_PER_CLUSTER / 2)
+            )),
+            2 => Some(format!(
+                "{cluster}-{}",
+                2 * ctx.random().random_range(0..BACKENDS_PER_CLUSTER / 2) + 1
             )),
             _ => Some("no-such-backend".to_owned()),
         };
@@ -969,6 +1002,7 @@ fn backend_selection_simulation_is_deterministic() {
     // Several seeds, each run twice: between them they draw every kind of
     // policy, including the ones that consume the map's own generator.
     let mut seeded_policies = 0;
+    let mut followed_backend_ids = 0;
     let mut runs = Vec::new();
     for seed in 0x1684..0x1684 + 8 {
         let first = run(seed);
@@ -1031,11 +1065,16 @@ fn backend_selection_simulation_is_deterministic() {
             "seed={seed:#x}: the seeded workload must upsert live backend incarnations"
         );
         seeded_policies += first.seeded_policies;
+        followed_backend_ids += first.followed_backend_ids;
         runs.push(first.trace);
     }
     assert!(
         seeded_policies > 0,
         "no seed drew a Random or PowerOfTwo cluster, so the map's generator went untested"
+    );
+    assert!(
+        followed_backend_ids > 0,
+        "no cookie led to a backend without a sticky id"
     );
     runs.dedup();
     assert_eq!(

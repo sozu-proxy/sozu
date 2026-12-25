@@ -29,6 +29,11 @@ use sozu_lib::metrics::names;
 use super::super::app::{App, count_value as count, gauge_value as gauge};
 use super::super::theme::Skin;
 
+/// The rows of the streams table and of the flow-control table. The height of
+/// each table comes from its number, so that a terminal of 24 lines cuts none.
+const STREAM_ROWS: usize = 4;
+const FLOW_ROWS: usize = 7;
+
 pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
     let block = Block::default()
         .borders(Borders::ALL)
@@ -59,9 +64,9 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(7), // streams + connections gauges
-            Constraint::Length(7), // flow control + frame counters
-            Constraint::Min(5),    // flood mitigations
+            Constraint::Length(2 + STREAM_ROWS as u16), // headline and header
+            Constraint::Length(1 + FLOW_ROWS as u16),   // header
+            Constraint::Min(4), // flood mitigations: borders, header, one row
         ])
         .split(inner);
 
@@ -107,7 +112,7 @@ fn render_streams(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin, m: &Agg
     // SparkRing populated each snapshot by `App::fold_h2_trends`. The
     // first sample lands as a single bar; the ring fills out to the
     // 60-sample width as more snapshots arrive.
-    let rows = [
+    let rows: [Row<'_>; STREAM_ROWS] = [
         Row::new(vec![
             Cell::from("active streams"),
             Cell::from(format!("{active_streams}")),
@@ -161,7 +166,7 @@ fn render_flow(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin, m: &Aggreg
     );
     let gauge_at = |key: &str| gauge(m.proxying.get(key)).map(|v| v as i64);
     let count_at = |key: &str| count(m.proxying.get(key));
-    let rows = [
+    let rows: [Row<'_>; FLOW_ROWS] = [
         metric_row(
             "connection.window_bytes",
             gauge_at(names::h2::CONNECTION_WINDOW_BYTES),

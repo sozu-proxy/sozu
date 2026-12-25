@@ -5,12 +5,12 @@
 # path to a file sozu can use to load an initial configuration state for its
 # routing. You can generate this file from sozu's current routing by running
 # the command `sozu state save -f state.json`
-# this must be RELATIVE to config.toml
+# a relative path starts from the directory of this file
 # saved_state = "./state.json"
 
-# save the configuration to the saved_state file every time we receive a
-# configuration message on the configuration socket
-# defaults to false, and will not work if the 'saved_state' option is not set
+# write the state to the saved_state file each time a client changes it, on the
+# command socket. The changes of the same second are written together.
+# defaults to false, and is refused if the 'saved_state' option is not set
 # automatic_state_save = false
 
 # logging verbosity. Possible values are "error", "warn", "info", "debug" and
@@ -25,14 +25,14 @@ log_level = "info"
 # to a TCP address:
 # log_target     = "tcp://127.0.0.1:9876"
 # to a unix socket
-# log_target = "unix:///var/sozu/logs
+# log_target = "unix:///var/sozu/logs"
 # to a file
 # log_target = "file:///var/log/sozu.log"
 # to_stdout
 log_target = "stdout"
 
 # enable ANSI colour codes on the main log stream. Only honoured when
-# log_target is "stdout"; TCP / UDP / file sinks ignore this flag.
+# log_target is "stdout"; TCP / UDP / unix / file sinks ignore this flag.
 # Defaults to false.
 # log_colored = true
 
@@ -56,9 +56,9 @@ log_target = "stdout"
 # optional JSON mirror of the audit log — one JSON object per line so SIEM
 # pipelines (Wazuh, Elastic, Loki, Splunk HEC) ingest without bespoke parser
 # code. Same `O_APPEND | O_CREAT | 0o640` semantics as audit_logs_target.
-# Schema is stable: every key always present, missing values rendered as
-# JSON `null`. Independent of the human-readable sink — set both for
-# operator-friendly tail + machine-parseable archive.
+# doc/observability.md describes the keys: those that may be absent, and those
+# that are `null` when they have no value. Independent of the human-readable
+# sink — set both for operator-friendly tail + machine-parseable archive.
 # audit_logs_json_target = "/var/log/sozu/audit.jsonl"
 
 # format of the access logs. Defaults to ascii.
@@ -117,11 +117,11 @@ command_socket = "./sozu.sock"
 # events_socket_allowed_gids = [1000]
 
 # initial size in bytes of a command channel's buffers: the supervisor<->worker
-# channels and sozu ctl's own end of the command socket. It does NOT size the main
-# process's end of the command socket, which no key configures -- see
-# doc/configure_admin_ops.md section 5.2. If the message sent to sozu is too large,
-# or the data that sozu must return is too large, the buffer will grow up to
-# max_command_buffer_size. A frame declaring a length above that ceiling is
+# channels and the end of the command socket that a sozu command holds. It does
+# NOT size the main process's end of the command socket, which no key configures
+# -- see doc/configure_admin_ops.md section 5.2. If the message sent to sozu is
+# too large, or the data that sozu must return is too large, the buffer will grow
+# up to max_command_buffer_size. A frame declaring a length above that ceiling is
 # rejected; what happens to the connection afterwards is the subject of
 # sozu-proxy/sozu#1428
 # defaults to 1000000
@@ -271,6 +271,9 @@ buffer_size = 16393
 
 # maximum time of inactivity for a frontend socket, in seconds
 # defaults to 60 seconds, can be specified at the listener level
+# On a TCP listener, and after a WebSocket upgrade, front_timeout and back_timeout
+# form one idle timeout: a byte received from either side restarts both, and the
+# shorter one closes the connection
 # front_timeout = 60
 
 # maximum time of inactivity for a backend socket, in seconds
@@ -315,6 +318,10 @@ buffer_size = 16393
 # the complete configuration, and send an ActivateListener message afterwards
 activate_listeners = true
 
+# if true, the workers keep no metric of a cluster nor of a backend in memory, to
+# spare resources, and `sozu metrics get` shows none. Defaults to false
+# disable_cluster_metrics = true
+
 # various statistics can be sent to a server that supports the statsd protocol
 # You can see those statistics with the command line, like this: `sozu metrics get` or
 # `sozu metrics get --json` for machine consumption
@@ -325,8 +332,9 @@ activate_listeners = true
 # tagged_metrics = false
 # metrics key prefix
 # prefix = "sozu"
-# by default, sozu register metrics for clusters, unless you want to spare ressources
-# disable_cluster_metrics = true
+# the labels of the metrics: "process", "frontend", "cluster" (the default)
+# or "backend". See `doc/configure.md`
+# detail = "cluster"
 
 # Listeners
 # configuration options specific to a TCP listen socket
@@ -345,20 +353,33 @@ address = "0.0.0.0:8080"
 # See `doc/configure.md`.
 # interface = "wg0"
 
-# specify a different IP than the one the socket sees, for logs and forwarded headers
+# the address clients reach, when it differs from the listening address (behind a
+# NAT or a load balancer, for instance): it is announced to the backends in
+# `Forwarded` (`by=`), and its port in `X-Forwarded-Port`
 # this option is incompatible with expect_proxy
 # public_address = "1.2.3.4:80"
 
 # For details about custom HTTP answers, see `doc/configure.md`,
 # and for defaults, check out `crates/lib/src/protocol/kawa_h1/answers.rs`
-# a 401 response is sent when a frontend has a Deny rule
+# a 301 response is sent when a frontend, or the `https_redirect` of its cluster,
+# redirects a request permanently
+# answer_301 = "/absolute/path/to/custom_301.http"
+# a 400 response is sent when Sōzu refuses a request, malformed for instance
+# answer_400 = "/absolute/path/to/custom_400.http"
+# a 401 response is sent when a frontend refuses a request: a deny rule,
+# `redirect = "unauthorized"`, or Basic credentials that are missing or wrong
 # answer_401 = "/absolute/path/to/custom_401.http"
 # a 404 response is sent when sozu does not know about the requested domain or path
 # answer_404 = "/absolute/path/to/custom_404.http"
-# a 408 response is sent when a frontend has a Deny rule (unusual)
+# a 408 response is sent when the head of a request does not arrive within
+# `request_timeout`
 # answer_408 = "/absolute/path/to/custom_408.http"
-# a 413 response is sent when a request was too large
+# a 413 response is sent when the head of an HTTP/1.1 request (its first line and
+# its headers) does not fit in `buffer_size`
 # answer_413 = "/absolute/path/to/custom_413.http"
+# a 429 response is sent when a client holds more connections to a cluster than
+# `max_connections_per_ip` or `max_connections_per_subnet` allows
+# answer_429 = "/absolute/path/to/custom_429.http"
 # a 502 response means the response sent by a backend could not be parsed by Sōzu
 # answer_502 = "/absolute/path/to/custom_502.http"
 # a 503 response is sent if there are no backend servers available, or if
@@ -368,7 +389,8 @@ address = "0.0.0.0:8080"
 # frontend timed out while waiting on a backend (a connect timeout fails over
 # to another backend and ends in 503 once attempts are spent)
 # answer_504 = "/absolute/path/to/custom_504.http"
-# a 507 response occurs when the response sent by a backend is too big
+# a 507 response is sent when the head of the response of an HTTP/1.1 backend
+# does not fit in `buffer_size`
 # answer_507 = "/absolute/path/to/custom_507.http"
 
 # defines the sticky session cookie's name, if `sticky_session` is activated for
@@ -438,20 +460,36 @@ protocol = "https"
 # listening address
 address = "0.0.0.0:8443"
 
-# specify a different IP than the one the socket sees, for logs and forwarded headers
+# the address clients reach, when it differs from the listening address (behind a
+# NAT or a load balancer, for instance): it is announced to the backends in
+# `Forwarded` (`by=`), and its port in `X-Forwarded-Port`
 # this option is incompatible with expect_proxy
 # public_address = "1.2.3.4:80"
 
 # For details about custom HTTP answers, see `doc/configure.md`,
 # and for defaults, check out `crates/lib/src/protocol/kawa_h1/answers.rs`
-# a 401 response is sent when a frontend has a Deny rule
+# a 301 response is sent when a frontend, or the `https_redirect` of its cluster,
+# redirects a request permanently
+# answer_301 = "/absolute/path/to/custom_301.http"
+# a 400 response is sent when Sōzu refuses a request, malformed for instance
+# answer_400 = "/absolute/path/to/custom_400.http"
+# a 401 response is sent when a frontend refuses a request: a deny rule,
+# `redirect = "unauthorized"`, or Basic credentials that are missing or wrong
 # answer_401 = "/absolute/path/to/custom_401.http"
 # a 404 response is sent when sozu does not know about the requested domain or path
 # answer_404 = "/absolute/path/to/custom_404.http"
-# a 408 response is sent when a frontend has a Deny rule (unusual)
+# a 408 response is sent when the head of a request does not arrive within
+# `request_timeout`
 # answer_408 = "/absolute/path/to/custom_408.http"
-# a 413 response is sent when a request was too large
+# a 413 response is sent when the head of an HTTP/1.1 request (its first line and
+# its headers) does not fit in `buffer_size`
 # answer_413 = "/absolute/path/to/custom_413.http"
+# a 421 response is sent when a request names a host that the certificate of its
+# connection does not cover (see `strict_sni_binding`)
+# answer_421 = "/absolute/path/to/custom_421.http"
+# a 429 response is sent when a client holds more connections to a cluster than
+# `max_connections_per_ip` or `max_connections_per_subnet` allows
+# answer_429 = "/absolute/path/to/custom_429.http"
 # a 502 response means the response sent by a backend could not be parsed by Sōzu
 # answer_502 = "/absolute/path/to/custom_502.http"
 # a 503 response is sent if there are no backend servers available, or if
@@ -461,7 +499,8 @@ address = "0.0.0.0:8443"
 # frontend timed out while waiting on a backend (a connect timeout fails over
 # to another backend and ends in 503 once attempts are spent)
 # answer_504 = "/absolute/path/to/custom_504.http"
-# a 507 response occurs when the response sent by a backend is too big
+# a 507 response is sent when the head of the response of an HTTP/1.1 backend
+# does not fit in `buffer_size`
 # answer_507 = "/absolute/path/to/custom_507.http"
 
 # defines the sticky session cookie's name, if `sticky_session` is activated for
@@ -557,8 +596,9 @@ address = "0.0.0.0:8443"
 # client_ca_certificates = ["/etc/sozu/client-ca.pem"]
 # client_ca_crls = ["/etc/sozu/client-ca.crl.pem"]
 
-# Supported TLS versions. Possible values are "SSL_V2", "SSL_V3", "TLSv1", "TLS_V11", "TLS_V12", "TLS_V13".
-# Defaults to `["TLS_V12", "TLS_V13"]`. Besides, `rustls` tls provider only support "TLS_V12" and "TLS_V13" values.
+# TLS versions the listener accepts: "TLS_V12", "TLS_V13" or both, the default. They
+# hold for every frontend of the listener. The names of older versions load, but the
+# workers log an error and leave them out.
 tls_versions = ["TLS_V12", "TLS_V13"]
 
 # TLS ciphers considered as secure can be retrieved on the ANSSI document located here:
@@ -658,9 +698,9 @@ cipher_list = [
 # To explicitly disable post-quantum key exchange:
 # groups_list = ["x25519", "P-256", "P-384"]
 
-# default certificate and key
-# in case you want to set up TLS without SNI, you can define the default
-# certificate here
+# certificate and key of the frontends of this listener that declare none of
+# their own. They do not serve a client that sends no SNI: Sōzu refuses it
+# whatever is set here (see "Certificates" in doc/configure.md)
 #certificate = "../lib/assets/cert_test.pem"
 #key = "../lib/assets/key_test.pem"
 #certificate_chain = "../lib/assets/certificate_chain.pem"
@@ -676,8 +716,11 @@ cipher_list = [
 # To disable HTTP/2 and force HTTP/1.1 only:
 # alpn_protocols = ["http/1.1"]
 #
-# To require HTTP/2 (clients without H2 support will fail TLS negotiation):
+# To require HTTP/2. Without `disable_http11`, a client that offers no protocol
+# is still served HTTP/1.1; one that offers protocols without "h2" is refused by
+# `alpn_protocols` alone:
 # alpn_protocols = ["h2"]
+# disable_http11 = true
 
 # H2 connection tuning (optional, defaults shown)
 # h2_initial_connection_window = 16777216 # 16 MiB, min 65535, max 2147483647
@@ -719,7 +762,9 @@ cipher_list = [
 # protocol = "tcp"
 # address = "127.0.0.1:8081"
 #
-# specify a different IP than the one the socket sees, for logs and forwarded headers
+# the address clients reach, when it differs from the listening address (behind a
+# NAT or a load balancer, for instance): it is the destination announced to the
+# backends of a cluster with `send_proxy`. It appears in no log
 # this option is incompatible with expect_proxy
 # public_address = "1.2.3.4:81"
 #
@@ -803,6 +848,8 @@ load_balancing = "ROUND_ROBIN"
 #                     use CONNECTIONS or CONNECTION_TIME there.
 #   CONNECTION_TIME - its peak-EWMA connect time, times one more than its open
 #                     connections
+# On a UDP cluster the load is the flows open on the backend, whatever the metric.
+# Leave the key out there: its `protocol` is "tcp" too, so REQUESTS is refused.
 # See "Load metric" in doc/configure.md.
 # load_metric = "CONNECTIONS"
 # With HRW or MAGLEV on an HTTP cluster, key each client on the value of a
@@ -892,7 +939,7 @@ load_balancing = "ROUND_ROBIN"
 # http2 = true
 frontends = [
     { address = "0.0.0.0:8080", hostname = "lolcatho.st", tags = { key = "value" }, path = "/api" },
-    # HTTPS frontends also have an optional `tls_versions` key like the HTTPS listeners
+    # the TLS versions are those of the listener: `tls_versions` on a frontend has no effect
     { address = "0.0.0.0:8443", hostname = "lolcatho.st", tags = { key = "value" }, certificate = "../lib/assets/certificate.pem", key = "../lib/assets/key.pem", certificate_chain = "../lib/assets/certificate_chain.pem" },
     # catch-all: answers every request no other frontend matched, see "Catch-all hostname" in doc/configure.md
     # { address = "0.0.0.0:8080", hostname = "*", position = "POST" },
@@ -903,7 +950,8 @@ frontends = [
 # possible options:
 # - address: IP and port of the backend server
 # - weight: weight used by the load balancing algorithm
-# - sticky-id: sticky session identifier
+# - sticky_id: value of the sticky session cookie for this backend; unset, it
+#   is the backend id, which holds the backend's address unless `backend_id` is set
 # - max_connections: per-worker cap on this backend's connections; unset
 #   inherits max_connections_per_backend, 0 is unlimited
 backends = [
