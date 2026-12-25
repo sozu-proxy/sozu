@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:updated-answer-page -->
+
+### Fixed
+
+- `sozu listener http update` and `sozu listener https update` change an answer page that the listener was created with, by the configuration file or by `sozu listener add`. The update of `--answer-404`, or of another status, was answered as a success and the old page was still served: the listener held it in a second place, which wins. `--answer-429` never had any effect. The new page also stays after a restart of a worker, an upgrade and a `sozu state save`.
+
 <!-- changelog-slot:events-reader-that-writes -->
 
 ### Fixed

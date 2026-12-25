@@ -1480,10 +1480,9 @@ impl HttpAnswers {
     /// It follows the merge `update_config` applies: an empty `answers` body is
     /// skipped (the worker ignores it), and a legacy `http_answers` field is
     /// skipped when the same patch's `answers` map covers its status (the map
-    /// wins in `merge_legacy_into_map`). A legacy field shadowed only by an
-    /// entry the listener already holds is still parsed: the worker stores
-    /// it in its configuration, so an unparseable one is refused rather than
-    /// kept.
+    /// wins in `merge_listener_answers`, `crates/command/src/state.rs`). It is
+    /// parsed when only the listener has an entry for its status: it replaces
+    /// that entry.
     pub fn validate_patch_templates(
         legacy: Option<&CustomHttpAnswers>,
         answers: &BTreeMap<String, String>,

@@ -60,6 +60,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "An update of a listener replaces a page that the listener was created with"
+tests = []
+gap = "The initial state answered `Ok` and went on with the page of the configuration file, and dropped an update of the page of status 429. `an_updated_page_replaces_the_one_that_the_listener_serves` and `test_an_updated_page_is_served` came with the fix."
+
+[[behaviour]]
 name = "A page configured for a status is refused when its status line carries another status"
 tests = [
   "sozu_lib::protocol::kawa_h1::answers::tests::a_403_or_500_template_must_carry_its_status",

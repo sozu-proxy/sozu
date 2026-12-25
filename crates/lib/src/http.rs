@@ -1896,26 +1896,13 @@ impl HttpListener {
         // published below with the config, never before.
         let answers_changed = patch.http_answers.is_some() || !patch.answers.is_empty();
         let new_answers = if answers_changed {
-            if let Some(ref new_answers) = patch.http_answers {
-                crate::sozu_command::state::merge_custom_http_answers(
-                    &mut config.http_answers,
-                    new_answers,
-                );
-            }
-            for (code, body) in &patch.answers {
-                if !body.is_empty() {
-                    config.answers.insert(code.clone(), body.clone());
-                }
-            }
-
-            let mut answers_map = config.answers.clone();
-            if let Some(ref legacy) = config.http_answers {
-                crate::protocol::http::answers::merge_legacy_into_map(&mut answers_map, legacy);
-            }
-            Some(
-                HttpAnswers::new(&answers_map)
-                    .map_err(|(name, error)| ListenerError::TemplateParse(name, error))?,
-            )
+            crate::sozu_command::state::merge_listener_answers(
+                &mut config.http_answers,
+                &mut config.answers,
+                patch.http_answers.as_ref(),
+                &patch.answers,
+            );
+            Some(Self::build_answers(&config)?)
         } else {
             None
         };
