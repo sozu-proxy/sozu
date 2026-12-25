@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
+    fmt,
     io::{ErrorKind, Write},
     net::SocketAddr,
     str,
@@ -15,6 +16,30 @@ use super::{
 use crate::clock;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The id of a cluster or of a backend, as a statsd line can hold it.
+///
+/// An id is any text, and the protocol gives a meaning to some characters: a `:`
+/// ends the name, `|`, `@` and `#` part what follows it, `,` and `=` part the tags,
+/// and a line break ends the line. Each one is written `_`, and so is a space.
+/// Without this, no metric of a backend that has no id of its own could be read:
+/// its id is `<cluster>-<number>-<ip>:<port>`.
+struct WireId<'a>(&'a str);
+
+impl fmt::Display for WireId<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let is_syntax = |c: char| {
+            matches!(c, ':' | '|' | '@' | '#' | ',' | '=') || c.is_whitespace() || c.is_control()
+        };
+        let mut pieces = self.0.split(is_syntax);
+        f.write_str(pieces.next().unwrap_or_default())?;
+        for piece in pieces {
+            f.write_str("_")?;
+            f.write_str(piece)?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetricLine {
@@ -403,12 +428,21 @@ impl NetworkDrain {
                         if self.use_tagged_metrics {
                             self.remote.write_fmt(format_args!(
                                 "{}.cluster.{},origin={},version={},cluster_id={}:{}|g\n",
-                                self.prefix, key.1, self.origin, VERSION, key.0, value
+                                self.prefix,
+                                key.1,
+                                self.origin,
+                                VERSION,
+                                WireId(&key.0),
+                                value
                             ))
                         } else {
                             self.remote.write_fmt(format_args!(
                                 "{}.{}.cluster.{}.{}:{}|g\n",
-                                self.prefix, self.origin, key.0, key.1, value
+                                self.prefix,
+                                self.origin,
+                                WireId(&key.0),
+                                key.1,
+                                value
                             ))
                         }
                     }
@@ -420,12 +454,21 @@ impl NetworkDrain {
                         let res = if self.use_tagged_metrics {
                             self.remote.write_fmt(format_args!(
                                 "{}.cluster.{},origin={},version={},cluster_id={}:{}|c\n",
-                                self.prefix, key.1, self.origin, VERSION, key.0, value
+                                self.prefix,
+                                key.1,
+                                self.origin,
+                                VERSION,
+                                WireId(&key.0),
+                                value
                             ))
                         } else {
                             self.remote.write_fmt(format_args!(
                                 "{}.{}.cluster.{}.{}:{}|c\n",
-                                self.prefix, self.origin, key.0, key.1, value
+                                self.prefix,
+                                self.origin,
+                                WireId(&key.0),
+                                key.1,
+                                value
                             ))
                         };
 
@@ -499,12 +542,17 @@ impl NetworkDrain {
                         if self.use_tagged_metrics {
                             self.remote.write_fmt(format_args!(
                                 "{}.backend.{},origin={},version={},cluster_id={},backend_id={}:{}|g\n",
-                                self.prefix, key.2, self.origin, VERSION, key.0, key.1, value
+                                self.prefix, key.2, self.origin, VERSION, WireId(&key.0), WireId(&key.1), value
                             ))
                         } else {
                             self.remote.write_fmt(format_args!(
                                 "{}.{}.cluster.{}.backend.{}.{}:{}|g\n",
-                                self.prefix, self.origin, key.0, key.1, key.2, value
+                                self.prefix,
+                                self.origin,
+                                WireId(&key.0),
+                                WireId(&key.1),
+                                key.2,
+                                value
                             ))
                         }
                     }
@@ -516,12 +564,17 @@ impl NetworkDrain {
                         let res = if self.use_tagged_metrics {
                             self.remote.write_fmt(format_args!(
                                 "{}.backend.{},origin={},version={},cluster_id={},backend_id={}:{}|c\n",
-                                self.prefix, key.2, self.origin, VERSION, key.0, key.1, value
+                                self.prefix, key.2, self.origin, VERSION, WireId(&key.0), WireId(&key.1), value
                             ))
                         } else {
                             self.remote.write_fmt(format_args!(
                                 "{}.{}.cluster.{}.backend.{}.{}:{}|c\n",
-                                self.prefix, self.origin, key.0, key.1, key.2, value
+                                self.prefix,
+                                self.origin,
+                                WireId(&key.0),
+                                WireId(&key.1),
+                                key.2,
+                                value
                             ))
                         };
 
@@ -589,15 +642,15 @@ impl NetworkDrain {
                         if self.use_tagged_metrics {
                             self.remote.write_fmt(format_args!(
                                 "{}.backend.{},origin={},version={},cluster_id={},backend_id={}:{}|ms\n",
-                                self.prefix, metric.label, self.origin, VERSION, cluster_id, backend_id, metric.duration
+                                self.prefix, metric.label, self.origin, VERSION, WireId(&cluster_id), WireId(&backend_id), metric.duration
                             ))
                         } else {
                             self.remote.write_fmt(format_args!(
                                 "{}.{}.cluster.{}.backend.{}.{}:{}|ms\n",
                                 self.prefix,
                                 self.origin,
-                                cluster_id,
-                                backend_id,
+                                WireId(&cluster_id),
+                                WireId(&backend_id),
                                 metric.label,
                                 metric.duration
                             ))
@@ -611,13 +664,17 @@ impl NetworkDrain {
                                 metric.label,
                                 self.origin,
                                 VERSION,
-                                cluster_id,
+                                WireId(&cluster_id),
                                 metric.duration
                             ))
                         } else {
                             self.remote.write_fmt(format_args!(
                                 "{}.{}.cluster.{}.{}:{}|ms\n",
-                                self.prefix, self.origin, cluster_id, metric.label, metric.duration
+                                self.prefix,
+                                self.origin,
+                                WireId(&cluster_id),
+                                metric.label,
+                                metric.duration
                             ))
                         }
                     }
@@ -903,6 +960,86 @@ mod tests {
         drain.flush();
         assert_eq!(received(), "test.x.live:0|g");
         assert!(!drain.has_pending());
+    }
+
+    /// The id of a backend that has none of its own holds its address, and the `:` of
+    /// the address cut each of its lines: statsd logged `Bad line: 18201.bytes_in` and
+    /// counted every metric of the backend in one, named after the IP alone. A line
+    /// break in an id made a line of its own.
+    ///
+    /// TO SEE THIS RED: write `self.0` as it is in `WireId::fmt`, or drop one `WireId`
+    /// where a line is written.
+    #[test]
+    fn an_id_does_not_cut_the_line_that_holds_it() {
+        use crate::metrics::Subscriber;
+
+        let collector = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind a collector");
+        collector
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("a read timeout");
+        let sent = |tagged: bool, cluster: &str, backend: &str| {
+            let socket = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+                .expect("bind loopback UDP for test");
+            let address = collector.local_addr().expect("local_addr");
+            let mut drain = NetworkDrain::new("test".to_string(), socket, address);
+            drain.use_tagged_metrics = tagged;
+            for value in [
+                MetricValue::Gauge(1),
+                MetricValue::Count(2),
+                MetricValue::Time(3),
+            ] {
+                let name = match value {
+                    MetricValue::Gauge(_) => "gauge",
+                    MetricValue::Time(_) => "time",
+                    _ => "count",
+                };
+                drain.receive_metric(name, Some(cluster), None, value.clone());
+                drain.receive_metric(name, Some(cluster), Some(backend), value);
+            }
+            drain.send_last_metrics();
+            drain.flush();
+            let mut lines = Vec::new();
+            while lines.len() < 6 {
+                let mut datagram = [0; 2048];
+                let length = collector.recv(&mut datagram).expect("a datagram");
+                let text = std::str::from_utf8(&datagram[..length]).expect("text");
+                lines.extend(text.lines().map(str::to_owned));
+            }
+            lines.sort();
+            lines
+        };
+
+        assert_eq!(
+            sent(false, "api", "api-0-127.0.0.1:18201"),
+            [
+                "test.x.cluster.api.backend.api-0-127.0.0.1_18201.count:2|c",
+                "test.x.cluster.api.backend.api-0-127.0.0.1_18201.gauge:1|g",
+                "test.x.cluster.api.backend.api-0-127.0.0.1_18201.time:3|ms",
+                "test.x.cluster.api.count:2|c",
+                "test.x.cluster.api.gauge:1|g",
+                "test.x.cluster.api.time:3|ms",
+            ]
+        );
+        // Every character with a meaning, in an id that somebody chose.
+        for (cluster, backend) in [("a:b|c@d#e", "f,g=h i\nj"), ("a\nb", "[::1]:80")] {
+            for tagged in [false, true] {
+                for line in sent(tagged, cluster, backend) {
+                    let (name, value) = line.split_once(':').expect("a name and a value");
+                    let is_value = matches!(value, "1|g" | "2|c" | "3|ms");
+                    assert!(is_value, "{line:?} is cut before its value");
+                    // The name, the origin, the version, the cluster and the backend.
+                    let of_backend = name.contains("backend");
+                    let tags = if tagged {
+                        3 + usize::from(of_backend)
+                    } else {
+                        0
+                    };
+                    assert_eq!(name.matches(',').count(), tags, "{line:?}");
+                    assert_eq!(name.matches('=').count(), tags, "{line:?}");
+                    assert!(!name.contains(['|', '@', '#', ' ']), "{line:?}");
+                }
+            }
+        }
     }
 
     #[test]

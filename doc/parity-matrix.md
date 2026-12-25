@@ -35,7 +35,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [UDP](#udp) | 8 | 78 | 18 | 7 |  |
 | [Admission, limits and timers](#admission-limits-and-timers) | 8 | 55 | 16 |  | 2 |
 | [Listeners and shutdown](#listeners-and-shutdown) | 7 | 128 | 38 |  |  |
-| [Metrics](#metrics) | 8 | 69 | 15 | 5 | 1 |
+| [Metrics](#metrics) | 9 | 69 | 15 | 5 | 2 |
 | [Logs](#logs) | 5 | 43 | 3 |  |  |
 | [HTTP/1, reading requests](#http1-reading-requests) | 31 | 31 | 16 |  | 4 |
 | [HTTP/1, reading responses](#http1-reading-responses) | 16 | 7 | 18 |  | 1 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 54 | 45 | 75 |  | 16 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1343 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1344 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -479,6 +479,7 @@ What is counted, under which labels, for how long, and how it leaves the process
 | Leases keep their invariants under random clients and clocks (simulation)<br><sub>`crates/testing/sim/tests/metrics_lease_sim.rs::*`</sub> |  |  | 5 |  |
 | The collector receives whole lines, after an outage too<br><sub>`sozu_lib::metrics::writer::tests::*`</sub> | 6 |  |  |  |
 | A query for metrics answers with the metrics, the clusters and the backends that it names, and says which ones have none<br><sub>**Gap:** The initial state showed other backends, and nothing at all for a list with one cluster without a metric. `a_query_answers_with_what_it_names_and_no_more` and `an_id_without_a_metric_is_named_in_the_answer` came with the fix.</sub> |  |  |  |  |
+| A line for statsd stays whole, whatever the ids of its cluster and of its backend<br><sub>**Gap:** The initial state wrote the ids as they are, and the `:` of an address cut the line. `an_id_does_not_cut_the_line_that_holds_it` came with the fix.</sub> |  |  |  |  |
 | Every key the code emits is one of the declared names<br><sub>`metric_names::*`</sub> | 1 |  |  |  |
 
 ## Logs

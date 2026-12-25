@@ -6195,6 +6195,13 @@ worker, `sozu.MAIN.<key>` for the main process, or the tag `origin=WRK-00` or
 `config.*` counters, the `configuration.*` gauges and the `events_socket.*`
 metrics.
 
+The id of a cluster or of a backend is a part of the name, or a tag. The
+characters that statsd gives a meaning (`:`, `|`, `@`, `#`, `,`, `=`, spaces and
+line breaks) are written `_` there. So a backend without a `backend_id` of its
+own, whose id is `<cluster>-<number>-<ip>:<port>`, is sent as
+`<cluster>-<number>-<ip>_<port>`. Only the network drain does this: the local
+drain keeps the ids as they are.
+
 A datagram holds whole lines and at most 502 bytes, unless one line is longer.
 On Linux, a worker keeps up to 16 kB of lines in memory and sends them in
 batches; the main process, which has few, sends each line at once. A worker that
