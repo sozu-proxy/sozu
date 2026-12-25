@@ -702,6 +702,58 @@ mod tests {
         }
     }
 
+    /// `Connection` may list itself, as any field: that option goes, and the
+    /// line stays with the others.
+    #[test]
+    fn a_connection_line_that_names_itself_keeps_its_other_options() {
+        for (lines, expected) in [
+            ("Connection: close, connection\r\n", "Connection: close\r\n"),
+            (
+                "Connection: Connection\r\nConnection: close\r\n",
+                "Connection: close\r\n",
+            ),
+        ] {
+            let kawa = request(lines, |kawa| strip_connection_nominated_fields(kawa, own));
+            assert_eq!(written(kawa), format!("Host: a\r\n{expected}"), "{lines}");
+        }
+        for name in ["host", "Content-Length", "TRANSFER-ENCODING", "Connection"] {
+            assert!(survives_nomination(name.as_bytes()), "{name}");
+        }
+        assert!(!survives_nomination(b"connections"));
+    }
+
+    /// Beside a line that is rewritten, one that lists own options only is
+    /// written as it was sent, spaces and empty elements included.
+    #[test]
+    fn a_line_of_own_options_is_kept_as_sent() {
+        let kept = "Connection: close ,, Upgrade\r\n";
+        for lines in [
+            format!("{kept}Connection: x-a\r\n"),
+            format!("Connection: x-a\r\n{kept}"),
+        ] {
+            let kawa = request(&lines, |kawa| strip_connection_nominated_fields(kawa, own));
+            assert_eq!(written(kawa), format!("Host: a\r\n{kept}"), "{lines}");
+        }
+    }
+
+    /// The options of a connection are those that `Connection` lists. Another
+    /// field with the same words in it asks for nothing, and does not have
+    /// `Connection` rewritten.
+    #[test]
+    fn no_other_field_lists_a_connection_option() {
+        let kawa = request("Upgrade: ws\r\nX-A: upgrade\r\n", |_| {});
+        assert!(!requests_upgrade(&kawa));
+
+        for kept in [
+            "Connection: close ,x\r\nX-A: 1\r\n",
+            "Connection: close ,x\r\nX-A: upgrade\r\n",
+            "Connection: close ,x\r\nX-A: http2-settings\r\n",
+        ] {
+            let kawa = request(&format!("Upgrade: h2c\r\n{kept}"), strip_h2c_upgrade);
+            assert_eq!(written(kawa), format!("Host: a\r\n{kept}"));
+        }
+    }
+
     /// The parser keeps the cookies of a request apart from its fields.
     #[test]
     fn a_nominated_cookie_empties_the_jar() {
@@ -825,6 +877,29 @@ mod tests {
             ),
         ] {
             assert_eq!(offer(lines), expected, "{lines}");
+        }
+    }
+
+    /// RFC 9110 §7.8: `protocol-name ["/" protocol-version]`, both tokens, and a
+    /// token has one octet at least.
+    #[test]
+    fn a_protocol_is_a_name_with_or_without_a_version() {
+        for (protocol, holds) in [
+            ("a", true),
+            ("a/1", true),
+            ("", false),
+            ("a/", false),
+            ("/1", false),
+            ("/", false),
+            ("a/1/2", false),
+            ("a b", false),
+            ("a/1 2", false),
+        ] {
+            assert_eq!(
+                is_upgrade_protocol(protocol.as_bytes()),
+                holds,
+                "{protocol:?}"
+            );
         }
     }
 

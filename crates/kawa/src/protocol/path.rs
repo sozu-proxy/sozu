@@ -1308,6 +1308,48 @@ mod tests {
         assert!(stage_reads(b"/a%2Fb/..", Stage::UrlPath));
     }
 
+    /// Only a path is read in several ways: neither a target that does not start
+    /// with `/`, nor what follows a `?` or a `#`, is worth a second look.
+    #[test]
+    fn nothing_but_the_path_is_looked_up_again() {
+        for target in [
+            "a%2Fb/..\\%40",
+            "%40/%2F/..",
+            "/a?%40%2F\\/..",
+            "/a#%40%2F\\/..",
+        ] {
+            let bytes = target.as_bytes();
+            let read = decodings_that_read(bytes);
+            assert_eq!(read, [false; Decoding::ALL.len()], "{target}");
+            assert!(!stage_reads(bytes, Stage::UrlPath), "{target}");
+        }
+    }
+
+    /// A `#` ends the path of a prefix as a `?` does, so its last segment is
+    /// whole. A pattern that reads as it is written is borrowed.
+    #[test]
+    fn a_prefix_is_whole_up_to_its_query_or_fragment() {
+        for (pattern, form) in [("/a/..?x", "/?x"), ("/a/..#x", "/#x")] {
+            let read = url_pattern(pattern.as_bytes(), true);
+            assert_eq!(text(&read), form, "{pattern:?}");
+            for reading in [A, B] {
+                let read = read_prefix(pattern.as_bytes(), Decoding::Unreserved, reading);
+                assert_eq!(text(&read), form, "{pattern:?} under {reading:?}");
+            }
+        }
+        for pattern in ["/", "/a/b", "/a/.b", "/a?x", "/a#x"] {
+            let pattern = pattern.as_bytes();
+            let read = read_prefix(pattern, Decoding::Unreserved, A);
+            for form in [
+                url_pattern(pattern, true),
+                url_pattern(pattern, false),
+                read,
+            ] {
+                assert!(matches!(form, Cow::Borrowed(form) if form == pattern));
+            }
+        }
+    }
+
     /// A target that no reading changes is only scanned, and one with a run of
     /// `/` or a dot segment is not decoded to learn that its readings differ.
     #[test]
