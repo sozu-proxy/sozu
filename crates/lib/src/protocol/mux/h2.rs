@@ -14745,6 +14745,109 @@ pub(super) mod tests {
         );
     }
 
+    /// A SETTINGS frame that carries `settings`, as `(identifier, value)`.
+    fn settings_frame_of(settings: &[(u16, u32)]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for (identifier, value) in settings {
+            payload.extend_from_slice(&identifier.to_be_bytes());
+            payload.extend_from_slice(&value.to_be_bytes());
+        }
+        orphan_frame(4, 0, 0, payload.len() as u32, &payload)
+    }
+
+    /// RFC 9113 §6.5.2: a setting that an endpoint does not know is ignored,
+    /// and those beside it apply. Each counts as a glitch, so a peer cannot
+    /// send them without end.
+    ///
+    /// TO SEE THIS RED: in the last arm of `ConnectionH2::handle_settings_frame`,
+    /// drop the glitch, or answer with a GOAWAY.
+    #[test]
+    fn an_unknown_setting_is_ignored_and_counts_as_a_glitch() {
+        let (_pool, mut connection, mut context, mut router, _peer) = two_requests_read(usize::MAX);
+        let glitches = connection.core.flood_detector.glitch_count();
+        // 0x0a0a is one that browsers send for servers to learn to ignore it.
+        let wire = settings_frame_of(&[
+            (0x0a0a, u32::MAX),
+            (parser::SETTINGS_INITIAL_WINDOW_SIZE, 1000),
+            (0x7, 1),
+            (parser::SETTINGS_MAX_CONCURRENT_STREAMS, 7),
+        ]);
+        let frames = frames_after(&mut connection, &mut context, &mut router, &wire);
+        assert_eq!(
+            frames,
+            [(4, parser::FLAG_ACK, 0, vec![])],
+            "the frame is acknowledged, and nothing else is said"
+        );
+        let settings = &connection.core.peer_settings;
+        assert_eq!(
+            (
+                settings.settings_initial_window_size,
+                settings.settings_max_concurrent_streams
+            ),
+            (1000, 7),
+            "the settings beside the unknown ones apply"
+        );
+        assert_eq!(connection.core.flood_detector.glitch_count(), glitches + 2);
+    }
+
+    /// A peer may say that it keeps a table of 4 GiB: what Sōzu keeps for its
+    /// side of it stays under `h2_max_header_table_size`. The next header block
+    /// tells the peer the size in use (RFC 7541 §6.3).
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::handle_settings_frame`, take the value
+    /// of `SETTINGS_HEADER_TABLE_SIZE` as it is.
+    #[test]
+    fn the_header_table_that_a_peer_asks_for_is_capped() {
+        const CAP: u32 = 5000;
+        // The updates: 31 in the five bits of the prefix, then the rest by seven
+        // bits, the lowest first.
+        const CAPPED: &[u8] = &[0x3f, 0xe9, 0x26];
+        for (asked, kept, update) in [
+            (u32::MAX, 5000, CAPPED),
+            (CAP + 1, 5000, CAPPED),
+            (CAP, 5000, CAPPED),
+            (CAP - 1, 4999, &[0x3f, 0xe8, 0x26]),
+            (0, 0, &[0x20]),
+        ] {
+            let (_pool, mut connection, mut context, mut router, _peer) =
+                two_requests_read(usize::MAX);
+            connection.core.flood_detector = h2_flood_detector::H2FloodDetector::new(
+                H2FloodConfig::from_optional(
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(CAP),
+                    None,
+                    None,
+                ),
+                connection.core.now,
+            );
+            let wire = settings_frame_of(&[(parser::SETTINGS_HEADER_TABLE_SIZE, asked)]);
+            frames_after(&mut connection, &mut context, &mut router, &wire);
+            answer_404(&mut connection, &mut context, &mut router);
+
+            let frames = peer_frames(&connection.socket.wire).expect("whole frames");
+            let (_, _, _, block) = frames
+                .iter()
+                .find(|(kind, ..)| *kind == 1)
+                .expect("the first answer");
+            assert!(block.starts_with(update), "{asked}: {block:02x?}");
+            assert_eq!(
+                connection.core.hpack.encoder_mut().table().max_size(),
+                kept,
+                "{asked}"
+            );
+        }
+    }
+
     /// RFC 9113 §6.9 on the frontend leg: the client's WINDOW_UPDATE and
     /// SETTINGS_INITIAL_WINDOW_SIZE move the stream's frontend window only.
     #[test]
@@ -22077,6 +22180,62 @@ pub(super) mod tests {
         );
     }
 
+    /// Only a CONTINUATION frame of the same stream may follow a HEADERS frame
+    /// without END_HEADERS (RFC 9113 §6.10), whether its stream was accepted or
+    /// refused. Any other frame ends the connection: the peer may take the rest of
+    /// the block for something else than Sōzu does.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::handle_header_state`, drop the check of
+    /// what follows a `pending_discarded_block`, or one of its two conditions.
+    #[test]
+    fn a_frame_inside_a_refused_header_block_ends_the_connection() {
+        let headers = |flags: u8, stream_id: u32| {
+            let mut frame = static_get_headers(stream_id);
+            frame[4] = flags;
+            frame
+        };
+        let end = parser::FLAG_END_HEADERS;
+        for (what, frame) in [
+            ("PING", orphan_frame(6, 0, 0, 8, b"pingpong")),
+            ("SETTINGS", orphan_frame(4, 0, 0, 0, b"")),
+            ("DATA of the stream", orphan_frame(0, 0, 5, 2, b"zz")),
+            (
+                "RST_STREAM of the stream",
+                orphan_frame(3, 0, 5, 4, &[0, 0, 0, 8]),
+            ),
+            ("HEADERS of the stream", headers(end, 5)),
+            ("HEADERS of the next stream", headers(end, 7)),
+            (
+                "CONTINUATION of an open stream",
+                orphan_frame(9, end, 3, 1, &[0x84]),
+            ),
+            (
+                "a type that no one knows",
+                orphan_frame(0xbe, 0, 5, 1, b"z"),
+            ),
+        ] {
+            let (_pool, mut connection, mut context, mut router, _peer) =
+                two_requests_read(usize::MAX);
+            connection
+                .core
+                .local_settings
+                .settings_max_concurrent_streams = 2;
+            let opened = headers(parser::FLAG_END_STREAM, 5);
+            let frames = frames_after(&mut connection, &mut context, &mut router, &opened);
+            assert_eq!(
+                (error_code_of(&frames, 3, 5), error_code_of(&frames, 7, 0)),
+                (Some(H2Error::RefusedStream as u32), None),
+                "premise: stream 5 is refused, and its block goes on"
+            );
+            let frames = frames_after(&mut connection, &mut context, &mut router, &frame);
+            assert_eq!(
+                error_code_of(&frames, 7, 0),
+                Some(H2Error::ProtocolError as u32),
+                "{what}: {frames:?}"
+            );
+        }
+    }
+
     /// A refused header block is held to `max_header_list_size` like an
     /// accepted one, its first fragment included: a 16 000-byte HEADERS frame
     /// and four 12 500-byte CONTINUATION frames exceed the 65 536-byte limit
@@ -27730,6 +27889,71 @@ pub(super) mod tests {
                 && payload == b"pingpong"),
             "the connection must keep reading after the ignored frames, got {frames:?}"
         );
+    }
+
+    /// A trailer section that Sōzu refuses costs the client its stream, and no
+    /// more: PROTOCOL_ERROR for a pseudo-header (RFC 9113 §8.1), ENHANCE_YOUR_CALM
+    /// for more than [`pkawa::MAX_TRAILER_BYTES`]. The next request is read.
+    ///
+    /// TO SEE THIS RED: in `read_trailers`
+    /// (`crates/kawa/src/protocol/h2/headers.rs`), skip a field whose name starts
+    /// with `:` and accept the others; or in `handle_trailer`
+    /// (`crates/lib/src/protocol/mux/pkawa.rs`), give the trailers the limit of a
+    /// head.
+    #[test]
+    fn a_refused_trailer_section_resets_its_stream_alone() {
+        // Literals without indexing.
+        let field = |name: &[u8], value: &[u8]| {
+            let mut field = vec![0];
+            for text in [name, value] {
+                kawa::h2::hpack::encode_integer(text.len(), 7, 0, &mut field);
+                field.extend_from_slice(text);
+            }
+            field
+        };
+        // Each weighs its name, its value and 32 bytes more: 1 KiB.
+        let kibibyte = field(b"x", &[b'v'; 991]);
+        for (what, trailers, code) in [
+            (
+                ":path",
+                field(b":path", b"/admin"),
+                Some(H2Error::ProtocolError),
+            ),
+            (
+                ":status",
+                field(b":status", b"200"),
+                Some(H2Error::ProtocolError),
+            ),
+            ("8 KiB", kibibyte.repeat(8), None),
+            ("9 KiB", kibibyte.repeat(9), Some(H2Error::EnhanceYourCalm)),
+        ] {
+            let (_pool, mut connection, mut context, mut router, _peer) =
+                two_requests_read(usize::MAX);
+            let mut wire = static_get_headers(5);
+            // POST, and its body follows.
+            wire[4] = parser::FLAG_END_HEADERS;
+            wire[9] = 0x83;
+            wire.extend(refused_stream_data(5, 100, 0));
+            wire.extend(orphan_frame(
+                1,
+                parser::FLAG_END_HEADERS | parser::FLAG_END_STREAM,
+                5,
+                trailers.len() as u32,
+                &trailers,
+            ));
+            wire.extend(static_get_headers(7));
+            let frames = frames_after(&mut connection, &mut context, &mut router, &wire);
+            assert_eq!(
+                error_code_of(&frames, 3, 5),
+                code.map(|code| code as u32),
+                "{what}: {frames:?}"
+            );
+            assert_eq!(error_code_of(&frames, 7, 0), None, "{what}: {frames:?}");
+            assert!(
+                connection.core.stream_table.get(7).is_some(),
+                "{what}: the next request is read"
+            );
+        }
     }
 
     /// RFC 9113 §5.1 and §6.9: DATA a client sent on a refused stream within
