@@ -154,6 +154,12 @@
 
 - A client of a TCP listener that sends its first bytes while a backend refuses the connection is sent to another backend. When a worker learned of both in the same turn of its event loop, the bytes first, Sōzu wrote them on the refused connection, took the refusal for the end of the backend and closed the client's connection. It called no other backend, and did not count the failure against the one that refused. The bytes now wait until the connection is made. The simulation `tcp_session_walk` found it.
 
+<!-- changelog-slot:tcp-connect-fails-at-once -->
+
+### Fixed
+
+- A TCP client is sent to another backend when the connect to the first one fails at once. This happens when the service behind a `unix_path` is stopped or too busy to accept, when Sōzu has no route to the backend, and when no local port is left to reach it. Until now Sōzu closed the client's connection, even with another backend ready. A backend that fails is left aside for a second or more, so each new attempt on it cost one client. The session now calls the next backend in the same turn of the event loop, up to `max_connection_attempts`, as it does when a backend refuses the connection a moment later, and as HTTP requests do. The log says `Error connecting to backend, trying again`, with the reason.
+
 <!-- changelog-slot:tcp-short-proxy-header -->
 
 ### Fixed

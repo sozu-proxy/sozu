@@ -606,8 +606,9 @@ impl Transport for MemoryTransport {
     }
 }
 
-/// A network without a kernel, for the tests of the sessions: every dial succeeds, and
-/// the test moves the bytes and raises the events.
+/// A network without a kernel, for the tests of the sessions. The dial of an address
+/// succeeds, and the test moves the bytes and raises the events. The dial of a
+/// `unix_path` fails at once: no service listens on one here.
 #[cfg(test)]
 pub(crate) struct MemoryNetwork;
 
@@ -615,7 +616,10 @@ pub(crate) struct MemoryNetwork;
 impl Network for MemoryNetwork {
     type Stream = MemoryTransport;
 
-    fn dial(&self, address: SocketAddr, _: Option<&str>) -> io::Result<MemoryTransport> {
+    fn dial(&self, address: SocketAddr, unix_path: Option<&str>) -> io::Result<MemoryTransport> {
+        if unix_path.is_some() {
+            return Err(ErrorKind::NotFound.into());
+        }
         Ok(MemoryTransport {
             room: 4_096,
             peer: Some(address),

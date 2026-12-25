@@ -23,7 +23,9 @@ use crate::{
     mock::client::Client,
     sozu::worker::Worker,
     tests::{
-        State, repeat_until_error_or, setup_test,
+        State,
+        passive_detection_tests::metric,
+        repeat_until_error_or, setup_test,
         tcp_tests::setup_tcp_test,
         tests::{create_local_address, create_unbound_local_address},
     },
@@ -215,6 +217,64 @@ fn test_tcp_unix_path_backend() {
             3,
             "TCP over a filesystem UNIX backend",
             try_tcp_unix_backend
+        ),
+        State::Success
+    );
+}
+
+/// The first backend of a TCP cluster is a path that no service listens on, so
+/// `connect(2)` fails at once. The session goes to the second backend, and its client
+/// never knows.
+fn try_tcp_unix_backend_behind_a_stopped_one() -> State {
+    let [stopped, ready] = ["tcp-stopped", "tcp-ready"].map(SocketPath::new);
+    let listener = UnixListener::bind(&ready.0).expect("bind the backend socket");
+    let (mut worker, _, front_address) = setup_tcp_test("UNIX-TCP-STOPPED", 0);
+    for (id, path) in [("cluster_0-stopped", &stopped), ("cluster_0-ready", &ready)] {
+        worker.send_proxy_request_type(RequestType::add_backend(AddBackend {
+            backend_id: id.to_owned(),
+            ..unix_backend(
+                create_unbound_local_address(),
+                path.0.to_str().unwrap().to_owned(),
+            )
+        }));
+    }
+    worker.read_to_last();
+
+    let payload = b"raw bytes for the second backend".to_vec();
+    let backend = echo_one(listener, payload.len());
+    let mut client = TcpStream::connect(front_address).expect("connect to sozu");
+    client.set_read_timeout(Some(DEADLINE)).unwrap();
+    let mut echoed = vec![0u8; payload.len()];
+    let answer = client
+        .write_all(&payload)
+        .and_then(|()| client.read_exact(&mut echoed));
+    // A proxy that never dials the socket leaves the backend in `accept`:
+    // wake it so the failure is reported instead of hanging the join.
+    let _ = UnixStream::connect(&ready.0);
+    let received = backend.join().unwrap_or_default();
+    let failures = metric(&mut worker, "backend.passive.errors.connect");
+
+    worker.soft_stop();
+    worker.wait_for_server_stop();
+
+    println!(
+        "answer: {answer:?}, echoed: {echoed:?}, backend received: {received:?}, \
+         failed connects: {failures:?}"
+    );
+    if answer.is_ok() && echoed == payload && received == payload && failures == Some(1) {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_tcp_unix_path_without_a_service_fails_over() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "TCP past a UNIX backend without a service",
+            try_tcp_unix_backend_behind_a_stopped_one
         ),
         State::Success
     );

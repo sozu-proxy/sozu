@@ -13,8 +13,9 @@
 //!    holds none.
 //! 3. **A session closes for a reason** that its peers can see. When one of them
 //!    ended its stream cleanly, the other was handed everything it sent.
-//! 4. **A connect that fails** is charged to the backend that was called, once.
-//!    The session calls again while it has attempts left and a backend to call.
+//! 4. **A connect that fails**, at once or later, is charged to the backend that was
+//!    called, once. The session calls again while it has attempts left and a backend
+//!    to call.
 //! 5. **Timeouts** close a session when they are due, not before, and not long
 //!    after.
 //! 6. **Accounts.** Buffers, tokens, connections, limits per address and gauges
@@ -463,6 +464,8 @@ struct Session {
     served: Duration,
     /// The backends that it called.
     dials: Vec<usize>,
+    /// How many calls failed at once, without a connection.
+    missed: usize,
     dialed: Duration,
     /// Whether the proxy was told that the last of them accepted.
     up: bool,
@@ -473,6 +476,7 @@ struct Session {
 /// What the accounts of the proxy said before it served a session.
 struct Before {
     dials: usize,
+    missed: usize,
     up: bool,
     /// The token of the backend, and how many of its bytes waited to be read.
     back: Option<(Token, usize)>,
@@ -509,7 +513,9 @@ struct Worker {
 const PUBLIC: &str = "a backend is told the public address of a listener";
 const LEFT_OUT: &str = "a public address of the other family is left out";
 const RETRIED: &str = "a session calls another backend after a connect that failed";
+const REROUTED: &str = "a session calls another backend after a connect that failed at once";
 const EXHAUSTED: &str = "a session closes because no backend answers";
+const SPENT: &str = "a session has no attempt left for a backend that it could call";
 const LIMITED: &str = "a session closes because its address has too many";
 const NOBODY: &str = "a session closes because every backend failed not long ago";
 const DRAINED: &str = "a client left, and the rest of its request was handed over";
@@ -616,6 +622,7 @@ impl Worker {
                 heard: self.now(),
                 served: self.now(),
                 dials: Vec::new(),
+                missed: 0,
                 dialed: self.now(),
                 up: false,
                 verdicts: 0,
@@ -675,6 +682,7 @@ impl Worker {
         let back = session.dials.last().map(|dial| self.view(*dial));
         Before {
             dials: session.dials.len(),
+            missed: session.missed,
             up: session.up,
             read: self.view(client).read + back.as_ref().map_or(0, |back| back.read),
             back: back.and_then(|back| Some((back.token?, back.unread))),
@@ -747,7 +755,6 @@ impl Worker {
         }
 
         // The failures that it counted.
-        let mut unreachable = false;
         for (index, backend) in service.backends.iter().enumerate() {
             let backend = backend.borrow();
             let answered = session.up
@@ -763,7 +770,7 @@ impl Worker {
             };
             let failed_at_once = self.unplugged.contains(&backend.address)
                 && backend.failures == base + charged.end() + 1;
-            unreachable |= failed_at_once;
+            session.missed += usize::from(failed_at_once);
             assert!(
                 failed_at_once
                     || (backend.failures >= base && charged.contains(&(backend.failures - base))),
@@ -786,7 +793,14 @@ impl Worker {
             new_dials.len() <= 1,
             "client {client} is sent to two backends"
         );
-        if let Some(dial) = new_dials.first() {
+        let attempts = session.dials.len() + session.missed;
+        assert!(
+            attempts <= self.attempts as usize,
+            "client {client} calls a backend {attempts} times, and may do so {} times",
+            self.attempts
+        );
+        let missed = session.missed > before.missed;
+        if !new_dials.is_empty() {
             session.dialed = self.now();
             session.up = false;
             assert!(
@@ -798,14 +812,9 @@ impl Worker {
                 "client {client} is sent to another backend, and {} did not fail",
                 view(session.dials[before.dials - 1]).peer
             );
-            assert!(
-                session.dials.len() <= self.attempts as usize,
-                "client {client} is sent to backend {dial} after {} attempts, and may have {}",
-                before.dials,
-                self.attempts
-            );
             let is_stopping = self.event_loop.stops_since().is_some();
             sometimes!(before.dials > 0, RETRIED);
+            sometimes!(missed, REROUTED);
             sometimes!(before.dials == 0 && is_stopping, LATE_CALL);
             if before.dials == 0
                 && let Some(limit) = service.per_address
@@ -824,9 +833,10 @@ impl Worker {
         }
 
         // Its end.
+        let refused = charge.is_some_and(|(_, certain)| certain);
         if !over {
             assert!(
-                charge.is_none_or(|(_, certain)| !certain) || !new_dials.is_empty(),
+                !(refused || missed) || !new_dials.is_empty(),
                 "client {client} stays without a backend"
             );
             self.live.insert(client, session);
@@ -836,7 +846,6 @@ impl Worker {
             .backends
             .iter()
             .any(|backend| backend.borrow().can_open(clock::now()));
-        let refused = charge.is_some_and(|(_, certain)| certain);
         let hello_deadline = session.opened + self.hello_timeout;
         let hello_is_late =
             service.hello && session.dials.is_empty() && self.now() >= hello_deadline;
@@ -875,7 +884,17 @@ impl Worker {
                 because
             }
             Cause::Event(..) if peer.reset => "the client reset the connection",
-            Cause::Event(..) if unreachable => "a backend cannot be reached",
+            Cause::Event(..) if refused || missed => {
+                let spent = attempts == self.attempts as usize;
+                assert!(
+                    spent || !can_call,
+                    "client {client} is closed after {attempts} attempts, and may have {}",
+                    self.attempts
+                );
+                sometimes!(refused, EXHAUSTED);
+                sometimes!(missed && spent && can_call, SPENT);
+                EXHAUSTED
+            }
             // Its last bytes may come in the turn that finds the timer due.
             Cause::Event(..) if hello_is_late => LATE_HELLO,
             Cause::Event(..) if front.read < prelude || !valid => {
@@ -885,17 +904,6 @@ impl Worker {
                     "client {client} is closed on a good start"
                 );
                 REFUSED
-            }
-            Cause::Event(..) if refused => {
-                let exhausted = session.dials.len() >= self.attempts as usize || !can_call;
-                assert!(
-                    exhausted,
-                    "client {client} is closed after {} attempts, and may have {}",
-                    session.dials.len(),
-                    self.attempts
-                );
-                sometimes!(exhausted, EXHAUSTED);
-                EXHAUSTED
             }
             Cause::Event(..) => match session.dials.last() {
                 None => {
@@ -1543,7 +1551,9 @@ impl Model for Worker {
     fn sometimes_sites() -> &'static [&'static str] {
         &[
             RETRIED,
+            REROUTED,
             EXHAUSTED,
+            SPENT,
             LIMITED,
             NOBODY,
             DRAINED,

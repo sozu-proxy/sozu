@@ -1035,7 +1035,11 @@ and an ERROR still closes at once.
    arms `Backend::retry_policy` (which keeps the backend out of selection for
    its back-off window) and counts `backend.connections.error`, then the
    connect is retried while the cluster's `max_connection_attempts` (5 by
-   default) lasts. What the client sends in the meantime waits in the session's
+   default) lasts. A connect that fails at once (no route, no local port left, no
+   service on the backend's `unix_path`) leaves no socket to hear from:
+   `BackendMap::backend_from_cluster_id` charges the backend, and
+   `TcpSession::dial_backend` dials the next one in the same pass, within the
+   same budget. What the client sends in the meantime waits in the session's
    buffer: `TcpSession::hold_connecting_backend` keeps the session from writing
    to a connecting socket, since that write could take the refusal and close the
    session without a retry. A connect still unanswered when `connect_timeout`
@@ -1251,10 +1255,10 @@ peer: the deregister is local to the epoll instance, and the `shutdown(2)` and
 `close(2)` calls, their order and the socket options are the same, so the FIN,
 a RST on unread data and the bytes in flight are unchanged. `close_backend` also
 runs when a backend connect fails and is retried (`TcpSession::ready_inner`):
-`TcpSession::connect_to_backend` either installs the new socket, which drops
-the old one in the same pass, or fails, and every failure closes the session
-(`handle_connection_result`), so the old socket's last close still comes before
-the next `epoll_wait`. `closed_tcp_sessions_leave_their_sockets_to_close`
+`TcpSession::dial_backend` either installs the new socket, which drops the old
+one in the same pass, or closes the session (`handle_connection_result`), so the
+old socket's last close still comes before the next `epoll_wait`.
+`closed_tcp_sessions_leave_their_sockets_to_close`
 (`crates/lib/src/tcp.rs`) pins it the same way.
 
 ## 12. Soft stop, hard stop and GOAWAY

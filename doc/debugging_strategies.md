@@ -201,7 +201,8 @@ On a TCP listener, a failed backend connection logs at `DEBUG` level:
 2018-09-21T14:36:08Z 823194694977734 71501 WRK-00 DEBUG 839f592b-a194-4c3b-848b-8ef024129969    MyCluster    error connecting to backend, trying again
 ```
 
-and an exhausted budget logs at `WARN` level:
+a connect that fails at once, for want of a route or of a service on the backend's `unix_path`, logs its reason
+at `WARN` level (`Error connecting to backend, trying again: ...`), and an exhausted budget logs at `WARN` level:
 
 ```txt
 2018-09-21T14:36:57Z 823243245414405 71524 WRK-00 WARN 7029d66e-57a8-406e-ae61-e4bf9ff7b6b8    MyCluster    Max connection attempt reached (5)

@@ -33,7 +33,7 @@ use crate::{
     ProxySession, Readiness, SessionIsToBeClosed, SessionMetrics, SessionResult,
     StateMachineBuilder,
     backends::{
-        Backend, BackendMap, PassiveError, PassiveOutcome, PassiveTransition,
+        Backend, BackendError, BackendMap, PassiveError, PassiveOutcome, PassiveTransition,
         publish_passive_outcome,
     },
     clock,
@@ -1483,24 +1483,7 @@ impl<N: Network> TcpSession<N> {
             return None;
         }
 
-        let connection_result = self.connect_to_backend(session.clone());
-        if let Err(err) = &connection_result {
-            match err {
-                // Already logged at warn! + metered at the retry-budget
-                // gate in connect_to_backend; avoid double-emission.
-                BackendConnectionError::MaxConnectionRetries(_) => trace!(
-                    "{} Error connecting to backend: {}",
-                    log_context!(self),
-                    err
-                ),
-                _ => warn!(
-                    "{} Error connecting to backend: {}",
-                    log_context!(self),
-                    err
-                ),
-            }
-        }
-        handle_connection_result(connection_result)
+        self.dial_backend(session)
     }
 
     /// Whether a frontend HUP must wait for the upgrade to `Pipe`, because the
@@ -1568,25 +1551,7 @@ impl<N: Network> TcpSession<N> {
 
                 // trigger a backend reconnection
                 self.close_backend();
-                let connection_result = self.connect_to_backend(session.clone());
-                if let Err(err) = &connection_result {
-                    match err {
-                        // Already logged at warn! + metered at the retry-budget
-                        // gate in connect_to_backend; avoid double-emission.
-                        BackendConnectionError::MaxConnectionRetries(_) => trace!(
-                            "{} Error connecting to backend: {}",
-                            log_context!(self),
-                            err
-                        ),
-                        _ => warn!(
-                            "{} Error connecting to backend: {}",
-                            log_context!(self),
-                            err
-                        ),
-                    }
-                }
-
-                if let Some(state_result) = handle_connection_result(connection_result) {
+                if let Some(state_result) = self.dial_backend(&session) {
                     return state_result;
                 }
             } else if back_event != Ready::EMPTY {
@@ -1855,10 +1820,10 @@ impl<N: Network> TcpSession<N> {
         // another socket can take the freed key before that event's turn:
         // `Server::ready_if_same_socket` (`crates/lib/src/server.rs`) drops it.
         // From `close()`, the server drops the session right after. From
-        // `ready_inner`'s retry, `connect_to_backend` either replaces the
-        // socket (`set_back_socket` drops the old one) or fails, and every
-        // failure closes the session (`handle_connection_result`). No session
-        // socket is ever duplicated (no `dup`, `try_clone` or worker fork).
+        // `ready_inner`'s retry, `dial_backend` either replaces the socket
+        // (`set_back_socket` drops the old one) or closes the session
+        // (`handle_connection_result`). No session socket is ever duplicated
+        // (no `dup`, `try_clone` or worker fork).
         if let Some(token) = self.backend_token
             && self.back_socket_mut().is_some()
         {
@@ -1927,6 +1892,51 @@ impl<N: Network> TcpSession<N> {
             self.backend_token.is_none(),
             "close_backend must clear the backend token"
         );
+    }
+
+    /// Dial a backend, and the next one each time a dial fails at once: no route
+    /// to the backend, no local port left, no service behind its `unix_path`.
+    ///
+    /// No event will tell of such a failure, so it is settled here, as
+    /// `ready_inner` settles a connect that is refused later.
+    /// `BackendMap::backend_from_cluster_id` already charged the backend, whose
+    /// back-off keeps it out of the next selection. Both kinds of failure count
+    /// in `connection_attempt`, and share the budget that `connect_to_backend`
+    /// enforces.
+    fn dial_backend(&mut self, session: &Rc<RefCell<dyn ProxySession>>) -> Option<SessionResult> {
+        let mut connection_result = self.connect_to_backend(session.clone());
+        while let Err(
+            err @ BackendConnectionError::Backend(BackendError::ConnectionFailures { .. }),
+        ) = &connection_result
+        {
+            warn!(
+                "{} Error connecting to backend, trying again: {}",
+                log_context!(self),
+                err
+            );
+            debug_assert!(
+                self.backend.is_none() && self.backend_token.is_none(),
+                "a dial that fails at once leaves no backend to let go of"
+            );
+            self.connection_attempt += 1;
+            connection_result = self.connect_to_backend(session.clone());
+        }
+        match &connection_result {
+            // Already logged at warn! + metered at the retry-budget
+            // gate in connect_to_backend; avoid double-emission.
+            Err(err @ BackendConnectionError::MaxConnectionRetries(_)) => trace!(
+                "{} Error connecting to backend: {}",
+                log_context!(self),
+                err
+            ),
+            Err(err) => warn!(
+                "{} Error connecting to backend: {}",
+                log_context!(self),
+                err
+            ),
+            Ok(_) => {}
+        }
+        handle_connection_result(connection_result)
     }
 
     fn connect_to_backend(
@@ -3045,11 +3055,8 @@ fn handle_connection_result(
             // we must wait for an event
             Some(SessionResult::Continue)
         }
-        Err(_) => {
-            // in case of BackendConnectionError::Backend(BackendError::ConnectionFailures(..))
-            // we may want to retry instead of closing
-            Some(SessionResult::Close)
-        }
+        // `TcpSession::dial_backend` already tried the other backends.
+        Err(_) => Some(SessionResult::Close),
     }
 }
 
@@ -6949,7 +6956,8 @@ mod sni_routing_tests {
     }
 
     impl MemorySession {
-        /// Its client already sent `request`.
+        /// Its client already sent `request`, and it calls its backends in turn, from
+        /// the first one.
         fn new(request: &[u8], backends_count: u8) -> Self {
             let ServerParts {
                 sessions,
@@ -6957,6 +6965,11 @@ mod sni_routing_tests {
                 backends,
                 ..
             } = prebuild_server(16, 16384, false).expect("could not prebuild a test server");
+            backends.borrow_mut().set_load_balancing_policy_for_cluster(
+                "memory",
+                LoadBalancingAlgorithms::RoundRobin,
+                None,
+            );
             for host in 1..=backends_count {
                 let address = SocketAddr::from(([192, 0, 2, host], 5432));
                 let backend = Backend::new(&format!("memory-{host}"), address, None, None, None);
@@ -7017,6 +7030,11 @@ mod sni_routing_tests {
             let mut backends = self.backends.iter().map(|backend| backend.borrow());
             let backend = backends.find(|backend| Some(backend.address) == address);
             backend.expect("a backend of the cluster").failures
+        }
+
+        /// Stop the service of a backend: the next dial to it fails at once.
+        fn stop_service(backend: &RefCell<Backend>) {
+            backend.borrow_mut().unix_path = Some("/run/stopped.sock".into());
         }
     }
 
@@ -7088,6 +7106,64 @@ mod sni_routing_tests {
             assert_ne!(backend.peer, refusing);
             assert_eq!(backend.sent, b"ping");
         });
+    }
+
+    /// The dial of a backend fails at once: no service listens on its `unix_path`.
+    /// The session charges that backend and calls the next one in the same turn.
+    ///
+    /// To SEE THIS RED: make `dial_backend` call `connect_to_backend` once. The
+    /// session then closes, and "there is another backend to call" fails.
+    #[test]
+    fn a_dial_that_fails_at_once_goes_to_the_next_backend() {
+        let memory = MemorySession::new(b"ping", 2);
+        let [stopped, ready] = [0, 1].map(|index| memory.backends[index].clone());
+        MemorySession::stop_service(&stopped);
+
+        let both = Ready::READABLE | Ready::WRITABLE;
+        assert!(
+            memory.event(memory.front_token, both),
+            "there is another backend to call"
+        );
+        assert_eq!(stopped.borrow().failures, 1, "it is called first");
+        assert_eq!(ready.borrow().failures, 0);
+
+        assert!(memory.event(memory.back_token(), Ready::WRITABLE));
+        memory.with_backend(|backend| {
+            assert_eq!(backend.peer, Some(ready.borrow().address));
+            assert_eq!(backend.sent, b"ping");
+        });
+        memory.session.borrow_mut().close();
+        for backend in [stopped, ready] {
+            assert_eq!(backend.borrow().active_connections, 0);
+        }
+    }
+
+    /// A dial that fails at once spends an attempt, as a connect refused later does.
+    /// Here one of each spends the two attempts of the session, which closes and
+    /// leaves the third backend alone.
+    ///
+    /// To SEE THIS RED: delete `self.connection_attempt += 1` in `dial_backend`. The
+    /// session then calls the third backend too: "both attempts are spent" fails.
+    #[test]
+    fn a_dial_that_fails_at_once_spends_an_attempt() {
+        let memory = MemorySession::new(b"ping", 3);
+        memory.sessions.borrow_mut().max_connection_attempts = 2;
+        assert!(memory.event(memory.front_token, Ready::WRITABLE));
+        memory.with_backend(|backend| backend.error.set(Some(ErrorKind::ConnectionRefused)));
+        for backend in &memory.backends {
+            MemorySession::stop_service(backend);
+        }
+
+        let refusal = Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR;
+        assert!(
+            !memory.event(memory.back_token(), refusal),
+            "a session without an attempt left closes"
+        );
+        let failures = memory
+            .backends
+            .iter()
+            .map(|backend| backend.borrow().failures);
+        assert_eq!(failures.sum::<usize>(), 2, "both attempts are spent");
     }
 
     /// A session dialed from a state that is not `Pipe` yet, plus everything
