@@ -333,8 +333,9 @@ pub mod h2 {
     /// §15.4.5; RFC 9113 §8.1.1).
     pub const BODILESS_RESPONSE_DATA_RESET: &str = "h2.bodiless_response_data_reset";
     /// Request trailer fields elided by `pkawa::handle_trailer` because their
-    /// name is one of `editor::TRAILER_FORBIDDEN_FIELDS` (sozu-proxy/sozu#1714).
-    /// One increment per field; the request is still forwarded. The H1
+    /// name is one of `editor::TRAILER_FORBIDDEN_FIELDS` (sozu-proxy/sozu#1714),
+    /// or because their line would also read as a request line for an H1
+    /// backend. One increment per field; the request is still forwarded. The H1
     /// frontend counts the same drop in `http::TRAILER_FORBIDDEN_FIELD_ELIDED`.
     pub const TRAILER_FORBIDDEN_FIELD_ELIDED: &str = "h2.trailer.forbidden_field_elided";
     pub const TRAILER_SPOOF_VECTOR_ELIDED: &str = "h2.trailer.spoof_vector_elided";
@@ -540,8 +541,9 @@ pub mod http {
     /// one of `editor::TRAILER_FORBIDDEN_FIELDS` (framing, routing, request
     /// modifiers, authentication, content processing or connection-specific
     /// fields a trailer must not carry, RFC 9110 §6.5.1;
-    /// sozu-proxy/sozu#1701). One increment per field. The H2 frontend
-    /// counts the same drop in `h2::TRAILER_FORBIDDEN_FIELD_ELIDED`.
+    /// sozu-proxy/sozu#1701), or because their line also reads as a request
+    /// line. One increment per field. The H2 frontend counts the same drop in
+    /// `h2::TRAILER_FORBIDDEN_FIELD_ELIDED`.
     pub const TRAILER_FORBIDDEN_FIELD_ELIDED: &str = "http.trailer.forbidden_field_elided";
     /// Trailer fields elided from an H1 chunked request because their name is
     /// one of `editor::TRAILER_SPOOF_VECTOR_HEADERS` (client attribution a

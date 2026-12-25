@@ -9,7 +9,7 @@
 pub(super) use kawa::h2::headers::parse_rfc9218_priority;
 use kawa::{
     Kind,
-    h1::ParserCallbacks,
+    h1::{ParserCallbacks, trailers::reads_as_request_line},
     h2::headers::{
         FieldBlockError, FieldBlockLimits, FieldBlockReport, RejectReason, decode_head,
         decode_trailers,
@@ -319,6 +319,13 @@ impl<C: ParserCallbacks<Checkout>> ParserCallbacks<Checkout> for LogHead<'_, C> 
 /// in the frontend decode, before a backend is chosen, so the set of
 /// trailer fields left for an H1 or an H2 backend is the same.
 ///
+/// ── Elision of a request line (CWE-444) ──
+///
+/// So is a request trailer whose value makes a request line of it for an H1
+/// backend that does not read trailers
+/// (`kawa::h1::trailers::reads_as_request_line`), as on H1, and it is counted
+/// in the same metric. The name does not matter to such a backend.
+///
 /// `elide_x_real_ip` is kept as an explicit parameter for symmetry
 /// with the initial-HEADERS path's listener flag, but the trailer-side
 /// elision of `x-real-ip` no longer depends on it — the listener flag
@@ -359,7 +366,7 @@ pub fn handle_trailer(
             && limits.max_list_size <= MAX_TRAILER_BYTES,
         "trailer budget is the min of MAX_HEADER_LIST_SIZE and the carve-out cap"
     );
-    let elide = |kind: Kind, name: &[u8]| {
+    let elide = |kind: Kind, name: &[u8], value: &[u8]| {
         // ── Spoof-vector elision per RFC 9110 §6.5 ──
         //
         // RFC 9110 §6.5 forbids trailers from carrying message-routing
@@ -395,7 +402,13 @@ pub fn handle_trailer(
         // elided field still counts against `max_header_fields`. Keys are
         // lower-case here, as for the spoof vectors above. Responses are
         // left alone, as `HttpContext::filter_request_trailers` leaves them.
-        if matches!(kind, Kind::Request) && TRAILER_FORBIDDEN_FIELDS.contains(&name) {
+        //
+        // `reads_as_request_line` keeps out, whatever its name, the field that
+        // a backend which does not read the trailer section takes for the next
+        // request of the connection.
+        if matches!(kind, Kind::Request)
+            && (TRAILER_FORBIDDEN_FIELDS.contains(&name) || reads_as_request_line(value))
+        {
             events.push(MetricEvent::TrailerForbiddenFieldElided);
             return true;
         }
@@ -1257,6 +1270,42 @@ mod tests {
             events[0],
             MetricEvent::TrailerForbiddenFieldElided
         ));
+    }
+
+    /// A request trailer whose value makes a request line of it is elided,
+    /// whatever its name, and counted as a forbidden one: an H1 backend that
+    /// does not read the trailer section takes that line for the next request
+    /// of the connection. The other fields are kept, and so are all those of a
+    /// response.
+    ///
+    /// TO SEE THIS RED: drop the `reads_as_request_line` check from the decode
+    /// closure of `handle_trailer`.
+    #[test]
+    fn a_request_trailer_that_makes_a_request_line_is_elided() {
+        let fields: [(&[u8], &[u8]); 4] = [
+            (b"get", b"/hidden HTTP/1.1"),
+            (b"x-user", b"admin"),
+            (b"x-note", b"/hidden\thttp/1.0"),
+            (b"x-version", b"HTTP/1.1"),
+        ];
+        for (kind, expected) in [
+            (Kind::Request, &[1, 3][..]),
+            (Kind::Response, &[0, 1, 2, 3]),
+        ] {
+            let mut pool = crate::pool::Pool::with_capacity(1, 1, 16384);
+            let mut kawa = kawa_past_headers(&mut pool, kind);
+            let (result, events, kept) = run_trailer(&mut kawa, &fields);
+            assert!(result.is_ok(), "{kind:?}: {result:?}");
+            let names: Vec<_> = expected.iter().map(|at| fields[*at].0.to_vec()).collect();
+            assert_eq!(kept, names, "{kind:?}");
+            assert_eq!(events.len(), fields.len() - expected.len(), "{events:?}");
+            assert!(
+                events
+                    .iter()
+                    .all(|event| matches!(event, MetricEvent::TrailerForbiddenFieldElided)),
+                "{events:?}"
+            );
+        }
     }
 
     /// A response trailer is left alone, as `HttpContext::filter_request_trailers`

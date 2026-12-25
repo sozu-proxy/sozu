@@ -1,10 +1,37 @@
 //! The trailer section of a chunked message (RFC 9112 §7.1.2), once parsed.
 
-use crate::{AsBuffer, Block, BodySize, Flags, Kawa, ParsingPhase};
+use crate::{
+    protocol::field::compare_no_case, AsBuffer, Block, BodySize, Flags, Kawa, ParsingPhase,
+};
 
-/// Elide the trailer fields that `elide` accepts, among those that the last
-/// call of [`crate::h1::parse`] added to `message`. Returns how many fields it
-/// added, elided or not, so that the caller can bound the section.
+/// Whether the line of a trailer field with this `value` also reads as a
+/// request line (RFC 9112 §3): a method, a target and a version, with white
+/// space between them.
+///
+/// Some servers do not read the trailer section of a chunked request. They
+/// leave it on the connection, where they look for the next request: there,
+/// the trailer `GET: /hidden HTTP/1.1` is a request of the method `GET:`, the
+/// trailers behind it are its header fields, and no proxy in front of the
+/// server has seen it.
+///
+/// Such a server takes any name for a method, so the value alone tells. What
+/// it takes for white space, and in which case it wants the version, varies:
+/// here, every byte that is not a visible ASCII character is white space, and
+/// the case does not matter. A value that starts with the version has no
+/// target in front of it, and a digest in Base64 may start so by chance: it is
+/// no request line.
+pub fn reads_as_request_line(value: &[u8]) -> bool {
+    const VERSION: &[u8] = b"HTTP/";
+    value.windows(1 + VERSION.len()).any(|window| {
+        let (space, version) = window.split_at(1);
+        !space[0].is_ascii_graphic() && compare_no_case(version, VERSION)
+    })
+}
+
+/// Elide the trailer fields that `elide` accepts, by their name and their
+/// value, among those that the last call of [`crate::h1::parse`] added to
+/// `message`. Returns how many fields it added, elided or not, so that the
+/// caller can bound the section.
 ///
 /// The parser has no callback for trailers: it stores each field as a
 /// [`Block::Header`] after the [`Flags`] block that carries `end_body` (the last
@@ -32,7 +59,7 @@ use crate::{AsBuffer, Block, BodySize, Flags, Kawa, ParsingPhase};
 pub fn filter_new_trailers<T: AsBuffer>(
     message: &mut Kawa<T>,
     first_new_block: usize,
-    mut elide: impl FnMut(&[u8]) -> bool,
+    mut elide: impl FnMut(&[u8], &[u8]) -> bool,
 ) -> usize {
     if message.body_size != BodySize::Chunked
         || !matches!(
@@ -60,7 +87,7 @@ pub fn filter_new_trailers<T: AsBuffer>(
             }) => {}
             Block::Header(field) => {
                 fields += 1;
-                if !field.is_elided() && elide(field.key.data(buf)) {
+                if !field.is_elided() && elide(field.key.data(buf), field.val.data(buf)) {
                     field.elide();
                 }
             }
@@ -102,17 +129,18 @@ mod tests {
         Kawa::new(Kind::Request, Buffer::new(Storage(vec![0; 1 << 12])))
     }
 
-    /// Parse `bytes`, then leave out the new trailer fields named `x-out`.
-    /// Returns the number of new fields, and the names that were asked about.
+    /// Parse `bytes`, then leave out the new trailer fields named `x-out`, and
+    /// those whose value is `out`. Returns the number of new fields, and the
+    /// names that were asked about.
     fn read(kawa: &mut Message, bytes: &str) -> (usize, Vec<String>) {
         kawa.storage.write_all(bytes.as_bytes()).unwrap();
         let before = kawa.blocks.len();
         h1::parse(kawa, &mut h1::NoCallbacks);
         assert!(!kawa.is_error());
         let mut asked = Vec::new();
-        let fields = filter_new_trailers(kawa, before, |name| {
+        let fields = filter_new_trailers(kawa, before, |name, value| {
             asked.push(String::from_utf8(name.to_vec()).unwrap());
-            name.eq_ignore_ascii_case(b"x-out")
+            name.eq_ignore_ascii_case(b"x-out") || value == b"out"
         });
         (fields, asked)
     }
@@ -132,12 +160,61 @@ mod tests {
         String::from_utf8(bytes).unwrap()
     }
 
+    /// The version makes a request line where white space comes just before it,
+    /// whatever a server takes for white space and in whatever case.
+    #[test]
+    fn a_value_may_read_as_the_end_of_a_request_line() {
+        for value in [
+            &b"/ HTTP/1.1"[..],
+            b"/hidden HTTP/1.1",
+            b"http://a/hidden HTTP/1.0",
+            b"* HTTP/2",
+            b"/ HTTP/",
+            b"/hidden  HTTP/1.1",
+            b"/hidden\tHTTP/1.1",
+            b"/hidden\x0bHTTP/1.1",
+            b"/hidden\x7fHTTP/1.1",
+            b"/hidden\x85HTTP/1.1",
+            b"/hidden\xa0HTTP/1.1",
+            "/hidden\u{2003}HTTP/1.1".as_bytes(),
+            b"/hidden http/1.1",
+            b"/hidden hTtP/1.1",
+            b"/hidden HTTP/ 1.1",
+            b"/hidden HTTP/1.1 more",
+            b"HTTP/1.1 HTTP/1.1",
+            b" HTTP/1.1",
+        ] {
+            let shown = String::from_utf8_lossy(value);
+            assert!(reads_as_request_line(value), "{shown:?}");
+        }
+        for value in [
+            &b""[..],
+            b"/hidden",
+            b"/ HTTP",
+            b"HTTP/1.1",
+            b"/hiddenHTTP/1.1",
+            b"/hidden,HTTP/1.1",
+            b"/hidden~HTTP/1.1",
+            b"/hidden!HTTP/1.1",
+            b"/hidden XHTTP/1.1",
+            b"/hidden HTTPS/1.1",
+            b"/hidden HTTP /1.1",
+            b"see http over TLS",
+            b"HTTP/AbC+dEf/0123456789abcdefghijklmnopqrstu=",
+            b"abc HTT",
+        ] {
+            let shown = String::from_utf8_lossy(value);
+            assert!(!reads_as_request_line(value), "{shown:?}");
+        }
+    }
+
     /// Only the trailer section is asked about, and the framing around it stays
     /// even when no field is left.
     #[test]
     fn a_trailer_left_out_leaves_the_framing() {
         for (trailers, fields, kept) in [
             ("X-Out: 1\r\nX-Sum: 2\r\nx-out: 3\r\n", 3, "X-Sum: 2\r\n"),
+            ("X-Sum: out\r\nX-Sum: 2\r\n", 2, "X-Sum: 2\r\n"),
             ("X-Out: 1\r\n", 1, ""),
             ("", 0, ""),
         ] {

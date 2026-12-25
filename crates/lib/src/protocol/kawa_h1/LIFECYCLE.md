@@ -871,6 +871,19 @@ branch of `ConnectionH1::handle_write` that parses a pipelined request.
   connection-specific `Connection`, `Keep-Alive`, `Proxy-Connection` and
   `Upgrade`, which RFC 9110 §7.6.1 has an intermediary remove before
   forwarding.
+- **Request lines.** A field whose line also reads as a request line, such as
+  `GET: /hidden HTTP/1.1`, is elided whatever its name, and counted with the
+  header-only ones. Some servers do not read the trailer section. Cheroot leaves
+  the whole of it on the connection, and eventlet left all but its first line
+  before 0.40.3 (CVE-2025-58068). They take what is left for the next request,
+  which Sōzu has neither routed nor checked (CWE-444).
+  `kawa::h1::trailers::reads_as_request_line` looks for white space just before
+  `HTTP/` in the value: such a server takes any name for a method, so the name
+  tells nothing. White space is every byte that is not a visible ASCII character,
+  and the case does not matter, because servers differ on both. The other fields
+  go through, for the backends that read them. One that does not answers 400 to
+  the first of them, and closes. Sōzu cannot announce the close itself: the head
+  is gone when the trailers come. `pkawa::handle_trailer` applies the same rule.
 - **Elided, not refused.** RFC 7230 §4.1.2 has a recipient "ignore (or
   consider as an error)" a forbidden trailer field, and RFC 9112 §7.1.2 lets a
   recipient "selectively retain or discard the received trailer fields".
@@ -953,6 +966,7 @@ these fields on both frontends.
 
 Covered by `a_chunked_request_trailer_section_loses_its_spoof_vector_fields`,
 `a_chunked_request_trailer_section_loses_its_forbidden_fields`,
+`a_chunked_request_trailer_section_holds_no_request_line`,
 `trailer_forbidden_fields_are_matched_without_case_and_disjoint_from_spoof_vectors`,
 `a_trailer_section_over_the_field_bound_is_an_error`,
 `the_trailer_field_bound_spans_reads_and_resets_per_request`,
@@ -968,6 +982,7 @@ and by `test_h1_trailer_spoof_headers_dropped`,
 `test_h1_trailer_forbidden_fields_dropped_split`,
 `test_h1_trailer_forbidden_fields_dropped_split_inside_trailers`,
 `test_h1_pipelined_trailer_forbidden_fields_dropped`,
+`test_h1_trailers_that_read_as_request_lines_dropped`,
 `test_h1_trailer_field_limit_at_bound_forwarded`,
 `test_h1_trailer_field_limit_exceeded_rejected` and
 `test_h1_trailer_field_limit_exceeded_rejected_split`
@@ -977,12 +992,18 @@ receives and the answer the client gets. The H2 side is covered by
 `test_handle_trailer_still_refuses_connection_specific_fields`,
 `test_handle_trailer_elides_te_trailers`,
 `test_handle_trailer_elided_fields_count_against_the_bound`,
-`test_handle_trailer_elides_a_forbidden_name_from_the_dynamic_table` and
+`test_handle_trailer_elides_a_forbidden_name_from_the_dynamic_table`,
+`a_request_trailer_that_makes_a_request_line_is_elided` and
 `test_handle_trailer_keeps_forbidden_names_in_responses` (unit, in
 `crates/lib/src/protocol/mux/pkawa.rs`), and by
-`test_h2_trailer_forbidden_fields_dropped_h1_backend` and
-`test_h2_trailer_forbidden_fields_dropped_h2_backend`
-(`crates/testing/e2e/src/tests/h2_security_header_injection.rs`).
+`test_h2_trailer_forbidden_fields_dropped_h1_backend`,
+`test_h2_trailer_forbidden_fields_dropped_h2_backend` and
+`test_h2_request_trailers_hold_no_request_line_h1_backend`
+(`crates/testing/e2e/src/tests/h2_security_header_injection.rs`). What reads as a
+request line is in `a_value_may_read_as_the_end_of_a_request_line`
+(`crates/kawa/src/protocol/h1/trailers.rs`), and
+`crates/testing/sim/tests/kawa_h2_walk.rs` compares the trailers that go to a
+backend with those that a model keeps.
 
 ### 2.4 A 101 answers only a request that asked for it
 

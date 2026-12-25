@@ -74,7 +74,8 @@ const OF_A_CONNECTION: [(&str, &str); 6] = [
     ("Upgrade", "h3"),
     ("TE", "gzip"),
 ];
-const TRAILERS: [(&str, &str); 7] = [
+/// The lines of the last two read as request lines.
+const TRAILERS: [(&str, &str); 9] = [
     ("x-t", "1"),
     ("x-t", ""),
     ("grpc-status", "0"),
@@ -82,6 +83,8 @@ const TRAILERS: [(&str, &str); 7] = [
     ("te", "trailers"),
     ("host", "b"),
     ("content-type", "text/plain"),
+    ("x-t", "/ HTTP/1.1"),
+    ("get", "/a\thttp/1.0"),
 ];
 /// What HTTP/2 refuses, most of the time: in the head of a request, in that of a
 /// response, and in any field block.

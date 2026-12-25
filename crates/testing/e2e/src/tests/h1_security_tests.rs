@@ -2519,6 +2519,16 @@ const FORBIDDEN_TRAILERS: &str = concat!(
     "\r\n",
 );
 
+/// Trailer section whose first fields read as request lines, which a backend
+/// that does not read trailers would run behind this request, and one
+/// legitimate field that must survive.
+const REQUEST_LINE_TRAILERS: &str = concat!(
+    "GET: /hidden HTTP/1.1\r\n",
+    "X-Note: /hidden\thttp/1.0\r\n",
+    "Grpc-Status: 0\r\n",
+    "\r\n",
+);
+
 /// Split a field value into whole tokens: `,`, `;`, `=`, `"` and whitespace
 /// separate them, `:` does not, so `for="127.0.0.1:56666"` stays one token.
 fn field_value_tokens(value: &str) -> impl Iterator<Item = &str> {
@@ -2528,10 +2538,11 @@ fn field_value_tokens(value: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Whether `forwarded` carries a forged field of `trailers`, the
-/// `SPOOF_TRAILERS` or `FORBIDDEN_TRAILERS` section it was sent with: a
-/// field line whose name is a forged field's name and whose value holds that
-/// field's forged value (`6.6.6.6`, `6666`, the address of `for=6.6.6.6`) as
-/// a whole token. `X-Forwarded-For: 127.0.0.1, 6.6.6.6` or `Forwarded:
+/// `SPOOF_TRAILERS`, `FORBIDDEN_TRAILERS` or `REQUEST_LINE_TRAILERS` section it
+/// was sent with: a field line whose name is a forged field's name and whose
+/// value holds that field's forged value (`6.6.6.6`, `6666`, the address of
+/// `for=6.6.6.6`, the version of a request line) as a whole token.
+/// `X-Forwarded-For: 127.0.0.1, 6.6.6.6` or `Forwarded:
 /// for=6.6.6.6, proto=http` match; Sōzu's own `Forwarded:
 /// proto=http;for="127.0.0.1:56666"` or `X-Forwarded-Port: 16666` cannot,
 /// whatever ephemeral port or request id they carry.
@@ -2851,6 +2862,27 @@ fn test_h1_trailer_forbidden_fields_dropped_split_inside_trailers() {
         ),
         State::Success,
     );
+}
+
+/// Some servers do not read the trailer section of a chunked request, and take
+/// one of its lines for the next request of the connection, which Sōzu has
+/// neither routed nor checked (CWE-444).
+///
+/// TO SEE THIS RED: drop the `reads_as_request_line` check from
+/// `HttpContext::filter_request_trailers`
+/// (`crates/lib/src/protocol/kawa_h1/editor.rs`).
+#[test]
+fn test_h1_trailers_that_read_as_request_lines_dropped() {
+    for split in [TrailerSplit::None, TrailerSplit::InsideTrailers] {
+        assert_eq!(
+            repeat_until_error_or(
+                3,
+                "H1 security: a trailer field that reads as a request line never reaches the backend",
+                || try_h1_trailer_fields_dropped("REQUEST-LINE", REQUEST_LINE_TRAILERS, split),
+            ),
+            State::Success,
+        );
+    }
 }
 
 #[test]

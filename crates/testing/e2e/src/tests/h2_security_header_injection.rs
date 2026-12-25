@@ -552,6 +552,42 @@ fn test_h2_request_trailers_follow_last_chunk_h1_backend() {
     );
 }
 
+/// A trailer of an H2 request may read as a request line once it is written for
+/// an H1 backend: `get: /hidden HTTP/1.1`. A backend that does not read trailers
+/// takes that line for the next request of the connection, which Sōzu has
+/// neither routed nor checked (CWE-444). It stays out, and the others arrive.
+///
+/// TO SEE THIS RED: drop the `reads_as_request_line` check from the decode
+/// closure of `handle_trailer` (`crates/lib/src/protocol/mux/pkawa.rs`).
+fn try_h2_request_trailers_hold_no_request_line_h1_backend() -> State {
+    let name = "H2-TRAILER-REQUEST-LINE-H1";
+    let received = h2_post_with_trailers_as_seen_by_h1_backend(
+        name,
+        &[
+            (b"get", b"/hidden HTTP/1.1"),
+            (b"x-user", b"admin"),
+            (b"x-note", b"/hidden\thttp/1.0"),
+        ],
+    );
+    if !received.ends_with("\r\n\r\n5\r\nhello\r\n0\r\nx-user: admin\r\n\r\n") {
+        println!("{name} FAIL — something else than `x-user` follows the last chunk");
+        return State::Fail;
+    }
+    State::Success
+}
+
+#[test]
+fn test_h2_request_trailers_hold_no_request_line_h1_backend() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H2->H1: no request trailer reads as a request line",
+            try_h2_request_trailers_hold_no_request_line_h1_backend
+        ),
+        State::Success
+    );
+}
+
 // ============================================================================
 // Trailers behind a body that fills Sōzu's buffer
 // ============================================================================

@@ -34,7 +34,7 @@ use kawa::{
         is_h2c_protocol, lists_field, merge_connection_options_into_close, record_upgrade_offer,
         requests_upgrade, strip_h2c_upgrade, switches_only_to_offered_protocols,
     },
-    h1::trailers::filter_new_trailers,
+    h1::trailers::{filter_new_trailers, reads_as_request_line},
     response::status_has_no_content,
 };
 use rusty_ulid::Ulid;
@@ -1082,7 +1082,8 @@ fn correlation_header_name(name: &str) -> kawa::Store {
 /// `pkawa::handle_trailer` (`crates/lib/src/protocol/mux/pkawa.rs`) drops them from
 /// an H2 trailer HEADERS frame, and [`HttpContext::filter_request_trailers`]
 /// from an H1 chunked trailer section. Both also drop
-/// [`TRAILER_FORBIDDEN_FIELDS`] from a request trailer section.
+/// [`TRAILER_FORBIDDEN_FIELDS`] from a request trailer section, and the fields
+/// whose value makes a request line of them ([`reads_as_request_line`]).
 ///
 /// RFC 9110 §6.5.1 forbids trailers from carrying fields that affect message
 /// routing or request semantics. Each name here is client attribution that
@@ -1120,7 +1121,8 @@ pub fn is_trailer_spoof_vector(name: &[u8]) -> bool {
 pub struct TrailerFilterOutcome {
     /// Fields elided because they are in [`TRAILER_SPOOF_VECTOR_HEADERS`].
     pub spoof_vectors: usize,
-    /// Fields elided because they are in [`TRAILER_FORBIDDEN_FIELDS`].
+    /// Fields elided because they are in [`TRAILER_FORBIDDEN_FIELDS`], or
+    /// because their line [`reads_as_request_line`].
     pub forbidden: usize,
     /// The trailer section went over `HttpContext::max_trailer_fields`, and
     /// the request was marked in error.
@@ -2609,6 +2611,12 @@ impl HttpContext {
     ///   connection-specific fields, RFC 9110 §6.5.1, sozu-proxy/sozu#1701)
     ///   is elided, and counted in `http.trailer.spoof_vector_elided` or
     ///   `http.trailer.forbidden_field_elided`.
+    /// - So is, in the second, a field whose line [`reads_as_request_line`].
+    ///   A backend that does not read the trailer section takes that line for
+    ///   the next request of the connection, which Sōzu has neither routed nor
+    ///   checked (CWE-444). Dropping every trailer would keep them from the
+    ///   backends that read them, and it is too late to say that the connection
+    ///   closes: the head is gone when the trailers come.
     /// - Every field, elided or not, counts against `max_trailer_fields`,
     ///   as `pkawa::handle_trailer` (`crates/lib/src/protocol/mux/pkawa.rs`) counts
     ///   an H2 trailer block. The field that goes over the limit marks the
@@ -2634,12 +2642,12 @@ impl HttpContext {
         if !matches!(kawa.kind, kawa::Kind::Request) {
             return outcome;
         }
-        let fields = filter_new_trailers(kawa, first_new_block, |name| {
+        let fields = filter_new_trailers(kawa, first_new_block, |name, value| {
             if is_trailer_spoof_vector(name) {
                 outcome.spoof_vectors += 1;
                 incr!(names::http::TRAILER_SPOOF_VECTOR_ELIDED);
                 true
-            } else if is_trailer_forbidden_field(name) {
+            } else if is_trailer_forbidden_field(name) || reads_as_request_line(value) {
                 outcome.forbidden += 1;
                 incr!(names::http::TRAILER_FORBIDDEN_FIELD_ELIDED);
                 true
@@ -8951,6 +8959,53 @@ mod tests {
         assert!(
             wire.ends_with("\r\n\r\n5\r\nHello\r\n0\r\nGrpc-Status: 0\r\nX-Checksum: abc\r\n\r\n"),
             "the legitimate trailers and the chunk framing survive, got {wire:?}"
+        );
+    }
+
+    /// A trailer whose line reads as a request line stays out of a request,
+    /// whatever its name: a backend that does not read the trailer section
+    /// takes the line for the next request of the connection, which Sōzu has
+    /// neither routed nor checked. The fields around it go through, and so do
+    /// those of a response.
+    ///
+    /// TO SEE THIS RED: drop the `reads_as_request_line` check from
+    /// `HttpContext::filter_request_trailers`.
+    #[test]
+    fn a_chunked_request_trailer_section_holds_no_request_line() {
+        const REQUEST_LINES: &str = "GET: /hidden HTTP/1.1\r\nX-Note:/hidden\thttp/1.0\r\n";
+        const OTHERS: &str = "X-User: admin\r\nX-Version: HTTP/1.1\r\n";
+        const HEAD: &str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
+        let trailers = format!("{REQUEST_LINES}{OTHERS}\r\n");
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        let bytes = [CHUNKED_HEAD, trailers.as_bytes()].concat();
+        let mut kawa = parse_message(&mut pool, kawa::Kind::Request, &bytes);
+        let mut context = make_context();
+        let outcome = context.filter_request_trailers(&mut kawa, 0);
+        assert_eq!(
+            outcome,
+            TrailerFilterOutcome {
+                spoof_vectors: 0,
+                forbidden: 2,
+                over_limit: false,
+            },
+            "every request line is elided once"
+        );
+        assert_eq!(context.trailer_fields, 4, "every field is counted");
+        let wire = serialized_request(&mut kawa);
+        assert!(
+            wire.ends_with(&format!("\r\n\r\n5\r\nHello\r\n0\r\n{OTHERS}\r\n")),
+            "only the other trailers follow the last chunk, got {wire:?}"
+        );
+        drop(kawa);
+
+        let bytes = [HEAD.as_bytes(), trailers.as_bytes()].concat();
+        let mut kawa = parse_message(&mut pool, kawa::Kind::Response, &bytes);
+        let outcome = make_context().filter_request_trailers(&mut kawa, 0);
+        assert_eq!(outcome, TrailerFilterOutcome::default());
+        let wire = serialized_request(&mut kawa);
+        assert!(
+            wire.contains("\r\nGET: /hidden HTTP/1.1\r\n"),
+            "a response keeps its trailers, got {wire:?}"
         );
     }
 
