@@ -19,6 +19,8 @@ pub enum Error {
     GlobalDefaultSubscriber(tracing::subscriber::SetGlobalDefaultError),
     #[error("failed to create a tracing registry")]
     TracingRegistry(tracing_subscriber::util::TryInitError),
+    #[error("the 'dsn' of '[sentry]' is not valid, {0}")]
+    SentryDsn(sentry::types::ParseDsnError),
 }
 
 // -----------------------------------------------------------------------------
@@ -112,7 +114,7 @@ pub fn initialize_with_sentry(
         .with_target(true);
 
     let sentry_guard =
-        LoggingInitGuard::from(sentry_initialize(sentry_ctx.dsn, sentry_ctx.environment));
+        LoggingInitGuard::from(sentry_initialize(sentry_ctx.dsn, sentry_ctx.environment)?);
 
     tracing_subscriber::registry()
         .with(format_layer)
@@ -143,16 +145,21 @@ pub const fn level(verbosity: usize) -> Level {
     }
 }
 
-fn sentry_initialize(dsn: String, environment: String) -> Option<sentry::ClientInitGuard> {
+fn sentry_initialize(
+    dsn: String,
+    environment: String,
+) -> Result<Option<sentry::ClientInitGuard>, Error> {
     if dsn.is_empty() {
-        return None;
+        return Ok(None);
     }
+    // `sentry::init` panics on a text that it cannot parse.
+    let dsn: sentry::types::Dsn = dsn.parse().map_err(Error::SentryDsn)?;
 
     let options = sentry::ClientOptions::new()
         .maybe_release(sentry::release_name!())
         .environment(environment);
 
-    Some(sentry::init((dsn, options)))
+    Ok(Some(sentry::init((dsn, options))))
 }
 
 /// What the code under test logs, spans included.
@@ -230,5 +237,13 @@ mod tests {
             "the span is captured, got {logged}"
         );
         assert!(!logged.contains("secret-key"), "got {logged}");
+    }
+
+    /// `example.config.toml` holds this value, and Sentry panics on it.
+    #[test]
+    fn an_invalid_dsn_is_refused_without_a_panic() {
+        let refused = sentry_initialize(String::from("https://..."), String::from("test"));
+
+        assert!(matches!(refused, Err(Error::SentryDsn(_))));
     }
 }
