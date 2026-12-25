@@ -1810,9 +1810,19 @@ impl Worker {
         };
 
         if stage.is_some() {
+            // In clear text, a head is refused as soon as it is wrong, before the rest of it
+            // comes. Before it calls a backend, such a session writes nothing but this page.
+            let is_page = !client.http2
+                && !session.secure
+                && session.called.is_none()
+                && view.written > before.written;
+            let wrong = match is_page {
+                true => client.hinted(view.read),
+                false => client.shown(view.read),
+            };
             let excuse = if is_late {
                 Some((LATE, late))
-            } else if let Some(fault @ Fault::NotHttp) = client.shown(view.read) {
+            } else if let Some(fault @ Fault::NotHttp) = wrong {
                 Some((WRONG, Some(fault.told(client.http2))))
             } else if session.called.is_none() && is_stopping && client.http2 {
                 Some((STOPPED, None))
