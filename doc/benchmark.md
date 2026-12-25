@@ -81,7 +81,7 @@ backends = [
 Build Sōzu in release mode.
 
 ```bash
-cargo build --release
+cargo build -p sozu --release
 ```
 
 Tip: rename the release binary and put it in the cargo path:

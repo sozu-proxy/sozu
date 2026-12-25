@@ -1525,9 +1525,13 @@ jobs:
     name: Docker build and push to Docker Hub
     # Tag pushes are handled by `.github/workflows/release.yml`, which
     # publishes `clevercloud/sozu:${VERSION}` and `:latest` (stable tags
-    # only). The merge queue validates the complete Docker build, about 14
-    # minutes of a GitHub-hosted machine. No job of a pull request builds the
-    # `Dockerfile`. Registry authentication and the `:${SHA}` push are
+    # only). No job of a pull request builds the `Dockerfile`. The merge queue
+    # builds the whole image, but without link-time optimisation and with 16
+    # codegen units: on 2026-12-24 that optimisation took 11 of the 14 minutes
+    # of `cargo build`, and this job was the longest of most merge groups. What
+    # it alone can break on musl shows on the push to `main`, which builds the
+    # image it publishes with the full profile; `build-sozu` links with it on
+    # glibc in the queue. Registry authentication and the `:${SHA}` push are
     # restricted to publication-triggering pushes on `main`.
     if: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
@@ -1545,6 +1549,9 @@ jobs:
           context: .
           push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           tags: clevercloud/sozu:${{ github.sha }}
+          build-args: |
+            ${{ github.event_name == 'merge_group' && 'CARGO_PROFILE_RELEASE_LTO=off' || '' }}
+            ${{ github.event_name == 'merge_group' && 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16' || '' }}
 
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group F — the check that the merge queue requires             │

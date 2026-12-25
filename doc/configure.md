@@ -7080,7 +7080,7 @@ is no OpenTelemetry SDK dependency, no span lifecycle, and no OTLP exporter. See
 Build Sōzu with the `opentelemetry` feature:
 
 ```bash
-cargo build --release --features opentelemetry
+cargo build -p sozu --release --features opentelemetry
 ```
 
 Or in `Cargo.toml`:

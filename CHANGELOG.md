@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:packages-without-test-hooks -->
+
+### Fixed
+
+- The Docker image and the RPM no longer carry the test hooks of `sozu-lib` (its `e2e-hooks` feature). Both were built together with the end-to-end test crate, which turns that feature on. Nothing outside the process could reach the hooks; the one that ran read a flag that nothing sets, at each connection to an HTTP/2 backend. Built with `crypto-openssl`, they no longer compile AWS-LC beside OpenSSL either. The release archives and the Arch package were already built from the `sozu` package alone.
+
 <!-- changelog-slot:one-message-one-line -->
 
 ### Changed
