@@ -3987,7 +3987,7 @@ impl<
                                 // `active_requests` charge below is a delta.
                                 let Some(handle) = self.backend_registry.get(backend.slot()) else {
                                     error!(
-                                        "{} connected backend names a slot this session never                                          minted: {:?}",
+                                        "{} connected backend names a slot this session never minted: {:?}",
                                         log_context_lite!(self),
                                         backend
                                     );
@@ -4133,7 +4133,7 @@ impl<
                                 // only the health counters — not the ledger.
                                 let Some(handle) = self.backend_registry.get(backend.slot()) else {
                                     error!(
-                                        "{} failed backend names a slot this session never                                          minted: {:?}",
+                                        "{} failed backend names a slot this session never minted: {:?}",
                                         log_context_lite!(self),
                                         backend
                                     );
