@@ -108,6 +108,8 @@ pub struct Worker {
     /// The order it said that it was at work on.
     pub unfinished: Option<(String, Outcome)>,
     pub draining: Option<Draining>,
+    /// The order to leave its place to another worker.
+    pub farewell: Option<String>,
     /// It runs, and does nothing more.
     pub is_frozen: bool,
     /// It did all that it was asked, in time.
@@ -148,6 +150,7 @@ impl Worker {
             swallowed: BTreeSet::new(),
             unfinished: None,
             draining: None,
+            farewell: None,
             is_frozen: false,
             is_sound: true,
             is_ready: false,
