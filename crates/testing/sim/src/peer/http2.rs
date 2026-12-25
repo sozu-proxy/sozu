@@ -125,8 +125,9 @@ pub struct Http2 {
     settled_at: Option<usize>,
     style: Style,
     ends: BTreeMap<u32, usize>,
-    /// Where each frame ends in what this side wrote, and its stream.
-    frames: Vec<(usize, u32)>,
+    /// Where each frame ends in what this side wrote, its stream, and how many of its last
+    /// bytes move a message on.
+    frames: Vec<(usize, u32, usize)>,
     /// The same for those that open a window, and by how much.
     openings: Vec<(usize, u32, i64)>,
 
@@ -188,7 +189,7 @@ impl Http2 {
         if kind == Kind::Response {
             endpoint.out.extend(PREFACE);
             endpoint.written = PREFACE.len();
-            endpoint.frames.push((endpoint.written, 0));
+            endpoint.frames.push((endpoint.written, 0, 0));
         }
         endpoint.announce(settings);
         endpoint
@@ -219,7 +220,12 @@ impl Http2 {
         };
         frame.write(&mut wire);
         self.written += wire.len();
-        self.frames.push((self.written, stream));
+        let moving = match kind {
+            DATA => payload.len(),
+            HEADERS | CONTINUATION => 1,
+            _ => 0,
+        };
+        self.frames.push((self.written, stream, moving));
         self.out.extend(wire);
     }
 
@@ -767,10 +773,16 @@ impl Endpoint for Http2 {
     }
 
     fn frame_at(&self, at: usize) -> Option<(u32, usize)> {
-        let next = self.frames.partition_point(|(end, _)| *end <= at);
+        let next = self.frames.partition_point(|(end, ..)| *end <= at);
         let start = next.checked_sub(1).map_or(0, |it| self.frames[it].0);
         let frame = self.frames.get(next).filter(|_| at > start);
-        frame.map(|(end, stream)| (*stream, end - at))
+        frame.map(|(end, stream, _)| (*stream, end - at))
+    }
+
+    fn moves(&self, stream: u32, read: Range<usize>) -> bool {
+        let next = self.frames.partition_point(|(end, ..)| *end <= read.start);
+        let mut frames = self.frames[next..].iter();
+        frames.any(|(end, it, moving)| *it == stream && *moving > 0 && end - moving < read.end)
     }
 
     fn window(&self, id: u32) -> usize {
