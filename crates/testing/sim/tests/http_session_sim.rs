@@ -2211,6 +2211,13 @@ impl World {
         if let Part::End(trailers) = part {
             let body = exchange.body;
             body.check_trailers(id, false, link.version, &trailers);
+            if link.version == Version::Http1 && !trailers.is_empty() {
+                // Some servers do not read them, and answer them like one more request.
+                link.spent = Some(Spent {
+                    why: "it carried the trailers of a request",
+                    known_at: Some(0),
+                });
+            }
         }
         attempt.whole = true;
         if !exchange.answer.early {
