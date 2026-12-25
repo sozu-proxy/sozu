@@ -1085,7 +1085,10 @@ and an ERROR still closes at once.
    For a connected backend it is the address `getpeername(2)` returned; a
    backend still connecting or already reset, where that call failed with
    `ENOTCONN` and the log showed none, now logs the dialed address, as the
-   mux does. `TcpSession::close` then shuts both sockets down with
+   mux does. A session that sends or relays a PROXY protocol header dials before
+   it has a pipe: `TcpSession::name_backend_of` gives the pipe the id and the
+   address of the backend at the upgrade. `TcpSession::close` then shuts both
+   sockets down with
    `Shutdown::Both` — correct on a plaintext relay, which has no TLS send
    buffer to truncate — and closes them, without an `EPOLL_CTL_DEL` (§11).
    Dropping the `SplicePipe` returns it to the worker's pool when the pool has

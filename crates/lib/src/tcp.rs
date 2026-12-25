@@ -690,6 +690,17 @@ impl<N: Network> TcpSession<N> {
         }
     }
 
+    /// Give `pipe` the names of the cluster and of the backend, for its access log
+    /// and its metrics. A session that sends or relays a PROXY protocol header has
+    /// both before it has a pipe. One that expects a header dials from its pipe,
+    /// which learns its backend then ([`Self::set_backend_id`]).
+    fn name_backend_of(&self, pipe: &mut Pipe<N::Stream, TcpListener, N::Stream>) {
+        pipe.set_cluster_id(self.cluster_id.clone());
+        pipe.set_cluster_metrics_incarnation(self.cluster_metrics_incarnation);
+        pipe.set_backend_id(self.backend_id.clone());
+        pipe.set_backend_address(self.backend_address);
+    }
+
     fn upgrade_send(
         &mut self,
         send_proxy_protocol: SendProxyProtocol<N::Stream>,
@@ -717,9 +728,7 @@ impl<N: Network> TcpSession<N> {
             let backend_event = pipe.backend_readiness.event;
             pipe.restore_readiness_events(frontend_event, backend_event);
 
-            pipe.set_cluster_id(self.cluster_id.clone());
-            pipe.set_cluster_metrics_incarnation(self.cluster_metrics_incarnation);
-            pipe.set_backend_address(self.backend_address);
+            self.name_backend_of(&mut pipe);
             // Only `Some` when this `SendProxyProtocol` was itself reached
             // via `upgrade_sni_preread`'s `SendHeader` branch (sozu-proxy/sozu#1279)
             // -- a legacy, non-SNI-routed `SendHeader` cluster never
@@ -749,9 +758,7 @@ impl<N: Network> TcpSession<N> {
         if self.backend_buffer.is_some() {
             let mut pipe =
                 rpp.into_pipe(self.backend_buffer.take().unwrap(), self.listener.clone());
-            pipe.set_cluster_id(self.cluster_id.clone());
-            pipe.set_cluster_metrics_incarnation(self.cluster_metrics_incarnation);
-            pipe.set_backend_address(self.backend_address);
+            self.name_backend_of(&mut pipe);
             gauge_add!(names::protocol::PROXY_RELAY, -1);
             gauge_add!(names::protocol::TCP, 1);
             return Some(TcpStateMachine::Pipe(pipe));
@@ -777,9 +784,7 @@ impl<N: Network> TcpSession<N> {
                 self.listener.clone(),
             );
 
-            pipe.set_cluster_id(self.cluster_id.clone());
-            pipe.set_cluster_metrics_incarnation(self.cluster_metrics_incarnation);
-            pipe.set_backend_address(self.backend_address);
+            self.name_backend_of(&mut pipe);
             gauge_add!(names::protocol::PROXY_EXPECT, -1);
             gauge_add!(names::protocol::TCP, 1);
             return Some(TcpStateMachine::Pipe(pipe));
@@ -4267,12 +4272,15 @@ mod tests {
 /// crate's listener struct).
 #[cfg(test)]
 mod sni_routing_tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
     use sozu_command::{config::ListenerBuilder, proto::command::SocketAddress};
 
     use super::*;
     use crate::{
         DrainedSession, SoftStopDrain,
         backends::max_connections_tests::cluster_count,
+        protocol::proxy_protocol::header::{Command, HeaderV2},
         retry::RetryPolicy,
         testing::{ServerParts, prebuild_server, provide_port},
         transport::{MemoryNetwork, MemoryTransport},
@@ -6958,9 +6966,36 @@ mod sni_routing_tests {
     }
 
     impl MemorySession {
+        /// The client, and the address that it calls.
+        const ENDS: [SocketAddr; 2] = [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 40_000),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 254)), 5432),
+        ];
+
         /// Its client already sent `request`, and it calls its backends in turn, from
         /// the first one.
         fn new(request: &[u8], backends_count: u8) -> Self {
+            Self::behind(None, Self::client(request), backends_count)
+        }
+
+        /// A client that already sent `request`.
+        fn client(request: &[u8]) -> MemoryTransport {
+            let [client, called] = Self::ENDS;
+            MemoryTransport {
+                arrived: request.to_vec(),
+                room: 64,
+                peer: Some(client),
+                local: Some(called),
+                ..Default::default()
+            }
+        }
+
+        /// [`Self::new`], for a cluster with a PROXY protocol.
+        fn behind(
+            proxy_protocol: Option<ProxyProtocolConfig>,
+            client: MemoryTransport,
+            backends_count: u8,
+        ) -> Self {
             let ServerParts {
                 sessions,
                 pool,
@@ -6991,14 +7026,10 @@ mod sni_routing_tests {
                 checkout(),
                 front_token,
                 Rc::new(RefCell::new(test_listener())),
-                None,
+                proxy_protocol,
                 Rc::new(RefCell::new(proxy)),
-                MemoryTransport {
-                    arrived: request.to_vec(),
-                    room: 64,
-                    ..Default::default()
-                },
-                SocketAddr::from(([198, 51, 100, 1], 40000)),
+                client,
+                Self::ENDS[0],
                 Duration::ZERO,
             )));
             sessions.borrow_mut().slab.insert(session.clone());
@@ -7070,6 +7101,49 @@ mod sni_routing_tests {
             !memory.sessions.borrow().slab.contains(back_token.0),
             "a closed session gives the backend's token back"
         );
+    }
+
+    /// The access log names the client and the backend of a session, whatever its cluster
+    /// does with the PROXY protocol. A client that is named by a header is not the peer.
+    ///
+    /// To SEE THIS RED: leave `set_backend_id` out of `TcpSession::name_backend_of`. A
+    /// session that sends or relays a header then has `-` for its backend.
+    #[test]
+    fn the_access_log_names_the_backend_whatever_the_proxy_protocol() {
+        use ProxyProtocolConfig::{ExpectHeader, RelayHeader, SendHeader};
+
+        let [peer, called] = MemorySession::ENDS;
+        let named = SocketAddr::from(([203, 0, 113, 7], 51_234));
+        let header = HeaderV2::new(Command::Proxy, named, called).into_bytes();
+        for (proxy_protocol, header, client) in [
+            (None, &[][..], peer),
+            (Some(SendHeader), &[][..], peer),
+            (Some(ExpectHeader), &header, named),
+            (Some(RelayHeader), &header, named),
+        ] {
+            let request = [header, b"ping"].concat();
+            let output = crate::capture_test_logs(move || {
+                let client = MemoryTransport {
+                    ended: true,
+                    ..MemorySession::client(&request)
+                };
+                let memory = MemorySession::behind(proxy_protocol, client, 1);
+                let everything = Ready::READABLE | Ready::WRITABLE | Ready::HUP;
+                assert!(memory.event(memory.front_token, everything));
+                let backend = memory.back_token();
+                assert!(
+                    !memory.event(backend, Ready::WRITABLE),
+                    "the backend has the request, and the client left"
+                );
+            });
+
+            let lines: Vec<&str> = output.lines().filter(|l| l.contains("ACCESS")).collect();
+            let expected = format!(" memory memory-1] {client} 192.0.2.1:5432 ");
+            assert!(
+                matches!(lines[..], [line] if line.contains(&expected)),
+                "{proxy_protocol:?}: {expected:?} in {lines:?}"
+            );
+        }
     }
 
     /// `drain_timeout_seconds` set on a running listener holds for the sessions that it has

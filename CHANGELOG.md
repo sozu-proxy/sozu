@@ -487,6 +487,12 @@
 
 - A worker that is frozen while `sozu upgrade --worker` waits for its listening sockets, for longer than two `worker_timeout`, serves again once it wakes up. It gave these sockets away when it came to the order, after the main process had given the upgrade up: it then stayed `RUNNING` and accepted no connection any more, until someone asked for its upgrade again. The main process now has it listen again as soon as it answers, and the failure of the upgrade says what to expect.
 
+<!-- changelog-slot:backend-of-a-proxied-session -->
+
+### Fixed
+
+- The access log of a TCP session names its backend when the cluster has `send_proxy = true`. The id of the backend was `-` in these lines, beside its address, and `access_logs.count` did not count them for the backend.
+
 <!-- changelog-slot:late-listener-copies -->
 
 ### Fixed
