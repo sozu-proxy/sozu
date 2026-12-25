@@ -23,7 +23,7 @@ use sozu_command_lib::{
 
 use crate::{
     LEASED_BY_SOME, LISTENS_AGAIN, LOADED, MAIN_STOPPED, MAIN_UPGRADED, NEVER_ANSWERED,
-    NONE_STARTS, STOP_GIVEN_UP, UNDONE_LATE, UPGRADED,
+    NONE_STARTS, STOP_GIVEN_UP, TWO_AT_ONCE, UNDONE_LATE, UPGRADED,
     files::{self, CONFIGURATION, SAVED_STATE, read_records},
     history::{History, Kind, STOP_TASK, Tally},
     machine::{
@@ -145,6 +145,9 @@ pub struct World {
     dying: BTreeSet<WorkerId>,
     /// The workers whose end the main process had read when the last turn ended.
     cut_off: BTreeSet<WorkerId>,
+    /// The workers that the main process finds dead as it reads the orders of this turn,
+    /// and that it had to take for alive until then.
+    unproven: BTreeSet<WorkerId>,
     /// Until when the main process launches no worker by itself.
     pause: Option<Duration>,
     /// How many pauses in a row are due to workers that could not start.
@@ -208,6 +211,7 @@ impl World {
             stop: None,
             dying: BTreeSet::new(),
             cut_off: BTreeSet::new(),
+            unproven: BTreeSet::new(),
             pause: None,
             false_starts: 0,
             were_there: BTreeSet::new(),
@@ -426,6 +430,10 @@ impl World {
         let woke_at = self.machine.woke_at.get();
         let mut now = woke_at.expect("the main process waited");
         self.dying = self.killed_before(&reported, now);
+        self.unproven = self.machine.found_dead.take();
+        let unproven = &self.doubts.unproven_exits;
+        self.unproven.retain(|worker| unproven.contains(worker));
+        let requests = self.unread_requests();
         for token in reported {
             if let Some(session) = self.hub.workers.get(&token) {
                 self.dying.remove(&session.id);
@@ -448,6 +456,8 @@ impl World {
             });
             self.main_reads_client(client, successor == Some(token), &mut now);
         }
+        self.unproven.clear();
+        sometimes!(requests > self.unread_requests() + 1, TWO_AT_ONCE);
         unread
     }
 
@@ -518,6 +528,10 @@ impl World {
             }
             RequestType::UpgradeWorker(_) if self.stop.is_some() => return Waiting::TurnedAway,
             RequestType::UpgradeWorker(worker) => {
+                if self.doubts.upgrades_to_retry.contains(worker) {
+                    // It looks for the replacement that it had to kill.
+                    self.unproven.clear();
+                }
                 return Waiting::Upgrade(self.upgrade_of(*worker, now));
             }
             _ if self.has_unproven_exit() => return Waiting::TurnedAway,
@@ -658,10 +672,13 @@ impl World {
             // It listens to a channel until it has seen its end, or knows that the
             // process has ended.
             let is_gone = has_left && !unsettled.unproven_exits.contains(&session.id);
-            if !session.channel.interest.is_empty() && (!is_gone || unread.contains(&number)) {
+            let is_unread = unread.contains(&number);
+            let worker = workers.get_mut(&number).expect("a worker");
+            // It reads the last answers first, and sees the end in its next turn.
+            let has_spoken = !is_unread && std::mem::take(&mut worker.has_spoken);
+            if !session.channel.interest.is_empty() && (!is_gone || is_unread || has_spoken) {
                 open.insert(number);
             }
-            let worker = workers.get_mut(&number).expect("a worker");
             for order in &self.history.orders[first..] {
                 // A stop is also for the replacement of a worker that it finds dying.
                 let task = order.task.expect("the task of an order");
@@ -809,6 +826,9 @@ impl World {
     /// that its process has ended. It collects its own children, and watches those of
     /// the main process that it replaced.
     fn has_unproven_exit(&self) -> bool {
+        if !self.unproven.is_empty() {
+            return true;
+        }
         let generation = self.machine.generation.get();
         let workers = self.machine.workers.borrow();
         self.hub.workers.values().any(|session| {

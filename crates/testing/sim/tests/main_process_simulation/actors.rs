@@ -2,7 +2,7 @@
 
 use std::{rc::Rc, time::Duration};
 
-use moonpool_walk::Rng;
+use moonpool_walk::{Rng, sometimes};
 use sozu::command::server::WorkerId;
 use sozu_command_lib::{
     channel::Channel,
@@ -14,7 +14,7 @@ use sozu_command_lib::{
 };
 
 use crate::{
-    CLIENTS, PATIENCE,
+    CLIENTS, LEFT_UNREAD, PATIENCE,
     files::{self, OTHER_STATE, RELOAD, SAVED_STATE, draw_change},
     history::{Answer, Reception},
     machine::{Event, Fault, shuffle},
@@ -76,9 +76,14 @@ impl World {
     /// Whether nothing is on its way to the main process. A worker leaves only then:
     /// which of the two the main process sees first decides who gets its orders.
     fn has_read_requests(&self) -> bool {
-        let mut clients = self.clients.values();
-        self.machine.signals.get() == 0
-            && !clients.any(|client| matches!(client.waiting, Some(Waiting::Unread(_))))
+        self.machine.signals.get() == 0 && self.unread_requests() == 0
+    }
+
+    /// How many requests are on their way to the main process.
+    pub fn unread_requests(&self) -> usize {
+        let waiting = self.clients.values().map(|client| &client.waiting);
+        let unread = waiting.filter(|waiting| matches!(waiting, Some(Waiting::Unread(_))));
+        unread.count()
     }
 
     /// Whether the main process knows of each worker that left.
@@ -507,12 +512,16 @@ impl World {
         let clients = self.clients.iter();
         let ids: Vec<usize> = clients
             .filter(|(id, _)| self.newcomer != Some(**id))
-            .filter(|(_, client)| !matches!(client.waiting, Some(Waiting::Unread(_))))
             .map(|(id, _)| *id)
             .collect();
         let id = self.machine.rng.borrow_mut().pick(&ids).copied();
         if let Some(id) = id {
             let client = self.clients.remove(&id).expect("a client");
+            // The main process does not look at the order of a client that has left.
+            sometimes!(
+                matches!(client.waiting, Some(Waiting::Unread(_))),
+                LEFT_UNREAD
+            );
             self.abandoned.extend(client.upgrades());
             self.machine.note(Event::Left { client: id });
             self.is_stirred = true;

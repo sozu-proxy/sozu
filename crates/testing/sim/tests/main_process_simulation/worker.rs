@@ -110,6 +110,8 @@ pub struct Worker {
     pub draining: Option<Draining>,
     /// The order to leave its place to another worker.
     pub farewell: Option<String>,
+    /// It wrote something that the main process has not read.
+    pub has_spoken: bool,
     /// It runs, and does nothing more.
     pub is_frozen: bool,
     /// It did all that it was asked, in time.
@@ -151,6 +153,7 @@ impl Worker {
             unfinished: None,
             draining: None,
             farewell: None,
+            has_spoken: false,
             is_frozen: false,
             is_sound: true,
             is_ready: false,
@@ -250,6 +253,7 @@ impl Worker {
     fn say(&mut self, response: WorkerResponse) {
         if let Some(channel) = &mut self.channel {
             write(channel, &response);
+            self.has_spoken = true;
         }
     }
 
