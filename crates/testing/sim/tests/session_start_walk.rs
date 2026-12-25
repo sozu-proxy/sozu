@@ -644,9 +644,11 @@ impl Client {
         })
     }
 
-    /// It does something wrong, unless it did before.
+    /// It does something wrong, unless it did before, and breaks TLS no more.
     fn fail(&mut self, fault: Fault, shown: RangeInclusive<usize>) {
         self.fault.get_or_insert((fault, shown));
+        let breaks = |word: &Word| matches!(word, Word::Damaged | Word::Alarm);
+        self.words.retain(|word| !breaks(word));
     }
 
     /// How many bytes it sent, or has ready to send.
@@ -730,11 +732,9 @@ impl Client {
                 }
             }
             Word::Alarm => {
-                if self.fault.is_none() {
-                    let tls = self.tls.as_mut().expect("it has one");
-                    self.refusal = Some(tls.sound_the_alarm());
-                    self.fail(Fault::Alarm, self.end()..=self.end());
-                }
+                let tls = self.tls.as_mut().expect("it has one");
+                self.refusal = Some(tls.sound_the_alarm());
+                self.fail(Fault::Alarm, self.end()..=self.end());
             }
         }
     }
@@ -868,7 +868,14 @@ impl Client {
             Some(tls) => {
                 let before = tls.outgoing().len();
                 match tls.hear(&wire) {
-                    Ok(bytes) => self.heard.extend(bytes),
+                    Ok(bytes) => {
+                        self.heard.extend(bytes);
+                        // It opens nothing behind the `close_notify` of the proxy, and has
+                        // nothing to complain about.
+                        if tls.is_told_the_end() {
+                            self.words.retain(|word| !matches!(word, Word::Alarm));
+                        }
+                    }
                     Err(error) => {
                         if !matches!(error, Error::AlertReceived(_)) {
                             assert!(!self.trusts, "client {} hears {error}", self.who);
@@ -1786,6 +1793,8 @@ impl Worker {
         let needed = if client.http2 { 1 } else { 2 };
         let is_crowded =
             enters_http && before.free < needed && !is_told_to && of_handshake.is_none();
+        // An alert is written once. It is cut only when the room that there was is full.
+        let is_filled = view.written - before.written >= before.room;
         let has_a_page = before.waits && matches!(session.excuse, Some((LATE, Some(_))));
         let went_on = view.read > before.read && client.hinted(view.read).is_some();
         sometimes!(has_a_page && went_on, BEHIND);
@@ -1848,16 +1857,13 @@ impl Worker {
             let is_answering = session.called.is_some();
             sometimes!(is_answering && fault == Fault::Damage, DAMAGED);
             sometimes!(is_answering && fault == Fault::Alarm, ALARMED);
-            // The alert is written once, behind what the client has no room for.
-            let told = fault.told(client.http2);
-            (BROKEN, (!view.waits_for_room).then_some(told))
+            (BROKEN, (!is_filled).then(|| fault.told(client.http2)))
         } else if let Some(fault) = fault.filter(|_| !is_unsure) {
             expected.extend(fault.counters(session.secure));
             let told = fault.told(client.http2);
             sometimes!(true, WRONG);
-            // An alert is written once, and waits for no room.
-            let has_room = before.room >= 400 || !matches!(told, Told::Alert(_));
-            (WRONG, has_room.then_some(told))
+            let is_cut = is_filled && matches!(told, Told::Alert(_));
+            (WRONG, (!is_cut).then_some(told))
         } else if client.reset {
             ("the client reset the connection", None)
         } else if client.ended && (!is_whole || is_unsure) {
@@ -1913,9 +1919,12 @@ impl Worker {
                 client.received,
                 view.written
             );
+            // It opens nothing more behind its own alert.
+            let is_deaf = matches!(client.fault, Some((Fault::Alarm, _)));
             if let Some(told) = told
                 && !is_cut
                 && !client.reset
+                && !is_deaf
             {
                 assert!(
                     client.is_told(told),
