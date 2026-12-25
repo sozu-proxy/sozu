@@ -514,6 +514,7 @@ Each harness is one file of `crates/testing/sim/tests/`, and one campaign:
 | `tcp_session_walk` | `TCP_SESSION` | whole TCP sessions and the proxy that holds them, `TcpProxy`: the ClientHello preread, the PROXY protocol, the backends they call and `Pipe` | 1000 × 400 |
 | `admission_walk` | `ADMISSION` | which connections a worker serves, keeps waiting or refuses, and which sessions it closes for them, `Admission` and `SessionManager` | 256 × 600 |
 | `websocket_pipe_walk` | `WEBSOCKET_PIPE` | WebSocket sessions, in the clear and behind TLS: `Mux`, which lets an upgrade pass, `Pipe`, which takes its connections over, and `FrontRustls` | 1000 × 400 |
+| `session_start_walk` | `SESSION_START` | the beginning of HTTP and HTTPS sessions, from the accept to the first answer, and the proxies that hold them, `HttpProxy` and `HttpsProxy`: the PROXY header, the handshake of TLS, the bytes that tell HTTP/2 from HTTP/1.1, and `request_timeout` | 1000 × 300 |
 | `main_process_simulation` | `MAIN_PROCESS` | the whole main process, `CommandHub`, between its clients and simulated workers: orders, saved states, upgrades, stops and restarts | 256 × 400 |
 
 What they share is the library of the crate, `crates/testing/sim/src/`: the
@@ -598,8 +599,14 @@ something that only a peer can do?
 (`crates/testing/sim/src/tls.rs`) is the client of such a connection. It counts the
 bytes of each record, since the proxy can read none before the whole record is there.
 
-Both also tell the worker to stop (`EventLoop::stop`) in the middle of a header, a
-connect, an upgrade or a tunnel.
+`session_start_walk.rs` has what comes before the first request of an HTTP or HTTPS
+session. Each client knows where its PROXY header, its handshake and its request end,
+and from which byte on it is wrong. So the harness can ask after every call whether the
+session is in the stage that the bytes call for, and whether a client that was wrong or
+late was told so.
+
+All three also tell the worker to stop (`EventLoop::stop`) in the middle of a header, a
+handshake, a connect, an upgrade or a tunnel.
 
 ### Worked example: the UDP simulation
 

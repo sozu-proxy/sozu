@@ -88,7 +88,7 @@ use sozu_sim::{
     Campaign, Speech,
     event_loop::{self, Cause, EventLoop},
     net::{ConnectionId, ConnectionView, Ending, SimNetwork, SimStream},
-    tls::{Brings, Handshake, TlsClient},
+    tls::{Brings, Handshake, Secured, TlsClient},
 };
 
 /// `SOZU_WEBSOCKET_PIPE_SIM_SEED`, `SOZU_WEBSOCKET_PIPE_SIM_SEEDS` and
@@ -304,6 +304,9 @@ impl Peer {
                 Brings::Keys => {}
                 Brings::End => self.ended = true,
                 Brings::Damage => self.damaged = true,
+                Brings::Nothing | Brings::Hello | Brings::Finished | Brings::Alert => {
+                    unreachable!("the handshake is over")
+                }
             }
         }
         taken
@@ -537,25 +540,24 @@ struct Link {
     seen: Rc<Cell<Seen>>,
 }
 
+#[derive(Debug)]
 enum Wire {
     Plain(SimStream),
-    /// [`FrontRustls`] is a [`Transport`] only over a socket of the kernel, which its
-    /// logs name.
-    Tls(Box<FrontRustls<SimStream>>),
+    Tls(Box<Secured>),
 }
 
 impl Link {
-    fn stream(&self) -> &SimStream {
+    fn wire(&self) -> &dyn Transport {
         match &self.wire {
             Wire::Plain(stream) => stream,
-            Wire::Tls(tls) => &tls.stream,
+            Wire::Tls(tls) => &**tls,
         }
     }
 
-    fn stream_mut(&mut self) -> &mut SimStream {
+    fn wire_mut(&mut self) -> &mut dyn Transport {
         match &mut self.wire {
             Wire::Plain(stream) => stream,
-            Wire::Tls(tls) => &mut tls.stream,
+            Wire::Tls(tls) => &mut **tls,
         }
     }
 
@@ -575,118 +577,87 @@ impl Link {
 
     /// Whether TLS was told that nothing comes behind.
     fn is_ended(&self) -> bool {
-        matches!(&self.wire, Wire::Tls(tls) if tls.peer_disconnected)
+        matches!(&self.wire, Wire::Tls(tls) if tls.as_ref().as_ref().peer_disconnected)
     }
 }
 
 impl fmt::Debug for Link {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}, {:?}", self.stream(), self.seen.get())
+        write!(f, "{:?}, {:?}", self.wire, self.seen.get())
     }
 }
 
 impl Transport for Link {
     fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult) {
-        let (size, result) = match &mut self.wire {
-            Wire::Plain(stream) => stream.socket_read(buf),
-            Wire::Tls(tls) => {
-                let (size, result, _) = tls.read_plaintext(buf);
-                (size, result)
-            }
-        };
+        let (size, result) = self.wire_mut().socket_read(buf);
         self.see(|seen| seen.read += size);
         (size, result)
     }
 
     fn socket_write(&mut self, buf: &[u8]) -> (usize, SocketResult) {
-        let (size, result) = match &mut self.wire {
-            Wire::Plain(stream) => stream.socket_write(buf),
-            Wire::Tls(tls) => {
-                let (size, result, _) = tls.write_plaintext(buf);
-                (size, result)
-            }
-        };
+        let (size, result) = self.wire_mut().socket_write(buf);
         self.see_write(size, result);
         (size, result)
     }
 
     fn socket_write_vectored(&mut self, bufs: &[IoSlice]) -> (usize, SocketResult) {
-        let (size, result) = match &mut self.wire {
-            Wire::Plain(stream) => stream.socket_write_vectored(bufs),
-            Wire::Tls(tls) => {
-                let (size, result, _) = tls.write_plaintext_vectored(bufs);
-                (size, result)
-            }
-        };
+        let (size, result) = self.wire_mut().socket_write_vectored(bufs);
         self.see_write(size, result);
         (size, result)
     }
 
     fn socket_wants_write(&self) -> bool {
-        match &self.wire {
-            Wire::Plain(_) => false,
-            Wire::Tls(tls) => tls.holds_records(),
-        }
+        self.wire().socket_wants_write()
     }
 
     fn bytes_sent(&self) -> Option<usize> {
-        match &self.wire {
-            Wire::Plain(stream) => stream.bytes_sent(),
-            Wire::Tls(tls) => Some(tls.bytes_sent),
-        }
+        self.wire().bytes_sent()
     }
 
     fn discard_pending(&mut self) {
-        if let Wire::Tls(tls) = &mut self.wire {
-            tls.peer_reset = true;
-        }
+        self.wire_mut().discard_pending();
         self.see(|seen| seen.gave_up = true);
     }
 
     fn socket_close(&mut self) {
-        if let Wire::Tls(tls) = &mut self.wire {
-            tls.session.send_close_notify();
-        }
+        self.wire_mut().socket_close();
         self.see(|seen| seen.no_room = false);
     }
 
     fn protocol(&self) -> TransportProtocol {
-        match &self.wire {
-            Wire::Plain(_) => TransportProtocol::Tcp,
-            Wire::Tls(_) => TransportProtocol::Tls1_3,
-        }
+        self.wire().protocol()
     }
 
     fn peer_addr(&self) -> Option<SocketAddr> {
-        self.stream().peer_addr()
+        self.wire().peer_addr()
     }
 
     fn local_addr(&self) -> Option<SocketAddr> {
-        self.stream().local_addr()
+        self.wire().local_addr()
     }
 
     fn raw_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream_mut().raw_read(buf)
+        self.wire_mut().raw_read(buf)
     }
 
     fn raw_write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.stream_mut().raw_write(buf)
+        self.wire_mut().raw_write(buf)
     }
 
     fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream().peek(buf)
+        self.wire().peek(buf)
     }
 
     fn shutdown(&self, how: Shutdown) -> io::Result<()> {
-        self.stream().shutdown(how)
+        self.wire().shutdown(how)
     }
 
     fn connect_outcome(&self) -> io::Result<bool> {
-        self.stream().connect_outcome()
+        self.wire().connect_outcome()
     }
 
     fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
-        self.stream().set_nodelay(nodelay)
+        self.wire().set_nodelay(nodelay)
     }
 }
 
@@ -895,7 +866,7 @@ impl ProxySession for Session {
         }
         self.missed_the_end &= !events.is_readable() && !events.is_hup();
         if let Wire::Tls(tls) = &mut front.wire {
-            tls.readiness_delivered(events);
+            tls.as_mut().as_mut().readiness_delivered(events);
         }
     }
 
@@ -1173,7 +1144,7 @@ impl Worker {
                     recv_memory: Default::default(),
                     bytes_sent: 0,
                 };
-                (Wire::Tls(Box::new(front)), Some(client))
+                (Wire::Tls(Box::new(front.into())), Some(client))
             }
         };
         let seen = Rc::default();

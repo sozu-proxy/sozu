@@ -7,14 +7,20 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     rc::Rc,
     time::{Duration, Instant, SystemTime},
 };
 
 use moonpool_walk::{Rng, sometimes};
 use slab::Slab;
-use sozu_command_lib::ready::Ready;
+use sozu_command_lib::{
+    proto::command::{
+        FilteredMetrics, QueryMetricsOptions, filtered_metrics::Inner,
+        response_content::ContentType,
+    },
+    ready::Ready,
+};
 use sozu_lib::{
     Protocol, Token,
     clock::{self, GivenClock},
@@ -43,6 +49,30 @@ pub enum Cause {
     /// The worker was told to stop once its sessions are done, and had been running for
     /// that long.
     Stop(Duration),
+}
+
+/// The counters and the gauges of the proxy that have one of these names, once they are
+/// set.
+///
+/// A harness that reads all of them after every call spends most of its time on the
+/// histograms.
+pub fn metrics(names: &[&str]) -> BTreeMap<String, i64> {
+    let options = QueryMetricsOptions {
+        metric_names: names.iter().map(ToString::to_string).collect(),
+        no_clusters: true,
+        ..Default::default()
+    };
+    let content = METRICS.with_borrow_mut(|metrics| metrics.query(&options));
+    let content = content.expect("a local metric").content_type;
+    let Some(ContentType::WorkerMetrics(worker)) = content else {
+        panic!("a worker answers with its metrics");
+    };
+    let value = |(name, metric): (String, FilteredMetrics)| match metric.inner {
+        Some(Inner::Count(count)) => (name, count),
+        Some(Inner::Gauge(value)) => (name, value as i64),
+        other => panic!("{name} is {other:?}"),
+    };
+    worker.proxy.into_iter().map(value).collect()
 }
 
 /// The worker of this thread: its sessions, its clock and its timers.

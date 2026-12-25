@@ -123,6 +123,8 @@ pub struct ConnectionView {
     /// tell it when there is again. Without it, a proxy that sleeps on bytes it
     /// has to write sleeps for ever.
     pub waits_for_room: bool,
+    /// Whether the proxy ended its stream, behind the bytes that it wrote.
+    pub send_ended: bool,
     /// What went wrong, as long as no call told the proxy.
     pub error: Option<ErrorKind>,
     pub ending: Option<Ending>,
@@ -351,7 +353,12 @@ impl SimNetwork {
         kernel.sockets.push(socket);
         kernel.check_invariants();
         let network = self.clone();
-        (id, SimStream { network, id })
+        let stream = SimStream {
+            network,
+            id,
+            reset: false,
+        };
+        (id, stream)
     }
 
     /// A call of the proxy: the rest of the network moves first.
@@ -414,6 +421,9 @@ impl Network for SimNetwork {
 pub struct SimStream {
     network: SimNetwork,
     id: ConnectionId,
+    /// See [`Transport::was_reset`]. The kernel says it once, to the first call
+    /// that follows.
+    reset: bool,
 }
 
 impl SimStream {
@@ -425,6 +435,17 @@ impl SimStream {
     /// The socket, when the proxy makes a call on it.
     fn call(&self) -> RefMut<'_, Socket> {
         RefMut::map(self.network.call(), |kernel| &mut kernel.sockets[self.id.0])
+    }
+
+    /// What a call on the socket gave, once a reset is remembered.
+    fn heard(&mut self, outcome: io::Result<usize>) -> io::Result<usize> {
+        if let Err(error) = &outcome {
+            self.reset |= matches!(
+                error.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+            );
+        }
+        outcome
     }
 }
 
@@ -450,17 +471,19 @@ impl Drop for SimStream {
 
 impl Read for SimStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.call().read(buf, true)
+        let outcome = self.call().read(buf, true);
+        self.heard(outcome)
     }
 }
 
 impl Write for SimStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.call().write(&[IoSlice::new(buf)])
+        self.write_vectored(&[IoSlice::new(buf)])
     }
 
     fn write_vectored(&mut self, bufs: &[IoSlice]) -> io::Result<usize> {
-        self.call().write(bufs)
+        let outcome = self.call().write(bufs);
+        self.heard(outcome)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -505,6 +528,10 @@ impl Transport for SimStream {
     // The proxy counts these itself: `meanwhile` does not run for them.
     fn bytes_sent(&self) -> Option<usize> {
         Some(self.network.kernel.borrow().sockets[self.id.0].written)
+    }
+
+    fn was_reset(&self) -> bool {
+        self.reset
     }
 
     fn protocol(&self) -> TransportProtocol {
@@ -920,6 +947,7 @@ impl Socket {
             unread: self.arrived.len(),
             unsent: self.sending.len(),
             waits_for_room: self.no_room,
+            send_ended: self.send_ended,
             error: self.error,
             ending: self.ending,
         }
@@ -1053,6 +1081,32 @@ mod tests {
         drop(stream);
         let view = network.connection(peer);
         assert_eq!((view.read, view.written), (3, 8), "they outlive the socket");
+    }
+
+    /// As `a_session_stream_tells_a_reset_from_an_end_of_stream` asks of a real
+    /// socket (`crates/lib/src/socket.rs`).
+    #[test]
+    fn a_stream_tells_a_reset_from_an_end_of_stream() {
+        type Call = fn(&mut SimStream) -> (usize, SocketResult);
+        let read: Call = |stream| stream.socket_read(&mut [0; 8]);
+        let write: Call = |stream| stream.socket_write(b"late");
+        let vectored: Call = |stream| stream.socket_write_vectored(&[IoSlice::new(b"late")]);
+        let network = SimNetwork::new(64, 64);
+
+        for (name, call) in [("read", read), ("write", write), ("vectored", vectored)] {
+            let (peer, mut stream) = network.accept(address(1), address(2));
+            network.reset(peer);
+            assert!(!stream.was_reset(), "{name}: nothing was asked yet");
+            assert_eq!(call(&mut stream), (0, SocketResult::Closed), "{name}");
+            assert!(stream.was_reset(), "{name}: the peer reset the connection");
+            assert_eq!(read(&mut stream), (0, SocketResult::Closed), "{name}");
+            assert!(stream.was_reset(), "{name}: the next EOF changes nothing");
+        }
+
+        let (peer, mut stream) = network.accept(address(1), address(2));
+        network.end(peer);
+        assert_eq!(read(&mut stream), (0, SocketResult::Closed));
+        assert!(!stream.was_reset(), "the peer ended its stream");
     }
 
     #[test]
