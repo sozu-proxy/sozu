@@ -60,7 +60,7 @@ use moonpool_walk::{Cx, Model, Phase as Stage, Rng, Walk, sometimes};
 use sozu_command_lib::{
     proto::command::{
         Cluster, LoadBalancingAlgorithms, ProxyProtocolConfig, RequestTcpFrontend,
-        TcpListenerConfig, filtered_metrics::Inner,
+        TcpListenerConfig,
     },
     ready::Ready,
 };
@@ -68,7 +68,7 @@ use sozu_lib::{
     Protocol, Token,
     backends::{Backend, BackendMap},
     clock,
-    metrics::{METRICS, names},
+    metrics::names::{self, tcp::sni_preread},
     pool::Pool,
     server::ListenToken,
     tcp::TcpProxy,
@@ -78,6 +78,7 @@ use sozu_sim::{
     Campaign, Speech,
     event_loop::{self, Cause, EventLoop},
     net::{ConnectionId, ConnectionView, Ending, Phase, SimNetwork},
+    opening::{LOCAL, PROXY, client_hello, proxy_header, sized},
 };
 
 /// `SOZU_TCP_SESSION_SIM_SEED`, `SOZU_TCP_SESSION_SIM_SEEDS` and
@@ -94,6 +95,22 @@ const SESSIONS: usize = 6;
 
 /// The resolution of the timers of a worker.
 const TICK: Duration = Duration::from_millis(100);
+
+/// What the proxy counts of a ClientHello, once.
+const VERDICTS: [&str; 12] = [
+    sni_preread::ROUTED,
+    sni_preread::REJECTED_NOT_TLS,
+    sni_preread::REJECTED_MALFORMED_RECORD,
+    sni_preread::REJECTED_MALFORMED_HANDSHAKE,
+    sni_preread::REJECTED_FRAGMENTED,
+    sni_preread::REJECTED_TOO_LARGE,
+    sni_preread::REJECTED_NO_SNI,
+    sni_preread::REJECTED_ECH_OUTER_ABSENT,
+    sni_preread::REJECTED_SNI_UNMATCHED,
+    sni_preread::REJECTED_ALPN_UNMATCHED,
+    sni_preread::REJECTED_PROXY_HEADER_INVALID,
+    sni_preread::REJECTED_FRONT_CLOSED,
+];
 
 /// How a cluster wants the PROXY protocol towards its backends.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -363,58 +380,6 @@ fn receive(who: usize, peer: &mut Peer, most: usize, network: &SimNetwork) -> us
     peer.hears.check(who, peer.received, &bytes);
     peer.received += bytes.len();
     bytes.len()
-}
-
-/// A length on `width` bytes, then what it counts.
-fn sized(width: usize, body: Vec<u8>) -> Vec<u8> {
-    let length = body.len().to_be_bytes();
-    [&length[length.len() - width..], &body].concat()
-}
-
-const LOCAL: u8 = 0;
-const PROXY: u8 = 1;
-
-/// A header of the PROXY protocol, version 2 (section 2.2 of its specification).
-fn proxy_header(
-    command: u8,
-    source: SocketAddr,
-    destination: SocketAddr,
-    additions: &[u8],
-) -> Vec<u8> {
-    let (family, addresses) = match (source.ip(), destination.ip()) {
-        (IpAddr::V4(source), IpAddr::V4(destination)) => {
-            (0x11, [source.octets(), destination.octets()].concat())
-        }
-        (IpAddr::V6(source), IpAddr::V6(destination)) => {
-            (0x21, [source.octets(), destination.octets()].concat())
-        }
-        _ => unreachable!("a client and its listener have addresses of one family"),
-    };
-    let ports = [
-        source.port().to_be_bytes(),
-        destination.port().to_be_bytes(),
-    ]
-    .concat();
-    let body = [&addresses, &ports, additions].concat();
-    let start = [&b"\r\n\r\n\0\r\nQUIT\n"[..], &[0x20 | command, family]].concat();
-    [start, sized(2, body)].concat()
-}
-
-/// A TLS ClientHello that asks for `host`, in one record (RFC 8446, sections 4.1.2
-/// and 5.1).
-fn client_hello(host: &str) -> Vec<u8> {
-    let name = [vec![0], sized(2, host.into())].concat();
-    let server_name = [vec![0, 0], sized(2, sized(2, name))].concat();
-    let body = [
-        vec![3, 3],
-        vec![7; 32],
-        vec![0],
-        sized(2, vec![0x13, 0x01]),
-        sized(1, vec![0]),
-        sized(2, server_name),
-    ];
-    let handshake = [vec![1], sized(3, body.concat())].concat();
-    [vec![22, 3, 1], sized(2, handshake)].concat()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1115,41 +1080,29 @@ impl Worker {
 
     /// How many ClientHellos the proxy counted, good or bad.
     fn count_verdicts(&self) -> usize {
-        let metrics = METRICS.with_borrow_mut(|metrics| metrics.dump_local_proxy_metrics());
-        let is_verdict = |name: &str| {
-            name == names::tcp::sni_preread::ROUTED || name.contains("sni_preread.rejected")
-        };
-        let verdicts = metrics.iter().filter(|(name, _)| is_verdict(name));
-        verdicts
-            .map(|(name, metric)| match metric.inner {
-                Some(Inner::Count(count)) => count as usize,
-                ref other => panic!("{name} is {other:?}"),
-            })
-            .sum()
+        event_loop::metrics(&VERDICTS).values().sum::<i64>() as usize
     }
 
     fn check_gauges(&self) {
         let up = self.live.values().filter(|session| session.up).count();
-        let metrics = METRICS.with_borrow_mut(|metrics| metrics.dump_local_proxy_metrics());
-        let gauge = |name: &str| match metrics.get(name).and_then(|metric| metric.inner.as_ref()) {
-            None => 0,
-            Some(Inner::Gauge(value)) => *value as usize,
-            Some(other) => panic!("{name} is {other:?}"),
-        };
+        let sum_of = |names: &[&str]| event_loop::metrics(names).values().sum::<i64>() as usize;
         let states = [
             names::protocol::TCP,
             names::protocol::PROXY_SEND,
             names::protocol::PROXY_RELAY,
             names::protocol::PROXY_EXPECT,
-            names::tcp::sni_preread::ACTIVE,
+            sni_preread::ACTIVE,
         ];
-        let open: usize = states.into_iter().map(gauge).sum();
         assert_eq!(
-            open,
+            sum_of(&states),
             self.live.len(),
             "sessions, by the gauges of their states"
         );
-        assert_eq!(gauge(names::backend::CONNECTIONS), up, "connected backends");
+        assert_eq!(
+            sum_of(&[names::backend::CONNECTIONS]),
+            up,
+            "connected backends"
+        );
     }
 }
 

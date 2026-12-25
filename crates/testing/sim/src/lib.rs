@@ -17,7 +17,8 @@
 //! - [`net`] is a network whose sockets and epoll answer like Linux's, for a core
 //!   that holds its connections;
 //! - [`event_loop`] drives whole sessions over that network, as a worker does;
-//! - [`tls`] is the client of a TLS connection, once its handshake is over;
+//! - [`opening`] is what a client sends before its own bytes, and [`tls`] both ends of
+//!   a TLS connection;
 //! - [`Speech`] is what a peer of such a core says, and knows a wrong byte in what
 //!   another one hears.
 //!
@@ -33,6 +34,7 @@ pub mod http1;
 pub mod http2;
 pub mod message;
 pub mod net;
+pub mod opening;
 mod registry;
 mod socket;
 mod speech;

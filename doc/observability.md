@@ -974,15 +974,18 @@ surfaces:
    ### Local-only verbs
 
    Verbs that don't fan out — `SoftStop`/`HardStop` request,
-   `LoggingLevelChanged`, `UpgradeMain` / `UpgradeWorker` init,
+   `LoggingLevelChanged`, `UpgradeWorker` init, `UpgradeMain`,
    `SubscribeEvents`, `SaveState`, and `LoadState` completion — emit a
    single audit line carrying `result` and (when applicable)
-   `error_code` + `reason`. `LoadState` and `SaveState` embed
-   `ok:<n> errors:<n>` counts in `target=file:<path>`; `LoadState` adds
+   `error_code` + `reason`. `SaveState` adds `messages:<n>`, the number of
+   entries that it wrote, to `target=file:<path>`. `LoadState` adds
+   `ok:<n> errors:<n>`, the answers of the workers, and
    `reverted:<n>`, the number of replayed entries no worker acknowledged
    that were rolled back out of the main-process state (sozu#1313), and
    carries `error_code=worker_timeout` when the replay hit its bounded
-   deadline, `worker_failure` when workers rejected entries.
+   deadline, `worker_failure` when workers rejected entries. The new main
+   process writes the line of `UpgradeMain` once it has taken over: an upgrade
+   that fails has none.
 
    ### Protected health checks
 

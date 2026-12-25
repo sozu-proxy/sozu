@@ -31,6 +31,7 @@ use crate::{
         is_inheritable,
     },
     objects::{active_listeners, assert_same, clusters, hashes, label, object, rules, whole},
+    trail::Trail,
     worker::{Exit, read_all},
 };
 
@@ -69,6 +70,8 @@ pub enum Waiting {
     Stop,
     /// It was refused, or there was nothing to do: the answer is known.
     Known(ResponseStatus),
+    /// The main process refused to look at it for now, or did not manage to hand over.
+    TurnedAway,
 }
 
 /// The replacement of a worker that a client asked for.
@@ -77,6 +80,9 @@ pub struct Upgrade {
     worker: WorkerId,
     /// How many processes had been launched by then.
     launches: u32,
+    /// Whether a worker that should have exited may still be there. The main process
+    /// then turns the order away, unless it already holds a replacement for this one.
+    pub may_be_refused: bool,
     /// Whether it can fail although nothing goes wrong from now on.
     may_fail: bool,
     /// [`Machine::troubles`] by then.
@@ -126,6 +132,7 @@ pub struct World {
     pub newcomer: Option<usize>,
     tokens: BTreeMap<Token, usize>,
     pub history: History,
+    trail: Trail,
     /// The tasks of the main process since the last rest.
     pub tasks: BTreeMap<usize, Task>,
     /// The number of the next one.
@@ -184,6 +191,7 @@ impl World {
         files::write_configuration(&machine, CONFIGURATION, rng, false);
         let (hub, config) = start(&machine);
         let mut world = World {
+            trail: Trail::new(&machine),
             machine,
             hub,
             config,
@@ -229,7 +237,7 @@ impl World {
         let first = self.unsettled.tasks.keys().next();
         self.next_task = *first.expect("the workers are awaited");
         self.learn_tasks(0);
-        self.ask_workers(0);
+        self.ask_workers(0, &BTreeSet::new());
         self.collect();
     }
 
@@ -265,6 +273,7 @@ impl World {
         self.clients.clear();
         self.newcomer = None;
         self.tokens.clear();
+        self.trail.restart(self.arrivals);
         self.history = History::default();
         self.tasks.clear();
         self.upkeep.clear();
@@ -282,6 +291,15 @@ impl World {
         self.history.push(kind, requests, now, self.timeout)
     }
 
+    /// The main process ends the orders that are over at the time `now`, or all of them
+    /// if it stops.
+    fn conclude(&mut self, now: Duration, stops: bool) {
+        for order in self.history.conclude(now, stops, &self.machine) {
+            self.has_moved = true;
+            self.trail.ends(order, &self.history.orders[order]);
+        }
+    }
+
     /// One turn of the event loop, and what the rules say of it.
     pub fn turn(&mut self) {
         if self.end_of_patience() == Some(self.machine.clock.get()) {
@@ -294,7 +312,7 @@ impl World {
         let flow = self.hub.turn();
         self.doubts = std::mem::replace(&mut self.unsettled, self.hub.unsettled());
         self.check_pace(began);
-        self.has_moved |= self.history.conclude(began, &self.machine);
+        self.conclude(began, false);
         let successor = (flow == ControlFlow::Break(true)).then(|| self.replace_main());
         for fd in self.machine.handed_over.take() {
             // It is closed when its client has left since.
@@ -308,6 +326,7 @@ impl World {
         if self.hub.run_state == ServerState::Stopping {
             // It no longer reads what its workers and its clients write.
             self.machine.reported.take();
+            self.conclude(began, true);
             self.check_end();
             self.learn_tasks(first);
         } else {
@@ -315,14 +334,15 @@ impl World {
             if gives_up {
                 self.main_gives_up();
             }
-            self.main_reads(successor);
+            let unread = self.main_reads(successor);
             self.learn_tasks(first);
-            self.ask_workers(first);
+            self.ask_workers(first, &unread);
             self.check_stop();
             self.check_routes();
             self.check_count();
         }
         self.collect();
+        self.trail.check();
         self.machine.is_stopping.set(self.stop.is_some());
         if flow == ControlFlow::Break(false) {
             self.restart();
@@ -372,8 +392,8 @@ impl World {
 
     /// The main process reads what the last wait reported: all that its workers and
     /// its clients wrote before. The new one, if a client asked for it, sees what
-    /// comes after this order.
-    fn main_reads(&mut self, successor: Option<Token>) {
+    /// comes after this order. Returns the workers that it has not looked at.
+    fn main_reads(&mut self, successor: Option<Token>) -> BTreeSet<u32> {
         let mut reported = self.machine.reported.take();
         if let Some(client) = successor {
             let last = reported.iter().position(|token| *token == client);
@@ -422,6 +442,7 @@ impl World {
             });
             self.main_reads_client(client, successor == Some(token), &mut now);
         }
+        unread
     }
 
     /// The workers among `reported` that the main process had already killed at the time
@@ -447,9 +468,10 @@ impl World {
                 return;
             }
         };
-        let is_handoff = matches!(request.request_type, Some(RequestType::UpgradeMain(_)));
-        let waiting = self.main_treats(request, is_replaced, *now);
-        if is_handoff {
+        let waiting = self.main_treats(request.to_owned(), is_replaced, *now);
+        let request = request.request_type.expect("a request");
+        self.trail.begins(id, &request, &waiting);
+        if matches!(request, RequestType::UpgradeMain(_)) {
             // It waited for the new main process.
             *now = self.machine.clock.get();
         }
@@ -467,7 +489,7 @@ impl World {
                     self.may_stay(),
                     "nothing kept the main process from its upgrade"
                 );
-                return refusal;
+                return Waiting::TurnedAway;
             }
             RequestType::SoftStop(_) => {
                 self.main_stops(false, now);
@@ -486,10 +508,11 @@ impl World {
                 let sessions = self.hub.workers.values();
                 Kind::Status(sessions.map(|s| (s.id, s.run_state)).collect())
             }
+            RequestType::UpgradeWorker(_) if self.stop.is_some() => return Waiting::TurnedAway,
             RequestType::UpgradeWorker(worker) => {
                 return Waiting::Upgrade(self.upgrade_of(*worker, now));
             }
-            _ if self.has_unproven_exit() => return refusal,
+            _ if self.has_unproven_exit() => return Waiting::TurnedAway,
             RequestType::SetMetricDetail(_) => Kind::Lease,
             RequestType::LoadState(path) => return self.main_loads(path, now),
             RequestType::ReloadConfiguration(path) => {
@@ -615,8 +638,9 @@ impl World {
     }
 
     /// The main process sends the orders from the index `first` on to every worker
-    /// that has not left. What it waits for from the others will never come.
-    fn ask_workers(&mut self, first: usize) {
+    /// that has not left. The others will never answer: it knows that once it has looked
+    /// at them, which it has not for those of `unread`.
+    fn ask_workers(&mut self, first: usize, unread: &BTreeSet<u32>) {
         let mut workers = self.machine.workers.borrow_mut();
         let mut open = BTreeSet::new();
         let unsettled = &self.unsettled;
@@ -626,7 +650,7 @@ impl World {
             // It listens to a channel until it has seen its end, or knows that the
             // process has ended.
             let is_gone = has_left && !unsettled.unproven_exits.contains(&session.id);
-            if !session.channel.interest.is_empty() && !is_gone {
+            if !session.channel.interest.is_empty() && (!is_gone || unread.contains(&number)) {
                 open.insert(number);
             }
             let worker = workers.get_mut(&number).expect("a worker");
@@ -702,10 +726,12 @@ impl World {
                 && session.run_state == RunState::Running
                 && workers[&self.machine.number(session.id)].is_sound
         });
+        let may_be_refused = self.has_unproven_exit();
         Upgrade {
             worker,
             launches,
-            may_fail: !is_sound || !is_first || self.stop.is_some() || self.has_unproven_exit(),
+            may_be_refused,
+            may_fail: !is_sound || !is_first || may_be_refused,
             troubles: self.machine.troubles.get(),
             deadline: now + self.timeout,
         }
@@ -1086,6 +1112,7 @@ impl World {
                 self.killed(&response.message);
                 status
             }
+            Some(Waiting::TurnedAway) => ResponseStatus::Failure,
             Some(Waiting::TakeOver) => ResponseStatus::Ok,
             Some(Waiting::Stop) => self.end_of_stop(&response.message),
             Some(Waiting::Upgrade(upgrade)) => {
@@ -1103,11 +1130,10 @@ impl World {
     /// success, how many answers it got, or what they are.
     fn end_of_order(&self, index: usize, response: &Response) -> ResponseStatus {
         let order = &self.history.orders[index];
-        if order.tally.is_none() && self.hub.run_state == ServerState::Stopping {
-            // The main process stops, and never knows how it ends.
+        let tally = order.tally.expect("the order is not over");
+        if tally.is_cut_short {
             return ResponseStatus::Failure;
         }
-        let tally = order.tally.expect("the order is not over");
         let status = if tally.is_success() {
             ResponseStatus::Ok
         } else {
@@ -1209,7 +1235,7 @@ impl World {
         for (id, client) in &self.clients {
             let may_wait = match &client.waiting {
                 None | Some(Waiting::Unread(_)) => true,
-                Some(Waiting::Known(_) | Waiting::TakeOver) => false,
+                Some(Waiting::Known(_) | Waiting::TurnedAway | Waiting::TakeOver) => false,
                 Some(Waiting::Upgrade(_)) => self.stop.is_none(),
                 Some(Waiting::Stop) => self.stop.as_ref().is_some_and(|s| !s.is_given_up),
                 Some(Waiting::Order(order)) => self.history.orders[*order].tally.is_none(),

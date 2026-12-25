@@ -2383,7 +2383,9 @@ impl HttpContext {
                 *version = kawa::Version::V11;
             }
             // Post: the backend's version never reaches the client, and a
-            // response the backend will not keep announces the close.
+            // final response the backend will not keep announces the close. An
+            // interim one may find `keep_alive_backend` cleared by the one
+            // before it.
             debug_assert!(
                 matches!(
                     response.detached.status_line,
@@ -2395,7 +2397,7 @@ impl HttpContext {
                 "an HTTP/1.0 response must be forwarded as HTTP/1.1"
             );
             debug_assert!(
-                self.keep_alive_backend || announces_close,
+                is_interim || self.keep_alive_backend || announces_close,
                 "a non-persistent HTTP/1.0 response must carry Connection: close"
             );
         }
@@ -7061,6 +7063,40 @@ mod tests {
                     .all(|line| !line.to_ascii_lowercase().contains("close")),
                 "{label}: no close is announced, got {wire:?}"
             );
+        }
+    }
+
+    /// A backend may write several interim responses, and list `close` in one of
+    /// them. The next one is forwarded as it came, in HTTP/1.0 too, and the final
+    /// response announces the close that the option asked for.
+    ///
+    /// TO SEE THIS RED, take `is_interim` out of the last `debug_assert!` of the
+    /// HTTP/1.0 branch of `HttpContext::on_response_headers`: a backend could
+    /// stop a worker that checks its assertions.
+    #[test]
+    fn an_http10_100_behind_an_interim_that_lists_close_is_forwarded() {
+        let mut pool = crate::pool::Pool::with_capacity(3, 3, 4096);
+        let mut ctx = make_context();
+        for (response, expected) in [
+            (
+                "HTTP/1.1 103 Early Hints\r\nConnection: close\r\n\r\n",
+                &["Connection: close"][..],
+            ),
+            ("HTTP/1.0 100 Continue\r\n\r\n", &[]),
+            (
+                "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok",
+                &["Connection: close"],
+            ),
+        ] {
+            let (mut kawa, next) = parse_response_on(&mut pool, ctx, response.as_bytes());
+            ctx = next;
+            let wire = serialized_request(&mut kawa);
+            assert_eq!(
+                connection_lines(&wire),
+                expected,
+                "{response:?}: got {wire:?}"
+            );
+            assert!(!ctx.keep_alive_backend, "{response:?}: the option holds");
         }
     }
 
