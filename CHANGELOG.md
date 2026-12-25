@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:audit-file-mode -->
+
+### Security
+
+- An audit log file (`audit_logs_target`, `audit_logs_json_target`) gains no right when Sōzu starts. Sōzu set the mode of a file that exists to `0640`, to close it to the accounts that have no business there. A file that the operator keeps from its group, mode `0600`, was opened to this group by the same step, at each start and at each upgrade of the main process, without a word in the log. The file now only loses the rights beyond `0640`. The step also ran on a target that is no regular file: with `/dev/null` as a target, Sōzu run as root closed it to every other account of the machine. Such a target keeps its mode.
+
 <!-- changelog-slot:updated-answer-page -->
 
 ### Fixed

@@ -885,7 +885,10 @@ surfaces:
    filesystem path (e.g. `/var/log/sozu/audit.log`) to have every audit line
    also appended there. The file opens `O_APPEND | O_CREAT` with mode
    `0o640` (owner read+write, group read), so granting an `audit` group
-   tail-only access is one filesystem ACL away. ANSI escape sequences are
+   tail-only access is one filesystem ACL away. A file that exists loses the
+   rights beyond `0o640` at each start, with a warning in the log, and gains
+   none: create it `0600` to keep its group out. The mode of anything but a
+   regular file, such as `/dev/null`, is left alone. ANSI escape sequences are
    stripped before writing to the dedicated sink so the file stays
    SIEM-parseable even when `log_colored = true`. Write failures log a
    warning but never block the mutation. `None` (default) keeps audit
