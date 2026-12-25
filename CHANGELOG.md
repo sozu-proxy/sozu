@@ -626,6 +626,12 @@
 
 - A large response that an HTTP/1.1 backend sends right behind a `103 Early Hints` reaches a client that is slow to take that first head. The response could fill the buffer of Sōzu while it waited, and nothing read it any more: after `back_timeout` (30 seconds by default) the client got a 504.
 
+<!-- changelog-slot:response-of-a-backend-that-does-not-read -->
+
+### Fixed
+
+- A response that an HTTP/2 backend sends in many small frames is no longer cut when that backend reads nothing meanwhile, then closes the connection. Sōzu acknowledges each frame. Once too many of these messages waited for the backend, it stopped reading as well, and the end of the connection made it drop what it had yet to read. The client got `RST_STREAM(INTERNAL_ERROR)` over HTTP/2, or a closed connection over HTTP/1.1.
+
 <!-- changelog-slot:idle-stream-behind-its-response -->
 
 ### Fixed

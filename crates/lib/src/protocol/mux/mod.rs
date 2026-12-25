@@ -3960,6 +3960,7 @@ impl<
                             readiness
                         );
                         readiness.event.remove(Ready::WRITABLE);
+                        client.drop_output();
                     }
 
                     if client.readiness().filter_interest().is_writable() {
@@ -9587,6 +9588,61 @@ mod tests {
                 sent[start..].to_vec()
             };
             assert_eq!(body, vec![b'b'; BODY], "http2: {http2}");
+        }
+    }
+
+    /// A backend may send its response without reading what sozu tells it
+    /// meanwhile, a WINDOW_UPDATE for each DATA frame. Past one buffer of those,
+    /// sozu reads no more until some have left. None ever does once the backend
+    /// has left: the rest of the response is read then.
+    ///
+    /// The connection was closed with that rest unread, and the client got a
+    /// reset, INTERNAL_ERROR, in the middle of a response that sozu had whole.
+    ///
+    /// TO SEE THIS RED: remove the `drop_output` of a dead backend in
+    /// `Mux::ready_inner`.
+    #[test]
+    fn a_response_whose_h2_backend_left_without_reading_is_delivered() {
+        /// One buffer holds 1,261 WINDOW_UPDATE frames.
+        const FRAMES: usize = 2000;
+
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let block = encoder.encode([(&b":status"[..], &b"200"[..])]);
+        let mut response = (block.len() as u32).to_be_bytes()[1..].to_vec();
+        response.extend([1, parser::FLAG_END_HEADERS, 0, 0, 0, 1]);
+        response.extend_from_slice(&block);
+        for frame in 1..=FRAMES {
+            let flags = if frame == FRAMES {
+                parser::FLAG_END_STREAM
+            } else {
+                0
+            };
+            response.extend([0, 0, 1, 0, flags, 0, 0, 0, 1, b'*']);
+        }
+
+        for http2 in [true, false] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 16, 16384)));
+            let (mut mux, _) = memory_exchange(&pool, http2, true);
+            let backend = memory_backend(&mut mux).socket_handler_mut();
+            backend.arrived = response.clone();
+            backend.room = 0;
+            memory_pass(&mut mux, usize::MAX);
+
+            let backend = memory_backend(&mut mux);
+            let socket = backend.socket_handler_mut();
+            assert!(!socket.arrived.is_empty(), "premise: sozu reads no more");
+            socket.ended = true;
+            backend.readiness_mut().event.insert(Ready::HUP);
+            memory_pass(&mut mux, usize::MAX);
+
+            let sent = &mux.frontend.socket_handler_mut().sent;
+            if http2 {
+                assert_eq!(h2_stream_data(sent, 1).len(), FRAMES);
+                assert!(h2_stream_ended(sent, 1), "the response is whole");
+            } else {
+                assert_eq!(sent.iter().filter(|byte| **byte == b'*').count(), FRAMES);
+                assert!(sent.ends_with(b"0\r\n\r\n"), "the response is whole");
+            }
         }
     }
 

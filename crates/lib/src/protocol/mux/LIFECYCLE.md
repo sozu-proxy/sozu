@@ -4624,6 +4624,10 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     The rest of a cut stream frame does not count
     (`ConnectionH2::output_is_full`): it can take a whole buffer, and nothing
     that the peer sent made it.
+    Nothing more is written to a backend that hangs up, so its queue would
+    never drain: `Connection::drop_output` drops it, and what that backend had
+    sent is read to the end (pinned by
+    `a_response_whose_h2_backend_left_without_reading_is_delivered`, `mod.rs`).
     Before #1604, `zero` was both the frame-header input buffer and the
     control-frame output buffer, stream frames were serialised against it
     only through `expect_write`, and a stream removed while parked mid-frame

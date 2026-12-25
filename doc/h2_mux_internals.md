@@ -1585,6 +1585,8 @@ what it asked for, so `poll_read_target` withdraws READABLE until
 `consume_output` drains the queue below the cap — HAProxy's
 `H2_CF_DEM_MROOM`. The rest of a cut stream frame does not count
 (`output_is_full`): it can take a whole buffer, and the peer sent nothing for it.
+Nothing more is written to a backend that hangs up: `Connection::drop_output`
+drops its queue, so that the rest of a response it had sent is still read.
 
 ### write_streams(), poll_write_target() and handle_write()
 

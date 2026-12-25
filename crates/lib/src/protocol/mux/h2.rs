@@ -8217,7 +8217,7 @@ impl ConnectionH2 {
     /// Every site that empties the queue goes through here or through
     /// [`Self::consume_output`], so `reads_wait_for_output` never outlives
     /// the output it waited on.
-    fn clear_output(&mut self) {
+    pub(super) fn clear_output(&mut self) {
         self.output.clear();
         if self.reads_wait_for_output {
             self.reads_wait_for_output = false;
