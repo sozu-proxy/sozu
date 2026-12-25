@@ -39,10 +39,9 @@ impl Display for CertificateAndKey {
         });
         write!(
             f,
-            "\tcertificate: {}\n\tcertificate_chain: {:?}\n\tkey: {}\n\tTLS versions: {}\n\tnames: {:?}",
+            "\tcertificate: {}\n\tcertificate_chain: {:?}\n\tkey: [redacted]\n\tTLS versions: {}\n\tnames: {:?}",
             self.certificate,
             self.certificate_chain,
-            self.key,
             versions,
             concatenate_vector(&self.names)
         )
@@ -206,7 +205,12 @@ impl ResponseContent {
         };
 
         if json {
-            return print_json_response(&content_type);
+            // What a command prints ends up in files, in tickets and in the logs of what
+            // ran it, and the main process answers root and the user of Sōzu with the
+            // private keys.
+            let mut printed = self.to_owned();
+            printed.hide_private_keys();
+            return print_json_response(&printed.content_type);
         }
 
         match content_type {
@@ -1517,7 +1521,8 @@ impl Display for HttpsListenerConfig {
             "alpn protocols",
             list_string_vec(&self.alpn_protocols),
         ]);
-        table.add_row(row!["key", format!("{:?}", self.key),]);
+        // Never the key itself, see `ResponseContent::hide_private_keys`.
+        table.add_row(row!["key", self.key.as_ref().map_or("-", |_| "[redacted]")]);
         table.add_row(row!["expect proxy", self.expect_proxy]);
         table.add_row(row![
             "proxy protocol trusted sources",
@@ -1872,8 +1877,8 @@ mod tests {
     use prettytable::Table;
 
     use crate::proto::command::{
-        ClientAuthMode, ClusterHashes, ClusterMetrics, Event, EventKind, FilteredMetrics,
-        HeaderMatchKind, HeaderPredicate, HttpsListenerConfig, MetricDetail,
+        CertificateAndKey, ClientAuthMode, ClusterHashes, ClusterMetrics, Event, EventKind,
+        FilteredMetrics, HeaderMatchKind, HeaderPredicate, HttpsListenerConfig, MetricDetail,
         MetricDetailTransition, PathRule, RequestHttpFrontend, ResponseContent, SocketAddress,
         WorkerMetrics, WorkerResponses, filtered_metrics::Inner, response_content::ContentType,
     };
@@ -1882,6 +1887,28 @@ mod tests {
         cluster_hashes_table, cluster_http_frontends_table, event_line, http_frontends_table,
         worker_has_metrics,
     };
+
+    /// What a command prints ends up in terminals, in tickets and in logs.
+    ///
+    /// TO SEE THIS RED: write `self.key` in the `fmt` of either type.
+    #[test]
+    fn no_private_key_is_printed() {
+        let key = "-----BEGIN PRIVATE KEY-----";
+        let mut listener = HttpsListenerConfig {
+            key: Some(key.to_owned()),
+            ..Default::default()
+        };
+        let certificate = CertificateAndKey {
+            key: key.to_owned(),
+            ..Default::default()
+        };
+        for printed in [listener.to_string(), certificate.to_string()] {
+            assert!(!printed.contains(key), "{printed}");
+            assert!(printed.contains("[redacted]"), "{printed}");
+        }
+        listener.key = None;
+        assert!(!listener.to_string().contains("[redacted]"), "it has none");
+    }
 
     /// Only an event about a worker names one, and the line of any other is what it
     /// was before the field existed.

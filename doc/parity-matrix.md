@@ -18,7 +18,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [Configuration file](#configuration-file) | 20 | 157 | 9 |  |  |
 | [Command protocol](#command-protocol) | 16 | 141 | 3 |  | 1 |
 | [Configuration state](#configuration-state) | 16 | 176 | 12 | 6 | 5 |
-| [Protected health-check headers](#protected-health-check-headers) | 9 | 180 | 3 |  |  |
+| [Protected health-check headers](#protected-health-check-headers) | 10 | 180 | 3 |  | 1 |
 | [Main process](#main-process) | 36 | 232 | 32 |  | 16 |
 | [Hot upgrade](#hot-upgrade) | 10 | 106 | 40 |  | 3 |
 | [Command line](#command-line) | 10 | 49 | 13 |  | 1 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1347 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1348 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -165,6 +165,7 @@ Header values read from a file: never in a saved state, a log or freed memory, a
 | A change commits on every worker or restores the previous values everywhere<br><sub>`sozu_command_lib::protected_transaction::tests::*`</sub><br><sub>`sozu::command::protected::tests::*`</sub> | 76 |  |  |  |
 | A worker starts serving only once it holds the confirmed values<br><sub>`sozu_lib::server::initial_protected_bootstrap_tests::*`</sub><br><sub>`sozu::command::protected::tests::*bootstrap*`</sub><br><sub>`sozu::command::protected::tests::*cold*`</sub> | 24 |  |  |  |
 | The real binary probes with the header, leaks nothing, and an older main process refuses the option<br><sub>`protected_health_check_refusal_e2e::*`</sub><br><sub>`sozu_command_lib::state::tests::protected_health_check_order_*`</sub> | 1 | 3 |  |  |
+| No command prints a private key, and the command socket gives one to root and to the user of Sōzu only<br><sub>**Gap:** The initial state sent the keys to any client of the command socket, and `sozu listener list` and `sozu --json certificate list` printed them. `a_private_key_is_only_for_root_and_the_user_of_sozu`, `no_list_prints_a_private_key` and `no_private_key_is_printed` came with the fix.</sub> |  |  |  |  |
 
 ## Main process
 
