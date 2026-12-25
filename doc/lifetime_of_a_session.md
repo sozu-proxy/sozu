@@ -711,7 +711,7 @@ stamps the stream with a reference count, not a copy
 ([#1565](https://github.com/sozu-proxy/sozu/pull/1565),
 [#1581](https://github.com/sozu-proxy/sozu/pull/1581)).
 
-A dial that fails — refused, still unanswered when the listener's
+A dial that fails — at once, refused, still unanswered when the listener's
 `connect_timeout` expires, or reporting `SO_ERROR` when the socket turns
 writable (a WRITABLE edge alone does not prove the connection; `getpeername(2)`
 tells an established socket from one still connecting) — is counted against
@@ -1037,7 +1037,7 @@ and an ERROR still closes at once.
    connect is retried while the cluster's `max_connection_attempts` (5 by
    default) lasts. A connect that fails at once (no route, no local port left, no
    service on the backend's `unix_path`) leaves no socket to hear from:
-   `BackendMap::backend_from_cluster_id` charges the backend, and
+   `BackendMap::backend_from_cluster_id` counts it against the backend, and
    `TcpSession::dial_backend` dials the next one in the same pass, within the
    same budget. What the client sends in the meantime waits in the session's
    buffer: `TcpSession::hold_connecting_backend` keeps the session from writing

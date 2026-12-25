@@ -20,6 +20,31 @@
 
 - `sozu state load`, and the load of `saved_state` at startup, read a state that holds a large record to its end. A record of more than half of `max_command_buffer_size` (1 MB by default; 100 kB up to 2.2.1, whatever the setting) could stop the load, depending on its place in the file: every record after it was lost, with `Error consuming load state message` as the only sign. A CRL, a CA bundle or the answer pages of a cluster can be that large. So was a record whose JSON is longer than this setting, though its order is not.
 
+<!-- changelog-slot:metrics-get-filters -->
+
+### Fixed
+
+- `sozu metrics get` answers with what its filters name. `--backends` showed every backend of the cluster of the one it names, looked at the first cluster only when several have a backend of this id, and was ignored beside `--clusters`. A `--clusters` list with one cluster that a worker had no metric for made that worker answer nothing, about the others either. And `--names` did not hold for the metrics of the main process.
+- The answer to `sozu metrics get` says what it misses: the clusters and the backends that no worker has a metric for, and the workers that did not give theirs. It was a plain success in both cases.
+
+<!-- changelog-slot:ids-in-statsd-lines -->
+
+### Fixed
+
+- The metrics of a backend without a `backend_id` can be read by statsd (`detail = "backend"`). Its id is then `<cluster>-<number>-<ip>:<port>`, and the `:` ended the name of the metric there: statsd counted all of them as one, named after the IP address, and logged the rest of each line as bad. The characters that statsd gives a meaning are now written `_` in the ids of clusters and backends, so these metrics have a new name, with `_` in front of the port.
+
+<!-- changelog-slot:pipelined-parse-errors -->
+
+### Fixed
+
+- `http.frontend_parse_errors` counts every HTTP/1.1 request that does not parse. One that waited behind another request of its connection was refused (400, or 413 for a head over `buffer_size`) without being counted.
+
+<!-- changelog-slot:refused-datagram -->
+
+### Fixed
+
+- A UDP client that keeps its socket reaches a backend that has just come back with its first datagram. While nothing listens on the port of the backend, its machine refuses each datagram, and Sōzu left that refusal on the socket of the flow, where it took the place of the next datagram. The refused datagram now also counts, in `udp.datagrams.dropped.send_error`.
+
 <!-- changelog-slot:columns-of-an-audit-line -->
 
 ### Security
@@ -45,6 +70,12 @@
 
 - A message of the log takes one line. A line break, a carriage return or a NUL in a value that the message quotes, such as a cluster id or the answer of a worker, is written `\n`, `\r` or `\0`, as two characters: the rest of the value no longer reads as another message. The messages of Sōzu that took several lines, such as the state of a session closed because it no longer moved, take one too. Only a `trace!` keeps its lines, and release builds have none. See [`doc/observability.md`](doc/observability.md#a-message-is-one-line).
 - A line of a log file (`file://`) takes a third less processor time: 1.5 µs instead of 2.3 µs for an access log, 0.7 µs instead of 1.0 µs for a message.
+
+<!-- changelog-slot:logged-value-not-utf8 -->
+
+### Fixed
+
+- The access log holds a `User-Agent`, an `X-Request-Id` or an `X-Forwarded-For` that is not UTF-8. An HTTP/2 client can send one, and so can an HTTP/1.1 client of a Sōzu built with `tolerant-http1-parser`. Sōzu forwarded it, and logged the request as if it had none. Both formats now hold the value, with `%XX` in place of each octet that is not text: `café` in Latin-1 reads `caf%E9`. The reason phrase of a backend is logged the same way. In a build with debug assertions, such an `X-Request-Id` also stopped the worker; a release build has none of them. See [`doc/observability.md`](doc/observability.md#what-a-client-can-write-in-a-line).
 
 <!-- changelog-slot:log-line-in-pieces -->
 
@@ -159,6 +190,18 @@
 ### Fixed
 
 - A TCP client is sent to another backend when the connect to the first one fails at once. This happens when the service behind a `unix_path` is stopped or too busy to accept, when Sōzu has no route to the backend, and when no local port is left to reach it. Until now Sōzu closed the client's connection, even with another backend ready. A backend that fails is left aside for a second or more, so each new attempt on it cost one client. The session now calls the next backend in the same turn of the event loop, up to `max_connection_attempts`, as it does when a backend refuses the connection a moment later, and as HTTP requests do. The log says `Error connecting to backend, trying again`, with the reason.
+
+<!-- changelog-slot:connect-fails-at-once-counted -->
+
+### Fixed
+
+- `backend.connections.error` counts the connects that fail at once, for HTTP and for TCP: the service behind a `unix_path` is stopped or too busy to accept, Sōzu has no route to the backend, or no local port is left to reach it. Until now it counted only a connect refused a moment later and one that reached `connect_timeout`, though the documentation said that a missing socket file is counted. The backend was already left aside for a second or more, and `backend.passive.errors.connect` already counted it.
+
+<!-- changelog-slot:trace-of-the-previous-request -->
+
+### Fixed
+
+- With the `opentelemetry` build feature, the access log of a request that Sōzu answers before it has read its whole head (a 400, a 408) has no trace. It gave the trace of the request before it on the same connection.
 
 <!-- changelog-slot:tcp-short-proxy-header -->
 

@@ -37,5 +37,15 @@ name = "The collector receives whole lines, after an outage too"
 tests = ["sozu_lib::metrics::writer::tests::*"]
 
 [[behaviour]]
+name = "A query for metrics answers with the metrics, the clusters and the backends that it names, and says which ones have none"
+tests = []
+gap = "The initial state showed other backends, and nothing at all for a list with one cluster without a metric. `a_query_answers_with_what_it_names_and_no_more` and `an_id_without_a_metric_is_named_in_the_answer` came with the fix."
+
+[[behaviour]]
+name = "A line for statsd stays whole, whatever the ids of its cluster and of its backend"
+tests = []
+gap = "The initial state wrote the ids as they are, and the `:` of an address cut the line. `an_id_does_not_cut_the_line_that_holds_it` came with the fix."
+
+[[behaviour]]
 name = "Every key the code emits is one of the declared names"
 tests = ["metric_names::*"]

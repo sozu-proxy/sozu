@@ -1720,6 +1720,8 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
   `h2.streams.reaped.{idle_timeout,window_stall}` per guard as `MetricEvent`s
   the shell records, plus `h2.streams.reaped.stall_budget` (a subset of
   `window_stall`) when the reaped stream had dribbled progress below the floor.
+  `a_response_that_waits_for_a_dripping_client_is_reset` (`mod.rs`) pins which
+  guard reaps, and what each counts.
 
 ### 7.3 Backend timeout
 
@@ -3741,7 +3743,8 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
       `Mux::dial_backend` then connects to the reserved backend through
       `L7Proxy::dial` (`crates/lib/src/lib.rs`): the network belongs to the
       proxy, so a simulation can give the session another one. A
-      `connect(2)` that fails pushes `BackendChange::DialFailed`, whose
+      `connect(2)` that fails is counted in `backend.connections.error` and
+      pushes `BackendChange::DialFailed`, whose
       application releases the reservation and records the failure
       (`failures += 1`, `retry_policy.fail`); the drain before the next
       selection applies it, so that selection sees the backend exactly where
@@ -3983,8 +3986,9 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     `Context::next_request_id`, which composes the same ULID from
     `Context::now_wall_ms` (the wall-clock sibling of `Context::now`,
     refreshed by `Mux` at the same three sampling points) and
-    `Context::request_id_rng` (seeded once per session in `Context::new` from
-    the OS-backed `rand::rng()`). The general rule this leaves behind: a
+    `Context::request_id_rng` (seeded once per session in `Context::new` by
+    `clock::entropy`: from the OS-backed `rand::rng()`, or from the order of the
+    sessions under a `GivenClock`). The general rule this leaves behind: a
     reference sweep for an ambient reach must enumerate what each EXTERNAL
     call does, not only match the spellings a local reach would use — the
     second half of the criterion a search alone cannot express. Pinned by

@@ -1850,6 +1850,13 @@ impl BackendMap {
                 );
                 publish_passive_outcome(outcome, Some(cluster_id), &borrowed_backend, None);
             }
+            if matches!(connected, Err(BackendError::MioConnection(_))) {
+                incr!(
+                    names::backend::CONNECTIONS_ERROR,
+                    Some(cluster_id),
+                    Some(&borrowed_backend.backend_id)
+                );
+            }
             connected.map_err(|backend_error| BackendError::ConnectionFailures {
                 cluster_id: cluster_id.to_owned(),
                 backend_address: borrowed_backend.address,
@@ -6958,7 +6965,7 @@ mod unix_path_tests {
 /// `max_connections` is a candidate of no selection path, and a cluster whose
 /// usable backends are all at their cap refuses without failing open.
 #[cfg(test)]
-mod max_connections_tests {
+pub(crate) mod max_connections_tests {
     use sozu_command::proto::command::{
         QueryMetricsOptions, filtered_metrics::Inner, response_content::ContentType,
     };
@@ -7019,7 +7026,7 @@ mod max_connections_tests {
 
     /// The cluster-labelled counter `name` of `cluster_id` on this thread's
     /// metrics, `0` when the cluster has none yet.
-    fn cluster_count(cluster_id: &str, name: &str) -> i64 {
+    pub(crate) fn cluster_count(cluster_id: &str, name: &str) -> i64 {
         let Ok(response) = METRICS.with(|metrics| {
             metrics.borrow_mut().query(&QueryMetricsOptions {
                 metric_names: vec![name.to_owned()],

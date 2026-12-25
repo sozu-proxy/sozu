@@ -516,13 +516,15 @@ Each harness is one file of `crates/testing/sim/tests/`, and one campaign:
 | `websocket_pipe_walk` | `WEBSOCKET_PIPE` | WebSocket sessions, in the clear and behind TLS: `Mux`, which lets an upgrade pass, `Pipe`, which takes its connections over, and `FrontRustls` | 1000 × 400 |
 | `session_start_walk` | `SESSION_START` | the beginning of HTTP and HTTPS sessions, from the accept to the first answer, and the proxies that hold them, `HttpProxy` and `HttpsProxy`: the PROXY header, the handshake of TLS, a TLS connection that breaks, the bytes that tell HTTP/2 from HTTP/1.1, and `request_timeout` | 1000 × 300 |
 | `main_process_simulation` | `MAIN_PROCESS` | the whole main process, `CommandHub`, between its clients and simulated workers: orders, saved states, upgrades, stops and restarts, and what the audit trail says of them | 256 × 400 |
+| `http_session_sim` | `HTTP_SESSION` | whole HTTP sessions, `Mux`: clients and backends that speak HTTP/1.1 or HTTP/2, whose requests, answers, windows, resets, silences and departures may cross at any byte | 256 × 400 |
 
 What they share is the library of the crate, `crates/testing/sim/src/`: the
 variables of §3, the swarm draw, the registry of known seeds, the verdict, a pair
 of Unix sockets held in memory, `Socket`, which its tests compare with a real
-pair, the simulated network, the event loop of a worker over it, and the TLS of a
-client. A campaign fails when a seed fails, and also when no seed reached a state
-that the harness marks as one it must build.
+pair, the simulated network, the event loop of a worker over it, an HTTP listener on
+that loop, the peers that speak HTTP/1.1 or HTTP/2 to it, and the TLS of a client. A
+campaign fails when a seed fails, and also when no seed reached a state that the
+harness marks as one it must build.
 
 `mutable_commands_simulation` instantiates no worker, socket or TLS provider. It
 does not prove main-to-worker fan-out, mixed worker acknowledgements or an

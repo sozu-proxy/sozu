@@ -1581,6 +1581,8 @@ impl CommandHub {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Shutdown;
+
     use mio::net::UnixStream;
     use nix::unistd::Pid;
     use sozu_command_lib::{
@@ -1671,6 +1673,14 @@ mod tests {
         assert_eq!(hub.workers_to_spawn(), 1);
     }
 
+    /// End the channel of a worker, as its exit does. A child forked by another test can
+    /// hold a copy of the descriptor until it calls exec, so dropping the channel may not
+    /// end the connection yet.
+    fn hang_up(worker: &Channel<WorkerResponse, WorkerRequest>) {
+        let is_open = worker.sock.shutdown(Shutdown::Both);
+        is_open.expect("the channel is open");
+    }
+
     /// A process can take a while to end after its command channel has closed. The
     /// main process looks at it ten times a second, and sleeps in between.
     ///
@@ -1684,7 +1694,8 @@ mod tests {
         let (system, mut hub) = scripted_hub(one_worker());
         hub.launch_new_worker(None)
             .expect("the system launches a worker");
-        drop(system.launched.borrow_mut().pop());
+        let (worker, _) = system.launched.borrow_mut().pop().expect("the worker");
+        hang_up(&worker);
         let closed_at = system.now();
         for _ in 0..TURNS {
             assert!(hub.turn().is_continue());
@@ -1744,7 +1755,7 @@ mod tests {
         let mut pauses = Vec::new();
         for _ in 0..8 {
             let since = system.now();
-            drop(launched(&mut main_process, 2));
+            launched(&mut main_process, 2).iter().for_each(hang_up);
             pauses.push((system.now() - since).as_secs());
         }
         assert_eq!(pauses, [0, 1, 2, 4, 8, 16, 30, 30]);
@@ -1768,19 +1779,19 @@ mod tests {
         let waited = || (system.now() - since).as_secs();
 
         let mut workers = launched(&mut main_process, 2);
-        drop(workers.pop());
+        hang_up(&workers.pop().expect("the second worker"));
         assert!(main_process.1.turn().is_continue());
         say_ready(&mut workers[0]);
         let held_back = launched(&mut main_process, 1);
         assert_eq!(waited(), 0, "a worker is ready");
 
-        drop(held_back);
+        held_back.iter().for_each(hang_up);
         workers.extend(launched(&mut main_process, 1));
         assert_eq!(waited(), 1, "one more could not start");
 
         say_ready(&mut workers[1]);
         assert!(main_process.1.turn().is_continue());
-        drop(workers);
+        workers.iter().for_each(hang_up);
         launched(&mut main_process, 2);
         assert_eq!(waited(), 1, "both had been ready");
     }
@@ -1813,7 +1824,7 @@ mod tests {
         let refusal = WorkerResponse::error(orders[0].id.to_owned(), "cannot start");
         worker.write_message(&refusal).expect("the answer fits");
         worker.run().expect("the answer leaves");
-        drop(worker);
+        hang_up(&worker);
 
         let failed_at = system.now();
         while !hub.task_table.is_empty() {

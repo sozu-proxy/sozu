@@ -75,6 +75,30 @@ pub fn metrics(names: &[&str]) -> BTreeMap<String, i64> {
     worker.proxy.into_iter().map(value).collect()
 }
 
+/// What a counter says of a cluster.
+pub fn count_of(cluster: &str, counter: &str) -> i64 {
+    let options = QueryMetricsOptions {
+        cluster_ids: vec![cluster.to_owned()],
+        metric_names: vec![counter.to_owned()],
+        ..Default::default()
+    };
+    let content = METRICS.with_borrow_mut(|metrics| metrics.query(&options));
+    let content = content.expect("a local metric").content_type;
+    let Some(ContentType::WorkerMetrics(mut worker)) = content else {
+        panic!("a worker answers with its metrics");
+    };
+    let metric = worker
+        .clusters
+        .get_mut(cluster)
+        .and_then(|of_cluster| of_cluster.cluster.remove(counter))
+        .and_then(|metric| metric.inner);
+    match metric {
+        None => 0,
+        Some(Inner::Count(count)) => count,
+        other => panic!("{counter} is {other:?}"),
+    }
+}
+
 /// The worker of this thread: its sessions, its clock and its timers.
 ///
 /// A harness drops it after everything that reads the clock.
@@ -93,12 +117,18 @@ pub struct EventLoop {
 impl EventLoop {
     /// A worker that starts now, with the sessions and the metrics of none before it.
     pub fn new(network: &SimNetwork) -> Rc<Self> {
+        let sessions = SessionManager::new(Slab::with_capacity(100), 100, 0, 0, 0, 32, 64);
+        EventLoop::with_sessions(network, sessions)
+    }
+
+    /// [`Self::new`], under the limits that `sessions` holds.
+    pub fn with_sessions(network: &SimNetwork, sessions: Rc<RefCell<SessionManager>>) -> Rc<Self> {
         let start = Instant::now();
         let clock = GivenClock::new(start, SystemTime::UNIX_EPOCH);
         TIMER.set(timer::Builder::default().build_at(start));
         METRICS.with_borrow_mut(|metrics| metrics.clear_local());
         Rc::new(EventLoop {
-            sessions: SessionManager::new(Slab::with_capacity(100), 100, 0, 0, 0, 32, 64),
+            sessions,
             start,
             network: network.clone(),
             yielded: RefCell::default(),
@@ -253,21 +283,30 @@ impl EventLoop {
         }
     }
 
-    /// Let time pass before the next turn: most often until the worker wakes up by
-    /// itself, sometimes less, or more because it was busy.
-    pub fn sleep(&self, rng: &mut Rng) {
+    /// How long the worker would wait for an event now, `at_most` that long.
+    pub fn wait(&self, at_most: Duration) -> Duration {
         let work_left = !self.yielded.borrow().is_empty();
-        let at_most = Duration::from_secs(60);
-        let wait = turn::wait(
+        turn::wait(
             clock::now(),
             self.poll_at.get(),
             Some(at_most),
             self.stops_since().is_some(),
             work_left,
-        );
-        let wait = wait.unwrap_or(at_most);
+        )
+        .unwrap_or(at_most)
+    }
+
+    /// Let `time` pass.
+    pub fn advance(&self, time: Duration) {
+        self.clock.advance(time);
+    }
+
+    /// Let time pass before the next turn: most often until the worker wakes up by
+    /// itself, sometimes less, or more because it was busy.
+    pub fn sleep(&self, rng: &mut Rng) {
+        let wait = self.wait(Duration::from_secs(60));
         let some = Duration::from_millis(rng.below(3_000));
-        self.clock.advance(match rng.below(4) {
+        self.advance(match rng.below(4) {
             0 => some,
             1 => wait + some,
             _ => wait,

@@ -16,7 +16,7 @@ tests = [
 [[behaviour]]
 name = "A request is logged and counted once, even if its client goes on sending behind the response"
 tests = []
-gap = "The initial state logged it a second time when the connection ended. `a_request_is_logged_once_when_its_session_lingers` came with the fix."
+gap = "The initial state logged it a second time when the connection ended. `a_request_is_logged_once_when_its_session_lingers` came with the fix, and the simulation `http_session_sim` after it."
 
 [[behaviour]]
 name = "Client-controlled values (host, method, path, user agent) stay escaped inside their own access-log column over HTTP/1.1 and HTTP/2"
@@ -24,6 +24,11 @@ tests = [
   "sozu_e2e::tests::access_log_tests::test_access_log_client_values_stay_in_their_column",
   "sozu_e2e::tests::access_log_tests::the_trace_column_is_compared_as_none",
 ]
+
+[[behaviour]]
+name = "A client value that is not UTF-8 is in the access log, each octet that is not text written %XX"
+tests = []
+gap = "The initial state forwarded such a user agent, X-Request-Id or X-Forwarded-For and left it out of the log. `a_client_value_that_is_not_utf8_is_forwarded_and_recorded` and `test_access_log_holds_a_value_that_is_not_utf8` came with the fix."
 
 [[behaviour]]
 name = "A request rejected for its headers is logged with its method and path, and never with a Host that was not validated"

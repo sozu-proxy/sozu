@@ -3639,6 +3639,75 @@ pub(super) mod tests {
         );
     }
 
+    /// Connect a reader to the events socket of `hub`. Returns its end of the connection, and
+    /// its token if it was let in.
+    fn connect_event_reader(hub: &mut CommandHub) -> (UnixStream, Option<Token>) {
+        let (peer, accepted) = UnixStream::pair().expect("a reader connection");
+        let readers: BTreeSet<Token> = hub.event_readers.keys().copied().collect();
+        hub.register_event_reader(accepted);
+        let mut tokens = hub.event_readers.keys().copied();
+        (peer, tokens.find(|token| !readers.contains(token)))
+    }
+
+    /// `events_socket_allowed_uids` and `events_socket_allowed_gids`: a peer is on each list
+    /// that is set, or it reads nothing. One whose credentials could not be read is on none.
+    ///
+    /// To SEE THIS RED, have `CommandHub::event_reader_is_allowed` leave out one of the lists,
+    /// or let in a peer that is unknown.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_reader_of_the_events_is_on_each_list_or_is_refused() {
+        // The kernel says that the peer is this process.
+        let uid = nix::unistd::geteuid().as_raw();
+        let gid = nix::unistd::getegid().as_raw();
+        let mut hub = create_test_hub();
+        hub.server.config.events_socket_max_readers = 10;
+        for (uids, gids, is_allowed) in [
+            (None, None, true),
+            (Some([uid]), None, true),
+            (Some([uid + 1]), None, false),
+            (None, Some([gid]), true),
+            (None, Some([gid + 1]), false),
+            (Some([uid]), Some([gid]), true),
+            (Some([uid]), Some([gid + 1]), false),
+            (Some([uid + 1]), Some([gid]), false),
+        ] {
+            hub.server.config.events_socket_allowed_uids = uids.map(Vec::from);
+            hub.server.config.events_socket_allowed_gids = gids.map(Vec::from);
+            let (mut peer, token) = connect_event_reader(&mut hub);
+            assert_eq!(token.is_some(), is_allowed, "uids {uids:?}, gids {gids:?}");
+            if !is_allowed {
+                wait_for_eof(&mut peer, "a reader that is refused").expect("its end");
+            }
+            let is_free = uids.is_none() && gids.is_none();
+            let unknown = hub.event_reader_is_allowed(&PeerCred::default());
+            assert_eq!(unknown, is_free, "uids {uids:?}, gids {gids:?}");
+        }
+    }
+
+    /// `events_socket_max_readers`: one reader more is refused, until one has left.
+    ///
+    /// To SEE THIS RED, have `CommandHub::register_event_reader` compare with `>`.
+    #[test]
+    fn a_reader_of_the_events_beyond_the_limit_is_refused() {
+        let mut hub = create_test_hub();
+        hub.server.config.events_socket_max_readers = 2;
+        let (first, token) = connect_event_reader(&mut hub);
+        let token = token.expect("a first reader");
+        let (_second, is_in) = connect_event_reader(&mut hub);
+        assert!(is_in.is_some(), "a second reader");
+        let (mut third, is_in) = connect_event_reader(&mut hub);
+        assert_eq!(is_in, None, "a third reader");
+        wait_for_eof(&mut third, "the third reader").expect("its end");
+
+        // A child forked by another test can hold a copy of this end until it calls exec, so
+        // dropping it may not end the connection yet: a shutdown does.
+        first.shutdown(Shutdown::Both).expect("the first leaves");
+        hub.drive_event_reader(token, Ready::READABLE);
+        let (_fourth, is_in) = connect_event_reader(&mut hub);
+        assert!(is_in.is_some(), "a reader in the place of the first");
+    }
+
     fn wait_for_eof(reader: &mut impl Read, resource: &str) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(1);
         let mut byte = [0_u8; 1];
@@ -3993,6 +4062,145 @@ pub(super) mod tests {
                     )
                 });
             assert_eq!(paused.clients.len(), 1);
+        }
+    }
+
+    /// What a main process hands over that has two clients, one of which asked for this, and
+    /// two workers that have stopped for sure: nobody needs their processes. The descriptors
+    /// are copies, for the new main process to own.
+    fn handed_over(prepare: impl FnOnce(&mut CommandHub)) -> serde_json::Value {
+        use std::os::fd::BorrowedFd;
+
+        let mut hub = create_test_hub();
+        hub.server.config.command_buffer_size = 4096;
+        hub.server.config.max_command_buffer_size = 65536;
+        let mut peers = Vec::new();
+        for id in [7, 8] {
+            let (peer, accepted) = UnixStream::pair().expect("a client connection");
+            hub.register_client(accepted);
+            let (_, scm) = register_test_worker(&mut hub.server, id, 4096, 65536);
+            peers.push((peer, scm));
+        }
+        for worker in hub.server.workers.values_mut() {
+            worker.run_state = RunState::Stopped;
+            worker.process_stop_proven = true;
+        }
+        hub.server.next_worker_id = 9;
+        prepare(&mut hub);
+        let client = *hub.clients.keys().next().expect("a client");
+        let data = hub.generate_upgrade_data(client).expect("a snapshot");
+        let mut wire = serde_json::to_value(data).expect("a snapshot on the wire");
+        for field in [
+            "command_socket_fd",
+            "clients/0/channel_fd",
+            "clients/1/channel_fd",
+            "workers/0/channel_fd",
+            "workers/0/scm_fd",
+            "workers/1/channel_fd",
+            "workers/1/scm_fd",
+        ] {
+            let fd = field_of(&mut wire, field);
+            let number = fd.as_i64().expect("a descriptor") as i32;
+            // SAFETY: `hub` holds it open.
+            let copy = unsafe { BorrowedFd::borrow_raw(number) }.try_clone_to_owned();
+            *fd = copy.expect("a copy").into_raw_fd().into();
+        }
+        wire
+    }
+
+    fn field_of<'a>(wire: &'a mut serde_json::Value, field: &str) -> &'a mut serde_json::Value {
+        let field = wire.pointer_mut(&format!("/snapshot/{field}"));
+        field.expect("a field of the snapshot")
+    }
+
+    /// The new main process that takes `wire` over.
+    fn new_main_process(wire: serde_json::Value) -> Result<PausedCommandHub, HubError> {
+        let data = serde_json::from_value(wire).expect("a snapshot");
+        CommandHub::prepare_from_upgrade_data(data, None, Vec::new())
+    }
+
+    /// A reader of the events socket takes a `sequence` that goes back for a publisher that
+    /// started anew, with the events that it published in between lost
+    /// (`doc/health_checks.md`): a main upgrade is not that.
+    ///
+    /// To SEE THIS RED, leave `events_sequence` at zero in
+    /// `CommandHub::prepare_with_system`.
+    #[test]
+    fn a_new_main_process_goes_on_with_the_sequence_of_the_events() {
+        let wire = handed_over(|hub| {
+            hub.server.config.events_socket_max_readers = 1;
+            hub.server.events_sequence = 41;
+        });
+        let mut hub = new_main_process(wire)
+            .expect("a new main process")
+            .activate()
+            .expect("its event loop");
+        let (reader, token) = connect_event_reader(&mut hub);
+        let event = Event {
+            kind: EventKind::BackendDown.into(),
+            ..Event::default()
+        };
+        hub.publish_backend_event(7, &event);
+        hub.drive_event_reader(token.expect("a reader"), Ready::WRITABLE);
+
+        let mut reader: Channel<Request, Response> = Channel::new(reader, 4096, 65536);
+        reader.handle_events(Ready::READABLE);
+        reader.readable().expect("what the reader is told");
+        let told = reader.read_message().expect("an event").content;
+        let Some(ContentType::BackendEvent(event)) = told.and_then(|told| told.content_type) else {
+            panic!("the reader is told something else");
+        };
+        assert_eq!(event.sequence, 42);
+    }
+
+    /// A snapshot that contradicts itself would give one descriptor to two owners, one token
+    /// to two sessions, or the number of a session that lives to the next one: a client would
+    /// get the answers of another. The new main process refuses it, and the old one stays.
+    ///
+    /// To SEE THIS RED, drop one of these checks from `CommandHub::prepare_with_system`.
+    #[test]
+    fn a_snapshot_that_contradicts_itself_is_refused() {
+        const TWICE: &str = "is assigned more than once";
+        const RESERVED: &str = "uses reserved token";
+        const DUPLICATE: &str = "duplicate";
+        const NEXT: &str = "next-id counters collide";
+        if let Err(refusal) = new_main_process(handed_over(|_| ())) {
+            panic!("a snapshot as it should be is refused: {refusal}");
+        }
+        for (field, value, reason) in [
+            ("command_socket_fd", "-1", "descriptor is negative"),
+            ("events_socket_fd", "command_socket_fd", TWICE),
+            ("clients/0/channel_fd", "command_socket_fd", TWICE),
+            ("workers/0/channel_fd", "command_socket_fd", TWICE),
+            ("workers/0/scm_fd", "command_socket_fd", TWICE),
+            ("clients/0/token", "0", RESERVED),
+            ("clients/0/token", "18446744073709551615", RESERVED),
+            ("clients/0/token", "clients/1/token", DUPLICATE),
+            ("clients/0/id", "clients/1/id", DUPLICATE),
+            ("workers/0/token", "0", RESERVED),
+            ("workers/0/token", "18446744073709551615", RESERVED),
+            ("workers/0/token", "clients/0/token", DUPLICATE),
+            ("workers/0/id", "workers/1/id", DUPLICATE),
+            ("upgrade_client_token", "100", "is not live"),
+            ("next_session_id", "4", NEXT),
+            ("next_session_id", "18446744073709551615", NEXT),
+            ("next_client_id", "1", NEXT),
+            ("next_client_id", "4294967295", NEXT),
+            ("next_worker_id", "8", NEXT),
+            ("next_worker_id", "4294967295", NEXT),
+            ("next_task_id", "18446744073709551615", NEXT),
+        ] {
+            let mut wire = handed_over(|_| ());
+            let value = match value.parse::<serde_json::Number>() {
+                Ok(number) => number.into(),
+                Err(_) => field_of(&mut wire, value).to_owned(),
+            };
+            *field_of(&mut wire, field) = value.to_owned();
+            let Err(refusal) = new_main_process(wire) else {
+                panic!("{field} is taken as {value}");
+            };
+            let refusal = refusal.to_string();
+            assert!(refusal.contains(reason), "{field}: {refusal}");
         }
     }
 
@@ -8108,6 +8316,47 @@ pub(super) mod tests {
             worker.run_state = RunState::Running;
         }
         registered
+    }
+
+    /// Only the connection that took a lease on the detail of the metrics may release it: a
+    /// worker compares `peer_pid` and `peer_session_ulid`. The main process writes them, over
+    /// what the client says there.
+    ///
+    /// To SEE THIS RED, have `set_metric_detail_request`
+    /// (`crates/bin/src/command/requests.rs`) keep one of the two when the client set it.
+    #[test]
+    fn a_client_cannot_sign_a_lease_with_the_name_of_another() {
+        use sozu_command_lib::proto::command::{MetricDetail, SetMetricDetail};
+
+        let mut hub = create_test_hub();
+        let (mut worker, _scm) = register_ready_test_worker(&mut hub.server, 0, 4096, 65536);
+        let (owner, _owner_peer) = register_observable_client(&mut hub);
+        let (other, _other_peer) = register_observable_client(&mut hub);
+        let mut sign = |token, pid| {
+            let client = hub.clients.get_mut(token).expect("the client");
+            client.identity.actor_pid = Some(pid);
+            (Some(pid), Some(client.session_ulid.to_string()))
+        };
+        let (owner, own) = (sign(&owner, 1), sign(&other, 2));
+        for clear in [false, true] {
+            let order = SetMetricDetail {
+                client_id: "top:1:cafe".to_owned(),
+                detail: Some(MetricDetail::DetailBackend.into()),
+                clear: Some(clear),
+                peer_pid: owner.0,
+                peer_session_ulid: owner.1.to_owned(),
+                ..SetMetricDetail::default()
+            };
+            let (server, client) = hub.get_client_mut(&other).expect("the client");
+            server.handle_client_request(client, RequestType::SetMetricDetail(order).into());
+            let [sent] = drain_worker_requests(&mut hub.server, &mut worker)
+                .try_into()
+                .expect("one order for the worker");
+            let Some(RequestType::SetMetricDetail(sent)) = sent.content.request_type else {
+                panic!("the worker is sent {sent:?}");
+            };
+            assert_eq!((sent.peer_pid, sent.peer_session_ulid), own);
+        }
     }
 
     #[test]

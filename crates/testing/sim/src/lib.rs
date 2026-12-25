@@ -16,7 +16,10 @@
 //!   first two have in common, and [`draft`] draws some for either;
 //! - [`net`] is a network whose sockets and epoll answer like Linux's, for a core
 //!   that holds its connections;
-//! - [`event_loop`] drives whole sessions over that network, as a worker does;
+//! - [`event_loop`] drives whole sessions over that network, as a worker does, and
+//!   [`worker`] is one that serves an HTTP listener from that loop;
+//! - [`peer`] is one side of a connection that speaks HTTP/1.1 or HTTP/2: the clients
+//!   and the backends of such a worker;
 //! - [`opening`] is what a client sends before its own bytes, and [`tls`] both ends of
 //!   a TLS connection;
 //! - [`Speech`] is what a peer of such a core says, and knows a wrong byte in what
@@ -35,12 +38,14 @@ pub mod http2;
 pub mod message;
 pub mod net;
 pub mod opening;
+pub mod peer;
 mod registry;
 mod socket;
 mod speech;
 mod swarm;
 mod text;
 pub mod tls;
+pub mod worker;
 
 pub use campaign::{Campaign, Run, run_seeds};
 pub use registry::KnownSeed;

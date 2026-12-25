@@ -711,9 +711,9 @@ Content-Length clause above this one fires on traffic kawa accepts, and deleting
 tests red. The guard increments
 `names::http::FRONTEND_REQUEST_TARGET_FRAGMENT`, logs a `warn!` and errors the
 parse, which is answered 400 before routing at both frontend parse sites of
-`ConnectionH1` (`crates/lib/src/protocol/mux/h1.rs`): `ConnectionH1::handle_read`, which
-also counts `http.frontend_parse_errors`, and the keep-alive branch of
-`ConnectionH1::handle_write` that parses a pipelined request, which does not.
+`ConnectionH1` (`crates/lib/src/protocol/mux/h1.rs`): `ConnectionH1::handle_read`, and
+the keep-alive branch of `ConnectionH1::handle_write` that parses a pipelined
+request. Both also count `http.frontend_parse_errors`.
 
 The clause cannot fire for an H2 request: `kawa::h2::headers::decode_head` already
 refuses a `:path` carrying `#` with `RejectReason::InvalidPath`

@@ -2919,6 +2919,23 @@ pub(crate) mod tests {
         );
     }
 
+    /// Listen on `address`, which nothing should hold any more. A child forked by another
+    /// test can still have a copy of the descriptor that did, until it calls exec.
+    fn bind_once_free(address: std::net::SocketAddr) -> std::io::Result<std::net::TcpListener> {
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match std::net::TcpListener::bind(address) {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AddrInUse
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                bound => return bound,
+            }
+        }
+    }
+
     #[test]
     fn legacy_reconciliation_forwards_original_tcp_and_udp_queues() {
         use std::{
@@ -3008,9 +3025,9 @@ pub(crate) mod tests {
         assert_eq!(&buffer[..size], payload);
         assert_eq!(peer, udp_client.local_addr().unwrap());
 
-        TcpListener::bind(removed_addr).expect("the removed listening descriptor was closed");
+        bind_once_free(removed_addr).expect("the removed listening descriptor was closed");
         drop(added);
-        TcpListener::bind(added_addr).expect("the newly active address can bind normally");
+        bind_once_free(added_addr).expect("the newly active address can bind normally");
     }
 
     /// A TCP listener and a UDP socket bound to the same loopback address, so
@@ -3062,6 +3079,63 @@ pub(crate) mod tests {
                 reconcile_legacy_listeners(StagedListeners(Some(returned)), original, &requested)
                     .is_err()
             );
+        }
+    }
+
+    /// A worker of an older version puts a label on each socket that it hands back, and the
+    /// next worker serves the listener that this label names. The kernel has to agree.
+    ///
+    /// To SEE THIS RED, drop one of the conditions of `legacy_socket_matches`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn legacy_reconciliation_asks_the_kernel_what_each_socket_is() {
+        use std::{
+            net::TcpListener,
+            os::{fd::OwnedFd, unix::net::UnixStream},
+        };
+
+        use socket2::{Domain, Socket, Type};
+
+        use super::ListenerKey;
+
+        let at = |ip: [u8; 4], port: u16| ListenerKey::from(SocketAddr::from((ip, port)));
+        let listening = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listening.local_addr().unwrap();
+        let copy = || OwnedFd::from(listening.try_clone().unwrap());
+        let bound = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        bound
+            .bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
+            .unwrap();
+        let bound_to = bound.local_addr().unwrap().as_socket().unwrap();
+        let unbound = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+        let (unix, _peer) = UnixStream::pair().unwrap();
+
+        let of_another_ip = at([127, 0, 0, 2], address.port());
+        let of_an_interface = ListenerKey::new(address, Some("lo"));
+        for (socket, key, fd, is_udp, is_taken) in [
+            ("the right one", address.into(), copy(), false, true),
+            ("on any port", at([127, 0, 0, 1], 0), copy(), false, true),
+            ("on another IP", of_another_ip, copy(), false, false),
+            ("on no interface", of_an_interface, copy(), false, false),
+            ("that is deaf", bound_to.into(), bound.into(), false, false),
+            ("on no port", at([0; 4], 0), unbound.into(), true, false),
+            ("of no IP", address.into(), unix.into(), false, false),
+        ] {
+            let mut returned = Listeners::default();
+            let entries = if is_udp {
+                &mut returned.udp
+            } else {
+                &mut returned.http
+            };
+            entries.push((key, fd.into_raw_fd()));
+            let manifest = listener_manifest(&returned);
+            let staged = StagedListeners(Some(returned));
+            let taken = reconcile_legacy_listeners(staged, Some(&manifest), &manifest)
+                .map(|listeners| StagedListeners(Some(listeners)));
+            assert_eq!(taken.is_ok(), is_taken, "a socket {socket}");
+            if let Err(reason) = taken {
+                assert!(reason.contains("does not match"), "{socket}: {reason}");
+            }
         }
     }
 

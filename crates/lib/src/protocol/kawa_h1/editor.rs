@@ -8,6 +8,7 @@
 
 use std::{
     borrow::Cow,
+    fmt::Write as _,
     io::Write as _,
     net::{IpAddr, SocketAddr},
     rc::Rc,
@@ -675,17 +676,20 @@ pub struct HttpContext {
     /// exactly that phrase, a copy otherwise (`standard_reason`)
     pub reason: Option<Cow<'static, str>>,
     // ---------- Additional optional data
+    /// Value of the `User-Agent` header, as the access log records it
+    /// (`logged_value`).
     pub user_agent: Option<String>,
     /// Value of the `x-request-id` header observed (if propagated from the
     /// client/upstream LB) or generated (from `self.id`). Universal correlation
     /// header — populated unconditionally by `on_request_headers` so the access
-    /// log can record the exact value forwarded to the backend. `Rc` because
-    /// a generated value is the one rendering of `self.id` that the forwarded
-    /// `X-Request-Id` and both correlation headers share
-    /// (`kawa::Store::Shared`).
+    /// log can record the value forwarded to the backend, whatever its octets
+    /// (`logged_value`). `Rc` because a generated value is the one rendering
+    /// of `self.id` that the forwarded `X-Request-Id` and both correlation
+    /// headers share (`kawa::Store::Shared`).
     pub x_request_id: Option<Rc<str>>,
-    /// Verbatim value of the client-supplied `X-Forwarded-For` header as
-    /// observed before Sōzu appended its own hop. Captured here, not at
+    /// Value of the client-supplied `X-Forwarded-For` header as observed
+    /// before Sōzu appended its own hop, verbatim but for the octets that
+    /// are not UTF-8 (`logged_value`). Captured here, not at
     /// request edit time, so the access log records the upstream-attested
     /// chain even when Sōzu also appends its own peer to the forwarded
     /// header. `None` if the request had no `X-Forwarded-For` header.
@@ -1048,6 +1052,39 @@ fn standard_reason(code: u16) -> Option<&'static str> {
         "a registered reason phrase is a non-empty single-line token"
     );
     Some(phrase)
+}
+
+/// A value of a message as the access log records it: the value itself when
+/// it is UTF-8. In any other, each octet that is not part of a character is
+/// written `%XX`, as the text format writes each octet that is not printable
+/// ASCII (`write_client_value`, `crates/command/src/logging/display.rs`).
+///
+/// RFC 9110 §5.5 lets a field value hold any octet above 0x7F (obs-text), and
+/// Sōzu forwards such a value unchanged. The access log keeps it too, in a
+/// form that a protobuf `string` can hold.
+fn logged_value(value: &[u8]) -> Cow<'_, str> {
+    if let Ok(value) = from_utf8(value) {
+        return Cow::Borrowed(value);
+    }
+    let escaped: usize = value.utf8_chunks().map(|chunk| chunk.invalid().len()).sum();
+    debug_assert!(
+        escaped > 0,
+        "a value that is not UTF-8 holds an octet to escape"
+    );
+    let length = value.len() + 2 * escaped;
+    let mut logged = String::with_capacity(length);
+    for chunk in value.utf8_chunks() {
+        logged.push_str(chunk.valid());
+        for octet in chunk.invalid() {
+            write!(logged, "%{octet:02X}").expect("writing to a String never fails");
+        }
+    }
+    debug_assert_eq!(
+        logged.len(),
+        length,
+        "an escape writes one octet in three, and nothing else changes"
+    );
+    Cow::Owned(logged)
 }
 
 /// Whether `kawa` carries a non-elided `Content-Length` whose value is not
@@ -1696,8 +1733,7 @@ impl HttpContext {
                             self.xff_chain = header
                                 .val
                                 .data_opt(buf)
-                                .and_then(|data| from_utf8(data).ok())
-                                .map(ToOwned::to_owned);
+                                .map(|data| logged_value(data).into_owned());
                         }
                         header.elide();
                         // Post: the client value never reaches the backend.
@@ -1756,8 +1792,7 @@ impl HttpContext {
                         self.xff_chain = header
                             .val
                             .data_opt(buf)
-                            .and_then(|data| from_utf8(data).ok())
-                            .map(ToOwned::to_owned);
+                            .map(|data| logged_value(data).into_owned());
                         x_for = Some(header);
                     } else if compare_no_case(key, b"X-Real-IP") && self.elide_x_real_ip {
                         // Anti-spoofing: a client cannot supply its own
@@ -1809,8 +1844,7 @@ impl HttpContext {
                         self.user_agent = header
                             .val
                             .data_opt(buf)
-                            .and_then(|data| from_utf8(data).ok())
-                            .map(ToOwned::to_owned);
+                            .map(|data| logged_value(data).into_owned());
                     } else if compare_no_case(key, b"X-Request-Id") {
                         // RFC: not standardized, but the de-facto correlation
                         // header used by Envoy/HAProxy/most LBs. Preserve the
@@ -1820,8 +1854,7 @@ impl HttpContext {
                         self.x_request_id = header
                             .val
                             .data_opt(buf)
-                            .and_then(|data| from_utf8(data).ok())
-                            .map(Rc::from);
+                            .map(|data| Rc::from(logged_value(data)));
                     } else {
                         #[cfg(feature = "opentelemetry")]
                         if compare_no_case(key, b"traceparent") {
@@ -2227,16 +2260,15 @@ impl HttpContext {
             // copied: the access log records the wire bytes either way.
             self.reason = reason
                 .data_opt(buf)
-                .and_then(|data| from_utf8(data).ok())
                 .map(|data| match standard_reason(*code) {
-                    Some(phrase) if phrase == data => Cow::Borrowed(phrase),
-                    _ => Cow::Owned(data.to_owned()),
+                    Some(phrase) if phrase.as_bytes() == data => Cow::Borrowed(phrase),
+                    _ => Cow::Owned(logged_value(data).into_owned()),
                 });
-            // Post: the captured reason is the wire reason, byte for byte,
-            // whichever representation carries it.
+            // Post: the captured reason is the wire reason, as the access log
+            // records it, whichever representation carries it.
             debug_assert_eq!(
-                self.reason.as_deref().map(str::as_bytes),
-                reason.data_opt(buf).filter(|data| from_utf8(data).is_ok()),
+                self.reason.as_deref(),
+                reason.data_opt(buf).map(logged_value).as_deref(),
                 "the captured reason must be the backend's own bytes"
             );
             debug_assert!(
@@ -2757,6 +2789,12 @@ impl HttpContext {
         self.user_agent = None;
         self.x_request_id = None;
         self.xff_chain = None;
+        // Written once the whole head is read, so an answer that comes before (a 400,
+        // a 408) would be logged under the trace of the previous request.
+        #[cfg(feature = "opentelemetry")]
+        {
+            self.otel = None;
+        }
         self.redirect_location = None;
         self.www_authenticate = None;
         self.original_authority = None;
@@ -2819,6 +2857,8 @@ impl HttpContext {
                 && self.upgrade_offer.is_empty(),
             "reset() must clear all request-scoped state"
         );
+        #[cfg(feature = "opentelemetry")]
+        debug_assert!(self.otel.is_none(), "reset() must forget the trace too");
         debug_assert!(
             self.keep_alive_backend && self.keep_alive_frontend,
             "reset() must restore keep-alive to its optimistic default"
@@ -3338,6 +3378,21 @@ mod tests {
     #[cfg(feature = "opentelemetry")]
     mod otel {
         use super::super::*;
+        use super::make_context;
+
+        /// The access log of a request that Sōzu answers before it has read its head
+        /// (a 400, a 408) gave the trace of the request before it on the connection.
+        ///
+        /// TO SEE THIS RED: delete `self.otel = None` in `HttpContext::reset`.
+        #[test]
+        fn reset_forgets_the_trace_of_the_previous_request() {
+            let mut ctx = make_context();
+            ctx.otel = Some(Default::default());
+
+            ctx.reset(Ulid::generate());
+
+            assert!(ctx.otel.is_none());
+        }
 
         #[test]
         fn test_parse_hex_valid() {
@@ -4347,6 +4402,136 @@ mod tests {
             );
             ctx.reset(Ulid::generate());
         }
+    }
+
+    /// The access log records a value as it came when it is UTF-8, and with
+    /// `%XX` for each octet that is not part of a character otherwise: alone,
+    /// at the end of a value that cuts a character, in an overlong form or in
+    /// a surrogate.
+    ///
+    /// TO SEE THIS RED: write `String::from_utf8_lossy(value)` instead. The
+    /// first value that is not UTF-8 then reads `caf\u{fffd} 1.0`.
+    #[test]
+    fn a_logged_value_escapes_what_is_not_utf8_and_nothing_else() {
+        let cases: [(&[u8], &str); 11] = [
+            (b"", ""),
+            (b"curl/8.18.0", "curl/8.18.0"),
+            (b"100%25", "100%25"),
+            ("caf\u{e9} \u{1f980}".as_bytes(), "caf\u{e9} \u{1f980}"),
+            (b"caf\xe9 1.0", "caf%E9 1.0"),
+            (b"\xff\xa0", "%FF%A0"),
+            (b"a\xc3\xa9\xe9b", "a\u{e9}%E9b"),
+            (b"cut \xe2\x82", "cut %E2%82"),
+            (b"cut \xe2\x82, then more", "cut %E2%82, then more"),
+            (b"\xc0\xaf", "%C0%AF"),
+            (b"\xed\xa0\x80", "%ED%A0%80"),
+        ];
+        for (value, logged) in cases {
+            assert_eq!(logged_value(value), logged, "{}", value.escape_ascii());
+            assert_eq!(
+                matches!(logged_value(value), Cow::Borrowed(_)),
+                from_utf8(value).is_ok(),
+                "a value that is UTF-8 is not copied, and no other is borrowed"
+            );
+        }
+        for octet in 0x80..=0xffu8 {
+            assert_eq!(logged_value(&[octet]), format!("%{octet:02X}"));
+        }
+    }
+
+    /// A client can send a field value that is not UTF-8, over HTTP/2 or to
+    /// the tolerant HTTP/1.1 parser. Sōzu forwards it unchanged, and the
+    /// access log holds it.
+    ///
+    /// TO SEE THIS RED: in `on_request_headers`, record one of the three
+    /// values with `.and_then(|data| from_utf8(data).ok())`. The user agent
+    /// and the chain are then `None`, and an `X-Request-Id` fails the
+    /// assertion that the forwarded one is recorded.
+    #[test]
+    fn a_client_value_that_is_not_utf8_is_forwarded_and_recorded() {
+        const FIELDS: [(&[u8], &[u8]); 3] = [
+            (b"user-agent", b"caf\xe9 1.0"),
+            (b"x-request-id", b"\xff\xa0-17"),
+            (b"x-forwarded-for", b"192.0.2.7, \xff"),
+        ];
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        let mut request: GenericHttpStream = kawa::Kawa::new(
+            kawa::Kind::Request,
+            kawa::Buffer::new(
+                pool.checkout()
+                    .expect("the test pool must hand out a buffer"),
+            ),
+        );
+        request.detached.status_line = kawa::StatusLine::Request {
+            version: kawa::Version::V20,
+            method: kawa::Store::Static(b"GET"),
+            uri: kawa::Store::Static(b"/"),
+            authority: kawa::Store::Static(b"example.com"),
+            path: kawa::Store::Static(b"/"),
+        };
+        for (key, val) in FIELDS {
+            request.push_block(kawa::Block::Header(kawa::Pair {
+                key: kawa::Store::Static(key),
+                val: kawa::Store::Static(val),
+            }));
+        }
+        let mut ctx = make_context();
+
+        kawa::h1::ParserCallbacks::on_headers(&mut ctx, &mut request);
+
+        assert_eq!(ctx.user_agent.as_deref(), Some("caf%E9 1.0"));
+        assert_eq!(ctx.x_request_id.as_deref(), Some("%FF%A0-17"));
+        assert_eq!(ctx.xff_chain.as_deref(), Some("192.0.2.7, %FF"));
+        let forwarded = |name: &[u8]| {
+            let buf = request.storage.buffer();
+            let mut values = request.blocks.iter().filter_map(|block| match block {
+                kawa::Block::Header(pair) if compare_no_case(pair.key.data(buf), name) => {
+                    Some(pair.val.data(buf).to_vec())
+                }
+                _ => None,
+            });
+            let value = values.next();
+            assert_eq!(values.next(), None, "one line per name");
+            value
+        };
+        assert_eq!(forwarded(b"user-agent").as_deref(), Some(FIELDS[0].1));
+        assert_eq!(forwarded(b"x-request-id").as_deref(), Some(FIELDS[1].1));
+        let extended = [FIELDS[2].1, b", 10.0.0.1"].concat();
+        assert_eq!(
+            forwarded(b"x-forwarded-for").as_deref(),
+            Some(extended.as_slice()),
+            "Sōzu adds its hop behind the octets of the client"
+        );
+    }
+
+    /// A backend whose reason phrase is in Latin-1, which RFC 9112 §4 allows
+    /// (obs-text) and the tolerant parser accepts: the access log holds the
+    /// phrase.
+    ///
+    /// TO SEE THIS RED: in `on_response_headers`, record the reason with
+    /// `.and_then(|data| from_utf8(data).ok())`. The assertion behind it
+    /// fails, `None` against the phrase.
+    #[test]
+    fn a_reason_that_is_not_utf8_is_recorded() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        let mut response: GenericHttpStream = kawa::Kawa::new(
+            kawa::Kind::Response,
+            kawa::Buffer::new(
+                pool.checkout()
+                    .expect("the test pool must hand out a buffer"),
+            ),
+        );
+        response.detached.status_line = kawa::StatusLine::Response {
+            version: kawa::Version::V11,
+            code: 404,
+            status: kawa::Store::Static(b"404"),
+            reason: kawa::Store::Static(b"Non trouv\xe9"),
+        };
+        let mut ctx = make_context();
+
+        kawa::h1::ParserCallbacks::on_headers(&mut ctx, &mut response);
+
+        assert_eq!(ctx.reason.as_deref(), Some("Non trouv%E9"));
     }
 
     /// `render_ulid` agrees with `Ulid`'s own `Display` at both ends of the

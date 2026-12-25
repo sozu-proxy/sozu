@@ -227,6 +227,52 @@ fn test_udp_basic_forward_and_return() {
     );
 }
 
+/// The backend restarts under a client that keeps its socket. The datagram sent while
+/// nothing listened is lost, and the first one sent once the backend is back arrives.
+///
+/// TO SEE THIS RED: in `UdpListenerSession::update_readiness`
+/// (`crates/lib/src/udp.rs`), return as soon as the event is not readable.
+fn try_udp_backend_restart_loses_one_datagram() -> State {
+    let (mut worker, backends, front) = setup_udp_test(
+        "UDP-BACKEND-RESTART",
+        udp_cluster(CLUSTER, LoadBalancingAlgorithms::RoundRobin),
+        1,
+    );
+    let client = UdpClient::new("CLIENT", front);
+    let backend = UdpBackend::bind("BK0", backends[0], 1).spawn();
+    let before = client.round_trip(b"before", RT);
+    backend.stop();
+
+    // Refused at once on the loopback, so this wait ends without an answer.
+    let during = client.round_trip(b"during", Duration::from_millis(300));
+
+    let backend = UdpBackend::bind("BK0", backends[0], 1).spawn();
+    let after = client.round_trip(b"after", RT);
+    let received = backend.payloads_utf8();
+    backend.stop();
+
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+    println!("before={before:?} during={during:?} after={after:?} received={received:?}");
+    if before.is_some() && during.is_none() && after.is_some() && received == ["after"] && stopped {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_udp_backend_restart_loses_one_datagram() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "UDP: a backend that is back gets the next datagram of a flow",
+            try_udp_backend_restart_loses_one_datagram,
+        ),
+        State::Success,
+    );
+}
+
 // =========================================================================
 // Test 2: round-robin distribution across two backends
 //

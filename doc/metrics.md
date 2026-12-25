@@ -29,3 +29,16 @@ Sōzu exposes the following metrics for monitoring:
 ```bash
 sozu -c /etc/config.toml metrics get
 ```
+
+Three options filter the answer, and hold together when several are given. Each
+takes a list of values, separated by commas:
+
+| Option | What is shown |
+|--------|---------------|
+| `--names` | only the metrics of these names, for the main process, the workers, the clusters and the backends |
+| `--clusters` | only these clusters, each with all its backends |
+| `--backends` | only these backends, under every cluster that has one of this id. With `--clusters`, only in these clusters |
+
+A cluster has metrics from its first request on, and so does a backend with
+`detail = "backend"` in `[metrics]`. The answer names the ids that no worker has
+a metric for, and says how many workers gave their metrics when some did not.

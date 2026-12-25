@@ -1820,6 +1820,10 @@ impl ConnectionH1 {
                                     || stream.context.authority.is_none()
                                     || stream.context.path.is_none());
                             if is_error || malformed {
+                                // As `Self::handle_read` counts one that comes alone.
+                                if is_error {
+                                    incr!(names::http::FRONTEND_PARSE_ERRORS);
+                                }
                                 let answers_rc = stream.answers.clone();
                                 let answers = answers_rc.borrow();
                                 let status = if is_head_over_buffer(&stream.front) {

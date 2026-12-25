@@ -663,10 +663,13 @@ impl LocalDrain {
             .into());
         }
 
-        let worker_metrics = match (cluster_ids.is_empty(), backend_ids.is_empty()) {
-            (false, _) => self.query_clusters(cluster_ids, metric_names)?,
-            (true, false) => self.query_backends(backend_ids, metric_names)?,
-            (true, true) => self.dump_all_metrics(metric_names)?,
+        let worker_metrics = if cluster_ids.is_empty() && backend_ids.is_empty() {
+            self.dump_all_metrics(metric_names)?
+        } else {
+            WorkerMetrics {
+                proxy: BTreeMap::new(),
+                clusters: self.query_ids(cluster_ids, backend_ids, metric_names),
+            }
         };
 
         Ok(ContentType::WorkerMetrics(worker_metrics).into())
@@ -765,68 +768,68 @@ impl LocalDrain {
         )))
     }
 
-    fn query_clusters(
-        &mut self,
+    /// The metrics of the clusters and of the backends that a query names.
+    ///
+    /// - Clusters alone: each of them, with all its backends.
+    /// - Backends alone: these backends, under every cluster that has one of
+    ///   them. The id of a backend is its own in its cluster only.
+    /// - Both: the named clusters, with the named backends and no other.
+    ///
+    /// An id this worker has no metric for is left out, and the others are
+    /// answered. A row starts with the first metric recorded for it, so a
+    /// worker knows nothing of a cluster whose traffic went to another one:
+    /// an error here would lose what this worker does know.
+    fn query_ids(
+        &self,
         cluster_ids: &[String],
-        metric_names: &[String],
-    ) -> Result<WorkerMetrics, MetricError> {
-        debug!("Querying cluster with ids: {:?}", cluster_ids);
-        let mut clusters: BTreeMap<String, ClusterMetrics> = BTreeMap::new();
-
-        for cluster_id in cluster_ids {
-            clusters.insert(
-                cluster_id.to_owned(),
-                self.metrics_of_one_cluster(cluster_id, metric_names)?,
-            );
-        }
-
-        trace!("query result: {:#?}", clusters);
-        Ok(WorkerMetrics {
-            proxy: BTreeMap::new(),
-            clusters,
-        })
-    }
-
-    fn query_backends(
-        &mut self,
         backend_ids: &[String],
         metric_names: &[String],
-    ) -> Result<WorkerMetrics, MetricError> {
-        let mut clusters: BTreeMap<String, ClusterMetrics> = BTreeMap::new();
-
-        for backend_id in backend_ids {
-            // find the cluster
-            let (cluster_id, cluster) = match self
-                .cluster_metrics
+    ) -> BTreeMap<String, ClusterMetrics> {
+        let rows: Vec<(&String, &LocalClusterMetrics)> = if cluster_ids.is_empty() {
+            self.cluster_metrics
                 .iter()
-                .find(|(_, cluster)| cluster.contains_backend(backend_id))
-            {
-                Some(cluster) => cluster,
-                None => continue,
-            };
-
-            let backend_metrics = cluster
-                .backends
+                .filter(|(_, row)| backend_ids.iter().any(|id| row.contains_backend(id)))
+                .collect()
+        } else {
+            cluster_ids
                 .iter()
-                .map(|(backend_id, metrics)| {
-                    backend_to_filtered_metrics(backend_id, metrics, metric_names)
-                })
-                .collect();
+                .filter_map(|id| self.cluster_metrics.get_key_value(id))
+                .collect()
+        };
 
-            clusters.insert(
-                cluster_id.to_owned(),
-                ClusterMetrics {
-                    cluster: BTreeMap::new(),
-                    backends: backend_metrics,
-                },
-            );
-        }
+        let clusters: BTreeMap<String, ClusterMetrics> = rows
+            .into_iter()
+            .map(|(cluster_id, row)| {
+                let cluster = if cluster_ids.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    row.cluster.to_filtered_metrics(metric_names)
+                };
+                let backends = row
+                    .backends
+                    .iter()
+                    .filter(|(id, _)| backend_ids.is_empty() || backend_ids.contains(id))
+                    .map(|(id, metrics)| backend_to_filtered_metrics(id, metrics, metric_names))
+                    .collect();
+                (cluster_id.to_owned(), ClusterMetrics { cluster, backends })
+            })
+            .collect();
 
+        debug_assert!(
+            clusters
+                .keys()
+                .all(|id| cluster_ids.is_empty() || cluster_ids.contains(id)),
+            "a query must answer with no cluster that it does not name"
+        );
+        debug_assert!(
+            clusters
+                .values()
+                .flat_map(|cluster| &cluster.backends)
+                .all(|backend| backend_ids.is_empty() || backend_ids.contains(&backend.backend_id)),
+            "a query must answer with no backend that it does not name"
+        );
         trace!("query result: {:#?}", clusters);
-        Ok(WorkerMetrics {
-            proxy: BTreeMap::new(),
-            clusters,
-        })
+        clusters
     }
 
     fn receive_cluster_metric(
@@ -1903,5 +1906,81 @@ mod tests {
             }
         }
         assert_eq!(actual, expected);
+    }
+
+    /// `--backends` gave every backend of the cluster of the one it names, and only those
+    /// of the first cluster that has this id. With `--clusters`, it was ignored. And one
+    /// cluster without a metric in this worker made it answer nothing about the others.
+    ///
+    /// TO SEE THIS RED: in `query_ids`, take the backends of a row without the filter, or
+    /// stop at the first row that has a named backend, or answer an error for a cluster
+    /// without a row.
+    #[test]
+    fn a_query_answers_with_what_it_names_and_no_more() {
+        const NAME: &str = "bytes_in";
+        let mut drain = LocalDrain::new("prefix".to_string());
+        // The id `web-0` is taken in both clusters, by two backends.
+        for (cluster, backends) in [
+            ("alpha", ["web-0", "alpha-1"]),
+            ("beta", ["web-0", "beta-1"]),
+        ] {
+            drain.receive_metric(NAME, Some(cluster), None, MetricValue::Count(1));
+            for backend in backends {
+                drain.receive_metric(NAME, Some(cluster), Some(backend), MetricValue::Count(1));
+            }
+        }
+        // The answer, one line for each cluster: does it have its own metrics, and which
+        // backends come with it.
+        let mut ask = |clusters: &[&str], backends: &[&str]| -> Vec<(String, bool, Vec<String>)> {
+            let to_strings = |ids: &[&str]| ids.iter().map(ToString::to_string).collect();
+            let answer = drain
+                .query(&QueryMetricsOptions {
+                    cluster_ids: to_strings(clusters),
+                    backend_ids: to_strings(backends),
+                    ..Default::default()
+                })
+                .expect("an id without a metric is no error");
+            let Some(ContentType::WorkerMetrics(metrics)) = answer.content_type else {
+                panic!("a query of metrics is answered with metrics");
+            };
+            metrics
+                .clusters
+                .into_iter()
+                .map(|(id, row)| {
+                    let backends = row.backends.into_iter().map(|backend| backend.backend_id);
+                    (id, !row.cluster.is_empty(), backends.collect())
+                })
+                .collect()
+        };
+        let row = |cluster: &str, own: bool, backends: &[&str]| {
+            let backends = backends.iter().map(ToString::to_string).collect();
+            (cluster.to_owned(), own, backends)
+        };
+
+        assert_eq!(ask(&[], &["alpha-1"]), [row("alpha", false, &["alpha-1"])]);
+        assert_eq!(
+            ask(&[], &["web-0"]),
+            [
+                row("alpha", false, &["web-0"]),
+                row("beta", false, &["web-0"])
+            ],
+            "the id of a backend is its own in its cluster only"
+        );
+        assert_eq!(
+            ask(&["alpha"], &[]),
+            [row("alpha", true, &["alpha-1", "web-0"])]
+        );
+        assert_eq!(
+            ask(&["beta"], &["web-0", "alpha-1"]),
+            [row("beta", true, &["web-0"])],
+            "both filters hold"
+        );
+        assert_eq!(
+            ask(&["gamma", "beta", "beta"], &[]),
+            [row("beta", true, &["beta-1", "web-0"])],
+            "a cluster without a metric does not take the others with it"
+        );
+        assert!(ask(&["gamma"], &[]).is_empty());
+        assert!(ask(&[], &["gamma-1"]).is_empty());
     }
 }

@@ -30,7 +30,7 @@ use kawa::response::{
     holds_bytes_behind_interim_head, holds_protocol_switch, holds_whole_response,
 };
 use mio::{Interest, Token, net::TcpStream};
-use rand::{SeedableRng, rngs::StdRng};
+use rand::rngs::StdRng;
 use rusty_ulid::Ulid;
 use sozu_command::{
     logging::ansi_palette, proto::command::ObserveMode, ready::Ready, state::ClusterId,
@@ -1304,12 +1304,13 @@ pub struct Context<L: ListenerHandler + L7ListenerHandler> {
     /// replaces the second with a field the embedder owns, exactly as
     /// [`Self::now_wall_ms`] replaces the first.
     ///
-    /// Seeded once per session in [`Self::new`] from `rand::rng()` — the
-    /// same OS-backed reseeding CSPRNG `Ulid::generate()` draws from, so the
-    /// unpredictability of a request id is unchanged. A request id that
-    /// repeats across sessions would be a regression, so nothing in the mux
-    /// re-seeds it; a deterministic simulator assigns this field directly
-    /// after construction instead.
+    /// Seeded once per session in [`Self::new`] from `clock::entropy`: in a
+    /// worker, `rand::rng()`, the same OS-backed reseeding CSPRNG
+    /// `Ulid::generate()` draws from, so the unpredictability of a request id is
+    /// unchanged. A request id that repeats across sessions would be a
+    /// regression, so nothing in the mux re-seeds it. A deterministic simulator
+    /// holds the clock ([`clock::GivenClock`]), or assigns this field directly
+    /// after construction.
     pub request_id_rng: StdRng,
     /// Backend accounting the core decided and the embedder has not performed
     /// yet (#1340, Question 12).
@@ -1393,7 +1394,7 @@ impl<L: ListenerHandler + L7ListenerHandler> Context<L> {
             tls_alpn: None,
             now: clock::now(),
             now_wall_ms: clock::unix_millis(),
-            request_id_rng: StdRng::from_rng(&mut rand::rng()),
+            request_id_rng: clock::entropy(),
             backend_deltas: Vec::new(),
             client_bytes_out: 0,
             loop_limit_bytes_out: None,
@@ -3561,6 +3562,12 @@ impl<
         let socket = match dialed {
             Ok(socket) => socket,
             Err(io_error) => {
+                incr!(
+                    names::backend::CONNECTIONS_ERROR,
+                    Some(&cluster_id),
+                    Some(&backend.backend_id),
+                    backend.metric_incarnation()
+                );
                 context.backend_deltas.push(BackendDelta {
                     slot: backend.slot(),
                     change: BackendChange::DialFailed(context.now),
@@ -3987,7 +3994,7 @@ impl<
                                 // `active_requests` charge below is a delta.
                                 let Some(handle) = self.backend_registry.get(backend.slot()) else {
                                     error!(
-                                        "{} connected backend names a slot this session never                                          minted: {:?}",
+                                        "{} connected backend names a slot this session never minted: {:?}",
                                         log_context_lite!(self),
                                         backend
                                     );
@@ -4133,7 +4140,7 @@ impl<
                                 // only the health counters — not the ledger.
                                 let Some(handle) = self.backend_registry.get(backend.slot()) else {
                                     error!(
-                                        "{} failed backend names a slot this session never                                          minted: {:?}",
+                                        "{} failed backend names a slot this session never minted: {:?}",
                                         log_context_lite!(self),
                                         backend
                                     );
@@ -6943,6 +6950,18 @@ mod tests {
         std::net::TcpStream,
         std::net::TcpStream,
     ) {
+        response_behind_a_closed_window_to(pool, true)
+    }
+
+    /// [`response_behind_a_closed_window`], for a request that has ended or not.
+    fn response_behind_a_closed_window_to(
+        pool: &Rc<RefCell<Pool>>,
+        request_has_ended: bool,
+    ) -> (
+        Mux<mio::net::TcpStream, test_support::TestListener>,
+        std::net::TcpStream,
+        std::net::TcpStream,
+    ) {
         /// SETTINGS_INITIAL_WINDOW_SIZE = 0.
         const NO_WINDOW: [u8; 15] = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0];
         const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody";
@@ -6951,7 +6970,11 @@ mod tests {
         let (mut mux, mut client) = h2_mux_past_preface(pool);
         let mut encoder = crate::protocol::mux::hpack::Encoder::new();
         let mut frames = NO_WINDOW.to_vec();
-        frames.extend(h2_get_frame(&mut encoder, 1, b"/held"));
+        let mut request = h2_get_frame(&mut encoder, 1, b"/held");
+        if !request_has_ended {
+            request[4] &= !parser::FLAG_END_STREAM;
+        }
+        frames.extend(request);
         let slots = read_h2_requests(&mut mux, &mut client, &frames, 1);
         let mut backend = link_to_new_h1_backend(&mut mux, slots[0], BACKEND);
         backend_reads_request(&mut mux, &mut backend, "/held");
@@ -6974,6 +6997,60 @@ mod tests {
             "premise: the body waits for the window of the client"
         );
         (mux, client, backend)
+    }
+
+    /// A client that does not take its response keeps the stream from idling with
+    /// what it sends now and then: a byte of its request, or room for one byte of
+    /// the response. The stream is reset all the same, once the response has waited
+    /// for the idle timeout. The metrics tell this reset from that of an idle
+    /// stream, and the second drip from the first.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::poll_write_target`
+    /// (`crates/lib/src/protocol/mux/h2.rs`), do not call `arm_fc_stall`. Or make
+    /// `fc_stall_budget_decision` (same file) clear the stall as soon as `consumed`
+    /// is over 0: the second drip then holds the stream.
+    #[test]
+    fn a_response_that_waits_for_a_dripping_client_is_reset() {
+        const ONE_OF_THE_REQUEST: &[u8] = &[0, 0, 1, 0, 0, 0, 0, 0, 1, b'x'];
+        const ROOM_FOR_ONE: &[u8] = &[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 1];
+        /// Two drips are closer than the idle timeout, and the third comes after it.
+        const BETWEEN_TWO: Duration = Duration::from_secs(50);
+        assert!(BETWEEN_TWO * 2 < STAGED_BACK_TIMEOUT && BETWEEN_TWO * 3 > STAGED_BACK_TIMEOUT);
+
+        // What each drip adds to `reaped`, in its order.
+        let reaped = || {
+            [
+                names::h2::STREAMS_REAPED_WINDOW_STALL,
+                names::h2::STREAMS_REAPED_STALL_BUDGET,
+                names::h2::STREAMS_REAPED_IDLE_TIMEOUT,
+            ]
+            .map(h2::tests::proxy_counter)
+        };
+        for (drip, added) in [(ONE_OF_THE_REQUEST, [1, 0, 0]), (ROOM_FOR_ONE, [1, 1, 0])] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16_384)));
+            let (mut mux, mut client, _backend) = response_behind_a_closed_window_to(&pool, false);
+            let before = reaped();
+            let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+            for _ in 0..2 {
+                clock.advance(BETWEEN_TWO);
+                deliver(&mut mux, Token(0), &mut client, drip);
+                serve(&mut mux);
+                assert_eq!(reaped(), before, "the response has not waited long enough");
+            }
+            clock.advance(BETWEEN_TWO);
+            deliver(&mut mux, Token(0), &mut client, drip);
+            serve(&mut mux);
+            let expected: [i64; 3] = std::array::from_fn(|at| before[at] + added[at]);
+            assert_eq!(reaped(), expected, "the drip {drip:?}");
+
+            let mut received = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while h2_reset_codes(&received, 1).is_empty() && Instant::now() < deadline {
+                drain_into(&mut client, &mut received);
+            }
+            const CANCEL: u32 = 8;
+            assert_eq!(h2_reset_codes(&received, 1), [CANCEL], "{received:?}");
+        }
     }
 
     /// One `Mux::ready` pass, and how many times it reached
@@ -14522,6 +14599,50 @@ mod tests {
         }
         let received = String::from_utf8_lossy(&received);
         assert!(received.contains("\r\n\r\nokHTTP/1.1 413 "), "{received:?}");
+    }
+
+    /// A request that does not parse counts in `http.frontend_parse_errors` when it
+    /// waited in the buffer behind another one, as it does when it comes alone. It
+    /// was answered 400 without being counted.
+    ///
+    /// TO SEE THIS RED: drop the increment in `ConnectionH1::handle_write`
+    /// (`crates/lib/src/protocol/mux/h1.rs`).
+    #[test]
+    fn a_pipelined_request_that_does_not_parse_is_counted() {
+        const BACKEND: Token = Token(1);
+        let refused = || h2::tests::proxy_counter(names::http::FRONTEND_PARSE_ERRORS);
+        let before = refused();
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 2048)));
+        let (mut mux, mut client) = h1_mux_with_idle_stream(&pool, Duration::from_secs(60));
+        let Connection::H1(h1) = &mut mux.frontend else {
+            unreachable!("the helper builds an H1 frontend")
+        };
+        h1.stream = Some(0);
+        let requests = b"GET / HTTP/1.1\r\nHost: a\r\n\r\nNOT A REQUEST\r\n\r\n";
+        let slot = read_h2_requests(&mut mux, &mut client, requests, 1)[0];
+        let mut back_peer = link_to_new_h1_backend(&mut mux, slot, BACKEND);
+        backend_reads_request(&mut mux, &mut back_peer, "/");
+        assert_eq!(
+            refused(),
+            before,
+            "premise: the first request is a good one"
+        );
+
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        deliver(&mut mux, BACKEND, &mut back_peer, response);
+        let mut received = Vec::new();
+        for _ in 0..200 {
+            serve(&mut mux);
+            drain_into(&mut client, &mut received);
+            if received.len() > response.len() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let received = String::from_utf8_lossy(&received);
+        assert!(received.contains("\r\n\r\nokHTTP/1.1 400 "), "{received:?}");
+        assert_eq!(refused(), before + 1);
     }
 
     /// An HTTP/2 client gets the 507 of a response head that does not fit in the

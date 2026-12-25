@@ -34,7 +34,7 @@ use sozu_command_lib::{
         QueryCertificatesFilters, QueryHealthChecks, QueryMetricsOptions, Request, ResponseContent,
         ResponseStatus, RunState, SetMetricDetail, SoftStop, Status, UpdateHttpListenerConfig,
         UpdateHttpsListenerConfig, UpdateTcpListenerConfig, UpdateUdpListenerConfig, WorkerInfo,
-        WorkerInfos, WorkerResponse, WorkerResponses, request::RequestType,
+        WorkerInfos, WorkerMetrics, WorkerResponse, WorkerResponses, request::RequestType,
         response_content::ContentType,
     },
     proto::display::{format_request_type, forwarded_headers_label},
@@ -5754,9 +5754,10 @@ impl GatheringTask for QueryMetricsTask {
     }
 
     fn snapshot(&self, _timing: TaskSnapshotTiming) -> Result<TaskSnapshot, TaskSnapshotError> {
-        let main_process_metrics = self.main_process_metrics.clone().unwrap_or_else(|| {
-            METRICS.with(|metrics| (*metrics.borrow_mut()).dump_local_proxy_metrics())
-        });
+        let main_process_metrics = self
+            .main_process_metrics
+            .clone()
+            .unwrap_or_else(|| main_process_metrics(&self.options));
         Ok(TaskSnapshot::Request(Box::new(
             RequestTaskSnapshot::QueryMetrics {
                 client_token: self.client_token.0,
@@ -5773,9 +5774,9 @@ impl GatheringTask for QueryMetricsTask {
         client: &mut OptionalClient,
         _timed_out: bool,
     ) {
-        let main_metrics = self.main_process_metrics.unwrap_or_else(|| {
-            METRICS.with(|metrics| (*metrics.borrow_mut()).dump_local_proxy_metrics())
-        });
+        let main_metrics = self
+            .main_process_metrics
+            .unwrap_or_else(|| main_process_metrics(&self.options));
 
         if self.options.list {
             let mut summed_proxy_metrics = Vec::new();
@@ -5808,7 +5809,8 @@ impl GatheringTask for QueryMetricsTask {
             );
         }
 
-        let workers_metrics = self
+        let expected_workers = self.gatherer.expected_responses;
+        let workers_metrics: BTreeMap<String, WorkerMetrics> = self
             .gatherer
             .responses
             .into_iter()
@@ -5821,6 +5823,7 @@ impl GatheringTask for QueryMetricsTask {
                 },
             )
             .collect();
+        let message = aggregated_metrics_message(&self.options, &workers_metrics, expected_workers);
 
         let mut aggregated_metrics = AggregatedMetrics {
             main: main_metrics,
@@ -5840,9 +5843,221 @@ impl GatheringTask for QueryMetricsTask {
             aggregated_metrics.merge_metrics();
         }
 
-        client.finish_ok_with_content(
-            ContentType::Metrics(aggregated_metrics).into(),
-            "Successfully aggregated all metrics",
+        client.finish_ok_with_content(ContentType::Metrics(aggregated_metrics).into(), message);
+    }
+}
+
+/// The metrics of the main process itself that a query asks for.
+fn main_process_metrics(options: &QueryMetricsOptions) -> BTreeMap<String, FilteredMetrics> {
+    METRICS.with(|metrics| {
+        metrics
+            .borrow_mut()
+            .dump_named_proxy_metrics(&options.metric_names)
+    })
+}
+
+/// What a client is told beside the metrics it gets: what is missing from them.
+///
+/// It stays a success, because what the other workers measured is worth having: a scrape
+/// must not lose every worker for a slow one, and a cluster without a metric may only be
+/// waiting for its first request.
+fn aggregated_metrics_message(
+    options: &QueryMetricsOptions,
+    workers: &BTreeMap<String, WorkerMetrics>,
+    expected_workers: usize,
+) -> String {
+    let mut message = if workers.len() < expected_workers {
+        format!(
+            "Aggregated the metrics of {} out of {expected_workers} workers, the others did not give theirs",
+            workers.len()
+        )
+    } else {
+        "Successfully aggregated all metrics".to_owned()
+    };
+
+    let clusters = || workers.values().flat_map(|worker| &worker.clusters);
+    let unknown_clusters = options
+        .cluster_ids
+        .iter()
+        .filter(|id| !clusters().any(|(cluster_id, _)| cluster_id == *id));
+    let unknown_backends = options.backend_ids.iter().filter(|id| {
+        !clusters()
+            .flat_map(|(_, cluster)| &cluster.backends)
+            .any(|backend| backend.backend_id == **id)
+    });
+    for (what, ids) in [
+        ("Clusters", unknown_clusters.collect::<Vec<_>>()),
+        ("Backends", unknown_backends.collect::<Vec<_>>()),
+    ] {
+        if !ids.is_empty() {
+            // Debug formatting escapes what a terminal would obey.
+            let ids: Vec<String> = ids.iter().map(|id| format!("{id:?}")).collect();
+            message.push_str(&format!(". {what} without a metric: {}", ids.join(", ")));
+        }
+    }
+    message
+}
+
+#[cfg(test)]
+mod query_metrics_completion_tests {
+    //! What `QueryMetricsTask::on_finish` tells the client of `sozu metrics get`. Every
+    //! case drives the production `on_finish` and decodes the answer.
+    use sozu_command_lib::proto::command::{
+        BackendMetrics, ClusterMetrics, Response, filtered_metrics::Inner,
+    };
+    use sozu_lib::{incr, metrics::names};
+
+    use super::{
+        load_state_rollback_tests::{create_test_hub, queued_responses, test_client},
+        *,
+    };
+
+    /// What a worker that served `clusters`, each with its backends, answers.
+    fn worker_that_served(clusters: &[(&str, &[&str])]) -> WorkerResponse {
+        let metrics = || {
+            let one = FilteredMetrics {
+                inner: Some(Inner::Count(1)),
+            };
+            BTreeMap::from([("bytes_in".to_owned(), one)])
+        };
+        let row = |(cluster_id, backend_ids): &(&str, &[&str])| {
+            let backends = backend_ids.iter().map(|id| BackendMetrics {
+                backend_id: id.to_string(),
+                metrics: metrics(),
+            });
+            let row = ClusterMetrics {
+                cluster: metrics(),
+                backends: backends.collect(),
+            };
+            (cluster_id.to_string(), row)
+        };
+        let metrics = WorkerMetrics {
+            proxy: BTreeMap::new(),
+            clusters: clusters.iter().map(row).collect(),
+        };
+        WorkerResponse::ok_with_content(
+            "test".to_owned(),
+            ContentType::WorkerMetrics(metrics).into(),
+        )
+    }
+
+    fn names_of(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(ToString::to_string).collect()
+    }
+
+    /// The answer to `options` once the workers gave `replies`.
+    fn finish(options: QueryMetricsOptions, replies: Vec<WorkerResponse>) -> Response {
+        let (mut hub, _dir) = create_test_hub();
+        let (mut client, _peer) = test_client();
+        let mut gatherer = DefaultGatherer::default();
+        gatherer.inc_expected_responses(replies.len());
+        for (worker_id, response) in (0..).zip(replies) {
+            gatherer.on_message(&mut hub.server, &mut None, worker_id, response);
+        }
+        let task = Box::new(QueryMetricsTask {
+            client_token: client.token,
+            gatherer,
+            options,
+            main_process_metrics: None,
+        });
+        task.on_finish(&mut hub.server, &mut Some(&mut client), false);
+        let mut responses = queued_responses(&client);
+        assert_eq!(responses.len(), 1, "one answer: {responses:?}");
+        let response = responses.remove(0);
+        assert_eq!(
+            response.status,
+            ResponseStatus::Ok as i32,
+            "metrics that miss something are still an answer: {response:?}"
+        );
+        response
+    }
+
+    /// A cluster or a backend that no worker has a metric for was left out without a
+    /// word, behind a plain success.
+    ///
+    /// TO SEE THIS RED: answer with `"Successfully aggregated all metrics"` in every case.
+    #[test]
+    fn an_id_without_a_metric_is_named_in_the_answer() {
+        let ask = |clusters: &[&str], backends: &[&str]| {
+            let options = QueryMetricsOptions {
+                cluster_ids: names_of(clusters),
+                backend_ids: names_of(backends),
+                ..Default::default()
+            };
+            let replies = vec![
+                worker_that_served(&[("alpha", &["alpha-0"])]),
+                worker_that_served(&[("beta", &["beta-0"])]),
+            ];
+            finish(options, replies).message
+        };
+
+        let all = "Successfully aggregated all metrics";
+        assert_eq!(ask(&[], &[]), all);
+        // Each worker served one of the two.
+        assert_eq!(ask(&["alpha", "beta"], &["beta-0"]), all);
+        assert_eq!(
+            ask(&["alpha", "gamma", "del\u{1b}ta"], &[]),
+            format!("{all}. Clusters without a metric: \"gamma\", \"del\\u{{1b}}ta\"")
+        );
+        assert_eq!(
+            ask(&["gamma"], &["alpha-0", "gamma-0"]),
+            format!(
+                "{all}. Clusters without a metric: \"gamma\". Backends without a metric: \"gamma-0\""
+            )
+        );
+    }
+
+    /// The sums of the workers that answered were given as those of all of them.
+    ///
+    /// TO SEE THIS RED: give `workers.len()` for `expected_workers`.
+    #[test]
+    fn a_worker_without_an_answer_is_counted_in_the_message() {
+        let replies = vec![
+            worker_that_served(&[("alpha", &[])]),
+            WorkerResponse::error("test".to_owned(), "no"),
+        ];
+        let response = finish(QueryMetricsOptions::default(), replies);
+        assert_eq!(
+            response.message,
+            "Aggregated the metrics of 1 out of 2 workers, the others did not give theirs"
+        );
+        let content = response.content.and_then(|content| content.content_type);
+        let Some(ContentType::Metrics(metrics)) = content else {
+            panic!("the metrics of the other worker must be there");
+        };
+        assert!(metrics.clusters.contains_key("alpha"), "{metrics:?}");
+    }
+
+    /// `--names` chose among the metrics of the workers, and the main process showed all
+    /// of its own.
+    ///
+    /// TO SEE THIS RED: call `dump_local_proxy_metrics` in `main_process_metrics`.
+    #[test]
+    fn a_filter_by_name_holds_for_the_main_process_too() {
+        incr!(names::http::REQUESTS);
+        incr!(names::http::ERRORS);
+        let ask = |metric_names: &[&str]| {
+            let options = QueryMetricsOptions {
+                metric_names: names_of(metric_names),
+                ..Default::default()
+            };
+            let content = finish(options, vec![worker_that_served(&[])]).content;
+            let Some(ContentType::Metrics(metrics)) = content.and_then(|c| c.content_type) else {
+                panic!("a query of metrics is answered with metrics");
+            };
+            metrics.main.into_keys().collect::<Vec<_>>()
+        };
+
+        assert_eq!(ask(&[names::http::REQUESTS]), [names::http::REQUESTS]);
+        assert!(ask(&["no.such.metric"]).is_empty());
+        let all = ask(&[]);
+        assert!(
+            all.iter().any(|name| name == names::http::REQUESTS),
+            "{all:?}"
+        );
+        assert!(
+            all.iter().any(|name| name == names::http::ERRORS),
+            "{all:?}"
         );
     }
 }
@@ -7889,6 +8104,77 @@ mod listener_validation_tests {
                 main_refused, expected,
                 "HTTPS {label}: main-process verdict"
             );
+        }
+    }
+
+    /// The audit line of a listener update gives the old values of the listener that the
+    /// update changes: the only one of its protocol at its address. When several share this
+    /// address, each on its own interface, the state refuses the update, and the line gives
+    /// the values of none of them.
+    ///
+    /// To SEE THIS RED, have `sole_listener_at` take the first listener at the address.
+    #[test]
+    fn the_audit_line_of_a_listener_update_gives_the_values_that_it_replaces() {
+        use sozu_command_lib::proto::command::{
+            UpdateHttpListenerConfig, UpdateHttpsListenerConfig, UpdateTcpListenerConfig,
+            UpdateUdpListenerConfig,
+        };
+
+        use super::audit_entry_for;
+
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8094);
+        let front_timeout = Some(30);
+        let updates = [
+            RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
+                address,
+                front_timeout,
+                ..Default::default()
+            }),
+            RequestType::UpdateHttpsListener(UpdateHttpsListenerConfig {
+                address,
+                front_timeout,
+                ..Default::default()
+            }),
+            RequestType::UpdateTcpListener(UpdateTcpListenerConfig {
+                address,
+                front_timeout,
+                ..Default::default()
+            }),
+            RequestType::UpdateUdpListener(UpdateUdpListenerConfig {
+                address,
+                front_timeout,
+                ..Default::default()
+            }),
+        ];
+        let mut state = ConfigState::new();
+        for (interface, old) in [(None, ["61", "62", "63", "64"]), (Some("eth0"), ["?"; 4])] {
+            let with = |mut listener: ListenerBuilder, timeout: u32| {
+                listener
+                    .with_interface(interface)
+                    .with_front_timeout(Some(timeout));
+                listener
+            };
+            let http = with(ListenerBuilder::new_http(address), 61).to_http(None);
+            let https = with(ListenerBuilder::new_https(address), 62).to_tls(None);
+            let tcp = with(ListenerBuilder::new_tcp(address), 63).to_tcp(None);
+            let udp = with(ListenerBuilder::new_udp(address), 64).to_udp(None);
+            for listener in [
+                RequestType::AddHttpListener(http.expect("an HTTP listener")),
+                RequestType::AddHttpsListener(https.expect("an HTTPS listener")),
+                RequestType::AddTcpListener(tcp.expect("a TCP listener")),
+                RequestType::AddUdpListener(udp.expect("a UDP listener")),
+            ] {
+                state.dispatch(&listener.into()).expect("a new listener");
+            }
+
+            let protocols = ["http", "https", "tcp", "udp"];
+            for ((update, protocol), old) in updates.iter().zip(protocols).zip(old) {
+                let audit = audit_entry_for(update, &state).expect("an audit line");
+                assert_eq!(
+                    audit.target,
+                    format!("listener:{protocol}:{address}:front_timeout={old}→30")
+                );
+            }
         }
     }
 

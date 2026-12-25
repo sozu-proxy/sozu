@@ -455,15 +455,13 @@ pub mod http {
     /// H1 requests rejected (400) because their request-target carries a `#`,
     /// which RFC 9112 §3.2 leaves out of every form of request-target: routed
     /// raw, `/panel#` missed an exact path rule for `/panel` and reached a
-    /// broader frontend. Also counted in `FRONTEND_PARSE_ERRORS`, except for a
-    /// request read pipelined behind the previous one on a keep-alive
-    /// connection. The H2 counterpart is `h2.headers.rejected.invalid_path`.
+    /// broader frontend. Also counted in `FRONTEND_PARSE_ERRORS`. The H2
+    /// counterpart is `h2.headers.rejected.invalid_path`.
     pub const FRONTEND_REQUEST_TARGET_FRAGMENT: &str = "http.frontend.request_target_fragment";
     /// H1 requests rejected (400) because their method is `CONNECT`. Sōzu
     /// sets up no tunnel: the request used to be forwarded as an ordinary one,
     /// and the backend's answer relayed as an ordinary response. Also counted in
-    /// `FRONTEND_PARSE_ERRORS`, except for a request read pipelined behind the
-    /// previous one on a keep-alive connection. The H2 counterpart is
+    /// `FRONTEND_PARSE_ERRORS`. The H2 counterpart is
     /// `h2.headers.rejected.connect_method`.
     pub const FRONTEND_CONNECT_METHOD: &str = "http.frontend.connect_method";
     /// Backend responses rejected (502) because their Content-Length value was

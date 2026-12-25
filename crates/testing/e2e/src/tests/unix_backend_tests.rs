@@ -119,6 +119,35 @@ fn unix_backend(address: SocketAddr, unix_path: String) -> AddBackend {
     }
 }
 
+/// Give `cluster_0` two backends, which it calls in turn. The first one is a path that
+/// no service listens on, so `connect(2)` fails at once. The second one is `ready`,
+/// served by the listener.
+fn add_backend_behind_a_stopped_one(worker: &mut Worker, tag: &str) -> (UnixListener, SocketPath) {
+    let [stopped, ready] =
+        ["stopped", "ready"].map(|service| SocketPath::new(&format!("{tag}-{service}")));
+    let listener = UnixListener::bind(&ready.0).expect("bind the backend socket");
+    for (id, path) in [("cluster_0-stopped", &stopped), ("cluster_0-ready", &ready)] {
+        worker.send_proxy_request_type(RequestType::add_backend(AddBackend {
+            backend_id: id.to_owned(),
+            ..unix_backend(
+                create_unbound_local_address(),
+                path.0.to_str().unwrap().to_owned(),
+            )
+        }));
+    }
+    worker.read_to_last();
+    (listener, ready)
+}
+
+/// How many connects of `cluster_0` failed, by both counters that say so.
+fn failed_connects(worker: &mut Worker) -> [Option<i64>; 2] {
+    [
+        "backend.connections.error",
+        "backend.passive.errors.connect",
+    ]
+    .map(|name| metric(worker, name))
+}
+
 /// An HTTP request reaches the backend listening on `listener`, dialed
 /// through `unix_path`, and its response comes back to the client.
 fn try_http_unix_backend(name: &str, listener: UnixListener, unix_path: String) -> State {
@@ -179,6 +208,65 @@ fn test_http_abstract_unix_backend() {
     );
 }
 
+/// The first backend of an HTTP cluster is a path that no service listens on. The request
+/// goes to the second one, and the failed connect is counted.
+fn try_http_unix_backend_behind_a_stopped_one() -> State {
+    let front_address = create_local_address();
+    let (config, listeners, state) = Worker::empty_config();
+    let (mut worker, _) = setup_test(
+        "UNIX-HTTP-STOPPED",
+        config,
+        listeners,
+        state,
+        front_address,
+        0,
+        false,
+    );
+    let (listener, ready) = add_backend_behind_a_stopped_one(&mut worker, "http");
+
+    let backend = serve_one_http(listener, http_ok_response("pong-unix"));
+    let mut client = Client::new(
+        "client",
+        front_address,
+        http_request("GET", "/api", "ping", "localhost"),
+    );
+    client.connect();
+    client.send();
+    let response = client.receive_response(DEADLINE);
+    // A proxy that never dials the socket leaves the backend in `accept`:
+    // wake it so the failure is reported instead of hanging the join.
+    let _ = UnixStream::connect(&ready.0);
+    let request = backend.join().unwrap_or_default();
+    let failures = failed_connects(&mut worker);
+
+    worker.soft_stop();
+    worker.wait_for_server_stop();
+
+    println!("backend read: {request:?}, client read: {response:?}, failed connects: {failures:?}");
+    match response {
+        Some(response)
+            if response.contains("pong-unix")
+                && request.starts_with("GET /api")
+                && failures == [Some(1), Some(1)] =>
+        {
+            State::Success
+        }
+        _ => State::Fail,
+    }
+}
+
+#[test]
+fn test_http_unix_path_without_a_service_fails_over() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "HTTP past a UNIX backend without a service",
+            try_http_unix_backend_behind_a_stopped_one
+        ),
+        State::Success
+    );
+}
+
 /// TCP passthrough relays both directions through a UNIX backend.
 fn try_tcp_unix_backend() -> State {
     let path = SocketPath::new("tcp");
@@ -222,23 +310,11 @@ fn test_tcp_unix_path_backend() {
     );
 }
 
-/// The first backend of a TCP cluster is a path that no service listens on, so
-/// `connect(2)` fails at once. The session goes to the second backend, and its client
-/// never knows.
+/// The first backend of a TCP cluster is a path that no service listens on. The session
+/// goes to the second one, its client never knows, and the failed connect is counted.
 fn try_tcp_unix_backend_behind_a_stopped_one() -> State {
-    let [stopped, ready] = ["tcp-stopped", "tcp-ready"].map(SocketPath::new);
-    let listener = UnixListener::bind(&ready.0).expect("bind the backend socket");
     let (mut worker, _, front_address) = setup_tcp_test("UNIX-TCP-STOPPED", 0);
-    for (id, path) in [("cluster_0-stopped", &stopped), ("cluster_0-ready", &ready)] {
-        worker.send_proxy_request_type(RequestType::add_backend(AddBackend {
-            backend_id: id.to_owned(),
-            ..unix_backend(
-                create_unbound_local_address(),
-                path.0.to_str().unwrap().to_owned(),
-            )
-        }));
-    }
-    worker.read_to_last();
+    let (listener, ready) = add_backend_behind_a_stopped_one(&mut worker, "tcp");
 
     let payload = b"raw bytes for the second backend".to_vec();
     let backend = echo_one(listener, payload.len());
@@ -252,7 +328,7 @@ fn try_tcp_unix_backend_behind_a_stopped_one() -> State {
     // wake it so the failure is reported instead of hanging the join.
     let _ = UnixStream::connect(&ready.0);
     let received = backend.join().unwrap_or_default();
-    let failures = metric(&mut worker, "backend.passive.errors.connect");
+    let failures = failed_connects(&mut worker);
 
     worker.soft_stop();
     worker.wait_for_server_stop();
@@ -261,7 +337,8 @@ fn try_tcp_unix_backend_behind_a_stopped_one() -> State {
         "answer: {answer:?}, echoed: {echoed:?}, backend received: {received:?}, \
          failed connects: {failures:?}"
     );
-    if answer.is_ok() && echoed == payload && received == payload && failures == Some(1) {
+    let counted = failures == [Some(1), Some(1)];
+    if answer.is_ok() && echoed == payload && received == payload && counted {
         State::Success
     } else {
         State::Fail

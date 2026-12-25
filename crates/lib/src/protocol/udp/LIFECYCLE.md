@@ -344,8 +344,13 @@ The socket is registered edge-triggered and nothing re-drives a session that
 stopped early (`UdpListenerSession::ready` is a constant `false`), so
 `ingest_upstream` drains to `WouldBlock`, and a hard `recv` error does not end
 the drain. A backend or middlebox ICMP error (port unreachable, say) stays
-pending on a connected UDP socket until a `send` or a `recv` consumes it, and
-on Linux that `recv` returns the error AHEAD of the datagrams already queued
+pending on a connected UDP socket until a `send` or a `recv` consumes it. With
+nothing to read, epoll reports it as an error alone, and
+`UdpListenerSession::update_readiness` reads it all the same: left there, it is
+the answer of the next `send`, whose datagram never leaves although the backend
+may be back since. Each error read counts for one refused datagram
+(`udp.datagrams.dropped.send_error`). With replies queued behind it,
+on Linux that `recv` returns the error AHEAD of them
 and clears it; the socket then reports `POLLIN | POLLERR` together, as one
 readable edge. `ingest_upstream` therefore logs the error and reads on, so the
 queued replies are delivered by that edge instead of waiting for an unrelated

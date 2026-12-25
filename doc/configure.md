@@ -1887,6 +1887,11 @@ ambiguity this rule exists to reject.
   idle timeout, while the new worker serves new flows. For
   short datagram flows (DNS = one request + reply) this is near-invisible; a
   flow caught in-flight loses at most a datagram and the client retries.
+- **Listen on the address that the clients use.** On a wildcard address
+  (`0.0.0.0` or `[::]`), the system chooses the source address of the answers. On
+  a machine with several addresses, it may not be the one that the client wrote
+  to, and most clients ignore such an answer. Declare one listener per address
+  there.
 - **Plaintext only.** No DTLS termination, no QUIC/HTTP3 CID-aware routing, no
   UDP-over-HTTP tunnelling.
 - **Other non-goals:** Direct Server Return (DSR), io_uring / XDP / eBPF
@@ -2148,8 +2153,10 @@ empty for these connections, since a UNIX socket has neither.
 
 A backend connection that fails to establish is retried on another backend
 of the cluster ([#1800](https://github.com/sozu-proxy/sozu/issues/1800)).
-Three outcomes count as a failed connection:
+Four outcomes count as a failed connection:
 
+- the connect fails at once: no route to the backend, no local port left to
+  reach it, or a `unix_path` whose service is stopped or too busy to accept;
 - the backend refuses it;
 - it is still not established when the listener's `connect_timeout` expires —
   the backend accepts nothing, its SYN is dropped or its accept queue is full;
@@ -6221,6 +6228,13 @@ worker, `sozu.MAIN.<key>` for the main process, or the tag `origin=WRK-00` or
 `config.*` counters, the `configuration.*` gauges and the `events_socket.*`
 metrics.
 
+The id of a cluster or of a backend is a part of the name, or a tag. The
+characters that statsd gives a meaning (`:`, `|`, `@`, `#`, `,`, `=`, spaces and
+line breaks) are written `_` there. So a backend without a `backend_id` of its
+own, whose id is `<cluster>-<number>-<ip>:<port>`, is sent as
+`<cluster>-<number>-<ip>_<port>`. Only the network drain does this: the local
+drain keeps the ids as they are.
+
 A datagram holds whole lines and at most 502 bytes, unless one line is longer.
 On Linux, a worker keeps up to 16 kB of lines in memory and sends them in
 batches; the main process, which has few, sends each line at once. A worker that
@@ -6649,8 +6663,8 @@ as [`metrics.detail`](#cardinality-knob-metricsdetail) keeps them.
 | `http.frontend_parse_errors`                 | counter | proxy | Frontend request parsing failures (malformed HTTP/1.1, an HTTP/1.1 head that does not fit in `buffer_size`, or HPACK decode errors in HTTP/2)                                                  |
 | `http.frontend.transfer_encoding_smuggling`  | counter | proxy | H1 request rejected (400) for ambiguous `Transfer-Encoding` framing: more than one non-elided `Transfer-Encoding` header, or one that lists `chunked` more than once (e.g. `chunked, chunked`), or one in an HTTP/1.0 request, or one whose final coding is not `chunked` (e.g. `chunked, gzip`), or one present without kawa adopting chunked framing (RFC 9110 §7.6 / RFC 9112 §6.1; #726). Whitespace around a coding is not ambiguity — kawa >= 0.7.1 excludes it from the field value (RFC 9112 §5), so `chunked\t` frames as chunked and is forwarded canonically rather than counted here |
 | `http.frontend.content_length_invalid`      | counter | proxy | H1 request rejected (400) by Sōzu's own check because its forwarded `Content-Length` value is not `1*DIGIT` — e.g. `+5`, which kawa 0.7.1 framed as 5 and forwarded verbatim (RFC 9110 §8.6 / RFC 9112 §6.3; #1652). Since kawa 0.7.2 the parser refuses such a value first, so the request is still answered 400 but this counter stays at zero unless kawa regresses (defense in depth). A leading-zero value such as `005` is `1*DIGIT` and is not counted. Also counted in `http.frontend_parse_errors` |
-| `http.frontend.request_target_fragment`     | counter | proxy | H1 request rejected (400) before routing because its request-target carries a `#`, in any form: `/panel#`, `/a?b#c`, `http://host/panel#`, `http://host#/x`. RFC 9112 §3.2 leaves the fragment out of a request-target; routed raw, `/panel#` missed an `EQUALS`, an anchored `REGEX` or a `REGEX_PATH` rule for `/panel` and reached a broader frontend of the same host without its `required_auth` or deny. A percent-encoded `%23` is not a fragment and is not counted. The HTTP/2 counterpart is `h2.headers.rejected.invalid_path`. Also counted in `http.frontend_parse_errors`, except for a request read pipelined behind the previous one on a keep-alive connection, which is answered 400 without that increment |
-| `http.frontend.connect_method`              | counter | proxy | H1 request rejected (400) before routing because its method is `CONNECT`, in any case. `CONNECT` asks for a tunnel (RFC 9110 §9.3.6) and Sōzu sets up none: the request used to be forwarded as any other, to the cluster its authority routed to, and the backend's answer relayed as an ordinary response. The HTTP/2 counterpart is `h2.headers.rejected.connect_method`. Also counted in `http.frontend_parse_errors`, except for a request read pipelined behind the previous one on a keep-alive connection, which is answered 400 without that increment |
+| `http.frontend.request_target_fragment`     | counter | proxy | H1 request rejected (400) before routing because its request-target carries a `#`, in any form: `/panel#`, `/a?b#c`, `http://host/panel#`, `http://host#/x`. RFC 9112 §3.2 leaves the fragment out of a request-target; routed raw, `/panel#` missed an `EQUALS`, an anchored `REGEX` or a `REGEX_PATH` rule for `/panel` and reached a broader frontend of the same host without its `required_auth` or deny. A percent-encoded `%23` is not a fragment and is not counted. The HTTP/2 counterpart is `h2.headers.rejected.invalid_path`. Also counted in `http.frontend_parse_errors` |
+| `http.frontend.connect_method`              | counter | proxy | H1 request rejected (400) before routing because its method is `CONNECT`, in any case. `CONNECT` asks for a tunnel (RFC 9110 §9.3.6) and Sōzu sets up none: the request used to be forwarded as any other, to the cluster its authority routed to, and the backend's answer relayed as an ordinary response. The HTTP/2 counterpart is `h2.headers.rejected.connect_method`. Also counted in `http.frontend_parse_errors` |
 | `http.backend_parse_errors`                  | counter | proxy | Backend response parsing failures, the HTTP/1.1 head that does not fit in `buffer_size` included                                                                                               |
 | `http.trailer.field_limit_exceeded`       | counter | proxy | H1 chunked requests refused because their trailer section carried more fields than the listener's `h2_max_header_fields`, elided fields included (#1701). One increment per request; the request is answered 400, or its response cut if the backend already started it |
 | `http.trailer.forbidden_field_elided`     | counter | proxy | Trailer fields elided from an H1 chunked request because RFC 9110 §6.5.1 keeps their name out of trailers: framing, routing, request modifiers, authentication, content processing or connection-specific fields, the list `TRAILER_FORBIDDEN_FIELDS` (#1701); or because their line also reads as a request line, such as `X-Note: /page HTTP/1.1`. One increment per field; the request is still forwarded. The H2 frontend counts the same drop in `h2.trailer.forbidden_field_elided` |
@@ -6664,13 +6678,13 @@ as [`metrics.detail`](#cardinality-knob-metricsdetail) keeps them.
 | ----------------------------------- | ------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `backend.connections`               | gauge   | proxy            | Active backend connections                                                                                                                                                                                                                                                                                                             |
 | `connections_per_backend`           | gauge   | cluster, backend | Per-backend connection count                                                                                                                                                                                                                                                                                                           |
-| `backend.up`                        | counter | proxy            | Backend marked as healthy (after successful connection, a success at its cluster's `observe` level, or the health check lifting a passive mark)                                                                                                                                                                                        |
-| `backend.down`                      | counter | proxy            | Backend marked as unhealthy (retry policy triggered: its cluster's `error_limit` reached)                                                                                                                                                                                                                                              |
+| `backend.up`                        | counter | cluster, backend | Backend marked as healthy (after successful connection, a success at its cluster's `observe` level, or the health check lifting a passive mark)                                                                                                                                                                                        |
+| `backend.down`                      | counter | cluster, backend | Backend marked as unhealthy (retry policy triggered: its cluster's `error_limit` reached)                                                                                                                                                                                                                                              |
 | `backend.passive.errors.connect`    | counter | cluster, backend | Failed backend connections counted toward the cluster's `error_limit`. A failed connection inside an open back-off window is not counted. See "Passive failure detection". |
 | `backend.passive.errors.layer4`     | counter | cluster, backend | `observe = layer4` or `layer7`: established backend connections that were reset, reported a socket error, or died while a request on them still waited for its response. |
 | `backend.passive.errors.layer7`     | counter | cluster, backend | `observe = layer7`: 5xx responses a backend sent. A 5xx Sōzu answers itself (502, 503, 504) is never counted. |
 | `backend.passive.marked_down`       | counter | cluster, backend | `on_error = mark_down`: backends taken out of selection until their health check passes. Each one is also a `backend.down`, unless the backend was down already when its cluster switched to `mark_down`. |
-| `backend.connections.error`         | counter | proxy            | Backend connections that failed to establish: refused, timed out on `connect_timeout`, or reporting a socket error once dialled. Each one feeds the backend's retry policy. See "Backend connection failover".                                                                                                                         |
+| `backend.connections.error`         | counter | cluster, backend | Backend connections that failed to establish: failed at once, refused, timed out on `connect_timeout`, or reporting a socket error once dialled. Each one feeds the backend's retry policy. See "Backend connection failover".                                                                                                                         |
 | `backend.connect.retries_exhausted` | counter | cluster, backend | Per-request backend connection attempt budget (`max_connection_attempts`, 5 by default, overridable per cluster) was exhausted. Emitted once per event at the TCP, HTTP/1, and HTTP/2-mux gates. Alert on this counter's rate instead of grepping `WARN` / `ERROR` logs — the underlying log line is `warn!` since the condition is peer-driven backpressure, not a Sōzu invariant break. |
 | `backends.fail_open`                | counter | proxy            | A selection found no backend able to take a connection (every backend marked down by its health check) and routed to a `Normal` backend whose retry policy allows a try anyway. The `warn!` fires once per episode; this counter is the per-request signal. See "Fail-open and fail-closed". |
 | `backends.fail_closed`              | counter | proxy            | A selection refused because the cluster sets `fail_open = false`: every backend was marked down by its health check, and fail-open would have routed to one of them. HTTP answers 503, TCP closes, UDP admits no flow. Not counted when the retry policy holds every backend too, since fail-open would refuse as well. See "Fail-open and fail-closed". |
@@ -7150,7 +7164,10 @@ otherwise Sōzu generates one from the request ULID, the value it also writes
 in `Sozu-Id` and `%REQUEST_ID`. That ULID is fresh for every request, including
 each request of an HTTP/1.1 keep-alive connection. The value also lands on the
 access log's `x_request_id` field — same value Sōzu forwarded to the backend,
-end to end.
+end to end. A client value that is not UTF-8 is forwarded unchanged too, and the
+log writes `%XX` for each of its octets that is not text, as it does for a
+`User-Agent` or an `X-Forwarded-For`
+([what a client can write in a line](observability.md#what-a-client-can-write-in-a-line)).
 
 | Metric                         | Type    | Scope | Description                                                                                               |
 | ------------------------------ | ------- | ----- | --------------------------------------------------------------------------------------------------------- |
@@ -7393,7 +7410,7 @@ guaranteed not to underflow on close / timeout / shed / error paths.
 | `udp.flows.shed`         | counter | proxy            | New flows dropped: at the `max_flows` cap when every flow of the table is a conversation (or the table is over a cap that was lowered), at a per-source flow limit, or on `EMFILE`/`ENFILE`. No existing flow is closed for a flow counted here |
 | `udp.flows.shed.source_limit` | counter | proxy       | New flows dropped at the cluster's `max_connections_per_ip` / `max_connections_per_subnet` flow limit (also counted in `udp.flows.shed`) |
 | `udp.datagrams.dropped`  | counter | proxy            | Datagrams dropped on arrival or lost on their way out: the sum of the reasons in the next row. One lost on its way out (`wq_full`, `send_error`, and `unknown_flow` when its socket is gone) is also in `udp.datagrams.in` or `udp.datagrams.out`, which count a datagram before it is sent |
-| `udp.datagrams.dropped.<reason>` | counter | proxy    | Datagrams dropped for one reason: `invalid` (empty), `truncated` (larger than `max_rx_datagram_size`), `no_backend` (no cluster on the listener, or no backend to send to), `shed` (it would have opened a flow over a limit, or on a worker that is stopping), `unknown_flow` (its flow or its socket is gone), `wq_full` (too many datagrams already waited for the same socket to become writable), `send_error` (the system refused to send it) |
+| `udp.datagrams.dropped.<reason>` | counter | proxy    | Datagrams dropped for one reason: `invalid` (empty), `truncated` (larger than `max_rx_datagram_size`), `no_backend` (no cluster on the listener, or no backend to send to), `shed` (it would have opened a flow over a limit, or on a worker that is stopping), `unknown_flow` (its flow or its socket is gone), `wq_full` (too many datagrams already waited for the same socket to become writable), `send_error` (the system refused to send it, or the machine of the backend did because nothing listens on that port; several refusals in a row may count for one) |
 | `udp.backend.health`     | counter | proxy            | Transitions seen by the `udp.health` probers: a backend marked UP or DOWN. The `backend.available` gauge says which backends are up    |
 | `udp.flow.duration`      | time    | proxy            | Flow lifetime, from admission to teardown                                                                                          |
 
@@ -7483,6 +7500,9 @@ When OpenTelemetry is enabled, access logs include:
 | `trace_id`       | 32 hex characters        | W3C trace ID (propagated or generated)                 |
 | `span_id`        | 16 hex characters        | Sōzu-generated span ID for this hop                    |
 | `parent_span_id` | 16 hex characters or `-` | Parent span ID from incoming `traceparent`, if present |
+
+A request that Sōzu answers before it has read its whole head, such as a 400 or a
+408, has no trace: these fields are absent, and a text access log says `None`.
 
 ### Out of scope
 

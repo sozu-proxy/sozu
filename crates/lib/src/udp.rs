@@ -217,7 +217,7 @@ enum SendOutcome {
 enum EgressDrop {
     /// The bounded write queue of its socket was full.
     WriteQueueFull,
-    /// Its socket refused it with a hard error.
+    /// Its socket refused it with a hard error, or the machine of the backend did.
     SendError,
     /// The flow or the socket that had to carry it is gone.
     SocketGone,
@@ -1776,6 +1776,10 @@ impl UdpListenerSession {
     /// unrelated later datagram raises a new edge, or lose them with the flow.
     /// The run of consecutive errors is bounded by `UPSTREAM_RECV_ERROR_BUDGET`
     /// so an error that never clears cannot spin the worker.
+    ///
+    /// Each error read here says that a datagram of the flow was refused on its
+    /// way to the backend, so it is counted as one that a `send` refuses. The
+    /// socket keeps the last error only: a burst may count for one.
     fn ingest_upstream(&mut self, upstream_token: Token, now: Instant) {
         let Some(&flow) = self.upstream_to_flow.get(&upstream_token) else {
             return;
@@ -1806,6 +1810,7 @@ impl UdpListenerSession {
                         log_context!(self),
                         e
                     );
+                    count_egress_drops(EgressDrop::SendError, 1);
                     consecutive_errors += 1;
                     if consecutive_errors >= UPSTREAM_RECV_ERROR_BUDGET {
                         break;
@@ -2486,7 +2491,13 @@ impl ProxySession for UdpListenerSession {
                 self.drain_upstream_queue(token);
             }
         }
-        if !events.is_readable() {
+        // A datagram that the machine of the backend refused (an ICMP port
+        // unreachable, say) comes back as an error alone, with nothing to read.
+        // It has to be read all the same: left on the socket, it is the answer
+        // of the next `send`, whose datagram never leaves, although the backend
+        // may be back since.
+        let is_refused = events.is_error() && token != self.listener_token;
+        if !events.is_readable() && !is_refused {
             return;
         }
         let now = clock::now();
@@ -3270,6 +3281,107 @@ mod tests {
             proxy_count(names::udp::DROPPED_SEND_ERROR) - before,
             1,
             "a queued datagram dropped on a hard send_to error must be counted"
+        );
+    }
+
+    /// The backend restarts under a client that keeps its socket, as the resolver
+    /// of a system does from one question to the next. The datagram sent while
+    /// nothing listened is lost, and the next one has to arrive: the refusal of the
+    /// first one stayed on the upstream socket, whose next `send` answered with it
+    /// and sent nothing.
+    ///
+    /// The refusal reaches the session as epoll reports it, an error with nothing to
+    /// read (`a_refused_datagram_is_an_error_alone`, `crates/command/src/ready.rs`).
+    ///
+    /// TO SEE THIS RED: in `UdpListenerSession::update_readiness`, return as soon as
+    /// the event is not readable. The backend then receives `after` only.
+    #[test]
+    fn a_refused_datagram_does_not_take_the_next_one_with_it() {
+        use crate::backends::Backend;
+
+        const CLUSTER: &str = "udp-backend-restart";
+        const DEADLINE: Duration = Duration::from_secs(2);
+
+        let (_proxy, session) = loopback_listener_session();
+        let listener_address = session.borrow().address;
+        let listener_token = session.borrow().listener_token;
+
+        let listen = |address: SocketAddr| {
+            let backend = std::net::UdpSocket::bind(address).expect("could not bind the backend");
+            backend
+                .set_read_timeout(Some(DEADLINE))
+                .expect("could not set the backend read timeout");
+            backend
+        };
+        let backend = listen(SocketAddr::from(([127, 0, 0, 1], 0)));
+        let backend_address = backend.local_addr().expect("the backend has an address");
+        {
+            let session = session.borrow();
+            session.backends.borrow_mut().add_backend(
+                CLUSTER,
+                Backend::new("backend-1", backend_address, None, None, None),
+            );
+            session.manager.borrow_mut().handle_input(
+                ManagerInput::Config(ConfigEvent::SetCluster(ClusterConfig {
+                    cluster: CLUSTER.into(),
+                    ..Default::default()
+                })),
+                Instant::now(),
+            );
+        }
+
+        let client =
+            std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("could not bind the test client");
+        let send = |datagram: &[u8]| {
+            client
+                .send_to(datagram, listener_address)
+                .expect("the client must reach the listener");
+            session
+                .borrow_mut()
+                .update_readiness(listener_token, Ready::READABLE);
+        };
+        let receive = |backend: &std::net::UdpSocket| {
+            let mut buffer = [0u8; 64];
+            let (length, _) = backend.recv_from(&mut buffer).ok()?;
+            Some(String::from_utf8_lossy(&buffer[..length]).into_owned())
+        };
+
+        send(b"before");
+        assert_eq!(receive(&backend).as_deref(), Some("before"));
+
+        // The backend stops, and the datagram of the client is refused.
+        drop(backend);
+        let lost_before = proxy_count(names::udp::DROPPED_SEND_ERROR);
+        send(b"during");
+        let upstream_token = {
+            let session = session.borrow();
+            let (token, socket) = session
+                .upstream_sockets
+                .iter()
+                .next()
+                .expect("the flow has its upstream socket");
+            wait_for_pending_socket_error(socket);
+            *token
+        };
+        session
+            .borrow_mut()
+            .update_readiness(upstream_token, Ready::ERROR);
+        assert_eq!(
+            proxy_count(names::udp::DROPPED_SEND_ERROR) - lost_before,
+            1,
+            "the refused datagram is counted, once"
+        );
+
+        // It is back, on the same address.
+        let backend = listen(backend_address);
+        send(b"next");
+        send(b"after");
+        assert_eq!(receive(&backend).as_deref(), Some("next"));
+        assert_eq!(receive(&backend).as_deref(), Some("after"));
+        assert_eq!(
+            proxy_count(names::udp::DROPPED_SEND_ERROR) - lost_before,
+            1,
+            "nothing else is lost"
         );
     }
 

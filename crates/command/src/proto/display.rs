@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fmt::{self, Display, Formatter},
     net::SocketAddr,
 };
@@ -391,9 +391,10 @@ fn print_cluster_metrics(cluster_metrics: &BTreeMap<String, ClusterMetrics>) {
         print_percentiles(&filtered);
         print_histograms(&filtered);
 
-        // backend_id -> (metric_name -> value )
-        let mut backend_metric_acc: HashMap<String, BTreeMap<String, FilteredMetrics>> =
-            HashMap::new();
+        // backend_id -> (metric_name -> value ), in the order of the ids: a
+        // backend keeps its place from one display to the next
+        let mut backend_metric_acc: BTreeMap<String, BTreeMap<String, FilteredMetrics>> =
+            BTreeMap::new();
 
         for backend in &cluster_metrics_data.backends {
             for (metric_name, value) in &backend.metrics {
