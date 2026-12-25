@@ -2292,10 +2292,12 @@ impl ConfigState {
         if let Some(v) = patch.h2c_prior_knowledge {
             listener.h2c_prior_knowledge = Some(v);
         }
-        if let Some(patch_answers) = patch.http_answers.as_ref() {
-            merge_custom_http_answers(&mut listener.http_answers, patch_answers);
-        }
-        merge_answers(&mut listener.answers, &patch.answers);
+        merge_listener_answers(
+            &mut listener.http_answers,
+            &mut listener.answers,
+            patch.http_answers.as_ref(),
+            &patch.answers,
+        );
         // H2 flood knobs
         if let Some(v) = patch.h2_max_rst_stream_per_window {
             listener.h2_max_rst_stream_per_window = Some(v);
@@ -2479,10 +2481,12 @@ impl ConfigState {
         if let Some(v) = patch.elide_client_forwarding_headers {
             listener.elide_client_forwarding_headers = Some(v);
         }
-        if let Some(patch_answers) = patch.http_answers.as_ref() {
-            merge_custom_http_answers(&mut listener.http_answers, patch_answers);
-        }
-        merge_answers(&mut listener.answers, &patch.answers);
+        merge_listener_answers(
+            &mut listener.http_answers,
+            &mut listener.answers,
+            patch.http_answers.as_ref(),
+            &patch.answers,
+        );
         // HTTPS-only knobs
         // Full-object replacement, as the worker applies it.
         if let Some(hsts) = patch.hsts {
@@ -5436,21 +5440,67 @@ pub fn validate_h2_flood_knobs_https_listener(
     Ok(())
 }
 
-/// Validate a `sozu_id_header` value against RFC 9110 §5.1 header-name grammar.
+/// Give a listener the pages of a patch. The main process records them with this, and the
+/// workers serve them with this (`HttpListener::update_config` in `crates/lib/src/http.rs`,
+/// `HttpsListener::update_config` in `crates/lib/src/https.rs`).
 ///
-/// Rejects empty strings and strings containing CR, LF, colon, space, or tab —
-/// a conservative approximation of the token grammar that covers all practical
-/// injection vectors without a full RFC 9110 tokenizer.
-/// Merge the `answers` map of a listener patch into the listener's stored
-/// map, as `HttpListener::update_config` and `HttpsListener::update_config`
-/// (`crates/lib/src/http.rs`, `crates/lib/src/https.rs`) do on the workers: a non-empty
-/// body replaces the template of its status, an empty body preserves it.
-fn merge_answers(stored: &mut BTreeMap<String, String>, patch: &BTreeMap<String, String>) {
-    for (code, body) in patch {
-        if !body.is_empty() {
-            stored.insert(code.to_owned(), body.to_owned());
+/// A listener holds its pages twice, and those of its configuration file are in both:
+/// `http_answers` has one field per status, `answers` is a map, and the page of the map is
+/// served when both have one. So a page that the patch gives in `http_answers` also
+/// replaces the one that the map holds for its status. When the patch gives both, its map
+/// wins too. An empty body in the map of the patch preserves what the listener holds.
+pub fn merge_listener_answers(
+    http_answers: &mut Option<CustomHttpAnswers>,
+    answers: &mut BTreeMap<String, String>,
+    patch_http_answers: Option<&CustomHttpAnswers>,
+    patch_answers: &BTreeMap<String, String>,
+) {
+    if let Some(patch) = patch_http_answers {
+        merge_custom_http_answers(http_answers, patch);
+        for (status, page) in pages_by_status(patch) {
+            if let (Some(served), Some(page)) = (answers.get_mut(status), page) {
+                page.clone_into(served);
+            }
         }
     }
+    for (status, page) in patch_answers {
+        if !page.is_empty() {
+            answers.insert(status.to_owned(), page.to_owned());
+        }
+    }
+}
+
+/// Every page of `answers`, with its status.
+fn pages_by_status(answers: &CustomHttpAnswers) -> [(&'static str, &Option<String>); 12] {
+    // Every field, so that one added to the schema does not compile until it is here.
+    let CustomHttpAnswers {
+        answer_301,
+        answer_400,
+        answer_401,
+        answer_404,
+        answer_408,
+        answer_413,
+        answer_421,
+        answer_429,
+        answer_502,
+        answer_503,
+        answer_504,
+        answer_507,
+    } = answers;
+    [
+        ("301", answer_301),
+        ("400", answer_400),
+        ("401", answer_401),
+        ("404", answer_404),
+        ("408", answer_408),
+        ("413", answer_413),
+        ("421", answer_421),
+        ("429", answer_429),
+        ("502", answer_502),
+        ("503", answer_503),
+        ("504", answer_504),
+        ("507", answer_507),
+    ]
 }
 
 /// Merge a `CustomHttpAnswers` patch into the listener's stored answers,
@@ -5479,6 +5529,7 @@ pub fn merge_custom_http_answers(
     merge_field!(answer_408);
     merge_field!(answer_413);
     merge_field!(answer_421);
+    merge_field!(answer_429);
     merge_field!(answer_502);
     merge_field!(answer_503);
     merge_field!(answer_504);
@@ -14838,6 +14889,105 @@ pub(crate) mod tests {
             Some("patched 429")
         );
         assert_eq!(listener.answers.len(), 3);
+    }
+
+    /// A listener that was created with a page holds it in `http_answers` and in `answers`,
+    /// and serves the second. `sozu listener http update --answer-404` sends the new page
+    /// in the first: the main process and the workers took it, and went on with the old
+    /// one. They also dropped the page of status 429.
+    ///
+    /// TO SEE THIS RED: in `merge_listener_answers`, leave the map as it is when the patch
+    /// has a page in `http_answers`. Or drop status 429 from `merge_custom_http_answers`.
+    #[test]
+    fn an_updated_page_replaces_the_one_that_the_listener_serves() {
+        let pages = |of: &str| CustomHttpAnswers {
+            answer_301: Some(format!("{of} 301")),
+            answer_400: Some(format!("{of} 400")),
+            answer_401: Some(format!("{of} 401")),
+            answer_404: Some(format!("{of} 404")),
+            answer_408: Some(format!("{of} 408")),
+            answer_413: Some(format!("{of} 413")),
+            answer_421: Some(format!("{of} 421")),
+            answer_429: Some(format!("{of} 429")),
+            answer_502: Some(format!("{of} 502")),
+            answer_503: Some(format!("{of} 503")),
+            answer_504: Some(format!("{of} 504")),
+            answer_507: Some(format!("{of} 507")),
+        };
+        // The map of the listener: every page but one, and one that has no field.
+        let map = |of: &str| -> BTreeMap<String, String> {
+            let statuses = [
+                "301", "400", "401", "404", "408", "413", "421", "429", "502", "504", "507",
+            ];
+            let pages = statuses.map(|status| (status.to_owned(), format!("{of} {status}")));
+            BTreeMap::from_iter(
+                pages
+                    .into_iter()
+                    .chain([("418".to_owned(), "file 418".to_owned())]),
+            )
+        };
+        let address = SocketAddress::new_v4(0, 0, 0, 0, 8080);
+        let http = HttpListenerConfig {
+            http_answers: Some(pages("file")),
+            answers: map("file"),
+            ..make_http_listener(address)
+        };
+        let https = HttpsListenerConfig {
+            http_answers: Some(pages("file")),
+            answers: map("file"),
+            ..make_https_listener(address)
+        };
+        let mut state = ConfigState::new();
+        for order in [
+            RequestType::AddHttpListener(http),
+            RequestType::AddHttpsListener(https),
+            RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
+                address,
+                http_answers: Some(pages("new")),
+                ..Default::default()
+            }),
+            RequestType::UpdateHttpsListener(UpdateHttpsListenerConfig {
+                address,
+                http_answers: Some(pages("new")),
+                ..Default::default()
+            }),
+        ] {
+            state.dispatch(&order.into()).expect("a valid order");
+        }
+        let key = ListenerKey::from(address);
+        let (http, https) = (&state.http_listeners[&key], &state.https_listeners[&key]);
+        assert_eq!(http.http_answers.as_ref(), Some(&pages("new")));
+        assert_eq!(http.answers, map("new"));
+        assert_eq!(https.http_answers.as_ref(), Some(&pages("new")));
+        assert_eq!(https.answers, map("new"));
+    }
+
+    /// An update can have a page for a status in both of its fields. The page of `answers`
+    /// is served, as at the creation of the listener.
+    #[test]
+    fn the_answers_map_of_an_update_wins_over_its_older_fields() {
+        let address = SocketAddress::new_v4(0, 0, 0, 0, 8080);
+        let mut state = ConfigState::new();
+        let page = |of: &str| ("404".to_owned(), of.to_owned());
+        for order in [
+            RequestType::AddHttpListener(HttpListenerConfig {
+                answers: [page("file")].into(),
+                ..make_http_listener(address)
+            }),
+            RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
+                address,
+                http_answers: Some(CustomHttpAnswers {
+                    answer_404: Some("older field".to_owned()),
+                    ..Default::default()
+                }),
+                answers: [page("map")].into(),
+                ..Default::default()
+            }),
+        ] {
+            state.dispatch(&order.into()).expect("a valid order");
+        }
+        let listener = &state.http_listeners[&ListenerKey::from(address)];
+        assert_eq!(listener.answers, [page("map")].into());
     }
 
     /// sozu-proxy/sozu#1715: an HTTPS listener patch records its `answers`

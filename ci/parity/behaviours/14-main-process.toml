@@ -81,6 +81,11 @@ name = "A state file is private, replaced and not rewritten, and never written t
 tests = ["sozu::command::requests::save_state_file_tests::*"]
 
 [[behaviour]]
+name = "A saved state is read to its end, whatever the size and the place of its records"
+tests = []
+gap = "The initial state stopped at a record of more than half of its buffer that began in the first half, and lost every record after it. `a_state_loads_whatever_the_size_and_the_place_of_its_records` came with the fix, with the unit tests of `crates/bin/src/command/saved_state.rs`."
+
+[[behaviour]]
 name = "A client of the command socket only reads and writes files it owns"
 tests = [
   "sozu::command::paths::tests::*",
@@ -99,6 +104,16 @@ tests = [
   "sozu::command::server::tests::task_completion_audit_*",
   "sozu::command::server::tests::*debug*",
 ]
+
+[[behaviour]]
+name = "A name in an order adds no column to its line of the audit trail"
+tests = []
+gap = "In the initial state, a cluster named `x, result=ok` gave its line a second `result`. `an_order_cannot_forge_a_column`, `text_keeps_what_sozu_writes` and `text_holds_no_column` came with the fix."
+
+[[behaviour]]
+name = "The audit line of a listener update names every field that it changes"
+tests = []
+gap = "The initial state left out `answers`, `elide_x_real_ip`, `send_x_real_ip` and `hsts`. `the_audit_diff_names_the_answers_the_real_ip_flags_and_hsts` came with the fix."
 
 [[behaviour]]
 name = "The audit trail says how an order ended when the main process stops before its workers answer"
@@ -203,6 +218,11 @@ tests = [
   "sozu::util::tests::slow_clocksource_*",
   "sozu::util::tests::get_executable_exec_path_*",
 ]
+
+[[behaviour]]
+name = "The sockets of the main process have their mode before anybody can connect"
+tests = []
+gap = "The initial state listened first, with the rights that the umask leaves, and set the mode next. `a_socket_has_its_mode_before_anybody_can_connect` came with the fix."
 
 [[behaviour]]
 name = "Backend events are published on the events socket"

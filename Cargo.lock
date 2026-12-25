@@ -5527,7 +5527,6 @@ dependencies = [
  "log",
  "mio",
  "nix 0.32.0",
- "nom 8.0.0",
  "paw",
  "prost",
  "ratatui",

@@ -20,6 +20,7 @@
 //! 14. [`test_load_state_merge_semantics`]          — LoadState after update preserves live value
 //! 15. [`test_forwarded_headers_hot_change`]        — forwarded_headers patched live (both → rfc7239)
 //! 16. [`test_rejected_patch_changes_nothing`]      — a refused patch leaves the live listener as it was
+//! 17. [`test_an_updated_page_is_served`]           — a patched answer replaces the one of the configuration file
 
 use std::{
     io::{Read, Write},
@@ -1929,4 +1930,64 @@ fn test_rejected_patch_changes_nothing() {
         ),
         State::Success
     );
+}
+
+// ============================================================================
+// Test 17: an_updated_page_is_served
+// ============================================================================
+
+/// A listener of the configuration file holds its pages twice, and
+/// `sozu listener http update --answer-404` sends the new one in the older of the two
+/// fields. The worker answered `Ok` and served the page of the file: only a listener
+/// without a page of its own took the new one.
+#[test]
+fn test_an_updated_page_is_served() {
+    let page = |name: &str| format!("HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\n{name}");
+    let mut file = NamedTempFile::new().expect("could not create temp file");
+    file.write_all(page("file").as_bytes())
+        .expect("write the page of the configuration file");
+
+    let front_address = create_local_address();
+    let (config, listeners, state) = Worker::empty_http_config(front_address);
+    let mut worker = Worker::start_new_worker_owned("UPDATED-PAGE", config, listeners, state);
+    let mut listener = ListenerBuilder::new_http(front_address.into());
+    listener.answer_404 = Some(file.path().display().to_string());
+    worker.send_proxy_request_type(RequestType::AddHttpListener(
+        listener.to_http(None).expect("an HTTP listener"),
+    ));
+    worker.send_proxy_request_type(RequestType::ActivateListener(ActivateListener {
+        interface: None,
+        address: front_address.into(),
+        proxy: ListenerType::Http.into(),
+        from_scm: false,
+    }));
+    worker.read_to_last();
+
+    let served = || {
+        let request = "GET / HTTP/1.1\r\nHost: nobody.test\r\nConnection: close\r\n\r\n";
+        let mut client = Client::new("client", front_address, request);
+        client.connect();
+        client.send();
+        client.receive_until_eof(Duration::from_secs(5))
+    };
+    let before = served().expect("the page of the configuration file");
+    assert!(before.ends_with("\r\n\r\nfile"), "{before:?}");
+
+    worker.send_proxy_request_type(RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
+        address: front_address.into(),
+        http_answers: Some(CustomHttpAnswers {
+            answer_404: Some(page("new!")),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }));
+    let response = worker
+        .read_proxy_response()
+        .expect("the answer of the worker");
+    assert_eq!(response.status, ResponseStatus::Ok as i32, "{response:?}");
+    let after = served().expect("the new page");
+    assert!(after.ends_with("\r\n\r\nnew!"), "{after:?}");
+
+    worker.soft_stop();
+    assert!(worker.wait_for_server_stop());
 }

@@ -10,34 +10,32 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     env,
     fs::{File, Permissions},
-    io::{Error as IoError, ErrorKind, Read},
+    io::{BufReader, Error as IoError, ErrorKind},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use mio::Token;
-use nom::{HexDisplay, Offset};
 use prost::Message as _;
 use rusty_ulid::Ulid;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sozu_command_lib::{
     basic_auth::salt_authorized_hashes,
-    buffer::fixed::Buffer,
     certificate::{Fingerprint, parse_pem, parse_x509},
     config::{Config, ConfigError},
     logging,
-    parser::parse_several_requests,
     proto::command::{
         AddCertificate, AggregatedMetrics, AvailableMetrics, CertificateAndKey, CertificateSummary,
         CertificatesByAddress, CertificatesWithFingerprints, CloseSessions, ClusterHashes,
         ClusterInformations, CustomHttpAnswers, Event, EventKind, FilteredMetrics, FrontendFilters,
-        HardStop, MetricDetail, MetricDetailStatus, MetricsConfiguration, QueryCertificatesFilters,
-        QueryHealthChecks, QueryMetricsOptions, Request, ResponseContent, ResponseStatus, RunState,
-        SetMetricDetail, SoftStop, Status, UpdateHttpListenerConfig, UpdateHttpsListenerConfig,
-        UpdateTcpListenerConfig, UpdateUdpListenerConfig, WorkerInfo, WorkerInfos, WorkerRequest,
-        WorkerResponse, WorkerResponses, request::RequestType, response_content::ContentType,
+        HardStop, HstsConfig, MetricDetail, MetricDetailStatus, MetricsConfiguration,
+        QueryCertificatesFilters, QueryHealthChecks, QueryMetricsOptions, Request, ResponseContent,
+        ResponseStatus, RunState, SetMetricDetail, SoftStop, Status, UpdateHttpListenerConfig,
+        UpdateHttpsListenerConfig, UpdateTcpListenerConfig, UpdateUdpListenerConfig, WorkerInfo,
+        WorkerInfos, WorkerResponse, WorkerResponses, request::RequestType,
+        response_content::ContentType,
     },
     proto::display::{format_request_type, forwarded_headers_label},
     sd_notify,
@@ -47,7 +45,7 @@ use sozu_lib::{
     ListenerError,
     metrics::METRICS,
     protocol::kawa_h1::answers::{HttpAnswers, merge_legacy_into_map},
-    router::{MAX_HOSTNAME_LENGTH, pattern_trie::TrieNode},
+    router::{MAX_HOSTNAME_LENGTH, pattern_trie::TrieNode, render_hsts},
     tls::build_validated_certificate,
 };
 use tempfile::NamedTempFile;
@@ -56,6 +54,7 @@ use crate::command::{
     rollback::{
         PerEntryGatherer, RollbackTicket, Unwind, compute_rollback, should_rollback_fanout,
     },
+    saved_state::next_saved_order,
     server::{
         MessageClient, PendingStop, REAP_POLL_INTERVAL, Server, ServerState, StopOutcome, WorkerId,
     },
@@ -472,13 +471,16 @@ macro_rules! audit_verb {
 /// but `target`, `cluster_id`, `backend_id`, `actor_comm`, `reason` can
 /// originate from attacker-influenced input (cluster IDs from sozu CLI
 /// arguments, hostnames from frontend configs, error messages from
-/// `state.dispatch`). All of them go through
-/// [`sozu_command_lib::sessions::sanitize_for_audit`] at render time to
-/// neutralise `\n`/`\t`/`\x1b` injection that would otherwise forge a
-/// second audit line.
+/// `state.dispatch`). All of them go through [`sanitize_for_audit`] at render
+/// time to neutralise `\n`/`\t`/`\x1b` injection that would otherwise forge a
+/// second audit line, and none can add a column to its own:
+/// [`sanitize_for_audit_text`] sees to it for `target` and `reason`,
+/// [`sanitize_for_audit_kv`] for the others.
 macro_rules! audit_log_context {
     ($server:expr, $client:expr, $request_id:expr, $entry:expr, $result:expr) => {{
-        use $crate::command::sessions::{sanitize_for_audit, sanitize_for_audit_kv};
+        use $crate::command::sessions::{
+            sanitize_for_audit, sanitize_for_audit_kv, sanitize_for_audit_text,
+        };
         let (open, reset, grey, gray, white) = ::sozu_command_lib::logging::ansi_palette();
         // The bracket comes before the columns: a `verb=` in an id would be the
         // first one of the line.
@@ -501,7 +503,7 @@ macro_rules! audit_log_context {
             ));
         }
         if let Some(reason) = $entry.extras.reason.as_deref() {
-            let sanitized = sanitize_for_audit(reason);
+            let sanitized = sanitize_for_audit_text(reason);
             let truncated = if sanitized.chars().count() > AUDIT_REASON_MAX_CHARS {
                 let cut: String = sanitized.chars().take(AUDIT_REASON_MAX_CHARS).collect();
                 format!("{cut}…")
@@ -599,7 +601,7 @@ macro_rules! audit_log_context {
             client_id = $client.id,
             connect_ts = connect_ts,
             socket_path = sanitize_for_audit(&$client.socket_path),
-            target = sanitize_for_audit(&$entry.target),
+            target = sanitize_for_audit_text(&$entry.target),
             result = $result,
             extras = extras,
             sozu_version = SOZU_VERSION,
@@ -5882,7 +5884,7 @@ fn load_state_from(
 
     let audit_target = format!("file:{path}");
 
-    let mut file = match opened.map_or_else(|| File::open(path), Ok) {
+    let file = match opened.map_or_else(|| File::open(path), Ok) {
         Ok(file) => file,
         Err(err) if matches!(err.kind(), ErrorKind::NotFound) => {
             if let Some(client_ref) = client.as_deref() {
@@ -5944,15 +5946,15 @@ fn load_state_from(
         bulk_replay_timeout(worker_timeout, 0),
     );
 
-    // One record must fit whole in the buffer, or parsing stops there and
-    // every record after it is lost. A listener's record carries its client
-    // CA and CRL contents, so it can grow as large as a request the worker
-    // channels accept: size the buffer for that, never below the historical
-    // 200 kB.
-    let capacity = usize::try_from(server.config.max_command_buffer_size)
-        .unwrap_or(usize::MAX)
-        .max(200_000);
-    let mut buffer = Buffer::with_capacity(capacity);
+    // The channels take an order of `max_command_buffer_size` bytes. Its JSON can be
+    // longer: it writes a line break on two bytes, and some characters on six.
+    let longest_record = server
+        .config
+        .max_command_buffer_size
+        .max(200_000)
+        .saturating_mul(6);
+    let mut file = BufReader::new(file);
+    let mut record = Vec::new();
     let mut scatter_request_counter = 0usize;
     // sozu#1313: entries the pre-dispatch validation refused. Counted here
     // rather than on `LoadStateTask` because the task is already owned by the
@@ -5967,115 +5969,80 @@ fn load_state_from(
     let mut deferral = PortConflictDeferral::default();
 
     let status = loop {
-        let previous = buffer.available_data();
-
-        match file.read(buffer.space()) {
-            Ok(bytes_read) => buffer.fill(bytes_read),
-            Err(error) => break Err(format!("Error reading the saved state file: {error}")),
+        let mut request = match next_saved_order(&mut file, longest_record, &mut record) {
+            Ok(Some(request)) => request,
+            Ok(None) => break Ok(()),
+            Err(message) => break Err(message),
         };
-
-        if buffer.available_data() == 0 {
-            trace!("load_state: empty buffer");
-            break Ok(());
+        // A dump written before salting existed carries legacy
+        // Basic-auth entries: salt them here, reusing the salt the
+        // state already holds when it verifies the same password.
+        // A dump that already carries salted entries keeps them.
+        if let Some(request_type) = request.content.request_type.as_mut()
+            && let Err(reason) = salt_cluster_credentials(&server.state, request_type)
+        {
+            warn!("load_state: skipping an entry: {}", reason);
+            count!("config.load_skipped_invalid", 1);
+            skipped_invalid += 1;
+            continue;
         }
-
-        let mut offset = 0usize;
-        match parse_several_requests::<WorkerRequest>(buffer.data()) {
-            Ok((i, requests)) => {
-                if !i.is_empty() {
-                    debug!("load_state: could not parse {} bytes", i.len());
-                    if previous == buffer.available_data() {
-                        break Err("Error consuming load state message".into());
-                    }
-                }
-                offset = buffer.data().offset(i);
-
-                for mut request in requests {
-                    // A dump written before salting existed carries legacy
-                    // Basic-auth entries: salt them here, reusing the salt the
-                    // state already holds when it verifies the same password.
-                    // A dump that already carries salted entries keeps them.
-                    if let Some(request_type) = request.content.request_type.as_mut()
-                        && let Err(reason) = salt_cluster_credentials(&server.state, request_type)
-                    {
-                        warn!("load_state: skipping an entry: {}", reason);
-                        count!("config.load_skipped_invalid", 1);
-                        skipped_invalid += 1;
-                        continue;
-                    }
-                    // sozu#1301: skip an unbuildable listener from the saved
-                    // state without reserving its address, so a corrected
-                    // reload can add it (mirrors the dispatch-failure skip).
-                    // sozu#1313: skip a frontend the workers' router refuses.
-                    // Dispatched, it would go to every worker, make the load
-                    // end in failure, and only then be reverted
-                    // (`revert_unacknowledged`). `warn!`, not `debug!`: an
-                    // entry silently dropped from the state the operator saved
-                    // must be visible at the default log level.
-                    if let Some(request_type) = &request.content.request_type {
-                        if let Err(reason) = validate_request(request_type, RequestOrigin::Replayed)
-                        {
-                            warn!(
-                                "load_state: skipping an entry rejected by pre-dispatch validation: {}",
-                                reason
-                            );
-                            count!("config.load_skipped_invalid", 1);
-                            skipped_invalid += 1;
-                            continue;
-                        }
-                        // sozu#1418: an out-of-range H2 knob is NOT a reason to
-                        // drop a replayed listener. The entry was accepted
-                        // before the gate existed and is serving today; the
-                        // workers clamp the threshold to the floor. That clamp
-                        // LOOSENS the knob by exactly one event — `count >
-                        // threshold` trips on the first counted event at `0`
-                        // and on the second at `1` — but `0` is not "no limit"
-                        // and not a protection level anyone tuned. Dropping
-                        // the listener instead would unbind it and take every
-                        // frontend behind it offline — a far larger blast
-                        // radius than that one event. Keep it, and say so at
-                        // `warn!` so the operator can fix the source rather
-                        // than discovering it at the next upgrade.
-                        if let Err(reason) = validate_h2_knob_floors(request_type) {
-                            warn!(
-                                "load_state: keeping a listener whose H2 knob is out of range — \
-                                 the workers clamp it to the floor: {}. Correct it with \
-                                 `sozu listener http|https update` (or in the configuration \
-                                 file) and save the state again.",
-                                reason
-                            );
-                            count!("config.load_h2_knob_clamped", 1);
-                        }
-                    }
-                    // A cluster gaining a probe port while the state still
-                    // holds its unix backend waits for the backends that
-                    // replace it, applied once the whole file is read.
-                    let Some(request) = deferral.admit(&server.state, request.content) else {
-                        continue;
-                    };
-                    apply_saved_entry(
-                        server,
-                        request,
-                        task_id,
-                        &mut scatter_request_counter,
-                        &mut skipped_invalid,
-                        &mut outranked,
-                    );
-                }
+        // sozu#1301: skip an unbuildable listener from the saved
+        // state without reserving its address, so a corrected
+        // reload can add it (mirrors the dispatch-failure skip).
+        // sozu#1313: skip a frontend the workers' router refuses.
+        // Dispatched, it would go to every worker, make the load
+        // end in failure, and only then be reverted
+        // (`revert_unacknowledged`). `warn!`, not `debug!`: an
+        // entry silently dropped from the state the operator saved
+        // must be visible at the default log level.
+        if let Some(request_type) = &request.content.request_type {
+            if let Err(reason) = validate_request(request_type, RequestOrigin::Replayed) {
+                warn!(
+                    "load_state: skipping an entry rejected by pre-dispatch validation: {}",
+                    reason
+                );
+                count!("config.load_skipped_invalid", 1);
+                skipped_invalid += 1;
+                continue;
             }
-            Err(nom::Err::Incomplete(_)) => {
-                if buffer.available_data() == buffer.capacity() {
-                    break Err(format!(
-                        "message too big, stopping parsing:\n{}",
-                        buffer.data().to_hex(16)
-                    ));
-                }
-            }
-            Err(parse_error) => {
-                break Err(format!("saved state parse error: {parse_error:?}"));
+            // sozu#1418: an out-of-range H2 knob is NOT a reason to
+            // drop a replayed listener. The entry was accepted
+            // before the gate existed and is serving today; the
+            // workers clamp the threshold to the floor. That clamp
+            // LOOSENS the knob by exactly one event — `count >
+            // threshold` trips on the first counted event at `0`
+            // and on the second at `1` — but `0` is not "no limit"
+            // and not a protection level anyone tuned. Dropping
+            // the listener instead would unbind it and take every
+            // frontend behind it offline — a far larger blast
+            // radius than that one event. Keep it, and say so at
+            // `warn!` so the operator can fix the source rather
+            // than discovering it at the next upgrade.
+            if let Err(reason) = validate_h2_knob_floors(request_type) {
+                warn!(
+                    "load_state: keeping a listener whose H2 knob is out of range — \
+                     the workers clamp it to the floor: {}. Correct it with \
+                     `sozu listener http|https update` (or in the configuration \
+                     file) and save the state again.",
+                    reason
+                );
+                count!("config.load_h2_knob_clamped", 1);
             }
         }
-        buffer.consume(offset);
+        // A cluster gaining a probe port while the state still
+        // holds its unix backend waits for the backends that
+        // replace it, applied once the whole file is read.
+        let Some(request) = deferral.admit(&server.state, request.content) else {
+            continue;
+        };
+        apply_saved_entry(
+            server,
+            request,
+            task_id,
+            &mut scatter_request_counter,
+            &mut skipped_invalid,
+            &mut outranked,
+        );
     };
 
     if status.is_ok() {
@@ -6739,16 +6706,85 @@ fn trusted_sources_label(sources: &[String]) -> String {
     }
 }
 
+/// The statuses whose answer a patch changes, without the templates, which can
+/// be whole pages. An empty template keeps the one of the listener.
+fn patched_answers(answers: &BTreeMap<String, String>) -> Option<String> {
+    let statuses: Vec<&str> = answers
+        .iter()
+        .filter(|(_, template)| !template.is_empty())
+        .map(|(status, _)| status.as_str())
+        .collect();
+    (!statuses.is_empty()).then(|| format!("answers=<patched:{}>", statuses.join(",")))
+}
+
+/// One side of a change of the HSTS policy of a listener in the audit trail:
+/// the header that it gives, without the spaces, which separate two fields.
+fn hsts_label(policy: Option<&HstsConfig>) -> String {
+    let Some(policy) = policy else {
+        return "<none>".to_owned();
+    };
+    if policy.enabled != Some(true) {
+        return "<disabled>".to_owned();
+    }
+    let header = render_hsts(policy).unwrap_or_else(|| "<no max-age>".to_owned());
+    let replaces = match policy.force_replace_backend {
+        Some(true) => ";force_replace_backend",
+        _ => "",
+    };
+    format!("{}{replaces}", header.replace("; ", ";"))
+}
+
 fn format_patch_diff_http(
     p: &UpdateHttpListenerConfig,
     current: Option<&sozu_command_lib::proto::command::HttpListenerConfig>,
 ) -> String {
+    // Every field, so that one added to the schema does not compile until the trail
+    // says it.
+    let UpdateHttpListenerConfig {
+        address: _,
+        public_address,
+        expect_proxy,
+        sticky_name,
+        front_timeout,
+        back_timeout,
+        connect_timeout,
+        request_timeout,
+        http_answers,
+        h2_max_rst_stream_per_window,
+        h2_max_ping_per_window,
+        h2_max_settings_per_window,
+        h2_max_empty_data_per_window,
+        h2_max_continuation_frames,
+        h2_max_glitch_count,
+        h2_initial_connection_window,
+        h2_max_concurrent_streams,
+        h2_stream_shrink_ratio,
+        h2_max_rst_stream_lifetime,
+        h2_max_rst_stream_abusive_lifetime,
+        h2_max_rst_stream_emitted_lifetime,
+        h2_max_header_list_size,
+        h2_max_header_table_size,
+        h2_stream_idle_timeout_seconds,
+        h2_graceful_shutdown_deadline_seconds,
+        h2_max_window_update_stream0_per_window,
+        sozu_id_header,
+        answers,
+        elide_x_real_ip,
+        send_x_real_ip,
+        h2_max_header_fields,
+        forwarded_headers,
+        h2_stream_refusal_percent,
+        h2c_prior_knowledge,
+        drain_timeout_seconds,
+        proxy_protocol_trusted_sources,
+        elide_client_forwarding_headers,
+    } = p;
     let mut parts: Vec<String> = Vec::new();
     // Patch field is `Option<T>`, current field is `T` (required on the
     // stored listener): `to_string()` directly.
     macro_rules! diff_req_copy {
         ($field:ident) => {
-            if let Some(v) = p.$field {
+            if let Some(v) = $field {
                 let old = current
                     .map(|c| c.$field.to_string())
                     .unwrap_or_else(|| "?".to_owned());
@@ -6758,7 +6794,7 @@ fn format_patch_diff_http(
     }
     macro_rules! diff_req_str {
         ($field:ident) => {
-            if let Some(v) = p.$field.as_deref() {
+            if let Some(v) = $field.as_deref() {
                 let old = current
                     .map(|c| c.$field.clone())
                     .unwrap_or_else(|| "?".to_owned());
@@ -6770,7 +6806,7 @@ fn format_patch_diff_http(
     // the stored listener): flatten current via `and_then`.
     macro_rules! diff_opt_copy {
         ($field:ident) => {
-            if let Some(v) = p.$field {
+            if let Some(v) = $field {
                 let old = current
                     .and_then(|c| c.$field)
                     .map(|o| o.to_string())
@@ -6781,7 +6817,7 @@ fn format_patch_diff_http(
     }
     macro_rules! diff_opt_str {
         ($field:ident) => {
-            if let Some(v) = p.$field.as_deref() {
+            if let Some(v) = $field.as_deref() {
                 let old = current
                     .and_then(|c| c.$field.clone())
                     .unwrap_or_else(|| "?".to_owned());
@@ -6789,7 +6825,7 @@ fn format_patch_diff_http(
             }
         };
     }
-    if let Some(v) = p.public_address.as_ref() {
+    if let Some(v) = public_address {
         let old = current
             .and_then(|c| c.public_address)
             .map(|o| o.to_string())
@@ -6797,7 +6833,7 @@ fn format_patch_diff_http(
         parts.push(format!("public_address={old}→{v}"));
     }
     diff_req_copy!(expect_proxy);
-    if let Some(patch) = p.proxy_protocol_trusted_sources.as_ref() {
+    if let Some(patch) = proxy_protocol_trusted_sources {
         let old = current
             .map(|c| trusted_sources_label(&c.proxy_protocol_trusted_sources))
             .unwrap_or_else(|| "?".to_owned());
@@ -6811,9 +6847,10 @@ fn format_patch_diff_http(
     diff_req_copy!(back_timeout);
     diff_req_copy!(connect_timeout);
     diff_req_copy!(request_timeout);
-    if p.http_answers.is_some() {
+    if http_answers.is_some() {
         parts.push("http_answers=<patched>".to_owned());
     }
+    parts.extend(patched_answers(answers));
     diff_opt_copy!(h2_max_rst_stream_per_window);
     diff_opt_copy!(h2_max_ping_per_window);
     diff_opt_copy!(h2_max_settings_per_window);
@@ -6835,29 +6872,32 @@ fn format_patch_diff_http(
     diff_opt_copy!(drain_timeout_seconds);
     diff_opt_copy!(h2_max_window_update_stream0_per_window);
     diff_opt_str!(sozu_id_header);
-    if let Some(v) = p.forwarded_headers {
+    if let Some(v) = forwarded_headers {
         let old = current
             .and_then(|c| c.forwarded_headers)
             .map(forwarded_headers_label)
             .unwrap_or_else(|| "?".to_owned());
         parts.push(format!(
             "forwarded_headers={old}→{}",
-            forwarded_headers_label(v)
+            forwarded_headers_label(*v)
         ));
     }
     diff_opt_copy!(h2c_prior_knowledge);
     // An absent key is the default, `false`: shown as such, not as `?`,
     // which stays for a listener the main process does not know.
-    if let Some(v) = p.elide_client_forwarding_headers {
-        let old = current
-            .map(|c| {
-                c.elide_client_forwarding_headers
-                    .unwrap_or(false)
-                    .to_string()
-            })
-            .unwrap_or_else(|| "?".to_owned());
-        parts.push(format!("elide_client_forwarding_headers={old}→{v}"));
+    macro_rules! diff_flag {
+        ($field:ident) => {
+            if let Some(v) = $field {
+                let old = current
+                    .map(|c| c.$field.unwrap_or(false).to_string())
+                    .unwrap_or_else(|| "?".to_owned());
+                parts.push(format!("{}={old}→{v}", stringify!($field)));
+            }
+        };
     }
+    diff_flag!(elide_client_forwarding_headers);
+    diff_flag!(elide_x_real_ip);
+    diff_flag!(send_x_real_ip);
     if parts.is_empty() {
         "(no-op)".to_owned()
     } else {
@@ -6869,10 +6909,55 @@ fn format_patch_diff_https(
     p: &UpdateHttpsListenerConfig,
     current: Option<&sozu_command_lib::proto::command::HttpsListenerConfig>,
 ) -> String {
+    // Every field, so that one added to the schema does not compile until the trail
+    // says it.
+    let UpdateHttpsListenerConfig {
+        address: _,
+        public_address,
+        expect_proxy,
+        sticky_name,
+        front_timeout,
+        back_timeout,
+        connect_timeout,
+        request_timeout,
+        http_answers,
+        alpn_protocols,
+        strict_sni_binding,
+        disable_http11,
+        h2_max_rst_stream_per_window,
+        h2_max_ping_per_window,
+        h2_max_settings_per_window,
+        h2_max_empty_data_per_window,
+        h2_max_continuation_frames,
+        h2_max_glitch_count,
+        h2_initial_connection_window,
+        h2_max_concurrent_streams,
+        h2_stream_shrink_ratio,
+        h2_max_rst_stream_lifetime,
+        h2_max_rst_stream_abusive_lifetime,
+        h2_max_rst_stream_emitted_lifetime,
+        h2_max_header_list_size,
+        h2_max_header_table_size,
+        h2_stream_idle_timeout_seconds,
+        h2_graceful_shutdown_deadline_seconds,
+        h2_max_window_update_stream0_per_window,
+        sozu_id_header,
+        answers,
+        elide_x_real_ip,
+        send_x_real_ip,
+        hsts,
+        h2_max_header_fields,
+        forwarded_headers,
+        h2_stream_refusal_percent,
+        client_auth_policy,
+        drain_timeout_seconds,
+        proxy_protocol_trusted_sources,
+        elide_client_forwarding_headers,
+    } = p;
     let mut parts: Vec<String> = Vec::new();
     macro_rules! diff_req_copy {
         ($field:ident) => {
-            if let Some(v) = p.$field {
+            if let Some(v) = $field {
                 let old = current
                     .map(|c| c.$field.to_string())
                     .unwrap_or_else(|| "?".to_owned());
@@ -6882,7 +6967,7 @@ fn format_patch_diff_https(
     }
     macro_rules! diff_req_str {
         ($field:ident) => {
-            if let Some(v) = p.$field.as_deref() {
+            if let Some(v) = $field.as_deref() {
                 let old = current
                     .map(|c| c.$field.clone())
                     .unwrap_or_else(|| "?".to_owned());
@@ -6892,7 +6977,7 @@ fn format_patch_diff_https(
     }
     macro_rules! diff_opt_copy {
         ($field:ident) => {
-            if let Some(v) = p.$field {
+            if let Some(v) = $field {
                 let old = current
                     .and_then(|c| c.$field)
                     .map(|o| o.to_string())
@@ -6903,7 +6988,7 @@ fn format_patch_diff_https(
     }
     macro_rules! diff_opt_str {
         ($field:ident) => {
-            if let Some(v) = p.$field.as_deref() {
+            if let Some(v) = $field.as_deref() {
                 let old = current
                     .and_then(|c| c.$field.clone())
                     .unwrap_or_else(|| "?".to_owned());
@@ -6911,7 +6996,7 @@ fn format_patch_diff_https(
             }
         };
     }
-    if let Some(v) = p.public_address.as_ref() {
+    if let Some(v) = public_address {
         let old = current
             .and_then(|c| c.public_address)
             .map(|o| o.to_string())
@@ -6919,7 +7004,7 @@ fn format_patch_diff_https(
         parts.push(format!("public_address={old}→{v}"));
     }
     diff_req_copy!(expect_proxy);
-    if let Some(patch) = p.proxy_protocol_trusted_sources.as_ref() {
+    if let Some(patch) = proxy_protocol_trusted_sources {
         let old = current
             .map(|c| trusted_sources_label(&c.proxy_protocol_trusted_sources))
             .unwrap_or_else(|| "?".to_owned());
@@ -6933,10 +7018,11 @@ fn format_patch_diff_https(
     diff_req_copy!(back_timeout);
     diff_req_copy!(connect_timeout);
     diff_req_copy!(request_timeout);
-    if p.http_answers.is_some() {
+    if http_answers.is_some() {
         parts.push("http_answers=<patched>".to_owned());
     }
-    if let Some(ref alpn) = p.alpn_protocols {
+    parts.extend(patched_answers(answers));
+    if let Some(alpn) = alpn_protocols {
         let old = current
             .map(|c| c.alpn_protocols.join(","))
             .unwrap_or_else(|| "?".to_owned());
@@ -6947,7 +7033,7 @@ fn format_patch_diff_https(
         };
         parts.push(format!("alpn_protocols={old}→{new}"));
     }
-    if let Some(ref policy) = p.client_auth_policy {
+    if let Some(policy) = client_auth_policy {
         // Mode and counts only: the CA and CRL entries are PEM bodies.
         let summary = |policy: &sozu_command_lib::proto::command::ClientAuthPolicy| {
             format!(
@@ -6985,27 +7071,36 @@ fn format_patch_diff_https(
     diff_opt_copy!(drain_timeout_seconds);
     diff_opt_copy!(h2_max_window_update_stream0_per_window);
     diff_opt_str!(sozu_id_header);
-    if let Some(v) = p.forwarded_headers {
+    if let Some(v) = forwarded_headers {
         let old = current
             .and_then(|c| c.forwarded_headers)
             .map(forwarded_headers_label)
             .unwrap_or_else(|| "?".to_owned());
         parts.push(format!(
             "forwarded_headers={old}→{}",
-            forwarded_headers_label(v)
+            forwarded_headers_label(*v)
         ));
     }
     // An absent key is the default, `false`: shown as such, not as `?`,
     // which stays for a listener the main process does not know.
-    if let Some(v) = p.elide_client_forwarding_headers {
+    macro_rules! diff_flag {
+        ($field:ident) => {
+            if let Some(v) = $field {
+                let old = current
+                    .map(|c| c.$field.unwrap_or(false).to_string())
+                    .unwrap_or_else(|| "?".to_owned());
+                parts.push(format!("{}={old}→{v}", stringify!($field)));
+            }
+        };
+    }
+    diff_flag!(elide_client_forwarding_headers);
+    diff_flag!(elide_x_real_ip);
+    diff_flag!(send_x_real_ip);
+    if let Some(policy) = hsts {
         let old = current
-            .map(|c| {
-                c.elide_client_forwarding_headers
-                    .unwrap_or(false)
-                    .to_string()
-            })
+            .map(|c| hsts_label(c.hsts.as_ref()))
             .unwrap_or_else(|| "?".to_owned());
-        parts.push(format!("elide_client_forwarding_headers={old}→{v}"));
+        parts.push(format!("hsts={old}→{}", hsts_label(Some(policy))));
     }
     if parts.is_empty() {
         "(no-op)".to_owned()
@@ -7018,10 +7113,22 @@ fn format_patch_diff_tcp(
     p: &UpdateTcpListenerConfig,
     current: Option<&sozu_command_lib::proto::command::TcpListenerConfig>,
 ) -> String {
+    // Every field, so that one added to the schema does not compile until the trail
+    // says it.
+    let UpdateTcpListenerConfig {
+        address: _,
+        public_address,
+        expect_proxy,
+        front_timeout,
+        back_timeout,
+        connect_timeout,
+        drain_timeout_seconds,
+        proxy_protocol_trusted_sources,
+    } = p;
     let mut parts: Vec<String> = Vec::new();
     macro_rules! diff_req_copy {
         ($field:ident) => {
-            if let Some(v) = p.$field {
+            if let Some(v) = $field {
                 let old = current
                     .map(|c| c.$field.to_string())
                     .unwrap_or_else(|| "?".to_owned());
@@ -7029,7 +7136,7 @@ fn format_patch_diff_tcp(
             }
         };
     }
-    if let Some(v) = p.public_address.as_ref() {
+    if let Some(v) = public_address {
         let old = current
             .and_then(|c| c.public_address)
             .map(|o| o.to_string())
@@ -7037,7 +7144,7 @@ fn format_patch_diff_tcp(
         parts.push(format!("public_address={old}→{v}"));
     }
     diff_req_copy!(expect_proxy);
-    if let Some(patch) = p.proxy_protocol_trusted_sources.as_ref() {
+    if let Some(patch) = proxy_protocol_trusted_sources {
         let old = current
             .map(|c| trusted_sources_label(&c.proxy_protocol_trusted_sources))
             .unwrap_or_else(|| "?".to_owned());
@@ -7049,7 +7156,7 @@ fn format_patch_diff_tcp(
     diff_req_copy!(front_timeout);
     diff_req_copy!(back_timeout);
     diff_req_copy!(connect_timeout);
-    if let Some(v) = p.drain_timeout_seconds {
+    if let Some(v) = drain_timeout_seconds {
         let old = current
             .and_then(|c| c.drain_timeout_seconds)
             .map(|o| o.to_string())
@@ -7071,10 +7178,20 @@ fn format_patch_diff_udp(
     p: &UpdateUdpListenerConfig,
     current: Option<&sozu_command_lib::proto::command::UdpListenerConfig>,
 ) -> String {
+    // Every field, so that one added to the schema does not compile until the trail
+    // says it.
+    let UpdateUdpListenerConfig {
+        address: _,
+        public_address,
+        front_timeout,
+        back_timeout,
+        max_rx_datagram_size,
+        max_flows,
+    } = p;
     let mut parts: Vec<String> = Vec::new();
     macro_rules! diff_req_copy {
         ($field:ident) => {
-            if let Some(v) = p.$field {
+            if let Some(v) = $field {
                 let old = current
                     .map(|c| c.$field.to_string())
                     .unwrap_or_else(|| "?".to_owned());
@@ -7082,7 +7199,7 @@ fn format_patch_diff_udp(
             }
         };
     }
-    if let Some(v) = p.public_address.as_ref() {
+    if let Some(v) = public_address {
         let old = current
             .and_then(|c| c.public_address)
             .map(|o| o.to_string())
@@ -7825,6 +7942,114 @@ mod listener_validation_tests {
         assert_eq!(
             format_patch_diff_https(&https_patch(true), Some(&https)),
             "elide_client_forwarding_headers=false→true"
+        );
+    }
+
+    /// The audit trail of an HTTP or HTTPS listener patch names the flags of the
+    /// `X-Real-IP` header, the statuses whose answer it changes, and the HSTS
+    /// policy. A patch of these fields alone read `(no-op)`, though the workers
+    /// apply it.
+    ///
+    /// TO SEE THIS RED: drop the `hsts` block of `format_patch_diff_https`.
+    #[test]
+    fn the_audit_diff_names_the_answers_the_real_ip_flags_and_hsts() {
+        use sozu_command_lib::proto::command::{
+            HstsConfig, HttpListenerConfig, HttpsListenerConfig, UpdateHttpListenerConfig,
+            UpdateHttpsListenerConfig,
+        };
+
+        use super::{format_patch_diff_http, format_patch_diff_https};
+
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8094);
+        let answers: BTreeMap<String, String> = [("404", "a page"), ("429", ""), ("503", "b")]
+            .map(|(status, page)| (status.to_owned(), page.to_owned()))
+            .into();
+        let http = ListenerBuilder::new_http(address)
+            .to_http(None)
+            .expect("default HTTP listener config");
+        let http_on = HttpListenerConfig {
+            elide_x_real_ip: Some(true),
+            send_x_real_ip: Some(true),
+            ..http.clone()
+        };
+        let patch = UpdateHttpListenerConfig {
+            address,
+            elide_x_real_ip: Some(true),
+            send_x_real_ip: Some(false),
+            answers: answers.clone(),
+            ..Default::default()
+        };
+        for (current, expected) in [
+            (
+                Some(&http),
+                "answers=<patched:404,503> elide_x_real_ip=false→true send_x_real_ip=false→false",
+            ),
+            (
+                Some(&http_on),
+                "answers=<patched:404,503> elide_x_real_ip=true→true send_x_real_ip=true→false",
+            ),
+            (
+                None,
+                "answers=<patched:404,503> elide_x_real_ip=?→true send_x_real_ip=?→false",
+            ),
+        ] {
+            assert_eq!(format_patch_diff_http(&patch, current), expected);
+        }
+        // An empty template keeps the one of the listener.
+        let kept = UpdateHttpListenerConfig {
+            address,
+            answers: [("404".to_owned(), String::new())].into(),
+            ..Default::default()
+        };
+        assert_eq!(format_patch_diff_http(&kept, Some(&http)), "(no-op)");
+
+        let https = https_config(address, true);
+        let policy = |enabled, max_age, more| HstsConfig {
+            enabled: Some(enabled),
+            max_age,
+            include_subdomains: more,
+            preload: more,
+            force_replace_backend: more,
+        };
+        let on = policy(true, Some(300), None);
+        let all = policy(true, Some(31_536_000), Some(true));
+        let with = |hsts| HttpsListenerConfig {
+            hsts,
+            ..https.clone()
+        };
+        const ALL: &str = "max-age=31536000;includeSubDomains;preload;force_replace_backend";
+        for (current, new, expected) in [
+            (Some(with(None)), on, "hsts=<none>→max-age=300".to_owned()),
+            (Some(with(Some(on))), all, format!("hsts=max-age=300→{ALL}")),
+            (
+                Some(with(Some(all))),
+                policy(false, None, None),
+                format!("hsts={ALL}→<disabled>"),
+            ),
+            (None, on, "hsts=?→max-age=300".to_owned()),
+            (
+                None,
+                policy(true, None, None),
+                "hsts=?→<no max-age>".to_owned(),
+            ),
+        ] {
+            let patch = UpdateHttpsListenerConfig {
+                address,
+                hsts: Some(new),
+                ..Default::default()
+            };
+            assert_eq!(format_patch_diff_https(&patch, current.as_ref()), expected);
+        }
+        let patch = UpdateHttpsListenerConfig {
+            address,
+            elide_x_real_ip: Some(true),
+            send_x_real_ip: Some(true),
+            answers,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_patch_diff_https(&patch, Some(&https)),
+            "answers=<patched:404,503> elide_x_real_ip=false→true send_x_real_ip=false→true"
         );
     }
 
@@ -9251,6 +9476,48 @@ mod load_state_rollback_tests {
             1,
             "the record after the large one must load too"
         );
+    }
+
+    /// A state that Sōzu saved is one that it loads. The load read the file in a buffer of
+    /// `max_command_buffer_size`, and stopped at two kinds of records, with every one
+    /// behind them lost: one that went past the end of the buffer without having begun in
+    /// its second half, and one whose JSON is longer than this size, though the order is
+    /// not.
+    #[test]
+    fn a_state_loads_whatever_the_size_and_the_place_of_its_records() {
+        let (mut hub, dir) = create_test_hub();
+        let longest = sozu_command_lib::config::DEFAULT_MAX_COMMAND_BUFFER_SIZE;
+        hub.server.config.max_command_buffer_size = longest;
+        let (mut client, _peer) = test_client();
+        let listener = |port, content: String| {
+            let address = SocketAddress::new_v4(127, 0, 0, 1, port);
+            let listener = HttpsListenerConfig {
+                client_ca_certificates: vec![content],
+                ..ListenerBuilder::new_https(address)
+                    .to_tls(None)
+                    .expect("an HTTPS listener config")
+            };
+            Request::from(RequestType::add_https_listener(listener))
+        };
+        let records = [
+            listener(8441, "A".repeat(950_000)),
+            listener(8442, "A".repeat(1_100_000)),
+            // A line break is one byte of the order, and two of its JSON.
+            listener(8443, "A\n".repeat(900_000)),
+            listener(8444, String::new()),
+        ];
+        for record in &records {
+            assert!((record.encoded_len() as u64) < longest);
+        }
+        let path = dir.path().join("long.state");
+        write_state(&path, &records);
+
+        load_state(
+            &mut hub.server,
+            Some(&mut client),
+            path.to_str().expect("a UTF-8 temp path"),
+        );
+        assert_eq!(hub.server.state.https_listeners.len(), records.len());
     }
 
     const SECRET_SHA256_HEX: &str =
@@ -11059,6 +11326,8 @@ mod health_check_port_transition_tests {
     //! converge through each producer that applies requests to a live state:
     //! `ConfigState::diff` (tested in `sozu_command_lib::state`), the static
     //! file reload, and `LoadState`.
+
+    use sozu_command_lib::{parser::parse_several_requests, proto::command::WorkerRequest};
 
     use super::*;
 

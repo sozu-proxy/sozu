@@ -2293,26 +2293,13 @@ impl HttpsListener {
         // published below with the config, never before.
         let answers_changed = patch.http_answers.is_some() || !patch.answers.is_empty();
         let rebuilt = if answers_changed {
-            if let Some(ref new_answers) = patch.http_answers {
-                crate::sozu_command::state::merge_custom_http_answers(
-                    &mut config.http_answers,
-                    new_answers,
-                );
-            }
-            for (code, body) in &patch.answers {
-                if !body.is_empty() {
-                    config.answers.insert(code.clone(), body.clone());
-                }
-            }
-
-            let mut answers_map = config.answers.clone();
-            if let Some(ref legacy) = config.http_answers {
-                crate::protocol::http::answers::merge_legacy_into_map(&mut answers_map, legacy);
-            }
-            Some(
-                HttpAnswers::new(&answers_map)
-                    .map_err(|(name, error)| ListenerError::TemplateParse(name, error))?,
-            )
+            crate::sozu_command::state::merge_listener_answers(
+                &mut config.http_answers,
+                &mut config.answers,
+                patch.http_answers.as_ref(),
+                &patch.answers,
+            );
+            Some(Self::build_answers(&config)?)
         } else {
             None
         };
@@ -6073,6 +6060,39 @@ mod listener_sibling_tests {
                 "{patch:?}"
             );
         }
+    }
+
+    /// The end-to-end test `test_an_updated_page_is_served` shows the same of an HTTP
+    /// listener.
+    #[test]
+    fn an_updated_page_replaces_the_one_that_the_listener_serves() {
+        use sozu_command::proto::command::{CustomHttpAnswers, UpdateHttpsListenerConfig};
+
+        let page = |name: &str| format!("HTTP/1.1 404 Not Found\r\n\r\n{name}");
+        let pages = |name: &str| {
+            Some(CustomHttpAnswers {
+                answer_404: Some(page(name)),
+                ..Default::default()
+            })
+        };
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 1045);
+        let mut config = ListenerBuilder::new_https(address)
+            .to_tls(None)
+            .expect("default HTTPS listener config");
+        config.http_answers = pages("file");
+        config.answers = BTreeMap::from([("404".to_owned(), page("file"))]);
+        let mut listener = HttpsListener::try_new(config, Token(0)).expect("build listener");
+        let built_with_the_file = listener.get_answers().to_owned();
+
+        listener
+            .update_config(&UpdateHttpsListenerConfig {
+                address,
+                http_answers: pages("new"),
+                ..Default::default()
+            })
+            .expect("a valid page");
+        assert_eq!(listener.config.answers["404"], page("new"));
+        assert!(!Rc::ptr_eq(&built_with_the_file, listener.get_answers()));
     }
 
     #[test]
