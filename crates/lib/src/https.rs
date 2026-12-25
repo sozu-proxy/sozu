@@ -5468,6 +5468,48 @@ mod tests {
         assert_eq!(received, SWITCH);
     }
 
+    /// `drain_timeout_seconds` set on a running listener holds for the tunnels that it has
+    /// already: a soft stop, which closed them at once, keeps them for as long.
+    ///
+    /// To SEE THIS RED: drop `drain_timeout_seconds` from `HttpsListener::update_config`.
+    #[test]
+    fn a_drain_set_at_runtime_keeps_the_open_tunnels() {
+        use sozu_command::proto::command::UpdateHttpsListenerConfig;
+
+        use crate::{DrainedSession, SoftStopDrain, protocol::mux::test_support::hold_a_switch};
+
+        let (mut session, _client) = https_mux_session_with_peer();
+        let HttpsStateMachine::Mux(mut mux) = session.state.take() else {
+            unreachable!("https_mux_session_with_peer returns a mux session")
+        };
+        let _backend = hold_a_switch(&mut mux);
+        session.state = session.upgrade_mux(mux).expect("the tunnel must begin");
+
+        let soft_stop_at = Instant::now();
+        let now = soft_stop_at + Duration::from_secs(10);
+        assert_eq!(
+            session.soft_stop_drain(soft_stop_at, now),
+            SoftStopDrain::Close
+        );
+        let address = session.listener.borrow().config.address;
+        session
+            .listener
+            .borrow_mut()
+            .update_config(&UpdateHttpsListenerConfig {
+                address,
+                drain_timeout_seconds: Some(30),
+                ..Default::default()
+            })
+            .expect("a drain timeout alone is a valid patch");
+        assert_eq!(
+            session.soft_stop_drain(soft_stop_at, now),
+            SoftStopDrain::Draining {
+                kind: DrainedSession::WebSocket,
+                remaining: Duration::from_secs(20),
+            }
+        );
+    }
+
     /// A client can end its stream with the last flight of its TLS handshake:
     /// its `Finished`, its request and its FIN come together, and one event
     /// announces them all. The handshake reads the bytes, and leaves the EOF to

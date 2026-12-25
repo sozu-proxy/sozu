@@ -181,7 +181,7 @@ tests = [
 [[behaviour]]
 name = "A request sent again is answered 502 when its cluster switched to HTTP/2 between the attempts, or when its routing did not survive the first one"
 tests = []
-gap = "No test reaches the ReplayRefused error of the router."
+gap = "No test of the initial state. `http::tests::a_request_that_cannot_be_sent_again_is_answered_502` proves it since."
 
 [[behaviour]]
 name = "Several clients that each send a hundred requests on a kept-alive connection get an answer to every one"

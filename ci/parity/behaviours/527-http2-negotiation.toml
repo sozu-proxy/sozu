@@ -25,7 +25,7 @@ tests = [
 [[behaviour]]
 name = "A cleartext client that stalls or half-closes inside a partial HTTP/2 preface is closed, at the request timeout when it stalls"
 tests = []
-gap = "Tests close the connection before its first byte or complete the split preface, never stop in the middle."
+gap = "No test of the initial state. The simulation `session_start_walk` proves it since."
 
 [[behaviour]]
 name = "Without prior knowledge enabled, a cleartext HTTP/2 preface is answered 400 over HTTP/1.1"
@@ -36,7 +36,7 @@ tests = [
 [[behaviour]]
 name = "Cleartext HTTP/2 connections are counted in http.h2c.prior_knowledge"
 tests = []
-gap = "No test reads this counter."
+gap = "No test of the initial state. The simulation `session_start_walk` proves it since."
 
 [[behaviour]]
 name = "One HTTPS listener serves HTTP/1.1 and HTTP/2 clients side by side"

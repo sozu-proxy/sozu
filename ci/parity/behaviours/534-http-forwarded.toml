@@ -146,12 +146,12 @@ tests = ["sozu_e2e::tests::h2_tests::test_h2_streams_carry_distinct_request_ids"
 [[behaviour]]
 name = "With the opentelemetry feature, a tracestate without a valid traceparent is not forwarded"
 tests = []
-gap = "No test sends a tracestate header."
+gap = "No test of the initial state. `editor::tests::otel::a_tracestate_without_a_valid_traceparent_is_not_forwarded` proves it since."
 
 [[behaviour]]
 name = "With the opentelemetry feature, only the last of several traceparent or tracestate lines is forwarded"
 tests = []
-gap = "The traceparent tests cover the parsing and building of one value, never several lines of a request."
+gap = "No test of the initial state. `editor::tests::otel::only_the_last_traceparent_and_the_last_tracestate_are_forwarded` proves it since."
 
 [[behaviour]]
 name = "With the option to remove client forwarding headers, the backend receives Sōzu's own X-Forwarded-Proto, X-Forwarded-Port and Sozu-Id instead"

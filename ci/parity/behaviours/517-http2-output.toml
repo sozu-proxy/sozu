@@ -53,12 +53,12 @@ tests = [
 [[behaviour]]
 name = "A field whose value holds a CR, an LF, a NUL or another control character is not sent over HTTP/2, and the message goes on without it"
 tests = []
-gap = "The tests of fields left out for a bad byte only put it in the name."
+gap = "No test of the initial state. `h2::converter::tests::a_value_with_a_control_character_is_left_out` proves it since."
 
 [[behaviour]]
 name = "Cookies forwarded to an HTTP/2 peer are sent as one cookie field per pair"
 tests = []
-gap = "No test reads the cookies an HTTP/2 backend receives, nor converts a message with cookies to HTTP/2."
+gap = "No test of the initial state. `h2::converter::tests::each_cookie_has_a_field_of_its_own` proves it since."
 
 [[behaviour]]
 name = "The chunk-size lines of an HTTP/1.1 body are not sent over HTTP/2"
@@ -77,7 +77,7 @@ tests = [
 [[behaviour]]
 name = "A header block larger than the peer's maximum frame size is sent as a HEADERS frame followed by CONTINUATION frames"
 tests = []
-gap = "No test encodes a header block that large; those that send CONTINUATION frames replay bytes already encoded."
+gap = "No test of the initial state. `h2::converter::tests::a_field_block_larger_than_a_frame_goes_on_in_continuation_frames` proves it since."
 
 [[behaviour]]
 name = "A header block that was cut short is not sent, and its stream still ends"

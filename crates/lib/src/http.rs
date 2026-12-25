@@ -3633,6 +3633,57 @@ mod tests {
         }
     }
 
+    /// A kept connection may close under a request that it took and never answered. The
+    /// request is sent again then, with the bytes that the first connection was sent, and
+    /// without a second look at its route. Two things make that impossible, and its client
+    /// gets a 502: its cluster speaks HTTP/2 meanwhile, or its route is gone.
+    ///
+    /// TO SEE THIS RED: in `Router::plan_connect`
+    /// (`crates/lib/src/protocol/mux/router.rs`), drop the refusal of a request whose
+    /// cluster switched to HTTP/2, or route a request that lost its cluster; or answer
+    /// `ReplayRefused` with a 503 in `Mux::ready_inner`.
+    #[test]
+    fn a_request_that_cannot_be_sent_again_is_answered_502() {
+        const FIRST: &[u8] = b"GET /1 HTTP/1.1\r\nHost: memory.test\r\n\r\n";
+        const SECOND: &[u8] = b"GET /2 HTTP/1.1\r\nHost: memory.test\r\n\r\n";
+        const PONG: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong";
+
+        for change in ["none", "HTTP/2", "no route"] {
+            let memory = SessionInMemory::of_a_client(false, FIRST);
+            let [kept] = memory.dialed()[..] else {
+                panic!("premise: the first request dials one backend")
+            };
+            assert!(memory.asked(kept).starts_with(b"GET /1 "));
+            assert!(memory.backend_says(kept, PONG));
+            assert!(memory.told().ends_with(b"pong"));
+            assert!(memory.client_says(SECOND));
+            let sent = memory.asked(kept);
+            assert!(sent.starts_with(b"GET /2 "), "premise: it took the request");
+
+            match change {
+                "HTTP/2" => memory.configure(true),
+                "no route" => memory.mux(|mux| mux.context.streams[0].context.cluster_id = None),
+                _ => {}
+            }
+            memory.backend(kept, |backend| backend.ended = true);
+            memory.run(kept, Ready::READABLE | Ready::HUP);
+
+            let (told, dialed) = (memory.told(), memory.dialed());
+            if change == "none" {
+                assert_eq!(told, b"", "premise: the request is sent again");
+                let [fresh] = dialed[..] else {
+                    panic!("premise: on one other connection, not {dialed:?}")
+                };
+                assert!(!memory.backend(fresh, |backend| backend.ended), "premise");
+                assert_eq!(memory.asked(fresh), sent);
+            } else {
+                let told = String::from_utf8_lossy(&told);
+                assert!(told.starts_with("HTTP/1.1 502 "), "{change}: {told}");
+                assert_eq!(dialed, [], "{change}: no backend is asked");
+            }
+        }
+    }
+
     /// An HTTP/2 frame: its type, its flags, its stream and what it holds.
     type Frame<'a> = (u8, u8, u32, &'a [u8]);
 
@@ -3712,6 +3763,69 @@ mod tests {
             assert_ne!(memory.told(), b"", "premise: the client has its answer");
             assert_eq!(memory.dialed(), [], "HTTP/2 client: {http2}, {end:?}");
             assert_eq!(memory.accounts(), (0, 0));
+        }
+    }
+
+    /// A backend that leaves names the last request that it looked at (RFC 9113 §6.8). The
+    /// one behind it, of which nothing was written yet, goes to another connection, and
+    /// its client only sees the response.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::handle_goaway_frame`
+    /// (`crates/lib/src/protocol/mux/h2.rs`), drop the call of `relink_stream`: the
+    /// client gets a 503. Or drop `!backend.is_draining()` from `Router::plan_connect`
+    /// (`crates/lib/src/protocol/mux/router.rs`): it gets one too, from the connection
+    /// that refused its request.
+    #[test]
+    fn a_request_refused_before_it_was_encoded_is_sent_on_another_connection() {
+        const HTTP1: &[u8] = b"GET / HTTP/1.1\r\nHost: memory.test\r\n\r\n";
+
+        for http2 in [true, false] {
+            let (first, second) = match http2 {
+                true => ([CLIENT_OPENS, &whole(1, GET)].concat(), whole(3, GET)),
+                false => (HTTP1.to_vec(), HTTP1.to_vec()),
+            };
+            let memory = SessionInMemory::of_a_client(true, &first);
+            let [left] = memory.dialed()[..] else {
+                panic!("premise: the first request dials one backend")
+            };
+            assert!(memory.backend_says(left, BACKEND_OPENS));
+            assert_eq!(heads(&memory.asked(left)), [(1, GET[0])]);
+            assert!(memory.backend_says(left, &whole(1, OK)));
+            memory.told();
+
+            // The answer to a PING finds no room, and the next request waits behind it.
+            memory.backend(left, |backend| backend.room = 0);
+            assert!(memory.backend_says(left, &wire((6, 0, 0, &[0; 8]))));
+            assert!(memory.client_says(&second));
+            memory.mux(|mux| {
+                let mut streams = mux.context.streams.iter();
+                let waits = streams.find(|stream| stream.state == mux::StreamState::Linked(left));
+                let front = &waits.expect("premise: the same connection has it").front;
+                assert!(front.out.is_empty() && !front.consumed, "premise");
+            });
+
+            // GOAWAY(NO_ERROR): the first request is the last one that it looked at.
+            memory.backend_says(left, &wire((7, 0, 0, &[0, 0, 0, 1, 0, 0, 0, 0])));
+            let dialed = memory.dialed();
+            let Some(fresh) = dialed.into_iter().find(|token| *token != left) else {
+                panic!(
+                    "no other connection: {:?}",
+                    String::from_utf8_lossy(&memory.told())
+                )
+            };
+            assert!(memory.backend_says(fresh, BACKEND_OPENS));
+            assert_eq!(heads(&memory.asked(fresh)), [(1, GET[0])]);
+            assert!(memory.backend_says(fresh, &whole(1, OK)));
+            let told = memory.told();
+            if http2 {
+                assert_eq!(heads(&told), [(3, OK[0])]);
+            } else {
+                assert!(told.starts_with(b"HTTP/1.1 200 "));
+                assert_eq!(
+                    String::from_utf8_lossy(&told).matches("HTTP/1.1 ").count(),
+                    1
+                );
+            }
         }
     }
 

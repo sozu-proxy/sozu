@@ -9613,6 +9613,27 @@ mod tests {
         front_http2: bool,
         back_http2: bool,
     ) -> (MemoryMux, GlobalStreamId) {
+        let mut mux = memory_client(pool, front_http2, &memory_request(front_http2, 1));
+        let slot = memory_dial(&mut mux, pool, back_http2, MEMORY_BACKEND);
+        (mux, slot)
+    }
+
+    /// A request for `/`, over HTTP/2 if `http2`, then on `wire_stream`.
+    fn memory_request(http2: bool, wire_stream: u32) -> Vec<u8> {
+        if http2 {
+            h2_get_frame(
+                &mut crate::protocol::mux::hpack::Encoder::new(),
+                wire_stream,
+                b"/",
+            )
+        } else {
+            b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec()
+        }
+    }
+
+    /// A session whose client sent `bytes`, over HTTP/2 if `http2`, then behind what
+    /// starts such a connection. It read them, and no request has a backend yet.
+    fn memory_client(pool: &Rc<RefCell<Pool>>, http2: bool, bytes: &[u8]) -> MemoryMux {
         let socket = |arrived| crate::transport::MemoryTransport {
             arrived,
             room: usize::MAX,
@@ -9627,17 +9648,21 @@ mod tests {
             configured_backend_timeout: STAGED_BACK_TIMEOUT,
             configured_connect_timeout: STAGED_BACK_TIMEOUT,
         };
-        let mux = if front_http2 {
-            let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let mux = if http2 {
             let preface = &b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..];
             let settings = &[0, 0, 0, 4, 0, 0, 0, 0, 0][..];
-            let request = h2_get_frame(&mut encoder, 1, b"/");
-            setup.http2(socket([preface, settings, &request].concat()))
+            setup.http2(socket([preface, settings, bytes].concat()))
         } else {
-            let request = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
-            setup.http1(socket(request.to_vec()), Ulid::generate())
+            setup.http1(socket(bytes.to_vec()), Ulid::generate())
         };
         let mut mux: MemoryMux = mux.expect("the pool has free buffers");
+        memory_io(&mut mux);
+        mux
+    }
+
+    /// Have the session read and write, as `Mux::ready` does, without the end of that
+    /// pass: it routes the requests, and [`memory_dial`] stands for it here.
+    fn memory_io(mux: &mut MemoryMux) {
         for _ in 0..16 {
             mux.frontend.readiness_mut().event = Ready::READABLE | Ready::WRITABLE;
             let work = mux.frontend.readiness().filter_interest();
@@ -9648,18 +9673,37 @@ mod tests {
                 let endpoint = EndpointClient(&mut mux.router);
                 mux.frontend.readable(&mut mux.context, endpoint);
             }
+            for (_, backend) in &mut mux.router.backends {
+                backend.readiness_mut().event = Ready::READABLE;
+                if backend.readiness().filter_interest().is_readable() {
+                    let endpoint = EndpointServer(&mut mux.frontend);
+                    backend.readable(&mut mux.context, endpoint);
+                }
+            }
         }
-        let slot = mux.context.pending_links.pop_front();
-        let slot = slot.expect("premise: the request was read");
+    }
+
+    /// Send the next request that waits, whose slot is answered, to a new backend
+    /// behind `token`, over HTTP/2 if `http2`.
+    fn memory_dial(
+        mux: &mut MemoryMux,
+        pool: &Rc<RefCell<Pool>>,
+        http2: bool,
+        token: Token,
+    ) -> GlobalStreamId {
+        let socket = crate::transport::MemoryTransport {
+            room: usize::MAX,
+            ..Default::default()
+        };
         let address = "192.0.2.1:80".parse().expect("a valid address");
-        let mut connection = if back_http2 {
-            connected_h2_backend(&mut mux, pool, address, socket(Vec::new()))
+        let connection = if http2 {
+            connected_h2_backend(mux, pool, address, socket)
         } else {
             let backend = Backend::new("test-backend", address, None, None, None);
             let backend = mux.backend_registry.id_for(&Rc::new(RefCell::new(backend)));
             let mut connection = Connection::new_h1_client(
                 mux.session_ulid,
-                socket(Vec::new()),
+                socket,
                 "test-cluster".into(),
                 backend,
                 STAGED_BACK_TIMEOUT,
@@ -9670,15 +9714,31 @@ mod tests {
             mark_connected(h1);
             connection
         };
+        memory_send(mux, connection, token)
+    }
+
+    /// Send the next request that waits, whose slot is answered, over `connection`.
+    fn memory_send(
+        mux: &mut MemoryMux,
+        mut connection: Connection<crate::transport::MemoryTransport>,
+        token: Token,
+    ) -> GlobalStreamId {
+        let slot = mux.context.pending_links.pop_front();
+        let slot = slot.expect("premise: the request was read");
+        let already_sent = connection.socket_handler_mut().sent.len();
         assert!(
             connection.start_stream(slot, &mut mux.context),
-            "premise: a fresh backend takes the stream"
+            "premise: the backend takes the stream"
         );
-        attach_backend(&mut mux, slot, MEMORY_BACKEND, connection);
-        memory_pass(&mut mux, usize::MAX);
-        let sent = &memory_backend(&mut mux).socket_handler_mut().sent;
-        assert!(!sent.is_empty(), "premise: the backend has the request");
-        (mux, slot)
+        attach_backend(mux, slot, token, connection);
+        memory_pass(mux, usize::MAX);
+        let connection = mux.router.backends.get_mut(&token);
+        let connection = connection.expect("the session keeps its backend");
+        assert!(
+            connection.socket_handler_mut().sent.len() > already_sent,
+            "premise: the backend has the request"
+        );
+        slot
     }
 
     fn memory_backend(mux: &mut MemoryMux) -> &mut Connection<crate::transport::MemoryTransport> {
@@ -9689,15 +9749,25 @@ mod tests {
     /// Give the client `room` more bytes, and let the session run.
     fn memory_pass(mux: &mut MemoryMux, room: usize) {
         mux.frontend.socket_handler_mut().room = room;
-        for token in [Token(0), MEMORY_BACKEND] {
+        assert_eq!(memory_turn(mux), SessionResult::Continue);
+    }
+
+    /// Let the session run, with an event on each of its sockets.
+    fn memory_turn(mux: &mut MemoryMux) -> SessionResult {
+        let backends: Vec<Token> = mux
+            .router
+            .backends
+            .iter()
+            .map(|(token, _)| *token)
+            .collect();
+        for token in std::iter::once(Token(0)).chain(backends) {
             mux.update_readiness(token, Ready::READABLE | Ready::WRITABLE);
         }
-        let result = mux.ready(
+        mux.ready(
             Rc::new(RefCell::new(NoDialSession)),
             Rc::new(RefCell::new(RemoveOnlyProxy)),
             &mut SessionMetrics::new(None),
-        );
-        assert_eq!(result, SessionResult::Continue);
+        )
     }
 
     /// A backend may send an interim head and its final response at once. What
@@ -9929,6 +9999,299 @@ mod tests {
             }
             let whole = [vec![b'a'; LONG], vec![b'b'; LONG]];
             assert!(fields == whole, "both heads reach it: {http2} {room}");
+        }
+    }
+
+    /// Each request that does not parse counts once in `http.frontend_parse_errors`, and
+    /// each response in `http.backend_parse_errors`, over HTTP/1.1 and HTTP/2. A
+    /// `Content-Length` that is not only digits is enough.
+    ///
+    /// TO SEE THIS RED: drop one of the increments that `ConnectionH1::handle_read` and
+    /// `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`) make, or one of
+    /// the two events of `ConnectionH2::handle_headers_frame`
+    /// (`crates/lib/src/protocol/mux/h2.rs`).
+    #[test]
+    fn a_message_that_does_not_parse_is_counted_on_its_side() {
+        type Fields = [(&'static str, &'static str)];
+        const REQUEST: &Fields = &[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", "example.com"),
+            (":path", "/"),
+        ];
+        let http1 = |start: &str, length: &str| {
+            format!("{start}\r\nHost: example.com\r\nContent-Length: {length}\r\n\r\n").into_bytes()
+        };
+        let http2 = |start: &Fields, length: &'static str| {
+            let fields = start.iter().copied().chain([("content-length", length)]);
+            let fields = fields.map(|(name, value)| (name.as_bytes(), value.as_bytes()));
+            let block = crate::protocol::mux::hpack::Encoder::new().encode(fields);
+            let mut frame = (block.len() as u32).to_be_bytes()[1..].to_vec();
+            let flags = parser::FLAG_END_STREAM | parser::FLAG_END_HEADERS;
+            frame.extend([1, flags, 0, 0, 0, 1]);
+            frame.extend_from_slice(&block);
+            frame
+        };
+        let counts = || {
+            [
+                names::http::FRONTEND_PARSE_ERRORS,
+                names::http::BACKEND_PARSE_ERRORS,
+            ]
+            .map(h2::tests::proxy_counter)
+        };
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 16, 16384)));
+
+        for (is_http2, request, refused) in [
+            (false, http1("GET / HTTP/1.1", "0"), 0),
+            (false, http1("NOT A REQUEST", "0"), 1),
+            (false, http1("GET / HTTP/1.1", "+5"), 1),
+            (true, http2(REQUEST, "0"), 0),
+            (true, http2(&REQUEST[1..], "0"), 1),
+            (true, http2(REQUEST, "+5"), 1),
+        ] {
+            let [requests, responses] = counts();
+            let mux = memory_client(&pool, is_http2, &request);
+            let request = String::from_utf8_lossy(&request);
+            assert_eq!(counts(), [requests + refused, responses], "{request:?}");
+            let waiting = mux.context.pending_links.len() as i64;
+            assert_eq!(waiting, 1 - refused, "{request:?}");
+        }
+
+        // What is wrong may come behind another request, or behind the start of the
+        // response.
+        for (request, length, body, rest) in [
+            (
+                "GET / HTTP/1.1\r\nHost: example.com\r\n\r\nNOT A REQUEST\r\n\r\n",
+                2,
+                "ok",
+                "",
+            ),
+            (
+                "POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n",
+                5,
+                "ok",
+                "NOT A CHUNK\r\n",
+            ),
+        ] {
+            let [requests, responses] = counts();
+            let mut mux = memory_client(&pool, false, request.as_bytes());
+            memory_dial(&mut mux, &pool, false, MEMORY_BACKEND);
+            memory_backend(&mut mux).socket_handler_mut().arrived =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{body}").into_bytes();
+            memory_io(&mut mux);
+            let client = mux.frontend.socket_handler_mut();
+            assert!(!client.sent.is_empty(), "premise: the response began");
+            client.arrived = rest.as_bytes().to_vec();
+            memory_io(&mut mux);
+            assert_eq!(counts(), [requests + 1, responses], "{request:?}, {rest:?}");
+        }
+
+        for (is_http2, response, refused) in [
+            (false, http1("HTTP/1.1 200 OK", "0"), 0),
+            (false, http1("NOT A RESPONSE", "0"), 1),
+            (false, http1("HTTP/1.1 200 OK", "+5"), 1),
+            (true, http2(&[(":status", "200")], "0"), 0),
+            (true, http2(&[], "0"), 1),
+            (true, http2(&[(":status", "200")], "+5"), 1),
+        ] {
+            for front_http2 in [false, true] {
+                let (mut mux, _) = memory_exchange(&pool, front_http2, is_http2);
+                let [requests, responses] = counts();
+                memory_backend(&mut mux).socket_handler_mut().arrived = response.clone();
+                memory_io(&mut mux);
+                let response = String::from_utf8_lossy(&response);
+                assert_eq!(counts(), [requests, responses + refused], "{response:?}");
+            }
+        }
+    }
+
+    /// When a backend ends its response with its connection, one that it leaves unfinished
+    /// counts once in `h1.backend_eof_before_message_complete`, for a client of either
+    /// version. A body that only the end of the connection ends is whole, unless the
+    /// backend resets it.
+    ///
+    /// TO SEE THIS RED: drop the increment from `ConnectionH1::terminate_close_delimited`
+    /// or from `ConnectionH1::cut_response` (`crates/lib/src/protocol/mux/h1.rs`).
+    #[test]
+    fn a_response_that_its_backend_cuts_is_counted() {
+        let cut = || h2::tests::proxy_counter(names::h1::BACKEND_EOF_BEFORE_MESSAGE_COMPLETE);
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 16, 16384)));
+        for (rest, reset, counted) in [
+            ("Content-Length: 5\r\n\r\nhello", false, 0),
+            ("Content-Length: 9\r\n\r\nhello", false, 1),
+            ("Content-Length: 9\r\n\r\nhello", true, 1),
+            (
+                "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+                false,
+                0,
+            ),
+            ("Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n", false, 1),
+            ("\r\nhello", false, 0),
+            ("\r\nhello", true, 1),
+        ] {
+            for http2 in [false, true] {
+                let (mut mux, _) = memory_exchange(&pool, http2, false);
+                let backend = memory_backend(&mut mux);
+                let socket = backend.socket_handler_mut();
+                socket.arrived =
+                    format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{rest}").into_bytes();
+                socket.ended = !reset;
+                socket.reset = reset;
+                socket
+                    .error
+                    .set(reset.then_some(ErrorKind::ConnectionReset));
+                backend.readiness_mut().event.insert(Ready::HUP);
+                let before = cut();
+                memory_turn(&mut mux);
+                assert_eq!(
+                    cut() - before,
+                    counted,
+                    "{rest:?}, reset: {reset}, to HTTP/2: {http2}"
+                );
+            }
+        }
+    }
+
+    /// A client whose connection closes because its response came before the end of its
+    /// request counts in `http.close.request_incomplete`. It loses a connection that it
+    /// asked to keep.
+    ///
+    /// TO SEE THIS RED: drop `incr!(names::http::CLOSE_REQUEST_INCOMPLETE)` from
+    /// `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`).
+    #[test]
+    fn a_client_closed_behind_half_a_request_is_counted() {
+        let closed = || h2::tests::proxy_counter(names::http::CLOSE_REQUEST_INCOMPLETE);
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 16, 16384)));
+        for (body, asked, counted) in [
+            ("hello", "keep-alive", 0),
+            ("he", "keep-alive", 1),
+            ("he", "close", 0),
+        ] {
+            let request = format!(
+                "POST / HTTP/1.1\r\nHost: example.com\r\nConnection: {asked}\r\n\
+                 Content-Length: 5\r\n\r\n{body}"
+            );
+            let mut mux = memory_client(&pool, false, request.as_bytes());
+            memory_dial(&mut mux, &pool, false, MEMORY_BACKEND);
+            memory_backend(&mut mux).socket_handler_mut().arrived =
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
+            let before = closed();
+            memory_turn(&mut mux);
+            let sent = &mux.frontend.socket_handler_mut().sent;
+            assert!(
+                sent.ends_with(b"\r\n\r\nok"),
+                "premise: it has its response"
+            );
+            assert_eq!(closed() - before, counted, "{body:?}, {asked}");
+        }
+    }
+
+    /// A request that a client sent behind another one counts once in
+    /// `http.active_requests`, from the moment that it is read to the end of its
+    /// response, as one that comes alone does.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::handle_write`
+    /// (`crates/lib/src/protocol/mux/h1.rs`), drop the `gauge_add!` of the request that
+    /// waited in the buffer, or its `request_counted`.
+    #[test]
+    fn each_pipelined_request_is_active_once() {
+        const REQUESTS: usize = 3;
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 16, 16384)));
+        let requests = memory_request(false, 1).repeat(REQUESTS);
+        let mut mux = memory_client(&pool, false, &requests);
+        for request in 1..=REQUESTS {
+            assert_eq!(
+                active_requests(),
+                1,
+                "request {request} waits for a backend"
+            );
+            let backend = Token(request);
+            memory_dial(&mut mux, &pool, false, backend);
+            assert_eq!(active_requests(), 1, "request {request} has its backend");
+            let backend = mux.router.backends.get_mut(&backend);
+            let backend = backend.expect("the session keeps its backend");
+            backend.socket_handler_mut().arrived =
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
+            memory_io(&mut mux);
+            let sent = String::from_utf8_lossy(&mux.frontend.socket_handler_mut().sent);
+            let answers = sent.matches("\r\n\r\nok").count();
+            assert_eq!(answers, request, "premise: request {request} is answered");
+        }
+        assert_eq!(active_requests(), 0, "no request is left");
+    }
+
+    /// The value of `http.active_requests`.
+    fn active_requests() -> u64 {
+        use sozu_command::proto::command::filtered_metrics::Inner;
+
+        let metrics =
+            crate::metrics::METRICS.with(|metrics| metrics.borrow_mut().dump_local_proxy_metrics());
+        let active = metrics.get(names::http::ACTIVE_REQUESTS);
+        match active.and_then(|active| active.inner.as_ref()) {
+            Some(Inner::Gauge(active)) => *active,
+            other => panic!("no request was ever counted: {other:?}"),
+        }
+    }
+
+    /// A request sent again, because the connection that its backend had kept open was
+    /// closed, counts once in `backend.retry.stale_upstream`.
+    ///
+    /// TO SEE THIS RED: drop the increment of `RETRY_STALE_UPSTREAM` from
+    /// `ConnectionH1::end_stream` (`crates/lib/src/protocol/mux/h1.rs`), or from
+    /// `ConnectionH2::end_stream` (`crates/lib/src/protocol/mux/h2.rs`).
+    #[test]
+    fn a_request_sent_again_behind_a_closed_connection_is_counted() {
+        let sent_again = || h2::tests::proxy_counter(names::backend::RETRY_STALE_UPSTREAM);
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 16, 16384)));
+        for http2 in [false, true] {
+            let (mut mux, _) = memory_exchange(&pool, http2, false);
+            memory_backend(&mut mux).socket_handler_mut().arrived =
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
+            memory_io(&mut mux);
+            let next = memory_request(http2, 3);
+            mux.frontend.socket_handler_mut().arrived.extend(next);
+            memory_io(&mut mux);
+            let kept = mux.router.backends.remove(&MEMORY_BACKEND);
+            let kept = kept.expect("premise: the backend keeps its connection");
+            let slot = memory_send(&mut mux, kept, MEMORY_BACKEND);
+
+            let before = sent_again();
+            // What `Mux::ready` does with a connection that its backend closed.
+            let closed = mux.router.backends.remove(&MEMORY_BACKEND);
+            let mut closed = closed.expect("premise: the request is on that connection");
+            closed.close(&mut mux.context, EndpointServer(&mut mux.frontend));
+            assert_eq!(mux.context.pending_links, [slot], "http2: {http2}");
+            assert_eq!(sent_again() - before, 1, "http2: {http2}");
+        }
+    }
+
+    /// A transfer that stops at the work limit of a pass, to go on in the next one,
+    /// counts once in `http.mux.loop_budget_yield` for each such pass.
+    ///
+    /// TO SEE THIS RED: drop `incr!(names::http::MUX_LOOP_BUDGET_YIELD)` from
+    /// `Mux::ready_inner`.
+    #[test]
+    fn a_transfer_that_stops_at_the_work_limit_of_a_pass_is_counted() {
+        /// What an iteration of the pass moves at most, a buffer.
+        const BUFFER: usize = 64;
+        let yields = || h2::tests::proxy_counter(names::http::MUX_LOOP_BUDGET_YIELD);
+        for (iterations, counted) in [(100, 0), (MAX_LOOP_ITERATIONS as usize + 100, 1)] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 16, BUFFER)));
+            let (mut mux, _) = memory_exchange(&pool, false, false);
+            let body = iterations * BUFFER;
+            let mut response =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {body}\r\n\r\n").into_bytes();
+            response.resize(response.len() + body, b'b');
+            memory_backend(&mut mux).socket_handler_mut().arrived = response;
+            let before = yields();
+            for pass in 0..=counted {
+                assert_eq!(yields() - before, pass);
+                memory_turn(&mut mux);
+            }
+            let sent = &mux.frontend.socket_handler_mut().sent;
+            let received = sent.iter().filter(|byte| **byte == b'b').count();
+            assert_eq!(received, body, "premise: the client has it all");
+            assert_eq!(yields() - before, counted, "{iterations} iterations");
         }
     }
 
@@ -14640,6 +15003,73 @@ mod tests {
         }
     }
 
+    /// A request that is not HTTP/1.0 or HTTP/1.1, whose target has no form of RFC
+    /// 9112 §3.2, or whose length has two values (§6.3) is answered 400, and no
+    /// backend is called for it.
+    ///
+    /// TO SEE THIS RED: in `process_headers`
+    /// (`crates/kawa/src/protocol/h1/parser/mod.rs`), keep the first of two
+    /// lengths that disagree, or take a target without a form for a path; or in
+    /// `crates/kawa/src/protocol/h1/parser/primitives.rs`, take a `2` for a minor
+    /// version (`http_version`), or a request line without a version for one of
+    /// HTTP/1.0 (`parse_request_line`).
+    #[test]
+    fn a_request_that_does_not_parse_is_answered_400_and_calls_no_backend() {
+        let lengths = |second: &str| {
+            format!(
+                "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nContent-Length: {second}\r\n\r\nabcd"
+            )
+        };
+        let session = || {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(2, 4, 16384)));
+            h1_mux_with_idle_stream(&pool, STAGED_FRONT_TIMEOUT)
+        };
+        for request in [
+            // The whole request of an HTTP/0.9 client.
+            "GET /\r\n",
+            "GET /\n",
+            "GET /index.html\r\n\r\n",
+            "GET / HTTP/0.9\r\nHost: a\r\n\r\n",
+            "GET / HTTP/1.2\r\nHost: a\r\n\r\n",
+            "GET / HTTP/2.0\r\nHost: a\r\n\r\n",
+            "GET index.html HTTP/1.1\r\nHost: a\r\n\r\n",
+            "GET * HTTP/1.1\r\nHost: a\r\n\r\n",
+            &lengths("4"),
+            &lengths("03, 4"),
+        ] {
+            let (mut mux, mut client) = session();
+            deliver(&mut mux, Token(0), &mut client, request.as_bytes());
+            let mut received = Vec::new();
+            for _ in 0..200 {
+                let result = mux.ready(
+                    Rc::new(RefCell::new(NoDialSession)),
+                    Rc::new(RefCell::new(RemoveOnlyProxy)),
+                    &mut SessionMetrics::new(None),
+                );
+                drain_into(&mut client, &mut received);
+                if result != SessionResult::Continue || !received.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let answer = String::from_utf8_lossy(&received);
+            assert!(
+                answer.starts_with("HTTP/1.1 400 "),
+                "{request:?}: {answer:?}"
+            );
+            assert_ne!(mux.context.streams[0].state, StreamState::Link);
+            assert!(
+                mux.context.pending_links.is_empty() && mux.router.backends.is_empty(),
+                "{request:?}: the request went no further"
+            );
+        }
+        // Without its fault, such a request waits for a backend.
+        for request in ["GET / HTTP/1.1\r\nHost: a\r\n\r\n", &lengths("3")] {
+            let (mut mux, mut client) = session();
+            read_h2_requests(&mut mux, &mut client, request.as_bytes(), 1);
+        }
+    }
+
     /// A response whose head does not fit in the buffer ends its request as
     /// soon as the buffer is full, with a 507, which follows the interim
     /// response that the client may have. The connection of the backend, which
@@ -16466,6 +16896,106 @@ mod tests {
         );
         assert_eq!(h2_reset_codes(&received, 1), [H2Error::NoError as u32]);
         assert_eq!(h2_goaways(&received), drained_after(1));
+    }
+
+    /// `h2_graceful_shutdown_deadline_seconds` is the time that a drain leaves to
+    /// the streams still open: five seconds when it is not set, and all the time
+    /// that they need when it is 0. Here the client goes on with an upload, one
+    /// octet at a time.
+    ///
+    /// TO SEE THIS RED: in the `get_h2_graceful_shutdown_deadline` of
+    /// `HttpListener` or of `HttpsListener`, drop the arm of `Some(0)`.
+    #[test]
+    fn a_drain_without_a_deadline_waits_for_its_streams() {
+        use sozu_command::{config::ListenerBuilder, proto::command::SocketAddress};
+
+        const TICK: Duration = Duration::from_millis(1);
+        const OCTET: [u8; 10] = [0, 0, 1, 0, 0, 0, 0, 0, 1, b'x'];
+        let http = |seconds| {
+            let mut config = ListenerBuilder::new_http(SocketAddress::new_v4(127, 0, 0, 1, 1043))
+                .to_http(None)
+                .expect("default HTTP listener config");
+            config.h2_graceful_shutdown_deadline_seconds = seconds;
+            crate::http::HttpListener::new(config, Token(0))
+                .expect("build listener")
+                .get_h2_graceful_shutdown_deadline()
+        };
+        let https = |seconds| {
+            let mut config = ListenerBuilder::new_https(SocketAddress::new_v4(127, 0, 0, 1, 1044))
+                .to_tls(None)
+                .expect("default HTTPS listener config");
+            config.h2_graceful_shutdown_deadline_seconds = seconds;
+            crate::https::HttpsListener::try_new(config, Token(0))
+                .expect("build listener")
+                .get_h2_graceful_shutdown_deadline()
+        };
+        for (option, limit) in [(None, Some(5)), (Some(7), Some(7)), (Some(0), None)] {
+            for deadline in [http(option), https(option)] {
+                let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+                let (mut mux, mut client) = h2_mux_past_preface(&pool);
+                let Connection::H2(h2) = &mut mux.frontend else {
+                    unreachable!("the frontend speaks HTTP/2")
+                };
+                h2.core.drain = h2_drain::H2DrainState::new(deadline);
+                let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+                let mut upload = h2_get_frame(&mut encoder, 1, b"/upload");
+                // Without END_STREAM: its body is to come.
+                upload[4] = parser::FLAG_END_HEADERS;
+                let slots = read_h2_requests(&mut mux, &mut client, &upload, 1);
+                let _backend = link_to_new_h1_backend(&mut mux, slots[0], Token(1));
+
+                let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+                assert!(!mux.shutting_down(), "the upload holds the session");
+                if let Some(seconds) = limit {
+                    clock.advance(Duration::from_secs(seconds) - TICK);
+                    assert!(!mux.shutting_down(), "{option:?}: too early");
+                    clock.advance(TICK);
+                    assert!(mux.shutting_down(), "{option:?}: too late");
+                    continue;
+                }
+                // Ten minutes, more than any other timeout of the session.
+                for _ in 0..30 {
+                    clock.advance(Duration::from_secs(20));
+                    deliver(&mut mux, Token(0), &mut client, &OCTET);
+                    assert!(!mux.shutting_down(), "{option:?}: nothing hurries");
+                }
+            }
+        }
+    }
+
+    /// A session that ends before its requests is counted, once whatever their
+    /// number. One whose requests were all served is not.
+    ///
+    /// TO SEE THIS RED: drop the `incr!` of `names::h2::CLOSE_WITH_ACTIVE_STREAMS`
+    /// from `Mux::log_and_recycle_open_streams`.
+    #[test]
+    fn a_session_that_ends_with_open_streams_is_counted() {
+        let closed_with_streams = || h2::tests::proxy_counter("h2.close_with_active_streams");
+        for (requests, served, counted) in [(0, 0, 0), (1, 0, 1), (2, 0, 1), (2, 1, 1), (2, 2, 0)] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, mut client) = h2_mux_past_preface(&pool);
+            let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+            let frames: Vec<u8> = (0..requests)
+                .flat_map(|at| h2_get_frame(&mut encoder, 2 * at + 1, b"/"))
+                .collect();
+            let slots = read_h2_requests(&mut mux, &mut client, &frames, requests as usize);
+            for &slot in &slots[..served] {
+                answer_with_a_page(&mut mux, slot);
+            }
+            mux.update_readiness(Token(0), Ready::WRITABLE);
+            serve(&mut mux);
+
+            let before = closed_with_streams();
+            mux.close(
+                Rc::new(RefCell::new(RemoveOnlyProxy)),
+                &mut SessionMetrics::new(None),
+            );
+            assert_eq!(
+                closed_with_streams() - before,
+                counted,
+                "{served} of {requests} requests served"
+            );
+        }
     }
 
     /// The final GOAWAY of a drain is sent between two frames of the client. A

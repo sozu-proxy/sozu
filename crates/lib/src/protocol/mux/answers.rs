@@ -580,7 +580,10 @@ mod tests {
     use crate::{
         Protocol,
         pool::Pool,
-        protocol::{kawa_h1::editor::HttpContext, mux::buffer_source::PoolBufferSource},
+        protocol::{
+            kawa_h1::editor::HttpContext,
+            mux::{buffer_source::PoolBufferSource, h2::tests::proxy_counter},
+        },
     };
 
     fn make_stream() -> (Rc<RefCell<Pool>>, Stream) {
@@ -692,6 +695,36 @@ mod tests {
         set_default_answer(&mut stream, &mut Readiness::new(), 502, &answers);
         assert_eq!(stream.context.status, Some(502));
         assert_eq!(stream.context.reason, None);
+    }
+
+    /// A status that has no page of its own goes out as the page of a 503, and counts in
+    /// `http.other.errors`.
+    ///
+    /// TO SEE THIS RED: answer another page for the statuses that
+    /// `default_answer_for_code` does not name, or count them elsewhere in
+    /// `set_default_answer_with`.
+    #[test]
+    fn a_status_without_a_page_is_answered_with_the_503_one_and_counted_apart() {
+        let counts = || ["http.other.errors", "http.503.errors"].map(proxy_counter);
+        let answers = HttpAnswers::new(&std::collections::BTreeMap::from([(
+            "503".to_owned(),
+            "HTTP/1.1 503 Busy\r\nContent-Length: 4\r\n\r\nbusy".to_owned(),
+        )]))
+        .expect("the page must compile");
+        for (status, counted) in [(418, [1, 0]), (503, [0, 1])] {
+            let (_pool, mut stream) = make_stream();
+            let before = counts();
+            set_default_answer(&mut stream, &mut Readiness::new(), status, &answers);
+            let after = counts();
+            assert_eq!([after[0] - before[0], after[1] - before[1]], counted);
+            assert_eq!(stream.context.status, Some(503), "{status}");
+            stream.back.prepare(&mut kawa::h1::BlockConverter);
+            let sent = stream.back.as_io_slice();
+            let sent: Vec<u8> = sent.iter().flat_map(|slice| slice.to_vec()).collect();
+            let sent = String::from_utf8_lossy(&sent);
+            assert!(sent.starts_with("HTTP/1.1 503 Busy\r\n"), "{sent:?}");
+            assert!(sent.ends_with("\r\n\r\nbusy"), "{sent:?}");
+        }
     }
 
     /// An HTTP/1.0 client that asked for `keep-alive` keeps its connection

@@ -300,77 +300,77 @@ tests = [
 [[behaviour]]
 name = "Reuses and openings of backend connections are counted in backend.pool.hit and backend.pool.miss"
 tests = []
-gap = "No test reads either counter."
+gap = "No test of the initial state. `router::backend_selection_order_tests::a_reused_connection_counts_as_a_hit_and_a_new_one_as_a_miss` proves it since."
 
 [[behaviour]]
 name = "A request that used up its backend connection attempts is counted in backend.connect.retries_exhausted"
 tests = []
-gap = "No test reads this counter."
+gap = "No test of the initial state. `router::backend_selection_order_tests::a_request_that_used_all_its_attempts_is_counted_once` proves it since."
 
 [[behaviour]]
 name = "A request sent again after a kept backend connection had closed is counted in backend.retry.stale_upstream"
 tests = []
-gap = "No test reads this counter."
+gap = "No test of the initial state. `mux::tests::a_request_sent_again_behind_a_closed_connection_is_counted` proves it since."
 
 [[behaviour]]
 name = "Requests and responses that do not parse are counted in http.frontend_parse_errors and http.backend_parse_errors"
 tests = []
-gap = "No test reads either counter."
+gap = "No test of the initial state. `mux::tests::a_message_that_does_not_parse_is_counted_on_its_side` proves it since."
 
 [[behaviour]]
 name = "A response cut short by the backend is counted in h1.backend_eof_before_message_complete"
 tests = []
-gap = "No test reads this counter."
+gap = "No test of the initial state. `mux::tests::a_response_that_its_backend_cuts_is_counted` proves it since."
 
 [[behaviour]]
 name = "A client connection Sōzu closes because the response completed before the request was received whole is counted in http.close.request_incomplete"
 tests = []
-gap = "No test reads this counter."
+gap = "No test of the initial state. `mux::tests::a_client_closed_behind_half_a_request_is_counted` proves it since."
 
 [[behaviour]]
 name = "Requests refused for an ambiguous Transfer-Encoding are counted in http.frontend.transfer_encoding_smuggling"
 tests = []
-gap = "No test reads this counter."
+gap = "No test of the initial state. `editor::tests::a_request_refused_for_its_transfer_encoding_is_counted` proves it since."
 
 [[behaviour]]
 name = "A Content-Length that is not only digits is counted in http.frontend_parse_errors or http.backend_parse_errors"
 tests = []
-gap = "No test reads either counter."
+gap = "No test of the initial state. `mux::tests::a_message_that_does_not_parse_is_counted_on_its_side` proves it since."
 
 [[behaviour]]
 name = "Request trailers removed or over the limit are counted in http.trailer.spoof_vector_elided, forbidden_field_elided and field_limit_exceeded"
 tests = []
-gap = "No test reads these counters."
+gap = "No test of the initial state. `editor::tests::trailers_removed_or_over_the_bound_are_counted` proves it since."
 
 [[behaviour]]
 name = "A client X-Forwarded-Proto or X-Forwarded-Port that Sōzu keeps is counted in http.trusting.x_proto or x_port, and in their .diff counters when it differs from the listener's"
 tests = []
-gap = "No test reads these counters."
+gap = "No test of the initial state. `editor::tests::a_client_scheme_or_port_that_is_kept_is_counted` proves it since."
 
 [[behaviour]]
 name = "Kept and generated X-Request-Id headers are counted in http.x_request_id.propagated and http.x_request_id.generated"
 tests = []
-gap = "No test reads either counter."
+gap = "No test of the initial state. `editor::tests::a_request_id_is_counted_as_propagated_or_as_generated` proves it since."
 
 [[behaviour]]
 name = "A transfer paused at the work limit of one pass is counted in http.mux.loop_budget_yield"
 tests = []
-gap = "The large transfer tests print this counter but never assert it."
+gap = "No test of the initial state. `mux::tests::a_transfer_that_stops_at_the_work_limit_of_a_pass_is_counted` proves it since."
 
 [[behaviour]]
 name = "A default answer whose status has no counter of its own is counted in http.other.errors"
 tests = []
-gap = "No test reads this counter or produces such an answer."
+gap = "No test of the initial state. `mux::answers::tests::a_status_without_a_page_is_answered_with_the_503_one_and_counted_apart` proves it since."
 
 [[behaviour]]
 name = "http.active_requests counts each pipelined HTTP/1.1 request once"
 tests = []
-gap = "The only pipelined test that reads it checks that it returns to zero, for a second request that is never processed."
+gap = "No test of the initial state. `mux::tests::each_pipelined_request_is_active_once` proves it since."
 
 [[behaviour]]
 name = "Requests to a backend that refuses connections do not inflate http.errors"
 tests = []
-gap = "The test named for it (test_backend_refused_no_error_inflation) never reads the counter."
+gap = "No test of the initial state. `router::backend_selection_order_tests::a_backend_that_refuses_connections_does_not_count_in_the_http_errors` proves it since."
 
 [[behaviour]]
 name = "Each request a frontend answers directly with a 500 is counted once in http.500.errors"

@@ -14232,6 +14232,7 @@ pub(super) mod tests {
     ) {
         let pool = make_pool_for_invariant_16();
         let (socket, peer) = connected_socket();
+        let mut context = test_context(&pool);
         let mut connection = H2Shell::new(
             Ulid::generate(),
             PacedSocket {
@@ -14249,11 +14250,11 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, 9)),
             Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR,
-            Instant::now(),
+            // The clock of the session, so that both begin at one instant.
+            context.now,
         )
         .expect("pool");
         connection.core.state = H2State::Header;
-        let mut context = test_context(&pool);
         let mut router = Router::new(Duration::from_secs(30), Duration::from_secs(30));
         let mut peer_encoder = crate::protocol::mux::hpack::Encoder::new();
         for stream_id in [1u32, 3] {
@@ -14745,6 +14746,109 @@ pub(super) mod tests {
         );
     }
 
+    /// A SETTINGS frame that carries `settings`, as `(identifier, value)`.
+    fn settings_frame_of(settings: &[(u16, u32)]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for (identifier, value) in settings {
+            payload.extend_from_slice(&identifier.to_be_bytes());
+            payload.extend_from_slice(&value.to_be_bytes());
+        }
+        orphan_frame(4, 0, 0, payload.len() as u32, &payload)
+    }
+
+    /// RFC 9113 §6.5.2: a setting that an endpoint does not know is ignored,
+    /// and those beside it apply. Each counts as a glitch, so a peer cannot
+    /// send them without end.
+    ///
+    /// TO SEE THIS RED: in the last arm of `ConnectionH2::handle_settings_frame`,
+    /// drop the glitch, or answer with a GOAWAY.
+    #[test]
+    fn an_unknown_setting_is_ignored_and_counts_as_a_glitch() {
+        let (_pool, mut connection, mut context, mut router, _peer) = two_requests_read(usize::MAX);
+        let glitches = connection.core.flood_detector.glitch_count();
+        // 0x0a0a is one that browsers send for servers to learn to ignore it.
+        let wire = settings_frame_of(&[
+            (0x0a0a, u32::MAX),
+            (parser::SETTINGS_INITIAL_WINDOW_SIZE, 1000),
+            (0x7, 1),
+            (parser::SETTINGS_MAX_CONCURRENT_STREAMS, 7),
+        ]);
+        let frames = frames_after(&mut connection, &mut context, &mut router, &wire);
+        assert_eq!(
+            frames,
+            [(4, parser::FLAG_ACK, 0, vec![])],
+            "the frame is acknowledged, and nothing else is said"
+        );
+        let settings = &connection.core.peer_settings;
+        assert_eq!(
+            (
+                settings.settings_initial_window_size,
+                settings.settings_max_concurrent_streams
+            ),
+            (1000, 7),
+            "the settings beside the unknown ones apply"
+        );
+        assert_eq!(connection.core.flood_detector.glitch_count(), glitches + 2);
+    }
+
+    /// A peer may say that it keeps a table of 4 GiB: what Sōzu keeps for its
+    /// side of it stays under `h2_max_header_table_size`. The next header block
+    /// tells the peer the size in use (RFC 7541 §6.3).
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::handle_settings_frame`, take the value
+    /// of `SETTINGS_HEADER_TABLE_SIZE` as it is.
+    #[test]
+    fn the_header_table_that_a_peer_asks_for_is_capped() {
+        const CAP: u32 = 5000;
+        // The updates: 31 in the five bits of the prefix, then the rest by seven
+        // bits, the lowest first.
+        const CAPPED: &[u8] = &[0x3f, 0xe9, 0x26];
+        for (asked, kept, update) in [
+            (u32::MAX, 5000, CAPPED),
+            (CAP + 1, 5000, CAPPED),
+            (CAP, 5000, CAPPED),
+            (CAP - 1, 4999, &[0x3f, 0xe8, 0x26]),
+            (0, 0, &[0x20]),
+        ] {
+            let (_pool, mut connection, mut context, mut router, _peer) =
+                two_requests_read(usize::MAX);
+            connection.core.flood_detector = h2_flood_detector::H2FloodDetector::new(
+                H2FloodConfig::from_optional(
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(CAP),
+                    None,
+                    None,
+                ),
+                connection.core.now,
+            );
+            let wire = settings_frame_of(&[(parser::SETTINGS_HEADER_TABLE_SIZE, asked)]);
+            frames_after(&mut connection, &mut context, &mut router, &wire);
+            answer_404(&mut connection, &mut context, &mut router);
+
+            let frames = peer_frames(&connection.socket.wire).expect("whole frames");
+            let (_, _, _, block) = frames
+                .iter()
+                .find(|(kind, ..)| *kind == 1)
+                .expect("the first answer");
+            assert!(block.starts_with(update), "{asked}: {block:02x?}");
+            assert_eq!(
+                connection.core.hpack.encoder_mut().table().max_size(),
+                kept,
+                "{asked}"
+            );
+        }
+    }
+
     /// RFC 9113 §6.9 on the frontend leg: the client's WINDOW_UPDATE and
     /// SETTINGS_INITIAL_WINDOW_SIZE move the stream's frontend window only.
     #[test]
@@ -14780,6 +14884,571 @@ pub(super) mod tests {
             "the client's WINDOW_UPDATE and initial window move the frontend leg"
         );
         assert_eq!(stream.back_window, 1234, "and not the backend leg");
+    }
+
+    /// A WINDOW_UPDATE is the credit that a peer waits for: what the socket does
+    /// not take of these frames waits in the output, and leaves with the next
+    /// write, once and in the order of the streams.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::consume_output_flush`, clear the output
+    /// behind a write that the socket did not take whole.
+    #[test]
+    fn window_updates_that_the_socket_refuses_leave_with_the_next_write() {
+        let updates = [(0, 7), (1, 70), (3, 700)];
+        let whole: Vec<u8> = updates
+            .iter()
+            .flat_map(|&(id, increment)| window_update_frame(id, increment))
+            .collect();
+        for taken in 0..=whole.len() {
+            let (_pool, mut connection, mut context, mut router, _peer) = two_requests_read(taken);
+            for &(id, increment) in updates.iter().rev() {
+                connection.core.queue_window_update(id, increment);
+            }
+            connection.core.readiness.event.insert(Ready::WRITABLE);
+            connection.writable(&mut context, EndpointClient(&mut router));
+            assert_eq!(connection.socket.wire, whole[..taken]);
+
+            connection.socket.budget = usize::MAX;
+            drive_both_ways(&mut connection, &mut context, &mut router);
+            assert_eq!(connection.socket.wire, whole, "behind {taken} octets");
+        }
+    }
+
+    /// RFC 9218 §7.1: a PRIORITY_UPDATE gives another priority to the stream that
+    /// it names, and the most urgent response leaves first. The bit in front of
+    /// that stream id is reserved, and ignored.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::handle_priority_update_frame`, drop the
+    /// call to `push_priority_guarded`. For the reserved bit, read the four octets
+    /// of the id whole in `priority_update_frame`
+    /// (`crates/kawa/src/protocol/h2/parser.rs`).
+    #[test]
+    fn a_priority_update_changes_the_order_of_the_responses() {
+        const RESERVED: u32 = 1 << 31;
+        let update = |id: u32, priority: &str| {
+            let payload = [&id.to_be_bytes()[..], priority.as_bytes()].concat();
+            orphan_frame(0x10, 0, 0, payload.len() as u32, &payload)
+        };
+        for (updates, order) in [
+            (vec![], [1, 3]),
+            (vec![update(3, "u=2")], [3, 1]),
+            (vec![update(3, "u=4")], [1, 3]),
+            (vec![update(1, "u=4")], [3, 1]),
+            (vec![update(RESERVED | 3, "u=2")], [3, 1]),
+            // The last one counts, and one without a value means `u=3`.
+            (vec![update(3, "u=2"), update(3, "")], [1, 3]),
+        ] {
+            let (_pool, mut connection, mut context, mut router, _peer) =
+                two_requests_read(usize::MAX);
+            let said = frames_after(
+                &mut connection,
+                &mut context,
+                &mut router,
+                &updates.concat(),
+            );
+            assert_eq!(said, [], "a PRIORITY_UPDATE gets no answer");
+            answer_404(&mut connection, &mut context, &mut router);
+            drive_both_ways(&mut connection, &mut context, &mut router);
+            let (heads, _) = peer_header_blocks(&connection.socket.wire);
+            let heads: Vec<u32> = heads.iter().map(|&(id, _)| id).collect();
+            assert_eq!(heads, order, "behind {updates:?}");
+        }
+    }
+
+    /// RFC 9113 §6.8: the bit in front of the last stream id of a GOAWAY is
+    /// reserved, and ignored. With it or without it, the request above that id
+    /// goes to another connection, and the one at that id stays.
+    ///
+    /// TO SEE THIS RED: in `goaway_frame`
+    /// (`crates/kawa/src/protocol/h2/parser.rs`), read the four octets of the id
+    /// whole.
+    #[test]
+    fn the_reserved_bit_of_the_last_stream_id_of_a_goaway_is_ignored() {
+        const BACKEND: mio::Token = mio::Token(1);
+        for reserved in [0, 1 << 31] {
+            let pool = make_pool_for_invariant_16();
+            let mut backend = paced_backend(&pool, usize::MAX);
+            let mut context = test_context(&pool);
+            let mut router = Router::new(Duration::from_secs(30), Duration::from_secs(30));
+            let [first, third] = [1, 3].map(|id| {
+                let gid = context
+                    .create_stream(Ulid::generate(), 1 << 16)
+                    .expect("test context must create a stream");
+                queue_backend_request(&mut context, gid, b"key");
+                context.link_stream(gid, BACKEND);
+                assert!(backend.start_stream(gid, &mut context), "stream {id}");
+                gid
+            });
+
+            let last_stream = u32::to_be_bytes(reserved | 1);
+            let payload = [last_stream, (H2Error::NoError as u32).to_be_bytes()].concat();
+            backend
+                .socket
+                .inbound
+                .extend(orphan_frame(7, 0, 0, 8, &payload));
+            for _ in 0..4 {
+                backend.core.readiness.event.insert(Ready::READABLE);
+                if backend.core.readiness.filter_interest().is_readable() {
+                    backend.readable(&mut context, EndpointClient(&mut router));
+                }
+            }
+            assert_eq!(context.streams[first].state, StreamState::Linked(BACKEND));
+            assert_eq!(context.streams[third].state, StreamState::Link);
+            assert_eq!(
+                context.pending_links,
+                [third],
+                "reserved bit: {reserved:#x}"
+            );
+        }
+    }
+
+    /// The HEADERS of a `POST /` on `stream_id`, whose body is to come.
+    fn static_post_headers(stream_id: StreamId) -> Vec<u8> {
+        let mut head = static_get_headers(stream_id);
+        head[4] = parser::FLAG_END_HEADERS;
+        // `:method: POST`, behind the header of the frame.
+        head[9] = 0x83;
+        head
+    }
+
+    /// A frame of DATA for `stream_id` that carries `data` behind the length of its
+    /// padding, and three octets of that padding.
+    fn padded_data_frame(stream_id: StreamId, data: &[u8]) -> Vec<u8> {
+        let payload = [&[3], data, &[0; 3]].concat();
+        orphan_frame(
+            0,
+            parser::FLAG_PADDED,
+            stream_id,
+            payload.len() as u32,
+            &payload,
+        )
+    }
+
+    /// A stream whose client only sends frames without data is as idle as one
+    /// whose client is silent (CVE-2019-9518): these frames do not postpone its
+    /// timeout, which one octet does.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::handle_data_frame`, call
+    /// `touch_activity` whatever the length of the content.
+    #[test]
+    fn empty_data_frames_do_not_postpone_the_idle_timeout_of_their_stream() {
+        const STREAM: StreamId = 5;
+        const CANCELLED: Option<u32> = Some(H2Error::Cancel as u32);
+        for (data, reset) in [
+            (orphan_frame(0, 0, STREAM, 0, b""), CANCELLED),
+            (padded_data_frame(STREAM, b""), CANCELLED),
+            (orphan_frame(0, 0, STREAM, 1, b"x"), None),
+            (padded_data_frame(STREAM, b"x"), None),
+        ] {
+            let (_pool, mut connection, mut context, mut router, _peer) =
+                two_requests_read(usize::MAX);
+            let head = static_post_headers(STREAM);
+            frames_after(&mut connection, &mut context, &mut router, &head);
+            let opened_at = context.now;
+            let timeout = connection.core.stream_idle_timeout;
+
+            context.now = opened_at + timeout / 2;
+            let frames = frames_after(&mut connection, &mut context, &mut router, &data);
+            assert_eq!(error_code_of(&frames, 3, STREAM), None, "premise: {data:?}");
+            context.now = opened_at + timeout + Duration::from_millis(1);
+            let frames = frames_after(&mut connection, &mut context, &mut router, b"");
+            assert_eq!(error_code_of(&frames, 3, STREAM), reset, "behind {data:?}");
+        }
+    }
+
+    /// RFC 9113 §6.5.3 leaves to the sender of SETTINGS how long it waits for the
+    /// acknowledgment: Sōzu waits five seconds. A backend that never sends it is
+    /// told GOAWAY(SETTINGS_TIMEOUT), even if it keeps talking.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::settings_ack_overdue`, answer that a
+    /// backend is never late.
+    #[test]
+    fn a_backend_that_never_acknowledges_the_settings_gets_a_goaway() {
+        for acknowledges in [false, true] {
+            let pool = make_pool_for_invariant_16();
+            let mut backend = paced_backend(&pool, usize::MAX);
+            let mut context = test_context(&pool);
+            let mut router = Router::new(Duration::from_secs(30), Duration::from_secs(30));
+            // From its first octet, as `Connection::new_h2_client` leaves it.
+            backend.core.state = H2State::ClientPreface;
+            backend.core.stream_table.set_expect_read(None);
+            backend.core.readiness.interest = Ready::WRITABLE | Ready::HUP | Ready::ERROR;
+            drive_both_ways(&mut backend, &mut context, &mut router);
+            let preface = serializer::H2_PRI.as_bytes();
+            assert!(backend.socket.wire.starts_with(preface), "premise");
+            backend.socket.wire.drain(..preface.len());
+
+            let sent_at = context.now;
+            let mut said = settings_frame_of(&[]);
+            if acknowledges {
+                said.extend(orphan_frame(4, parser::FLAG_ACK, 0, 0, b""));
+            }
+            for (after, late) in [(0, false), (2500, false), (4999, false), (5000, true)] {
+                context.now = sent_at + Duration::from_millis(after);
+                said.extend(orphan_frame(6, 0, 0, 8, &[0; 8]));
+                let frames = frames_after(&mut backend, &mut context, &mut router, &said);
+                said.clear();
+                assert_eq!(
+                    error_code_of(&frames, 7, 0),
+                    (late && !acknowledges).then_some(H2Error::SettingsTimeout as u32),
+                    "after {after} ms, acknowledged: {acknowledges}"
+                );
+            }
+        }
+    }
+
+    /// Flood limits of `limit` frames within a window for PING, SETTINGS, DATA
+    /// without data, and WINDOW_UPDATE on the connection. The others are the
+    /// default ones.
+    fn frame_flood_limits(limit: u32) -> H2FloodConfig {
+        H2FloodConfig::from_optional(
+            None,
+            Some(limit),
+            Some(limit),
+            Some(limit),
+            Some(limit),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// A DATA frame that holds nothing but padding costs work and brings nothing,
+    /// as an empty one (CVE-2019-9518): a flood of them ends the connection. One
+    /// octet of data makes each of them a frame like any other.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::handle_data_frame`, count as empty a
+    /// frame whose `wire_payload_len` is 0.
+    #[test]
+    fn a_flood_of_data_frames_that_hold_only_padding_ends_the_connection() {
+        const LIMIT: u32 = 20;
+        for (data, count, ended) in [
+            (&b""[..], LIMIT, None),
+            (b"", LIMIT + 1, Some(H2Error::EnhanceYourCalm as u32)),
+            (b"x", 3 * LIMIT, None),
+        ] {
+            let (_pool, mut connection, mut context, mut router, _peer) =
+                two_requests_read(usize::MAX);
+            connection.core.flood_detector = h2_flood_detector::H2FloodDetector::new(
+                frame_flood_limits(LIMIT),
+                connection.core.now,
+            );
+            let mut wire = static_post_headers(5);
+            for _ in 0..count {
+                wire.extend(padded_data_frame(5, data));
+            }
+            let frames = frames_after(&mut connection, &mut context, &mut router, &wire);
+            assert_eq!(
+                error_code_of(&frames, 7, 0),
+                ended,
+                "{count} frames with {} octets of data",
+                data.len()
+            );
+        }
+    }
+
+    /// A backend is held to the same limits as a client on the frames that cost
+    /// more to answer than to send: past them its connection ends with
+    /// GOAWAY(ENHANCE_YOUR_CALM), and it gets no other request.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::handle_ping_frame`,
+    /// `ConnectionH2::handle_settings_frame` or
+    /// `ConnectionH2::handle_window_update_frame`, count the frame of a client
+    /// only.
+    #[test]
+    fn a_backend_that_floods_control_frames_loses_its_connection() {
+        const LIMIT: u32 = 20;
+        for (name, frame) in [
+            ("PING", orphan_frame(6, 0, 0, 8, &[0; 8])),
+            ("SETTINGS", settings_frame_of(&[])),
+            ("WINDOW_UPDATE", window_update_frame(0, 1)),
+        ] {
+            for (count, ended) in [
+                (LIMIT, None),
+                (LIMIT + 1, Some(H2Error::EnhanceYourCalm as u32)),
+            ] {
+                let pool = make_pool_for_invariant_16();
+                let mut backend = paced_backend(&pool, usize::MAX);
+                let mut context = test_context(&pool);
+                let mut router = Router::new(Duration::from_secs(30), Duration::from_secs(30));
+                backend.core.flood_detector = h2_flood_detector::H2FloodDetector::new(
+                    frame_flood_limits(LIMIT),
+                    backend.core.now,
+                );
+                let wire = frame.repeat(count as usize);
+                let frames = frames_after(&mut backend, &mut context, &mut router, &wire);
+                assert_eq!(error_code_of(&frames, 7, 0), ended, "{count} {name}");
+
+                let gid = context
+                    .create_stream(Ulid::generate(), 1 << 16)
+                    .expect("test context must create a stream");
+                queue_backend_request(&mut context, gid, b"key");
+                context.link_stream(gid, mio::Token(1));
+                assert_eq!(
+                    backend.start_stream(gid, &mut context),
+                    ended.is_none(),
+                    "{count} {name}"
+                );
+            }
+        }
+    }
+
+    /// A client that has a thousand streams refused within a minute opens too
+    /// many of them at once: Sōzu takes half as many from then on.
+    ///
+    /// TO SEE THIS RED: change `BACKPRESSURE_REFUSAL_THRESHOLD` or
+    /// `BACKPRESSURE_WINDOW_DURATION`, or drop the call to
+    /// `record_refusal_for_backpressure` from
+    /// `ConnectionH2::refuse_stream_and_discard`.
+    #[test]
+    fn a_thousand_streams_refused_within_a_minute_halve_the_stream_limit() {
+        const LIMIT: u32 = 4;
+        const MINUTE: Duration = Duration::from_secs(60);
+        let almost_a_minute = MINUTE - Duration::from_millis(1);
+        for (refused, pause, refused_later, accepted) in [
+            (999, Duration::ZERO, 0, LIMIT),
+            (1000, Duration::ZERO, 0, LIMIT / 2),
+            (999, almost_a_minute, 1, LIMIT / 2),
+            (999, MINUTE, 1, LIMIT),
+        ] {
+            let (_pool, mut connection, mut context, mut router, _peer) =
+                two_requests_read(usize::MAX);
+            connection.core.stream_idle_timeout = 2 * MINUTE;
+            connection
+                .core
+                .local_settings
+                .settings_max_concurrent_streams = LIMIT;
+            let mut ids = (5..).step_by(2);
+            // Ask for `count` streams, and answer how many were refused.
+            let mut ask = |connection: &mut _, context: &mut Context<_>, count: usize| {
+                let asked: Vec<StreamId> = ids.by_ref().take(count).collect();
+                let mut frames = Vec::new();
+                for some in asked.chunks(100) {
+                    let wire: Vec<u8> = some.iter().copied().flat_map(static_get_headers).collect();
+                    frames = frames_after(connection, context, &mut router, &wire);
+                }
+                let refusal = (H2Error::RefusedStream as u32).to_be_bytes();
+                frames
+                    .iter()
+                    .filter(|(kind, _, id, payload)| {
+                        *kind == 3 && asked.contains(id) && payload[..] == refusal
+                    })
+                    .count()
+            };
+
+            // Streams 1 and 3 are open: two more fill the limit.
+            assert_eq!(ask(&mut connection, &mut context, 2), 0, "premise");
+            assert_eq!(ask(&mut connection, &mut context, refused), refused);
+            context.now += pause;
+            assert_eq!(
+                ask(&mut connection, &mut context, refused_later),
+                refused_later
+            );
+
+            answer_404(
+                &mut connection,
+                &mut context,
+                &mut Router::new(Duration::from_secs(30), Duration::from_secs(30)),
+            );
+            assert_eq!(connection.core.stream_table.len(), 0, "premise");
+            assert_eq!(
+                ask(&mut connection, &mut context, LIMIT as usize),
+                (LIMIT - accepted) as usize,
+                "{refused} refused, then {refused_later} after {pause:?}"
+            );
+        }
+    }
+
+    /// How much each of `counters` moved while `act` ran.
+    fn counted<const N: usize>(counters: [&str; N], act: impl FnOnce()) -> [i64; N] {
+        let before = counters.map(proxy_counter);
+        act();
+        let after = counters.map(proxy_counter);
+        std::array::from_fn(|at| after[at] - before[at])
+    }
+
+    /// Each GOAWAY and each RST_STREAM of the peer is counted under the name of
+    /// its error code (RFC 9113 §7), and under `unknown_error` when it has none.
+    ///
+    /// TO SEE THIS RED: drop the push of `MetricEvent::GoAwayReceived` from
+    /// `ConnectionH2::handle_goaway_frame`, or that of
+    /// `MetricEvent::RstStreamReceived` from
+    /// `ConnectionH2::handle_rst_stream_frame`.
+    #[test]
+    fn the_goaways_and_the_resets_of_a_peer_are_counted_by_error_code() {
+        const NAMES: [&str; 15] = [
+            "no_error",
+            "protocol_error",
+            "internal_error",
+            "flow_control_error",
+            "settings_timeout",
+            "stream_closed",
+            "frame_size_error",
+            "refused_stream",
+            "cancel",
+            "compression_error",
+            "connect_error",
+            "enhance_your_calm",
+            "inadequate_security",
+            "http_1_1_required",
+            "unknown_error",
+        ];
+        let (_pool, mut connection, mut context, mut router, _peer) = two_requests_read(usize::MAX);
+        for code in (0..=0xe).chain([u32::MAX]) {
+            let error = code.to_be_bytes();
+            let goaway = [[0; 4], error].concat();
+            for (family, frame) in [
+                ("h2.goaway.received", orphan_frame(7, 0, 0, 8, &goaway)),
+                ("h2.rst_stream.received", orphan_frame(3, 0, 1, 4, &error)),
+            ] {
+                let names = NAMES.map(|name| format!("{family}.{name}"));
+                let moved = counted(names.each_ref().map(String::as_str), || {
+                    frames_after(&mut connection, &mut context, &mut router, &frame);
+                });
+                let its_own = (code as usize).min(NAMES.len() - 1);
+                let expected = std::array::from_fn(|at| i64::from(at == its_own));
+                assert_eq!(moved, expected, "{family}, code {code:#x}");
+            }
+        }
+    }
+
+    /// The streams refused because their client resets too many have a counter of
+    /// their own, which a stream refused over the limit of concurrent ones does
+    /// not move.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::handle_header_state`, drop the push of
+    /// `MetricEvent::StreamRefusedUnderFlood`.
+    #[test]
+    fn the_streams_refused_under_flood_pressure_are_counted() {
+        for (resets, limit, refused_under_flood) in [(6, 100, 3), (0, 2, 0)] {
+            let (_pool, mut connection, mut context, mut router, _peer) =
+                soft_refusal_connection(None, resets);
+            connection
+                .core
+                .local_settings
+                .settings_max_concurrent_streams = limit;
+            let moved = counted(["h2.flood.stream_refused"], || {
+                let wire = [5, 7, 9].map(static_get_headers).concat();
+                let frames = frames_after(&mut connection, &mut context, &mut router, &wire);
+                for id in [5, 7, 9] {
+                    assert_eq!(
+                        error_code_of(&frames, 3, id),
+                        Some(H2Error::RefusedStream as u32),
+                        "premise: stream {id} is refused"
+                    );
+                }
+            });
+            assert_eq!(moved, [refused_under_flood], "{resets} resets on record");
+        }
+    }
+
+    /// A 204 and a 304 have no content, whatever the method: the reset of one that
+    /// carries data is counted. The data of a response to HEAD is dropped without a
+    /// reset, and is not.
+    ///
+    /// TO SEE THIS RED: drop the `incr!` of `names::h2::BODILESS_RESPONSE_DATA_RESET`
+    /// from `ConnectionH2::handle_data_frame`.
+    #[test]
+    fn a_response_without_content_that_carries_data_is_counted() {
+        use crate::protocol::kawa_h1::parser::Method;
+
+        // `:status` of the static table (RFC 7541, appendix A).
+        const OK: u8 = 0x88;
+        const NO_CONTENT: u8 = 0x89;
+        const NOT_MODIFIED: u8 = 0x8b;
+        for (method, status, resets) in [
+            (Method::Get, NO_CONTENT, 1),
+            (Method::Get, NOT_MODIFIED, 1),
+            (Method::Head, NO_CONTENT, 1),
+            (Method::Head, OK, 0),
+            (Method::Get, OK, 0),
+        ] {
+            let case = format!("{method:?}, {status:#x}");
+            let moved = counted(["h2.bodiless_response_data_reset"], || {
+                let (frames, ..) = bodiless_response_with_data(method, &[status]);
+                let reset = error_code_of(&frames, 3, 1);
+                assert_eq!(reset.is_some(), resets == 1, "premise: {case}");
+            });
+            assert_eq!(moved, [resets], "{case}");
+        }
+    }
+
+    /// A body that waits for the window of its reader is counted, and under a name
+    /// of its own as well when that reader is a backend.
+    ///
+    /// TO SEE THIS RED: in `count_event`
+    /// (`crates/lib/src/protocol/mux/converter.rs`), drop one of the two events of
+    /// `ConverterEvent::WindowExhausted`.
+    #[test]
+    fn a_body_that_waits_for_a_window_is_counted_on_each_side() {
+        const COUNTERS: [&str; 2] = ["h2.flow_control_stall", "backend.flow_control.paused"];
+        let no_window = settings_frame_of(&[(parser::SETTINGS_INITIAL_WINDOW_SIZE, 0)]);
+
+        let (_pool, mut client, mut context, mut router, _peer) = two_requests_read(usize::MAX);
+        let moved = counted(COUNTERS, || {
+            frames_after(&mut client, &mut context, &mut router, &no_window);
+        });
+        assert_eq!(moved, [0, 0], "nothing waits for the window yet");
+        let moved = counted(COUNTERS, || {
+            answer_404(&mut client, &mut context, &mut router);
+        });
+        assert_eq!(moved, [2, 0], "the page of each of the two streams waits");
+
+        let pool = make_pool_for_invariant_16();
+        let mut backend = paced_backend(&pool, usize::MAX);
+        let mut context = test_context(&pool);
+        frames_after(&mut backend, &mut context, &mut router, &no_window);
+        let gid = context
+            .create_stream(Ulid::generate(), 1 << 16)
+            .expect("test context must create a stream");
+        queue_backend_upload(&mut context, gid, b"body");
+        context.link_stream(gid, mio::Token(1));
+        assert!(backend.start_stream(gid, &mut context), "premise");
+        let moved = counted(COUNTERS, || {
+            backend.core.readiness.event.insert(Ready::WRITABLE);
+            backend.writable(&mut context, EndpointClient(&mut router));
+        });
+        assert_eq!(moved, [1, 1], "the body of the request waits");
+    }
+
+    /// Queue a POST request that carries `body` on `gid`'s request side, received
+    /// whole, as a relayed one reaches a backend's write pass.
+    fn queue_backend_upload(
+        context: &mut Context<TestListener>,
+        gid: GlobalStreamId,
+        body: &'static [u8],
+    ) {
+        let kawa = &mut context.streams[gid].front;
+        kawa.detached.status_line = kawa::StatusLine::Request {
+            version: kawa::Version::V20,
+            method: kawa::Store::Static(b"POST"),
+            uri: kawa::Store::Static(b"/"),
+            authority: kawa::Store::Static(b"example.com"),
+            path: kawa::Store::Static(b"/"),
+        };
+        kawa.push_block(kawa::Block::StatusLine);
+        kawa.push_block(kawa::Block::Flags(kawa::Flags {
+            end_body: false,
+            end_chunk: false,
+            end_header: true,
+            end_stream: false,
+        }));
+        kawa.push_block(kawa::Block::Chunk(kawa::Chunk {
+            data: kawa::Store::Static(body),
+        }));
+        kawa.push_block(kawa::Block::Flags(kawa::Flags {
+            end_body: true,
+            end_chunk: false,
+            end_header: false,
+            end_stream: true,
+        }));
+        kawa.parsing_phase = kawa::ParsingPhase::Terminated;
     }
 
     /// sozu-proxy/sozu#1632, GOAWAY form: the backend refuses the stream
@@ -22077,6 +22746,62 @@ pub(super) mod tests {
         );
     }
 
+    /// Only a CONTINUATION frame of the same stream may follow a HEADERS frame
+    /// without END_HEADERS (RFC 9113 §6.10), whether its stream was accepted or
+    /// refused. Any other frame ends the connection: the peer may take the rest of
+    /// the block for something else than Sōzu does.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::handle_header_state`, drop the check of
+    /// what follows a `pending_discarded_block`, or one of its two conditions.
+    #[test]
+    fn a_frame_inside_a_refused_header_block_ends_the_connection() {
+        let headers = |flags: u8, stream_id: u32| {
+            let mut frame = static_get_headers(stream_id);
+            frame[4] = flags;
+            frame
+        };
+        let end = parser::FLAG_END_HEADERS;
+        for (what, frame) in [
+            ("PING", orphan_frame(6, 0, 0, 8, b"pingpong")),
+            ("SETTINGS", orphan_frame(4, 0, 0, 0, b"")),
+            ("DATA of the stream", orphan_frame(0, 0, 5, 2, b"zz")),
+            (
+                "RST_STREAM of the stream",
+                orphan_frame(3, 0, 5, 4, &[0, 0, 0, 8]),
+            ),
+            ("HEADERS of the stream", headers(end, 5)),
+            ("HEADERS of the next stream", headers(end, 7)),
+            (
+                "CONTINUATION of an open stream",
+                orphan_frame(9, end, 3, 1, &[0x84]),
+            ),
+            (
+                "a type that no one knows",
+                orphan_frame(0xbe, 0, 5, 1, b"z"),
+            ),
+        ] {
+            let (_pool, mut connection, mut context, mut router, _peer) =
+                two_requests_read(usize::MAX);
+            connection
+                .core
+                .local_settings
+                .settings_max_concurrent_streams = 2;
+            let opened = headers(parser::FLAG_END_STREAM, 5);
+            let frames = frames_after(&mut connection, &mut context, &mut router, &opened);
+            assert_eq!(
+                (error_code_of(&frames, 3, 5), error_code_of(&frames, 7, 0)),
+                (Some(H2Error::RefusedStream as u32), None),
+                "premise: stream 5 is refused, and its block goes on"
+            );
+            let frames = frames_after(&mut connection, &mut context, &mut router, &frame);
+            assert_eq!(
+                error_code_of(&frames, 7, 0),
+                Some(H2Error::ProtocolError as u32),
+                "{what}: {frames:?}"
+            );
+        }
+    }
+
     /// A refused header block is held to `max_header_list_size` like an
     /// accepted one, its first fragment included: a 16 000-byte HEADERS frame
     /// and four 12 500-byte CONTINUATION frames exceed the 65 536-byte limit
@@ -27730,6 +28455,71 @@ pub(super) mod tests {
                 && payload == b"pingpong"),
             "the connection must keep reading after the ignored frames, got {frames:?}"
         );
+    }
+
+    /// A trailer section that Sōzu refuses costs the client its stream, and no
+    /// more: PROTOCOL_ERROR for a pseudo-header (RFC 9113 §8.1), ENHANCE_YOUR_CALM
+    /// for more than [`pkawa::MAX_TRAILER_BYTES`]. The next request is read.
+    ///
+    /// TO SEE THIS RED: in `read_trailers`
+    /// (`crates/kawa/src/protocol/h2/headers.rs`), skip a field whose name starts
+    /// with `:` and accept the others; or in `handle_trailer`
+    /// (`crates/lib/src/protocol/mux/pkawa.rs`), give the trailers the limit of a
+    /// head.
+    #[test]
+    fn a_refused_trailer_section_resets_its_stream_alone() {
+        // Literals without indexing.
+        let field = |name: &[u8], value: &[u8]| {
+            let mut field = vec![0];
+            for text in [name, value] {
+                kawa::h2::hpack::encode_integer(text.len(), 7, 0, &mut field);
+                field.extend_from_slice(text);
+            }
+            field
+        };
+        // Each weighs its name, its value and 32 bytes more: 1 KiB.
+        let kibibyte = field(b"x", &[b'v'; 991]);
+        for (what, trailers, code) in [
+            (
+                ":path",
+                field(b":path", b"/admin"),
+                Some(H2Error::ProtocolError),
+            ),
+            (
+                ":status",
+                field(b":status", b"200"),
+                Some(H2Error::ProtocolError),
+            ),
+            ("8 KiB", kibibyte.repeat(8), None),
+            ("9 KiB", kibibyte.repeat(9), Some(H2Error::EnhanceYourCalm)),
+        ] {
+            let (_pool, mut connection, mut context, mut router, _peer) =
+                two_requests_read(usize::MAX);
+            let mut wire = static_get_headers(5);
+            // POST, and its body follows.
+            wire[4] = parser::FLAG_END_HEADERS;
+            wire[9] = 0x83;
+            wire.extend(refused_stream_data(5, 100, 0));
+            wire.extend(orphan_frame(
+                1,
+                parser::FLAG_END_HEADERS | parser::FLAG_END_STREAM,
+                5,
+                trailers.len() as u32,
+                &trailers,
+            ));
+            wire.extend(static_get_headers(7));
+            let frames = frames_after(&mut connection, &mut context, &mut router, &wire);
+            assert_eq!(
+                error_code_of(&frames, 3, 5),
+                code.map(|code| code as u32),
+                "{what}: {frames:?}"
+            );
+            assert_eq!(error_code_of(&frames, 7, 0), None, "{what}: {frames:?}");
+            assert!(
+                connection.core.stream_table.get(7).is_some(),
+                "{what}: the next request is read"
+            );
+        }
     }
 
     /// RFC 9113 §5.1 and §6.9: DATA a client sent on a refused stream within

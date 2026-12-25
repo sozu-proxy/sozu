@@ -774,6 +774,106 @@ fn request_line_method_and_target_are_not_empty() {
     }
 }
 
+/// RFC 9112 §3.2: a request-target is a path, an absolute URL, the authority of a CONNECT, or the
+/// `*` of an OPTIONS. A target in the form of another method is in none.
+///
+/// TO SEE THIS RED: in `process_headers`, take the whole target for the path where `parse_url`
+/// finds no form.
+#[test]
+fn a_request_target_in_no_form_is_refused() {
+    let phase = |method: &str, target: &str| {
+        let request = format!("{method} {target} HTTP/1.1\r\nHost: a\r\n\r\n");
+        phase_after(Kind::Request, request.as_bytes())
+    };
+    for (method, target) in [
+        ("GET", "index.html"),
+        ("GET", "?k=v"),
+        ("GET", "*"),
+        ("GET", "www.example.org"),
+        ("GET", "www.example.org:80"),
+        ("GET", "http:"),
+        ("GET", "http:/index.html"),
+        ("GET", "ht_tp://www.example.org/"),
+        ("OPTIONS", "**"),
+        ("OPTIONS", "*/index.html"),
+        ("OPTIONS", "www.example.org:80"),
+    ] {
+        let phase = phase(method, target);
+        assert!(
+            matches!(
+                phase,
+                ParsingPhase::Error {
+                    kind: ParsingErrorKind::Processing {
+                        message: "Invalid URI"
+                    },
+                    ..
+                }
+            ),
+            "{method} {target}: {phase:?}"
+        );
+    }
+    for (method, target) in [
+        ("GET", "/index.html"),
+        ("GET", "http://www.example.org"),
+        ("GET", "http://www.example.org:80/index.html"),
+        ("OPTIONS", "*"),
+        ("OPTIONS", "/index.html"),
+        ("OPTIONS", "http://www.example.org"),
+        ("CONNECT", "www.example.org:80"),
+    ] {
+        assert_eq!(
+            phase(method, target),
+            ParsingPhase::Terminated,
+            "{method} {target}"
+        );
+    }
+}
+
+/// Another minor version is refused too, where RFC 9110 §2.5 reads HTTP/1.2 as HTTP/1.1.
+///
+/// TO SEE THIS RED: in `http_version`, take a `2` for the minor version as well.
+#[test]
+fn a_version_other_than_1_0_and_1_1_is_refused() {
+    let request = |version: &str| format!("GET / {version}\r\nHost: a\r\n\r\n");
+    let response = |version: &str| format!("{version} 204 No Content\r\n\r\n");
+    for version in [
+        "HTTP/1.2",
+        "HTTP/1.9",
+        "HTTP/1.",
+        "HTTP/1.10",
+        "HTTP/1.01",
+        "HTTP/1",
+        "HTTP/01.1",
+        "HTTP/0.9",
+        "HTTP/2.0",
+        "HTTP/2",
+        "http/1.1",
+        "HTTPS/1.1",
+        "ICY",
+        "",
+    ] {
+        for (kind, message) in [
+            (Kind::Request, request(version)),
+            (Kind::Response, response(version)),
+        ] {
+            let phase = phase_after(kind, message.as_bytes());
+            assert!(
+                is_error_in(phase, ParsingPhaseMarker::StatusLine),
+                "{message:?}: {phase:?}"
+            );
+        }
+    }
+    for version in ["HTTP/1.0", "HTTP/1.1"] {
+        for (kind, message) in [
+            (Kind::Request, request(version)),
+            (Kind::Response, response(version)),
+        ] {
+            let phase = phase_after(kind, message.as_bytes());
+            assert_eq!(phase, ParsingPhase::Terminated, "{message:?}");
+        }
+    }
+}
+
 #[test]
 fn field_name_is_not_empty() {
     // RFC 9110 §5.1: a field name is a token. `: ab` was a header with an
@@ -1133,6 +1233,82 @@ fn a_chunk_is_not_ended_for_its_sender() {
             phase_after(Kind::Request, came.as_bytes()),
             ParsingPhaseMarker::Chunks
         ));
+    }
+}
+
+/// The size of a chunk is digits that make a number the machine can hold, then the end of the line.
+/// RFC 9112 §7.1.1 has a recipient ignore an extension. It is refused here: readers do not agree on
+/// where one ends.
+///
+/// TO SEE THIS RED: in `parse_chunk_header`, skip what comes before the line end; or in
+/// `chunk_size`, take `usize::MAX` for the numbers above it.
+#[test]
+fn a_chunk_size_is_a_number_and_nothing_else() {
+    let phase = |kind: Kind, body: &str| {
+        let start = match kind {
+            Kind::Request => "POST / HTTP/1.1\r\nHost: a\r\n",
+            Kind::Response => "HTTP/1.1 200 OK\r\n",
+        };
+        let message = format!("{start}Transfer-Encoding: chunked\r\n\r\n{body}");
+        phase_after(kind, message.as_bytes())
+    };
+    let largest = format!("{:x}", usize::MAX);
+    let one_more = format!("1{}", "0".repeat(largest.len()));
+    for size in [
+        "5;a",
+        "5;a=b",
+        "5;a=\"b\"",
+        "5;",
+        "5 ;a=b",
+        "5 ",
+        "5\t",
+        " 5",
+        "+5",
+        "-5",
+        "0x5",
+        "g",
+        "",
+        "5\n",
+        "5;a\nb",
+        one_more.as_str(),
+        "fffffffffffffffffffffffffffffffffffffffff",
+    ] {
+        for kind in [Kind::Request, Kind::Response] {
+            for body in [
+                format!("{size}\r\nhello\r\n0\r\n\r\n"),
+                format!("5\r\nhello\r\n{size}\r\nhello\r\n0\r\n\r\n"),
+            ] {
+                let phase = phase(kind, &body);
+                assert!(
+                    is_error_in(phase, ParsingPhaseMarker::Chunks),
+                    "{kind:?} {body:?}: {phase:?}"
+                );
+            }
+        }
+    }
+    for kind in [Kind::Request, Kind::Response] {
+        for last in ["0;a", "0;a=b", "0 ", "000;"] {
+            let phase = phase(kind, &format!("5\r\nhello\r\n{last}\r\n\r\n"));
+            assert!(
+                is_error_in(phase, ParsingPhaseMarker::Chunks),
+                "{kind:?} {last:?}: {phase:?}"
+            );
+        }
+        // However many digits it has.
+        let zeros = "0".repeat(100);
+        for size in ["5", "05", &format!("{zeros}5")] {
+            let body = format!("{size}\r\nhello\r\n{zeros}\r\n\r\n");
+            assert_eq!(
+                phase(kind, &body),
+                ParsingPhase::Terminated,
+                "{kind:?} {body:?}"
+            );
+        }
+        assert_eq!(
+            phase(kind, &format!("{largest}\r\nhello")),
+            ParsingPhase::Chunks { first: false },
+            "{kind:?}: a chunk that goes on"
+        );
     }
 }
 

@@ -556,6 +556,11 @@ impl Transport for MemoryTransport {
         write_stream_vectored(self, bufs)
     }
 
+    /// Known once a call was told the error.
+    fn was_reset(&self) -> bool {
+        self.reset && self.error.get().is_none()
+    }
+
     fn protocol(&self) -> TransportProtocol {
         TransportProtocol::Tcp
     }

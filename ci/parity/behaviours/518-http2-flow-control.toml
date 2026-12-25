@@ -205,7 +205,7 @@ tests = [
 [[behaviour]]
 name = "WINDOW_UPDATE frames the socket does not take stay queued and are sent by a later write"
 tests = []
-gap = "The closest test checks that the frame stays queued and that a write is asked for, not that the write sends it."
+gap = "No test of the initial state. `mux::h2::tests::window_updates_that_the_socket_refuses_leave_with_the_next_write` proves it since."
 
 [[behaviour]]
 name = "Each stream of an upload is credited back exactly the bytes received on it, however the DATA frames of several streams are interleaved and split"

@@ -188,17 +188,17 @@ tests = [
 [[behaviour]]
 name = "An answer page whose Content-Length lines disagree is refused"
 tests = []
-gap = "No test at the initial commit, where two equal lines made Template::new panic. #2064 fixed that, with tests."
+gap = "No test of the initial state, where two equal lines made `Template::new` panic. `template_new_drops_the_lines_kawa_elides` came with the fix, #2064."
 
 [[behaviour]]
 name = "An answer page that uses a body-only variable in a header is refused"
 tests = []
-gap = "Only the opposite case, a header-only variable in the body, is tested."
+gap = "No test of the initial state. `kawa_h1::answers::tests::a_page_with_body_only_text_in_a_header_is_refused` proves it since."
 
 [[behaviour]]
 name = "A default answer whose status has no page of its own is sent as the 503 page"
 tests = []
-gap = "No test asks for a status outside the list of known answers."
+gap = "No test of the initial state. `mux::answers::tests::a_status_without_a_page_is_answered_with_the_503_one_and_counted_apart` proves it since."
 
 [[behaviour]]
 name = "A frontend that answers directly never contacts a backend, with or without a cluster"

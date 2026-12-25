@@ -400,7 +400,7 @@ tests = [
 [[behaviour]]
 name = "A drain_timeout_seconds set at runtime on a TCP or HTTPS listener applies to its sessions"
 tests = []
-gap = "Tests change it at runtime only on an HTTP listener; the TCP and HTTPS ones set it when the listener is added."
+gap = "No test of the initial state. `tcp::sni_routing_tests::a_drain_set_at_runtime_keeps_the_open_sessions` and `https::tests::a_drain_set_at_runtime_keeps_the_open_tunnels` prove it since."
 
 [[behaviour]]
 name = "A backend that closes without answering the request it received is answered 502"

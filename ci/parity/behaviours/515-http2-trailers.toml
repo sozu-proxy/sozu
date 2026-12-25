@@ -49,7 +49,7 @@ tests = ["sozu_e2e::tests::h2_security_tests::test_h2_pseudo_header_in_trailer"]
 [[behaviour]]
 name = "A pseudo-header in request trailers resets the stream with PROTOCOL_ERROR"
 tests = []
-gap = "The only test that sends one (test_h2_pseudo_header_in_trailer) accepts any answer and only checks that the worker survives."
+gap = "No test of the initial state. `mux::h2::tests::a_refused_trailer_section_resets_its_stream_alone` proves it since."
 
 [[behaviour]]
 name = "Request trailers without END_STREAM reset only their stream, with PROTOCOL_ERROR"
@@ -66,7 +66,7 @@ tests = [
 [[behaviour]]
 name = "A trailer block that decodes to more than 8 KiB is refused with ENHANCE_YOUR_CALM"
 tests = []
-gap = "The only limit the trailer tests exceed is the number of fields."
+gap = "No test of the initial state. `mux::h2::tests::a_refused_trailer_section_resets_its_stream_alone` and `mux::pkawa::tests::trailers_have_a_tighter_budget_than_a_head` prove it since."
 
 [[behaviour]]
 name = "The trailers of a chunked HTTP/2 message reach an HTTP/1.1 peer after the last chunk of its body"

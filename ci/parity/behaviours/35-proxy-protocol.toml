@@ -40,4 +40,4 @@ tests = [
 [[behaviour]]
 name = "The text header of version 1 is written as the protocol says"
 tests = []
-gap = "`crates/lib/src/protocol/proxy_protocol/header.rs` has two tests of the version 1 text, commented out. No code path sends or accepts version 1."
+gap = "The two tests of the initial state were commented out. `it_should_write_the_text_of_version_1_with_ipv4` and `it_should_write_the_text_of_version_1_with_ipv6` take their place. No code path sends or accepts version 1."

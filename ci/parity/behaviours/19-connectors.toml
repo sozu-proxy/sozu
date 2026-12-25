@@ -48,4 +48,4 @@ tests = ["doc:sozu_pulsar_connector::*"]
 [[behaviour]]
 name = "PKI: a certificate written to the watched directory is loaded"
 tests = []
-gap = "Only its HTTP layer has tests."
+gap = "No test of the initial state, where only the HTTP layer of the connector had tests. `a_broken_chain_stops_no_other_certificate` and the tests beside it, which run the watcher against a stand-in of Sōzu that keeps a real `ConfigState`, prove it since."

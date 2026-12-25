@@ -128,7 +128,7 @@ tests = [
 [[behaviour]]
 name = "A frame other than CONTINUATION inside the unfinished header block of a refused stream ends the connection with GOAWAY(PROTOCOL_ERROR)"
 tests = []
-gap = "The test of a refused header block only continues it with the expected CONTINUATION frame."
+gap = "No test of the initial state. `mux::h2::tests::a_frame_inside_a_refused_header_block_ends_the_connection` proves it since."
 
 [[behaviour]]
 name = "A DATA frame ends its stream when, and only when, it carries END_STREAM"

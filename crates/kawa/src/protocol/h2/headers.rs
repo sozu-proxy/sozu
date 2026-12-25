@@ -3923,6 +3923,202 @@ mod tests {
         assert_eq!(error, unknown);
     }
 
+    /// A field name is a token (RFC 9110 §5.6.2) in lower case (RFC 9113 §8.2.1).
+    /// Over HTTP/1.1 any other byte could end the name, or the line.
+    ///
+    /// TO SEE THIS RED: in `has_invalid_name_byte`, look for upper-case letters
+    /// alone.
+    #[test]
+    fn a_field_name_is_a_token_in_lower_case() {
+        const TOKEN: &[u8] = b"!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyz";
+        let malformed = (
+            vec![RejectReason::InvalidNameByte],
+            FieldBlockError::Malformed,
+        );
+        for byte in 0..=u8::MAX {
+            let name = [b'x', byte, b'y'];
+            let field: (&[u8], &[u8]) = (&name, b"1");
+            let request: Vec<_> = REQUEST.iter().copied().chain([field]).collect();
+            let response = [(&b":status"[..], &b"200"[..]), field];
+            for (kind, head) in [
+                (Kind::Request, &request[..]),
+                (Kind::Response, &response[..]),
+            ] {
+                let mut past_head = kawa_past_headers(kind);
+                if TOKEN.contains(&byte) {
+                    let (_, result, kawa) = decode_block(kind, head, false);
+                    assert_eq!(result, Ok(()), "{byte:#04x}");
+                    assert_eq!(
+                        stored_value(&stored_fields(&kawa), &name).as_deref(),
+                        Some(&b"1"[..]),
+                        "{byte:#04x}"
+                    );
+                    let (result, _, kept) = run_trailer(&mut past_head, &[field]);
+                    assert_eq!((result, kept), (Ok(()), vec![name.to_vec()]), "{byte:#04x}");
+                } else {
+                    let error = head_error(kind, head, false, NO_FIELD_LIMIT);
+                    assert_eq!(error, malformed, "{byte:#04x}");
+                    let (result, report, kept) = run_trailer(&mut past_head, &[field]);
+                    assert_eq!(
+                        (result, report.rejected, kept),
+                        (
+                            Err((H2Error::ProtocolError, false)),
+                            malformed.0.clone(),
+                            vec![]
+                        ),
+                        "{byte:#04x}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `:method` is a token (RFC 9110 §9.1), in either case. A space in it would
+    /// begin the target of an HTTP/1.1 request line.
+    ///
+    /// TO SEE THIS RED: in `read_head`, drop the check that each byte of a
+    /// `:method` is one of a token.
+    #[test]
+    fn a_method_is_a_token() {
+        const TOKEN: &[u8] =
+            b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+        for byte in 0..=u8::MAX {
+            let method = [b'G', byte, b'T'];
+            let mut fields: Vec<(&[u8], &[u8])> = REQUEST.to_vec();
+            fields[0].1 = &method;
+            if TOKEN.contains(&byte) {
+                let (_, result, mut kawa) = decode_block(Kind::Request, &fields, true);
+                assert_eq!(result, Ok(()), "{byte:#04x}");
+                let line = [&method, &b" / HTTP/1.1\r\n"[..]].concat();
+                assert!(h1_bytes(&mut kawa).starts_with(&line), "{byte:#04x}");
+            } else {
+                let (reasons, error) = head_error(Kind::Request, &fields, true, NO_FIELD_LIMIT);
+                assert_eq!(
+                    (reasons.len(), error),
+                    (1, FieldBlockError::Malformed),
+                    "{byte:#04x}"
+                );
+            }
+        }
+    }
+
+    /// A value may hold a tab (RFC 9110 §5.5). That of a pseudo-header may not:
+    /// it becomes part of a request line, which some servers cut at a tab as
+    /// they do at a space (RFC 9112 §3).
+    ///
+    /// TO SEE THIS RED: in `has_invalid_pseudo_value_byte`, leave out 0x09.
+    #[test]
+    fn a_tab_is_refused_in_a_pseudo_header_alone() {
+        for (at, value, reason) in [
+            (0, &b"G\tT"[..], RejectReason::InvalidMethod),
+            (1, b"https\t", RejectReason::InvalidScheme),
+            (2, b"/a\tb", RejectReason::OversizedPseudoValue),
+            (3, b"example\t.com", RejectReason::OversizedPseudoValue),
+        ] {
+            let mut fields = REQUEST.to_vec();
+            fields[at].1 = value;
+            assert_eq!(
+                head_error(Kind::Request, &fields, true, NO_FIELD_LIMIT),
+                (vec![reason], FieldBlockError::Malformed),
+                "{value:?}"
+            );
+        }
+        let (_, result, kawa) = decode_block(Kind::Request, &request_with(b"x-a", b"a\tb"), true);
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            stored_value(&stored_fields(&kawa), b"x-a").as_deref(),
+            Some(&b"a\tb"[..])
+        );
+    }
+
+    /// `:status` is the only pseudo-header of a response (RFC 9113 §8.3.2). One
+    /// that is unknown, or that a request alone may have, is refused wherever it
+    /// stands, and so is a second `:status`.
+    ///
+    /// TO SEE THIS RED: in `read_head`, take out the branch that refuses the
+    /// pseudo-headers of a response other than `:status`.
+    #[test]
+    fn a_response_has_no_other_pseudo_header_than_its_status() {
+        const STATUS: (&[u8], &[u8]) = (b":status", b"200");
+        let error = |fields: &[(&[u8], &[u8])]| {
+            let (reasons, error) = head_error(Kind::Response, fields, false, NO_FIELD_LIMIT);
+            assert_eq!(error, FieldBlockError::Malformed, "{fields:?}");
+            assert_eq!(error.code(), H2Error::ProtocolError);
+            assert!(!error.is_connection_error());
+            reasons
+        };
+        for (name, value) in [
+            (&b":method"[..], &b"GET"[..]),
+            (b":scheme", b"https"),
+            (b":authority", b"example.com"),
+            (b":path", b"/"),
+            (b":protocol", b"websocket"),
+            (b":unknown", b"1"),
+            (b":", b"1"),
+        ] {
+            let other = (name, value);
+            for fields in [
+                &[STATUS, other][..],
+                &[other, STATUS],
+                &[STATUS, (b"x-a", b"1"), other],
+            ] {
+                assert_eq!(error(fields), [RejectReason::UnknownPseudo], "{fields:?}");
+            }
+            assert_eq!(error(&[other]), [RejectReason::UnknownPseudo], "{name:?}");
+        }
+        assert_eq!(error(&[STATUS, STATUS]), [RejectReason::DuplicatePseudo]);
+        let request = [&REQUEST[..], &[STATUS]].concat();
+        assert_eq!(
+            head_error(Kind::Request, &request, true, NO_FIELD_LIMIT),
+            (
+                vec![RejectReason::UnknownPseudo],
+                FieldBlockError::Malformed
+            ),
+            "nor has a request one"
+        );
+    }
+
+    /// A length that the machine cannot hold is not cut to one that it can: the
+    /// next reader would find another end to the body.
+    ///
+    /// TO SEE THIS RED: in `write_regular_header`, take `usize::MAX` for the
+    /// lengths above it.
+    #[test]
+    fn a_length_too_large_for_an_integer_is_refused() {
+        let largest = usize::MAX.to_string();
+        // One more is the number of the values an integer can take.
+        let one_more = (usize::MAX as u128 + 1).to_string();
+        let zeros = "0".repeat(100);
+        for (length, expected) in [
+            (largest.to_owned(), Some(usize::MAX)),
+            (format!("{zeros}{largest}"), Some(usize::MAX)),
+            (one_more.to_owned(), None),
+            (format!("{zeros}{one_more}"), None),
+            (format!("{largest}0"), None),
+            ("9".repeat(1000), None),
+        ] {
+            let field: (&[u8], &[u8]) = (b"content-length", length.as_bytes());
+            let request: Vec<_> = REQUEST.iter().copied().chain([field]).collect();
+            let response = [(&b":status"[..], &b"200"[..]), field];
+            for (kind, fields) in [
+                (Kind::Request, &request[..]),
+                (Kind::Response, &response[..]),
+            ] {
+                if let Some(expected) = expected {
+                    let (_, result, kawa) = decode_block(kind, fields, false);
+                    assert_eq!(result, Ok(()), "{length}");
+                    assert_eq!(kawa.body_size, BodySize::Length(expected), "{length}");
+                } else {
+                    assert_eq!(
+                        head_error(kind, fields, false, NO_FIELD_LIMIT),
+                        (vec![RejectReason::DuplicateCl], FieldBlockError::Malformed),
+                        "{length}"
+                    );
+                }
+            }
+        }
+    }
+
     /// The limits hold for a head and for trailers, and the error tells how far
     /// the block went. A block exactly at its limits is accepted.
     #[test]

@@ -40,12 +40,12 @@ tests = [
 [[behaviour]]
 name = "A request takes the least loaded of several open HTTP/2 connections to its cluster"
 tests = []
-gap = "The router tests only stage connections with equal stream counts, or a single full one."
+gap = "No test of the initial state. `mux::router::backend_selection_order_tests::a_request_takes_the_least_loaded_h2_connection` proves it since."
 
 [[behaviour]]
 name = "An HTTP/2 backend connection that runs out of stream ids is drained and gets no further request"
 tests = []
-gap = "The test hook that sets the last stream id has no caller, and the e2e test named for it only sends one request."
+gap = "No test of the initial state. `http::tests::a_connection_without_a_number_left_drains_and_gets_no_request` proves it since."
 
 [[behaviour]]
 name = "A connection to an HTTP/2 backend that sent GOAWAY closes behind its last response, without waiting for the backend to close it"
@@ -67,7 +67,7 @@ tests = ["sozu_e2e::tests::h2_tests::test_h2_backend_goaway_reconnect"]
 [[behaviour]]
 name = "A request not yet encoded for an HTTP/2 backend that refuses it with GOAWAY is sent on another connection"
 tests = []
-gap = "The unit tests cover requests already encoded, and the e2e test runs over HTTP/1.1 and accepts any outcome."
+gap = "No test of the initial state. `http::tests::a_request_refused_before_it_was_encoded_is_sent_on_another_connection` proves it since."
 
 [[behaviour]]
 name = "A request already encoded for a backend that refuses it with GOAWAY is answered 503, not retried"
@@ -79,7 +79,7 @@ tests = [
 [[behaviour]]
 name = "A request already sent to an HTTP/2 backend that refuses it with GOAWAY is reset with REFUSED_STREAM, not sent again"
 tests = []
-gap = "No test makes a backend send GOAWAY below a request it has already received whole or in part."
+gap = "No test of the initial state. `mux::tests::a_sent_request_that_a_goaway_refuses_is_refused_to_its_client` proves it since."
 
 [[behaviour]]
 name = "An HTTP/1.1 client whose request was already sent to an HTTP/2 backend that refuses it with GOAWAY gets a 503"

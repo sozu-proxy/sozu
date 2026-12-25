@@ -3508,6 +3508,63 @@ mod tests {
             assert!(parse_traceparent(&store, input).is_none());
         }
 
+        /// What Sōzu forwards of the tracing fields in `fields`, in order.
+        fn forwarded(fields: &str) -> Vec<String> {
+            let request = format!("GET / HTTP/1.1\r\nHost: example.com\r\n{fields}\r\n");
+            let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+            let (mut kawa, _) = super::parse_request(&mut pool, request.as_bytes());
+            super::serialized_request(&mut kawa)
+                .split("\r\n")
+                .filter(|line| line.starts_with("trace"))
+                .map(ToOwned::to_owned)
+                .collect()
+        }
+
+        const PARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        /// The start of what Sōzu writes for [`PARENT`]: the same trace, and a span of its own.
+        const CHILD: &str = "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-";
+
+        /// The `tracestate` of a client goes on beside its `traceparent` only. Without a
+        /// valid one it belongs to no trace that a backend could know, and the trace that
+        /// Sōzu starts then has no state yet.
+        ///
+        /// TO SEE THIS RED: drop the `tracestate.elide()` that
+        /// `HttpContext::on_request_headers` makes when it has no trace to go on with.
+        #[test]
+        fn a_tracestate_without_a_valid_traceparent_is_not_forwarded() {
+            let kept = forwarded(&format!("traceparent: {PARENT}\r\ntracestate: a=1\r\n"));
+            assert_eq!(kept.len(), 2, "{kept:?}");
+            assert!(kept[0].starts_with(CHILD), "{kept:?}");
+            assert_eq!(kept[1], "tracestate: a=1");
+
+            for fields in [
+                "tracestate: a=1\r\n",
+                "traceparent: 00-too-short\r\ntracestate: a=1\r\n",
+                "tracestate: a=1\r\ntraceparent: 00-too-short\r\n",
+            ] {
+                let lines = forwarded(fields);
+                assert_eq!(lines.len(), 1, "{fields:?}: {lines:?}");
+                assert!(lines[0].starts_with("traceparent: 00-"), "{lines:?}");
+                assert!(!lines[0].starts_with(CHILD), "{lines:?}");
+            }
+        }
+
+        /// Of several `traceparent` lines, or `tracestate` ones, the last goes on alone.
+        ///
+        /// TO SEE THIS RED: in the walk of `HttpContext::on_request_headers`, drop one of
+        /// the two `hdr.elide()` that remove the line before.
+        #[test]
+        fn only_the_last_traceparent_and_the_last_tracestate_are_forwarded() {
+            const OTHER: &str = "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01";
+            let lines = forwarded(&format!(
+                "traceparent: {OTHER}\r\ntracestate: a=1\r\ntraceparent: {PARENT}\r\n\
+                 tracestate: b=2\r\ntracestate: c=3\r\n"
+            ));
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert!(lines[0].starts_with(CHILD), "{lines:?}");
+            assert_eq!(lines[1], "tracestate: c=3");
+        }
+
         #[test]
         fn test_parse_build_roundtrip() {
             let trace_id: [u8; 32] = *b"4bf92f3577b34da6a3ce929d0e0e4736";
@@ -3887,6 +3944,37 @@ mod tests {
                 "{fields:?}: must be accepted in HTTP/1.0, got {:?}",
                 kawa.parsing_phase
             );
+        }
+    }
+
+    /// Each request refused for its `Transfer-Encoding` counts once in
+    /// `http.frontend.transfer_encoding_smuggling`, whichever clause refuses it, and one
+    /// that kawa and Sōzu read alike does not.
+    ///
+    /// TO SEE THIS RED: drop `incr!(names::http::FRONTEND_TE_SMUGGLING)` from
+    /// `HttpContext::on_request_headers`.
+    #[test]
+    fn a_request_refused_for_its_transfer_encoding_is_counted() {
+        let refused = || proxy_counter(names::http::FRONTEND_TE_SMUGGLING);
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        for (version, fields, counted) in [
+            ("1.1", "Transfer-Encoding: chunked, chunked\r\n", 1),
+            (
+                "1.1",
+                "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+                1,
+            ),
+            ("1.0", "Transfer-Encoding: chunked\r\n", 1),
+            ("1.1", "Transfer-Encoding: chunked\r\n", 0),
+            ("1.1", "Transfer-Encoding: gzip, chunked\r\n", 0),
+        ] {
+            let request = format!(
+                "POST /api HTTP/{version}\r\nHost: example.com\r\n{fields}\r\n5\r\nHello\r\n0\r\n\r\n"
+            );
+            let before = refused();
+            let kawa = parse_framed(&mut pool, kawa::Kind::Request, request.as_bytes());
+            assert_eq!(kawa.is_error(), counted == 1, "HTTP/{version}, {fields:?}");
+            assert_eq!(refused() - before, counted, "HTTP/{version}, {fields:?}");
         }
     }
 
@@ -5241,6 +5329,97 @@ mod tests {
                 elided(),
                 before,
                 "{mode:?} passes a client Forwarded through and counts nothing"
+            );
+        }
+    }
+
+    /// A client `X-Forwarded-Proto` or `X-Forwarded-Port` that Sōzu keeps, instead of
+    /// adding its own, is counted, and once more under `.diff` when it differs from what
+    /// the listener would say. One that `rfc7239` removes, or that `none` lets pass like
+    /// any other field, is not.
+    ///
+    /// TO SEE THIS RED: in `HttpContext::on_request_headers`, drop one of the four
+    /// `TRUSTING_*` increments, or increment the `.diff` one whatever the value.
+    #[test]
+    fn a_client_scheme_or_port_that_is_kept_is_counted() {
+        let counts = || {
+            [
+                names::http::TRUSTING_X_PROTO,
+                names::http::TRUSTING_X_PROTO_DIFF,
+                names::http::TRUSTING_X_PORT,
+                names::http::TRUSTING_X_PORT_DIFF,
+            ]
+            .map(proxy_counter)
+        };
+        // The listener of `forwarded_in_mode` speaks HTTP on port 8080.
+        for (fields, counted) in [
+            (&[][..], [0, 0, 0, 0]),
+            (&["X-Forwarded-Proto: http"], [1, 0, 0, 0]),
+            (&["X-Forwarded-Proto: https"], [1, 1, 0, 0]),
+            (&["X-Forwarded-Port: 8080"], [0, 0, 1, 0]),
+            (&["X-Forwarded-Port: 443"], [0, 0, 1, 1]),
+            (
+                &["X-Forwarded-Proto: https", "X-Forwarded-Port: 443"],
+                [1, 1, 1, 1],
+            ),
+        ] {
+            let mut request = String::from("GET / HTTP/1.1\r\nHost: example.com\r\n");
+            for field in fields {
+                request.push_str(field);
+                request.push_str("\r\n");
+            }
+            request.push_str("\r\n");
+            for (mode, counts_them) in [
+                (ForwardedHeaders::Both, true),
+                (ForwardedHeaders::XForwarded, true),
+                (ForwardedHeaders::Rfc7239, false),
+                (ForwardedHeaders::None, false),
+            ] {
+                let before = counts();
+                let (forwarded, _) = forwarded_in_mode(mode, request.as_bytes());
+                let after = counts();
+                let moved: [i64; 4] = std::array::from_fn(|i| after[i] - before[i]);
+                let expected = if counts_them { counted } else { [0; 4] };
+                assert_eq!(moved, expected, "{mode:?}, {fields:?}");
+                for field in fields.iter().filter(|_| counts_them) {
+                    assert!(forwarded.contains(field), "{mode:?}: {forwarded}");
+                }
+            }
+        }
+    }
+
+    /// The `X-Request-Id` of a client counts as propagated, and one that Sōzu had to give
+    /// as generated.
+    ///
+    /// TO SEE THIS RED: in `HttpContext::on_request_headers`, drop either
+    /// `X_REQUEST_ID_*` increment, or swap the two.
+    #[test]
+    fn a_request_id_is_counted_as_propagated_or_as_generated() {
+        const NAMED: &[u8] =
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Request-Id: from-the-client\r\n\r\n";
+        let counts = || {
+            [
+                names::http::X_REQUEST_ID_PROPAGATED,
+                names::http::X_REQUEST_ID_GENERATED,
+            ]
+            .map(proxy_counter)
+        };
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        for (request, counted) in [(NAMED, [1, 0]), (BARE_REQUEST, [0, 1])] {
+            let before = counts();
+            let (mut kawa, context) = parse_request(&mut pool, request);
+            let after = counts();
+            let forwarded = serialized_request(&mut kawa);
+            assert_eq!(
+                [after[0] - before[0], after[1] - before[1]],
+                counted,
+                "{forwarded}"
+            );
+            let id = context.x_request_id.expect("each request has an id");
+            assert_eq!(&*id == "from-the-client", counted == [1, 0]);
+            assert!(
+                forwarded.contains(&format!("X-Request-Id: {id}\r\n")),
+                "{forwarded}"
             );
         }
     }
@@ -9275,6 +9454,50 @@ mod tests {
         context.max_trailer_fields = 2;
         let outcome = context.filter_request_trailers(&mut kawa, 0);
         assert!(outcome.over_limit && kawa.is_error(), "elided fields count");
+    }
+
+    /// What `HttpContext::filter_request_trailers` does to the trailers of a request is
+    /// counted: each field that it removes, under the reason why, and once each request
+    /// that has too many.
+    ///
+    /// TO SEE THIS RED: drop one of its three increments, or swap the two of its walk.
+    #[test]
+    fn trailers_removed_or_over_the_bound_are_counted() {
+        let counts = || {
+            [
+                names::http::TRAILER_SPOOF_VECTOR_ELIDED,
+                names::http::TRAILER_FORBIDDEN_FIELD_ELIDED,
+                names::http::TRAILER_FIELD_LIMIT_EXCEEDED,
+            ]
+            .map(proxy_counter)
+        };
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        for (trailers, counted) in [
+            ("X-A: 1\r\nX-B: 2\r\n", [0, 0, 0]),
+            (
+                "X-Forwarded-For: a\r\nX-Real-IP: b\r\nX-A: 1\r\n",
+                [2, 0, 0],
+            ),
+            ("Host: a\r\nX-A: 1\r\n", [0, 1, 0]),
+            (
+                "X-A: 1\r\nX-B: 2\r\nX-C: 3\r\nX-D: 4\r\nX-E: 5\r\n",
+                [0, 0, 1],
+            ),
+            (
+                "Forwarded: a\r\nHost: b\r\nHost: c\r\nX-A: 1\r\nX-B: 2\r\n",
+                [1, 2, 1],
+            ),
+        ] {
+            let bytes = [CHUNKED_HEAD, trailers.as_bytes(), b"\r\n"].concat();
+            let mut kawa = parse_message(&mut pool, kawa::Kind::Request, &bytes);
+            let mut context = make_context();
+            context.max_trailer_fields = 4;
+            let before = counts();
+            context.filter_request_trailers(&mut kawa, 0);
+            let after = counts();
+            let moved: [i64; 3] = std::array::from_fn(|i| after[i] - before[i]);
+            assert_eq!(moved, counted, "{trailers:?}");
+        }
     }
 
     /// The bound covers the whole trailer section, not one read: a client

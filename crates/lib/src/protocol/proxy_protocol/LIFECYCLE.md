@@ -31,7 +31,7 @@ Two wire versions exist:
   documented removal.
 - **v2** is binary. The wire frame is a 12-byte signature
   (`0x0D 0x0A 0x0D 0x0A 0x00 0x0D 0x0A 0x51 0x55 0x49 0x54 0x0A`, see
-  `header.rs:186-188`) followed by version+command, family, address-block
+  `HeaderV2::into_bytes`) followed by version+command, family, address-block
   length (big-endian `u16`), and the address block. `HeaderV2`
   (`header.rs`) carries the parsed shape; `HeaderV2::into_bytes`
   (`header.rs`) emits it.
@@ -418,10 +418,10 @@ which makes it an attractive target. These rules are load-bearing.
    `SessionResult::Close` plus a metric and a contextual log line. New
    error paths follow the existing pattern (see the parse-error arm of
    `ExpectProxyProtocol::readable`).
-6. **`HeaderV1` is dead weight.** Per the `header.rs:47` comment the v1
-   variant is never produced or consumed; tests are commented out
-   (`header.rs:110-141`). Removing it is a documented follow-up — until
-   then, do not extend it.
+6. **`HeaderV1` is dead weight.** As its own comment says, the v1 variant is
+   never produced or consumed; two tests hold its text (`test_v1`,
+   `header.rs`). Removing it is a documented follow-up — until then, do not
+   extend it.
 7. **The header is believed, so its sender is filtered.** Nothing in a v2
    header authenticates it: the peer that sends one picks the client address
    every consumer of §1 attributes the session to. The specification puts

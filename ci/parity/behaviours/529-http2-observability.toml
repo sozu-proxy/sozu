@@ -140,7 +140,7 @@ tests = [
 [[behaviour]]
 name = "Received GOAWAY and RST_STREAM frames are counted under their error code (h2.goaway.received.*, h2.rst_stream.received.*)"
 tests = []
-gap = "No test reads these counters or the events that feed them."
+gap = "No test of the initial state. `mux::h2::tests::the_goaways_and_the_resets_of_a_peer_are_counted_by_error_code` proves it since."
 
 [[behaviour]]
 name = "Each kind of HTTP/2 flood is counted under its own metric"
@@ -151,12 +151,12 @@ tests = [
 [[behaviour]]
 name = "Streams refused under flood pressure are counted in h2.flood.stream_refused"
 tests = []
-gap = "The tests of these refusals check the RST_STREAM on the wire, never the counter."
+gap = "No test of the initial state. `mux::h2::tests::the_streams_refused_under_flood_pressure_are_counted` proves it since."
 
 [[behaviour]]
 name = "Responses without content (204, 304) reset for carrying DATA are counted in h2.bodiless_response_data_reset"
 tests = []
-gap = "The tests of these resets check the frames, never the counter."
+gap = "No test of the initial state. `mux::h2::tests::a_response_without_content_that_carries_data_is_counted` proves it since."
 
 [[behaviour]]
 name = "Timed out streams are counted by cause in h2.streams.reaped.idle_timeout, window_stall and stall_budget"
@@ -166,12 +166,12 @@ gap = "The timeout tests of the initial state check the resets, never these coun
 [[behaviour]]
 name = "Flow-control stalls are counted in h2.flow_control_stall, and those toward a backend in backend.flow_control.paused"
 tests = []
-gap = "The converter tests that stall on a closed window never look at the events that feed these counters."
+gap = "No test of the initial state. `mux::h2::tests::a_body_that_waits_for_a_window_is_counted_on_each_side` proves it since."
 
 [[behaviour]]
 name = "A session closed while it still has open streams is counted in h2.close_with_active_streams"
 tests = []
-gap = "No test reads this counter."
+gap = "No test of the initial state. `mux::tests::a_session_that_ends_with_open_streams_is_counted` proves it since."
 
 [[behaviour]]
 name = "The active-requests gauge reads one while an HTTP/2 request is in flight and returns to zero once it completes"

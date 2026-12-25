@@ -74,7 +74,7 @@ tests = [
 [[behaviour]]
 name = "A Content-Length made of digits but too large for an integer is refused"
 tests = []
-gap = "The largest value sent by an HTTP/2 test is the largest 64-bit number, which still fits."
+gap = "No test of the initial state. `h2::headers::tests::a_length_too_large_for_an_integer_is_refused` proves it since."
 
 [[behaviour]]
 name = "A request whose Content-Length is the largest 64-bit number never takes the worker down"

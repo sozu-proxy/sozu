@@ -143,12 +143,12 @@ tests = [
 [[behaviour]]
 name = "An HTTP-to-HTTPS redirect does not use up a slot of the connection limit per source IP"
 tests = []
-gap = "No test combines https_redirect with a connection limit."
+gap = "No test of the initial state. `router::backend_selection_order_tests::a_redirect_to_https_takes_no_connection_of_the_limit_per_address` proves it since."
 
 [[behaviour]]
 name = "An HTTP/1.1 request over TLS whose Host is outside the served certificate is answered 421"
 tests = []
-gap = "Every test that expects a 421 uses an HTTP/2 client."
+gap = "No test of the initial state. `router::backend_selection_order_tests::an_http1_request_for_a_host_outside_the_certificate_is_answered_421` proves it since."
 
 [[behaviour]]
 name = "When the backend a client was using stops, the next request of its connection is answered by another backend within 100 ms"

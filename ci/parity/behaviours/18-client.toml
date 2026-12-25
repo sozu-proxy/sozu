@@ -59,4 +59,4 @@ tests = ["config_2_3::*"]
 [[behaviour]]
 name = "A `command_socket` written relative to the configuration file is found"
 tests = []
-gap = "`canonicalize_command_socket` resolves it against the file itself, not its directory, so the connection is refused. Known since December 2026, not fixed."
+gap = "The initial state resolved it against the file itself, not its directory, so the connection was refused. `a_relative_command_socket_starts_at_the_directory_of_the_configuration` came with the fix."
