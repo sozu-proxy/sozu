@@ -2912,6 +2912,23 @@ pub(crate) mod tests {
         );
     }
 
+    /// Listen on `address`, which nothing should hold any more. A child forked by another
+    /// test can still have a copy of the descriptor that did, until it calls exec.
+    fn bind_once_free(address: std::net::SocketAddr) -> std::io::Result<std::net::TcpListener> {
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match std::net::TcpListener::bind(address) {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AddrInUse
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                bound => return bound,
+            }
+        }
+    }
+
     #[test]
     fn legacy_reconciliation_forwards_original_tcp_and_udp_queues() {
         use std::{
@@ -3001,9 +3018,9 @@ pub(crate) mod tests {
         assert_eq!(&buffer[..size], payload);
         assert_eq!(peer, udp_client.local_addr().unwrap());
 
-        TcpListener::bind(removed_addr).expect("the removed listening descriptor was closed");
+        bind_once_free(removed_addr).expect("the removed listening descriptor was closed");
         drop(added);
-        TcpListener::bind(added_addr).expect("the newly active address can bind normally");
+        bind_once_free(added_addr).expect("the newly active address can bind normally");
     }
 
     /// A TCP listener and a UDP socket bound to the same loopback address, so

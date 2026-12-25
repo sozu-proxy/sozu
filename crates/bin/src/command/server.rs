@@ -3697,7 +3697,9 @@ pub(super) mod tests {
         assert_eq!(is_in, None, "a third reader");
         wait_for_eof(&mut third, "the third reader").expect("its end");
 
-        drop(first);
+        // A child forked by another test can hold a copy of this end until it calls exec, so
+        // dropping it may not end the connection yet: a shutdown does.
+        first.shutdown(Shutdown::Both).expect("the first leaves");
         hub.drive_event_reader(token, Ready::READABLE);
         let (_fourth, is_in) = connect_event_reader(&mut hub);
         assert!(is_in.is_some(), "a reader in the place of the first");
