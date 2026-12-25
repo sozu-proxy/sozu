@@ -34,6 +34,9 @@
 //! handed over, the session closes, even with bytes on their way to the client. The same
 //! goes for a backend. A session that the worker kills writes no access log.
 //!
+//! A client that ends its stream in the middle of its request gets what the multiplexer
+//! already has for it, a whole 101 at times, and no pipe.
+//!
 //! A client can end TLS right behind its request, and leave TCP open. The multiplexer
 //! reads both at once and does not tell the pipe, which serves the client until
 //! something else happens on its connection, or a timeout.
@@ -238,6 +241,12 @@ impl Peer {
     /// Whether it heard the whole head of the other one, and may speak WebSocket.
     fn is_upgraded(&self) -> bool {
         self.heard.is_some() && !self.refused
+    }
+
+    /// Whether it ended its stream in the middle of its request, whose body has this many
+    /// bytes. The multiplexer then tells it what it has to say already, and closes.
+    fn left_midway(&self, body: usize) -> bool {
+        self.ended && self.sent_behind() < body
     }
 
     /// How many more bytes it may say now.
@@ -1044,6 +1053,9 @@ struct Live {
 struct Closed {
     client: usize,
     was_pipe: bool,
+    /// Whether a client that has its whole 101 can count on a pipe: neither when the worker
+    /// closes the session at that moment, nor when the client left midway.
+    owes_a_pipe: bool,
     /// How many bytes its pipe handed to the client, which reads them.
     handed: Option<usize>,
     /// Whether nothing kept it from telling its client the end of TLS.
@@ -1520,12 +1532,13 @@ impl Worker {
         );
         // The multiplexer ends TLS with a client that leaves in the middle of its request.
         // The answer comes behind that end, where nobody reads.
-        let is_asked = peer.sent_behind() >= session.body;
-        let is_answered = since.filter(|_| is_asked || !peer.ended);
+        let left_midway = peer.left_midway(session.body);
+        let is_answered = since.filter(|_| !left_midway);
         cx.record(Event::Closed { client, because });
         self.closed.push(Closed {
             client,
             was_pipe: since.is_some(),
+            owes_a_pipe: !left_midway && !matches!(cause, Cause::Kill),
             handed: is_answered.map(|passed| passed.front_written),
             tells_the_end: !holds_records && !gave_up && !matches!(session.state, State::Between),
         });
@@ -1562,7 +1575,7 @@ impl Worker {
                     continue;
                 }
                 assert!(
-                    left.was_pipe || !peer.is_upgraded(),
+                    left.was_pipe || !left.owes_a_pipe || !peer.is_upgraded(),
                     "client {who} has its 101, and its session closed without a pipe"
                 );
                 let lost = cut || peer.reset || peer.damaged;
@@ -1619,7 +1632,7 @@ impl Worker {
                 );
                 assert!(!peer.reset, "{sleeps}, and it reset the connection");
                 assert!(
-                    !peer.is_upgraded(),
+                    !peer.is_upgraded() || peer.left_midway(session.body),
                     "{sleeps}, and it has its 101 and no pipe"
                 );
                 continue;

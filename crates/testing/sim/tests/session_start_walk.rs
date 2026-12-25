@@ -1681,8 +1681,14 @@ impl Worker {
             deadline = deadline.min(stop + self.request_timeout);
         }
         deadline = deadline.max(session.until);
-        // The time of a page runs again from each piece that its client takes.
-        if let Some((_, Some(Told::Page(_)))) = session.excuse {
+        // The time of a page runs again from each piece that its client takes. One that was
+        // both late and wrong gets a page too, either one.
+        let gets_a_page = match session.excuse {
+            Some((_, Some(told))) => matches!(told, Told::Page(_)),
+            Some((_, None)) => session.stage == Stage::Http && !client.http2,
+            None => false,
+        };
+        if gets_a_page {
             deadline = deadline.max(session.spoke + self.request_timeout);
         }
         let is_late = is_timer && now >= deadline;
