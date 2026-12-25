@@ -5296,6 +5296,12 @@ impl<
                     should_write = true;
                 }
             }
+            // The client has every one of these responses whole, and was still
+            // sending the requests. An HTTP/2 connection carries others: as
+            // for the idle connection above, its own timer closes it.
+            if front_is_h2 && should_close && !should_write {
+                return StateResult::Continue;
+            }
             // Re-arm the backend timeout if the session stays alive (draining streams).
             // Without this, the timeout is consumed and the session becomes immortal
             // until the zombie checker runs.
@@ -11826,6 +11832,54 @@ mod tests {
         assert!(
             mux.router.backends.is_empty(),
             "the backend that never answered is closed, not kept for the next request"
+        );
+    }
+
+    /// A client still sends a request whose response it has whole when the timer
+    /// of that backend fires. Nothing is left to say about that request, and the
+    /// rest of the HTTP/2 connection is not this backend's: the session goes on.
+    ///
+    /// It closed: it stopped reading its client, and cut the other streams.
+    ///
+    /// TO SEE THIS RED: in the backend branch of `Mux::timeout_inner`, drop the
+    /// return that follows the loop over the streams.
+    #[test]
+    fn a_backend_timeout_behind_a_whole_response_leaves_the_other_streams_alone() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 16, 16384)));
+        let (mut mux, mut front_peer) = h2_mux_past_preface(&pool);
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let mut requests = h2_get_frame(&mut encoder, 1, b"/early");
+        requests[4] &= !parser::FLAG_END_STREAM;
+        requests.extend(h2_get_frame(&mut encoder, 3, b"/slow"));
+        let slots = read_h2_requests(&mut mux, &mut front_peer, &requests, 2);
+        let (early, slow) = (slots[0], slots[1]);
+        let _early_peer = link_to_new_h2_backend(&mut mux, &pool, early, Token(1));
+        let _slow_peer = link_to_new_h1_backend(&mut mux, slow, Token(2));
+        let stream = &mut mux.context.streams[early];
+        assert!(
+            !stream.front_received_end_of_stream,
+            "premise: the client is still sending"
+        );
+        stream.back.consumed = true;
+        stream.back.parsing_phase = kawa::ParsingPhase::Terminated;
+
+        let backend = mux.router.backends.get_mut(&Token(1));
+        let Some(Connection::H2(h2)) = backend else {
+            unreachable!("the fixture links an H2 backend")
+        };
+        h2.core.timeout_deadline = Some(Instant::now() - Duration::from_secs(1));
+        mux.reschedule();
+        let result = mux.timeout(Token(1), &mut SessionMetrics::new(None));
+
+        assert_eq!(result, StateResult::Continue);
+        assert!(
+            mux.frontend.readiness().interest.is_readable(),
+            "the session still reads its client"
+        );
+        assert_eq!(
+            mux.context.streams[slow].state,
+            StreamState::Linked(Token(2)),
+            "the other request still waits for its own backend"
         );
     }
 

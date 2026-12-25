@@ -58,7 +58,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/2, scheduling and priorities](#http2-scheduling-and-priorities) | 38 | 65 | 17 |  | 2 |
 | [HTTP/2, streams](#http2-streams) | 38 | 41 | 26 | 3 | 1 |
 | [HTTP/2, GOAWAY and shutdown](#http2-goaway-and-shutdown) | 44 | 50 | 24 |  | 2 |
-| [HTTP/2, timeouts](#http2-timeouts) | 26 | 21 | 15 | 1 | 2 |
+| [HTTP/2, timeouts](#http2-timeouts) | 27 | 21 | 15 | 1 | 3 |
 | [HTTP/2, flood protection](#http2-flood-protection) | 65 | 81 | 19 |  | 4 |
 | [HTTP/2, backend connections](#http2-backend-connections) | 33 | 28 | 21 |  | 4 |
 | [HTTP/2, errors and default answers](#http2-errors-and-default-answers) | 15 | 12 | 10 |  |  |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 53 | 45 | 75 |  | 15 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1327 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1328 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -1276,6 +1276,7 @@ Deadlines of a stream and of its connection.
 | A window-blocked response is reset in time even if the client grants window credit one byte at a time<br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_window_stall_wu_drip_reaped`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::test_fc_stall_budget_wu_drip_ages_until_floor`</sub> | 1 | 1 |  |  |
 | A stream is no longer timed out as window-blocked once its window opens or a full frame goes out<br><sub>`sozu_lib::protocol::mux::h2::tests::test_fc_stall_budget_floor_clears`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::test_fc_stall_budget_open_window_always_clears`</sub> | 2 |  |  |  |
 | An upload blocked by the flow-control window of an HTTP/2 backend past the stream idle timeout ends the client stream instead of hanging<br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_backend_upload_window_stall_reaped`</sub> |  | 1 |  |  |
+| A client that is still sending a request when the timer of its backend fires keeps its connection if it has the whole response<br><sub>**Gap:** The initial state closed the connection, with the other requests on it. `a_backend_timeout_behind_a_whole_response_leaves_the_other_streams_alone` came with the fix.</sub> |  |  |  |  |
 | A connection paused because a stream's buffer is full reads again once that stream times out<br><sub>`sozu_lib::protocol::mux::h2::tests::reaping_a_stream_parked_on_buffer_pressure_resumes_reading`</sub> | 1 |  |  |  |
 | A client that keeps sending frames but never acknowledges Sōzu's SETTINGS gets GOAWAY(SETTINGS_TIMEOUT) after five seconds, and not before<br><sub>`sozu_e2e::tests::h2_clock_tests::test_h2_settings_ack_timeout_goaways_the_frontend`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::settings_ack_deadline_is_evaluated_against_the_connection_snapshot`</sub> | 1 | 1 |  |  |
 | A client that goes silent without acknowledging Sōzu's SETTINGS gets GOAWAY(SETTINGS_TIMEOUT) at five seconds, without waiting for the idle timeout<br><sub>`sozu_e2e::tests::h2_clock_tests::test_h2_settings_ack_timeout_goaways_a_silent_frontend`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::a_frontend_publishes_its_settings_ack_deadline_to_the_timer`</sub> | 1 | 1 |  |  |

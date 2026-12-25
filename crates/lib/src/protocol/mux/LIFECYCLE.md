@@ -1736,6 +1736,11 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
   timeout is re-armed there if the session stays alive to avoid the "immortal zombie"
   state. A backend that waits for its client is not late: a response already
   received, or the tunnel behind a 101 (§7.7), is left to the frontend timeout.
+  A client that has every one of these responses whole, and was still sending
+  the requests, gets nothing: an HTTP/1.1 session closes, and an HTTP/2 one goes
+  on with its other streams, which its own timer bounds. Pinned by
+  `a_backend_timeout_behind_a_whole_response_leaves_the_other_streams_alone`
+  (`mod.rs`).
 - Access-log discriminator: the "response not started" arm sets
   `stream.context.access_log_message = Some("backend_timeout")`; the "response
   in progress" `forcefully_terminate_answer(InternalError)` arm sets it to
@@ -3963,7 +3968,9 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     not re-armed on that return. Pinned by
     `an_idle_h2_backend_deadline_does_not_close_a_session_with_a_live_stream`
     and `an_idle_h2_backend_timeout_leaves_the_streams_of_other_backends_alone`,
-    the second also pinning the reuse leg.
+    the second also pinning the reuse leg. The branch returns it after the loop
+    too, on an H2 frontend, when none of these streams has anything more to
+    write (§7.3).
     The rest of this invariant concerns the backends that do have linked
     streams. The backend-token branch of `Mux::timeout` re-arms the backend
     container only when `!should_close`, yet the shared tail below it can still return

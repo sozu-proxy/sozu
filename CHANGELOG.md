@@ -620,6 +620,12 @@
 
 - An HTTP/2 client that has the whole response, and never ends its request, gets `RST_STREAM(NO_ERROR)` once `h2_stream_idle_timeout_seconds` is over (RFC 9113 §8.1). It got `CANCEL`, for which a client may report a failure. A client that ended its request too gets no reset any more, since its stream is closed.
 
+<!-- changelog-slot:backend-timeout-behind-a-whole-response -->
+
+### Fixed
+
+- An HTTP/2 client keeps its connection when it is still sending a request `back_timeout` (30 seconds by default) after it got the whole response, such as an upload that its backend refused. Sōzu closed the connection then, with the other requests on it.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added
