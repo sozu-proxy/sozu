@@ -34,8 +34,8 @@ use crate::{
         is_inheritable,
     },
     objects::{
-        active_listeners, assert_same, clusters, hashes, is_about_listener, label, object, rules,
-        whole,
+        Listener, active_listeners, assert_same, clusters, hashes, is_about_listener, label,
+        object, rules, whole,
     },
     trail::Trail,
     worker::{Exit, Worker, bound_sockets, identities, open_sockets, read_all},
@@ -99,6 +99,8 @@ pub struct Upgrade {
     tasks: BTreeSet<usize>,
     /// [`Machine::troubles`] by then.
     troubles: usize,
+    /// The listeners of the configuration that accepted traffic by then.
+    listeners: BTreeSet<Listener>,
     deadline: Duration,
 }
 
@@ -953,6 +955,7 @@ impl World {
             is_second: self.is_waited_for(worker) || self.abandoned.contains(&worker),
             tasks: self.unsettled.tasks.keys().copied().collect(),
             troubles: self.machine.troubles.get(),
+            listeners: active_listeners(&self.history.state),
             deadline: now + self.timeout,
         }
     }
@@ -1031,13 +1034,14 @@ impl World {
             sometimes!(new.has_taken_over(), GIVEN_IN_PARTS);
             return;
         }
-        // Since then, the main process can have given up on listeners that it had asked this
-        // worker to open, and that the worker opens all the same.
-        let mut old_ones = workers.values().filter(|w| w.id == upgrade.worker);
-        let is_unsound = old_ones.any(|worker| !worker.is_sound);
+        // No client can change the listeners while a worker gives their sockets in parts, but
+        // the main process may undo an older change, which nobody acknowledged in time. The
+        // sockets are then not those of its configuration.
+        let has_other_listeners = message.contains("manifest")
+            && active_listeners(&self.history.state) != upgrade.listeners;
         assert!(
             upgrade.may_fail
-                || is_unsound
+                || has_other_listeners
                 || self.machine.troubles.get() > upgrade.troubles
                 || self.machine.clock.get() > upgrade.deadline,
             "an upgrade fails, and nothing went wrong"
