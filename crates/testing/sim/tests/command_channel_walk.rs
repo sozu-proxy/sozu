@@ -8,10 +8,11 @@
 //! 2. An end that waits for its poller has nothing left to read, to parse or to
 //!    write. The poller reports a change once: nobody else would wake it up.
 //! 3. A session that asks to run again without an event has something to do.
-//! 4. A message over the ceiling of its sender is refused there. One over the
-//!    ceiling of its receiver closes the connection, and so does a client that
-//!    does not read its answers. Nothing else closes a connection whose two
-//!    ends are there and whose socket works.
+//! 4. A message over the ceiling of its sender is refused there: a client reads a
+//!    failure in the place of the answer to its order, and nothing in that of a
+//!    step before it. One over the ceiling of its receiver closes the
+//!    connection, and so does a client that does not read its answers. Nothing
+//!    else closes a connection whose two ends are there and whose socket works.
 //! 5. The main process reads what a worker wrote before it left, and a client what
 //!    the main process wrote.
 //! 6. An event is dropped only when the queue of its reader has no place for it.
@@ -86,6 +87,7 @@ const FULL: &str = "an end has bytes to send and a full socket";
 const BACKLOG: &str = "more messages wait in a socket than a buffer holds";
 const PARKED: &str = "requests wait behind the full channel of a worker";
 const DEFERRED: &str = "responses wait behind the full channel of a client";
+const REPLACED: &str = "a failure takes the place of an answer over the ceiling";
 const UNREAD: &str = "a client is cut off for not reading its answers";
 const OVER: &str = "a client is cut off for a message over the ceiling";
 const SKIPPED: &str = "a message is read behind a frame that holds none";
@@ -326,6 +328,12 @@ impl Flow {
 
     fn is_long(&self) -> bool {
         self.owed.len() >= OWED
+    }
+
+    fn ends_with(&self, text: &str) -> bool {
+        self.owed
+            .back()
+            .is_some_and(|frame| frame.text.as_deref() == Some(text))
     }
 
     fn starts_with_noise(&self) -> bool {
@@ -574,26 +582,51 @@ impl Main {
             }
             Session::Client(client) => {
                 let response: Response = self.to_peer.draw(&mut self.rng, self.sizes, over);
-                let len = frame_len(&response);
+                let drawn = frame_len(&response);
+                let is_over = drawn > max;
+                let is_last = is_over && self.rng.chance(1, 2);
+                let text = response.text();
+                // What the client has to read of it, which may be nothing.
+                let read: Option<Response> = if is_last {
+                    let failure = format!(
+                        "the response of {drawn} bytes exceeds the {max} bytes the command \
+                         channel can carry (max_command_buffer_size)"
+                    );
+                    // The session counts the same answer, twice in a row, as one.
+                    if self.to_peer.ends_with(&failure) {
+                        return;
+                    }
+                    Some(Carrier::new(failure))
+                } else {
+                    (!is_over).then(|| Carrier::new(text.to_owned()))
+                };
+                let len = read.as_ref().map_or(0, frame_len);
                 let unsent = self.to_peer.bytes - client.channel.sock.written();
                 let unsent = usize::try_from(unsent).expect("a few messages") + len;
-                if len <= max && unsent > 2 * max && !self.rng.chance(1, 8) {
+                if !is_over && unsent > 2 * max && !self.rng.chance(1, 8) {
                     // The hub does not know when to stop. The walk does, or few
                     // connections would last.
                     return;
                 }
-                let text = response.text();
-                client.return_processing(text.to_owned());
+                if is_last {
+                    client.finish_ok(text.to_owned());
+                } else {
+                    client.return_processing(text.to_owned());
+                }
                 let readiness = client.channel.readiness;
-                let sent = !readiness.is_error() && !readiness.is_hup();
+                let is_open = !readiness.is_error() && !readiness.is_hup();
                 assert!(
-                    !sent || (len <= max && unsent <= 3 * max),
+                    !is_open || (len <= max && unsent <= 3 * max),
                     "{unsent} bytes wait for a client, {len} of them for the last answer"
                 );
                 sometimes!(client.has_deferred_responses(), DEFERRED);
-                sometimes!(!sent && len <= max && unsent > 2 * max, UNREAD);
+                sometimes!(is_open && is_last, REPLACED);
+                sometimes!(!is_open && len <= max && unsent > 2 * max, UNREAD);
                 self.may_close |= len > max || unsent > 2 * max;
-                (text, len, sent)
+                match read {
+                    Some(read) => (read.text(), len, is_open),
+                    None => (text, drawn, false),
+                }
             }
             Session::Events(reader) => {
                 let response: Response = self.to_peer.draw(&mut self.rng, self.sizes, over);
