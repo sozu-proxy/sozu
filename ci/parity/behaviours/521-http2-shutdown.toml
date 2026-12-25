@@ -11,7 +11,7 @@ tests = [
 [[behaviour]]
 name = "The reserved bit of the last stream id of a received GOAWAY is ignored"
 tests = []
-gap = "The parser tests of this frame never set the reserved bit."
+gap = "No test of the initial state. `mux::h2::tests::the_reserved_bit_of_the_last_stream_id_of_a_goaway_is_ignored` proves it since."
 
 [[behaviour]]
 name = "The reserved bit of the last stream id of a sent GOAWAY is always zero"
@@ -110,7 +110,7 @@ tests = [
 [[behaviour]]
 name = "h2_graceful_shutdown_deadline_seconds = 0 lets a drain wait for its streams without a limit"
 tests = []
-gap = "Tests check that 0 is accepted and that a drain without a deadline never expires, but none drains a listener set to 0."
+gap = "No test of the initial state. `mux::tests::a_drain_without_a_deadline_waits_for_its_streams` proves it since."
 
 [[behaviour]]
 name = "A GOAWAY from the client starts no forced-close deadline, and a later soft stop does"

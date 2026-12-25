@@ -28,7 +28,7 @@ tests = ["sozu_e2e::tests::h2_correctness_tests::test_h2_slow_backend_idle_timeo
 [[behaviour]]
 name = "Empty DATA frames do not postpone the idle timeout of their stream"
 tests = []
-gap = "The idle timeout tests send either non-empty DATA or no DATA at all."
+gap = "No test of the initial state. `mux::h2::tests::empty_data_frames_do_not_postpone_the_idle_timeout_of_their_stream` proves it since."
 
 [[behaviour]]
 name = "Activity on a stream the connection does not know starts no timer"
@@ -114,7 +114,7 @@ tests = [
 [[behaviour]]
 name = "An HTTP/2 backend that keeps sending frames but never acknowledges Sōzu's SETTINGS gets GOAWAY(SETTINGS_TIMEOUT)"
 tests = []
-gap = "test_h2_settings_ack_timeout never sets cluster.http2 and only checks that the worker survives."
+gap = "No test of the initial state. `mux::h2::tests::a_backend_that_never_acknowledges_the_settings_gets_a_goaway` proves it since."
 
 [[behaviour]]
 name = "The timer of a backend connection follows its inactivity timeout only, not the SETTINGS ACK deadline"

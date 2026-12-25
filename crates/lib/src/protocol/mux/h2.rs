@@ -14885,6 +14885,217 @@ pub(super) mod tests {
         assert_eq!(stream.back_window, 1234, "and not the backend leg");
     }
 
+    /// A WINDOW_UPDATE is the credit that a peer waits for: what the socket does
+    /// not take of these frames waits in the output, and leaves with the next
+    /// write, once and in the order of the streams.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::consume_output_flush`, clear the output
+    /// behind a write that the socket did not take whole.
+    #[test]
+    fn window_updates_that_the_socket_refuses_leave_with_the_next_write() {
+        let updates = [(0, 7), (1, 70), (3, 700)];
+        let whole: Vec<u8> = updates
+            .iter()
+            .flat_map(|&(id, increment)| window_update_frame(id, increment))
+            .collect();
+        for taken in 0..=whole.len() {
+            let (_pool, mut connection, mut context, mut router, _peer) = two_requests_read(taken);
+            for &(id, increment) in updates.iter().rev() {
+                connection.core.queue_window_update(id, increment);
+            }
+            connection.core.readiness.event.insert(Ready::WRITABLE);
+            connection.writable(&mut context, EndpointClient(&mut router));
+            assert_eq!(connection.socket.wire, whole[..taken]);
+
+            connection.socket.budget = usize::MAX;
+            drive_both_ways(&mut connection, &mut context, &mut router);
+            assert_eq!(connection.socket.wire, whole, "behind {taken} octets");
+        }
+    }
+
+    /// RFC 9218 §7.1: a PRIORITY_UPDATE gives another priority to the stream that
+    /// it names, and the most urgent response leaves first. The bit in front of
+    /// that stream id is reserved, and ignored.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::handle_priority_update_frame`, drop the
+    /// call to `push_priority_guarded`. For the reserved bit, read the four octets
+    /// of the id whole in `priority_update_frame`
+    /// (`crates/kawa/src/protocol/h2/parser.rs`).
+    #[test]
+    fn a_priority_update_changes_the_order_of_the_responses() {
+        const RESERVED: u32 = 1 << 31;
+        let update = |id: u32, priority: &str| {
+            let payload = [&id.to_be_bytes()[..], priority.as_bytes()].concat();
+            orphan_frame(0x10, 0, 0, payload.len() as u32, &payload)
+        };
+        for (updates, order) in [
+            (vec![], [1, 3]),
+            (vec![update(3, "u=2")], [3, 1]),
+            (vec![update(3, "u=4")], [1, 3]),
+            (vec![update(1, "u=4")], [3, 1]),
+            (vec![update(RESERVED | 3, "u=2")], [3, 1]),
+            // The last one counts, and one without a value means `u=3`.
+            (vec![update(3, "u=2"), update(3, "")], [1, 3]),
+        ] {
+            let (_pool, mut connection, mut context, mut router, _peer) =
+                two_requests_read(usize::MAX);
+            let said = frames_after(
+                &mut connection,
+                &mut context,
+                &mut router,
+                &updates.concat(),
+            );
+            assert_eq!(said, [], "a PRIORITY_UPDATE gets no answer");
+            answer_404(&mut connection, &mut context, &mut router);
+            drive_both_ways(&mut connection, &mut context, &mut router);
+            let (heads, _) = peer_header_blocks(&connection.socket.wire);
+            let heads: Vec<u32> = heads.iter().map(|&(id, _)| id).collect();
+            assert_eq!(heads, order, "behind {updates:?}");
+        }
+    }
+
+    /// RFC 9113 §6.8: the bit in front of the last stream id of a GOAWAY is
+    /// reserved, and ignored. With it or without it, the request above that id
+    /// goes to another connection, and the one at that id stays.
+    ///
+    /// TO SEE THIS RED: in `goaway_frame`
+    /// (`crates/kawa/src/protocol/h2/parser.rs`), read the four octets of the id
+    /// whole.
+    #[test]
+    fn the_reserved_bit_of_the_last_stream_id_of_a_goaway_is_ignored() {
+        const BACKEND: mio::Token = mio::Token(1);
+        for reserved in [0, 1 << 31] {
+            let pool = make_pool_for_invariant_16();
+            let mut backend = paced_backend(&pool, usize::MAX);
+            let mut context = test_context(&pool);
+            let mut router = Router::new(Duration::from_secs(30), Duration::from_secs(30));
+            let [first, third] = [1, 3].map(|id| {
+                let gid = context
+                    .create_stream(Ulid::generate(), 1 << 16)
+                    .expect("test context must create a stream");
+                queue_backend_request(&mut context, gid, b"key");
+                context.link_stream(gid, BACKEND);
+                assert!(backend.start_stream(gid, &mut context), "stream {id}");
+                gid
+            });
+
+            let last_stream = u32::to_be_bytes(reserved | 1);
+            let payload = [last_stream, (H2Error::NoError as u32).to_be_bytes()].concat();
+            backend
+                .socket
+                .inbound
+                .extend(orphan_frame(7, 0, 0, 8, &payload));
+            for _ in 0..4 {
+                backend.core.readiness.event.insert(Ready::READABLE);
+                if backend.core.readiness.filter_interest().is_readable() {
+                    backend.readable(&mut context, EndpointClient(&mut router));
+                }
+            }
+            assert_eq!(context.streams[first].state, StreamState::Linked(BACKEND));
+            assert_eq!(context.streams[third].state, StreamState::Link);
+            assert_eq!(
+                context.pending_links,
+                [third],
+                "reserved bit: {reserved:#x}"
+            );
+        }
+    }
+
+    /// The HEADERS of a `POST /` on `stream_id`, whose body is to come.
+    fn static_post_headers(stream_id: StreamId) -> Vec<u8> {
+        let mut head = static_get_headers(stream_id);
+        head[4] = parser::FLAG_END_HEADERS;
+        // `:method: POST`, behind the header of the frame.
+        head[9] = 0x83;
+        head
+    }
+
+    /// A frame of DATA for `stream_id` that carries `data` behind the length of its
+    /// padding, and three octets of that padding.
+    fn padded_data_frame(stream_id: StreamId, data: &[u8]) -> Vec<u8> {
+        let payload = [&[3], data, &[0; 3]].concat();
+        orphan_frame(
+            0,
+            parser::FLAG_PADDED,
+            stream_id,
+            payload.len() as u32,
+            &payload,
+        )
+    }
+
+    /// A stream whose client only sends frames without data is as idle as one
+    /// whose client is silent (CVE-2019-9518): these frames do not postpone its
+    /// timeout, which one octet does.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::handle_data_frame`, call
+    /// `touch_activity` whatever the length of the content.
+    #[test]
+    fn empty_data_frames_do_not_postpone_the_idle_timeout_of_their_stream() {
+        const STREAM: StreamId = 5;
+        const CANCELLED: Option<u32> = Some(H2Error::Cancel as u32);
+        for (data, reset) in [
+            (orphan_frame(0, 0, STREAM, 0, b""), CANCELLED),
+            (padded_data_frame(STREAM, b""), CANCELLED),
+            (orphan_frame(0, 0, STREAM, 1, b"x"), None),
+            (padded_data_frame(STREAM, b"x"), None),
+        ] {
+            let (_pool, mut connection, mut context, mut router, _peer) =
+                two_requests_read(usize::MAX);
+            let head = static_post_headers(STREAM);
+            frames_after(&mut connection, &mut context, &mut router, &head);
+            let opened_at = context.now;
+            let timeout = connection.core.stream_idle_timeout;
+
+            context.now = opened_at + timeout / 2;
+            let frames = frames_after(&mut connection, &mut context, &mut router, &data);
+            assert_eq!(error_code_of(&frames, 3, STREAM), None, "premise: {data:?}");
+            context.now = opened_at + timeout + Duration::from_millis(1);
+            let frames = frames_after(&mut connection, &mut context, &mut router, b"");
+            assert_eq!(error_code_of(&frames, 3, STREAM), reset, "behind {data:?}");
+        }
+    }
+
+    /// RFC 9113 §6.5.3 leaves to the sender of SETTINGS how long it waits for the
+    /// acknowledgment: Sōzu waits five seconds. A backend that never sends it is
+    /// told GOAWAY(SETTINGS_TIMEOUT), even if it keeps talking.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::settings_ack_overdue`, answer that a
+    /// backend is never late.
+    #[test]
+    fn a_backend_that_never_acknowledges_the_settings_gets_a_goaway() {
+        for acknowledges in [false, true] {
+            let pool = make_pool_for_invariant_16();
+            let mut backend = paced_backend(&pool, usize::MAX);
+            let mut context = test_context(&pool);
+            let mut router = Router::new(Duration::from_secs(30), Duration::from_secs(30));
+            // From its first octet, as `Connection::new_h2_client` leaves it.
+            backend.core.state = H2State::ClientPreface;
+            backend.core.stream_table.set_expect_read(None);
+            backend.core.readiness.interest = Ready::WRITABLE | Ready::HUP | Ready::ERROR;
+            drive_both_ways(&mut backend, &mut context, &mut router);
+            let preface = serializer::H2_PRI.as_bytes();
+            assert!(backend.socket.wire.starts_with(preface), "premise");
+            backend.socket.wire.drain(..preface.len());
+
+            let sent_at = context.now;
+            let mut said = settings_frame_of(&[]);
+            if acknowledges {
+                said.extend(orphan_frame(4, parser::FLAG_ACK, 0, 0, b""));
+            }
+            for (after, late) in [(0, false), (2500, false), (4999, false), (5000, true)] {
+                context.now = sent_at + Duration::from_millis(after);
+                said.extend(orphan_frame(6, 0, 0, 8, &[0; 8]));
+                let frames = frames_after(&mut backend, &mut context, &mut router, &said);
+                said.clear();
+                assert_eq!(
+                    error_code_of(&frames, 7, 0),
+                    (late && !acknowledges).then_some(H2Error::SettingsTimeout as u32),
+                    "after {after} ms, acknowledged: {acknowledges}"
+                );
+            }
+        }
+    }
+
     /// sozu-proxy/sozu#1632, GOAWAY form: the backend refuses the stream
     /// (`last_stream_id` below it) after its HEADERS were encoded but not
     /// sent. It was not processed, but its request cannot be sent anywhere

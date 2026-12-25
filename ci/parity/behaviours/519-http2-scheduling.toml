@@ -189,7 +189,7 @@ tests = ["sozu_e2e::tests::h2_priority_rearm_tests::test_h2_priority_update_rear
 [[behaviour]]
 name = "A PRIORITY_UPDATE changes the order in which responses are sent"
 tests = []
-gap = "The PRIORITY_UPDATE tests only check that the frame is accepted and that the streams complete."
+gap = "No test of the initial state. `mux::h2::tests::a_priority_update_changes_the_order_of_the_responses` proves it since."
 
 [[behaviour]]
 name = "A PRIORITY_UPDATE naming stream 0 ends the connection with GOAWAY(PROTOCOL_ERROR)"
@@ -219,7 +219,7 @@ tests = [
 [[behaviour]]
 name = "The reserved bit of the stream id a PRIORITY_UPDATE names is ignored"
 tests = []
-gap = "The parser tests of this frame never set the reserved bit."
+gap = "No test of the initial state. `mux::h2::tests::a_priority_update_changes_the_order_of_the_responses` proves it since."
 
 [[behaviour]]
 name = "A priority sent just before its stream opens is kept for it"

@@ -16898,6 +16898,71 @@ mod tests {
         assert_eq!(h2_goaways(&received), drained_after(1));
     }
 
+    /// `h2_graceful_shutdown_deadline_seconds` is the time that a drain leaves to
+    /// the streams still open: five seconds when it is not set, and all the time
+    /// that they need when it is 0. Here the client goes on with an upload, one
+    /// octet at a time.
+    ///
+    /// TO SEE THIS RED: in the `get_h2_graceful_shutdown_deadline` of
+    /// `HttpListener` or of `HttpsListener`, drop the arm of `Some(0)`.
+    #[test]
+    fn a_drain_without_a_deadline_waits_for_its_streams() {
+        use sozu_command::{config::ListenerBuilder, proto::command::SocketAddress};
+
+        const TICK: Duration = Duration::from_millis(1);
+        const OCTET: [u8; 10] = [0, 0, 1, 0, 0, 0, 0, 0, 1, b'x'];
+        let http = |seconds| {
+            let mut config = ListenerBuilder::new_http(SocketAddress::new_v4(127, 0, 0, 1, 1043))
+                .to_http(None)
+                .expect("default HTTP listener config");
+            config.h2_graceful_shutdown_deadline_seconds = seconds;
+            crate::http::HttpListener::new(config, Token(0))
+                .expect("build listener")
+                .get_h2_graceful_shutdown_deadline()
+        };
+        let https = |seconds| {
+            let mut config = ListenerBuilder::new_https(SocketAddress::new_v4(127, 0, 0, 1, 1044))
+                .to_tls(None)
+                .expect("default HTTPS listener config");
+            config.h2_graceful_shutdown_deadline_seconds = seconds;
+            crate::https::HttpsListener::try_new(config, Token(0))
+                .expect("build listener")
+                .get_h2_graceful_shutdown_deadline()
+        };
+        for (option, limit) in [(None, Some(5)), (Some(7), Some(7)), (Some(0), None)] {
+            for deadline in [http(option), https(option)] {
+                let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+                let (mut mux, mut client) = h2_mux_past_preface(&pool);
+                let Connection::H2(h2) = &mut mux.frontend else {
+                    unreachable!("the frontend speaks HTTP/2")
+                };
+                h2.core.drain = h2_drain::H2DrainState::new(deadline);
+                let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+                let mut upload = h2_get_frame(&mut encoder, 1, b"/upload");
+                // Without END_STREAM: its body is to come.
+                upload[4] = parser::FLAG_END_HEADERS;
+                let slots = read_h2_requests(&mut mux, &mut client, &upload, 1);
+                let _backend = link_to_new_h1_backend(&mut mux, slots[0], Token(1));
+
+                let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+                assert!(!mux.shutting_down(), "the upload holds the session");
+                if let Some(seconds) = limit {
+                    clock.advance(Duration::from_secs(seconds) - TICK);
+                    assert!(!mux.shutting_down(), "{option:?}: too early");
+                    clock.advance(TICK);
+                    assert!(mux.shutting_down(), "{option:?}: too late");
+                    continue;
+                }
+                // Ten minutes, more than any other timeout of the session.
+                for _ in 0..30 {
+                    clock.advance(Duration::from_secs(20));
+                    deliver(&mut mux, Token(0), &mut client, &OCTET);
+                    assert!(!mux.shutting_down(), "{option:?}: nothing hurries");
+                }
+            }
+        }
+    }
+
     /// The final GOAWAY of a drain is sent between two frames of the client. A
     /// frame that is dropped, here the DATA of a request that was already over,
     /// is waited for like any other. The session used to close in the middle of
