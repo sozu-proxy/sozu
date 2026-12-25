@@ -107,6 +107,11 @@ tests = []
 gap = "The initial state answered 504 once the backend timeout had passed. `a_response_that_fills_the_buffer_behind_an_interim_head_is_delivered` came with the fix, and the simulation `http_session_sim` after it."
 
 [[behaviour]]
+name = "A response head that only fits in a buffer without its version reaches the client behind an interim one of the same HTTP/1.1 backend"
+tests = []
+gap = "The initial state answered an HTTP/2 client 502 or 504. `a_head_that_fits_without_its_version_is_delivered_behind_an_interim_head` came with the fix."
+
+[[behaviour]]
 name = "A request with Expect: 100-continue gets the final response of a backend that sends no 100 Continue first"
 tests = ["sozu_e2e::tests::tests::test_http_behaviors"]
 

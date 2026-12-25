@@ -693,7 +693,8 @@ impl ConnectionH1 {
             self.readiness.event.remove(Ready::READABLE);
             self.parked_on_buffer_pressure = true;
             // Pair the park flag with the cleared READABLE event: only
-            // `try_resume_reading` may re-arm it once the peer drains space.
+            // `try_resume_reading` may re-arm it once the peer drains space, or
+            // `handle_read` once the parser has made some.
             debug_assert!(
                 self.parked_on_buffer_pressure && !self.readiness.event.is_readable(),
                 "parking on buffer pressure must clear the READABLE event"
@@ -909,6 +910,13 @@ impl ConnectionH1 {
         // The answer that a request already has ends its connection.
         if !answered {
             refuse_head_over_buffer(kawa);
+        }
+        // A pass that found no room to read ([`H1ReadTarget::Parse`]) can end with
+        // some: the parser keeps nothing of the `HTTP/1.1 ` in front of a head. The
+        // rest of that head is still in the socket, and no write comes to resume
+        // the read.
+        if self.parked_on_buffer_pressure && kawa.storage.available_space() > 0 {
+            self.readiness.signal_pending_read();
         }
         if kawa.is_error() {
             let over_buffer = is_head_over_buffer(kawa);

@@ -63,7 +63,7 @@ use crate::{
     ObjectKind,
     certificate::split_certificate_chain,
     listener_key::{InterfaceError, ListenerKey, validate_listener_interface},
-    logging::AccessLogFormat,
+    logging::{AccessLogFormat, LogSpecParseError, read_logging_spec},
     proto::command::{
         ActivateListener, AddBackend, AddCertificate, CertificateAndKey, ClientAuthMode, Cluster,
         CustomHttpAnswers, ForwardedHeaders, Header, HeaderMatchKind, HeaderPosition,
@@ -117,6 +117,28 @@ fn collect_warnings<T>(load: impl FnOnce() -> T) -> (T, Vec<String>) {
         "the warnings of a load stay kept until it ends"
     );
     (loaded, kept.unwrap_or_default())
+}
+
+/// Warn, in one line, of the `keys` of `place` that are set and do nothing
+/// there. `reason` ends the line.
+fn warn_of_idle_keys(place: fmt::Arguments, keys: &[(&str, bool)], reason: &str) {
+    let idle: Vec<&str> = keys
+        .iter()
+        .filter(|(_, is_set)| *is_set)
+        .map(|(key, _)| *key)
+        .collect();
+    let verb = match idle.len() {
+        0 => return,
+        1 => "has",
+        _ => "have",
+    };
+    warn!(
+        "{}: {} {} no effect, {}",
+        place,
+        idle.join(", "),
+        verb,
+        reason
+    );
 }
 
 /// Authoritative list of default cipher suites for all rustls-based TLS providers.
@@ -2958,6 +2980,28 @@ impl FileClusterFrontendConfig {
                 self.address
             );
         }
+        warn_of_idle_keys(
+            format_args!("TCP frontend {}", self.address),
+            &[
+                ("key", self.key.is_some()),
+                ("path_type", self.path_type.is_some()),
+                ("method", self.method.is_some()),
+                ("position", self.position != default_frontend_position()),
+                ("redirect", self.redirect.is_some()),
+                ("redirect_scheme", self.redirect_scheme.is_some()),
+                ("redirect_template", self.redirect_template.is_some()),
+                ("rewrite_host", self.rewrite_host.is_some()),
+                ("rewrite_path", self.rewrite_path.is_some()),
+                ("rewrite_port", self.rewrite_port.is_some()),
+                ("required_auth", self.required_auth == Some(true)),
+                (
+                    "headers",
+                    self.headers.as_ref().is_some_and(|edits| !edits.is_empty()),
+                ),
+                ("hsts", self.hsts.is_some()),
+            ],
+            "a TCP cluster relays bytes and reads no request in them",
+        );
 
         // `hostname` maps to the TCP frontend's `sni` (sozu-proxy/sozu#1279):
         // an SNI-scoped frontend reads the same TOML key HTTP frontends use
@@ -4633,6 +4677,29 @@ impl FileClusterConfig {
                         reason: LAYER7_ON_TCP_CLUSTER,
                     });
                 }
+                warn_of_idle_keys(
+                    format_args!("cluster {cluster_id}"),
+                    &[
+                        ("sticky_session", self.sticky_session == Some(true)),
+                        ("https_redirect", self.https_redirect == Some(true)),
+                        ("https_redirect_port", self.https_redirect_port.is_some()),
+                        ("http2", self.http2 == Some(true)),
+                        ("answer_503", self.answer_503.is_some()),
+                        (
+                            "answers",
+                            self.answers.as_ref().is_some_and(|pages| !pages.is_empty()),
+                        ),
+                        (
+                            "authorized_hashes",
+                            self.authorized_hashes
+                                .as_ref()
+                                .is_some_and(|hashes| !hashes.is_empty()),
+                        ),
+                        ("www_authenticate", self.www_authenticate.is_some()),
+                        ("retry_after", self.retry_after.is_some()),
+                    ],
+                    "a TCP cluster relays bytes and reads no request in them",
+                );
                 let mut has_expect_proxy = None;
                 let mut frontends = Vec::new();
                 for f in self.frontends {
@@ -4730,6 +4797,17 @@ impl FileClusterConfig {
                 }))
             }
             FileClusterProtocolConfig::Http => {
+                warn_of_idle_keys(
+                    format_args!("cluster {cluster_id}"),
+                    &[("send_proxy", self.send_proxy == Some(true))],
+                    "the backends of an HTTP cluster get the address of the client in the \
+                     forwarding headers",
+                );
+                warn_of_idle_keys(
+                    format_args!("cluster {cluster_id}"),
+                    &[("udp", self.udp.is_some())],
+                    "an HTTP cluster relays no datagram",
+                );
                 let mut frontends = Vec::new();
                 for frontend in self.frontends {
                     let http_frontend = frontend.to_http_front(cluster_id)?;
@@ -4951,7 +5029,6 @@ impl HttpFrontendConfig {
                 .into(),
             );
         } else {
-            //create the front both for HTTP and HTTPS if possible
             v.push(
                 RequestType::add_http_frontend(RequestHttpFrontend {
                     cluster_id: Some(cluster_id.to_string()),
@@ -5624,6 +5701,20 @@ impl FileConfig {
                 )));
             }
         };
+        // Every table of the file refuses a key that it does not know. The top
+        // level ignores it, so that a file written for another version loads.
+        for key in unknown_top_level_keys(&data) {
+            let elsewhere = if keys_of::<ListenerBuilder>().contains(&key.as_str()) {
+                ". A listener has a key of that name: write it in its [[listeners]] entry"
+            } else {
+                ""
+            };
+            warn!(
+                "{}: the top-level key {:?} is unknown, it has no effect and neither has what is \
+                 written under it{}",
+                path, key, elsewhere
+            );
+        }
         // Only the text tells a root `hsts` opened by a table header, the
         // one that takes the listener keys written after it, from one
         // written in place.
@@ -5898,6 +5989,14 @@ impl ConfigBuilder {
             match cluster_config {
                 ClusterConfig::Http(ref mut http) => {
                     for frontend in http.frontends.iter_mut() {
+                        let has_certificate = frontend.certificate.is_some();
+                        let without_certificate = [
+                            ("key", !has_certificate && frontend.key.is_some()),
+                            (
+                                "certificate_chain",
+                                !has_certificate && frontend.certificate_chain.is_some(),
+                            ),
+                        ];
                         match self.known_addresses.get(&frontend.address) {
                             Some(ListenerProtocol::Tcp) => {
                                 return Err(ConfigError::WrongFrontendProtocol(
@@ -5963,16 +6062,40 @@ impl ConfigBuilder {
                                     .insert(frontend.address, file_listener_protocol);
                             }
                         }
+
+                        // From here on, a certificate means an HTTPS listener.
+                        let place = format!(
+                            "frontend {id}/{} on {}",
+                            frontend.hostname, frontend.address
+                        );
+                        warn_of_idle_keys(
+                            format_args!("{place}"),
+                            &without_certificate,
+                            if frontend.certificate.is_some() {
+                                "it takes the certificate and the key of its listener, as it \
+                                 has no certificate of its own"
+                            } else {
+                                "it is served over plain HTTP, as it has no certificate"
+                            },
+                        );
+                        // `HttpFrontendConfig::generate_requests` then asks for
+                        // an HTTP frontend, which no HTTPS listener takes.
+                        if frontend.certificate.is_some() && frontend.key.is_none() {
+                            warn!(
+                                "{}: its certificate has no key, so no worker serves it: set \
+                                 key beside certificate, on the frontend or on its listener, to \
+                                 a file that can be read",
+                                place
+                            );
+                        }
                     }
                 }
                 ClusterConfig::Tcp(ref mut tcp) => {
                     //FIXME: verify that different TCP clusters do not request the same address
                     for frontend in tcp.frontends.iter_mut() {
                         match self.known_addresses.get(&frontend.address) {
-                            Some(ListenerProtocol::Http) | Some(ListenerProtocol::Https) => {
-                                return Err(ConfigError::WrongFrontendProtocol(
-                                    ListenerProtocol::Http,
-                                ));
+                            Some(protocol @ (ListenerProtocol::Http | ListenerProtocol::Https)) => {
+                                return Err(ConfigError::WrongFrontendProtocol(*protocol));
                             }
                             Some(ListenerProtocol::Udp) => {
                                 // A `protocol = "tcp"` cluster whose frontend
@@ -5981,6 +6104,15 @@ impl ConfigBuilder {
                                 // `[clusters.<id>.udp]`). Mark the frontend so
                                 // `generate_requests` emits `AddUdpFrontend`.
                                 frontend.udp = true;
+                                warn_of_idle_keys(
+                                    format_args!("UDP frontend {}", frontend.address),
+                                    &[
+                                        ("hostname", frontend.sni.is_some()),
+                                        ("alpn", !frontend.alpn.is_empty()),
+                                    ],
+                                    "a datagram names no host: its cluster gets all those of \
+                                     the listener",
+                                );
                                 // Datagrams are relayed over UDP sockets: a
                                 // UNIX stream backend cannot carry them.
                                 if let Some(backend) =
@@ -6005,6 +6137,27 @@ impl ConfigBuilder {
                             }
                         }
                     }
+
+                    // A cluster without a frontend in the file may get some of
+                    // either kind later.
+                    let any_front = !tcp.frontends.is_empty();
+                    let all_tcp = any_front && tcp.frontends.iter().all(|front| !front.udp);
+                    let all_udp = any_front && tcp.frontends.iter().all(|front| front.udp);
+                    let sends_proxy = matches!(
+                        tcp.proxy_protocol,
+                        Some(ProxyProtocolConfig::SendHeader | ProxyProtocolConfig::RelayHeader)
+                    );
+                    warn_of_idle_keys(
+                        format_args!("cluster {id}"),
+                        &[("udp", all_tcp && tcp.udp.is_some())],
+                        "none of its frontends is on a UDP listener",
+                    );
+                    warn_of_idle_keys(
+                        format_args!("cluster {id}"),
+                        &[("send_proxy", all_udp && sends_proxy)],
+                        "its frontends are on UDP listeners: set send_proxy_protocol in its udp \
+                         table",
+                    );
                 }
             }
 
@@ -6283,6 +6436,22 @@ impl ConfigBuilder {
                     cap, third
                 );
             }
+        }
+
+        for error in read_logging_spec(&self.built.log_level).1 {
+            let effect = match &error {
+                LogSpecParseError::InvalidLogLevel(filter) if !filter.contains('=') => {
+                    "every line is logged, as with \"trace\""
+                }
+                LogSpecParseError::TooManySlashes(_) => "what follows the first '/' is ignored",
+                LogSpecParseError::InvalidLogLevel(_) | LogSpecParseError::TooManyEquals(_) => {
+                    "this filter is ignored"
+                }
+            };
+            warn!(
+                "log_level = {:?}: {}, {}. A level is off, error, warn, info, debug or trace",
+                self.built.log_level, error, effect
+            );
         }
 
         // The eviction batch is 1% of what a worker can hold, by design:
@@ -7316,6 +7485,56 @@ where
         keys,
         opened_by_header: false,
     }))
+}
+
+/// The keys of the top level of `text`, in alphabetical order, that
+/// [`FileConfig`] does not read.
+fn unknown_top_level_keys(text: &str) -> Vec<String> {
+    let known = keys_of::<FileConfig>();
+    toml::from_str::<BTreeMap<String, serde::de::IgnoredAny>>(text)
+        .unwrap_or_default()
+        .into_keys()
+        .filter(|key| !known.contains(&key.as_str()))
+        .collect()
+}
+
+/// The keys that the struct `T` is read from, which its `Deserialize` gives to
+/// the deserializer that it asks for a struct.
+fn keys_of<T: serde::de::DeserializeOwned>() -> &'static [&'static str] {
+    struct Keys(&'static [&'static str]);
+
+    impl<'de> serde::Deserializer<'de> for &mut Keys {
+        type Error = serde::de::value::Error;
+
+        fn deserialize_struct<V: serde::de::Visitor<'de>>(
+            self,
+            _name: &'static str,
+            keys: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.0 = keys;
+            self.deserialize_any(visitor)
+        }
+
+        /// There is no value to give.
+        fn deserialize_any<V: serde::de::Visitor<'de>>(
+            self,
+            _visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            Err(serde::de::Error::custom("only the keys are asked for"))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map enum identifier ignored_any
+        }
+    }
+
+    let mut keys = Keys(&[]);
+    let read = T::deserialize(&mut keys);
+    debug_assert!(read.is_err() && !keys.0.is_empty(), "`T` is a struct");
+    keys.0
 }
 
 /// Whether a table header opened the root `hsts` value of `text`, or a table
@@ -14433,6 +14652,378 @@ address = "127.0.0.1:9443"
         assert_eq!(listener.cipher_list, plain.https_listeners[0].cipher_list);
         assert_eq!(listener.cipher_list, DEFAULT_CIPHER_LIST);
         assert_eq!(listener.versions, plain.https_listeners[0].versions);
+    }
+
+    /// The warnings of the file `toml`, which loads, in alphabetical order: the
+    /// clusters come in that of a `HashMap`.
+    fn warnings_of(toml: &str) -> (Config, Vec<String>) {
+        let (config, mut warnings) = collect_warnings(|| build_toml(toml));
+        warnings.sort();
+        (config.expect("the file loads"), warnings)
+    }
+
+    /// The keys of HTTP on a TCP cluster and on its frontends, those of TCP on
+    /// an HTTP or a UDP one: they load, and nothing reads them there. Each is
+    /// told, in one line per cluster or frontend.
+    ///
+    /// TO SEE THIS RED: in `warn_of_idle_keys`, return at once, or drop the
+    /// filter; or take any key out of a list.
+    #[test]
+    fn a_key_that_nothing_reads_is_told() {
+        let (_, warnings) = warnings_of(
+            r#"
+[[listeners]]
+protocol = "udp"
+address = "127.0.0.1:5353"
+
+[clusters.relay]
+protocol = "tcp"
+sticky_session = true
+https_redirect = true
+https_redirect_port = 8443
+http2 = true
+answer_503 = "/nowhere/503.http"
+answers = { "503" = "HTTP/1.1 503 Service Unavailable\r\n\r\n" }
+authorized_hashes = ["user:00"]
+www_authenticate = "staff"
+retry_after = 5
+backends = []
+[clusters.relay.udp]
+responses = 1
+[[clusters.relay.frontends]]
+address = "127.0.0.1:9443"
+key = "key.pem"
+path_type = "PREFIX"
+method = "GET"
+position = "PRE"
+redirect = "permanent"
+redirect_scheme = "use-https"
+redirect_template = "HTTP/1.1 301 Moved Permanently\r\n\r\n"
+rewrite_host = "www.test"
+rewrite_path = "/www"
+rewrite_port = 8080
+required_auth = true
+headers = [{ position = "request", key = "x-a", value = "1" }]
+hsts = { enabled = true }
+
+[clusters.dns]
+protocol = "tcp"
+send_proxy = true
+backends = []
+[clusters.dns.udp]
+responses = 1
+[[clusters.dns.frontends]]
+address = "127.0.0.1:5353"
+hostname = "dns.test"
+alpn = ["dot"]
+
+[clusters.web]
+protocol = "http"
+send_proxy = true
+backends = []
+[clusters.web.udp]
+responses = 1
+[[clusters.web.frontends]]
+address = "127.0.0.1:8080"
+hostname = "web.test"
+"#,
+        );
+        assert_eq!(
+            warnings,
+            [
+                "TCP frontend 127.0.0.1:9443: key, path_type, method, position, redirect, \
+                 redirect_scheme, redirect_template, rewrite_host, rewrite_path, rewrite_port, \
+                 required_auth, headers, hsts have no effect, a TCP cluster relays bytes and \
+                 reads no request in them",
+                "UDP frontend 127.0.0.1:5353: hostname, alpn have no effect, a datagram names no \
+                 host: its cluster gets all those of the listener",
+                "cluster dns: send_proxy has no effect, its frontends are on UDP listeners: set \
+                 send_proxy_protocol in its udp table",
+                "cluster relay: sticky_session, https_redirect, https_redirect_port, http2, \
+                 answer_503, answers, authorized_hashes, www_authenticate, retry_after have no \
+                 effect, a TCP cluster relays bytes and reads no request in them",
+                "cluster relay: udp has no effect, none of its frontends is on a UDP listener",
+                "cluster web: send_proxy has no effect, the backends of an HTTP cluster get the \
+                 address of the client in the forwarding headers",
+                "cluster web: udp has no effect, an HTTP cluster relays no datagram",
+            ]
+        );
+    }
+
+    /// Nothing is said of a key that says no more than its default, of `udp` and
+    /// `send_proxy` on a cluster that has frontends of both kinds, nor of `udp` on
+    /// one whose frontends are yet to come.
+    ///
+    /// TO SEE THIS RED: in the lists of `FileClusterConfig::to_cluster_config_with`
+    /// and `FileClusterFrontendConfig::to_tcp_front`, take a `false` or an empty
+    /// list for a key that is set; or in `ConfigBuilder::populate_clusters`, warn
+    /// of `udp` when any frontend is on a TCP listener, or when there is none.
+    #[test]
+    fn a_key_that_changes_nothing_is_not_told() {
+        let (_, warnings) = warnings_of(
+            r#"
+[[listeners]]
+protocol = "udp"
+address = "127.0.0.1:5353"
+
+[clusters.both]
+protocol = "tcp"
+send_proxy = true
+sticky_session = false
+https_redirect = false
+http2 = false
+answers = {}
+authorized_hashes = []
+backends = []
+[clusters.both.udp]
+send_proxy_protocol = true
+[[clusters.both.frontends]]
+address = "127.0.0.1:5353"
+[[clusters.both.frontends]]
+address = "127.0.0.1:9443"
+hostname = "both.test"
+alpn = ["dot"]
+position = "TREE"
+required_auth = false
+headers = []
+
+[clusters.later]
+protocol = "tcp"
+send_proxy = true
+frontends = []
+backends = []
+[clusters.later.udp]
+send_proxy_protocol = true
+
+[clusters.web]
+protocol = "http"
+send_proxy = false
+backends = []
+[[clusters.web.frontends]]
+address = "127.0.0.1:8080"
+hostname = "web.test"
+"#,
+        );
+        assert_eq!(warnings, Vec::<String>::new());
+    }
+
+    /// A certificate and its key come together, on the frontend or on its
+    /// listener. One without the other loads. With a certificate alone, no worker
+    /// serves the frontend: its order is that of an HTTP frontend, for an HTTPS
+    /// listener. A key alone, or a chain, is left aside.
+    ///
+    /// TO SEE THIS RED: in `ConfigBuilder::populate_clusters`, drop the warning of
+    /// a certificate without a key, or the one of a key without a certificate.
+    #[test]
+    fn a_certificate_without_its_key_is_told() {
+        const CERTIFICATE: &str = r#"certificate = "../lib/assets/certificate.pem""#;
+        const KEY: &str = r#"key = "../lib/assets/key.pem""#;
+        const CHAIN: &str = r#"certificate_chain = "../lib/assets/certificate_chain.pem""#;
+        let no_key = [
+            "its certificate has no key, so no worker serves it: set key beside \
+                       certificate, on the frontend or on its listener, to a file that can be \
+                       read",
+        ];
+        let of_listener = "it takes the certificate and the key of its listener, as it has no \
+                           certificate of its own";
+        let plain = "it is served over plain HTTP, as it has no certificate";
+        let key_of_listener = format!("key has no effect, {of_listener}");
+        let key_in_plain = format!("key has no effect, {plain}");
+        let both_in_plain = format!("key, certificate_chain have no effect, {plain}");
+
+        // What the listener holds, `None` when the file does not declare it.
+        for (listener, frontend, expected) in [
+            (Some(("https", vec![])), vec![CERTIFICATE], &no_key[..]),
+            (Some(("https", vec![])), vec![CERTIFICATE, CHAIN], &no_key),
+            (None, vec![CERTIFICATE], &no_key),
+            (Some(("https", vec![CERTIFICATE])), vec![], &no_key),
+            (
+                Some(("https", vec![CERTIFICATE, KEY])),
+                vec![CERTIFICATE],
+                &no_key,
+            ),
+            (
+                Some(("https", vec![CERTIFICATE, KEY])),
+                vec![KEY],
+                &[key_of_listener.as_str()],
+            ),
+            (Some(("http", vec![])), vec![KEY], &[key_in_plain.as_str()]),
+            (None, vec![KEY, CHAIN], &[both_in_plain.as_str()]),
+            // Whole, or none where none is needed.
+            (Some(("https", vec![])), vec![CERTIFICATE, KEY], &[]),
+            (Some(("https", vec![])), vec![CERTIFICATE, KEY, CHAIN], &[]),
+            (Some(("https", vec![CERTIFICATE, KEY])), vec![], &[]),
+            (None, vec![CERTIFICATE, KEY], &[]),
+            (Some(("http", vec![])), vec![], &[]),
+            (None, vec![], &[]),
+        ] {
+            let declared = listener.as_ref().map_or(String::new(), |(protocol, keys)| {
+                format!(
+                    "[[listeners]]\nprotocol = \"{protocol}\"\naddress = \"127.0.0.1:8443\"\n{}\n",
+                    keys.join("\n")
+                )
+            });
+            let toml = format!(
+                r#"
+{declared}
+[clusters.app]
+protocol = "http"
+backends = []
+[[clusters.app.frontends]]
+address = "127.0.0.1:8443"
+hostname = "app.test"
+{}
+"#,
+                frontend.join("\n")
+            );
+            let (config, warnings) = warnings_of(&toml);
+            let expected: Vec<String> = expected
+                .iter()
+                .map(|warning| format!("frontend app/app.test on 127.0.0.1:8443: {warning}"))
+                .collect();
+            assert_eq!(warnings, expected, "{toml}");
+
+            // The order fits the listener, unless the warning says otherwise.
+            let orders = config.clusters["app"].generate_requests().expect("orders");
+            let asks_for_https = orders
+                .iter()
+                .any(|order| matches!(order.request_type, Some(RequestType::AddHttpsFrontend(_))));
+            let speaks_https = config.https_listeners.len() == 1;
+            let is_served = asks_for_https == speaks_https;
+            let said_unserved = warnings
+                .iter()
+                .any(|said| said.contains("no worker serves it"));
+            assert_eq!(is_served, !said_unserved, "{toml}");
+        }
+    }
+
+    /// A TCP cluster on the address of an HTTP or HTTPS listener is refused, and
+    /// the error names the protocol of that listener.
+    ///
+    /// TO SEE THIS RED: in `ConfigBuilder::populate_clusters`, answer `Http` for
+    /// both. Measured: `Can not set this frontend on a Http listener`.
+    #[test]
+    fn a_tcp_cluster_on_another_listener_learns_its_protocol() {
+        for (protocol, named) in [("http", "Http"), ("https", "Https")] {
+            let error = build_toml(&format!(
+                r#"
+[[listeners]]
+protocol = "{protocol}"
+address = "127.0.0.1:8443"
+[clusters.relay]
+protocol = "tcp"
+frontends = [{{ address = "127.0.0.1:8443" }}]
+backends = []
+"#
+            ))
+            .expect_err("refused");
+            assert_eq!(
+                error.to_string(),
+                format!("Can not set this frontend on a {named} listener")
+            );
+        }
+    }
+
+    /// The file at the top level takes any key, and says which ones it does not
+    /// know. The table of a listener written without its prefix is one of them:
+    /// it takes the keys written after it away from the listener,
+    /// `client_auth` included.
+    ///
+    /// TO SEE THIS RED: in `FileConfig::load_from_path`, drop the loop on
+    /// `unknown_top_level_keys`, or its hint.
+    #[test]
+    fn an_unknown_top_level_key_is_told() {
+        let told = |toml: &str| {
+            let ((config, path), warnings) = collect_warnings(|| build_file(toml));
+            config.expect("the file loads");
+            let prefix = format!("{path}: the top-level key ");
+            let warnings = warnings.iter().map(|warning| {
+                let told = warning.strip_prefix(&prefix);
+                told.unwrap_or_else(|| panic!("{warning}")).to_owned()
+            });
+            warnings.collect::<Vec<_>>()
+        };
+        let no_effect = "is unknown, it has no effect and neither has what is written under it";
+        assert_eq!(
+            told(
+                "worker_cout = 4\nworker_count = 2\nmetrics.address = \"127.0.0.1:8125\"\n\
+                 \"a\\nb\" = 1\n[metriks]\naddress = \"127.0.0.1:8125\"\n[[listener]]\n"
+            ),
+            ["a\\nb", "listener", "metriks", "worker_cout"]
+                .map(|key| format!("\"{key}\" {no_effect}"))
+        );
+        assert_eq!(
+            told(
+                r#"
+[[listeners]]
+protocol = "https"
+address = "127.0.0.1:8443"
+[answers]
+"404" = "HTTP/1.1 404 Not Found\r\n\r\n"
+client_auth = "require"
+"#
+            ),
+            [format!(
+                "\"answers\" {no_effect}. A listener has a key of that name: write it in its \
+                 [[listeners]] entry"
+            )]
+        );
+    }
+
+    /// TO SEE THIS RED: in `ConfigBuilder::into_config`, drop the loop on the errors of
+    /// `read_logging_spec`.
+    #[test]
+    fn a_log_level_that_cannot_be_read_is_told() {
+        let told = |log_level: &str| {
+            let ((config, _), warnings) =
+                collect_warnings(|| build_file(&format!("log_level = {log_level:?}\n")));
+            config.expect("the file loads");
+            warnings
+        };
+        let levels = "A level is off, error, warn, info, debug or trace";
+        assert_eq!(
+            told("warning"),
+            [format!(
+                "log_level = \"warning\": Invalid log level: warning, every line is logged, \
+                 as with \"trace\". {levels}"
+            )]
+        );
+        assert_eq!(
+            told("error,sozu_lib=verbose"),
+            [format!(
+                "log_level = \"error,sozu_lib=verbose\": Invalid log level: sozu_lib=verbose, \
+                 this filter is ignored. {levels}"
+            )]
+        );
+        for readable in [
+            "off",
+            "Info",
+            "error, sozu_lib=debug",
+            "sozu_lib=trace,warn",
+        ] {
+            assert_eq!(told(readable), Vec::<String>::new(), "{readable}");
+        }
+    }
+
+    /// The two sample files load without a warning: each of their keys is known,
+    /// and does something where it is.
+    ///
+    /// TO SEE THIS RED: write `worker_cout = 2` at the top of
+    /// `crates/bin/config.toml`.
+    #[test]
+    fn the_sample_files_give_no_warning() {
+        for path in ["../bin/config.toml", "../../os-build/config.toml"] {
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/").to_owned() + path;
+            let (file, warnings) = collect_warnings(|| FileConfig::load_from_path(&path));
+            let file = file.unwrap_or_else(|error| panic!("{path}: {error}"));
+            assert_eq!(warnings, Vec::<String>::new(), "{path}");
+            let (config, warnings) = collect_warnings(|| {
+                let mut builder = ConfigBuilder::new(file, &path).without_backend_resolution();
+                builder.into_config()
+            });
+            config.unwrap_or_else(|error| panic!("{path}: {error}"));
+            assert_eq!(warnings, Vec::<String>::new(), "{path}");
+        }
     }
 
     /// An empty `tls_versions` means the default versions, like an absent one:

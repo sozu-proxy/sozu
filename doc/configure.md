@@ -22,6 +22,9 @@ check` writes the same warnings on its standard error, one per line after
 `warning: `, and still finds the file valid. The other `sozu` commands read the
 file to find the command socket and do not repeat them.
 
+An unknown key in a table refuses the file. At the top level, before the first
+table header or as a header of its own, it gives such a warning instead.
+
 ### Reloading the file
 
 `sozu reload`, which `systemctl reload sozu` runs, makes the main process read
@@ -64,7 +67,7 @@ by the main process and workers (like the log level):
 | ----------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
 | `saved_state`                 | path from which sozu tries to load its state at startup. A relative path starts from the directory of the configuration file. Sōzu creates the file, empty and readable by its owner only, if it is missing when it starts or when `sozu reload` reads the configuration file; the other `sozu` commands do not                                                                                                                                                                                                                                                                                                                                                                                                                            |                                           |
 | `automatic_state_save`        | if `true`, writes the state to the file of `saved_state` each time a client changes it, so that the next start has the change: see [Saving the state after each change](#saving-the-state-after-each-change). Refused at config-load without `saved_state`. Defaults to `false`                                                                                                                                                                                                                                                                                                                                                                                                                                                            | `true`, `false`                           |
-| `log_level`                   | possible values are                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | `debug`, `trace`, `error`, `warn`, `info` |
+| `log_level`                   | what is written to `log_target`: a level, `off` for nothing, or filters on the modules, such as `error,sozu_lib::protocol::mux=debug`. The longest module name that matches a line decides, in whatever order they are written. A level that Sōzu does not know logs every line, and a filter that it cannot read is ignored: Sōzu warns of both at startup and in `sozu config check`. The environment variable `RUST_LOG`, when it is set, takes the place of `log_level`                                                                                                                                                                                                                                                                | `debug`, `trace`, `error`, `warn`, `info` |
 | `log_target`                  | possible values are                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | `stdout`, `udp://<ip>:<port>`, `tcp://<host>:<port>`, `unix://<path>`, `file://<path>` |
 | `log_colored`                 | emit ANSI colour codes on the main log stream. Only honoured when `log_target` is `stdout` (tcp / udp / unix / file sinks ignore this flag). Defaults to `false`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | `true`, `false`                           |
 | `access_logs_target`          | possible values are (if activated, sends access logs to a separate target)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | `stdout`, `udp://<ip>:<port>`, `tcp://<host>:<port>`, `unix://<path>`, `file://<path>` |
@@ -908,7 +911,7 @@ The configuration is rejected rather than silently degraded in every case below.
 | `client_auth = "none"` with stale CA/CRL paths still present         | **Allowed, with a warning** — the paths are not read at all in `none` mode, so a leftover path never blocks configuration loading.          |
 | A configured CRL already past its `nextUpdate`                       | **Error** `ListenerError::ClientAuth` when the main process accepts a listener or a policy patch an operator states (configuration load, reload, a client request): it would reject every client it covers. A CRL that lapses while the listener runs is **rejected at handshake**, since Sōzu enables `enforce_revocation_expiration()` (rustls defaults to ignoring expiration, which would keep trusting a stale CRL); workers, and the replay of a saved state, still build such a listener, so the reload that brings a current CRL can patch it. |
 
-One case is not refused: unknown top-level keys and tables are still ignored, so a table other than `hsts` written bare after a `[[listeners]]` entry, `[answers]` for example (the listener's own is `[listeners.answers]`), still takes every key written after it, `client_auth` included, away from the listener, and `sozu config check` accepts the file. Write the mTLS keys before the listener's first table header, and once Sōzu runs on the file, check with `sozu listener list` that the listener shows the client authentication you configured.
+One case is not refused: unknown top-level keys and tables are ignored, with a warning. A table other than `hsts` written bare after a `[[listeners]]` entry, `[answers]` for example (the listener's own is `[listeners.answers]`), takes every key written after it, `client_auth` included, away from the listener. The file loads, `sozu config check` finds it valid, and the only sign is `warning: …: the top-level key "answers" is unknown`. Write the mTLS keys before the listener's first table header, and once Sōzu runs on the file, check with `sozu listener list` that the listener shows the client authentication you configured.
 
 The rejections above happen at two distinct stages, both in the main process. Reading the CA/CRL files and refusing mTLS keys on a non-HTTPS listener happen at config-load. Parsing the PEM bodies and building the verifier happen when the main process validates the listener (or a policy patch) before committing it to its state, so a listener it refuses never reaches a worker; each worker builds the verifier again when it creates the listener, as a second check. In every case the listener is never activated without its verifier: `create_rustls_context` returns an error, so there is no fallback to an unauthenticated listener.
 
@@ -1961,6 +1964,21 @@ backends  = [
 # unix_path, max_connections (per-worker connection cap: unset inherits
 # max_connections_per_backend, 0 is unlimited)
 ```
+
+Some keys belong to one protocol. A TCP cluster relays bytes, so the keys about
+HTTP requests load and have no effect on it: `sticky_session`, `https_redirect`,
+`http2`, `answers`, `authorized_hashes` and the like on the cluster, `method`,
+`redirect`, `required_auth`, `headers` and the like on its frontends. The same
+goes for `hostname` and `alpn` on a UDP frontend, for the `udp` table of a cluster
+without a UDP frontend, and for `send_proxy` on an HTTP or a UDP cluster. Sōzu
+warns of them when it loads the file, in one line per cluster or frontend:
+
+```txt
+warning: TCP frontend 0.0.0.0:9443: required_auth has no effect, a TCP cluster relays bytes and reads no request in them
+```
+
+A few of these keys are refused instead, such as `path` or `certificate` on a TCP
+frontend.
 
 A backend `address` is either a socket address (`"127.0.0.1:1026"`,
 `"[::1]:1026"`) or a `host:port` such as `"ingress.internal:1026"`
@@ -3637,9 +3655,11 @@ key = "/etc/sozu/certificates/subdomain.domain.tld/key.pem"
 
 A frontend of the file on an HTTPS listener needs a certificate: its own
 `certificate` and `key`, or those of the listener. Sōzu refuses a file that
-gives neither, and names the frontend. An HTTPS listener without any frontend
-does start: it answers 404 to every request until frontends are added through
-the command socket.
+gives neither, and names the frontend. With a `certificate` and no `key`, the
+file loads and the workers do not serve the frontend: Sōzu warns of it. A `key`
+or a `certificate_chain` without a `certificate` has no effect, and Sōzu warns
+of that too. An HTTPS listener without any frontend does start: it answers 404
+to every request until frontends are added through the command socket.
 
 The listener-end-to-end design is intentional: TLS settings (cipher list, ALPN,
 SNI binding, X-Real-IP elision) live on the listener; per-cluster TLS-to-backend
@@ -5124,8 +5144,8 @@ forwarding HTTP headers (`X-Forwarded-For`, `X-Real-IP` and RFC 7239
 listeners all support it: Sōzu then reads a PROXY protocol header at the start
 of each connection the listener accepts.
 
-Setting `send_proxy = true` on an HTTP/HTTPS cluster is silently ignored at
-runtime. This contradicts a literal reading of
+Setting `send_proxy = true` on an HTTP/HTTPS cluster has no effect, and Sōzu
+warns of it when it loads the file. This contradicts a literal reading of
 [#1221](https://github.com/sozu-proxy/sozu/issues/1221); the documentation
 tracks reality but operators upgrading from older configs should remove the
 no-op flag from HTTP cluster definitions.

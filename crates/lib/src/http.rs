@@ -3337,7 +3337,7 @@ mod tests {
             pool,
             backends,
             ..
-        } = crate::testing::prebuild_server(4, 16_384, false)
+        } = crate::testing::prebuild_server(16, 16_384, false)
             .expect("test server parts must build");
         let address = SocketAddress::new_v4(192, 0, 2, 1, 80);
         let backend_address = SocketAddr::from(([192, 0, 2, 2], 80));
@@ -3535,6 +3535,237 @@ mod tests {
                 assert!(over, "{case}: the end of the response is the close");
             }
         }
+    }
+
+    /// The state of a session whose client has sent a request.
+    type MemoryMux = mux::Mux<MemoryTransport, HttpListener, MemoryTransport>;
+
+    impl SessionInMemory {
+        /// A session whose cluster speaks HTTP/2 when `http2` is set, and whose client
+        /// sent `bytes`. They ask for something: a backend is dialed.
+        fn of_a_client(http2: bool, bytes: &[u8]) -> Self {
+            let mut memory = session_in_memory();
+            memory.configure(http2);
+            let arrived = [&memory.header, bytes].concat();
+            memory.session.borrow_mut().state.front_socket().arrived = arrived;
+            memory.header.clear();
+            memory.run(memory.token, Ready::READABLE | Ready::WRITABLE);
+            memory
+        }
+
+        /// Give its cluster to the proxy, or replace it.
+        fn configure(&self, http2: bool) {
+            let proxy = self.session.borrow().proxy.clone();
+            let cluster = Cluster {
+                cluster_id: "memory".to_owned(),
+                http2: Some(http2),
+                ..Default::default()
+            };
+            let configured = proxy.borrow_mut().add_cluster(cluster);
+            configured.expect("the test cluster must register");
+        }
+
+        fn mux<T>(&self, look: impl FnOnce(&mut MemoryMux) -> T) -> T {
+            match &mut self.session.borrow_mut().state {
+                HttpStateMachine::Mux(mux) => look(mux),
+                _ => panic!("a session whose request is on its way has a mux"),
+            }
+        }
+
+        /// Let the session run with `events` on the connection `token`, and answer whether
+        /// it goes on.
+        fn run(&self, token: Token, events: Ready) -> bool {
+            let shared = self.session.clone();
+            let mut session = self.session.borrow_mut();
+            session.update_readiness(token, events);
+            !session.ready(shared)
+        }
+
+        /// The client says `bytes`. What the session tells it from there on is
+        /// [`Self::told`].
+        fn client_says(&self, bytes: &[u8]) -> bool {
+            self.session.borrow_mut().state.front_socket().arrived = bytes.to_vec();
+            self.run(self.token, Ready::READABLE | Ready::WRITABLE)
+        }
+
+        /// What the client was told since the last time that it was looked at.
+        fn told(&self) -> Vec<u8> {
+            std::mem::take(&mut self.session.borrow_mut().state.front_socket().sent)
+        }
+
+        /// The connections to the backends, in the order in which they were dialed.
+        fn dialed(&self) -> Vec<Token> {
+            self.mux(|mux| mux.router.backends.keys().copied().collect())
+        }
+
+        fn backend<T>(&self, token: Token, look: impl FnOnce(&mut MemoryTransport) -> T) -> T {
+            self.mux(|mux| {
+                let connection = mux.router.backends.get_mut(&token);
+                look(
+                    connection
+                        .expect("the session keeps it")
+                        .socket_handler_mut(),
+                )
+            })
+        }
+
+        /// The backend at the end of `token` says `bytes`, and reads what comes. What it
+        /// reads is [`Self::asked`].
+        fn backend_says(&self, token: Token, bytes: &[u8]) -> bool {
+            self.backend(token, |backend| backend.arrived.extend_from_slice(bytes));
+            self.run(token, Ready::READABLE | Ready::WRITABLE)
+        }
+
+        /// What the backend at the end of `token` was sent since the last time that it was
+        /// looked at.
+        fn asked(&self, token: Token) -> Vec<u8> {
+            self.run(token, Ready::WRITABLE);
+            self.backend(token, |backend| std::mem::take(&mut backend.sent))
+        }
+
+        /// The connections and the requests that the accounts of the backend hold.
+        fn accounts(&self) -> (usize, usize) {
+            let proxy = self.session.borrow().proxy.clone();
+            let backends = proxy.borrow().backends.clone();
+            let backend = backends.borrow().backends["memory"].backends[0].clone();
+            let backend = backend.borrow();
+            (backend.active_connections, backend.active_requests)
+        }
+    }
+
+    /// An HTTP/2 frame: its type, its flags, its stream and what it holds.
+    type Frame<'a> = (u8, u8, u32, &'a [u8]);
+
+    /// What an HTTP/2 client says first, and what a backend answers it: SETTINGS that
+    /// change nothing, the backend's with an acknowledgement.
+    const CLIENT_OPENS: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
+    const BACKEND_OPENS: &[u8] = b"\0\0\0\x04\0\0\0\0\0\0\0\0\x04\x01\0\0\0\0";
+    /// GET, http, / and the authority: a field block that needs no dynamic table.
+    const GET: &[u8] = b"\x82\x86\x84\x01\x0bmemory.test";
+    /// `:status: 200`, in the static table.
+    const OK: &[u8] = b"\x88";
+
+    fn wire((kind, flags, stream, payload): Frame) -> Vec<u8> {
+        let size = (payload.len() as u32).to_be_bytes();
+        [&size[1..], &[kind, flags], &stream.to_be_bytes(), payload].concat()
+    }
+
+    /// A HEADERS frame that holds a whole message.
+    fn whole(stream: u32, fields: &[u8]) -> Vec<u8> {
+        wire((1, 5, stream, fields))
+    }
+
+    /// The frames of `bytes`, behind the preface of a client if it is there.
+    fn frames(mut bytes: &[u8]) -> Vec<Frame<'_>> {
+        let mut frames = Vec::new();
+        bytes = bytes.strip_prefix(&CLIENT_OPENS[..24]).unwrap_or(bytes);
+        while let Some((head, rest)) = bytes.split_first_chunk::<9>() {
+            let [a, b, c, kind, flags, stream @ ..] = *head;
+            let (payload, rest) = rest.split_at(u32::from_be_bytes([0, a, b, c]) as usize);
+            frames.push((kind, flags, u32::from_be_bytes(stream), payload));
+            bytes = rest;
+        }
+        assert_eq!(bytes, b"", "every frame is whole");
+        frames
+    }
+
+    /// The streams of the HEADERS frames of `bytes`, and the first field of each: the
+    /// method of a request, the status of a response.
+    fn heads(bytes: &[u8]) -> Vec<(u32, u8)> {
+        let frames = frames(bytes).into_iter().filter(|frame| frame.0 == 1);
+        frames
+            .map(|(_, _, stream, block)| (stream, block[0]))
+            .collect()
+    }
+
+    /// A connection to a backend that drains takes no other request. Nothing is left to do
+    /// on it behind the last one that it has, whatever ends that one, and it closes: a
+    /// backend that said goodbye may wait for it.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::remove_dead_stream`
+    /// (`crates/lib/src/protocol/mux/h2.rs`), do not arm the write pass that closes it.
+    #[test]
+    fn a_drained_connection_to_a_backend_closes_behind_its_last_request() {
+        // GOAWAY(NO_ERROR): the only request is the last one that the backend looks at.
+        let goodbye = wire((7, 0, 0, &[0, 0, 0, 1, 0, 0, 0, 0]));
+        // RST_STREAM(INTERNAL_ERROR).
+        let reset = wire((3, 0, 1, &[0, 0, 0, 2]));
+
+        let answer = whole(1, OK);
+        for (http2, end) in [(true, &answer), (false, &answer), (true, &reset)] {
+            let asks = match http2 {
+                true => [CLIENT_OPENS, &whole(1, GET)].concat(),
+                false => b"GET / HTTP/1.1\r\nHost: memory.test\r\n\r\n".to_vec(),
+            };
+            let memory = SessionInMemory::of_a_client(true, &asks);
+            let [left] = memory.dialed()[..] else {
+                panic!("premise: the request dials one backend")
+            };
+            assert!(memory.backend_says(left, BACKEND_OPENS));
+            assert_eq!(heads(&memory.asked(left)), [(1, GET[0])]);
+            memory.told();
+
+            assert!(memory.backend_says(left, &goodbye));
+            assert_eq!(memory.dialed(), [left], "it still owes an answer");
+            assert_eq!(memory.accounts(), (1, 1));
+            assert!(memory.backend_says(left, end), "the session goes on");
+            assert_ne!(memory.told(), b"", "premise: the client has its answer");
+            assert_eq!(memory.dialed(), [], "HTTP/2 client: {http2}, {end:?}");
+            assert_eq!(memory.accounts(), (0, 0));
+        }
+    }
+
+    /// An HTTP/2 connection numbers its requests, and never uses a number again (RFC 9113
+    /// §5.1.1). One that has none left says goodbye to its backend, keeps the requests
+    /// that it has until they are answered, then closes. The next request goes to a new
+    /// connection.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::start_stream`
+    /// (`crates/lib/src/protocol/mux/h2.rs`), only answer `false` when no number is left:
+    /// every request that follows gets a 503. Or set the status `Disconnecting` as well: two
+    /// requests stay in the accounts of the backend.
+    #[test]
+    fn a_connection_without_a_number_left_drains_and_gets_no_request() {
+        const LAST: u32 = (1 << 31) - 1;
+
+        let first = [CLIENT_OPENS, &whole(1, GET)].concat();
+        let memory = SessionInMemory::of_a_client(true, &first);
+        let [spent] = memory.dialed()[..] else {
+            panic!("premise: the first request dials one backend")
+        };
+        assert!(memory.backend_says(spent, BACKEND_OPENS));
+        assert_eq!(heads(&memory.asked(spent)), [(1, GET[0])]);
+        memory.mux(|mux| match mux.router.backends.get_mut(&spent) {
+            Some(mux::Connection::H2(h2)) => h2.core.__test_set_last_stream_id(LAST - 1),
+            _ => panic!("premise: the cluster speaks HTTP/2"),
+        });
+        assert!(memory.client_says(&whole(3, GET)));
+        assert_eq!(heads(&memory.asked(spent)), [(LAST, GET[0])]);
+        memory.told();
+
+        // The first request that finds no number is answered 503.
+        assert!(memory.client_says(&whole(5, GET)));
+        assert_eq!(heads(&memory.told()).len(), 1);
+        let said = memory.asked(spent);
+        let kinds: Vec<u8> = frames(&said).iter().map(|frame| frame.0).collect();
+        assert_eq!(kinds, [7], "it says goodbye: GOAWAY");
+
+        assert!(memory.client_says(&whole(7, GET)));
+        let dialed = memory.dialed();
+        assert_eq!(dialed.len(), 2, "the next request goes to another one");
+        let fresh = dialed[1];
+        assert!(memory.backend_says(fresh, BACKEND_OPENS));
+        assert_eq!(heads(&memory.asked(fresh)), [(1, GET[0])]);
+        assert_eq!(heads(&memory.asked(spent)), []);
+
+        let answers = [whole(1, OK), whole(LAST, OK)].concat();
+        assert!(memory.backend_says(spent, &answers));
+        assert_eq!(heads(&memory.told()), [(1, OK[0]), (3, OK[0])]);
+        assert_eq!(memory.dialed(), [fresh], "it closes behind its last answer");
+        assert!(memory.backend_says(fresh, &whole(1, OK)));
+        assert_eq!(heads(&memory.told()), [(7, OK[0])]);
+
+        assert_eq!(memory.accounts(), (1, 0), "no request is left in flight");
     }
 
     /// The time given to the first request runs since its client connected, whatever a

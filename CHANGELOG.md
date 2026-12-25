@@ -2,6 +2,39 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:short-http2-frames -->
+
+### Fixed
+
+- An HTTP/2 DATA or HEADERS frame that is too short for the pad length or the priority that its flags announce ends the connection with `FRAME_SIZE_ERROR`, as RFC 9113 §4.2 wants. Sōzu closed it with `PROTOCOL_ERROR`, in its GOAWAY frame and in `h2.goaway.sent.<code>`.
+- `kawa` built with `simd` for a processor with SSE4.2 no longer reads outside its input when a function of `kawa::h1::parser::primitives` is called on an empty slice that points nowhere, such as `&[]`, which crashed the program. Sōzu never does: `kawa::h1::parse` stops before that.
+
+<!-- changelog-slot:head-that-fits-without-its-version -->
+
+### Fixed
+
+- A response that follows an interim one (`100`, `103`) of an HTTP/1.1 backend reaches its client when its head is longer than a buffer by up to nine octets. Sōzu does not keep the `HTTP/1.1 ` in front of a head, so such a head fits, and it did without an interim response. Behind one, the client got a 502, or a 504 once `back_timeout` had passed.
+
+<!-- changelog-slot:drained-backend-connection -->
+
+### Fixed
+
+- A connection to an HTTP/2 backend that sent `GOAWAY` closes once its last response has come. When the backend waited for Sōzu to close it, the connection stayed open, without any use, for as long as its client.
+- An HTTP/2 connection that has used its 2^30 stream ids does the same, and its last requests leave the count of requests in flight of its backend. They stayed in it for ever, so a load balancing that reads this count gave that backend less than its share.
+
+<!-- changelog-slot:log-filters -->
+
+### Fixed
+
+- The filters of `log_level`, `RUST_LOG` and `sozu logging` obey the longest module name that matches a line, in whatever order they are written, as `doc/debugging_strategies.md` says. `sozu_lib=debug,error` kept only the errors, and `error,sozu_lib=debug` worked. A space around a filter no longer makes it useless.
+- Sōzu warns, at startup and in `sozu config check`, of a `log_level` that it cannot read. One that is not a level, such as `warning`, logs every line, and `sozu config check` said that the file was valid.
+
+<!-- changelog-slot:keys-without-effect -->
+
+### Fixed
+
+- A configuration file that loads says which of its keys do nothing. A frontend with a `certificate` and no `key` loaded without a word, then no worker served it: its hostname answered 404. `required_auth = true` on a TCP frontend protected nothing, and nothing said so. `sozu start`, `sozu reload` and `sozu config check` now warn, in one line per cluster or frontend, of a certificate without its key and of a key without its certificate, of the keys about HTTP requests on a TCP cluster and its frontends, of `hostname` and `alpn` on a UDP frontend, of a `udp` table without a UDP frontend, and of `send_proxy` on an HTTP or a UDP cluster. They also name each top-level key that Sōzu does not know, `worker_cout = 4` for instance, or `[answers]` for `[listeners.answers]`, a table that takes the keys written after it away from the listener, `client_auth` included. A file that loaded still does. The error of a TCP cluster on the address of an HTTPS listener names HTTPS, and no longer HTTP.
+
 <!-- changelog-slot:readable-lists -->
 
 ### Fixed

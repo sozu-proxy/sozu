@@ -123,14 +123,13 @@ macro_rules! compile_lookup {
                     _SIDD_LEAST_SIGNIFICANT, _SIDD_UBYTE_OPS,
                 };
 
-                let start = input.as_ptr() as usize;
-                let mut i = input.as_ptr() as usize;
-                let limit = input.as_ptr() as usize + input.len() - 16;
+                let mut i = 0;
                 let mut found = false;
 
-                while i < limit {
+                // The input has the 16 bytes that are read from `i` on.
+                while input.len() - i >= 16 {
                     let ranges_128 = unsafe { _mm_loadu_si128(RANGES.as_ptr() as *const _) };
-                    let input_128 = unsafe { _mm_lddqu_si128(i as *const _) };
+                    let input_128 = unsafe { _mm_lddqu_si128(input.as_ptr().add(i) as *const _) };
                     let index = unsafe {
                         _mm_cmpestri(
                             ranges_128,
@@ -148,7 +147,6 @@ macro_rules! compile_lookup {
                     i += 16;
                 }
 
-                let mut i = i - start;
                 if !found {
                     while i < input.len() {
                         if unsafe { !TABLE.get_unchecked(*input.get_unchecked(i) as usize) } {
@@ -183,14 +181,13 @@ macro_rules! compile_lookup {
                     _SIDD_LEAST_SIGNIFICANT, _SIDD_UBYTE_OPS,
                 };
 
-                let start = input.as_ptr() as usize;
-                let mut i = input.as_ptr() as usize;
-                let limit = input.as_ptr() as usize + input.len() - 16;
+                let mut i = 0;
                 let mut found = false;
 
-                while i < limit {
+                // The input has the 16 bytes that are read from `i` on.
+                while input.len() - i >= 16 {
                     let ranges_128 = unsafe { _mm_loadu_si128(RANGES.as_ptr() as *const _) };
-                    let input_128 = unsafe { _mm_lddqu_si128(i as *const _) };
+                    let input_128 = unsafe { _mm_lddqu_si128(input.as_ptr().add(i) as *const _) };
                     let index = unsafe {
                         _mm_cmpestri(
                             ranges_128,
@@ -208,7 +205,6 @@ macro_rules! compile_lookup {
                     i += 16;
                 }
 
-                let mut i = i - start;
                 if !found {
                     while i < input.len() {
                         if unsafe { !TABLE.get_unchecked(*input.get_unchecked(i) as usize) } {

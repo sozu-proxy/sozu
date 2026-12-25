@@ -593,6 +593,48 @@ mod tests {
         );
     }
 
+    /// With SSE4.2 a class of characters is scanned 16 bytes at a time, by its
+    /// ranges, and byte by byte in its table without. Both scans stop at the same
+    /// byte, whichever it is and wherever it stands, or at the end of the input,
+    /// even one that is empty and points nowhere.
+    ///
+    /// TO SEE THIS RED: in `make_char_lookup` (`crates/kawa/src/protocol/utils.rs`),
+    /// leave a range out of `len`, then run this test with
+    /// `RUSTFLAGS="-C target-feature=+sse4.2"` and the `simd` feature.
+    #[test]
+    fn both_scans_of_a_class_stop_at_the_same_byte() {
+        type Scan = fn(&[u8]) -> IResult<&[u8], &[u8]>;
+        macro_rules! scans {
+            ($($class:ident)*) => {
+                [$(
+                    (stringify!($class), $class::take_while_fast as Scan, $class::take_while as Scan),
+                    (stringify!($class), $class::take_while_complete_fast, $class::take_while_complete),
+                )*]
+            };
+        }
+        let scans = scans![tchar name_char vchar ck_char cv_char achar];
+        // Two steps of 16 bytes, and what is left of a third one.
+        for len in 0..=36 {
+            let mut input = vec![b'a'; len];
+            for (name, fast, table) in scans {
+                assert_eq!(fast(&input), table(&input), "{name}: {len} times `a`");
+            }
+            for at in 0..len {
+                for byte in 0..=u8::MAX {
+                    input[at] = byte;
+                    for (name, fast, table) in scans {
+                        assert_eq!(
+                            fast(&input),
+                            table(&input),
+                            "{name}: byte {byte:#04x} at {at} of {len}"
+                        );
+                    }
+                }
+                input[at] = b'a';
+            }
+        }
+    }
+
     #[test]
     fn test_asterisk_form() {
         // server-wide:

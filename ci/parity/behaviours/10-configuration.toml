@@ -169,3 +169,18 @@ tests = ["sozu_command_lib::config::tests::http_frontend_debug_redacts_pem_mater
 [[behaviour]]
 name = "`sozu config check` and client commands follow the log targets of the file without creating them"
 tests = ["client_log_targets::*", "sozu_command_lib::logging::logs::log_file_tests::a_check_*"]
+
+[[behaviour]]
+name = "A file that loads says which of its keys have no effect where they stand"
+tests = []
+gap = "The initial state loaded such a file without a word: a certificate without its key, for example, whose site was then not served. `a_key_that_nothing_reads_is_told`, `a_certificate_without_its_key_is_told`, `a_key_that_changes_nothing_is_not_told` and `a_tcp_cluster_on_another_listener_learns_its_protocol` came with the fix."
+
+[[behaviour]]
+name = "A file that loads names its top-level keys that Sōzu does not know"
+tests = []
+gap = "The initial state loaded such a file without a word, where every other table refuses an unknown key. `an_unknown_top_level_key_is_told` and `the_sample_files_give_no_warning` came with the fix."
+
+[[behaviour]]
+name = "A log level or a log filter that cannot be read is named when the file loads"
+tests = []
+gap = "The initial state told it on the standard output only, at startup, and `sozu config check` said nothing. `a_log_level_that_cannot_be_read_is_told` came with the fix."

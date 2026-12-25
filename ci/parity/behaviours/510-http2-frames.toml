@@ -163,6 +163,11 @@ tests = [
 fuzz = ["fuzz_frame_parser"]
 
 [[behaviour]]
+name = "A DATA or HEADERS frame too short for the padding or the priority that its flags announce ends the connection with GOAWAY(FRAME_SIZE_ERROR)"
+tests = []
+gap = "The initial state ended it with GOAWAY(PROTOCOL_ERROR). `a_frame_too_short_for_its_fields_ends_the_connection_with_a_frame_size_error` came with the fix."
+
+[[behaviour]]
 name = "A HEADERS frame is read with its END_STREAM and END_HEADERS flags"
 tests = [
   "sozu_lib::protocol::mux::parser::tests::test_parse_headers_frame_basic",

@@ -3527,6 +3527,56 @@ mod tests {
         );
     }
 
+    /// The buffer of a message has to hold its head. Whichever field is the first
+    /// not to fit, the head is refused for it alone, and only its stream is in
+    /// error.
+    ///
+    /// TO SEE THIS RED: in `read_head`, leave out one of the two refusals of a
+    /// cookie that does not fit.
+    #[test]
+    fn a_head_larger_than_its_buffer_is_refused() {
+        let with_host = {
+            let mut fields = request_with(b"cookie", b"a=b; cd").to_vec();
+            fields.remove(3);
+            fields.extend([(&b"x-a"[..], &b"1"[..]), (b"host", b"example.com")]);
+            fields
+        };
+        for (kind, fields) in [
+            (Kind::Request, &request_with(b"cookie", b"a=b; cd=ef")[..]),
+            // The last cookie has no value: its name is the last to fit.
+            (Kind::Request, &request_with(b"cookie", b"a=b; cd")),
+            (Kind::Request, &with_host),
+            (
+                Kind::Response,
+                &[(b":status", b"200"), (b"x-a", b"1"), (b"x-empty", b"")],
+            ),
+        ] {
+            let decode_in = |room: usize| {
+                let kawa = Kawa::new(kind, Buffer::new(Storage(vec![0; room])));
+                decode_block_into(kawa, fields, true, NO_FIELD_LIMIT)
+            };
+            let (_, result, mut kawa) = decode_in(1024);
+            assert_eq!(result, Ok(()), "{fields:?}");
+            let size = kawa.storage.end;
+            let head = h1_bytes(&mut kawa);
+
+            for room in 0..size {
+                let (report, result, kawa) = decode_in(room);
+                assert_eq!(
+                    (report.rejected, result),
+                    (
+                        vec![RejectReason::OversizedPseudoValue],
+                        Err((H2Error::ProtocolError, false))
+                    ),
+                    "room for {room} bytes out of {size}: {fields:?}"
+                );
+                assert!(kawa.blocks.is_empty());
+            }
+            let (_, result, mut kawa) = decode_in(size);
+            assert_eq!((result, h1_bytes(&mut kawa)), (Ok(()), head));
+        }
+    }
+
     /// The body of a message may fill its buffer while the peer it goes to does
     /// not read. The trailers behind it are kept whatever room is left, and are
     /// written whole however little the peer reads at a time.
