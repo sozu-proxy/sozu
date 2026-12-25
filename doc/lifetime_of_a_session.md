@@ -1077,7 +1077,9 @@ and an ERROR still closes at once.
    session closes once it has what the backend sent before. The `Pipe` logs the session
    once, from whichever of its handlers ends it (`Pipe::log_request_success`
    or `Pipe::log_request_error`, both through `Pipe::log_request`:
-   `getsockopt(TCP_INFO)` on each side). The backend address it logs is the
+   `getsockopt(TCP_INFO)` on each side), or from `TcpSession::close` when Sōzu ends
+   the session itself. A session that ends before it has a pipe is logged the same
+   way by `TcpSession::log_request`, once it may call a backend. The backend address it logs is the
    one recorded when the backend was chosen, not a `getpeername(2)`:
    `Pipe::new` takes it from the `Backend` a WebSocket upgrade hands over, and
    `TcpSession::connect_to_backend` passes the address it dials through
@@ -1086,7 +1088,10 @@ and an ERROR still closes at once.
    For a connected backend it is the address `getpeername(2)` returned; a
    backend still connecting or already reset, where that call failed with
    `ENOTCONN` and the log showed none, now logs the dialed address, as the
-   mux does. `TcpSession::close` then shuts both sockets down with
+   mux does. A session that sends or relays a PROXY protocol header dials before
+   it has a pipe: `TcpSession::name_backend_of` gives the pipe the id and the
+   address of the backend at the upgrade. `TcpSession::close` then shuts both
+   sockets down with
    `Shutdown::Both` — correct on a plaintext relay, which has no TLS send
    buffer to truncate — and closes them, without an `EPOLL_CTL_DEL` (§11).
    Dropping the `SplicePipe` returns it to the worker's pool when the pool has
@@ -1101,7 +1106,8 @@ hands a frontend HUP to `Pipe::frontend_hup`, as `TcpSession` does, so a
 client's last frame that reaches the kernel with its FIN is read and forwarded
 before the session closes; every exit of `Pipe::ready` that returns `Close`,
 the frontend `ERROR` and the loop limit included, writes the access log line and
-the end-of-session metrics once. On `wss://`, `FrontRustls::socket_write`
+the end-of-session metrics once, and so does `Pipe::close` for a session that a
+soft stop or `sozu cluster close-sessions` ends. On `wss://`, `FrontRustls::socket_write`
 reports plaintext written as soon as rustls has absorbed it, and what the kernel
 refused (at most 64 KiB) stays inside rustls: `Pipe::check_connections` counts
 `Transport::socket_wants_write` as response in flight, `Pipe::writable`

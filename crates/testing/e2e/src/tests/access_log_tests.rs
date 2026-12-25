@@ -21,6 +21,7 @@ use std::{
 use sozu_command_lib::{
     config::ListenerBuilder,
     proto::command::{ActivateListener, ListenerType, RequestHttpFrontend, request::RequestType},
+    scm_socket::Listeners,
 };
 
 use super::{
@@ -28,8 +29,13 @@ use super::{
     tests::create_local_address,
 };
 use crate::{
-    mock::{aggregator::SimpleAggregator, async_backend::BackendHandle as AsyncBackend},
-    port_registry::bind_std_listener,
+    mock::{
+        aggregator::SimpleAggregator, async_backend::BackendHandle as AsyncBackend, client::Client,
+        sync_backend::Backend as SyncBackend,
+    },
+    port_registry::{
+        attach_reserved_http_listener, attach_reserved_tcp_listener, bind_std_listener,
+    },
     sozu::{log_capture::WorkerLogCapture, worker::Worker},
     tests::{State, repeat_until_error_or},
 };
@@ -816,6 +822,161 @@ fn test_access_log_names_the_timer_that_ended_a_request() {
             1,
             "Access log: the timer that ended a request",
             try_access_log_names_the_timer_that_ended_a_request,
+        ),
+        State::Success
+    );
+}
+
+/// Sessions that no peer ends. The backend of the first one is silent for longer than
+/// `back_timeout`, the cluster of the second one has no backend, and the worker stops
+/// while a TCP session and a WebSocket one wait for their peers.
+fn try_access_log_tells_of_the_sessions_that_sozu_ends() -> State {
+    let fronts = [(); 4].map(|()| create_local_address());
+    let [silent_front, lonely_front, kept_front, websocket_front] = fronts;
+    let mut listeners = Listeners::default();
+    for front in [silent_front, lonely_front, kept_front] {
+        attach_reserved_tcp_listener(&mut listeners, front);
+    }
+    attach_reserved_http_listener(&mut listeners, websocket_front);
+    let capture = WorkerLogCapture::new("access-log-ends");
+    let (config, listeners, state) = Worker::empty_config_with_listeners(listeners);
+    let mut worker = Worker::start_new_worker_owned_with_logging(
+        WORKER_TAG,
+        config,
+        listeners,
+        state,
+        &capture.target(),
+        "info",
+    );
+    let clusters = ["silent", "lonely", "kept", "websocket"];
+    for (cluster, front) in clusters.into_iter().zip(fronts) {
+        let (listener, proxy, frontend) = if front == websocket_front {
+            (
+                RequestType::AddHttpListener(
+                    ListenerBuilder::new_http(front.into())
+                        .to_http(None)
+                        .expect("valid HTTP listener"),
+                ),
+                ListenerType::Http,
+                RequestType::AddHttpFrontend(Worker::default_http_frontend(cluster, front)),
+            )
+        } else {
+            let back_timeout = (front == silent_front).then_some(1);
+            (
+                RequestType::AddTcpListener(
+                    ListenerBuilder::new_tcp(front.into())
+                        .with_back_timeout(back_timeout)
+                        .to_tcp(None)
+                        .expect("valid TCP listener"),
+                ),
+                ListenerType::Tcp,
+                RequestType::AddTcpFrontend(Worker::default_tcp_frontend(cluster, front)),
+            )
+        };
+        worker.send_proxy_request_type(listener);
+        worker.send_proxy_request_type(RequestType::ActivateListener(ActivateListener {
+            interface: None,
+            address: front.into(),
+            proxy: proxy.into(),
+            from_scm: false,
+        }));
+        worker.send_proxy_request_type(RequestType::AddCluster(Worker::default_cluster(cluster)));
+        worker.send_proxy_request_type(frontend);
+    }
+    let [_silent, mut kept, mut websocket] = [
+        ("silent", ""),
+        ("kept", "pong"),
+        (
+            "websocket",
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+             Upgrade: websocket\r\n\r\n",
+        ),
+    ]
+    .map(|(cluster, answer)| {
+        let address = create_local_address();
+        let id = format!("{cluster}-0");
+        let backend = Worker::default_backend(cluster, id, address, None);
+        worker.send_proxy_request_type(RequestType::AddBackend(backend));
+        let mut backend = SyncBackend::new(cluster, address, answer);
+        backend.connect();
+        backend
+    });
+    worker.read_to_last();
+
+    let open = |front: SocketAddr, request: &str, backend: &mut SyncBackend| {
+        let mut client = Client::new("client", front, request);
+        client.connect();
+        client.send();
+        backend.accept(0);
+        backend.receive(0);
+        backend.send(0);
+        (client.receive(), client)
+    };
+    let (pong, _kept_client) = open(kept_front, "ping", &mut kept);
+    let upgrade = "GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
+                   Upgrade: websocket\r\n\r\n";
+    let (switched, _websocket_client) = open(websocket_front, upgrade, &mut websocket);
+    let answers_ok = pong.as_deref() == Some("pong")
+        && switched.is_some_and(|answer| answer.starts_with("HTTP/1.1 101 "));
+    for front in [lonely_front, silent_front] {
+        let mut client = TcpStream::connect(front).expect("connect to sozu");
+        client.write_all(b"ping").expect("send a first byte");
+        assert_eq!(read_until(&mut client, |_| false), b"", "nobody answers");
+    }
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+
+    let lines = capture.lines_containing("-ACCESS");
+    let expected = [
+        (
+            " lonely -] ",
+            "ERROR-ACCESS",
+            " TCP - | no backend available",
+        ),
+        (
+            " silent silent-0] ",
+            "ERROR-ACCESS",
+            " TCP - | backend socket timeout",
+        ),
+        (" kept kept-0] ", "ERROR-ACCESS", " TCP - | session close"),
+        (
+            " websocket websocket-0] ",
+            "INFO-ACCESS",
+            " GET /ws 101 | H1::Upgrade",
+        ),
+        (
+            " websocket websocket-0] ",
+            "ERROR-ACCESS",
+            " GET /ws 101 | session close",
+        ),
+    ];
+    let lines_ok = lines.len() == expected.len()
+        && expected.iter().all(|(named, level, end)| {
+            let is_told =
+                |line: &String| line.contains(named) && line.contains(level) && line.ends_with(end);
+            lines.iter().any(is_told)
+        });
+    if answers_ok && lines_ok && stopped {
+        State::Success
+    } else {
+        println!("{WORKER_TAG} - answers_ok={answers_ok} stopped={stopped} lines={lines:#?}");
+        State::Fail
+    }
+}
+
+/// An operator finds in the access log the sessions that Sōzu ends itself, TCP and
+/// WebSocket ones, with the reason. They left no trace there.
+///
+/// TO SEE THIS RED: delete the call to `log_end` in `TcpSession::timeout`,
+/// `TcpSession::dial_backend` or `TcpSession::close` (`crates/lib/src/tcp.rs`), or the
+/// call to `log_request` in `Pipe::close` (`crates/lib/src/protocol/pipe.rs`).
+#[test]
+fn test_access_log_tells_of_the_sessions_that_sozu_ends() {
+    assert_eq!(
+        repeat_until_error_or(
+            1,
+            "Access log: the sessions that Sōzu ends itself",
+            try_access_log_tells_of_the_sessions_that_sozu_ends,
         ),
         State::Success
     );

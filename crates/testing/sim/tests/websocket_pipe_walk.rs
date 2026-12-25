@@ -32,7 +32,7 @@
 //!
 //! A pipe does not pass on a half-close. Once a client ended its stream and what it sent is
 //! handed over, the session closes, even with bytes on their way to the client. The same
-//! goes for a backend. A session that the worker kills writes no access log.
+//! goes for a backend.
 //!
 //! A client that ends its stream in the middle of its request gets what the multiplexer
 //! already has for it, a whole 101 at times, and no pipe.
@@ -58,8 +58,8 @@ use moonpool_walk::{Cx, Model, Phase as Stage, Rng, Walk, sometimes};
 use rusty_ulid::Ulid;
 use sozu_command_lib::{
     proto::command::{
-        Cluster, HttpListenerConfig, ListenerType, PathRule, QueryMetricsOptions,
-        RequestHttpFrontend, filtered_metrics::Inner, response_content::ContentType,
+        Cluster, HttpListenerConfig, ListenerType, PathRule, RequestHttpFrontend,
+        filtered_metrics::Inner,
     },
     ready::Ready,
     state::ClusterId,
@@ -70,7 +70,7 @@ use sozu_lib::{
     backends::{Backend, BackendMap},
     clock,
     http::{HttpListener, HttpProxy},
-    metrics::{METRICS, names},
+    metrics::names,
     pool::Pool,
     protocol::{
         Pipe, SessionState,
@@ -85,7 +85,7 @@ use sozu_lib::{
 };
 use sozu_sim::{
     Campaign, Speech,
-    event_loop::{self, Cause, EventLoop},
+    event_loop::{self, Cause, EventLoop, sum_of},
     net::{ConnectionId, ConnectionView, Ending, SimNetwork, SimStream},
     tls::{Brings, Handshake, Secured, TlsClient},
 };
@@ -1355,7 +1355,7 @@ impl Worker {
         }
         let is_stopping = self.event_loop.stops_since().is_some();
         sometimes!(is_pipe && !was_pipe && is_stopping, LATE);
-        self.check_accounts(client, &live, was_pipe, over, cause);
+        self.check_accounts(client, &live, was_pipe, over);
         if over {
             self.judge(client, &live, was_pipe, cause, cx);
         } else {
@@ -1373,15 +1373,8 @@ impl Worker {
 
     /// The bytes that a pipe counts are those that passed since it took over. The access
     /// log gets one line when the multiplexer lets an upgrade pass, and one when a pipe
-    /// ends, which is an error only when something broke.
-    fn check_accounts(
-        &mut self,
-        client: usize,
-        live: &Live,
-        was_pipe: bool,
-        over: bool,
-        cause: Cause,
-    ) {
+    /// ends, whoever ends it. That is an error only when something broke.
+    fn check_accounts(&mut self, client: usize, live: &Live, was_pipe: bool, over: bool) {
         let logs = sum_of(names::access_logs::COUNT);
         let errors = sum_of(names::pipe::ERRORS);
         let session = live.session.borrow();
@@ -1397,11 +1390,9 @@ impl Worker {
                 session.passed().since(before),
                 "bytes that the pipe of client {client} counted, and those that passed"
             );
-            let is_told = matches!(cause, Cause::Kill | Cause::Stop(_));
-            let lines = i64::from(!was_pipe) + i64::from(over && !is_told);
             assert_eq!(
                 logs - self.logs,
-                lines,
+                i64::from(!was_pipe) + i64::from(over),
                 "lines of client {client} in the access log"
             );
         }
@@ -1709,40 +1700,6 @@ impl Worker {
     }
 }
 
-/// The metrics of this name, or all of them: those of the proxy, of its cluster and of
-/// its backend.
-fn metrics(name: Option<&str>) -> Vec<(String, Inner)> {
-    let options = QueryMetricsOptions {
-        metric_names: name.map(str::to_owned).into_iter().collect(),
-        ..Default::default()
-    };
-    let content = METRICS.with_borrow_mut(|metrics| metrics.query(&options));
-    let content = content.expect("a local metric").content_type;
-    let Some(ContentType::WorkerMetrics(worker)) = content else {
-        panic!("a worker answers with its metrics");
-    };
-    let of_clusters = worker.clusters.into_values().flat_map(|cluster| {
-        let backends = cluster.backends.into_iter();
-        let of_backends = backends.flat_map(|backend| backend.metrics);
-        cluster.cluster.into_iter().chain(of_backends)
-    });
-    let all = worker.proxy.into_iter().chain(of_clusters);
-    all.filter_map(|(name, metric)| Some((name, metric.inner?)))
-        .collect()
-}
-
-/// A counter or a gauge, over the proxy, its cluster and its backend.
-fn sum_of(name: &str) -> i64 {
-    let values = metrics(Some(name)).into_iter();
-    let value = |(of, value): (String, Inner)| match value {
-        _ if of != name => 0,
-        Inner::Count(count) => count,
-        Inner::Gauge(value) => value as i64,
-        other => panic!("{name} is {other:?}"),
-    };
-    values.map(value).sum()
-}
-
 impl Model for Worker {
     type Msg = Infallible;
     type Node = ();
@@ -2001,7 +1958,7 @@ impl Model for Worker {
         // The gauges of a cluster count its backends, and the one of the buffers those
         // of every worker in this process: `Self::check` looks at the pool instead.
         let is_other = |name: &str| name.starts_with("cluster.") || name == names::buffer::IN_USE;
-        let mut metrics = metrics(None).into_iter();
+        let mut metrics = event_loop::all_metrics(None).into_iter();
         let left = metrics.find(|(name, value)| {
             let is_held = matches!(value, Inner::Gauge(value) if *value != 0);
             is_held && !is_other(name)

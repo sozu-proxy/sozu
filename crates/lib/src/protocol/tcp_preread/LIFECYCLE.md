@@ -202,7 +202,7 @@ statement of wire-order per branch:
 
 | Cluster's `proxy_protocol` | What happens to the inbound PPv2 prefix (if any) | Wire order to backend | Code |
 |---|---|---|---|
-| `Some(SendHeader)` | Consumed (`frontend_buffer.consume(content_offset)` in the `SendHeader` arm) | `[synth PPv2 header][ClientHello...]` — Sōzu synthesizes its OWN header | `upgrade_sni_preread` → `TcpStateMachine::SendProxyProtocol`, then one more `ready()` cycle through `upgrade_send` into `Pipe` |
+| `Some(SendHeader)` | Consumed (`frontend_buffer.consume(content_offset)` in the `SendHeader` arm) | `[synth PPv2 header][ClientHello...]` — Sōzu synthesizes its OWN header, which names the two ends that the inbound one named, if it did | `upgrade_sni_preread` → `TcpStateMachine::SendProxyProtocol`, then one more `ready()` cycle through `upgrade_send` into `Pipe` |
 | `Some(ExpectHeader)` \| `None` | Consumed (same `consume` in the `ExpectHeader`/`None` arm) | `[ClientHello...]` only — Sōzu terminates the inbound header locally; the backend never sees a PROXY header at all (a `None`-proxy_protocol cluster on an `expect_proxy` listener must not leak a stray inbound prefix either: that backend expects no PROXY header, so none may reach it — inferred by symmetry with `SendHeader`'s never-two-headers wire-order rule) | `build_pipe_from_preread`, directly into `Pipe` |
 | `Some(RelayHeader)` | **NOT** consumed | `[inbound PPv2 header][ClientHello...]` — the already-parsed inbound header IS the header this backend expects, replayed verbatim | `build_pipe_from_preread`, directly into `Pipe` |
 
@@ -223,7 +223,8 @@ does the identical restore for the `SendHeader` branch's
 own eventual `Pipe`.
 
 Access-log tagging: the `TcpSession::routed_sni` / `routed_alpn_label` fields
-are stashed by `upgrade_sni_preread` and consumed
+are stashed by `TcpSession::readable` when the route lands, so the line of a
+session that ends before its `Pipe` has them too, and consumed
 (`Option::take`) at the point the session actually reaches `Pipe` —
 immediately via `build_pipe_from_preread` for
 Expect/Relay/None, or one cycle later via `upgrade_send`
@@ -349,7 +350,8 @@ and `sni_preread_last_fragment_and_fin_in_one_event_is_routed_not_rejected`
   tripping `handle_output`'s `debug_assert!(self.outcome.is_none(), ...)` in
   debug. A client that hangs up mid-connect is a plain close with no preread
   verdict left to meter, as for the route-aware front timeout in
-  `TcpSession::timeout` (`crates/lib/src/tcp.rs`). Only `on_front_closed` can reach
+  `TcpSession::timeout` (`crates/lib/src/tcp.rs`). The session has an access log
+  line instead, as any one that was routed. Only `on_front_closed` can reach
   this arm: `readable` already returns early once routed. The regression
   guard is
   `frontend_hup_after_route_with_pending_dial_does_not_replay_the_route`

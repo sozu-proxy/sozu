@@ -232,6 +232,8 @@ pub enum ProxyAddr {
 /// The destination that a header made by Sōzu names for `client`: the
 /// `public_address` of the listener when it has one, otherwise `bound`, the
 /// local address of the connection (TCP) or of the listener socket (UDP).
+/// Behind a proxy that sent a header of its own, `bound` is the destination
+/// that this header names.
 ///
 /// A header describes both ends in one address family, and a mixed pair is
 /// written as `AF_UNSPEC` with no address at all ([`ProxyAddr::from`]). The

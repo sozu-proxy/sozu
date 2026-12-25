@@ -424,7 +424,10 @@ response). Both write paths built that vector per pass.
   now rides the accept queue into `create_session`, and the flag is set once on
   the listener (with a per-connection fallback for a backlog that predates the
   flag). Measured per connection: `getpeername` 2 → 0, `setsockopt` 2 → 1 (the
-  remaining one is the backend socket's); H1 26.95 → 23.75 system calls.
+  remaining one is the backend socket's); H1 26.95 → 23.75 system calls. A TCP
+  session of a cluster with `send_proxy` still asked twice, for the header it
+  writes and for its log line: `SendProxyProtocol::with_addresses` now gives it
+  the accepted address, `getpeername` 2 → 0.
 - **No `EPOLL_CTL_DEL` before `close`
   ([#1568](https://github.com/sozu-proxy/sozu/pull/1568)).** Linux removes a file
   from every epoll set on its last close, and nothing duplicates a session

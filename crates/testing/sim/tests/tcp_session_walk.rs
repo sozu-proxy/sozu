@@ -20,7 +20,8 @@
 //!    after.
 //! 6. **Accounts.** Buffers, tokens, connections, limits per address and gauges
 //!    follow the sessions after every step. A client that sent something where a
-//!    ClientHello is expected is counted once, as routed or as rejected.
+//!    ClientHello is expected is counted once, as routed or as rejected. A session that
+//!    may call a backend has one line in the access log, whoever ends it.
 //! 7. **A soft stop** leaves to a session, whatever it waits for, the time that its
 //!    listener gives and no more.
 //!
@@ -112,6 +113,13 @@ const VERDICTS: [&str; 12] = [
     sni_preread::REJECTED_PROXY_HEADER_INVALID,
     sni_preread::REJECTED_FRONT_CLOSED,
 ];
+
+/// How many ClientHellos the proxy counted so far, good and bad.
+fn count_verdicts() -> [i64; 2] {
+    let counts = event_loop::metrics(&VERDICTS);
+    let routed = counts.get(sni_preread::ROUTED).copied().unwrap_or(0);
+    [routed, counts.values().sum::<i64>() - routed]
+}
 
 /// How a cluster wants the PROXY protocol towards its backends.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -221,10 +229,10 @@ struct World {
 #[derive(Clone, Debug)]
 struct Client {
     service: usize,
-    address: SocketAddr,
-    /// Whom the limits must count it for: the address that its PROXY header gives,
-    /// or its own.
-    source: IpAddr,
+    /// Its address, and the one that it called: those that its PROXY header gives, or the
+    /// two ends of its connection. The limits count it for the first one.
+    source: SocketAddr,
+    called: SocketAddr,
     /// The size of its PROXY header, and of all that comes before its own bytes.
     header: usize,
     prelude: usize,
@@ -239,7 +247,11 @@ impl World {
             let who = self.peers.len();
             let client = self.serving.expect("a dial is made for a session");
             let Client {
-                service, header, ..
+                service,
+                source,
+                called,
+                header,
+                ..
             } = self.clients[&client];
             let service = &self.services[service];
             assert!(
@@ -256,8 +268,9 @@ impl World {
                 Outbound::Nothing => Vec::new(),
                 Outbound::Relayed => prelude[..header].to_vec(),
                 Outbound::Own => {
-                    let address = self.clients[&client].address;
-                    proxy_header(PROXY, address, service.called_by(address), &[])
+                    let peer = network.connection(self.peers[client].id).peer;
+                    sometimes!(source != peer, NAMED);
+                    proxy_header(PROXY, source, service.told(source, called), &[])
                 }
             };
             let hears = Speech {
@@ -469,8 +482,8 @@ struct Session {
     dialed: Duration,
     /// Whether the proxy was told that the last of them accepted.
     up: bool,
-    /// How many times its ClientHello was said to be good or bad.
-    verdicts: usize,
+    /// How many times its ClientHello was said to be good, and bad.
+    verdicts: [i64; 2],
 }
 
 /// What the accounts of the proxy said before it served a session.
@@ -493,8 +506,10 @@ struct Worker {
     live: BTreeMap<usize, Session>,
     /// The peers of the sessions that closed in this turn.
     closed: Vec<usize>,
-    /// How many ClientHellos the proxy counted so far, good or bad.
-    verdicts: usize,
+    /// How many ClientHellos the proxy counted so far, good and bad.
+    verdicts: [i64; 2],
+    /// How many sessions its access log told of, when the last one closed.
+    logged: i64,
     /// How many connects to the backends of each service failed so far.
     failed: Vec<usize>,
     unplugged: BTreeSet<SocketAddr>,
@@ -514,6 +529,7 @@ struct Worker {
 
 const PUBLIC: &str = "a backend is told the public address of a listener";
 const LEFT_OUT: &str = "a public address of the other family is left out";
+const NAMED: &str = "a backend is told of the client that another proxy named";
 const RETRIED: &str = "a session calls another backend after a connect that failed";
 const REROUTED: &str = "a session calls another backend after a connect that failed at once";
 const EXHAUSTED: &str = "a session closes because no backend answers";
@@ -557,10 +573,11 @@ impl Worker {
         let service = &services[service_index];
         let v6 = service.address.is_ipv6();
         let address = client_address(rng, v6);
-        let (header, source, good) = match service.header {
-            true => header(rng, address, service.address),
+        let (header, named, good) = match service.header {
+            true => header(rng, v6),
             false => (Vec::new(), None, true),
         };
+        let [source, called] = named.unwrap_or([address, service.address]);
         let (hello, known) = match service.hello {
             false => (Vec::new(), true),
             true => match rng.below(12) {
@@ -578,8 +595,8 @@ impl Worker {
         let prelude = header.len() + hello.len();
         let client = Client {
             service: service_index,
-            address,
-            source: source.unwrap_or(address.ip()),
+            source,
+            called,
             header: header.len(),
             prelude,
             valid: good && known && prelude <= most,
@@ -627,7 +644,7 @@ impl Worker {
                 missed: 0,
                 dialed: self.now(),
                 up: false,
-                verdicts: 0,
+                verdicts: [0; 2],
             },
         );
         self.flush(cx);
@@ -728,9 +745,10 @@ impl Worker {
         }
         // A ClientHello is judged before the session forwards bytes.
         if service.hello && !before.up {
-            let verdicts = self.count_verdicts();
-            session.verdicts += verdicts - self.verdicts;
-            self.verdicts = verdicts;
+            let before = std::mem::replace(&mut self.verdicts, count_verdicts());
+            for (index, verdicts) in session.verdicts.iter_mut().enumerate() {
+                *verdicts += self.verdicts[index] - before[index];
+            }
         }
 
         // What the proxy learned of the backend that it was talking to.
@@ -966,13 +984,32 @@ impl Worker {
                 }
             },
         };
+        // Only a client that leaves may have a line in the access log before the session
+        // knows whom to call. A whole ClientHello may come too late, or with the reset of
+        // the client.
+        let knows_whom_to_call = match service.hello {
+            true => session.verdicts[0] > 0,
+            false => valid && front.read >= prelude,
+        };
+        let logged = event_loop::sum_of(names::access_logs::COUNT);
+        let lines = match knows_whom_to_call {
+            true => 1..=1,
+            false => 0..=i64::from(matches!(cause, Cause::Event(..)) && !service.hello),
+        };
+        assert!(
+            lines.contains(&(logged - self.logged)),
+            "client {client} has {} lines in the access log: {because}",
+            logged - self.logged
+        );
+        self.logged = logged;
         // A client that said something is counted once, whatever the end. One that
         // only knocked, as a health check does, is not.
         if service.hello && !matches!(cause, Cause::Kill | Cause::Stop(_)) {
             let front_is_late = matches!(cause, Cause::Timer(token) if token == session.token);
-            let expected = usize::from(peer.sent > 0 || front_is_late);
+            let expected = i64::from(peer.sent > 0 || front_is_late);
             assert_eq!(
-                session.verdicts, expected,
+                session.verdicts.iter().sum::<i64>(),
+                expected,
                 "verdicts on the ClientHello of client {client}, which sent {} bytes",
                 peer.sent
             );
@@ -1008,11 +1045,11 @@ impl Worker {
     }
 
     /// How many other sessions of the same cluster this address has at a backend.
-    fn of_address(&self, world: &World, client: usize, source: IpAddr) -> u64 {
+    fn of_address(&self, world: &World, client: usize, source: SocketAddr) -> u64 {
         let service = world.clients[&client].service;
         let is_same = |other: &usize| {
             let client = &world.clients[other];
-            client.service == service && client.source == source
+            client.service == service && client.source.ip() == source.ip()
         };
         let others = self.live.iter().filter(|(other, session)| {
             **other != client && is_same(other) && !session.dials.is_empty()
@@ -1099,11 +1136,6 @@ impl Worker {
         }
     }
 
-    /// How many ClientHellos the proxy counted, good or bad.
-    fn count_verdicts(&self) -> usize {
-        event_loop::metrics(&VERDICTS).values().sum::<i64>() as usize
-    }
-
     fn check_gauges(&self) {
         let up = self.live.values().filter(|session| session.up).count();
         let sum_of = |names: &[&str]| event_loop::metrics(names).values().sum::<i64>() as usize;
@@ -1150,14 +1182,15 @@ impl fmt::Debug for Service {
 }
 
 impl Service {
-    /// The address that Sōzu tells a backend `client` called. A PROXY header has one
-    /// family for its two addresses, so a public address of the other one is left out.
-    fn called_by(&self, client: SocketAddr) -> SocketAddr {
+    /// The address that Sōzu tells a backend that `client` called, for one that called
+    /// `called`. A PROXY header has one family for its two addresses, so a public address
+    /// of the other one is left out.
+    fn told(&self, client: SocketAddr, called: SocketAddr) -> SocketAddr {
         let is_told = |public: &SocketAddr| public.is_ipv4() == client.is_ipv4();
         let told = self.public_address.filter(is_told);
         sometimes!(told.is_some(), PUBLIC);
         sometimes!(self.public_address.is_some() && told.is_none(), LEFT_OUT);
-        told.unwrap_or(self.address)
+        told.unwrap_or(called)
     }
 
     fn failures(&self) -> Vec<usize> {
@@ -1176,27 +1209,26 @@ fn client_address(rng: &mut Rng, v6: bool) -> SocketAddr {
     }
 }
 
-/// The PROXY header of a client: its bytes, the address that it gives, and whether
-/// it is well formed.
-fn header(
-    rng: &mut Rng,
-    peer: SocketAddr,
-    destination: SocketAddr,
-) -> (Vec<u8>, Option<IpAddr>, bool) {
-    let source = client_address(rng, peer.is_ipv6());
+/// The PROXY header that comes on a connection of the family `v6`: its bytes, the
+/// address of the client and the one that it called when it gives them, and whether it is
+/// well formed.
+fn header(rng: &mut Rng, v6: bool) -> (Vec<u8>, Option<[SocketAddr; 2]>, bool) {
+    // The proxy that sends it can speak another family with its own clients.
+    let v6 = v6 != rng.chance(1, 4);
+    let source = client_address(rng, v6);
+    let called = match v6 {
+        true => (Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 9), 443).into(),
+        false => (Ipv4Addr::new(198, 51, 100, 9), 443).into(),
+    };
     let most = *rng.pick(&[0, 30, 180, 400]).expect("not empty");
     // One addition of the type `PP2_TYPE_NOOP`.
     let additions = match rng.below(most + 1) as usize {
         0 => Vec::new(),
         size => [vec![4], sized(2, vec![0; size])].concat(),
     };
-    let proxy = proxy_header(PROXY, source, destination, &additions);
+    let proxy = proxy_header(PROXY, source, called, &additions);
     match rng.below(12) {
-        0 | 1 => (
-            proxy_header(LOCAL, source, destination, &additions),
-            None,
-            true,
-        ),
+        0 | 1 => (proxy_header(LOCAL, source, called, &additions), None, true),
         2 => {
             // No address at all.
             let bytes = [&proxy[..13], &[0], &sized(2, additions)[..]].concat();
@@ -1213,7 +1245,7 @@ fn header(
             let bytes = [&proxy[..14], &sized(2, vec![9; rng.below(12) as usize])].concat();
             (bytes, None, false)
         }
-        _ => (proxy, Some(source.ip()), true),
+        _ => (proxy, Some([source, called]), true),
     }
 }
 
@@ -1384,7 +1416,8 @@ impl Model for Worker {
             pool,
             live: BTreeMap::new(),
             closed: Vec::new(),
-            verdicts: 0,
+            verdicts: [0; 2],
+            logged: 0,
             failed,
             unplugged: BTreeSet::new(),
             buffer,
@@ -1528,7 +1561,7 @@ impl Model for Worker {
             for (client, session) in &self.live {
                 let client = &world.clients[client];
                 if client.service == index {
-                    let counted = addresses.entry(client.source).or_default();
+                    let counted = addresses.entry(client.source.ip()).or_default();
                     *counted += u64::from(!session.dials.is_empty());
                 }
             }

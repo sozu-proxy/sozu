@@ -300,12 +300,17 @@ for it. See §4, rule 7.
 ### 2.3 `SendProxyProtocol`
 
 - Type: `SendProxyProtocol<S: Transport>` (`send.rs`), `S` on both sides.
-- Used when the front-end accepted a non-PROXY connection but the
-  downstream backend expects PROXY-v2. Sōzu synthesises a header from the
-  TCP peer pair that the frontend connection answers
-  (`Transport::peer_addr` / `Transport::local_addr`). When the listener has a
+- Used when the downstream backend expects PROXY-v2 and Sōzu has no header to
+  relay: the client connected to Sōzu itself, or the SNI preread consumed the
+  header of the proxy in front (`crates/lib/src/protocol/tcp_preread/LIFECYCLE.md`
+  §6). Sōzu synthesises a header from the addresses that the session gives to
+  `SendProxyProtocol::with_addresses`. The source is the address that `accept(2)`
+  returned, or the source of the consumed header. The destination is the local
+  address of the connection (`Transport::local_addr`), or the destination of that
+  header. The connection is not asked for its peer: behind another proxy it is this
+  proxy, and once the client reset it has none. When the listener has a
   `public_address`, `announced_destination` (`header.rs`) puts it in place of
-  the local address, unless it is of the other family than the client: a mixed
+  the destination, unless it is of the other family than the client: a mixed
   pair can only be written as `AF_UNSPEC`, without any address.
 - Entry point: `SendProxyProtocol::back_writable` (`send.rs`). On first call it builds the
   header lazily. Its drain loop
@@ -410,8 +415,8 @@ which makes it an attractive target. These rules are load-bearing.
    for a peer that left or never spoke is not a protocol error and is not
    counted: the zero-byte healthcheck close (rule 2), a close on a HUP or
    ERROR readiness event, and the two `Close` returns of
-   `SendProxyProtocol::back_writable` taken when the client's `peer_addr` or
-   the accepted socket's `local_addr` is already unavailable.
+   `SendProxyProtocol::back_writable` taken when it has no address for the
+   client, which a session always gives, or none for the destination.
 5. **No panic on adversarial input.** Per the repo `CLAUDE.md`
    security-sensitive areas list, the proxy-protocol path must convert
    parse errors / partial reads / oversized headers into
