@@ -32,8 +32,9 @@
 //!    under way end as if their time were over.
 //! 10. A saved state holds the whole configuration. With `automatic_state_save`, so does
 //!     the file of `saved_state` once a client changed something and nothing moves any
-//!     more, and when the main process stops. If the main process could not load all of
-//!     that file, a copy of it stays beside.
+//!     more, and when the main process stops. If the main process could not read that
+//!     file to its end when it started, a copy of it stays beside. There is no more than
+//!     one copy each time that a record was not read, was refused or was undone.
 //! 11. The audit trail says what each client asked for, then how it ended, once and in
 //!     the name of this client, even if it has left.
 //!

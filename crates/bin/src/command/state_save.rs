@@ -11,10 +11,11 @@
 //! What the main process loads when it starts is not a reason to write: a record
 //! that it refuses then stays in the file until a client changes something.
 //!
-//! A write replaces the whole file, so everything the file holds has to be in the
-//! state first. When it is not, because the load stopped at a record that this version
-//! cannot read, the main process copies the file beside it before the first write
-//! ([`Server::keep_unloaded_file`]).
+//! A write replaces the whole file. When the load stopped at a record that this version
+//! cannot read, refused one, or had to undo one, the main process copies the file
+//! beside it before the first write ([`Server::keep_unloaded_file`]). It does not for
+//! the records that lose to those of the configuration file, nor for a setting that
+//! this version ignores.
 
 use std::{
     fs, io,
@@ -23,7 +24,7 @@ use std::{
 };
 
 use crate::command::{
-    requests::{SaveStateError, new_state_file, write_state_file},
+    requests::{SaveStateError, new_state_file, sync_directory, write_state_file},
     server::Server,
 };
 
@@ -46,9 +47,9 @@ pub(crate) struct StateSave {
     not_before: Option<Instant>,
     /// The last write failed, and the log says so already.
     failing: bool,
-    /// The file of `saved_state` whose records are all in the state, because this main
-    /// process, or the one before it, loaded them all or wrote the file. A write
-    /// replaces no other file before a copy of it is made.
+    /// The file of `saved_state` that may be replaced, because this main process, or the
+    /// one before it, loaded all its records or wrote it. A write replaces no other file
+    /// before a copy of it is made.
     pub(super) loaded: Option<PathBuf>,
 }
 
@@ -197,7 +198,11 @@ fn copy_aside(path: &Path) -> Result<Option<PathBuf>, SaveStateError> {
         name.push(format!(".kept-{number}"));
         // Never over an earlier copy.
         match copy.persist_noclobber(&name) {
-            Ok(_) => return Ok(Some(name.into())),
+            Ok(_) => {
+                // Before the original goes.
+                sync_directory(path);
+                return Ok(Some(name.into()));
+            }
             Err(taken) if taken.error.kind() == io::ErrorKind::AlreadyExists => {
                 copy = taken.file;
                 number += 1;
@@ -217,8 +222,9 @@ mod tests {
 
     use sozu_command_lib::{
         proto::command::{
-            Cluster, HardStop, MetricsConfiguration, PathRule, RequestHttpFrontend, ResponseStatus,
-            SocketAddress, WorkerRequest, request::RequestType,
+            Cluster, HardStop, HttpListenerConfig, MetricsConfiguration, PathRule,
+            RequestHttpFrontend, RequestUdpFrontend, ResponseStatus, SocketAddress,
+            UpdateHttpListenerConfig, WorkerRequest, request::RequestType,
         },
         state::ConfigState,
     };
@@ -496,44 +502,80 @@ mod tests {
     }
 
     /// No worker accepts a record of the start: the main process undoes it, and the
-    /// file that held it is kept beside.
+    /// file that held it is kept beside. So it is when the record is only undone after a
+    /// newer order of a client on the same object.
     ///
     /// TO SEE THIS RED: remove the call of [`Server::note_state_file`] from
-    /// `LoadStateTask::on_finish` (`crates/bin/src/command/requests.rs`).
+    /// `LoadStateTask::on_finish` (`crates/bin/src/command/requests.rs`), or make it only
+    /// when that task reverted something itself.
     #[test]
     fn a_file_with_a_record_that_no_worker_accepted_is_kept_beside() {
-        let (mut main, path) = saving();
-        let content = record(add("start")) + &record(add_frontend("start"));
-        fs::write(&path, &content).expect("the file");
-        load_state(&mut main.hub.server, None, path.to_str().expect("UTF-8"));
-        main.answer(0, ResponseStatus::Failure);
-        assert_eq!(turn(&mut main), None);
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8080);
+        let listener = RequestType::AddHttpListener(HttpListenerConfig {
+            address,
+            ..HttpListenerConfig::default()
+        });
+        let update = RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
+            address,
+            front_timeout: Some(42),
+            ..UpdateHttpListenerConfig::default()
+        });
+        for newer_order in [None, Some(update)] {
+            let (mut main, path) = saving();
+            let content = record(add("start")) + &record(listener.to_owned());
+            fs::write(&path, &content).expect("the file");
+            load_state(&mut main.hub.server, None, path.to_str().expect("UTF-8"));
+            assert_eq!(main.hub.server.state.http_listeners.len(), 1);
+            let start = main.received(0);
+            if let Some(order) = newer_order {
+                main.order(order);
+            }
+            main.answer_to(0, start, ResponseStatus::Failure);
+            main.answer(0, ResponseStatus::Failure);
+            main.wait(SAVE_INTERVAL);
+            turn(&mut main);
+            assert!(main.hub.server.state.http_listeners.is_empty());
 
-        accepted(&mut main, add("client"));
-        assert_eq!(turn(&mut main), None);
-        assert!(!saved(&path).contains(&"start.example.com".to_owned()));
-        let copy = fs::read_to_string(kept(&path, 1)).expect("the copy");
-        assert_eq!(copy, content);
+            accepted(&mut main, add("client"));
+            main.wait(SAVE_INTERVAL);
+            assert_eq!(turn(&mut main), None);
+            assert_eq!(saved(&path), ["client", "start"]);
+            let copy = fs::read_to_string(kept(&path, 1)).expect("the copy");
+            assert_eq!(copy, content);
+        }
     }
 
-    /// No copy of a file whose records are all in the state: also when the
-    /// configuration file holds some of them already, and after `sozu upgrade`. Nor of
-    /// one over which a client saves the state: that is what it asked for.
+    /// No copy of a file whose records are all in the state, after `sozu upgrade`
+    /// either. The configuration file has the last word on the frontends that both hold:
+    /// a copy for each start would pile up. Nor is there one of a file over which a
+    /// client saves the state: that is what it asked for.
     ///
-    /// TO SEE THIS RED: in `load_state_from` (`crates/bin/src/command/requests.rs`),
-    /// count the records that the state holds already as lost, remove the call of
+    /// TO SEE THIS RED: in `apply_saved_entry` (`crates/bin/src/command/requests.rs`),
+    /// count a record that the state refuses as lost, remove the call of
     /// [`Server::note_state_file`] from `save_state`, or do not restore
     /// [`StateSave::loaded`] in `CommandHub::prepare_with_system`
     /// (`crates/bin/src/command/server.rs`).
     #[test]
     fn a_file_that_was_all_loaded_is_not_kept() {
         let (mut main, path) = saving();
-        let content = record(add("start")) + &record(add_frontend("start"));
-        fs::write(&path, &content).expect("the file");
-        for order in [add("start"), add_frontend("start")] {
+        let same_route = |cluster_id: &str| {
+            let RequestType::AddHttpFrontend(mut front) = add_frontend("start") else {
+                panic!("not a frontend");
+            };
+            front.cluster_id = Some(cluster_id.to_owned());
+            let udp = RequestType::AddUdpFrontend(RequestUdpFrontend {
+                cluster_id: cluster_id.to_owned(),
+                address: SocketAddress::new_v4(127, 0, 0, 1, 5353),
+                ..RequestUdpFrontend::default()
+            });
+            [RequestType::AddHttpFrontend(front), udp]
+        };
+        for order in same_route("configuration") {
             let order = order.into();
             main.hub.server.state.dispatch(&order).expect("a change");
         }
+        let routes = same_route("start").map(record).concat();
+        fs::write(&path, record(add("start")) + &routes).expect("the file");
         load_state(&mut main.hub.server, None, path.to_str().expect("UTF-8"));
         main.answer(0, ResponseStatus::Ok);
         assert_eq!(turn(&mut main), None);
@@ -582,8 +624,9 @@ mod tests {
     }
 
     /// The new main process of `sozu upgrade` saves the state it takes over, and keeps
-    /// the file that the one before it could not load. So does a main process that a
-    /// reload gives another file, which it never read.
+    /// the file that the one before it could not load. So does a main process whose
+    /// `saved_state` becomes another file, which it never read: a reload that gives
+    /// protected headers replaces the configuration.
     ///
     /// TO SEE THIS RED: let `CommandHub::prepare_with_system`
     /// (`crates/bin/src/command/server.rs`) take the file of `saved_state` for a loaded

@@ -163,7 +163,8 @@ saved state:
   [After a cold restart](health_checks.md#after-a-cold-restart));
 - a listener or a frontend that both files hold keeps the settings of the
   configuration file, and the main process logs a warning for each one
-  (`skipping an entry the state refused`).
+  (`skipping an entry the state refused`). The next change of a client replaces the
+  settings of the saved state with these.
 
 It is written like the file of `sozu state save`. It holds the TLS private keys
 and the Basic-auth hashes, so its mode is `0600`. It is a new file, renamed over the
@@ -171,20 +172,26 @@ previous one, so the account Sōzu runs as needs write access to its directory,
 and a `saved_state` that is a symbolic link is refused. When the main process cannot
 write it, it logs an error, keeps running, and tries again every 10 seconds.
 
-The main process may not have loaded everything that the file holds: a record is
-damaged, a later version of Sōzu wrote it, this version refuses it, or no worker
-accepted it. Before the main process replaces such a file, or one that it never
-read because `sozu reload` changed `saved_state`, it copies the file beside it as
-`<file>.kept-1` and logs a warning with the name of the copy. If that name is taken,
-it uses `.kept-2`, and so on. A record that cannot be read ends the load, so the copy
-is where to find all that came after it: correct the copy, then load it with
-`sozu state load`. Sōzu never deletes these copies. They hold the same private
-keys, with the same mode `0600`: delete them when you no longer need them.
+Nothing is written at the start: the first change or the first `sozu upgrade`
+replaces the file. The main process may not have loaded all of it. A damaged record,
+or an order that only a later version of Sōzu knows, ends the load, and what comes
+after it is not read. Other records are refused, by the main process or by all the
+workers. In these cases, the main process copies the file beside it before it
+replaces it, as `<file>.kept-1`, or `<file>.kept-2` if there is one already, and so on.
+It logs what it could not load, then a warning with the name of the copy. An upgrade
+from version 2.3.8 or older makes a copy too, because that version does not say what
+it loaded.
 
-Nothing is written at the start. A record of the file that Sōzu refuses then is
-logged. It stays in the file, like one that no worker accepts, until the first change
-or the first `sozu upgrade`, which replaces the whole file: keep a copy of a file that
-you wrote yourself.
+To get the lost records back, put them in a file of their own, corrected, and load it
+with `sozu state load`. To load the whole copy would also bring back what was removed
+since the start. Each record ends with a NUL byte. Sōzu never deletes the copies. They
+hold the private keys too, with the same mode `0600`: delete those that you no longer
+need.
+
+There is no copy in two cases. A setting that a later version added to an order that
+this version knows is ignored, and the next change removes it from the file. A file
+that you put in place of this one while Sōzu runs is replaced by the next change: load
+it with `sozu state load` instead.
 
 #### CPU affinity of the workers
 

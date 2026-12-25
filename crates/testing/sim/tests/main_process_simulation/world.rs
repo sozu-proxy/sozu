@@ -171,8 +171,10 @@ pub struct World {
     /// another. With `automatic_state_save`, the file of `saved_state` then follows.
     has_diverged: bool,
     /// What the file of `saved_state` held when the main process started, if it could
-    /// not load it all. An order to save the state there may lose it.
+    /// not read it to its end. An order to save the state there may lose it.
     unloaded: Option<Vec<u8>>,
+    /// How many times a main process lost a record of a saved state that it loaded.
+    losses: usize,
     /// For each worker, the objects on which it may differ from the main process,
     /// because they did not decide alike.
     pub excused: BTreeMap<u32, BTreeSet<String>>,
@@ -230,6 +232,7 @@ impl World {
             has_moved: true,
             has_diverged: false,
             unloaded: None,
+            losses: 0,
             excused: BTreeMap::new(),
         };
         world.has_booted();
@@ -246,6 +249,7 @@ impl World {
         if let Some(path) = saved_state
             && let Some((requests, is_whole)) = read_records(&path)
         {
+            self.count_loss(&requests, is_whole);
             let order = self.push(Kind::SavedState, requests, now);
             if !is_whole {
                 self.history.forget(order);
@@ -314,12 +318,32 @@ impl World {
         self.history.push(kind, requests, now, self.timeout)
     }
 
+    /// The main process is about to load the saved state that holds `requests`. It loses
+    /// what comes after a record that is not whole, and a record that even an empty
+    /// configuration refuses.
+    fn count_loss(&mut self, requests: &[Request], is_whole: bool) {
+        let mut state = self.history.state.clone();
+        let is_lost = |request: &Request| {
+            state.dispatch(request).is_err() && ConfigState::default().dispatch(request).is_err()
+        };
+        if !is_whole || requests.iter().any(is_lost) {
+            self.losses += 1;
+        }
+    }
+
     /// The main process ends the orders that are over at the time `now`, or all those of
     /// its clients if it stops.
     fn conclude(&mut self, now: Duration, stops: bool) {
         for order in self.history.conclude(now, stops, &self.machine) {
             self.has_moved = true;
-            self.trail.ends(order, &self.history.orders[order]);
+            let order_that_ended = &self.history.orders[order];
+            self.trail.ends(order, order_that_ended);
+            let is_success = order_that_ended
+                .tally
+                .is_some_and(|tally| tally.is_success());
+            if matches!(order_that_ended.kind, Kind::SavedState) && !is_success {
+                self.losses += 1;
+            }
         }
     }
 
@@ -593,6 +617,7 @@ impl World {
         let Some((requests, is_whole)) = read_records(path) else {
             return Waiting::Known(ResponseStatus::Failure);
         };
+        self.count_loss(&requests, is_whole);
         let order = self.push(Kind::SavedState, requests, now);
         self.has_diverged = true;
         if is_whole {
@@ -892,12 +917,14 @@ impl World {
         if let Some(path) = path {
             sometimes!(true, FOLLOWED);
             self.check_saved(path);
+            let copies = (1..).map_while(|n| fs::read(format!("{path}.kept-{n}")).ok());
+            let copies: Vec<Vec<u8>> = copies.collect();
+            assert!(copies.len() <= self.losses, "a copy for nothing");
             if let Some(unloaded) = &self.unloaded {
                 sometimes!(true, KEPT);
-                let copies = (1..).map_while(|n| fs::read(format!("{path}.kept-{n}")).ok());
                 assert!(
-                    copies.into_iter().any(|copy| copy == *unloaded),
-                    "the records that the main process could not load are lost"
+                    copies.contains(unloaded),
+                    "the records that the main process could not read are lost"
                 );
             }
         }

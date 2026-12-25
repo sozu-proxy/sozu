@@ -611,6 +611,15 @@ impl PerEntryGatherer {
         }
         unwind
     }
+
+    /// Whether no worker acknowledged one of the changes of a task that is over, also
+    /// when its revert waits behind a newer order.
+    pub(super) fn has_refused_change(&self, timed_out: bool) -> bool {
+        self.entries.values().any(|entry| {
+            entry.rollback.is_some()
+                && should_rollback_fanout(timed_out, entry.expected, entry.ok, entry.errors)
+        })
+    }
 }
 
 impl Gatherer for PerEntryGatherer {

@@ -41,7 +41,7 @@ use sozu_command_lib::{
     },
     proto::display::{format_request_type, forwarded_headers_label},
     sd_notify,
-    state::{ConfigState, StateError, Undo},
+    state::{ConfigState, Undo},
 };
 use sozu_lib::{
     ListenerError,
@@ -1466,11 +1466,16 @@ pub(crate) fn write_state_file(state: &ConfigState, path: &Path) -> Result<usize
     file.persist(path)
         .map_err(|persist| SaveStateError::Persist(path.to_owned(), persist.error))?;
 
-    // Make the rename durable. Best effort: the dump itself is already synced.
+    sync_directory(path);
+    Ok(count)
+}
+
+/// Make what was just renamed to `path` durable. Best effort: the file itself is
+/// already synced.
+pub(crate) fn sync_directory(path: &Path) {
     if let Some(Ok(directory)) = path.parent().map(File::open) {
         let _ = directory.sync_all();
     }
-    Ok(count)
 }
 
 /// A new file beside `path`, readable by its owner only, removed when it is dropped.
@@ -5955,9 +5960,10 @@ fn load_state_from(
     // the tally only needs to reach the operator, which the `return_processing`
     // below does.
     let mut skipped_invalid = 0usize;
-    // Those of them that the state refused because it holds the object already,
-    // from the configuration file most often: nothing is lost with these.
-    let mut already_there = 0usize;
+    // Those of them that the state refused for the sake of an object that it holds
+    // already. The configuration file is loaded first, and its settings win
+    // (`doc/configure.md`): the state file is not kept for that.
+    let mut outranked = 0usize;
     let mut deferral = PortConflictDeferral::default();
 
     let status = loop {
@@ -6053,7 +6059,7 @@ fn load_state_from(
                         task_id,
                         &mut scatter_request_counter,
                         &mut skipped_invalid,
-                        &mut already_there,
+                        &mut outranked,
                     );
                 }
             }
@@ -6080,7 +6086,7 @@ fn load_state_from(
                 task_id,
                 &mut scatter_request_counter,
                 &mut skipped_invalid,
-                &mut already_there,
+                &mut outranked,
             );
         }
     }
@@ -6091,7 +6097,7 @@ fn load_state_from(
                 task_id,
                 bulk_replay_timeout(worker_timeout, scatter_request_counter),
             );
-            server.note_state_file(Path::new(path), skipped_invalid == already_there);
+            server.note_state_file(Path::new(path), skipped_invalid == outranked);
             if skipped_invalid > 0 {
                 // sozu#1313: the load is deliberately NOT aborted — every valid
                 // entry still applies — but the operator must learn that the
@@ -6155,7 +6161,7 @@ fn apply_saved_entry(
     task_id: usize,
     scatter_request_counter: &mut usize,
     skipped_invalid: &mut usize,
-    already_there: &mut usize,
+    outranked: &mut usize,
 ) {
     // A frontend removal in the file reaches the workers with the position of
     // the frontend the state holds, as a live one does in `worker_request`. A
@@ -6180,8 +6186,9 @@ fn apply_saved_entry(
         // the state refused is just as absent from the loaded state as one
         // validation refused.
         *skipped_invalid += 1;
-        if matches!(error, StateError::Exists { .. } | StateError::NoChange) {
-            *already_there += 1;
+        // A state that holds nothing would take it.
+        if ConfigState::new().dispatch(&request).is_ok() {
+            *outranked += 1;
         }
     } else {
         // The state file decides the clusters it adds, removes or rewrites the
@@ -6276,7 +6283,7 @@ impl GatheringTask for LoadStateTask {
         // frontend/backend gauges reflect the reverted state.
         let reverted = revert_unacknowledged(server, &gatherer, timed_out);
         server.update_counts();
-        if reverted > 0 {
+        if reverted > 0 || gatherer.has_refused_change(timed_out) {
             server.note_state_file(Path::new(&path), false);
         }
         server.mark_state_changed(author.is_some());
