@@ -16,7 +16,11 @@
 
 #![cfg(feature = "tui")]
 
+use std::ffi::CStr;
+use std::fs::{File, OpenOptions};
 use std::io::Read;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -91,6 +95,22 @@ impl Drop for RunningMain {
     fn drop(&mut self) {
         let _ = self.process.kill();
         let _ = self.process.wait();
+    }
+}
+
+/// Wait for `child` to end by itself, and fail after `limit`.
+fn wait_at_most(child: &mut Child, limit: Duration) -> ExitStatus {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait().expect("wait for sozu top") {
+            return status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("sozu top was still there after {limit:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -366,15 +386,7 @@ fn sozu_top_leaves_a_main_process_that_does_not_answer() {
         .expect("spawn sozu top");
     // The lease, the first metrics and the poll under way each time out
     // after 5 s.
-    let deadline = Instant::now() + Duration::from_secs(40);
-    while top.try_wait().expect("wait for sozu top").is_none() {
-        if Instant::now() > deadline {
-            let _ = top.kill();
-            let _ = top.wait();
-            panic!("sozu top was still there after 40 s");
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    wait_at_most(&mut top, Duration::from_secs(40));
 
     let output = top.wait_with_output().expect("the output of sozu top");
     assert!(!output.status.success(), "{output:?}");
@@ -385,4 +397,74 @@ fn sozu_top_leaves_a_main_process_that_does_not_answer() {
         error.contains("no metrics from the main process within"),
         "{error}"
     );
+}
+
+/// A terminal of 80 columns and 24 lines: the end of the window, and the one of
+/// the program in it. The standard library opens both, so that no child of a test
+/// that runs at the same time inherits the first, which would keep the terminal.
+fn terminal() -> (File, File) {
+    let open = |path: &str| {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(path)
+            .unwrap_or_else(|error| panic!("{path}: {error}"))
+    };
+    let window = open("/dev/ptmx");
+    let size = libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let mut name = [0; 64];
+    let fd = window.as_raw_fd();
+    // SAFETY: `window` keeps `fd` open, and both pointers are to values that live
+    // until the calls return, `name` with its length.
+    let done = unsafe {
+        libc::grantpt(fd) == 0
+            && libc::unlockpt(fd) == 0
+            && libc::ioctl(fd, libc::TIOCSWINSZ, &size) == 0
+            && libc::ptsname_r(fd, name.as_mut_ptr(), name.len()) == 0
+    };
+    assert!(done, "{}", std::io::Error::last_os_error());
+    // SAFETY: `ptsname_r` succeeded, so `name` ends with a nul.
+    let name = unsafe { CStr::from_ptr(name.as_ptr()) };
+    (window, open(name.to_str().expect("a path in ASCII")))
+}
+
+/// `sozu top` leaves when its terminal is closed, as when an SSH connection
+/// drops. It read the end of the terminal in a loop instead: a processor core and
+/// a lease on the metrics of the backends, until `kill -9`.
+///
+/// The terminal is not the controlling one of `sozu top`, so no signal helps.
+///
+/// TO SEE THIS RED: let `crossterm::event::poll` do the whole wait in
+/// `wait_for_input` (`crates/bin/src/ctl/top/render.rs`), or drop the `terminal`
+/// of `run` there when it is gone.
+#[test]
+#[ignore = "process-level: spawns a real main process and a worker; run from the dedicated CI step or with --ignored (see module docs)"]
+fn sozu_top_leaves_a_terminal_that_is_closed() {
+    let main = RunningMain::start();
+    let (mut ours, theirs) = terminal();
+
+    let mut top = main
+        .top(&[])
+        .stdin(theirs.try_clone().expect("a copy of the terminal"))
+        .stdout(theirs.try_clone().expect("a copy of the terminal"))
+        .stderr(theirs)
+        .spawn()
+        .expect("spawn sozu top");
+    // It draws, so it is in its loop.
+    let mut screen = Vec::new();
+    let mut chunk = [0; 4096];
+    while !String::from_utf8_lossy(&screen).contains("live") {
+        let read = ours.read(&mut chunk).expect("read the screen of sozu top");
+        screen.extend_from_slice(&chunk[..read]);
+    }
+
+    drop(ours);
+    let status = wait_at_most(&mut top, Duration::from_secs(30));
+    assert!(status.success(), "{status}");
 }

@@ -7,7 +7,9 @@
 //! `BeginSynchronizedUpdate` / `EndSynchronizedUpdate`) wraps each frame
 //! so tmux + iTerm2 see a single atomic paint instead of per-cell flicker.
 
-use std::io;
+use std::fs::File;
+use std::io::{self, IsTerminal};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -133,9 +135,101 @@ fn check_first_snapshot(app: &App, waited: Duration, limit: Duration) -> io::Res
     ))
 }
 
-/// Drive the TUI to completion. Returns when the user quits, the data
-/// channels close, or `tick_once` / `snapshot_frames` exhausts. The last two
-/// only count the frames that show metrics, and fail when none come.
+/// What [`wait_for_input`] found on the terminal.
+#[derive(Debug, PartialEq, Eq)]
+enum Input {
+    /// Nothing to read yet.
+    None,
+    /// `crossterm` has an event to give.
+    Event,
+    /// The terminal was closed, see [`is_gone`].
+    Gone,
+}
+
+/// The descriptor that `crossterm` reads the keys from: the standard input when
+/// it is a terminal, else the controlling terminal.
+fn open_input() -> io::Result<OwnedFd> {
+    let stdin = io::stdin();
+    if stdin.is_terminal() {
+        stdin.as_fd().try_clone_to_owned()
+    } else {
+        File::open("/dev/tty").map(OwnedFd::from)
+    }
+}
+
+/// Wait at most `timeout` for something to read on the terminal `input`, and
+/// return the events of `poll(2)`: none when there is nothing, or when a signal
+/// ended the wait.
+fn poll_terminal(input: BorrowedFd<'_>, timeout: Duration) -> libc::c_short {
+    let mut descriptor = libc::pollfd {
+        fd: input.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // Rounded up: the rest of a millisecond is not a wait of zero.
+    let millis = libc::c_int::try_from(timeout.as_micros().div_ceil(1000)).unwrap_or(i32::MAX);
+    // SAFETY: the pointer is to one `pollfd`, which lives until the call
+    // returns, and `input` keeps its descriptor open.
+    let ready = unsafe { libc::poll(&mut descriptor, 1, millis) };
+    if ready > 0 { descriptor.revents } else { 0 }
+}
+
+/// Whether [`poll_terminal`] found that nobody holds the other end any more: the
+/// window was closed, or the connection that carried the session dropped.
+fn is_gone(found: libc::c_short) -> bool {
+    found & libc::POLLHUP != 0
+}
+
+/// Wait at most `timeout` for an event of the terminal `input`.
+///
+/// `crossterm` must neither wait nor read once the terminal is gone: its `poll`
+/// reads the end of the terminal again and again, and does not return. The
+/// process then kept a processor core and its lease until `kill -9`, since a
+/// signal only sets a flag that the render loop has to read.
+fn wait_for_input(input: BorrowedFd<'_>, timeout: Duration) -> io::Result<Input> {
+    // First without waiting, for the events that `crossterm` read earlier along
+    // with another one: the descriptor no longer announces them.
+    for timeout in [Duration::ZERO, timeout] {
+        let found = poll_terminal(input, timeout);
+        if is_gone(found) {
+            return Ok(Input::Gone);
+        }
+        // macOS cannot wait on `/dev/tty` with `poll(2)`, and `crossterm` can.
+        let rest = if found & libc::POLLNVAL != 0 {
+            timeout
+        } else {
+            Duration::ZERO
+        };
+        // Even when there is nothing to read: a resize comes as a signal, which
+        // `crossterm` keeps for its next `poll`.
+        if poll(rest)? {
+            return Ok(Input::Event);
+        }
+    }
+    Ok(Input::None)
+}
+
+/// Draw one frame, in one synchronized update when `sync_output`.
+fn draw_frame(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &App,
+    skin: &Skin,
+    sync_output: bool,
+) -> io::Result<()> {
+    if sync_output {
+        execute!(io::stdout(), BeginSynchronizedUpdate)?;
+    }
+    terminal.draw(|f| draw(f, app, skin))?;
+    if sync_output {
+        execute!(io::stdout(), EndSynchronizedUpdate)?;
+    }
+    Ok(())
+}
+
+/// Drive the TUI to completion. Returns when the user quits, the terminal is
+/// gone, the data channels close, or `tick_once` / `snapshot_frames` exhausts.
+/// The last two only count the frames that show metrics, and fail when none
+/// come.
 pub fn run(
     cfg: RenderConfig,
     snapshots: Receiver<Snapshot>,
@@ -209,6 +303,13 @@ pub fn run(
     } else {
         Some(RawModeGuard::install(cfg.mouse)?)
     };
+    // A snapshot run reads no input: `crossterm` would open the controlling
+    // terminal, which may not exist.
+    let input = if snapshot_mode {
+        None
+    } else {
+        Some(open_input()?)
+    };
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = if snapshot_mode {
         // A fixed viewport is never sized from, nor resized to, the terminal.
@@ -271,24 +372,31 @@ pub fn run(
         // drains the channels about 30 times per second.
         let timeout = frame_clock.wait(Instant::now());
 
-        if snapshot_mode {
-            // crossterm's event reader opens the controlling terminal, so a
-            // snapshot run reads no input and only paces the loop.
-            std::thread::sleep(timeout);
-        } else if poll(timeout)? {
-            match read()? {
-                CtEvent::Key(key) if key.kind == KeyEventKind::Press => {
-                    handle_key(&mut app, key);
+        match &input {
+            None => std::thread::sleep(timeout),
+            Some(input) => match wait_for_input(input.as_fd(), timeout)? {
+                Input::None => {}
+                Input::Gone => {
+                    // As when the operator quits. When it is dropped, `terminal`
+                    // reports with `eprintln!` that it cannot show the cursor,
+                    // which panics if the standard error was the same terminal.
+                    std::mem::forget(terminal);
+                    return Ok(());
                 }
-                CtEvent::Resize(_, _) => {
-                    // ratatui re-queries the size on the next draw, but the
-                    // render loop's dirty-gate would otherwise skip that draw
-                    // on a quiet system. Mark the App dirty so the next frame
-                    // re-flows every pane into the new terminal area.
-                    app.mark_dirty();
-                }
-                _ => {}
-            }
+                Input::Event => match read()? {
+                    CtEvent::Key(key) if key.kind == KeyEventKind::Press => {
+                        handle_key(&mut app, key);
+                    }
+                    CtEvent::Resize(_, _) => {
+                        // ratatui re-queries the size on the next draw, but the
+                        // render loop's dirty-gate would otherwise skip that draw
+                        // on a quiet system. Mark the App dirty so the next frame
+                        // re-flows every pane into the new terminal area.
+                        app.mark_dirty();
+                    }
+                    _ => {}
+                },
+            },
         }
 
         // Frame cap: look at most once per RENDER_INTERVAL whether there is
@@ -306,12 +414,14 @@ pub fn run(
             if !ready_to_draw(&app, scripted) || !app.take_dirty() {
                 continue;
             }
-            if sync_output {
-                execute!(io::stdout(), BeginSynchronizedUpdate)?;
-            }
-            terminal.draw(|f| draw(f, &app, &skin))?;
-            if sync_output {
-                execute!(io::stdout(), EndSynchronizedUpdate)?;
+            if let Err(error) = draw_frame(&mut terminal, &app, &skin, sync_output) {
+                match &input {
+                    // The next wait finds it too, and ends the loop.
+                    Some(input) if is_gone(poll_terminal(input.as_fd(), Duration::ZERO)) => {
+                        continue;
+                    }
+                    _ => return Err(error),
+                }
             }
             frames_drawn += 1;
 
@@ -888,6 +998,12 @@ impl PanicHookGuard {
 
 impl Drop for PanicHookGuard {
     fn drop(&mut self) {
+        // `set_hook` panics on a thread that panics already, and that second
+        // panic would wait for ever, in the hook, for the lock taken below.
+        // The hook stays: it still calls the prior one.
+        if std::thread::panicking() {
+            return;
+        }
         if let Ok(mut g) = self.prior.lock()
             && let Some(prior) = g.take()
         {
@@ -898,6 +1014,8 @@ impl Drop for PanicHookGuard {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
 
     fn press(code: KeyCode) -> KeyEvent {
@@ -910,6 +1028,29 @@ mod tests {
         let mut app = App::new();
         let _ = app.take_dirty();
         app
+    }
+
+    /// A panic in the render loop ends its thread, so that `sozu top` leaves
+    /// with the message of the panic.
+    ///
+    /// TO SEE THIS RED: remove the look at `panicking` in the `Drop` of
+    /// `PanicHookGuard`.
+    #[test]
+    fn a_panic_while_the_hook_is_installed_ends_the_thread() {
+        let (ended, end) = crossbeam_channel::bounded::<()>(0);
+        let drawing = std::thread::spawn(move || {
+            let _ended = ended;
+            let _guard = PanicHookGuard::install(|| {});
+            panic!("this panic is the one of a test");
+        });
+        let ended = end.recv_timeout(Duration::from_secs(10));
+        if ended == Err(crossbeam_channel::RecvTimeoutError::Timeout) {
+            // The other thread keeps the lock that the hook takes, so an
+            // assertion that fails here would wait for it too.
+            let _ = io::stderr().write_all(b"the thread that panicked never ended\n");
+            std::process::exit(1);
+        }
+        assert!(drawing.join().is_err());
     }
 
     /// TO SEE THIS RED: move `next_frame` in `FrameClock::due` only when the

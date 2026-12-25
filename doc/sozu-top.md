@@ -82,7 +82,7 @@ scrollback and screen readers.
 | `:` / `F3` / `F4` | Open the command palette. |
 | `?` / `F1` | Toggle the help overlay: a popup listing these key bindings and the palette commands, drawn over the active pane. |
 | `Esc` | Cancel the palette, else close the help overlay, else remove the message of the status bar. |
-| `q` / `Q` / `Ctrl-C` / `F10` | Quit. SIGINT / SIGTERM also restore the terminal cleanly. |
+| `q` / `Q` / `Ctrl-C` / `F10` | Quit. SIGINT / SIGTERM also restore the terminal cleanly, and `sozu top` leaves when its terminal is closed. |
 
 The command palette (`:`) accepts `:overview`, `:cluster`, `:backend`,
 `:listener`, `:cert`, `:h2` and `:event` to jump to a tab (the plural
