@@ -5569,8 +5569,9 @@ impl ConnectionH2 {
     /// Per-stream idle deadlines guarantee each stream terminates if it stops making
     /// forward progress, regardless of connection-level liveness.
     ///
-    /// Timed-out streams receive RST_STREAM(CANCEL) and are immediately removed
-    /// from the streams map so they no longer count against MAX_CONCURRENT_STREAMS.
+    /// Timed-out streams receive RST_STREAM(CANCEL), or NO_ERROR behind a
+    /// complete response, and are immediately removed from the streams map so
+    /// they no longer count against MAX_CONCURRENT_STREAMS.
     /// Backend endpoints are notified and metrics are finalized.
     pub fn cancel_timed_out_streams<E, L>(&mut self, context: &mut Context<L>, endpoint: &mut E)
     where
@@ -5651,7 +5652,7 @@ impl ConnectionH2 {
             // `interest.insert(WRITABLE) + signal_pending_write` pair skipped
             // invariant 15.
             //
-            // The CANCEL is Sōzu's own decision (`RstOrigin::Local`), so it is
+            // The reset is Sōzu's own decision (`RstOrigin::Local`), so it is
             // not charged to the peer's MadeYouReset count: an idle stream is
             // also what a slow backend, a long poll or a paused download looks
             // like, and an idle stream pins one MAX_CONCURRENT_STREAMS slot for
@@ -5668,18 +5669,29 @@ impl ConnectionH2 {
             // connection error that takes down every stream of the shared
             // connection (sozu-proxy/sozu#1631, see the `Position::Client` arm
             // of `ConnectionH2::end_stream`).
+            let stream = self.stream_table.get(sid).map(|gid| &context.streams[gid]);
             let never_opened = matches!(self.position, Position::Client(..))
-                && self
-                    .stream_table
-                    .get(sid)
-                    .is_some_and(|gid| !context.streams[gid].front.consumed);
+                && stream.is_some_and(|stream| !stream.front.consumed);
+            // A client that was sent its whole response and does not end its
+            // request is told to keep the rest, without error (RFC 9113 §8.1).
+            let answered = self.position.is_server() && stream.is_some_and(is_answered);
+            // Once it ended it too, the stream is closed: the response only
+            // waits for the socket, and no frame may follow it (RFC 9113 §5.1).
+            let closed =
+                answered && stream.is_some_and(|stream| stream.front_received_end_of_stream);
+            let error = if answered {
+                H2Error::NoError
+            } else {
+                H2Error::Cancel
+            };
             let queued_before = self.control_tx.lifetime_queued();
-            if !never_opened {
-                let _ = self.enqueue_rst(sid, H2Error::Cancel, RstOrigin::Local);
+            let silent = never_opened || closed;
+            if !silent {
+                let _ = self.enqueue_rst(sid, error, RstOrigin::Local);
             }
             debug_assert!(
-                !never_opened || self.control_tx.lifetime_queued() == queued_before,
-                "a backend stream reaped before its HEADERS left must not be reset"
+                !silent || self.control_tx.lifetime_queued() == queued_before,
+                "a stream that the peer has not seen, or that is closed, must not be reset"
             );
 
             // Remove from streams map and recycle the context stream so the slot
@@ -15768,6 +15780,63 @@ pub(super) mod tests {
             .filter(|&&(_, _, id, _)| id == stream_id)
             .map(|&(kind, flags, ..)| (kind, flags & parser::FLAG_END_STREAM != 0))
             .collect()
+    }
+
+    /// The last frame of a response can wait for a client that stopped reading,
+    /// with its stream still on the table. Both sides have ended that stream: no
+    /// frame but PRIORITY may follow on it (RFC 9113 §5.1), so the reaper of
+    /// idle streams forgets it without a word. Any other one is reset, and the
+    /// client never reads both ends.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::cancel_timed_out_streams`, let
+    /// `closed` be `false`. RST_STREAM(NO_ERROR) then comes behind the response.
+    #[test]
+    fn an_idle_stream_that_both_sides_ended_is_not_reset() {
+        const BODY: &[u8] = &[b'b'; 100];
+        let mut ended_by_both = 0;
+        // Wherever the client stopped reading.
+        for taken in 0..200 {
+            let (_pool, mut connection, mut context, mut router, _peer) = two_requests_read(taken);
+            let first = connection.core.stream_table.get(1).expect("it is open");
+            queue_response_with_body(&mut connection, &mut context, first, BODY);
+            drive_both_ways(&mut connection, &mut context, &mut router);
+            if connection.core.stream_table.get(1).is_some() {
+                assert!(context.streams[first].front_received_end_of_stream);
+                ended_by_both += u32::from(is_answered(&context.streams[first]));
+            }
+
+            context.now += Duration::from_secs(31);
+            connection.cancel_timed_out_streams(&mut context, &mut EndpointClient(&mut router));
+            assert!(
+                connection.core.stream_table.is_empty(),
+                "premise: both streams were idle for too long"
+            );
+            connection.socket.budget = usize::MAX;
+            drive_both_ways(&mut connection, &mut context, &mut router);
+
+            let wire = &connection.socket.wire;
+            let frames = frames_of_stream(wire, 1);
+            let ends = |&(kind, end_stream): &(u8, bool)| kind == 3 || end_stream;
+            assert_eq!(
+                frames.iter().position(ends),
+                Some(frames.len() - 1),
+                "{taken} octets taken: the stream has one end, behind which nothing comes: \
+                 {frames:?}"
+            );
+            assert!(
+                frames.ends_with(&[(3, false)]) || data_on_wire(wire, 1) == BODY.len(),
+                "{taken} octets taken: a response that ends is whole: {frames:?}"
+            );
+            assert_eq!(
+                frames_of_stream(wire, 3),
+                [(3, false)],
+                "nobody answered this one"
+            );
+        }
+        assert!(
+            ended_by_both > 0,
+            "premise: the client stopped in the last frame"
+        );
     }
 
     /// The same block dropped while its stream stays parked:

@@ -2,7 +2,7 @@ family = "HTTP/2, timeouts"
 note = "Deadlines of a stream and of its connection."
 
 [[behaviour]]
-name = "A stream idle past the stream idle timeout is reset with RST_STREAM(CANCEL), and not before, even if the client keeps pinging"
+name = "A stream idle past the stream idle timeout is reset, and not before, even if the client keeps pinging: with CANCEL, or with NO_ERROR behind a whole response"
 tests = [
   "sozu_e2e::tests::h2_correctness_tests::test_h2_idle_stream_no_data_cancelled",
   "sozu_e2e::tests::h2_correctness_tests::test_h2_idle_stream_timeout_frees_slot",

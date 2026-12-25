@@ -608,6 +608,12 @@
 
 - A client that is slow to read gets the whole response of an HTTP/2 backend that closes its connection right behind it. Sōzu closed its side at once, with the rest of the response still to read there, and the client got `RST_STREAM` or a cut connection in place of that rest. The response of an HTTP/1.1 backend was already kept.
 
+<!-- changelog-slot:idle-stream-behind-its-response -->
+
+### Fixed
+
+- An HTTP/2 client that has the whole response, and never ends its request, gets `RST_STREAM(NO_ERROR)` once `h2_stream_idle_timeout_seconds` is over (RFC 9113 §8.1). It got `CANCEL`, for which a client may report a failure. A client that ended its request too gets no reset any more, since its stream is closed.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added

@@ -1662,7 +1662,12 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
   vector is closed). The progress accumulator is kept in lockstep with
   `stream_fc_stalled_since` at every arm/clear/evict site.
 
-- Action (both): queue `RST_STREAM(CANCEL)` via `enqueue_rst`, remove the wire-id
+- Action (both): queue `RST_STREAM(CANCEL)` via `enqueue_rst`. Behind a complete
+  response the code is NO_ERROR, on a frontend stream: its client only never
+  ended its request (RFC 9113 §8.1). Once the client ended it too, nothing is
+  queued: the stream is closed, and the end of the response waits for the socket
+  (§5.1). Pinned by `an_idle_answered_request_is_reset_without_error` and
+  `an_idle_stream_that_both_sides_ended_is_not_reset` (`h2.rs`). Then remove the wire-id
   mapping, mark the stream `Recycle` (on `Position::Server`; the `Position::Client`
   reap is finalized through the linked frontend's `end_stream`), notify the linked
   endpoint. The access-log reason discriminates them — `"H2::IdleTimeout"` vs
@@ -1671,7 +1676,7 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
   `MuxState::timeout`, so a fully-silent peer — which never triggers a read
   event — still has its window-stalled stream reaped; the timeout path consults
   `ConnectionH2::has_pending_control_write` and sets `should_write` so the queued
-  `RST_STREAM(CANCEL)` is flushed to the peer before close (`has_pending_write`
+  RST_STREAM is flushed to the peer before close (`has_pending_write`
   intentionally ignores `pending_rst_streams` because it gates connection close).
 - **Does** go through `enqueue_rst` (dedupe, pending-queue bound, `WRITABLE`
   arming — security review LISA-001; see §8.2) and feeds

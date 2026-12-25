@@ -3847,8 +3847,10 @@ fn e2e_h2_flood_rapid_reset_abusive_lifetime() {
 /// Open ten streams with `HEADERS(END_HEADERS)` but no `END_STREAM` and no
 /// `DATA`; the stream sits half-open forever absent the audit fix. With
 /// `h2_stream_idle_timeout_seconds = 2` configured on the listener, Sozu's
-/// `cancel_timed_out_streams()` scan must emit `RST_STREAM(CANCEL = 0x8)`
-/// for each half-open stream after roughly 2 seconds.
+/// `cancel_timed_out_streams()` scan must emit a `RST_STREAM`
+/// for each half-open stream after roughly 2 seconds. Its code is
+/// `NO_ERROR = 0x0`: the backend has answered each of these requests before
+/// its end, and the client keeps the response (RFC 9113 §8.1).
 ///
 /// Reference: audit Pass 4 Medium #3 / Pass 3 Low #6.
 fn try_h2_flow_per_stream_idle_timeout() -> State {
@@ -3922,13 +3924,13 @@ fn try_h2_flow_per_stream_idle_timeout() -> State {
     // server's `SETTINGS_ACK_TIMEOUT = 5 s` watchdog).
     let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(200)));
     h2_handshake_with_initial_window(&mut tls, 1_000_000);
-    // After handshake, widen the read timeout so the late RST_STREAM CANCELs
+    // After handshake, widen the read timeout so the late RST_STREAMs
     // emitted by sozu's per-stream idle scan can be observed without a
     // WouldBlock bail.
     let _ = tls.sock.set_read_timeout(Some(Duration::from_secs(5)));
 
     // Open 10 streams with HEADERS(END_HEADERS) — NO END_STREAM, NO DATA.
-    // Each one should get RST_STREAM(CANCEL) from sozu after ~1s.
+    // Each one should get RST_STREAM(NO_ERROR) from sozu after ~1s.
     let header_block = h2_basic_get_header_block();
     let stream_ids: Vec<u32> = (0..10u32).map(|i| i * 2 + 1).collect();
     for sid in &stream_ids {
@@ -3956,16 +3958,16 @@ fn try_h2_flow_per_stream_idle_timeout() -> State {
     let rst_streams = super::h2_utils::extract_rst_streams(&frames);
     let cancelled: Vec<u32> = rst_streams
         .iter()
-        .filter(|(_, ec)| *ec == 0x8 /* CANCEL */)
+        .filter(|(_, ec)| *ec == 0x0 /* NO_ERROR */)
         .map(|(sid, _)| *sid)
         .collect();
     println!(
-        "Per-stream idle timeout - observed RST_STREAM CANCELs on streams {cancelled:?} \
+        "Per-stream idle timeout - observed RST_STREAM NO_ERRORs on streams {cancelled:?} \
          (expected {:?})",
         stream_ids
     );
 
-    // All 10 streams must be CANCEL'd — the scan loop fired for each one.
+    // All 10 streams must be reset — the scan loop fired for each one.
     let got_all_cancels = cancelled.len() >= stream_ids.len();
 
     drop(tls);

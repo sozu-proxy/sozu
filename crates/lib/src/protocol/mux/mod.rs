@@ -4939,13 +4939,13 @@ impl<
             // response the peer refuses to drain by holding its receive window
             // shut — is reaped and its MAX_CONCURRENT_STREAMS slot freed, instead
             // of lingering until the 30-minute zombie checker. The reaper queues
-            // an `RST_STREAM(CANCEL)`; because `has_pending_write()` does NOT
+            // an RST_STREAM; because `has_pending_write()` does NOT
             // observe the `H2ControlTx` queue (it gates connection close, so a
             // queued RST must not read as "keep open"), set `should_write` via
             // the dedicated `has_pending_control_write()` probe so the reset is
             // actually flushed to the peer before the connection closes — without
             // it, a fully-silent peer's stalled stream is freed but the peer sees
-            // only EOF, never the RST(CANCEL).
+            // only EOF, never the reset.
             if let Connection::H2(h2) = &mut self.frontend {
                 h2.cancel_timed_out_streams(
                     &mut self.context,
@@ -14324,6 +14324,41 @@ mod tests {
                 h2_frames(&received)
             );
         }
+    }
+
+    /// The reaper of idle streams resets an answered request that its client
+    /// never ends with NO_ERROR (RFC 9113 §8.1): the client has its whole
+    /// response. CANCEL would report an error for it.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::cancel_timed_out_streams`, let
+    /// `answered` be `false`.
+    #[test]
+    fn an_idle_answered_request_is_reset_without_error() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut client) = h2_mux_past_preface(&pool);
+        let (_encoder, _backend) = answered_upload(&mut mux, &mut client, true);
+
+        mux.context.now = Instant::now() + 2 * STAGED_FRONT_TIMEOUT;
+        let Connection::H2(h2) = &mut mux.frontend else {
+            unreachable!("the frontend speaks HTTP/2")
+        };
+        h2.cancel_timed_out_streams(&mut mux.context, &mut EndpointClient(&mut mux.router));
+        assert!(
+            h2.core.has_pending_control_write(),
+            "premise: the stream was idle for too long"
+        );
+        ready_pass(&mut mux);
+
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while h2_reset_codes(&received, 1).is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the client must receive the reset of stream 1"
+            );
+            drain_into(&mut client, &mut received);
+        }
+        assert_eq!(h2_reset_codes(&received, 1), [H2Error::NoError as u32]);
     }
 
     /// The last answer that a half-closed client waits for can come from a
