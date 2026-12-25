@@ -44,8 +44,8 @@ use crate::{
         Pipe,
         pipe::WebSocketContext,
         proxy_protocol::{
-            expect::ExpectProxyProtocol, relay::RelayProxyProtocol, send::SendProxyProtocol,
-            source::ProxySourceGate,
+            expect::ExpectProxyProtocol, parser::parse_v2_header, relay::RelayProxyProtocol,
+            send::SendProxyProtocol, source::ProxySourceGate,
         },
         tcp_preread::{AlpnMatcher, PrereadConfig, shell::SniPreread},
     },
@@ -288,6 +288,7 @@ impl<N: Network> TcpSession<N> {
                 gauge_add!(names::protocol::PROXY_SEND, 1);
                 TcpStateMachine::SendProxyProtocol(
                     SendProxyProtocol::new(socket, frontend_token, request_id, None)
+                        .with_addresses(frontend_address, None)
                         .with_public_address(listener.borrow().configured_public_address()),
                 )
             }
@@ -459,7 +460,8 @@ impl<N: Network> TcpSession<N> {
                 rpp.addresses.as_ref().and_then(|pa| pa.source())
             }
             TcpStateMachine::SniPreread(preread) => preread.outcome().and_then(|o| o.proxy_source),
-            TcpStateMachine::SendProxyProtocol(_) | TcpStateMachine::FailedUpgrade(_) => None,
+            TcpStateMachine::SendProxyProtocol(spp) => spp.client(),
+            TcpStateMachine::FailedUpgrade(_) => None,
         }
         .or(self.frontend_address)
     }
@@ -945,6 +947,17 @@ impl<N: Network> TcpSession<N> {
 
         match proxy_protocol {
             Some(ProxyProtocolConfig::SendHeader) => {
+                // The inbound header goes no further. The one that takes its place names
+                // the same two ends.
+                let inbound = &frontend_buffer.data()[..outcome.content_offset];
+                let contacted = parse_v2_header(inbound)
+                    .ok()
+                    .and_then(|(_, header)| header.addr.destination());
+                debug_assert_eq!(
+                    contacted.is_some(),
+                    outcome.proxy_source.is_some(),
+                    "a PROXY header has the addresses of both ends, or of none"
+                );
                 frontend_buffer.consume(outcome.content_offset);
                 self.frontend_buffer = Some(frontend_buffer);
                 self.backend_buffer = Some(back_buffer);
@@ -955,6 +968,7 @@ impl<N: Network> TcpSession<N> {
                     request_id,
                     Some(backend_socket),
                 )
+                .with_addresses(outcome.proxy_source.or(self.frontend_address), contacted)
                 .with_public_address(self.listener.borrow().configured_public_address());
                 spp.frontend_readiness.event = frontend_event;
                 spp.backend_readiness.event = backend_event;
@@ -6972,6 +6986,9 @@ mod sni_routing_tests {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 254)), 5432),
         ];
 
+        /// All the timeouts.
+        const PATIENCE: Duration = Duration::from_secs(30);
+
         /// Its client already sent `request`, and it calls its backends in turn, from
         /// the first one.
         fn new(request: &[u8], backends_count: u8) -> Self {
@@ -6996,6 +7013,71 @@ mod sni_routing_tests {
             client: MemoryTransport,
             backends_count: u8,
         ) -> Self {
+            Self::open(backends_count, |[back, front], token, proxy| {
+                TcpSession::new(
+                    back,
+                    None,
+                    Some("memory".into()),
+                    Self::PATIENCE,
+                    Self::PATIENCE,
+                    Self::PATIENCE,
+                    front,
+                    token,
+                    Rc::new(RefCell::new(test_listener())),
+                    proxy_protocol,
+                    proxy,
+                    client,
+                    Self::ENDS[0],
+                    Duration::ZERO,
+                )
+            })
+        }
+
+        /// [`Self::behind`], on `listener`, which reads a PROXY header and calls the
+        /// cluster for the server name `example.com`.
+        fn routed_by_name(
+            mut listener: TcpListener,
+            proxy_protocol: Option<ProxyProtocolConfig>,
+            client: MemoryTransport,
+            backends_count: u8,
+        ) -> Self {
+            listener.config.expect_proxy = true;
+            listener
+                .insert_sni_route("example.com".to_owned(), vec![], "memory".into())
+                .expect("a valid server name");
+            Self::open(backends_count, |[back, front], token, proxy| {
+                proxy.borrow_mut().add_cluster(Cluster {
+                    cluster_id: "memory".to_owned(),
+                    proxy_protocol: proxy_protocol.map(Into::into),
+                    ..Default::default()
+                });
+                TcpSession::new_sni_preread(
+                    back,
+                    Self::PATIENCE,
+                    Self::PATIENCE,
+                    front,
+                    token,
+                    Rc::new(RefCell::new(listener)),
+                    proxy,
+                    client,
+                    Self::ENDS[0],
+                    Duration::ZERO,
+                    Self::PATIENCE,
+                    16_384,
+                )
+            })
+        }
+
+        /// A session that `build` makes with two buffers, back and front, its token and
+        /// its proxy.
+        fn open(
+            backends_count: u8,
+            build: impl FnOnce(
+                [Checkout; 2],
+                Token,
+                Rc<RefCell<TcpProxy<MemoryNetwork>>>,
+            ) -> TcpSession<MemoryNetwork>,
+        ) -> Self {
             let ServerParts {
                 sessions,
                 pool,
@@ -7014,23 +7096,12 @@ mod sni_routing_tests {
             }
             let listed = backends.borrow().backends["memory"].backends().to_vec();
             let proxy = TcpProxy::new(MemoryNetwork, sessions.clone(), pool.clone(), backends);
-            let checkout = || pool.borrow_mut().checkout().expect("a buffer of the pool");
+            let checkout = |_| pool.borrow_mut().checkout().expect("a buffer of the pool");
             let front_token = Token(sessions.borrow().slab.vacant_key());
-            let session = Rc::new(RefCell::new(TcpSession::new(
-                checkout(),
-                None,
-                Some("memory".into()),
-                Duration::from_secs(30),
-                Duration::from_secs(30),
-                Duration::from_secs(30),
-                checkout(),
+            let session = Rc::new(RefCell::new(build(
+                [(); 2].map(checkout),
                 front_token,
-                Rc::new(RefCell::new(test_listener())),
-                proxy_protocol,
                 Rc::new(RefCell::new(proxy)),
-                client,
-                Self::ENDS[0],
-                Duration::ZERO,
             )));
             sessions.borrow_mut().slab.insert(session.clone());
             MemorySession {
@@ -7144,6 +7215,92 @@ mod sni_routing_tests {
                 "{proxy_protocol:?}: {expected:?} in {lines:?}"
             );
         }
+    }
+
+    /// Behind another proxy, the header that Sōzu writes tells of the client and of the
+    /// address that this proxy named, as the access log does. The connection only knows
+    /// the proxy and Sōzu: they are told when the header it sent has no address, as for
+    /// its own health checks.
+    ///
+    /// To SEE THIS RED: drop `with_addresses` from the `SendHeader` arm of
+    /// `TcpSession::upgrade_sni_preread`. The backend is then told of the proxy.
+    #[test]
+    fn a_header_sent_behind_another_one_tells_of_the_same_client() {
+        let [proxy, sozu] = MemorySession::ENDS;
+        let client = SocketAddr::from(([203, 0, 113, 7], 51_234));
+        let called = SocketAddr::from(([203, 0, 113, 10], 443));
+        let public = SocketAddr::from(([203, 0, 113, 20], 443));
+        let hello = minimal_client_hello_wire("example.com");
+        for (command, public_address, [source, destination]) in [
+            (Command::Proxy, None, [client, called]),
+            (Command::Proxy, Some(public), [client, public]),
+            (Command::Local, None, [proxy, sozu]),
+        ] {
+            let inbound = HeaderV2::new(command, client, called).into_bytes();
+            let request = [&inbound[..], &hello].concat();
+            let outbound = HeaderV2::new(Command::Proxy, source, destination).into_bytes();
+            let expected = [&outbound[..], &hello].concat();
+            let output = crate::capture_test_logs(move || {
+                let mut listener = test_listener();
+                listener.config.public_address = public_address.map(Into::into);
+                let memory = MemorySession::routed_by_name(
+                    listener,
+                    Some(ProxyProtocolConfig::SendHeader),
+                    MemorySession::client(&request),
+                    1,
+                );
+                assert!(memory.event(memory.front_token, Ready::READABLE));
+                memory.with_backend(|backend| backend.room = 3);
+                assert!(memory.event(memory.back_token(), Ready::WRITABLE));
+                let told = memory.session.borrow().effective_session_address();
+                assert_eq!(told, Some(source), "before the header is out");
+                memory.with_backend(|backend| backend.room = 1_000);
+                assert!(memory.event(memory.back_token(), Ready::WRITABLE));
+                memory.with_backend(|backend| assert_eq!(backend.sent, expected));
+                assert!(!memory.event(memory.front_token, Ready::HUP));
+            });
+
+            let lines: Vec<&str> = output.lines().filter(|l| l.contains("ACCESS")).collect();
+            let expected = format!(" memory memory-1] {source} 192.0.2.1:5432 ");
+            assert!(
+                matches!(lines[..], [line] if line.contains(&expected)),
+                "{expected:?} in {lines:?}"
+            );
+        }
+    }
+
+    /// A client that resets while its backend is called is announced and logged as any
+    /// other. The session knows it from `accept(2)`: its socket has no peer any more.
+    ///
+    /// To SEE THIS RED: drop `with_addresses` from the `SendHeader` arm of
+    /// `TcpSession::new`. The session then closes as soon as the backend accepts, without
+    /// a line in the access log.
+    #[test]
+    fn a_client_that_reset_is_still_announced_and_logged() {
+        let output = crate::capture_test_logs(|| {
+            let [client, called] = MemorySession::ENDS;
+            let transport = MemoryTransport {
+                peer: None,
+                reset: true,
+                error: std::cell::Cell::new(Some(ErrorKind::ConnectionReset)),
+                ..MemorySession::client(b"")
+            };
+            let send = Some(ProxyProtocolConfig::SendHeader);
+            let memory = MemorySession::behind(send, transport, 1);
+            assert!(memory.event(memory.front_token, Ready::WRITABLE));
+            assert!(memory.event(memory.back_token(), Ready::WRITABLE));
+            let header = HeaderV2::new(Command::Proxy, client, called).into_bytes();
+            memory.with_backend(|backend| assert_eq!(backend.sent, header));
+            let everything = Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR;
+            assert!(!memory.event(memory.front_token, everything));
+        });
+
+        let lines: Vec<&str> = output.lines().filter(|l| l.contains("ACCESS")).collect();
+        let expected = " memory memory-1] 198.51.100.1:40000 192.0.2.1:5432 ";
+        assert!(
+            matches!(lines[..], [line] if line.contains(expected)),
+            "{expected:?} in {lines:?}"
+        );
     }
 
     /// `drain_timeout_seconds` set on a running listener holds for the sessions that it has

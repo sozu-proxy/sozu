@@ -2,8 +2,8 @@
 //!
 //! Synthesises a PROXY-v2 header (`HeaderV2`) describing the original
 //! client and emits it on a freshly opened backend connection before the
-//! TCP/TLS payload begins. Used when the front-end accepted a non-PROXY
-//! connection but the configured backend expects PROXY-v2 metadata.
+//! TCP/TLS payload begins. Used when the configured backend expects PROXY-v2
+//! metadata and there is no received header to relay.
 
 use std::{cell::RefCell, io::ErrorKind, net::SocketAddr, rc::Rc};
 
@@ -69,9 +69,13 @@ pub struct SendProxyProtocol<S: Transport> {
     pub frontend: S,
     pub header: Option<Vec<u8>>,
     pub request_id: Ulid,
+    /// The client that the header announces and that the access log names: see
+    /// [`Self::with_addresses`].
+    client: Option<SocketAddr>,
+    /// The address that this client connected to: see [`Self::with_addresses`].
+    contacted: Option<SocketAddr>,
     /// The `public_address` of the listener, which the header names as its
-    /// destination instead of the local address of the connection
-    /// ([`announced_destination`]).
+    /// destination instead of `contacted` ([`announced_destination`]).
     public_address: Option<SocketAddr>,
 }
 
@@ -98,8 +102,25 @@ impl<S: Transport> SendProxyProtocol<S> {
                 event: Ready::EMPTY,
             },
             cursor_header: 0,
+            client: None,
+            contacted: None,
             public_address: None,
         }
+    }
+
+    /// This state, announcing `client`, which connected to `contacted`.
+    ///
+    /// The two ends of the frontend connection stand for the addresses that are left out.
+    /// They are not always the right ones: behind a proxy that sends its own PROXY header,
+    /// they are this proxy and Sōzu. And a connection that was reset has no peer any more.
+    pub fn with_addresses(
+        mut self,
+        client: Option<SocketAddr>,
+        contacted: Option<SocketAddr>,
+    ) -> Self {
+        self.client = client;
+        self.contacted = contacted;
+        self
     }
 
     /// This state, announcing `public_address` as the address the client
@@ -119,13 +140,13 @@ impl<S: Transport> SendProxyProtocol<S> {
 
         // Generate the proxy protocol header if not already exist.
         if self.header.is_none()
-            && let Some(local_addr) = self.frontend.local_addr()
+            && let Some(contacted) = self.contacted.or_else(|| self.frontend.local_addr())
         {
-            let Some(frontend_addr) = self.frontend.peer_addr() else {
+            let Some(client) = self.client() else {
                 return SessionResult::Close;
             };
-            let destination = announced_destination(frontend_addr, self.public_address, local_addr);
-            let v2 = HeaderV2::new(Command::Proxy, frontend_addr, destination);
+            let destination = announced_destination(client, self.public_address, contacted);
+            let v2 = HeaderV2::new(Command::Proxy, client, destination);
             let declared_len = v2.len();
             let serialized = ProxyProtocolHeader::V2(v2).into_bytes();
             // Send postcondition: the byte vector we will stream out is
@@ -204,6 +225,11 @@ impl<S: Transport> SendProxyProtocol<S> {
         SessionResult::Close
     }
 
+    /// The client that this state announces.
+    pub fn client(&self) -> Option<SocketAddr> {
+        self.client.or_else(|| self.frontend.peer_addr())
+    }
+
     pub fn back_socket(&self) -> Option<&S> {
         self.backend.as_ref()
     }
@@ -237,7 +263,7 @@ impl<S: Transport> SendProxyProtocol<S> {
         listener: Rc<RefCell<TcpListener>>,
     ) -> Pipe<S, TcpListener, S> {
         let backend_socket = self.backend.take().unwrap();
-        let addr = self.frontend.peer_addr();
+        let addr = self.client();
 
         let mut pipe = Pipe::new(
             back_buf,
@@ -385,6 +411,44 @@ mod send_test {
             header.addr.destination(),
             Some("10.0.0.7:8443".parse().unwrap())
         );
+    }
+
+    /// A session knows its client from `accept(2)`, or from the PROXY header that another
+    /// proxy sent. Its socket names this other proxy, or nobody once the client reset.
+    ///
+    /// To SEE THIS RED: return `self.frontend.peer_addr()` from
+    /// `SendProxyProtocol::client`.
+    #[test]
+    fn the_client_that_the_session_knows_is_announced_whatever_its_socket_says() {
+        let parse = |address: &str| -> SocketAddr { address.parse().expect("an address") };
+        let client = parse("[2001:db8::7]:51234");
+        let contacted = parse("[2001:db8::a]:443");
+        for ends in [None, Some(["192.0.2.1:4321", "10.0.0.7:8443"])] {
+            let [peer, local] = ends.map_or([None; 2], |ends| ends.map(parse).map(Some));
+            let mut send_pp = SendProxyProtocol::new(
+                MemoryTransport {
+                    peer,
+                    local,
+                    ..Default::default()
+                },
+                Token(0),
+                Ulid::generate(),
+                Some(MemoryTransport {
+                    room: 1024,
+                    ..Default::default()
+                }),
+            )
+            .with_addresses(Some(client), Some(contacted));
+            assert_eq!(send_pp.client(), Some(client));
+            assert_eq!(
+                send_pp.back_writable(&mut SessionMetrics::new(None)),
+                SessionResult::Upgrade
+            );
+            assert_eq!(
+                send_pp.back_socket().expect("a backend").sent,
+                HeaderV2::new(Command::Proxy, client, contacted).into_bytes()
+            );
+        }
     }
 
     #[test]

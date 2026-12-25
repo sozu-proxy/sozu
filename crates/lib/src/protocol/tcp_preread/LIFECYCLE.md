@@ -202,7 +202,7 @@ statement of wire-order per branch:
 
 | Cluster's `proxy_protocol` | What happens to the inbound PPv2 prefix (if any) | Wire order to backend | Code |
 |---|---|---|---|
-| `Some(SendHeader)` | Consumed (`frontend_buffer.consume(content_offset)` in the `SendHeader` arm) | `[synth PPv2 header][ClientHello...]` — Sōzu synthesizes its OWN header | `upgrade_sni_preread` → `TcpStateMachine::SendProxyProtocol`, then one more `ready()` cycle through `upgrade_send` into `Pipe` |
+| `Some(SendHeader)` | Consumed (`frontend_buffer.consume(content_offset)` in the `SendHeader` arm) | `[synth PPv2 header][ClientHello...]` — Sōzu synthesizes its OWN header, which names the two ends that the inbound one named, if it did | `upgrade_sni_preread` → `TcpStateMachine::SendProxyProtocol`, then one more `ready()` cycle through `upgrade_send` into `Pipe` |
 | `Some(ExpectHeader)` \| `None` | Consumed (same `consume` in the `ExpectHeader`/`None` arm) | `[ClientHello...]` only — Sōzu terminates the inbound header locally; the backend never sees a PROXY header at all (a `None`-proxy_protocol cluster on an `expect_proxy` listener must not leak a stray inbound prefix either: that backend expects no PROXY header, so none may reach it — inferred by symmetry with `SendHeader`'s never-two-headers wire-order rule) | `build_pipe_from_preread`, directly into `Pipe` |
 | `Some(RelayHeader)` | **NOT** consumed | `[inbound PPv2 header][ClientHello...]` — the already-parsed inbound header IS the header this backend expects, replayed verbatim | `build_pipe_from_preread`, directly into `Pipe` |
 

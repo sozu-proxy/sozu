@@ -7710,6 +7710,14 @@ the other family than `public_address`, the local address is announced. For an
 IPv4 client that a listener bound to `[::]` accepted, an IPv4 `public_address` is
 written in its IPv4-mapped form, as the client address is.
 
+A listener with `expect_proxy = true` relays the header that it receives (see
+below). One case still sends a new header: a cluster added at runtime with
+`sozu cluster add --send-proxy`, without `--expect-proxy`, that such a listener
+calls for a server name (`sni`). The new header names the client of the header
+that Sōzu received and, unless the listener has a `public_address`, its
+destination. When the received header has no address, it names the two ends of the
+connection.
+
 UDP clusters have the same rule, with their own key: see `send_proxy_protocol` in
 the settings of UDP clusters.
 
