@@ -82,7 +82,7 @@ tests = [
 [[behaviour]]
 name = "The lifetime limit on PING and on SETTINGS frames is 200,000 each, and the end of a flood window does not forgive them"
 tests = []
-gap = "The only test forces the counters to their maximum and checks the metric names."
+gap = "No test of the initial state. `mux::h2_flood_detector::tests::test_flood_detector_ping_and_settings_lifetime_caps_do_not_decay` proves it since."
 
 [[behaviour]]
 name = "A flood of empty DATA frames ends the connection with GOAWAY(ENHANCE_YOUR_CALM)"
@@ -104,7 +104,7 @@ tests = ["sozu_e2e::tests::h2_security_tests::test_h2_data_flood_with_padding"]
 [[behaviour]]
 name = "A flood of DATA frames holding only padding ends the connection with GOAWAY(ENHANCE_YOUR_CALM)"
 tests = []
-gap = "test_h2_data_flood_with_padding also passes when the flood is not refused, as long as the worker survives."
+gap = "No test of the initial state. `mux::h2::tests::a_flood_of_data_frames_that_hold_only_padding_ends_the_connection` proves it since."
 
 [[behaviour]]
 name = "A CONTINUATION flood ends the connection with GOAWAY(ENHANCE_YOUR_CALM)"
@@ -186,7 +186,7 @@ tests = ["sozu_e2e::tests::h2_security_tests::e2e_h2_flood_window_update_on_clos
 [[behaviour]]
 name = "An HTTP/2 backend that floods PING, SETTINGS or WINDOW_UPDATE frames loses its connection with GOAWAY(ENHANCE_YOUR_CALM)"
 tests = []
-gap = "The three upstream flood tests never set cluster.http2, so Sōzu speaks HTTP/1.1 to the mock backend."
+gap = "No test of the initial state. `mux::h2::tests::a_backend_that_floods_control_frames_loses_its_connection` proves it since."
 
 [[behaviour]]
 name = "Too many minor protocol anomalies (glitches) in one window end the connection with ENHANCE_YOUR_CALM"
@@ -226,7 +226,7 @@ tests = [
 [[behaviour]]
 name = "A burst of 1000 refused streams within a minute halves the number of concurrent streams Sōzu accepts"
 tests = []
-gap = "The only test stays one refusal below the threshold in each window."
+gap = "No test of the initial state. `mux::h2::tests::a_thousand_streams_refused_within_a_minute_halve_the_stream_limit` proves it since."
 
 [[behaviour]]
 name = "A client that repeats GOAWAY while its stream is in flight gets GOAWAY(ENHANCE_YOUR_CALM)"

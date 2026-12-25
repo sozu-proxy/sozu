@@ -15096,6 +15096,174 @@ pub(super) mod tests {
         }
     }
 
+    /// Flood limits of `limit` frames within a window for PING, SETTINGS, DATA
+    /// without data, and WINDOW_UPDATE on the connection. The others are the
+    /// default ones.
+    fn frame_flood_limits(limit: u32) -> H2FloodConfig {
+        H2FloodConfig::from_optional(
+            None,
+            Some(limit),
+            Some(limit),
+            Some(limit),
+            Some(limit),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// A DATA frame that holds nothing but padding costs work and brings nothing,
+    /// as an empty one (CVE-2019-9518): a flood of them ends the connection. One
+    /// octet of data makes each of them a frame like any other.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::handle_data_frame`, count as empty a
+    /// frame whose `wire_payload_len` is 0.
+    #[test]
+    fn a_flood_of_data_frames_that_hold_only_padding_ends_the_connection() {
+        const LIMIT: u32 = 20;
+        for (data, count, ended) in [
+            (&b""[..], LIMIT, None),
+            (b"", LIMIT + 1, Some(H2Error::EnhanceYourCalm as u32)),
+            (b"x", 3 * LIMIT, None),
+        ] {
+            let (_pool, mut connection, mut context, mut router, _peer) =
+                two_requests_read(usize::MAX);
+            connection.core.flood_detector = h2_flood_detector::H2FloodDetector::new(
+                frame_flood_limits(LIMIT),
+                connection.core.now,
+            );
+            let mut wire = static_post_headers(5);
+            for _ in 0..count {
+                wire.extend(padded_data_frame(5, data));
+            }
+            let frames = frames_after(&mut connection, &mut context, &mut router, &wire);
+            assert_eq!(
+                error_code_of(&frames, 7, 0),
+                ended,
+                "{count} frames with {} octets of data",
+                data.len()
+            );
+        }
+    }
+
+    /// A backend is held to the same limits as a client on the frames that cost
+    /// more to answer than to send: past them its connection ends with
+    /// GOAWAY(ENHANCE_YOUR_CALM), and it gets no other request.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::handle_ping_frame`,
+    /// `ConnectionH2::handle_settings_frame` or
+    /// `ConnectionH2::handle_window_update_frame`, count the frame of a client
+    /// only.
+    #[test]
+    fn a_backend_that_floods_control_frames_loses_its_connection() {
+        const LIMIT: u32 = 20;
+        for (name, frame) in [
+            ("PING", orphan_frame(6, 0, 0, 8, &[0; 8])),
+            ("SETTINGS", settings_frame_of(&[])),
+            ("WINDOW_UPDATE", window_update_frame(0, 1)),
+        ] {
+            for (count, ended) in [
+                (LIMIT, None),
+                (LIMIT + 1, Some(H2Error::EnhanceYourCalm as u32)),
+            ] {
+                let pool = make_pool_for_invariant_16();
+                let mut backend = paced_backend(&pool, usize::MAX);
+                let mut context = test_context(&pool);
+                let mut router = Router::new(Duration::from_secs(30), Duration::from_secs(30));
+                backend.core.flood_detector = h2_flood_detector::H2FloodDetector::new(
+                    frame_flood_limits(LIMIT),
+                    backend.core.now,
+                );
+                let wire = frame.repeat(count as usize);
+                let frames = frames_after(&mut backend, &mut context, &mut router, &wire);
+                assert_eq!(error_code_of(&frames, 7, 0), ended, "{count} {name}");
+
+                let gid = context
+                    .create_stream(Ulid::generate(), 1 << 16)
+                    .expect("test context must create a stream");
+                queue_backend_request(&mut context, gid, b"key");
+                context.link_stream(gid, mio::Token(1));
+                assert_eq!(
+                    backend.start_stream(gid, &mut context),
+                    ended.is_none(),
+                    "{count} {name}"
+                );
+            }
+        }
+    }
+
+    /// A client that has a thousand streams refused within a minute opens too
+    /// many of them at once: Sōzu takes half as many from then on.
+    ///
+    /// TO SEE THIS RED: change `BACKPRESSURE_REFUSAL_THRESHOLD` or
+    /// `BACKPRESSURE_WINDOW_DURATION`, or drop the call to
+    /// `record_refusal_for_backpressure` from
+    /// `ConnectionH2::refuse_stream_and_discard`.
+    #[test]
+    fn a_thousand_streams_refused_within_a_minute_halve_the_stream_limit() {
+        const LIMIT: u32 = 4;
+        const MINUTE: Duration = Duration::from_secs(60);
+        let almost_a_minute = MINUTE - Duration::from_millis(1);
+        for (refused, pause, refused_later, accepted) in [
+            (999, Duration::ZERO, 0, LIMIT),
+            (1000, Duration::ZERO, 0, LIMIT / 2),
+            (999, almost_a_minute, 1, LIMIT / 2),
+            (999, MINUTE, 1, LIMIT),
+        ] {
+            let (_pool, mut connection, mut context, mut router, _peer) =
+                two_requests_read(usize::MAX);
+            connection.core.stream_idle_timeout = 2 * MINUTE;
+            connection
+                .core
+                .local_settings
+                .settings_max_concurrent_streams = LIMIT;
+            let mut ids = (5..).step_by(2);
+            // Ask for `count` streams, and answer how many were refused.
+            let mut ask = |connection: &mut _, context: &mut Context<_>, count: usize| {
+                let asked: Vec<StreamId> = ids.by_ref().take(count).collect();
+                let mut frames = Vec::new();
+                for some in asked.chunks(100) {
+                    let wire: Vec<u8> = some.iter().copied().flat_map(static_get_headers).collect();
+                    frames = frames_after(connection, context, &mut router, &wire);
+                }
+                let refusal = (H2Error::RefusedStream as u32).to_be_bytes();
+                frames
+                    .iter()
+                    .filter(|(kind, _, id, payload)| {
+                        *kind == 3 && asked.contains(id) && payload[..] == refusal
+                    })
+                    .count()
+            };
+
+            // Streams 1 and 3 are open: two more fill the limit.
+            assert_eq!(ask(&mut connection, &mut context, 2), 0, "premise");
+            assert_eq!(ask(&mut connection, &mut context, refused), refused);
+            context.now += pause;
+            assert_eq!(
+                ask(&mut connection, &mut context, refused_later),
+                refused_later
+            );
+
+            answer_404(
+                &mut connection,
+                &mut context,
+                &mut Router::new(Duration::from_secs(30), Duration::from_secs(30)),
+            );
+            assert_eq!(connection.core.stream_table.len(), 0, "premise");
+            assert_eq!(
+                ask(&mut connection, &mut context, LIMIT as usize),
+                (LIMIT - accepted) as usize,
+                "{refused} refused, then {refused_later} after {pause:?}"
+            );
+        }
+    }
+
     /// sozu-proxy/sozu#1632, GOAWAY form: the backend refuses the stream
     /// (`last_stream_id` below it) after its HEADERS were encoded but not
     /// sent. It was not processed, but its request cannot be sent anywhere

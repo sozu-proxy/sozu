@@ -1929,6 +1929,51 @@ mod tests {
         assert!(detector.check_flood(base + FLOOD_WINDOW_DURATION).is_none());
     }
 
+    /// The PING and the SETTINGS frames of a connection are also counted over its
+    /// whole life, 200,000 of each at most: the end of a window halves the counts
+    /// of that window, and forgives nothing of those two.
+    ///
+    /// TO SEE THIS RED: change `DEFAULT_MAX_PING_LIFETIME` or
+    /// `DEFAULT_MAX_SETTINGS_LIFETIME`, or halve the two counts in
+    /// `H2FloodDetector::maybe_reset_window` with the others.
+    #[test]
+    fn test_flood_detector_ping_and_settings_lifetime_caps_do_not_decay() {
+        const LIFETIME: u32 = 200_000;
+        // Below the rate that ends a connection, for either frame.
+        const PER_WINDOW: u32 = 400;
+        let ping: fn(&mut H2FloodDetector) = H2FloodDetector::record_ping_frame;
+        for (record, reason) in [
+            (ping, "PING lifetime"),
+            (H2FloodDetector::record_settings_frame, "SETTINGS lifetime"),
+        ] {
+            let mut now = Instant::now();
+            let mut detector = H2FloodDetector::new(H2FloodConfig::default(), now);
+            for received in 1..=LIFETIME {
+                record(&mut detector);
+                assert!(
+                    detector.check_flood(now).is_none(),
+                    "{reason}: {received} frames are allowed"
+                );
+                if received % PER_WINDOW == 0 {
+                    now += FLOOD_WINDOW_DURATION;
+                }
+            }
+            now += 1000 * FLOOD_WINDOW_DURATION;
+            assert!(
+                detector.check_flood(now).is_none(),
+                "{reason}: still allowed"
+            );
+
+            record(&mut detector);
+            let violation = detector.check_flood(now).expect("one frame too many");
+            assert_eq!(violation.error, H2Error::EnhanceYourCalm);
+            assert_eq!(
+                (violation.reason, violation.count, violation.threshold),
+                (reason, u64::from(LIFETIME) + 1, u64::from(LIFETIME))
+            );
+        }
+    }
+
     #[test]
     fn test_flood_detector_lifetime_rst_cap_triggers_enhance_your_calm() {
         // CVE-2023-44487 Rapid Reset: a patient attacker that stays under
