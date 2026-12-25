@@ -56,7 +56,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/2, writing messages](#http2-writing-messages) | 40 | 93 | 1 |  | 3 |
 | [HTTP/2, flow control](#http2-flow-control) | 35 | 42 | 14 | 3 | 1 |
 | [HTTP/2, scheduling and priorities](#http2-scheduling-and-priorities) | 38 | 65 | 17 |  | 2 |
-| [HTTP/2, streams](#http2-streams) | 37 | 41 | 26 | 3 |  |
+| [HTTP/2, streams](#http2-streams) | 38 | 41 | 26 | 3 | 1 |
 | [HTTP/2, GOAWAY and shutdown](#http2-goaway-and-shutdown) | 44 | 50 | 24 |  | 2 |
 | [HTTP/2, timeouts](#http2-timeouts) | 26 | 21 | 15 | 1 | 2 |
 | [HTTP/2, flood protection](#http2-flood-protection) | 65 | 81 | 19 |  | 4 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 53 | 45 | 75 |  | 15 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1326 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1327 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -1202,6 +1202,7 @@ How a stream opens, ends and gives its slot back.
 | A configuration reload applies to the next request of an open connection, not to the one in progress<br><sub>`sozu_lib::protocol::mux::tests::a_listener_reload_between_two_streams_moves_only_the_second`</sub> | 1 |  |  |  |
 | A client that disconnects in the middle of an upload leaves the worker able to serve new connections<br><sub>`sozu_e2e::tests::h2_tests::test_h2_client_disconnect_mid_upload`</sub> |  | 1 |  |  |
 | A client that hangs up once its response is complete does not make the event loop spin<br><sub>`sozu_e2e::tests::h2_tests::test_h2_frontend_hangup_does_not_spin`</sub> |  | 1 |  |  |
+| A client that ends its side of the connection inside a frame that Sōzu ignores gets its other responses, and its session ends with them<br><sub>**Gap:** The initial state waited for the rest of that frame until a timeout. `a_client_that_ends_inside_a_dropped_frame_has_its_other_answers` came with the fix, and `a_dropped_frame_ends_with_the_last_octets_of_a_tls_client` for a client behind TLS.</sub> |  |  |  |  |
 | However its frames are split and interleaved, a connection never has more open streams than configured, and those past the limit are refused with REFUSED_STREAM<br><sub>`h2_simulation::h2_concurrent_stream_ceiling_holds_under_adversarial_interleaving`</sub><br><sub>`h2_simulation::h2_simulation_replays_known_seed`</sub><br><sub>`h2_simulation::h2_simulation_seed_sweep`</sub> |  |  | 3 |  |
 
 ## HTTP/2, GOAWAY and shutdown

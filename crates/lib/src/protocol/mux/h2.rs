@@ -2190,6 +2190,27 @@ impl ConnectionH2 {
             .set_expect_read(Some((H2StreamId::Zero, 9)));
     }
 
+    /// The frame that was dropped as it came is over, or never comes whole.
+    ///
+    /// The writable arm of `Discard` withdraws WRITABLE (see
+    /// `Self::dispatch_writable_state`), and it also swallows what armed it
+    /// while the payload was being read: a response a backend queued on another
+    /// stream, a parked write, a frame queued behind the RST_STREAM. Those
+    /// wake-ups are edges that do not come back, so raise one for the write pass
+    /// `Header` runs. It settles in that pass: `finalize_write` withdraws the
+    /// interest again once nothing is left.
+    fn end_discard(&mut self) {
+        debug_assert!(
+            matches!(self.state, H2State::Discard) && self.discarded_field_block.is_none(),
+            "only a frame that is dropped ends this way, its field block decoded or given up"
+        );
+        self.attribute_bytes_to_overhead();
+        self.expect_header();
+        if !self.readiness.interest.is_writable() {
+            self.readiness.arm_writable();
+        }
+    }
+
     /// Process the `H2State::Header` state: parse a 9-byte frame header from
     /// `self.zero`, validate the stream, create new streams if needed, and
     /// transition to `H2State::Frame` for the payload.
@@ -2966,7 +2987,21 @@ impl ConnectionH2 {
                 self.metric_events.push(event);
                 self.bytes.zero_bytes_read += size;
                 self.input_ended |= matches!(status, SocketResult::Closed | SocketResult::Error);
-                if update_readiness_after_read(size, status, &mut self.readiness) {
+                // The rest of a frame that is dropped never comes once the peer
+                // has ended the connection, and the streams wait for its end to
+                // write. The last octets can come with that end: a TLS
+                // connection answers both at once (`FrontRustls::socket_read`).
+                let missing = self.stream_table.expect_read().map_or(0, |(_, left)| left);
+                let cut_short =
+                    self.input_ended && matches!(self.state, H2State::Discard) && size < missing;
+                let nothing_came = update_readiness_after_read(size, status, &mut self.readiness);
+                if nothing_came || cut_short {
+                    if cut_short {
+                        if self.discarded_field_block.take().is_some() {
+                            kawa.storage.clear();
+                        }
+                        self.end_discard();
+                    }
                     if matches!(self.position, Position::Server)
                         && self.drain.draining()
                         && matches!(status, SocketResult::Closed | SocketResult::Error)
@@ -3054,19 +3089,7 @@ impl ConnectionH2 {
                     }
                     kawa.storage.clear();
                 }
-                self.attribute_bytes_to_overhead();
-                self.expect_header();
-                // The writable arm of `Discard` withdraws WRITABLE (see
-                // `Self::dispatch_writable_state`), and it also swallows what
-                // armed it while the payload was being read: a response a
-                // backend queued on another stream, a parked write, a frame
-                // queued behind the RST_STREAM. Those wake-ups are edges
-                // that do not come back, so raise one for the write pass
-                // `Header` runs. It settles in that pass: `finalize_write`
-                // withdraws the interest again once nothing is left.
-                if !self.readiness.interest.is_writable() {
-                    self.readiness.arm_writable();
-                }
+                self.end_discard();
             }
             (H2State::ClientPreface, Position::Server) => {
                 let i = kawa.storage.data();
@@ -24952,7 +24975,8 @@ pub(super) mod tests {
     /// because dropping either would close the connection under the handler
     /// being tested, and because together they are the only oracle for "the
     /// bytes actually arrived".
-    fn handshaken_front_rustls() -> (FrontRustls, std::net::TcpStream, rustls::ClientConnection) {
+    pub(in crate::protocol::mux) fn handshaken_front_rustls()
+    -> (FrontRustls, std::net::TcpStream, rustls::ClientConnection) {
         let provider = std::sync::Arc::new(crate::crypto::default_provider());
 
         let resolver = std::sync::Arc::new(crate::tls::MutexCertificateResolver::default());

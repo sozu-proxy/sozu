@@ -608,6 +608,12 @@
 
 - A client that is slow to read gets the whole response of an HTTP/2 backend that closes its connection right behind it. Sōzu closed its side at once, with the rest of the response still to read there, and the client got `RST_STREAM` or a cut connection in place of that rest. The response of an HTTP/1.1 backend was already kept.
 
+<!-- changelog-slot:last-words-inside-a-dropped-frame -->
+
+### Fixed
+
+- An HTTP/2 client gets its other answers when it ends its side of the connection in the middle of a frame that Sōzu drops. Sōzu drops what still comes for a request that it has reset, such as the rest of an upload whose response was cut, and sends nothing until that frame is over. It waited for the rest of the frame, which never came, and kept the connection for a minute with the default timeouts, also when the client had left.
+
 <!-- changelog-slot:idle-stream-behind-its-response -->
 
 ### Fixed

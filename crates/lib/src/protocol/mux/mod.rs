@@ -10728,14 +10728,12 @@ mod tests {
     /// `Mux::ready_inner` does until `expected` streams wait in
     /// `pending_links`. Answers the slots, in arrival order, and empties the
     /// queue: the caller links them itself, in place of the routing pass.
-    fn read_h2_requests(
-        mux: &mut Mux<mio::net::TcpStream, test_support::TestListener>,
-        front_peer: &mut std::net::TcpStream,
+    fn read_h2_requests<Front: transport::Transport>(
+        mux: &mut Mux<Front, test_support::TestListener>,
+        front_peer: &mut impl std::io::Write,
         frames: &[u8],
         expected: usize,
     ) -> Vec<GlobalStreamId> {
-        use std::io::Write;
-
         front_peer
             .write_all(frames)
             .expect("the client must be able to send its requests");
@@ -14841,8 +14839,8 @@ mod tests {
 
     /// Sōzu answers the request of `slot` itself, as it does when no backend
     /// can take it.
-    fn answer_with_a_page(
-        mux: &mut Mux<mio::net::TcpStream, test_support::TestListener>,
+    fn answer_with_a_page<Front: transport::Transport>(
+        mux: &mut Mux<Front, test_support::TestListener>,
         slot: GlobalStreamId,
     ) {
         let stream = &mut mux.context.streams[slot];
@@ -15038,6 +15036,120 @@ mod tests {
         drain_until(&mut mux, &mut client, &mut received, is_drained);
         assert_eq!(h2_reset_codes(&received, 1), [H2Error::StreamClosed as u32]);
         assert_eq!(h2_goaways(&received), drained_after(1));
+    }
+
+    /// A client can end its connection in the middle of a frame that is dropped.
+    /// The rest of that frame never comes, and the other requests are answered
+    /// without waiting for it. The session used to keep the answers until a
+    /// timeout closed it, and so did that of a client that had left: nothing was
+    /// written to it, so nothing told that it was gone.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::handle_read`, drop the call to
+    /// `ConnectionH2::end_discard` for a client whose stream ended.
+    #[test]
+    fn a_client_that_ends_inside_a_dropped_frame_has_its_other_answers() {
+        use std::io::Write;
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut client) = h2_mux_past_preface(&pool);
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let mut requests = h2_get_frame(&mut encoder, 1, b"/over");
+        requests.extend(h2_get_frame(&mut encoder, 3, b"/page"));
+        let slots = read_h2_requests(&mut mux, &mut client, &requests, 2);
+        // DATA behind the end of a request (RFC 9113 §5.1): a hundred octets, of
+        // which ten arrive.
+        let mut late = vec![0, 0, 100, 0, 0, 0, 0, 0, 1];
+        late.resize(9 + 10, b'd');
+        client.write_all(&late).expect("the client must send");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !mux.frontend.is_discarding() {
+            assert!(
+                Instant::now() < deadline,
+                "premise: sozu must read the header of the frame"
+            );
+            mux.frontend.readiness_mut().event.insert(Ready::READABLE);
+            ready_pass(&mut mux);
+        }
+
+        // The answer is there before the end of the client, and waits.
+        answer_with_a_page(&mut mux, slots[1]);
+        ready_pass(&mut mux);
+        half_close(&mut mux, &client);
+        let (result, limit_hits) = counted_ready_pass(&mut mux);
+        assert_eq!((result, limit_hits), (SessionResult::Close, 0));
+
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !h2_stream_ended(&received, 3) {
+            assert!(
+                Instant::now() < deadline,
+                "the client must have its answer, got {:?}",
+                h2_frames(&received)
+            );
+            drain_into(&mut client, &mut received);
+        }
+        assert!(!h2_stream_data(&received, 3).is_empty(), "the whole page");
+    }
+
+    /// The same end over TLS, where one read answers the last octets of the
+    /// client together with its `close_notify`. Those octets were taken for a
+    /// frame under way, whose rest was waited for.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::handle_read`, have `cut_short` ask for
+    /// `size == 0`.
+    #[test]
+    fn a_dropped_frame_ends_with_the_last_octets_of_a_tls_client() {
+        use std::io::Write;
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (socket, mut wire, mut client) = h2::tests::handshaken_front_rustls();
+        let mut mux = h2_mux_past_its_preface_over(&pool, socket);
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let mut requests = h2_get_frame(&mut encoder, 1, b"/over");
+        requests.extend(h2_get_frame(&mut encoder, 3, b"/page"));
+        client.writer().write_all(&requests).expect("room for it");
+        client.write_tls(&mut wire).expect("the client must send");
+        test_support::wait_for_input(mux.frontend.socket());
+        let slots = read_h2_requests(&mut mux, &mut std::io::sink(), &[], 2);
+
+        // Ten of the hundred octets of DATA behind the end of a request, and the
+        // end of the client, in one segment.
+        let mut late = vec![0, 0, 100, 0, 0, 0, 0, 0, 1];
+        late.resize(9 + 10, b'd');
+        client.writer().write_all(&late).expect("room for it");
+        client.send_close_notify();
+        let mut segment = Vec::new();
+        while client.wants_write() {
+            client.write_tls(&mut segment).expect("a vector takes it");
+        }
+        wire.write_all(&segment).expect("the client must send");
+        test_support::wait_for_input(mux.frontend.socket());
+        let events = Ready::READABLE | Ready::WRITABLE;
+        // As `HttpsSession::update_readiness` does.
+        let socket = mux.frontend.socket_handler_mut();
+        socket.readiness_delivered(events);
+        let result = pass(&mut mux, Token(0), events);
+        assert_eq!(result, SessionResult::Continue, "two answers are due");
+
+        answer_with_a_page(&mut mux, slots[1]);
+        let result = pass(&mut mux, Token(0), Ready::WRITABLE);
+        assert_eq!(result, SessionResult::Continue, "one answer is due");
+
+        wire.set_nonblocking(false)
+            .and_then(|()| wire.set_read_timeout(Some(Duration::from_secs(5))))
+            .expect("the client waits for its answer, and not for ever");
+        let mut received = Vec::new();
+        while !h2_stream_ended(&received, 3) {
+            client
+                .read_tls(&mut wire)
+                .expect("the client must have its answer");
+            client.process_new_packets().expect("whole records");
+            let mut chunk = [0u8; 4096];
+            while let Ok(size @ 1..) = std::io::Read::read(&mut client.reader(), &mut chunk) {
+                received.extend_from_slice(&chunk[..size]);
+            }
+        }
+        assert!(!h2_stream_data(&received, 3).is_empty(), "the whole page");
     }
 
     /// The rest of an upload that is already answered is read and dropped: it

@@ -295,11 +295,18 @@ Declared in `h2.rs` (`pub enum H2State`):
   the discard ends with the interest down, on a frontend and on a backend
   connection alike. The write pass it earns settles through
   `FinalizeAction::Quiesce` when nothing is queued. A discard that ends in
-  `ConnectionH2::goaway` arms WRITABLE itself. Pinned by
+  `ConnectionH2::goaway` arms WRITABLE itself. A peer that ends its stream, or
+  resets it, inside the dropped frame ends the discard as well
+  (`ConnectionH2::end_discard`), also when its last octets come in the same
+  read, as they do over TLS: the rest of the frame never comes, and the other
+  streams of a client that only ended its side have their answers to receive.
+  Pinned by
   `a_discarded_field_block_still_in_flight_does_not_spin_the_loop_to_its_limit`,
   `a_discard_with_nothing_to_flush_withdraws_the_write_interest`,
-  `a_discard_with_tls_records_pending_keeps_the_write_interest` and
-  `the_end_of_a_discard_raises_the_write_interest_its_pass_withdrew`.
+  `a_discard_with_tls_records_pending_keeps_the_write_interest`,
+  `the_end_of_a_discard_raises_the_write_interest_its_pass_withdrew`,
+  `a_client_that_ends_inside_a_dropped_frame_has_its_other_answers` and
+  `a_dropped_frame_ends_with_the_last_octets_of_a_tls_client`.
 - **Discard does not skip HPACK.** HPACK field-compression state is scoped to
   the *connection* (RFC 9113 §4.3), not the stream, so the bytes `Discard`
   drops on a refused stream are still a field block the peer's encoder has
