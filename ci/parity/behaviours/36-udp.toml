@@ -50,6 +50,11 @@ name = "Every datagram dropped on the way is counted once, and an error hides no
 tests = ["sozu_lib::udp::tests::*"]
 
 [[behaviour]]
+name = "A backend that comes back gets the first datagram that a client sends it"
+tests = []
+gap = "The initial state left the refusal of the previous datagram on the socket of the flow, and lost the next one. `test_udp_backend_restart_loses_one_datagram` came with the fix."
+
+[[behaviour]]
 name = "A listener is activated, handed over or given up without losing a queued datagram"
 tests = [
   "sozu_lib::udp::activation_abandon_tests::*",

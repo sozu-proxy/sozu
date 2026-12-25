@@ -32,7 +32,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [TLS](#tls) | 12 | 161 | 56 |  | 2 |
 | [TCP](#tcp) | 8 | 179 | 37 | 6 |  |
 | [PROXY protocol](#proxy-protocol) | 6 | 43 | 8 |  | 1 |
-| [UDP](#udp) | 8 | 78 | 18 | 7 |  |
+| [UDP](#udp) | 9 | 78 | 18 | 7 | 1 |
 | [Admission, limits and timers](#admission-limits-and-timers) | 8 | 55 | 16 |  | 2 |
 | [Listeners and shutdown](#listeners-and-shutdown) | 7 | 128 | 38 |  |  |
 | [Metrics](#metrics) | 9 | 69 | 15 | 5 | 2 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 54 | 45 | 75 |  | 16 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1344 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1345 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -434,6 +434,7 @@ Flows between clients and backends: admission, affinity, expiry, limits, and the
 | A source or a subnet cannot take more flows than its limit<br><sub>`sozu_lib::protocol::udp::manager::tests::per_*`</sub><br><sub>`sozu_e2e::tests::udp_tests::test_udp_per_ip_flow_limit`</sub> | 2 | 1 |  |  |
 | The PROXY header comes with the first datagram only, with the right addresses<br><sub>`sozu_lib::protocol::udp::proxy_protocol::tests::*`</sub><br><sub>`sozu_lib::protocol::udp::manager::tests::proxy_protocol_*`</sub> | 6 |  |  |  |
 | Every datagram dropped on the way is counted once, and an error hides no other datagram<br><sub>`sozu_lib::udp::tests::*`</sub> | 21 |  |  |  |
+| A backend that comes back gets the first datagram that a client sends it<br><sub>**Gap:** The initial state left the refusal of the previous datagram on the socket of the flow, and lost the next one. `test_udp_backend_restart_loses_one_datagram` came with the fix.</sub> |  |  |  |  |
 | A listener is activated, handed over or given up without losing a queued datagram<br><sub>`sozu_lib::udp::activation_abandon_tests::*`</sub><br><sub>`sozu_lib::udp::listener_sibling_tests::*`</sub><br><sub>`sozu_lib::server::listener_lifecycle_tests::*udp*`</sub><br><sub>`sozu_e2e::tests::udp_tests::test_udp_upgrade_fd_handoff`</sub><br><sub>`sozu_e2e::tests::udp_tests::test_udp_hot_add_remove_listener`</sub> | 12 | 2 |  |  |
 | The flow table keeps its invariants under random traffic and clocks (simulation)<br><sub>`udp_simulation::*`</sub> |  |  | 7 |  |
 

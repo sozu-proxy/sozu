@@ -223,6 +223,30 @@ mod tests {
         drop(client);
     }
 
+    /// A connected UDP socket whose datagram was refused (nothing listens on the port)
+    /// gets an error and nothing to read. A session that only looks at READABLE leaves
+    /// the error there, for its next `send`.
+    #[test]
+    fn a_refused_datagram_is_an_error_alone() {
+        // A port that was free a moment ago, and that nothing listens on now.
+        let closed = std::net::UdpSocket::bind("127.0.0.1:0")
+            .and_then(|socket| socket.local_addr())
+            .expect("a loopback port");
+        let mut socket = mio::net::UdpSocket::bind("127.0.0.1:0".parse().expect("an address"))
+            .expect("a UDP socket binds");
+        socket.connect(closed).expect("a UDP socket connects");
+        let mut poll = Poll::new().expect("a poll opens");
+        poll.registry()
+            .register(&mut socket, Token(1), Interest::READABLE)
+            .expect("the socket registers");
+        let mut events = Events::with_capacity(8);
+
+        socket.send(b"to nobody").expect("the datagram leaves");
+        let ready = next_ready(&mut poll, &mut events);
+        assert!(ready.is_error(), "a refusal is an error: {ready:?}");
+        assert!(!ready.is_readable(), "with nothing to read: {ready:?}");
+    }
+
     fn next_ready(poll: &mut Poll, events: &mut Events) -> Ready {
         poll.poll(events, Some(Duration::from_secs(2)))
             .expect("poll succeeds");

@@ -33,6 +33,12 @@
 
 - The metrics of a backend without a `backend_id` can be read by statsd (`detail = "backend"`). Its id is then `<cluster>-<number>-<ip>:<port>`, and the `:` ended the name of the metric there: statsd counted all of them as one, named after the IP address, and logged the rest of each line as bad. The characters that statsd gives a meaning are now written `_` in the ids of clusters and backends, so these metrics have a new name, with `_` in front of the port.
 
+<!-- changelog-slot:refused-datagram -->
+
+### Fixed
+
+- A UDP client that keeps its socket reaches a backend that has just come back with its first datagram. While nothing listens on the port of the backend, its machine refuses each datagram, and Sōzu left that refusal on the socket of the flow, where it took the place of the next datagram. The refused datagram now also counts, in `udp.datagrams.dropped.send_error`.
+
 <!-- changelog-slot:columns-of-an-audit-line -->
 
 ### Security

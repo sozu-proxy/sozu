@@ -1870,6 +1870,11 @@ ambiguity this rule exists to reject.
   idle timeout, while the new worker serves new flows. For
   short datagram flows (DNS = one request + reply) this is near-invisible; a
   flow caught in-flight loses at most a datagram and the client retries.
+- **Listen on the address that the clients use.** On a wildcard address
+  (`0.0.0.0` or `[::]`), the system chooses the source address of the answers. On
+  a machine with several addresses, it may not be the one that the client wrote
+  to, and most clients ignore such an answer. Declare one listener per address
+  there.
 - **Plaintext only.** No DTLS termination, no QUIC/HTTP3 CID-aware routing, no
   UDP-over-HTTP tunnelling.
 - **Other non-goals:** Direct Server Return (DSR), io_uring / XDP / eBPF
@@ -7374,7 +7379,7 @@ guaranteed not to underflow on close / timeout / shed / error paths.
 | `udp.flows.shed`         | counter | proxy            | New flows dropped: at the `max_flows` cap when every flow of the table is a conversation (or the table is over a cap that was lowered), at a per-source flow limit, or on `EMFILE`/`ENFILE`. No existing flow is closed for a flow counted here |
 | `udp.flows.shed.source_limit` | counter | proxy       | New flows dropped at the cluster's `max_connections_per_ip` / `max_connections_per_subnet` flow limit (also counted in `udp.flows.shed`) |
 | `udp.datagrams.dropped`  | counter | proxy            | Datagrams dropped on arrival or lost on their way out: the sum of the reasons in the next row. One lost on its way out (`wq_full`, `send_error`, and `unknown_flow` when its socket is gone) is also in `udp.datagrams.in` or `udp.datagrams.out`, which count a datagram before it is sent |
-| `udp.datagrams.dropped.<reason>` | counter | proxy    | Datagrams dropped for one reason: `invalid` (empty), `truncated` (larger than `max_rx_datagram_size`), `no_backend` (no cluster on the listener, or no backend to send to), `shed` (it would have opened a flow over a limit, or on a worker that is stopping), `unknown_flow` (its flow or its socket is gone), `wq_full` (too many datagrams already waited for the same socket to become writable), `send_error` (the system refused to send it) |
+| `udp.datagrams.dropped.<reason>` | counter | proxy    | Datagrams dropped for one reason: `invalid` (empty), `truncated` (larger than `max_rx_datagram_size`), `no_backend` (no cluster on the listener, or no backend to send to), `shed` (it would have opened a flow over a limit, or on a worker that is stopping), `unknown_flow` (its flow or its socket is gone), `wq_full` (too many datagrams already waited for the same socket to become writable), `send_error` (the system refused to send it, or the machine of the backend did because nothing listens on that port; several refusals in a row may count for one) |
 | `udp.backend.health`     | counter | proxy            | Transitions seen by the `udp.health` probers: a backend marked UP or DOWN. The `backend.available` gauge says which backends are up    |
 | `udp.flow.duration`      | time    | proxy            | Flow lifetime, from admission to teardown                                                                                          |
 
