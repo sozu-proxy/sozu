@@ -4954,20 +4954,24 @@ See [#PROXY Protocol](#proxy-protocol) below for the supported TCP-mode shape.
 ## Custom HTTP answer templates
 
 Sōzu lets operators replace any default error response with a templated body.
-Templates are specified as a `[listeners.<id>.answers]` map at listener scope —
-the **global default** that fires whenever no cluster-level override matches —
-or as a `[clusters.<id>.answers]` map at cluster scope, which overrides the
-matching listener entry on requests routed through that cluster. Both layers
-accept the same key/value shape: the key is the HTTP status code (e.g. `"503"`);
-the value is **either** an inline literal body (the default — the value is taken
-verbatim) **or** `file://<path>` to load the body off disk. The inline form is
-convenient for short canned responses, secrets-free containers where mounting a
-template directory is awkward, and test rigs that want to avoid disk
-dependencies.
+Templates are specified as a `[listeners.answers]` map after the keys of a
+`[[listeners]]` entry — the **global default** of that listener, which fires
+whenever no cluster-level override matches — or as a `[clusters.<id>.answers]`
+map at cluster scope, which overrides the matching listener entry on requests
+routed through that cluster. Both layers accept the same key/value shape: the
+key is the HTTP status code (e.g. `"503"`); the value is **either** an inline
+literal body (the default — the value is taken verbatim) **or** `file://<path>`
+to load the body off disk. The inline form is convenient for short canned
+responses, secrets-free containers where mounting a template directory is
+awkward, and test rigs that want to avoid disk dependencies.
 
 ```toml
 # listener-level: global default for every status not overridden by a cluster.
-[listeners.https.answers]
+[[listeners]]
+protocol = "https"
+address = "0.0.0.0:443"
+
+[listeners.answers]
 "401" = "file:///etc/sozu/templates/401.http"        # load from disk
 "404" = "file:///etc/sozu/templates/404.http"
 "503" = """HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 4\r\n\r\nbusy"""  # inline literal (no prefix)
@@ -5075,10 +5079,10 @@ had a built-in template, a `"403"` or `"500"` entry was accepted with any
 status line and never rendered; one whose status line differs from its key is
 now refused when the listener loads.
 
-The legacy `answer_NNN = "/path"` per-status fields under `[listeners.<name>]`
+The legacy `answer_NNN = "/path"` per-status fields of a `[[listeners]]` entry
 continue to work — they are merged into the new map at load time so existing
 state files round-trip cleanly. New configs should prefer the
-`[listeners.<name>.answers]` shape.
+`[listeners.answers]` shape.
 
 `sozu config check` compiles every template of the configuration file, as the
 proxy does when it starts: the `answers` maps of the listeners and of the

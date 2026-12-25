@@ -1339,10 +1339,10 @@ pub struct ListenerBuilder {
     pub elide_client_forwarding_headers: Option<bool>,
     /// Per-status HTTP answer templates at listener scope — the **global
     /// default** that fires whenever no cluster-level override matches.
-    /// Map key is the HTTP status code (e.g. `"503"`); map value is
-    /// either a filesystem path or an `inline:<body>` literal, see
-    /// [`resolve_answer_source`]. Loaded into
-    /// [`HttpListenerConfig::answers`] / [`HttpsListenerConfig::answers`]
+    /// Map key is the HTTP status code (e.g. `"503"`). A `file://<path>`
+    /// value names a file, read when the configuration loads; any other
+    /// value is the template itself, see [`resolve_answer_source`]. Loaded
+    /// into [`HttpListenerConfig::answers`] / [`HttpsListenerConfig::answers`]
     /// at build time via [`load_answers`].
     ///
     /// Cluster-level [`FileClusterConfig::answers`] entries override the
@@ -2460,8 +2460,9 @@ fn read_http_answer_file(path: &Option<String>) -> Result<Option<String>, Config
 /// the proto layer expects.
 ///
 /// The same resolution rule applies to entries at every layer:
-/// * **Listener-level** `[listeners.<id>.answers]` — the global default
-///   that fires whenever no more specific override matches.
+/// * **Listener-level** `[listeners.answers]`, under the `[[listeners]]`
+///   entry it belongs to — the global default that fires whenever no more
+///   specific override matches.
 /// * **Cluster-level** `[clusters.<id>.answers]` — overrides the
 ///   listener-level default for the matching status code on requests
 ///   routed to that cluster.
@@ -2497,8 +2498,8 @@ pub fn resolve_answer_source(value: &str) -> Result<String, ConfigError> {
 
 /// Load every per-status template referenced by `answers`.
 ///
-/// `answers` maps an HTTP status code (e.g. `"503"`) to either a
-/// filesystem path or an `inline:<body>` literal — see
+/// `answers` maps an HTTP status code (e.g. `"503"`) to the `file://<path>`
+/// of a template or to the template itself — see
 /// [`resolve_answer_source`] for the resolution rules. Each entry is
 /// resolved into a body string and inserted into the returned map
 /// under the same key, ready to be assigned to the proto-level
@@ -4077,12 +4078,12 @@ pub struct FileClusterConfig {
     /// Does NOT gate H2 at the frontend — frontend H2 is ALPN-negotiated independently (see `alpn_protocols`).
     pub http2: Option<bool>,
     /// Per-cluster HTTP answer template overrides keyed by HTTP status
-    /// code (e.g. `"503"`). Each value is either a filesystem path or an
-    /// `inline:<body>` literal — see [`resolve_answer_source`]. Loaded
+    /// code (e.g. `"503"`). A `file://<path>` value names a file, any other
+    /// value is the template itself — see [`resolve_answer_source`]. Loaded
     /// into [`Cluster::answers`] at build time via [`load_answers`].
     ///
     /// Layering: an entry here overrides the listener-level
-    /// `[listeners.<id>.answers]` default for the matching status on
+    /// `[listeners.answers]` default for the matching status on
     /// requests routed to this cluster. The listener-level map is the
     /// global default; the cluster-level map is the per-cluster
     /// override.
@@ -8326,6 +8327,44 @@ mod tests {
             listener_examples, 3,
             "the inline, sub-table and redirect examples"
         );
+    }
+
+    /// The example of the section on custom answers loads as it is written,
+    /// with its template files: the listener has its three pages, two read
+    /// from a file and one given in place, and the cluster has its own.
+    ///
+    /// TO SEE THIS RED: write `[listeners.https.answers]` in place of the
+    /// `[[listeners]]` entry and its `[listeners.answers]`, as the page did.
+    /// Measured: `invalid type: map, expected a sequence`.
+    #[test]
+    fn the_documented_answers_example_loads() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        for name in ["401", "404", "MyCluster.503"] {
+            std::fs::write(directory.path().join(format!("{name}.http")), name)
+                .expect("write the template");
+        }
+        let blocks = configure_md_toml_blocks("## Custom HTTP answer templates");
+        let [example] = blocks.as_slice() else {
+            panic!("one TOML example is expected, got {blocks:?}");
+        };
+        let templates = directory.path().to_str().expect("utf-8 path");
+        let example = example.replace("/etc/sozu/templates", templates);
+        let config = build_toml(&format!(
+            "{example}\n[clusters.MyCluster]\nprotocol = \"http\"\nfrontends = []\nbackends = []\n"
+        ))
+        .unwrap_or_else(|error| panic!("{example}\nmust load: {error}"));
+
+        let listener = &config.https_listeners[0].answers;
+        assert_eq!(listener["401"], "401");
+        assert_eq!(listener["404"], "404");
+        assert!(
+            listener["503"].starts_with("HTTP/1.1 503 ") && listener["503"].ends_with("busy"),
+            "{listener:?}"
+        );
+        let ClusterConfig::Http(cluster) = &config.clusters["MyCluster"] else {
+            panic!("MyCluster is an HTTP cluster");
+        };
+        assert_eq!(cluster.answers["503"], "MyCluster.503");
     }
 
     /// The three configuration files the repository ships carry no root
