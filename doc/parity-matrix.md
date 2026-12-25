@@ -19,7 +19,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [Command protocol](#command-protocol) | 16 | 141 | 3 |  | 1 |
 | [Configuration state](#configuration-state) | 16 | 176 | 12 | 6 | 5 |
 | [Protected health-check headers](#protected-health-check-headers) | 9 | 180 | 3 |  |  |
-| [Main process](#main-process) | 34 | 232 | 32 |  | 14 |
+| [Main process](#main-process) | 35 | 232 | 32 |  | 15 |
 | [Hot upgrade](#hot-upgrade) | 10 | 106 | 40 |  | 3 |
 | [Command line](#command-line) | 10 | 49 | 13 |  | 1 |
 | [`sozu top`](#sozu-top) | 9 | 52 | 2 |  |  |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 54 | 45 | 75 |  | 16 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1339 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1340 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -185,6 +185,7 @@ The supervisor: it validates a request, spreads it over the workers, gathers the
 | Certificates are found by domain, with the wildcard and expiration rules of the workers<br><sub>`sozu::command::requests::certificate_domain_filter_tests::*`</sub> | 9 |  |  |  |
 | A reload with a probe port and a Unix backend swapping converges<br><sub>`sozu::command::requests::health_check_port_transition_tests::*`</sub> | 4 |  |  |  |
 | A state file is private, replaced and not rewritten, and never written through a link<br><sub>`sozu::command::requests::save_state_file_tests::*`</sub> | 6 |  |  |  |
+| A saved state is read to its end, whatever the size and the place of its records<br><sub>**Gap:** The initial state stopped at a record of more than half of its buffer that began in the first half, and lost every record after it. `a_state_loads_whatever_the_size_and_the_place_of_its_records` came with the fix, with the unit tests of `crates/bin/src/command/saved_state.rs`.</sub> |  |  |  |  |
 | A client of the command socket only reads and writes files it owns<br><sub>`sozu::command::paths::tests::*`</sub><br><sub>`sozu::command::requests::path_confinement_tests::*`</sub> | 17 |  |  |  |
 | Every order is audited on one line that a client cannot forge<br><sub>`sozu::command::requests::audit_format_tests::*`</sub><br><sub>`sozu::command::sessions::tests::kv_*`</sub><br><sub>`sozu::command::sessions::tests::line_*`</sub><br><sub>`sozu::command::sessions::tests::*comm*`</sub><br><sub>`sozu::command::server::tests::a_process_chooses_*`</sub><br><sub>`sozu::command::server::tests::a_refused_reader_*`</sub><br><sub>`sozu::command::server::tests::task_completion_audit_*`</sub><br><sub>`sozu::command::server::tests::*debug*`</sub> | 39 |  |  |  |
 | A name in an order adds no column to its line of the audit trail<br><sub>**Gap:** In the initial state, a cluster named `x, result=ok` gave its line a second `result`. `an_order_cannot_forge_a_column`, `text_keeps_what_sozu_writes` and `text_holds_no_column` came with the fix.</sub> |  |  |  |  |

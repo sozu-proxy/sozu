@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:large-saved-records -->
+
+### Fixed
+
+- `sozu state load`, and the load of `saved_state` at startup, read a state that holds a large record to its end. A record of more than half of `max_command_buffer_size` (1 MB by default; 100 kB up to 2.2.1, whatever the setting) could stop the load, depending on its place in the file: every record after it was lost, with `Error consuming load state message` as the only sign. A CRL, a CA bundle or the answer pages of a cluster can be that large. So was a record whose JSON is longer than this setting, though its order is not.
+
 <!-- changelog-slot:columns-of-an-audit-line -->
 
 ### Security

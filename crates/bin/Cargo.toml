@@ -39,7 +39,6 @@ libc = { workspace = true }
 log = { workspace = true }
 mio = { workspace = true, features = ["os-poll", "net", "os-ext"] }
 nix = { workspace = true, features = ["signal", "fs", "process", "socket", "user"] }
-nom = { workspace = true }
 paw = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true }

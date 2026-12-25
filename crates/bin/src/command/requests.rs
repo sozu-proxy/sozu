@@ -10,25 +10,22 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     env,
     fs::{File, Permissions},
-    io::{Error as IoError, ErrorKind, Read},
+    io::{BufReader, Error as IoError, ErrorKind},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use mio::Token;
-use nom::{HexDisplay, Offset};
 use prost::Message as _;
 use rusty_ulid::Ulid;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sozu_command_lib::{
     basic_auth::salt_authorized_hashes,
-    buffer::fixed::Buffer,
     certificate::{Fingerprint, parse_pem, parse_x509},
     config::{Config, ConfigError},
     logging,
-    parser::parse_several_requests,
     proto::command::{
         AddCertificate, AggregatedMetrics, AvailableMetrics, CertificateAndKey, CertificateSummary,
         CertificatesByAddress, CertificatesWithFingerprints, CloseSessions, ClusterHashes,
@@ -37,7 +34,7 @@ use sozu_command_lib::{
         QueryCertificatesFilters, QueryHealthChecks, QueryMetricsOptions, Request, ResponseContent,
         ResponseStatus, RunState, SetMetricDetail, SoftStop, Status, UpdateHttpListenerConfig,
         UpdateHttpsListenerConfig, UpdateTcpListenerConfig, UpdateUdpListenerConfig, WorkerInfo,
-        WorkerInfos, WorkerRequest, WorkerResponse, WorkerResponses, request::RequestType,
+        WorkerInfos, WorkerResponse, WorkerResponses, request::RequestType,
         response_content::ContentType,
     },
     proto::display::{format_request_type, forwarded_headers_label},
@@ -56,6 +53,7 @@ use crate::command::{
     rollback::{
         PerEntryGatherer, RollbackTicket, Unwind, compute_rollback, should_rollback_fanout,
     },
+    saved_state::next_saved_order,
     server::{
         MessageClient, PendingStop, REAP_POLL_INTERVAL, Server, ServerState, StopOutcome, WorkerId,
     },
@@ -5873,7 +5871,7 @@ fn load_state_from(
 
     let audit_target = format!("file:{path}");
 
-    let mut file = match opened.map_or_else(|| File::open(path), Ok) {
+    let file = match opened.map_or_else(|| File::open(path), Ok) {
         Ok(file) => file,
         Err(err) if matches!(err.kind(), ErrorKind::NotFound) => {
             if let Some(client_ref) = client.as_deref() {
@@ -5935,15 +5933,15 @@ fn load_state_from(
         bulk_replay_timeout(worker_timeout, 0),
     );
 
-    // One record must fit whole in the buffer, or parsing stops there and
-    // every record after it is lost. A listener's record carries its client
-    // CA and CRL contents, so it can grow as large as a request the worker
-    // channels accept: size the buffer for that, never below the historical
-    // 200 kB.
-    let capacity = usize::try_from(server.config.max_command_buffer_size)
-        .unwrap_or(usize::MAX)
-        .max(200_000);
-    let mut buffer = Buffer::with_capacity(capacity);
+    // The channels take an order of `max_command_buffer_size` bytes. Its JSON can be
+    // longer: it writes a line break on two bytes, and some characters on six.
+    let longest_record = server
+        .config
+        .max_command_buffer_size
+        .max(200_000)
+        .saturating_mul(6);
+    let mut file = BufReader::new(file);
+    let mut record = Vec::new();
     let mut scatter_request_counter = 0usize;
     // sozu#1313: entries the pre-dispatch validation refused. Counted here
     // rather than on `LoadStateTask` because the task is already owned by the
@@ -5954,114 +5952,79 @@ fn load_state_from(
     let mut deferral = PortConflictDeferral::default();
 
     let status = loop {
-        let previous = buffer.available_data();
-
-        match file.read(buffer.space()) {
-            Ok(bytes_read) => buffer.fill(bytes_read),
-            Err(error) => break Err(format!("Error reading the saved state file: {error}")),
+        let mut request = match next_saved_order(&mut file, longest_record, &mut record) {
+            Ok(Some(request)) => request,
+            Ok(None) => break Ok(()),
+            Err(message) => break Err(message),
         };
-
-        if buffer.available_data() == 0 {
-            trace!("load_state: empty buffer");
-            break Ok(());
+        // A dump written before salting existed carries legacy
+        // Basic-auth entries: salt them here, reusing the salt the
+        // state already holds when it verifies the same password.
+        // A dump that already carries salted entries keeps them.
+        if let Some(request_type) = request.content.request_type.as_mut()
+            && let Err(reason) = salt_cluster_credentials(&server.state, request_type)
+        {
+            warn!("load_state: skipping an entry: {}", reason);
+            count!("config.load_skipped_invalid", 1);
+            skipped_invalid += 1;
+            continue;
         }
-
-        let mut offset = 0usize;
-        match parse_several_requests::<WorkerRequest>(buffer.data()) {
-            Ok((i, requests)) => {
-                if !i.is_empty() {
-                    debug!("load_state: could not parse {} bytes", i.len());
-                    if previous == buffer.available_data() {
-                        break Err("Error consuming load state message".into());
-                    }
-                }
-                offset = buffer.data().offset(i);
-
-                for mut request in requests {
-                    // A dump written before salting existed carries legacy
-                    // Basic-auth entries: salt them here, reusing the salt the
-                    // state already holds when it verifies the same password.
-                    // A dump that already carries salted entries keeps them.
-                    if let Some(request_type) = request.content.request_type.as_mut()
-                        && let Err(reason) = salt_cluster_credentials(&server.state, request_type)
-                    {
-                        warn!("load_state: skipping an entry: {}", reason);
-                        count!("config.load_skipped_invalid", 1);
-                        skipped_invalid += 1;
-                        continue;
-                    }
-                    // sozu#1301: skip an unbuildable listener from the saved
-                    // state without reserving its address, so a corrected
-                    // reload can add it (mirrors the dispatch-failure skip).
-                    // sozu#1313: skip a frontend the workers' router refuses.
-                    // Dispatched, it would go to every worker, make the load
-                    // end in failure, and only then be reverted
-                    // (`revert_unacknowledged`). `warn!`, not `debug!`: an
-                    // entry silently dropped from the state the operator saved
-                    // must be visible at the default log level.
-                    if let Some(request_type) = &request.content.request_type {
-                        if let Err(reason) = validate_request(request_type, RequestOrigin::Replayed)
-                        {
-                            warn!(
-                                "load_state: skipping an entry rejected by pre-dispatch validation: {}",
-                                reason
-                            );
-                            count!("config.load_skipped_invalid", 1);
-                            skipped_invalid += 1;
-                            continue;
-                        }
-                        // sozu#1418: an out-of-range H2 knob is NOT a reason to
-                        // drop a replayed listener. The entry was accepted
-                        // before the gate existed and is serving today; the
-                        // workers clamp the threshold to the floor. That clamp
-                        // LOOSENS the knob by exactly one event — `count >
-                        // threshold` trips on the first counted event at `0`
-                        // and on the second at `1` — but `0` is not "no limit"
-                        // and not a protection level anyone tuned. Dropping
-                        // the listener instead would unbind it and take every
-                        // frontend behind it offline — a far larger blast
-                        // radius than that one event. Keep it, and say so at
-                        // `warn!` so the operator can fix the source rather
-                        // than discovering it at the next upgrade.
-                        if let Err(reason) = validate_h2_knob_floors(request_type) {
-                            warn!(
-                                "load_state: keeping a listener whose H2 knob is out of range — \
-                                 the workers clamp it to the floor: {}. Correct it with \
-                                 `sozu listener http|https update` (or in the configuration \
-                                 file) and save the state again.",
-                                reason
-                            );
-                            count!("config.load_h2_knob_clamped", 1);
-                        }
-                    }
-                    // A cluster gaining a probe port while the state still
-                    // holds its unix backend waits for the backends that
-                    // replace it, applied once the whole file is read.
-                    let Some(request) = deferral.admit(&server.state, request.content) else {
-                        continue;
-                    };
-                    apply_saved_entry(
-                        server,
-                        request,
-                        task_id,
-                        &mut scatter_request_counter,
-                        &mut skipped_invalid,
-                    );
-                }
+        // sozu#1301: skip an unbuildable listener from the saved
+        // state without reserving its address, so a corrected
+        // reload can add it (mirrors the dispatch-failure skip).
+        // sozu#1313: skip a frontend the workers' router refuses.
+        // Dispatched, it would go to every worker, make the load
+        // end in failure, and only then be reverted
+        // (`revert_unacknowledged`). `warn!`, not `debug!`: an
+        // entry silently dropped from the state the operator saved
+        // must be visible at the default log level.
+        if let Some(request_type) = &request.content.request_type {
+            if let Err(reason) = validate_request(request_type, RequestOrigin::Replayed) {
+                warn!(
+                    "load_state: skipping an entry rejected by pre-dispatch validation: {}",
+                    reason
+                );
+                count!("config.load_skipped_invalid", 1);
+                skipped_invalid += 1;
+                continue;
             }
-            Err(nom::Err::Incomplete(_)) => {
-                if buffer.available_data() == buffer.capacity() {
-                    break Err(format!(
-                        "message too big, stopping parsing:\n{}",
-                        buffer.data().to_hex(16)
-                    ));
-                }
-            }
-            Err(parse_error) => {
-                break Err(format!("saved state parse error: {parse_error:?}"));
+            // sozu#1418: an out-of-range H2 knob is NOT a reason to
+            // drop a replayed listener. The entry was accepted
+            // before the gate existed and is serving today; the
+            // workers clamp the threshold to the floor. That clamp
+            // LOOSENS the knob by exactly one event — `count >
+            // threshold` trips on the first counted event at `0`
+            // and on the second at `1` — but `0` is not "no limit"
+            // and not a protection level anyone tuned. Dropping
+            // the listener instead would unbind it and take every
+            // frontend behind it offline — a far larger blast
+            // radius than that one event. Keep it, and say so at
+            // `warn!` so the operator can fix the source rather
+            // than discovering it at the next upgrade.
+            if let Err(reason) = validate_h2_knob_floors(request_type) {
+                warn!(
+                    "load_state: keeping a listener whose H2 knob is out of range — \
+                     the workers clamp it to the floor: {}. Correct it with \
+                     `sozu listener http|https update` (or in the configuration \
+                     file) and save the state again.",
+                    reason
+                );
+                count!("config.load_h2_knob_clamped", 1);
             }
         }
-        buffer.consume(offset);
+        // A cluster gaining a probe port while the state still
+        // holds its unix backend waits for the backends that
+        // replace it, applied once the whole file is read.
+        let Some(request) = deferral.admit(&server.state, request.content) else {
+            continue;
+        };
+        apply_saved_entry(
+            server,
+            request,
+            task_id,
+            &mut scatter_request_counter,
+            &mut skipped_invalid,
+        );
     };
 
     if status.is_ok() {
@@ -9486,6 +9449,48 @@ mod load_state_rollback_tests {
         );
     }
 
+    /// A state that Sōzu saved is one that it loads. The load read the file in a buffer of
+    /// `max_command_buffer_size`, and stopped at two kinds of records, with every one
+    /// behind them lost: one that went past the end of the buffer without having begun in
+    /// its second half, and one whose JSON is longer than this size, though the order is
+    /// not.
+    #[test]
+    fn a_state_loads_whatever_the_size_and_the_place_of_its_records() {
+        let (mut hub, dir) = create_test_hub();
+        let longest = sozu_command_lib::config::DEFAULT_MAX_COMMAND_BUFFER_SIZE;
+        hub.server.config.max_command_buffer_size = longest;
+        let (mut client, _peer) = test_client();
+        let listener = |port, content: String| {
+            let address = SocketAddress::new_v4(127, 0, 0, 1, port);
+            let listener = HttpsListenerConfig {
+                client_ca_certificates: vec![content],
+                ..ListenerBuilder::new_https(address)
+                    .to_tls(None)
+                    .expect("an HTTPS listener config")
+            };
+            Request::from(RequestType::add_https_listener(listener))
+        };
+        let records = [
+            listener(8441, "A".repeat(950_000)),
+            listener(8442, "A".repeat(1_100_000)),
+            // A line break is one byte of the order, and two of its JSON.
+            listener(8443, "A\n".repeat(900_000)),
+            listener(8444, String::new()),
+        ];
+        for record in &records {
+            assert!((record.encoded_len() as u64) < longest);
+        }
+        let path = dir.path().join("long.state");
+        write_state(&path, &records);
+
+        load_state(
+            &mut hub.server,
+            Some(&mut client),
+            path.to_str().expect("a UTF-8 temp path"),
+        );
+        assert_eq!(hub.server.state.https_listeners.len(), records.len());
+    }
+
     const SECRET_SHA256_HEX: &str =
         "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b";
 
@@ -11292,6 +11297,8 @@ mod health_check_port_transition_tests {
     //! converge through each producer that applies requests to a live state:
     //! `ConfigState::diff` (tested in `sozu_command_lib::state`), the static
     //! file reload, and `LoadState`.
+
+    use sozu_command_lib::{parser::parse_several_requests, proto::command::WorkerRequest};
 
     use super::*;
 

@@ -466,6 +466,8 @@ Each skipped record is logged by the main process at `warn` and counted in `conf
 
 Releases up to 2.3.8 fanned such a record out to every worker like the configuration around it: one `HardStop` or `SoftStop` record stopped all the workers of the instance that loaded the file.
 
+A record that is not the JSON of an order, or that is longer than six times `max_command_buffer_size`, ends the load: the client gets a failure, the records before it stay applied, and those after it are not read.
+
 ### Who may name a file
 
 `state save --file`, `state load --file` and `reload --file` send a path, and it is the main process that opens it, with its own rights: root in the default deployment. The CLI makes a relative path absolute, from the directory where the command is typed; a client of the command socket that sends a relative path names a file in the working directory of the main process. A client that is root, or the user Sōzu runs as, names any path. Any other client that `command_socket_mode` admits (`"0660"` or wider) is confined, or it would borrow those rights to write or read a file it cannot reach by itself:
