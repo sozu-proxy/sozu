@@ -1962,6 +1962,21 @@ backends  = [
 # max_connections_per_backend, 0 is unlimited)
 ```
 
+Some keys belong to one protocol. A TCP cluster relays bytes, so the keys about
+HTTP requests load and have no effect on it: `sticky_session`, `https_redirect`,
+`http2`, `answers`, `authorized_hashes` and the like on the cluster, `method`,
+`redirect`, `required_auth`, `headers` and the like on its frontends. The same
+goes for `hostname` and `alpn` on a UDP frontend, for the `udp` table of a cluster
+without a UDP frontend, and for `send_proxy` on an HTTP or a UDP cluster. Sōzu
+warns of them when it loads the file, in one line per cluster or frontend:
+
+```txt
+warning: TCP frontend 0.0.0.0:9443: required_auth has no effect, a TCP cluster relays bytes and reads no request in them
+```
+
+A few of these keys are refused instead, such as `path` or `certificate` on a TCP
+frontend.
+
 A backend `address` is either a socket address (`"127.0.0.1:1026"`,
 `"[::1]:1026"`) or a `host:port` such as `"ingress.internal:1026"`
 ([#347](https://github.com/sozu-proxy/sozu/issues/347)). A name is resolved
@@ -3637,9 +3652,11 @@ key = "/etc/sozu/certificates/subdomain.domain.tld/key.pem"
 
 A frontend of the file on an HTTPS listener needs a certificate: its own
 `certificate` and `key`, or those of the listener. Sōzu refuses a file that
-gives neither, and names the frontend. An HTTPS listener without any frontend
-does start: it answers 404 to every request until frontends are added through
-the command socket.
+gives neither, and names the frontend. With a `certificate` and no `key`, the
+file loads and the workers do not serve the frontend: Sōzu warns of it. A `key`
+or a `certificate_chain` without a `certificate` has no effect, and Sōzu warns
+of that too. An HTTPS listener without any frontend does start: it answers 404
+to every request until frontends are added through the command socket.
 
 The listener-end-to-end design is intentional: TLS settings (cipher list, ALPN,
 SNI binding, X-Real-IP elision) live on the listener; per-cluster TLS-to-backend
@@ -5124,8 +5141,8 @@ forwarding HTTP headers (`X-Forwarded-For`, `X-Real-IP` and RFC 7239
 listeners all support it: Sōzu then reads a PROXY protocol header at the start
 of each connection the listener accepts.
 
-Setting `send_proxy = true` on an HTTP/HTTPS cluster is silently ignored at
-runtime. This contradicts a literal reading of
+Setting `send_proxy = true` on an HTTP/HTTPS cluster has no effect, and Sōzu
+warns of it when it loads the file. This contradicts a literal reading of
 [#1221](https://github.com/sozu-proxy/sozu/issues/1221); the documentation
 tracks reality but operators upgrading from older configs should remove the
 no-op flag from HTTP cluster definitions.
