@@ -21,7 +21,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [Protected health-check headers](#protected-health-check-headers) | 10 | 180 | 3 |  | 1 |
 | [Main process](#main-process) | 37 | 232 | 32 |  | 17 |
 | [Hot upgrade](#hot-upgrade) | 11 | 106 | 40 |  | 4 |
-| [Command line](#command-line) | 13 | 49 | 13 |  | 4 |
+| [Command line](#command-line) | 14 | 49 | 13 |  | 5 |
 | [`sozu top`](#sozu-top) | 9 | 52 | 2 |  |  |
 | [`sozu-client`](#sozu-client) | 11 | 16 |  |  | 6 |
 | [Connectors](#connectors) | 8 | 45 |  |  | 1 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1363 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1364 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -251,6 +251,7 @@ The arguments of `sozu`, and the requests they build. Every argument is also fol
 | `sozu listener list` and `sozu frontend list` write an address, a TLS version, a path, a method and a position in the words of the configuration file<br><sub>**Gap:** The initial state wrote the inside of the program, such as `SocketAddress { ip: IpAddress { inner: Some(V4(2130706433)) }, port: 8443 }`. `a_list_is_written_in_the_words_of_the_configuration` and `a_tls_version_is_written_as_the_configuration_file_takes_it` came with the fix.</sub> |  |  |  |  |
 | `sozu --json metrics get` writes one JSON document and nothing else, and `--refresh` clears nothing but a terminal<br><sub>**Gap:** The initial state wrote an escape sequence before each answer, wherever it went. `the_metrics_in_json_are_nothing_but_json`, `refreshed_metrics_hold_no_escape_sequence_outside_a_terminal` and `refreshed_metrics_take_the_place_of_the_last_ones_on_a_terminal` came with the fix.</sub> |  |  |  |  |
 | `sozu connection-limit show` and `sozu subnet-connection-limit show` tell the limit that each worker applies<br><sub>**Gap:** The initial state answered that the order was applied, without the limit. `what_the_workers_answer_to_a_question_reaches_the_client` and `the_connection_limits_of_each_worker_are_shown` came with the fix.</sub> |  |  |  |  |
+| A command that refuses its arguments, or does not find its cluster, says what is wrong<br><sub>**Gap:** The initial state told every such error as a choice between two arguments. `a_command_that_cannot_be_sent_says_what_is_wrong` came with the fix.</sub> |  |  |  |  |
 
 ## `sozu top`
 

@@ -71,8 +71,13 @@ pub enum CtlError {
     GetFingerprint(CertificateError),
     #[error("could not decode fingerprint")]
     DecodeFingerprint(CertificateError),
-    #[error("Please provide either one, {0} OR {1}")]
+    /// What was expected, and what is wrong with the arguments.
+    #[error("expected {0}: {1}")]
     ArgsNeeded(String, String),
+    #[error("please provide one of the two, {0} or {1}")]
+    OneOfTwoNeeded(&'static str, &'static str),
+    #[error("cluster {0:?} not found")]
+    ClusterNotFound(String),
     #[error("could not load certificate")]
     LoadCertificate(CertificateError),
     #[error("wrong input to create listener")]

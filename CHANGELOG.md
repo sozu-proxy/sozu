@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:cli-words -->
+
+### Fixed
+
+- A `sozu` command that refuses one of its arguments, or does not find the cluster it is about, says so. Every such error was told as a choice between two arguments, such as `Please provide either one, cluster not found OR api`.
+
 <!-- changelog-slot:late-listener-copies -->
 
 ### Fixed

@@ -577,10 +577,7 @@ impl CommandManager {
                 domain,
             } => {
                 if cluster_id.is_some() && domain.is_some() {
-                    return Err(CtlError::ArgsNeeded(
-                        "a cluster id".to_string(),
-                        "a domain name".to_string(),
-                    ));
+                    return Err(CtlError::OneOfTwoNeeded("a cluster id", "a domain name"));
                 }
 
                 let request = if let Some(ref cluster_id) = cluster_id {
@@ -693,9 +690,7 @@ impl CommandManager {
             .content
             .and_then(|content| content.content_type)
             .and_then(|content_type| find_cluster_configuration(content_type, &cluster_id))
-            .ok_or_else(|| {
-                CtlError::ArgsNeeded("cluster not found".to_owned(), cluster_id.clone())
-            })?;
+            .ok_or_else(|| CtlError::ClusterNotFound(cluster_id.to_owned()))?;
 
         let updated = Cluster {
             http2: Some(enable),
@@ -729,9 +724,7 @@ impl CommandManager {
             .content
             .and_then(|content| content.content_type)
             .and_then(|content_type| find_cluster_configuration(content_type, &cluster_id))
-            .ok_or_else(|| {
-                CtlError::ArgsNeeded("cluster not found".to_owned(), cluster_id.clone())
-            })?;
+            .ok_or_else(|| CtlError::ClusterNotFound(cluster_id.to_owned()))?;
 
         let updated = Cluster {
             max_connection_attempts: attempts,
@@ -1862,9 +1855,9 @@ impl CommandManager {
     ) -> Result<(), CtlError> {
         let old_fingerprint = match (old_certificate_path, old_fingerprint) {
             (None, None) | (Some(_), Some(_)) => {
-                return Err(CtlError::ArgsNeeded(
-                    "the path to the old certificate".to_string(),
-                    "the path to the old fingerprint".to_string(),
+                return Err(CtlError::OneOfTwoNeeded(
+                    "the path to the old certificate",
+                    "the fingerprint of the old certificate",
                 ));
             }
             (Some(old_certificate_path), None) => {
@@ -1907,9 +1900,9 @@ impl CommandManager {
     ) -> Result<(), CtlError> {
         let fingerprint = match (certificate_path, fingerprint) {
             (None, None) | (Some(_), Some(_)) => {
-                return Err(CtlError::ArgsNeeded(
-                    "the path to the certificate".to_string(),
-                    "the fingerprint of the certificate".to_string(),
+                return Err(CtlError::OneOfTwoNeeded(
+                    "the path to the certificate",
+                    "the fingerprint of the certificate",
                 ));
             }
             (Some(certificate_path), None) => {

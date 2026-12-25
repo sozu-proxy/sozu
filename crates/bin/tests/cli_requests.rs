@@ -389,3 +389,43 @@ fn refreshed_metrics_take_the_place_of_the_last_ones_on_a_terminal() {
         "{screen:?}"
     );
 }
+
+/// A command that Sōzu refuses to send, or cannot finish, says why. Whatever the
+/// reason, it asked to choose between two arguments: `Please provide either one,
+/// cluster not found OR a`.
+///
+/// TO SEE THIS RED: give `CtlError::ArgsNeeded` (`crates/bin/src/ctl/mod.rs`) the
+/// text above, or return it for the two others.
+#[test]
+fn a_command_that_cannot_be_sent_says_what_is_wrong() {
+    let without_a_cluster = Response::new(ResponseStatus::Ok, "queried".into(), None);
+    for (arguments, answers, expected) in [
+        (
+            "cluster add --id a --load-balancing-policy random --https-redirect-port 0",
+            vec![],
+            "expected TCP port in 1..=65535: got https_redirect_port=0",
+        ),
+        (
+            "certificate remove --address 127.0.0.1:8443",
+            vec![],
+            "please provide one of the two, the path to the certificate or the fingerprint of \
+             the certificate",
+        ),
+        (
+            "cluster h2 enable --id a",
+            vec![without_a_cluster],
+            "cluster \"a\" not found",
+        ),
+    ] {
+        let main_process = MainProcess::answering(answers);
+        let mut command = main_process.command(&arguments.split(' ').collect::<Vec<_>>());
+        let output = command.output().expect("run sozu");
+        let said = [output.stdout.as_slice(), &output.stderr].concat();
+        let said = String::from_utf8_lossy(&said);
+        assert!(
+            said.lines().any(|line| line == expected),
+            "{arguments:?} does not say {expected:?}: {said}"
+        );
+        assert!(!output.status.success(), "{arguments:?} succeeds");
+    }
+}
