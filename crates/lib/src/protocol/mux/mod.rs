@@ -2614,7 +2614,10 @@ impl<
     /// - input not read yet may hold a request, or the rest of one: the FIN
     ///   can arrive with the request itself (`Connection::has_unread_input`);
     /// - a stream whose request was received whole is answered, as far as the
-    ///   client left it a window to send in;
+    ///   client left it a window to send in. An HTTP/2 one can stay open behind
+    ///   its response, for an END_STREAM that the client may never have sent
+    ///   (`h2::is_answered`): nothing is left to do for it. Over HTTP/1.1, the
+    ///   tunnel that a 101 begins is;
     /// - a page that Sōzu wrote for a request that it refused, or that was late,
     ///   is on its way.
     ///
@@ -2628,11 +2631,13 @@ impl<
         if self.client_is_gone() {
             return false;
         }
+        let is_http2 = matches!(self.frontend, Connection::H2(_));
         self.frontend.has_unread_input()
             || self.context.streams.iter().any(|stream| {
                 let is_told = stream.state == StreamState::Unlinked && !stream.back.is_completed();
                 stream.state.is_open()
                     && (stream.front.is_terminated() || is_told)
+                    && !(is_http2 && h2::is_answered(stream))
                     && !self.frontend.waits_for_window(stream)
             })
     }
@@ -7109,6 +7114,61 @@ mod tests {
             counted_ready_pass(&mut mux),
             (SessionResult::Close, 0),
             "nothing more can be sent to a client whose window can no longer open"
+        );
+    }
+
+    /// A `Content-Length: 0` makes a request whole at the end of its head: it is
+    /// answered before the client ends its stream. A client that then goes away
+    /// without having ended it has all it will ever get, and the pass that reads
+    /// its FIN closes the session. It used to wait for the frontend timeout, for
+    /// the END_STREAM that a closed connection cannot bring.
+    ///
+    /// TO SEE THIS RED: in `Mux::frontend_exchange_in_flight`, drop the condition on
+    /// `h2::is_answered`; the last pass answers `Continue`.
+    #[test]
+    fn a_client_that_half_closes_behind_its_whole_answer_closes_the_session_at_once() {
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody";
+        const BACKEND: Token = Token(1);
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut client) = h2_mux_past_preface(&pool);
+        let block = crate::protocol::mux::hpack::Encoder::new().encode([
+            (&b":method"[..], &b"GET"[..]),
+            (&b":scheme"[..], &b"https"[..]),
+            (&b":authority"[..], &b"example.com"[..]),
+            (&b":path"[..], &b"/empty"[..]),
+            (&b"content-length"[..], &b"0"[..]),
+        ]);
+        let mut request = (block.len() as u32).to_be_bytes()[1..].to_vec();
+        request.extend([1, parser::FLAG_END_HEADERS]);
+        request.extend(1u32.to_be_bytes());
+        request.extend(block);
+        let slots = read_h2_requests(&mut mux, &mut client, &request, 1);
+        let mut backend = link_to_new_h1_backend(&mut mux, slots[0], BACKEND);
+        backend_reads_request(&mut mux, &mut backend, "/empty");
+        deliver_to_backend(&mut mux, BACKEND, &mut backend, RESPONSE);
+        mux.update_readiness(Token(0), Ready::WRITABLE);
+        assert_eq!(
+            counted_ready_pass(&mut mux),
+            (SessionResult::Continue, 0),
+            "a client that did not end its stream keeps its session"
+        );
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while h2_stream_data(&received, 1) != b"body" {
+            assert!(
+                Instant::now() < deadline,
+                "premise: the client must receive the whole response"
+            );
+            drain_into(&mut client, &mut received);
+        }
+
+        half_close(&mut mux, &client);
+
+        assert_eq!(
+            counted_ready_pass(&mut mux),
+            (SessionResult::Close, 0),
+            "nothing more can be said to a client that has its whole answer"
         );
     }
 

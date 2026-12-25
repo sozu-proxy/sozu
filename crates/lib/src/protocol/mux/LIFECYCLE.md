@@ -405,10 +405,18 @@ from `Mux::ready`. Termination may be triggered by:
   (`crates/testing/e2e/src/tests/session_end_tests.rs`). While
   `Mux::frontend_exchange_in_flight` (`mod.rs`) holds — input is still
   unread (`Connection::has_unread_input`), a stream whose request was
-  received whole is open, or a page that Sōzu wrote itself has not all left —
-  the session serves the exchange and closes once
+  received whole owes a part of its response, or a page that Sōzu wrote itself
+  has not all left — the session serves the exchange and closes once
   the response is complete
-  ([#1779](https://github.com/sozu-proxy/sozu/issues/1779)). A request left
+  ([#1779](https://github.com/sozu-proxy/sozu/issues/1779)). A
+  `Content-Length: 0` makes an HTTP/2 request whole before its END_STREAM, and its
+  stream stays open behind the response for as long as the client does not end it.
+  That holds nothing once the response has left (`is_answered`, `h2.rs`), because
+  the EOF says that no END_STREAM follows. Pinned by
+  `a_client_that_half_closes_behind_its_whole_answer_closes_the_session_at_once`
+  (`mod.rs`). An HTTP/1.1 stream still holds there: when the last TLS records of a
+  101 have no room in the socket, its tunnel is to come. Pinned by
+  `crates/testing/sim/tests/websocket_pipe_walk.rs`. A request left
   incomplete at the client's EOF holds nothing, but the page that answers it
   already, a 400, a 408 or a 413, goes out whole. Pinned by
   `a_page_leaves_whole_whatever_its_client_does_meanwhile` (`mod.rs`), which also

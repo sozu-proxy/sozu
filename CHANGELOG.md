@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:served-client-that-leaves -->
+
+### Fixed
+
+- The session of an HTTP/2 client that closes its connection ends at once when the client has its whole response, and had announced `content-length: 0` without ending the stream of its request. It kept its place, its buffers and its connections to the backends until `front_timeout`, 60 seconds by default.
+
 <!-- changelog-slot:length-of-a-204-over-h2 -->
 
 ### Fixed

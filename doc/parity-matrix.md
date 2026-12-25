@@ -57,7 +57,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/2, flow control](#http2-flow-control) | 35 | 42 | 14 | 3 | 1 |
 | [HTTP/2, scheduling and priorities](#http2-scheduling-and-priorities) | 38 | 65 | 17 |  | 2 |
 | [HTTP/2, streams](#http2-streams) | 38 | 41 | 26 | 3 | 1 |
-| [HTTP/2, GOAWAY and shutdown](#http2-goaway-and-shutdown) | 44 | 50 | 24 |  | 2 |
+| [HTTP/2, GOAWAY and shutdown](#http2-goaway-and-shutdown) | 45 | 50 | 24 |  | 3 |
 | [HTTP/2, timeouts](#http2-timeouts) | 27 | 21 | 15 | 1 | 3 |
 | [HTTP/2, flood protection](#http2-flood-protection) | 65 | 81 | 19 |  | 4 |
 | [HTTP/2, backend connections](#http2-backend-connections) | 35 | 28 | 21 |  | 6 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1349 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1350 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -1253,6 +1253,7 @@ How a connection ends without losing a request.
 | A client that aborts with an error GOAWAY in the middle of a response gets no more of it<br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_peer_goaway_during_response_body`</sub> |  | 1 |  |  |
 | An abrupt client disconnection, with or without GOAWAY, leaves the worker serving other clients and able to stop<br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_peer_goaway_during_response_body`</sub><br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_peer_goaway_protocol_error_then_rst_clean_drain`</sub><br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_session_teardown_clean_with_active_backends`</sub><br><sub>`sozu_e2e::tests::h2_security_session::e2e_session_tls_client_fin_not_truncated`</sub> |  | 4 |  |  |
 | A client that closes its sending side right after its request still receives the response<br><sub>`sozu_e2e::tests::h2_security_session::e2e_session_tls_client_fin_not_truncated`</sub> |  | 1 |  |  |
+| A client that leaves with its whole response ends its session at once, even if it never ended the stream of its request<br><sub>**Gap:** The initial state kept such a session until the frontend timeout. `a_client_that_half_closes_behind_its_whole_answer_closes_the_session_at_once` came with the fix.</sub> |  |  |  |  |
 | A client that half-closes during a drain still receives the rest of the frame being sent<br><sub>`sozu_lib::protocol::mux::h2::tests::a_half_closed_client_still_receives_the_frame_a_short_write_cut_while_draining`</sub> | 1 |  |  |  |
 | A Connection: close or HTTP/1.0 response of an HTTP/1.1 backend never closes the HTTP/2 client connection<br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_close_delimited_body_keeps_the_h2_connection`</sub><br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_content_length_with_connection_close_keeps_the_h2_connection`</sub><br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_http10_close_delimited_body_keeps_the_h2_connection`</sub> |  | 3 |  |  |
 | A closing connection stays open, for a client still there, until its pending TLS records are flushed<br><sub>`sozu_lib::protocol::mux::h2::tests::a_flush_that_does_not_drain_keeps_the_connection_open`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::a_force_disconnect_raised_inside_handle_read_is_settled_before_the_pass_returns`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::a_refused_goaway_flush_waits_for_the_kernel_edge_then_closes`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::a_rustls_frontend_in_error_state_stays_open_until_its_records_drain`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::a_rustls_frontend_in_goaway_stays_open_until_its_records_drain`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::force_disconnect_over_a_real_rustls_frontend_waits_for_the_records_to_drain`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::force_disconnect_re_arms_while_tls_records_are_pending`</sub><br><sub>`sozu_lib::protocol::mux::h2_close::tests::error_arm_is_exhaustive`</sub><br><sub>`sozu_lib::protocol::mux::h2_close::tests::force_disconnect_arm_is_exhaustive`</sub><br><sub>`sozu_lib::protocol::mux::h2_close::tests::goaway_after_flush_is_exhaustive_and_ignores_peer_gone`</sub><br><sub>`sozu_lib::protocol::mux::h2_close::tests::goaway_before_flush_is_exhaustive`</sub><br><sub>`sozu_lib::protocol::mux::h2_close::tests::no_site_closes_on_a_live_peer_with_records_pending`</sub> | 12 |  |  |  |
