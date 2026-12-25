@@ -45,7 +45,7 @@ impl fmt::Display for ProtocolSupportedV1 {
 }
 
 /// WARNING: proxy protocol v1 is never used in Sōzu, only v2.
-/// The tests have been commented out, the whole code may be meant for deletion.
+/// The whole code may be meant for deletion.
 ///
 /// Proxy Protocol header for version 1 (text version)
 /// Example:
@@ -106,39 +106,6 @@ impl HeaderV1 {
         bytes
     }
 }
-
-/*
-#[cfg(test)]
-mod test {
-
-    use super::*;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-
-    #[test]
-    fn it_should_return_a_correct_header_with_ipv4() {
-        let header = HeaderV1::new(
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 80),
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 17, 40, 59)), 80),
-        );
-
-        let header_to_cmp = "PROXY TCP4 127.0.0.1 172.17.40.59 80 80\r\n".as_bytes();
-
-        assert_eq!(header_to_cmp, &header.into_bytes()[..]);
-    }
-
-    #[test]
-    fn it_should_return_a_correct_header_with_ipv6() {
-        let header = HeaderV1::new(
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0xffff)), 80),
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0x9c, 0x76)), 80),
-        );
-
-        let header_to_cmp = "PROXY TCP6 ::ffff ::9c:76 80 80\r\n".as_bytes();
-
-        assert_eq!(header_to_cmp, &header.into_bytes()[..]);
-    }
-}
-*/
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -483,6 +450,42 @@ fn u16_to_array_of_u8(x: u16) -> [u8; 2] {
         "big-endian split must round-trip the input u16"
     );
     out
+}
+
+#[cfg(test)]
+mod test_v1 {
+
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    /// TO SEE THIS RED: in `HeaderV1::into_bytes`, write the destination first.
+    #[test]
+    fn it_should_write_the_text_of_version_1_with_ipv4() {
+        let header = HeaderV1::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 41_000),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 17, 40, 59)), 80),
+        );
+        assert_eq!(
+            ProxyProtocolHeader::V1(header).into_bytes(),
+            b"PROXY TCP4 127.0.0.1 172.17.40.59 41000 80\r\n"
+        );
+    }
+
+    /// TO SEE THIS RED: in `HeaderV1::new`, give `TCP4` to every address.
+    #[test]
+    fn it_should_write_the_text_of_version_1_with_ipv6() {
+        let header = HeaderV1::new(
+            SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0xffff)),
+                41_000,
+            ),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0x9c, 0x76)), 80),
+        );
+        assert_eq!(
+            ProxyProtocolHeader::V1(header).into_bytes(),
+            b"PROXY TCP6 ::ffff ::9c:76 41000 80\r\n"
+        );
+    }
 }
 
 #[cfg(test)]

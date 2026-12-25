@@ -283,7 +283,7 @@ The asynchronous client of the command socket, used by the three connectors.
 | The client keeps its invariants under any answer, cut, caller and clock (simulation)<br><sub>**Gap:** No test of the initial state. `client_sim::*` proves it since.</sub> |  |  |  |  |
 | A refusal reaches the caller with the answer of Sōzu<br><sub>`failure_response::*`</sub> | 2 |  |  |  |
 | A 2.3 configuration goes through the client unchanged<br><sub>`config_2_3::*`</sub> | 1 |  |  |  |
-| A `command_socket` written relative to the configuration file is found<br><sub>**Gap:** `canonicalize_command_socket` resolves it against the file itself, not its directory, so the connection is refused. Known since December 2026, not fixed.</sub> |  |  |  |  |
+| A `command_socket` written relative to the configuration file is found<br><sub>**Gap:** The initial state resolved it against the file itself, not its directory, so the connection was refused. `a_relative_command_socket_starts_at_the_directory_of_the_configuration` came with the fix.</sub> |  |  |  |  |
 
 ## Connectors
 
@@ -298,7 +298,7 @@ The Prometheus, Pulsar and PKI connectors. Neither work changes them; they are h
 | Pulsar: the broker is verified, authenticated to, and retried within a cap<br><sub>`sozu_pulsar_connector::svc::messaging::connector::tests::*`</sub><br><sub>`sozu_pulsar_connector::svc::config::tests::*`</sub><br><sub>`magnetar_handshake::*`</sub> | 13 |  |  |  |
 | Pulsar exporter: backend events are read frame by frame, and a gap is told from a restart<br><sub>`sozu_pulsar_connector::exporter::tests::*`</sub> | 5 |  |  |  |
 | Errors reach Sentry when it is configured<br><sub>`doc:sozu_pulsar_connector::*`</sub> | 1 |  |  |  |
-| PKI: a certificate written to the watched directory is loaded<br><sub>**Gap:** Only its HTTP layer has tests.</sub> |  |  |  |  |
+| PKI: a certificate written to the watched directory is loaded<br><sub>**Gap:** No test of the initial state, where only the HTTP layer of the connector had tests. `a_broken_chain_stops_no_other_certificate` and the tests beside it, which run the watcher against a stand-in of Sōzu that keeps a real `ConfigState`, prove it since.</sub> |  |  |  |  |
 
 ## Buffer pool
 
@@ -429,7 +429,7 @@ Version 2 headers received, relayed or sent, on TCP, HTTP and HTTPS listeners. U
 | A relayed header reaches the backend unchanged, before the payload behind it<br><sub>`sozu_lib::protocol::proxy_protocol::relay::relay_test::*`</sub><br><sub>`sozu_e2e::tests::proxy_protocol_payload_tests::*`</sub> | 14 | 3 |  |  |
 | A `LOCAL` header gives no source address<br><sub>`sozu_lib::protocol::proxy_protocol::*local_command*`</sub><br><sub>`sozu_e2e::tests::proxy_protocol_local_tests::*`</sub> | 4 | 2 |  |  |
 | Only a trusted source may send a header<br><sub>`sozu_lib::protocol::proxy_protocol::source::tests::*`</sub><br><sub>`sozu_lib::*trusted_sources*`</sub><br><sub>`sozu_e2e::tests::proxy_protocol_trusted_sources_tests::*`</sub> | 8 | 3 |  |  |
-| The text header of version 1 is written as the protocol says<br><sub>**Gap:** `crates/lib/src/protocol/proxy_protocol/header.rs` has two tests of the version 1 text, commented out. No code path sends or accepts version 1.</sub> |  |  |  |  |
+| The text header of version 1 is written as the protocol says<br><sub>**Gap:** The two tests of the initial state were commented out. `it_should_write_the_text_of_version_1_with_ipv4` and `it_should_write_the_text_of_version_1_with_ipv6` take their place. No code path sends or accepts version 1.</sub> |  |  |  |  |
 
 ## UDP
 
@@ -1765,7 +1765,7 @@ The pages Sōzu writes itself, and their templates.
 | A default answer is sent at once, without waiting for another event on the client socket<br><sub>`sozu_lib::protocol::mux::answers::tests::set_default_answer_arms_writable_and_signals`</sub> | 1 |  |  |  |
 | A backend response that fails before any byte of it reached the client is replaced with a 502<br><sub>`sozu_e2e::tests::tests::test_http_behaviors`</sub><br><sub>`sozu_lib::protocol::mux::shared::tests::an_errored_response_already_handed_to_the_client_is_not_replaced`</sub> | 1 | 1 |  |  |
 | The 400 that refuses a rewritten path on HTTPS carries the frontend's Strict-Transport-Security<br><sub>`sozu_lib::protocol::mux::router::tests::a_refused_rewritten_path_on_https_keeps_the_hsts_edit_for_its_400`</sub> | 1 |  |  |  |
-| An answer page whose Content-Length lines disagree is refused<br><sub>**Gap:** No test at the initial commit, where two equal lines made Template::new panic. #2064 fixed that, with tests.</sub> |  |  |  |  |
+| An answer page whose Content-Length lines disagree is refused<br><sub>**Gap:** No test of the initial state, where two equal lines made `Template::new` panic. `template_new_drops_the_lines_kawa_elides` came with the fix, #2064.</sub> |  |  |  |  |
 | An answer page that uses a body-only variable in a header is refused<br><sub>**Gap:** No test of the initial state. `kawa_h1::answers::tests::a_page_with_body_only_text_in_a_header_is_refused` proves it since.</sub> |  |  |  |  |
 | A default answer whose status has no page of its own is sent as the 503 page<br><sub>**Gap:** No test of the initial state. `mux::answers::tests::a_status_without_a_page_is_answered_with_the_503_one_and_counted_apart` proves it since.</sub> |  |  |  |  |
 | A frontend that answers directly never contacts a backend, with or without a cluster<br><sub>`sozu_e2e::tests::frontend_answer_tests::test_answer_h1_methods_and_bodies`</sub><br><sub>`sozu_e2e::tests::frontend_answer_tests::test_answer_h2c_with_and_without_data`</sub><br><sub>`sozu_e2e::tests::frontend_answer_tests::test_answer_https_h2_multiplexed`</sub><br><sub>`sozu_e2e::tests::frontend_answer_tests::test_answer_https_keeps_hsts_drops_frontend_header_edits`</sub><br><sub>`sozu_e2e::tests::frontend_answer_tests::test_answer_statuses_clusterless_and_listener_template`</sub> |  | 5 |  |  |

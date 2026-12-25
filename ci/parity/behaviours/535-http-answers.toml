@@ -188,7 +188,7 @@ tests = [
 [[behaviour]]
 name = "An answer page whose Content-Length lines disagree is refused"
 tests = []
-gap = "No test at the initial commit, where two equal lines made Template::new panic. #2064 fixed that, with tests."
+gap = "No test of the initial state, where two equal lines made `Template::new` panic. `template_new_drops_the_lines_kawa_elides` came with the fix, #2064."
 
 [[behaviour]]
 name = "An answer page that uses a body-only variable in a header is refused"
