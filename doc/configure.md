@@ -7472,6 +7472,9 @@ When OpenTelemetry is enabled, access logs include:
 | `span_id`        | 16 hex characters        | Sōzu-generated span ID for this hop                    |
 | `parent_span_id` | 16 hex characters or `-` | Parent span ID from incoming `traceparent`, if present |
 
+A request that Sōzu answers before it has read its whole head, such as a 400 or a
+408, has no trace: these fields are absent, and a text access log says `None`.
+
 ### Out of scope
 
 The `opentelemetry` feature is intentionally narrow. It does NOT:

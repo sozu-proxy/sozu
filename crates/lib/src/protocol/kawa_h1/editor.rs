@@ -2742,6 +2742,12 @@ impl HttpContext {
         self.user_agent = None;
         self.x_request_id = None;
         self.xff_chain = None;
+        // Written once the whole head is read, so an answer that comes before (a 400,
+        // a 408) would be logged under the trace of the previous request.
+        #[cfg(feature = "opentelemetry")]
+        {
+            self.otel = None;
+        }
         self.redirect_location = None;
         self.www_authenticate = None;
         self.original_authority = None;
@@ -2803,6 +2809,8 @@ impl HttpContext {
                 && self.upgrade_offer.is_empty(),
             "reset() must clear all request-scoped state"
         );
+        #[cfg(feature = "opentelemetry")]
+        debug_assert!(self.otel.is_none(), "reset() must forget the trace too");
         debug_assert!(
             self.keep_alive_backend && self.keep_alive_frontend,
             "reset() must restore keep-alive to its optimistic default"
@@ -3322,6 +3330,21 @@ mod tests {
     #[cfg(feature = "opentelemetry")]
     mod otel {
         use super::super::*;
+        use super::make_context;
+
+        /// The access log of a request that Sōzu answers before it has read its head
+        /// (a 400, a 408) gave the trace of the request before it on the connection.
+        ///
+        /// TO SEE THIS RED: delete `self.otel = None` in `HttpContext::reset`.
+        #[test]
+        fn reset_forgets_the_trace_of_the_previous_request() {
+            let mut ctx = make_context();
+            ctx.otel = Some(Default::default());
+
+            ctx.reset(Ulid::generate());
+
+            assert!(ctx.otel.is_none());
+        }
 
         #[test]
         fn test_parse_hex_valid() {

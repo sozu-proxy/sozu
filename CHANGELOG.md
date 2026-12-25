@@ -191,6 +191,12 @@
 
 - `backend.connections.error` counts the connects that fail at once, for HTTP and for TCP: the service behind a `unix_path` is stopped or too busy to accept, Sōzu has no route to the backend, or no local port is left to reach it. Until now it counted only a connect refused a moment later and one that reached `connect_timeout`, though the documentation said that a missing socket file is counted. The backend was already left aside for a second or more, and `backend.passive.errors.connect` already counted it.
 
+<!-- changelog-slot:trace-of-the-previous-request -->
+
+### Fixed
+
+- With the `opentelemetry` build feature, the access log of a request that Sōzu answers before it has read its whole head (a 400, a 408) has no trace. It gave the trace of the request before it on the same connection.
+
 <!-- changelog-slot:tcp-short-proxy-header -->
 
 ### Fixed
