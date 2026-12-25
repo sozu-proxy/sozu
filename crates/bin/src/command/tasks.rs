@@ -151,9 +151,16 @@ pub(crate) trait GatheringTask: Debug {
 
     /// The worker whose `upgrade --worker` this task is a stage of, whichever
     /// stage it is: while any live task names a worker here, no second upgrade
-    /// of that worker is admitted ([`Server::worker_upgrade_in_flight`]).
+    /// of that worker is admitted ([`Server::worker_upgrade_in_flight`]), unless
+    /// it can go on from this task ([`Self::give_recovery_to`]).
     fn upgrading_worker_id(&self) -> Option<WorkerId> {
         None
+    }
+
+    /// Have `client` wait for this task, if the main process started it on its own to find
+    /// the listening sockets of `worker` again. Returns whether it does.
+    fn give_recovery_to(&mut self, _client: Token, _worker: WorkerId) -> bool {
+        false
     }
 
     /// This task owns the listener set for a reversible worker handoff.
@@ -635,6 +642,27 @@ impl TaskTable {
             }
             None => false,
         }
+    }
+
+    /// Have `client` wait, until `deadline`, for the recovery of the listening sockets of
+    /// `worker` that nobody waits for. `false` when there is none.
+    pub(super) fn give_recovery_to(
+        &mut self,
+        client: Token,
+        worker: WorkerId,
+        deadline: Option<Instant>,
+    ) -> bool {
+        let mut live = self
+            .tasks
+            .values_mut()
+            .chain(self.queued_tasks.values_mut());
+        live.any(|task| {
+            let is_given = task.job.give_recovery_to(client, worker);
+            if is_given {
+                task.timeout = deadline;
+            }
+            is_given
+        })
     }
 
     /// Hand the claim `ticket` to the gatherer of the queued task `task_id`, for

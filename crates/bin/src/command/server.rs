@@ -6277,6 +6277,67 @@ pub(super) mod tests {
             .expect("no handoff is in doubt any more");
     }
 
+    /// A client that asks for the upgrade of a worker while the main process looks for its
+    /// listening sockets on its own takes this over. A worker that is busy answers the
+    /// barrier once it has treated all that came before: the client waits for it, as it
+    /// does when the main process has yet to look.
+    ///
+    /// TO SEE THIS RED: have `UpgradeWorkerTask::give_recovery_to` return `false`. The
+    /// client is told that worker 7 is already being upgraded.
+    #[test]
+    fn an_upgrade_takes_over_the_recovery_of_the_listening_sockets() {
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 60;
+        let (client_token, mut client_peer) = register_observable_client(&mut hub);
+        let (mut worker_side, _scm_owner, scm_peer) = listener_handoff_test_worker(&mut hub);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("old listener");
+        let address = add_active_http_listener(&mut hub, listener.local_addr().unwrap().port());
+        upgrade_worker_7_answer(&mut hub, client_token, &mut client_peer);
+        let handoff = next_listener_handoff_order(&mut hub, &mut worker_side);
+        hub.finish_ready_tasks(Instant::now() + Duration::from_secs(61));
+        next_listener_handoff_order(&mut hub, &mut worker_side);
+        hub.finish_ready_tasks(Instant::now() + Duration::from_secs(61));
+        let given_up = last_answer(&mut hub, client_token, &mut client_peer);
+        assert!(
+            given_up.is_some_and(|answer| answer.status == ResponseStatus::Failure as i32),
+            "the first upgrade is given up"
+        );
+        ScmSocket::new(scm_peer.as_raw_fd())
+            .expect("worker SCM socket")
+            .send_listeners(&Listeners {
+                http: vec![(address.into(), listener.as_raw_fd())],
+                ..Listeners::default()
+            })
+            .expect("the worker hands its listener over after the end of the upgrade");
+        hub.handle_worker_response(7, status_answer(&handoff.id, ResponseStatus::Ok));
+        let barrier = next_listener_handoff_order(&mut hub, &mut worker_side);
+        for task in hub.server.task_table.queued_tasks.values_mut() {
+            // The main process has waited for it for a long time.
+            task.timeout = Some(Instant::now());
+        }
+
+        let answer = upgrade_worker_7_answer(&mut hub, client_token, &mut client_peer);
+        assert!(
+            answer.is_some_and(|answer| answer.status == ResponseStatus::Processing as i32),
+            "the client waits"
+        );
+        hub.finish_ready_tasks(Instant::now() + Duration::from_secs(59));
+        assert_eq!(hub.live_task_count(), 1, "the client has a whole minute");
+        let other = upgrade_worker_7_answer(&mut hub, client_token, &mut client_peer);
+        assert!(
+            is_already_upgrading_refusal(&other),
+            "somebody waits for it now; got {other:?}"
+        );
+        let orders = drain_worker_requests(&mut hub.server, &mut worker_side);
+        assert!(orders.is_empty(), "one barrier is enough; got {orders:?}");
+        hub.handle_worker_response(7, status_answer(&barrier.id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+        assert_eq!(
+            hub.server.next_worker_id, 9,
+            "a replacement gets the late listener"
+        );
+    }
+
     /// Send `upgrade --worker 7` for the client `token`, and return the last
     /// answer it got.
     fn upgrade_worker_7_answer(
@@ -6286,6 +6347,15 @@ pub(super) mod tests {
     ) -> Option<Response> {
         let (server, client) = hub.get_client_mut(&token).expect("the client");
         server.handle_client_request(client, RequestType::UpgradeWorker(7).into());
+        last_answer(hub, token, peer)
+    }
+
+    /// The last answer that the client `token` got since its `peer` was read.
+    fn last_answer(
+        hub: &mut CommandHub,
+        token: Token,
+        peer: &mut Channel<Request, Response>,
+    ) -> Option<Response> {
         flush_client_responses(hub, token, peer);
         let mut last = None;
         while let Ok(message) = peer.read_message() {

@@ -651,6 +651,14 @@ impl Server {
                 .any(|task| task.job.upgrading_worker_id() == Some(id))
     }
 
+    /// Have the upgrade of `worker` that `client` asks for go on from the recovery of its
+    /// listening sockets, if the main process is at it on its own (`recover_listeners`,
+    /// `crates/bin/src/command/upgrade.rs`).
+    pub(crate) fn give_recovery_to(&mut self, client: Token, worker: WorkerId) -> bool {
+        let deadline = self.deadline(Timeout::Default);
+        self.task_table.give_recovery_to(client, worker, deadline)
+    }
+
     pub(crate) fn listener_handoff_holds_listener_set(&self) -> bool {
         self.active_listener_handoff
             || self

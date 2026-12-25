@@ -888,9 +888,12 @@ client is told that this worker may accept no new connection. As soon as the
 worker answers anything, `recover_listeners`
 (`crates/bin/src/command/upgrade.rs`) sends the barrier again, then closes what
 the SCM endpoint holds and has the worker listen again, as after any other failed
-upgrade. This recovery has no client: its outcome goes to the log. It counts as
-an upgrade of the worker, so another one is refused until it is over. A
-supervisor that is told to stop leaves such a worker as it is.
+upgrade. This recovery has no client: its outcome goes to the log. A client that
+asks for the upgrade of this worker before the barrier is answered takes the
+recovery over, with a whole `worker_timeout` (`GatheringTask::give_recovery_to`):
+the upgrade goes on from the sockets that came late. While the worker is being asked
+to listen again, its upgrade is refused, as during any other one. A supervisor that
+is told to stop leaves such a worker as it is.
 
 After a successful legacy acknowledgment or ordered `Status` reply, the
 supervisor receives exactly one legacy frame and requires the complete protocol

@@ -93,6 +93,10 @@ pub struct Upgrade {
     pub may_be_refused: bool,
     /// Whether it can fail although nothing goes wrong from now on.
     may_fail: bool,
+    /// Whether another client asked for the same one, and it goes on.
+    is_second: bool,
+    /// The tasks under way by then.
+    tasks: BTreeSet<usize>,
     /// [`Machine::troubles`] by then.
     troubles: usize,
     deadline: Duration,
@@ -939,6 +943,8 @@ impl World {
             launches,
             may_be_refused,
             may_fail: !is_sound || !is_first || may_be_refused,
+            is_second: self.is_waited_for(worker) || self.abandoned.contains(&worker),
+            tasks: self.unsettled.tasks.keys().copied().collect(),
             troubles: self.machine.troubles.get(),
             deadline: now + self.timeout,
         }
@@ -1024,8 +1030,18 @@ impl World {
                 || self.machine.clock.get() > upgrade.deadline,
             "an upgrade fails, and nothing went wrong"
         );
+        let old = || &workers[&self.machine.number(upgrade.worker)];
         if message.ends_with("keeps serving") {
-            self.check_kept(&workers[&self.machine.number(upgrade.worker)], message);
+            self.check_kept(old(), message);
+        }
+        if message.ends_with("wait for that upgrade to finish") {
+            // It may be told to listen again, after an upgrade that went wrong.
+            let is_restored = |task| upgrade.tasks.contains(&task);
+            assert!(
+                upgrade.is_second || old().told_to_listen.is_some_and(is_restored),
+                "nobody else has worker {} replaced",
+                upgrade.worker
+            );
         }
     }
 

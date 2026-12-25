@@ -475,9 +475,13 @@ pub fn upgrade_worker(server: &mut Server, client: &mut ClientSession, old_worke
     // A worker can still report Running throughout its upgrade. A retry
     // reconciles only an earlier attempt whose task has already finished.
     if (source_ready || replacement.is_some()) && server.worker_upgrade_in_flight(old_worker_id) {
-        client.finish_failure(format!(
-            "Worker {old_worker_id} is already being upgraded, wait for that upgrade to finish"
-        ));
+        if server.give_recovery_to(client.token, old_worker_id) {
+            client.return_processing(waits_for_handoff(old_worker_id));
+        } else {
+            client.finish_failure(format!(
+                "Worker {old_worker_id} is already being upgraded, wait for that upgrade to finish"
+            ));
+        }
         return;
     }
 
@@ -557,6 +561,12 @@ pub fn upgrade_worker(server: &mut Server, client: &mut ClientSession, old_worke
             old_worker,
         );
     }
+}
+
+/// What a client is told while the barrier of [`UpgradeWorkerTask::reconcile_listener_handoff`]
+/// is out.
+fn waits_for_handoff(worker_id: WorkerId) -> String {
+    format!("Waiting for worker {worker_id} to finish its previous listener handoff")
 }
 
 /// Have `worker_id` listen again if its last upgrade was given up before it said
@@ -644,9 +654,7 @@ impl UpgradeWorkerTask {
         client: &mut OptionalClient,
         (old_worker_token, old_worker_id): (Token, WorkerId),
     ) {
-        client.return_processing(format!(
-            "Waiting for worker {old_worker_id} to finish its previous listener handoff"
-        ));
+        client.return_processing(waits_for_handoff(old_worker_id));
         server.scatter(
             RequestType::Status(Status {}).into(),
             Box::new(UpgradeWorkerTask {
@@ -1483,6 +1491,19 @@ impl GatheringTask for UpgradeWorkerTask {
                 Some(old_worker_id)
             }
         }
+    }
+
+    fn give_recovery_to(&mut self, client: Token, worker: WorkerId) -> bool {
+        let is_free = self.client_token.is_none()
+            && matches!(
+                self.progress,
+                UpgradeWorkerProgress::ReconcilingListenerHandoff { old_worker_id, .. }
+                    if old_worker_id == worker
+            );
+        if is_free {
+            self.client_token = Some(client);
+        }
+        is_free
     }
 
     /// Keep the replacement until readiness, activation or exit is known.
