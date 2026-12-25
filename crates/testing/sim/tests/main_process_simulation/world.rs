@@ -143,6 +143,8 @@ pub struct World {
     /// The workers that the main process had killed before it woke up, and whose end comes
     /// behind what it reads now.
     dying: BTreeSet<WorkerId>,
+    /// The workers whose end the main process had read when the last turn ended.
+    cut_off: BTreeSet<WorkerId>,
     /// Until when the main process launches no worker by itself.
     pause: Option<Duration>,
     /// How many pauses in a row are due to workers that could not start.
@@ -205,6 +207,7 @@ impl World {
             next_task: 0,
             stop: None,
             dying: BTreeSet::new(),
+            cut_off: BTreeSet::new(),
             pause: None,
             false_starts: 0,
             were_there: BTreeSet::new(),
@@ -355,6 +358,9 @@ impl World {
             is_there.then_some(session.id)
         });
         self.were_there = ids.collect();
+        let sessions = self.hub.workers.values();
+        let cut_off = sessions.filter(|session| session.channel.readiness.is_hup());
+        self.cut_off = cut_off.map(|session| session.id).collect();
     }
 
     /// The main process ends, and the one that it launched goes on in its place.
@@ -446,12 +452,14 @@ impl World {
     }
 
     /// The workers among `reported` that the main process had already killed at the time
-    /// `now`: this is the end of their link.
+    /// `now`: this is the end of their link. The system reports it once more when the main
+    /// process has closed its own side, which tells nothing new.
     fn killed_before(&self, reported: &[Token], now: Duration) -> BTreeSet<WorkerId> {
         let workers = self.machine.workers.borrow();
         let sessions = reported.iter().map(|token| self.hub.workers.get(token));
         let ids = sessions.flatten().map(|session| session.id);
-        ids.filter(|id| workers[&self.machine.number(*id)].was_killed_before(now))
+        ids.filter(|id| !self.cut_off.contains(id))
+            .filter(|id| workers[&self.machine.number(*id)].was_killed_before(now))
             .collect()
     }
 
@@ -758,22 +766,26 @@ impl World {
         );
     }
 
-    /// A client is told that the replacement of a worker is over.
-    fn check_upgrade(&self, upgrade: &Upgrade, status: ResponseStatus) {
+    /// A client is told that the replacement of a worker is over, and `message`.
+    fn check_upgrade(&self, upgrade: &Upgrade, status: ResponseStatus, message: &str) {
         let workers = self.machine.workers.borrow();
         if status == ResponseStatus::Ok {
+            for worker in workers.values().filter(|w| w.id == upgrade.worker) {
+                assert!(!worker.is_running(), "the old worker still runs");
+                let is_over = match &worker.farewell {
+                    Some(order) => worker.done.contains(order),
+                    // It died before.
+                    None => message.contains("was already stopped"),
+                };
+                assert!(
+                    is_over,
+                    "the old worker did not say that its sessions are over"
+                );
+            }
             let orders = |id| {
                 let orders = self.upkeep.iter();
                 orders.filter(move |order| parts_of(order).0 == id)
             };
-            for worker in workers.values().filter(|w| w.id == upgrade.worker) {
-                assert!(!worker.is_running(), "the old worker still runs");
-                let last = orders(worker.id).max_by_key(|order| parts_of(order));
-                assert!(
-                    last.is_none_or(|order| worker.done.contains(order)),
-                    "the old worker did not say that its sessions are over"
-                );
-            }
             let mut new = workers.range(upgrade.launches + 1..);
             assert!(
                 new.any(|(_, worker)| {
@@ -1065,6 +1077,7 @@ impl World {
                         sometimes!(true, UNDONE_LATE);
                     }
                     Task::Upkeep if matches!(request, RequestType::SoftStop(_)) => {
+                        worker.farewell = Some(order.id);
                         replaced.push(id);
                     }
                     Task::Upkeep => {}
@@ -1116,7 +1129,7 @@ impl World {
             Some(Waiting::TakeOver) => ResponseStatus::Ok,
             Some(Waiting::Stop) => self.end_of_stop(&response.message),
             Some(Waiting::Upgrade(upgrade)) => {
-                self.check_upgrade(&upgrade, status);
+                self.check_upgrade(&upgrade, status, &response.message);
                 sometimes!(status == ResponseStatus::Ok, UPGRADED);
                 status
             }
