@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:listed-private-keys -->
+
+### Security
+
+- `sozu listener list` and `sozu --json certificate list` no longer print private keys. The first one printed the key of the default certificate of an HTTPS listener, and the second one the key of every certificate, so they were on the terminal, and in the log of what ran the command. They print `[redacted]` in their place. And the main process no longer sends a key to any account that `command_socket_mode` lets connect to the command socket: only root and the user Sōzu runs as get one. `sozu state save` still writes the keys, in a file of mode `0600`.
+
 <!-- changelog-slot:audit-file-mode -->
 
 ### Security

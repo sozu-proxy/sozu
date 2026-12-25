@@ -41,6 +41,55 @@ impl From<command::response_content::ContentType> for command::ResponseContent {
     }
 }
 
+impl command::ResponseContent {
+    /// Puts `[redacted]` in place of each private key: the one of a certificate, and
+    /// the one of an HTTPS listener that has a default certificate.
+    pub fn hide_private_keys(&mut self) {
+        use command::response_content::ContentType;
+
+        let hidden = || "[redacted]".to_owned();
+        let Some(content_type) = &mut self.content_type else {
+            return;
+        };
+        // Every kind is named, so that a new one has to say whether it holds a key.
+        match content_type {
+            ContentType::CertificatesWithFingerprints(certificates) => {
+                for certificate in certificates.certs.values_mut() {
+                    certificate.key = hidden();
+                }
+            }
+            ContentType::ListenersList(listeners) => {
+                for listener in listeners.https_listeners.values_mut() {
+                    listener.key = listener.key.take().map(|_| hidden());
+                }
+            }
+            ContentType::WorkerResponses(responses) => {
+                for content in responses.map.values_mut() {
+                    content.hide_private_keys();
+                }
+            }
+            ContentType::Workers(_)
+            | ContentType::Metrics(_)
+            | ContentType::Event(_)
+            | ContentType::FrontendList(_)
+            | ContentType::WorkerMetrics(_)
+            | ContentType::AvailableMetrics(_)
+            | ContentType::Clusters(_)
+            | ContentType::ClusterHashes(_)
+            | ContentType::CertificatesByAddress(_)
+            | ContentType::RequestCounts(_)
+            | ContentType::MaxConnectionsPerIpLimit(_)
+            | ContentType::HealthChecksList(_)
+            | ContentType::MetricDetailStatus(_)
+            | ContentType::WorkerMetricDetailStatus(_)
+            | ContentType::MaxConnectionsPerSubnetLimit(_)
+            | ContentType::ClosedSessions(_)
+            | ContentType::ProtectedHealthCheckReply(_)
+            | ContentType::BackendEvent(_) => {}
+        }
+    }
+}
+
 // Simple helper to build Request from RequestType
 impl From<command::request::RequestType> for command::Request {
     fn from(value: command::request::RequestType) -> Self {

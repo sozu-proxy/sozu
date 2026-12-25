@@ -6,6 +6,7 @@
 //! and answers that all went well. No proxy, no port: not `#[ignore]`d.
 
 use std::{
+    collections::BTreeMap,
     fs,
     os::unix::net::UnixListener,
     path::Path,
@@ -17,12 +18,22 @@ use std::{
 use mio::net::UnixStream;
 use sozu_command_lib::{
     channel::Channel,
-    proto::command::{Request, Response, ResponseStatus, TlsVersion, request::RequestType},
+    proto::command::{
+        CertificateAndKey, CertificatesWithFingerprints, HttpsListenerConfig, ListenersList,
+        Request, Response, ResponseStatus, SocketAddress, TlsVersion, request::RequestType,
+        response_content::ContentType,
+    },
 };
 
 /// Run one `sozu` command from `directory` and return the request it sent with
 /// its output.
 fn sozu(directory: &Path, arguments: &[&str]) -> (RequestType, Output) {
+    let done = Response::new(ResponseStatus::Ok, "done".into(), None);
+    sozu_answered(directory, arguments, done)
+}
+
+/// [`sozu`], with the answer of the main process.
+fn sozu_answered(directory: &Path, arguments: &[&str], answer: Response) -> (RequestType, Output) {
     let sockets = tempfile::tempdir().expect("tempdir");
     let socket = sockets.path().join("command.sock");
     let config = sockets.path().join("config.toml");
@@ -48,9 +59,7 @@ fn sozu(directory: &Path, arguments: &[&str]) -> (RequestType, Output) {
         let request = channel
             .read_message_blocking_timeout(Some(Duration::from_secs(10)))
             .expect("the request of the command");
-        channel
-            .write_message(&Response::new(ResponseStatus::Ok, "done".into(), None))
-            .expect("answer the command");
+        channel.write_message(&answer).expect("answer the command");
         request.request_type.expect("a request of a known type")
     });
     let output = Command::new(env!("CARGO_BIN_EXE_sozu"))
@@ -181,4 +190,58 @@ fn a_relative_path_starts_from_the_directory_of_the_command() {
         assert_eq!(sent("/srv/state.json"), "/srv/state.json", "{command:?}");
     }
     assert_eq!(sent(&["reload"]), "", "no path: the configuration in use");
+}
+
+/// What a command prints ends up in files, in tickets and in the logs of what
+/// ran it: no list prints a private key, although the main process sends it to
+/// root and to the user Sōzu runs as.
+///
+/// TO SEE THIS RED: print `content_type` as it came in
+/// `ResponseContent::display` (`crates/command/src/proto/display.rs`).
+#[test]
+fn no_list_prints_a_private_key() {
+    let key = "-----BEGIN PRIVATE KEY-----";
+    let listener = HttpsListenerConfig {
+        address: SocketAddress::new_v4(127, 0, 0, 1, 8443),
+        key: Some(key.to_owned()),
+        ..Default::default()
+    };
+    let certificate = CertificateAndKey {
+        certificate: include_str!("../../lib/assets/certificate.pem").to_owned(),
+        key: key.to_owned(),
+        ..Default::default()
+    };
+    let listeners = ContentType::ListenersList(ListenersList {
+        https_listeners: BTreeMap::from([("127.0.0.1:8443".to_owned(), listener)]),
+        ..Default::default()
+    });
+    let certificates = ContentType::CertificatesWithFingerprints(CertificatesWithFingerprints {
+        certs: BTreeMap::from([("fingerprint".to_owned(), certificate)]),
+        ..Default::default()
+    });
+    let directory = tempfile::tempdir().expect("tempdir");
+
+    for (arguments, content, says_that_it_has_one) in [
+        (&["listener", "list"][..], &listeners, true),
+        (&["--json", "listener", "list"], &listeners, true),
+        // The text is a table of names and dates.
+        (&["certificate", "list"], &certificates, false),
+        (&["--json", "certificate", "list"], &certificates, true),
+    ] {
+        let answer = Response::new(
+            ResponseStatus::Ok,
+            "done".into(),
+            Some(content.to_owned().into()),
+        );
+
+        let (_, output) = sozu_answered(directory.path(), arguments, answer);
+
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(!printed.contains("PRIVATE KEY"), "{arguments:?}: {printed}");
+        assert_eq!(
+            printed.contains("[redacted]"),
+            says_that_it_has_one,
+            "{arguments:?}: {printed}"
+        );
+    }
 }

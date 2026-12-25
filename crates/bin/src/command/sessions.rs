@@ -38,6 +38,7 @@ use sozu_command_lib::{
 };
 
 use crate::command::{
+    paths::Peer,
     server::{ClientId, MessageClient, PeerCred, WorkerId},
     upgrade::LegacySerializedWorkerSession,
 };
@@ -504,7 +505,16 @@ impl<S: ChannelStream> ClientSession<S> {
     }
 
     /// queue a response for the client (the event loop does the send)
-    fn send(&mut self, response: Response) {
+    ///
+    /// The private keys are for a client that could read them by itself: root, or the user
+    /// Sōzu runs as, for whom `sozu state save` writes them in a file of mode `0600`. Any
+    /// other one that the command socket admits may drive the proxy, and gets `[redacted]`.
+    fn send(&mut self, mut response: Response) {
+        if let Some(content) = &mut response.content
+            && !Peer::of(self.actor_uid, &self.socket_path).holds_main_rights()
+        {
+            content.hide_private_keys();
+        }
         self.queue_response(response, 1);
     }
 

@@ -9480,6 +9480,11 @@ mod load_state_rollback_tests {
     pub(super) type ClientPair = (ClientSession, Channel<Request, Response>);
 
     pub(super) fn test_client() -> ClientPair {
+        test_client_of(None)
+    }
+
+    /// A client whose process runs as `uid`, when it is known.
+    pub(super) fn test_client_of(uid: Option<u32>) -> ClientPair {
         let (client_channel, peer) =
             Channel::<Response, Request>::generate_nonblocking(4096, 40960)
                 .expect("could not create a channel pair");
@@ -9488,7 +9493,7 @@ mod load_state_rollback_tests {
             0,
             Token(1),
             PeerCred {
-                uid: None,
+                uid,
                 gid: None,
                 pid: None,
             },
@@ -11095,6 +11100,96 @@ mod refused_verb_tests {
                 "{request:?}"
             );
             assert_eq!(hub.live_task_count(), 0, "{request:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod listed_key_tests {
+    use sozu_command_lib::{
+        config::ListenerBuilder,
+        proto::command::{
+            AddCertificate, CertificateAndKey, ListListeners, QueryCertificatesFilters,
+            ResponseStatus, SocketAddress, request::RequestType,
+        },
+    };
+
+    use super::load_state_rollback_tests::{create_test_hub, queued_responses, test_client_of};
+
+    const CERTIFICATE: &str = include_str!("../../../lib/assets/tests/certificate-1y.pem");
+    const KEY: &str = include_str!("../../../lib/assets/tests/key-1y.pem");
+
+    /// A list tells what Sōzu serves. The private key that it serves it with is only for
+    /// a client that could read it by itself: root, and the user Sōzu runs as. Any other
+    /// one that the command socket admits, and one whose user is not known, learns that
+    /// there is a key.
+    ///
+    /// TO SEE THIS RED: in `ClientSession::send` (`crates/bin/src/command/sessions.rs`),
+    /// do not call `hide_private_keys`.
+    #[test]
+    fn a_private_key_is_only_for_root_and_the_user_of_sozu() {
+        let (mut hub, _dir) = create_test_hub();
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8443);
+        let mut listener = ListenerBuilder::new_https(address).to_tls(None).unwrap();
+        listener.certificate = Some(CERTIFICATE.to_owned());
+        listener.key = Some(KEY.to_owned());
+        let certificate = AddCertificate {
+            address,
+            certificate: CertificateAndKey {
+                certificate: CERTIFICATE.to_owned(),
+                key: KEY.to_owned(),
+                names: vec!["www.example.com".to_owned()],
+                ..Default::default()
+            },
+            expired_at: None,
+        };
+        for order in [
+            RequestType::AddHttpsListener(listener),
+            RequestType::AddCertificate(certificate),
+        ] {
+            hub.server
+                .state
+                .dispatch(&order.into())
+                .expect("a valid order");
+        }
+
+        let own = nix::unistd::geteuid().as_raw();
+        let clients = [
+            (Some(own), true),
+            (Some(0), true),
+            (Some(own + 1), false),
+            (None, false),
+        ];
+        let of_domain = QueryCertificatesFilters {
+            domain: Some("www.example.com".to_owned()),
+            fingerprint: None,
+        };
+        for order in [
+            RequestType::ListListeners(ListListeners {}),
+            RequestType::QueryCertificatesFromTheState(QueryCertificatesFilters::default()),
+            RequestType::QueryCertificatesFromTheState(of_domain),
+        ] {
+            for (uid, may_read) in clients {
+                let (mut client, _peer) = test_client_of(uid);
+                hub.server
+                    .handle_client_request(&mut client, order.to_owned().into());
+
+                let answers = queued_responses(&client);
+                assert_eq!(answers.len(), 1, "{order:?} of {uid:?}");
+                assert_eq!(answers[0].status(), ResponseStatus::Ok);
+                let answer = serde_json::to_string(&answers[0]).expect("the answer");
+                assert_eq!(
+                    answer.matches("BEGIN PRIVATE KEY").count(),
+                    usize::from(may_read),
+                    "{order:?} of {uid:?}"
+                );
+                assert_eq!(
+                    answer.matches(r#""key":"[redacted]""#).count(),
+                    usize::from(!may_read),
+                    "{order:?} of {uid:?}"
+                );
+                assert!(answer.contains("BEGIN CERTIFICATE"), "{order:?} of {uid:?}");
+            }
         }
     }
 }
