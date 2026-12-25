@@ -880,10 +880,16 @@ branch of `ConnectionH1::handle_write` that parses a pipelined request.
   `kawa::h1::trailers::reads_as_request_line` looks for white space just before
   `HTTP/` in the value: such a server takes any name for a method, so the name
   tells nothing. White space is every byte that is not a visible ASCII character,
-  and the case does not matter, because servers differ on both. The other fields
-  go through, for the backends that read them. One that does not answers 400 to
-  the first of them, and closes. Sōzu cannot announce the close itself: the head
-  is gone when the trailers come. `pkawa::handle_trailer` applies the same rule.
+  and the case does not matter, because servers differ on both.
+  `pkawa::handle_trailer` applies the same rule.
+- **The last request of its backend connection.** The other fields go through,
+  for the backends that read them. One that does not still takes them for a
+  request, and answers it, most often with a 400. That answer would pass for the
+  one of the next request written on the connection.
+  `ConnectionH1::poll_write_target` notes that trailers go to an HTTP/1.1 backend
+  (`HttpContext::request_has_trailers`), and `ConnectionH1::end_stream` closes the
+  connection instead of pooling it. Sōzu cannot announce the close: the head is
+  gone when the trailers come.
 - **Elided, not refused.** RFC 7230 §4.1.2 has a recipient "ignore (or
   consider as an error)" a forbidden trailer field, and RFC 9112 §7.1.2 lets a
   recipient "selectively retain or discard the received trailer fields".
@@ -1003,7 +1009,11 @@ receives and the answer the client gets. The H2 side is covered by
 request line is in `a_value_may_read_as_the_end_of_a_request_line`
 (`crates/kawa/src/protocol/h1/trailers.rs`), and
 `crates/testing/sim/tests/kawa_h2_walk.rs` compares the trailers that go to a
-backend with those that a model keeps.
+backend with those that a model keeps. That a connection which carried trailers
+is not pooled is in `trailers_are_held_until_they_are_written` (same file),
+`a_backend_that_was_sent_trailers_is_not_pooled`
+(`crates/lib/src/protocol/mux/h1.rs`), and the two `trailers` tests of
+`crates/testing/e2e/src/tests/h1_backend_unsolicited_data_tests.rs`.
 
 ### 2.4 A 101 answers only a request that asked for it
 

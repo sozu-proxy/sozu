@@ -102,6 +102,27 @@ pub fn filter_new_trailers<T: AsBuffer>(
     fields
 }
 
+/// Whether the next [`Kawa::prepare`] writes a trailer field of `message` over
+/// HTTP/1.1: one that is still in the queue, and is not elided. Only a chunked
+/// message has any (RFC 9112 §7.1), and its head must be whole.
+///
+/// The trailer section is at the end of the queue, in front of its closing
+/// [`Flags`] once it is whole: the body before it is not walked.
+pub fn holds_trailers<T: AsBuffer>(message: &Kawa<T>) -> bool {
+    let ends_message = |block: &&Block| matches!(block, Block::Flags(flags) if flags.end_stream);
+    message.body_size == BodySize::Chunked
+        && message
+            .blocks
+            .iter()
+            .rev()
+            .skip_while(ends_message)
+            .map_while(|block| match block {
+                Block::Header(field) => Some(field),
+                _ => None,
+            })
+            .any(|field| !field.is_elided())
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
@@ -246,6 +267,44 @@ mod tests {
         assert_eq!(written(&mut kawa), "X-B: 3\r\n\r\n");
     }
 
+    /// Trailers are held from the read that brings them until they are written,
+    /// whether the head left before them or not. An elided one never is.
+    #[test]
+    fn trailers_are_held_until_they_are_written() {
+        for reads in [
+            &[("0\r\nX-A: 1\r\n\r\n", true)][..],
+            &[(
+                "2\r\nhi\r\n0\r\nX-Out: 1\r\nX-A: 1\r\nX-Out: 1\r\n\r\n",
+                true,
+            )],
+            &[("0\r\nX-Out: 1\r\n\r\n", false)],
+            &[("0\r\n\r\n", false)],
+            &[
+                ("2\r\nhi\r\n", false),
+                ("0\r\nX-A: 1\r\nX-B", true),
+                (": 2\r\n", true),
+                ("X-Out: 1\r\n", false),
+                ("\r\n", false),
+            ],
+        ] {
+            for head_left in [false, true] {
+                let mut kawa = make_kawa();
+                read(&mut kawa, HEAD);
+                assert!(!holds_trailers(&kawa), "the head");
+                if head_left {
+                    written(&mut kawa);
+                }
+                for &(bytes, held) in reads {
+                    read(&mut kawa, bytes);
+                    assert_eq!(holds_trailers(&kawa), held, "{bytes:?} of {reads:?}");
+                    written(&mut kawa);
+                    assert!(!holds_trailers(&kawa), "{bytes:?} once written");
+                }
+                assert!(kawa.is_terminated(), "{reads:?}");
+            }
+        }
+    }
+
     /// A message with no trailer section is not walked: the header section of
     /// this one is all that is queued.
     #[test]
@@ -253,6 +312,7 @@ mod tests {
         let mut kawa = make_kawa();
         let head = "POST / HTTP/1.1\r\nHost: a\r\nX-Out: 1\r\nContent-Length: 0\r\n\r\n";
         assert_eq!(read(&mut kawa, head), (0, vec![]));
+        assert!(!holds_trailers(&kawa));
         assert!(kawa.is_terminated());
         assert_eq!(written(&mut kawa), head);
     }

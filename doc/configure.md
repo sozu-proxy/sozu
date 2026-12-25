@@ -3312,7 +3312,9 @@ comes just before `HTTP/`, in any case. Some servers do not read the trailer
 section of a request, and take such a line for the next request of the
 connection, which Sōzu has neither routed nor checked. The field is counted with
 the forbidden ones above. Every other trailer field, such as `grpc-status`, is
-forwarded.
+forwarded. An HTTP/1.1 backend connection is closed behind the response to a
+request that had one, rather than used again: such a server answers the trailers
+too, and that answer would be taken for the one of the next request.
 
 Both knobs are runtime-patchable via `UpdateHttpListenerConfig` /
 `UpdateHttpsListenerConfig`. Each HTTP/2 stream reads them when it opens, so an

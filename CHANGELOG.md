@@ -1005,6 +1005,7 @@
 ### Security
 
 - A client could hide a request from Sōzu in the trailers of another one, in front of servers such as Cheroot, which CherryPy uses, and eventlet before 0.40.3 (CVE-2025-58068). These servers do not read the trailers of a chunked request, and take one of their lines for the next request of the connection. Sōzu forwarded a trailer such as `GET: /hidden HTTP/1.1` like any other: the server ran it as a request of the method `GET:` for the path `/hidden`, with the trailers behind it for header fields. The hidden request was not routed, met no `required_auth`, and carried fields that Sōzu or an operator would have removed. Its response could also be taken for that of the next request on the same backend connection, which may come from another user when a proxy in front of Sōzu shares its connections. Every version up to 2.3.8 is concerned, for clients over HTTP/1.1 and over HTTP/2. Sōzu now leaves out a request trailer whose value holds `HTTP/` behind white space, whatever its name, and counts it in `http.trailer.forbidden_field_elided` or `h2.trailer.forbidden_field_elided`. The other trailers are still forwarded.
+- Such a server answers the trailers that remain as well, with an error, and the next request on the connection could get that answer instead of its own. An HTTP/1.1 backend connection that carried the trailers of a request is now closed behind the response, instead of used again.
 
 <!-- changelog-slot:h2-field-value-whitespace -->
 

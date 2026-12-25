@@ -11252,6 +11252,7 @@ pub(super) mod tests {
             keep_alive_backend: true,
             keep_alive_frontend: true,
             request_has_two_framings: false,
+            request_has_trailers: false,
             response_has_two_framings: false,
             client_is_http10: false,
             sticky_session_found: None,

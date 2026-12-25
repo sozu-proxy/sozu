@@ -645,7 +645,12 @@ pub struct HttpContext {
     /// the client connection closes behind its response, which says so
     /// (RFC 9112 §6.1). Set by `on_content_length_overridden`.
     pub(crate) request_has_two_framings: bool,
-    /// The response came with both: its backend connection gets no other
+    /// Trailers of the request went to an HTTP/1.1 backend, whose connection
+    /// gets no other request (`ConnectionH1::end_stream`,
+    /// `crates/lib/src/protocol/mux/h1.rs`). Set by
+    /// `ConnectionH1::poll_write_target`.
+    pub(crate) request_has_trailers: bool,
+    /// The response came with both framings: its backend connection gets no other
     /// request (`ConnectionH1::end_stream`, `crates/lib/src/protocol/mux/h1.rs`).
     /// Set by `on_content_length_overridden`.
     pub(crate) response_has_two_framings: bool,
@@ -1189,6 +1194,7 @@ impl HttpContext {
             keep_alive_backend: true,
             keep_alive_frontend: true,
             request_has_two_framings: false,
+            request_has_trailers: false,
             response_has_two_framings: false,
             client_is_http10: false,
             protocol,
@@ -2724,6 +2730,7 @@ impl HttpContext {
         self.keep_alive_backend = true;
         self.keep_alive_frontend = true;
         self.request_has_two_framings = false;
+        self.request_has_trailers = false;
         self.response_has_two_framings = false;
         self.client_is_http10 = false;
         self.sticky_session_found = None;
@@ -2805,6 +2812,7 @@ impl HttpContext {
                 && self.access_log_message.is_none()
                 && !self.backends_unavailable
                 && !self.request_has_two_framings
+                && !self.request_has_trailers
                 && !self.response_has_two_framings
                 && !self.client_is_http10
                 && !self.upgrade_requested
