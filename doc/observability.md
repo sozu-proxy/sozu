@@ -804,6 +804,9 @@ surfaces:
    `\x7f`) are replaced with `?` so attacker-influenced input cannot forge
    additional audit lines via embedded `\t` / `\n` / ANSI escapes. The ids of
    the bracket come before the columns, so their `,` and `=` are replaced too.
+   `target` and `reason` hold `,` and `=` that Sōzu writes: there, only the `=`
+   behind the name of a column is replaced, so that a cluster named
+   `x, result=ok` gives its line no second `result=`. The JSON record keeps it.
    Rendered form (ANSI colours off):
 
    ```

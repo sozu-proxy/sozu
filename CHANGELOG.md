@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:columns-of-an-audit-line -->
+
+### Security
+
+- A name in an order can no longer add a column to its line of the audit trail. The lines of the log and of `audit_logs_target` separate their columns with `, `, and `target` and `reason` hold names that the client of the command socket chose: adding a cluster named `x, result=err, actor_uid=1234` wrote a second `result` and a second `actor_uid`, the false `result` before the real one. In these two columns, the `=` behind the name of a column is now replaced with `?`. The records of `audit_logs_json_target` were not affected, and keep the name as the client sent it.
+
 <!-- changelog-slot:packages-without-test-hooks -->
 
 ### Fixed

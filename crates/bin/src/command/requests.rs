@@ -471,13 +471,16 @@ macro_rules! audit_verb {
 /// but `target`, `cluster_id`, `backend_id`, `actor_comm`, `reason` can
 /// originate from attacker-influenced input (cluster IDs from sozu CLI
 /// arguments, hostnames from frontend configs, error messages from
-/// `state.dispatch`). All of them go through
-/// [`sozu_command_lib::sessions::sanitize_for_audit`] at render time to
-/// neutralise `\n`/`\t`/`\x1b` injection that would otherwise forge a
-/// second audit line.
+/// `state.dispatch`). All of them go through [`sanitize_for_audit`] at render
+/// time to neutralise `\n`/`\t`/`\x1b` injection that would otherwise forge a
+/// second audit line, and none can add a column to its own:
+/// [`sanitize_for_audit_text`] sees to it for `target` and `reason`,
+/// [`sanitize_for_audit_kv`] for the others.
 macro_rules! audit_log_context {
     ($server:expr, $client:expr, $request_id:expr, $entry:expr, $result:expr) => {{
-        use $crate::command::sessions::{sanitize_for_audit, sanitize_for_audit_kv};
+        use $crate::command::sessions::{
+            sanitize_for_audit, sanitize_for_audit_kv, sanitize_for_audit_text,
+        };
         let (open, reset, grey, gray, white) = ::sozu_command_lib::logging::ansi_palette();
         // The bracket comes before the columns: a `verb=` in an id would be the
         // first one of the line.
@@ -500,7 +503,7 @@ macro_rules! audit_log_context {
             ));
         }
         if let Some(reason) = $entry.extras.reason.as_deref() {
-            let sanitized = sanitize_for_audit(reason);
+            let sanitized = sanitize_for_audit_text(reason);
             let truncated = if sanitized.chars().count() > AUDIT_REASON_MAX_CHARS {
                 let cut: String = sanitized.chars().take(AUDIT_REASON_MAX_CHARS).collect();
                 format!("{cut}…")
@@ -598,7 +601,7 @@ macro_rules! audit_log_context {
             client_id = $client.id,
             connect_ts = connect_ts,
             socket_path = sanitize_for_audit(&$client.socket_path),
-            target = sanitize_for_audit(&$entry.target),
+            target = sanitize_for_audit_text(&$entry.target),
             result = $result,
             extras = extras,
             sozu_version = SOZU_VERSION,

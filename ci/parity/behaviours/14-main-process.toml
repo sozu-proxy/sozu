@@ -101,6 +101,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "A name in an order adds no column to its line of the audit trail"
+tests = []
+gap = "In the initial state, a cluster named `x, result=ok` gave its line a second `result`. `an_order_cannot_forge_a_column`, `text_keeps_what_sozu_writes` and `text_holds_no_column` came with the fix."
+
+[[behaviour]]
 name = "The audit trail says how an order ended when the main process stops before its workers answer"
 tests = []
 gap = "The initial state wrote no last line for such an order, and a state load or a protected health check has no other. `the_trail_of_an_order_has_its_end_when_the_main_process_stops_before` and a case of `a_protected_change_is_on_the_audit_trail_without_its_values` came with the fix, and the simulation `main_process_simulation` after it."
