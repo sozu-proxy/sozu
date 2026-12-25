@@ -14524,6 +14524,50 @@ mod tests {
         assert!(received.contains("\r\n\r\nokHTTP/1.1 413 "), "{received:?}");
     }
 
+    /// A request that does not parse counts in `http.frontend_parse_errors` when it
+    /// waited in the buffer behind another one, as it does when it comes alone. It
+    /// was answered 400 without being counted.
+    ///
+    /// TO SEE THIS RED: drop the increment in `ConnectionH1::handle_write`
+    /// (`crates/lib/src/protocol/mux/h1.rs`).
+    #[test]
+    fn a_pipelined_request_that_does_not_parse_is_counted() {
+        const BACKEND: Token = Token(1);
+        let refused = || h2::tests::proxy_counter(names::http::FRONTEND_PARSE_ERRORS);
+        let before = refused();
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 2048)));
+        let (mut mux, mut client) = h1_mux_with_idle_stream(&pool, Duration::from_secs(60));
+        let Connection::H1(h1) = &mut mux.frontend else {
+            unreachable!("the helper builds an H1 frontend")
+        };
+        h1.stream = Some(0);
+        let requests = b"GET / HTTP/1.1\r\nHost: a\r\n\r\nNOT A REQUEST\r\n\r\n";
+        let slot = read_h2_requests(&mut mux, &mut client, requests, 1)[0];
+        let mut back_peer = link_to_new_h1_backend(&mut mux, slot, BACKEND);
+        backend_reads_request(&mut mux, &mut back_peer, "/");
+        assert_eq!(
+            refused(),
+            before,
+            "premise: the first request is a good one"
+        );
+
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        deliver(&mut mux, BACKEND, &mut back_peer, response);
+        let mut received = Vec::new();
+        for _ in 0..200 {
+            serve(&mut mux);
+            drain_into(&mut client, &mut received);
+            if received.len() > response.len() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let received = String::from_utf8_lossy(&received);
+        assert!(received.contains("\r\n\r\nokHTTP/1.1 400 "), "{received:?}");
+        assert_eq!(refused(), before + 1);
+    }
+
     /// An HTTP/2 client gets the 507 of a response head that does not fit in the
     /// buffer of its HTTP/1.1 backend, on that stream alone.
     ///

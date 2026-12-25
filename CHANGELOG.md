@@ -33,6 +33,12 @@
 
 - The metrics of a backend without a `backend_id` can be read by statsd (`detail = "backend"`). Its id is then `<cluster>-<number>-<ip>:<port>`, and the `:` ended the name of the metric there: statsd counted all of them as one, named after the IP address, and logged the rest of each line as bad. The characters that statsd gives a meaning are now written `_` in the ids of clusters and backends, so these metrics have a new name, with `_` in front of the port.
 
+<!-- changelog-slot:pipelined-parse-errors -->
+
+### Fixed
+
+- `http.frontend_parse_errors` counts every HTTP/1.1 request that does not parse. One that waited behind another request of its connection was refused (400, or 413 for a head over `buffer_size`) without being counted.
+
 <!-- changelog-slot:refused-datagram -->
 
 ### Fixed

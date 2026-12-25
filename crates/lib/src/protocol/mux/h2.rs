@@ -11708,7 +11708,7 @@ pub(super) mod tests {
     /// key as 0. Counter sibling of [`ready_incremental_gauge`], and
     /// `dump_local_proxy_metrics` is non-draining here too, so repeated reads
     /// are side-effect free.
-    fn proxy_counter(key: &str) -> i64 {
+    pub(in crate::protocol::mux) fn proxy_counter(key: &str) -> i64 {
         use sozu_command::proto::command::filtered_metrics::Inner;
         crate::metrics::METRICS.with(|metrics| {
             metrics
