@@ -19,7 +19,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [Command protocol](#command-protocol) | 16 | 141 | 3 |  | 1 |
 | [Configuration state](#configuration-state) | 16 | 176 | 12 | 6 | 5 |
 | [Protected health-check headers](#protected-health-check-headers) | 9 | 180 | 3 |  |  |
-| [Main process](#main-process) | 33 | 232 | 32 |  | 13 |
+| [Main process](#main-process) | 34 | 232 | 32 |  | 14 |
 | [Hot upgrade](#hot-upgrade) | 10 | 106 | 40 |  | 3 |
 | [Command line](#command-line) | 10 | 49 | 13 |  | 1 |
 | [`sozu top`](#sozu-top) | 9 | 52 | 2 |  |  |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 54 | 45 | 75 |  | 16 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1338 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1339 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -203,6 +203,7 @@ The supervisor: it validates a request, spreads it over the workers, gathers the
 | A worker process is hardened: no core dump, not dumpable<br><sub>`sozu::util::tests::*hardened*`</sub> | 3 |  |  |  |
 | Workers are pinned to CPUs only when asked, within the CPUs allowed<br><sub>`sozu::util::tests::*affinity*`</sub><br><sub>`sozu::util::tests::allowed_cpus_*`</sub><br><sub>`process_affinity_e2e::*`</sub> | 3 | 2 |  |  |
 | The PID file is published late, through links, and a slow clock source is reported<br><sub>`sozu::util::tests::open_pid_file_*`</sub><br><sub>`sozu::util::tests::slow_clocksource_*`</sub><br><sub>`sozu::util::tests::get_executable_exec_path_*`</sub> | 10 |  |  |  |
+| The sockets of the main process have their mode before anybody can connect<br><sub>**Gap:** The initial state listened first, with the rights that the umask leaves, and set the mode next. `a_socket_has_its_mode_before_anybody_can_connect` came with the fix.</sub> |  |  |  |  |
 | Backend events are published on the events socket<br><sub>`crates/bin/tests/events_socket_e2e.rs::*`</sub><br><sub>`sozu::ctl::top::transport::events_socket_tests::*`</sub> | 3 | 1 |  |  |
 | Packages never ship the test keys of the repository<br><sub>`package_recipes::*`</sub> |  | 2 |  |  |
 

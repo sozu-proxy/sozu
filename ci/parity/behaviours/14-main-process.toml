@@ -215,6 +215,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "The sockets of the main process have their mode before anybody can connect"
+tests = []
+gap = "The initial state listened first, with the rights that the umask leaves, and set the mode next. `a_socket_has_its_mode_before_anybody_can_connect` came with the fix."
+
+[[behaviour]]
 name = "Backend events are published on the events socket"
 tests = [
   "crates/bin/tests/events_socket_e2e.rs::*",

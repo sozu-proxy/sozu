@@ -23,10 +23,15 @@ mod tasks;
 pub mod upgrade;
 
 use std::{
-    fs, io::Error as IoError, num::ParseIntError, os::unix::fs::PermissionsExt, path::PathBuf,
+    fs,
+    io::Error as IoError,
+    num::ParseIntError,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
 };
 
 use mio::net::UnixListener;
+use socket2::{Domain, SockAddr, Socket, Type};
 use sozu_command_lib::{
     config::{Config, ConfigError},
     logging::{LogError, setup_logging_with_config},
@@ -126,20 +131,18 @@ pub fn begin_main_process(args: &Args) -> Result<(), StartError> {
         fs::remove_file(&path).map_err(|io_err| StartError::RemoveSocket(path.clone(), io_err))?;
     }
 
-    let unix_listener = UnixListener::bind(&path).map_err(StartError::BindToListener)?;
-
     // `command_socket_mode`, `0o600` unless configured. Applied once, here:
     // a main upgrade inherits the bound descriptor and a reload never
     // touches the socket file, so both keep the mode set at `start`.
-    fs::set_permissions(
-        &path,
-        fs::Permissions::from_mode(config.command_socket_mode),
-    )
-    .map_err(StartError::SetPermissions)?;
+    let unix_listener =
+        listen_with_mode(&path, config.command_socket_mode).map_err(|error| match error {
+            ListenError::Bind(error) => StartError::BindToListener(error),
+            ListenError::SetMode(error) => StartError::SetPermissions(error),
+        })?;
 
     // The dedicated read-only events socket, when configured. Bound exactly
-    // like the command socket above — unlink stale, bind, set the mode once —
-    // so an operator reasons about one sequence, not two.
+    // like the command socket above — unlink stale, bind, set the mode once,
+    // listen — so an operator reasons about one sequence, not two.
     let events_listener = match config
         .events_socket_path()
         .map_err(StartError::GetEventsSocketPath)?
@@ -155,16 +158,15 @@ pub fn begin_main_process(args: &Args) -> Result<(), StartError> {
                 })?;
             }
 
-            let listener =
-                UnixListener::bind(&events_path).map_err(StartError::BindToEventsListener)?;
-
             // `events_socket_mode`, `0o600` unless configured, and stricter
             // than the command socket's: this socket publishes cluster tags.
-            fs::set_permissions(
-                &events_path,
-                fs::Permissions::from_mode(config.events_socket_mode),
-            )
-            .map_err(StartError::SetEventsPermissions)?;
+            let listener =
+                listen_with_mode(&events_path, config.events_socket_mode).map_err(|error| {
+                    match error {
+                        ListenError::Bind(error) => StartError::BindToEventsListener(error),
+                        ListenError::SetMode(error) => StartError::SetEventsPermissions(error),
+                    }
+                })?;
 
             info!("Events socket listening on {}", events_socket_path);
             Some(listener)
@@ -196,6 +198,42 @@ pub fn begin_main_process(args: &Args) -> Result<(), StartError> {
 
     info!("main process stopped");
     Ok(())
+}
+
+/// The step of [`listen_with_mode`] that failed: its callers have an error for each.
+#[derive(Debug)]
+pub(crate) enum ListenError {
+    Bind(IoError),
+    SetMode(IoError),
+}
+
+/// Listen on the Unix socket `path`, whose file has `mode` before anybody can connect.
+///
+/// `UnixListener::bind` creates the file with the rights that the umask of the process
+/// leaves, and listens at once. Until a `chmod` that comes after it, an account that `mode`
+/// keeps out can connect if the umask lets it write, and its connection stays. A socket
+/// that does not listen yet refuses everybody, so the mode is set in between.
+pub(crate) fn listen_with_mode(path: &Path, mode: u32) -> Result<UnixListener, ListenError> {
+    let socket = bind_with_mode(path, mode)?;
+    // As many connections to accept as the system allows, like `UnixListener::bind`.
+    socket.listen(i32::MAX).map_err(ListenError::Bind)?;
+
+    Ok(UnixListener::from_std(socket.into()))
+}
+
+/// The first half of [`listen_with_mode`]: a socket whose file has `mode`, and that does
+/// not listen yet.
+fn bind_with_mode(path: &Path, mode: u32) -> Result<Socket, ListenError> {
+    let bind = || {
+        let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&SockAddr::unix(path)?)?;
+        Ok(socket)
+    };
+    let socket = bind().map_err(ListenError::Bind)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(ListenError::SetMode)?;
+
+    Ok(socket)
 }
 
 #[cfg(target_os = "linux")]
@@ -284,4 +322,69 @@ fn get_system_max_fd(max_file_path: &str) -> Result<usize, StartError> {
 #[cfg(not(target_os = "linux"))]
 fn update_process_limits(_: &Config) -> Result<(), StartError> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io::ErrorKind, os::unix::net::UnixStream};
+
+    use super::*;
+
+    fn mode_of(path: &Path) -> u32 {
+        let file = fs::metadata(path).expect("the file of the socket");
+        file.permissions().mode() & 0o777
+    }
+
+    /// `UnixListener::bind` listens at once, and the mode came next: in between, the file
+    /// had the rights that the umask leaves, and an account that the mode keeps out could
+    /// connect.
+    ///
+    /// TO SEE THIS RED: in `bind_with_mode`, listen before setting the mode.
+    #[test]
+    fn a_socket_has_its_mode_before_anybody_can_connect() {
+        let dir = tempfile::tempdir().expect("a directory for the sockets");
+
+        for mode in [0o600, 0o660, 0o666] {
+            let path = dir.path().join(format!("{mode:o}.sock"));
+            let _socket = bind_with_mode(&path, mode).expect("a socket");
+            assert_eq!(mode_of(&path), mode);
+            let refused = UnixStream::connect(&path).expect_err("nobody listens yet");
+            assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
+
+            fs::remove_file(&path).expect("the file of the socket");
+            let listener = listen_with_mode(&path, mode).expect("a socket that listens");
+            assert_eq!(mode_of(&path), mode);
+            let _client = UnixStream::connect(&path).expect("a connection");
+            listener.accept().expect("the connection of the client");
+            let nobody_else = listener.accept().expect_err("only one client came");
+            assert_eq!(
+                nobody_else.kind(),
+                ErrorKind::WouldBlock,
+                "the main process never waits for a client"
+            );
+        }
+    }
+
+    /// Each step has its own error, which `sozu start` prints.
+    #[test]
+    fn a_socket_that_cannot_be_created_is_reported_as_such() {
+        let dir = tempfile::tempdir().expect("a directory for the sockets");
+        let nowhere = dir.path().join("missing").join("sozu.sock");
+        assert!(matches!(
+            listen_with_mode(&nowhere, 0o600),
+            Err(ListenError::Bind(error)) if error.kind() == ErrorKind::NotFound
+        ));
+
+        let taken = dir.path().join("sozu.sock");
+        let _listener = listen_with_mode(&taken, 0o600).expect("a socket that listens");
+        assert!(matches!(
+            listen_with_mode(&taken, 0o666),
+            Err(ListenError::Bind(error)) if error.kind() == ErrorKind::AddrInUse
+        ));
+        assert_eq!(
+            mode_of(&taken),
+            0o600,
+            "the socket of another program keeps its mode"
+        );
+    }
 }
