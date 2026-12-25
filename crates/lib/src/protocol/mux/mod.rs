@@ -16963,6 +16963,41 @@ mod tests {
         }
     }
 
+    /// A session that ends before its requests is counted, once whatever their
+    /// number. One whose requests were all served is not.
+    ///
+    /// TO SEE THIS RED: drop the `incr!` of `names::h2::CLOSE_WITH_ACTIVE_STREAMS`
+    /// from `Mux::log_and_recycle_open_streams`.
+    #[test]
+    fn a_session_that_ends_with_open_streams_is_counted() {
+        let closed_with_streams = || h2::tests::proxy_counter("h2.close_with_active_streams");
+        for (requests, served, counted) in [(0, 0, 0), (1, 0, 1), (2, 0, 1), (2, 1, 1), (2, 2, 0)] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, mut client) = h2_mux_past_preface(&pool);
+            let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+            let frames: Vec<u8> = (0..requests)
+                .flat_map(|at| h2_get_frame(&mut encoder, 2 * at + 1, b"/"))
+                .collect();
+            let slots = read_h2_requests(&mut mux, &mut client, &frames, requests as usize);
+            for &slot in &slots[..served] {
+                answer_with_a_page(&mut mux, slot);
+            }
+            mux.update_readiness(Token(0), Ready::WRITABLE);
+            serve(&mut mux);
+
+            let before = closed_with_streams();
+            mux.close(
+                Rc::new(RefCell::new(RemoveOnlyProxy)),
+                &mut SessionMetrics::new(None),
+            );
+            assert_eq!(
+                closed_with_streams() - before,
+                counted,
+                "{served} of {requests} requests served"
+            );
+        }
+    }
+
     /// The final GOAWAY of a drain is sent between two frames of the client. A
     /// frame that is dropped, here the DATA of a request that was already over,
     /// is waited for like any other. The session used to close in the middle of

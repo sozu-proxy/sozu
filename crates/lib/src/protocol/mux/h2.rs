@@ -15264,6 +15264,192 @@ pub(super) mod tests {
         }
     }
 
+    /// How much each of `counters` moved while `act` ran.
+    fn counted<const N: usize>(counters: [&str; N], act: impl FnOnce()) -> [i64; N] {
+        let before = counters.map(proxy_counter);
+        act();
+        let after = counters.map(proxy_counter);
+        std::array::from_fn(|at| after[at] - before[at])
+    }
+
+    /// Each GOAWAY and each RST_STREAM of the peer is counted under the name of
+    /// its error code (RFC 9113 §7), and under `unknown_error` when it has none.
+    ///
+    /// TO SEE THIS RED: drop the push of `MetricEvent::GoAwayReceived` from
+    /// `ConnectionH2::handle_goaway_frame`, or that of
+    /// `MetricEvent::RstStreamReceived` from
+    /// `ConnectionH2::handle_rst_stream_frame`.
+    #[test]
+    fn the_goaways_and_the_resets_of_a_peer_are_counted_by_error_code() {
+        const NAMES: [&str; 15] = [
+            "no_error",
+            "protocol_error",
+            "internal_error",
+            "flow_control_error",
+            "settings_timeout",
+            "stream_closed",
+            "frame_size_error",
+            "refused_stream",
+            "cancel",
+            "compression_error",
+            "connect_error",
+            "enhance_your_calm",
+            "inadequate_security",
+            "http_1_1_required",
+            "unknown_error",
+        ];
+        let (_pool, mut connection, mut context, mut router, _peer) = two_requests_read(usize::MAX);
+        for code in (0..=0xe).chain([u32::MAX]) {
+            let error = code.to_be_bytes();
+            let goaway = [[0; 4], error].concat();
+            for (family, frame) in [
+                ("h2.goaway.received", orphan_frame(7, 0, 0, 8, &goaway)),
+                ("h2.rst_stream.received", orphan_frame(3, 0, 1, 4, &error)),
+            ] {
+                let names = NAMES.map(|name| format!("{family}.{name}"));
+                let moved = counted(names.each_ref().map(String::as_str), || {
+                    frames_after(&mut connection, &mut context, &mut router, &frame);
+                });
+                let its_own = (code as usize).min(NAMES.len() - 1);
+                let expected = std::array::from_fn(|at| i64::from(at == its_own));
+                assert_eq!(moved, expected, "{family}, code {code:#x}");
+            }
+        }
+    }
+
+    /// The streams refused because their client resets too many have a counter of
+    /// their own, which a stream refused over the limit of concurrent ones does
+    /// not move.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::handle_header_state`, drop the push of
+    /// `MetricEvent::StreamRefusedUnderFlood`.
+    #[test]
+    fn the_streams_refused_under_flood_pressure_are_counted() {
+        for (resets, limit, refused_under_flood) in [(6, 100, 3), (0, 2, 0)] {
+            let (_pool, mut connection, mut context, mut router, _peer) =
+                soft_refusal_connection(None, resets);
+            connection
+                .core
+                .local_settings
+                .settings_max_concurrent_streams = limit;
+            let moved = counted(["h2.flood.stream_refused"], || {
+                let wire = [5, 7, 9].map(static_get_headers).concat();
+                let frames = frames_after(&mut connection, &mut context, &mut router, &wire);
+                for id in [5, 7, 9] {
+                    assert_eq!(
+                        error_code_of(&frames, 3, id),
+                        Some(H2Error::RefusedStream as u32),
+                        "premise: stream {id} is refused"
+                    );
+                }
+            });
+            assert_eq!(moved, [refused_under_flood], "{resets} resets on record");
+        }
+    }
+
+    /// A 204 and a 304 have no content, whatever the method: the reset of one that
+    /// carries data is counted. The data of a response to HEAD is dropped without a
+    /// reset, and is not.
+    ///
+    /// TO SEE THIS RED: drop the `incr!` of `names::h2::BODILESS_RESPONSE_DATA_RESET`
+    /// from `ConnectionH2::handle_data_frame`.
+    #[test]
+    fn a_response_without_content_that_carries_data_is_counted() {
+        use crate::protocol::kawa_h1::parser::Method;
+
+        // `:status` of the static table (RFC 7541, appendix A).
+        const OK: u8 = 0x88;
+        const NO_CONTENT: u8 = 0x89;
+        const NOT_MODIFIED: u8 = 0x8b;
+        for (method, status, resets) in [
+            (Method::Get, NO_CONTENT, 1),
+            (Method::Get, NOT_MODIFIED, 1),
+            (Method::Head, NO_CONTENT, 1),
+            (Method::Head, OK, 0),
+            (Method::Get, OK, 0),
+        ] {
+            let case = format!("{method:?}, {status:#x}");
+            let moved = counted(["h2.bodiless_response_data_reset"], || {
+                let (frames, ..) = bodiless_response_with_data(method, &[status]);
+                let reset = error_code_of(&frames, 3, 1);
+                assert_eq!(reset.is_some(), resets == 1, "premise: {case}");
+            });
+            assert_eq!(moved, [resets], "{case}");
+        }
+    }
+
+    /// A body that waits for the window of its reader is counted, and under a name
+    /// of its own as well when that reader is a backend.
+    ///
+    /// TO SEE THIS RED: in `count_event`
+    /// (`crates/lib/src/protocol/mux/converter.rs`), drop one of the two events of
+    /// `ConverterEvent::WindowExhausted`.
+    #[test]
+    fn a_body_that_waits_for_a_window_is_counted_on_each_side() {
+        const COUNTERS: [&str; 2] = ["h2.flow_control_stall", "backend.flow_control.paused"];
+        let no_window = settings_frame_of(&[(parser::SETTINGS_INITIAL_WINDOW_SIZE, 0)]);
+
+        let (_pool, mut client, mut context, mut router, _peer) = two_requests_read(usize::MAX);
+        let moved = counted(COUNTERS, || {
+            frames_after(&mut client, &mut context, &mut router, &no_window);
+        });
+        assert_eq!(moved, [0, 0], "nothing waits for the window yet");
+        let moved = counted(COUNTERS, || {
+            answer_404(&mut client, &mut context, &mut router);
+        });
+        assert_eq!(moved, [2, 0], "the page of each of the two streams waits");
+
+        let pool = make_pool_for_invariant_16();
+        let mut backend = paced_backend(&pool, usize::MAX);
+        let mut context = test_context(&pool);
+        frames_after(&mut backend, &mut context, &mut router, &no_window);
+        let gid = context
+            .create_stream(Ulid::generate(), 1 << 16)
+            .expect("test context must create a stream");
+        queue_backend_upload(&mut context, gid, b"body");
+        context.link_stream(gid, mio::Token(1));
+        assert!(backend.start_stream(gid, &mut context), "premise");
+        let moved = counted(COUNTERS, || {
+            backend.core.readiness.event.insert(Ready::WRITABLE);
+            backend.writable(&mut context, EndpointClient(&mut router));
+        });
+        assert_eq!(moved, [1, 1], "the body of the request waits");
+    }
+
+    /// Queue a POST request that carries `body` on `gid`'s request side, received
+    /// whole, as a relayed one reaches a backend's write pass.
+    fn queue_backend_upload(
+        context: &mut Context<TestListener>,
+        gid: GlobalStreamId,
+        body: &'static [u8],
+    ) {
+        let kawa = &mut context.streams[gid].front;
+        kawa.detached.status_line = kawa::StatusLine::Request {
+            version: kawa::Version::V20,
+            method: kawa::Store::Static(b"POST"),
+            uri: kawa::Store::Static(b"/"),
+            authority: kawa::Store::Static(b"example.com"),
+            path: kawa::Store::Static(b"/"),
+        };
+        kawa.push_block(kawa::Block::StatusLine);
+        kawa.push_block(kawa::Block::Flags(kawa::Flags {
+            end_body: false,
+            end_chunk: false,
+            end_header: true,
+            end_stream: false,
+        }));
+        kawa.push_block(kawa::Block::Chunk(kawa::Chunk {
+            data: kawa::Store::Static(body),
+        }));
+        kawa.push_block(kawa::Block::Flags(kawa::Flags {
+            end_body: true,
+            end_chunk: false,
+            end_header: false,
+            end_stream: true,
+        }));
+        kawa.parsing_phase = kawa::ParsingPhase::Terminated;
+    }
+
     /// sozu-proxy/sozu#1632, GOAWAY form: the backend refuses the stream
     /// (`last_stream_id` below it) after its HEADERS were encoded but not
     /// sent. It was not processed, but its request cannot be sent anywhere
