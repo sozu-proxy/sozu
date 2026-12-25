@@ -1088,13 +1088,8 @@ impl World {
             sometimes!(new.has_taken_over(), GIVEN_IN_PARTS);
             return;
         }
-        // Since then, the main process can have given up on listeners that it had asked this
-        // worker to open, and that the worker opens all the same.
-        let mut old_ones = workers.values().filter(|w| w.id == upgrade.worker);
-        let is_unsound = old_ones.any(|worker| !worker.is_sound);
         assert!(
             upgrade.may_fail
-                || is_unsound
                 || self.machine.troubles.get() > upgrade.troubles
                 || self.machine.clock.get() > upgrade.deadline,
             "an upgrade fails, and nothing went wrong"
@@ -1950,8 +1945,8 @@ mod tests {
     };
 
     use sozu_command_lib::proto::command::{
-        ActivateListener, DeactivateListener, HttpListenerConfig, ListenerType, SocketAddress,
-        WorkerRequest,
+        ActivateListener, DeactivateListener, HttpListenerConfig, ListenerType,
+        RequestHttpFrontend, SocketAddress, WorkerRequest,
     };
 
     use super::*;
@@ -2164,6 +2159,44 @@ mod tests {
         assert_eq!(refusal(), runs, "it still listens");
         change(&|worker| worker.sockets.clear());
         assert_ne!(refusal(), runs, "it only has to leave");
+    }
+
+    #[test]
+    fn an_upgrade_may_fail_once_the_change_of_a_listener_is_undone() {
+        let mut world = World::new(&mut Rng::new(0));
+        let old = world.kept().next().expect("a worker");
+        let upgrade = Upgrade {
+            may_fail: false,
+            ..world.upgrade_of(old, Duration::ZERO)
+        };
+        let fails = |world: &World| {
+            world.check_upgrade(&upgrade, ResponseStatus::Failure, "a reason");
+        };
+        let nobody_answers = |world: &mut World, request: RequestType| {
+            let (order, entry) = accept(world, request.into());
+            let task = world.next_task;
+            world.next_task += 1;
+            world.history.orders[order].task = Some(task);
+            world.tasks.insert(task, Task::Order(order));
+            world.ask_workers(order, &BTreeSet::new());
+            world.conclude(2 * world.timeout, false);
+            assert!(world.history.entries[entry].is_undone, "nobody accepts it");
+        };
+        let front = RequestHttpFrontend {
+            address: address(),
+            hostname: "a.test".to_owned(),
+            ..Default::default()
+        };
+        nobody_answers(&mut world, RequestType::AddHttpFrontend(front));
+        let refused = refusal(|| fails(&world));
+        assert_eq!(refused, "an upgrade fails, and nothing went wrong");
+
+        let listener = HttpListenerConfig {
+            address: address(),
+            ..Default::default()
+        };
+        nobody_answers(&mut world, RequestType::AddHttpListener(listener));
+        fails(&world);
     }
 
     #[test]

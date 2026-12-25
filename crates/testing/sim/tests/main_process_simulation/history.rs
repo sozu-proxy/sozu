@@ -19,7 +19,7 @@ use crate::{
     SUPERSEDED, UNDONE_BEHIND, UNDONE_LATE,
     files::reloaded,
     machine::{Event, Machine},
-    objects::{Undo, are_alike, label, object, rules, subject, touched, whole},
+    objects::{Undo, are_alike, is_about_listener, label, object, rules, subject, touched, whole},
 };
 
 /// The task that waits for the workers to stop, then for the end of their processes.
@@ -494,6 +494,13 @@ impl History {
             }
             sometimes!(true, REFUSED_BY_ALL);
             machine.note(Event::Undone(entry.label.to_owned()));
+            let request = entry.request.request_type.as_ref().expect("an order");
+            if is_about_listener(request) {
+                // The upgrade of a worker that gives its sockets then fails: the worker gives
+                // up once it is told so, or the main process refuses sockets that it no
+                // longer wants.
+                machine.go_wrong();
+            }
             // The object is as it was before, whatever the newer changes, which nobody
             // acknowledged either, made of it.
             let undone = entry.object();
