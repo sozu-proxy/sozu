@@ -8078,6 +8078,77 @@ mod listener_validation_tests {
         }
     }
 
+    /// The audit line of a listener update gives the old values of the listener that the
+    /// update changes: the only one of its protocol at its address. When several share this
+    /// address, each on its own interface, the state refuses the update, and the line gives
+    /// the values of none of them.
+    ///
+    /// To SEE THIS RED, have `sole_listener_at` take the first listener at the address.
+    #[test]
+    fn the_audit_line_of_a_listener_update_gives_the_values_that_it_replaces() {
+        use sozu_command_lib::proto::command::{
+            UpdateHttpListenerConfig, UpdateHttpsListenerConfig, UpdateTcpListenerConfig,
+            UpdateUdpListenerConfig,
+        };
+
+        use super::audit_entry_for;
+
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8094);
+        let front_timeout = Some(30);
+        let updates = [
+            RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
+                address,
+                front_timeout,
+                ..Default::default()
+            }),
+            RequestType::UpdateHttpsListener(UpdateHttpsListenerConfig {
+                address,
+                front_timeout,
+                ..Default::default()
+            }),
+            RequestType::UpdateTcpListener(UpdateTcpListenerConfig {
+                address,
+                front_timeout,
+                ..Default::default()
+            }),
+            RequestType::UpdateUdpListener(UpdateUdpListenerConfig {
+                address,
+                front_timeout,
+                ..Default::default()
+            }),
+        ];
+        let mut state = ConfigState::new();
+        for (interface, old) in [(None, ["61", "62", "63", "64"]), (Some("eth0"), ["?"; 4])] {
+            let with = |mut listener: ListenerBuilder, timeout: u32| {
+                listener
+                    .with_interface(interface)
+                    .with_front_timeout(Some(timeout));
+                listener
+            };
+            let http = with(ListenerBuilder::new_http(address), 61).to_http(None);
+            let https = with(ListenerBuilder::new_https(address), 62).to_tls(None);
+            let tcp = with(ListenerBuilder::new_tcp(address), 63).to_tcp(None);
+            let udp = with(ListenerBuilder::new_udp(address), 64).to_udp(None);
+            for listener in [
+                RequestType::AddHttpListener(http.expect("an HTTP listener")),
+                RequestType::AddHttpsListener(https.expect("an HTTPS listener")),
+                RequestType::AddTcpListener(tcp.expect("a TCP listener")),
+                RequestType::AddUdpListener(udp.expect("a UDP listener")),
+            ] {
+                state.dispatch(&listener.into()).expect("a new listener");
+            }
+
+            let protocols = ["http", "https", "tcp", "udp"];
+            for ((update, protocol), old) in updates.iter().zip(protocols).zip(old) {
+                let audit = audit_entry_for(update, &state).expect("an audit line");
+                assert_eq!(
+                    audit.target,
+                    format!("listener:{protocol}:{address}:front_timeout={old}→30")
+                );
+            }
+        }
+    }
+
     /// The audit trail of an HTTP or HTTPS listener patch records a change of
     /// `elide_client_forwarding_headers` with the value it replaces, an
     /// absent key reading as its default `false`, and `?` only when the

@@ -3058,6 +3058,63 @@ pub(crate) mod tests {
         }
     }
 
+    /// A worker of an older version puts a label on each socket that it hands back, and the
+    /// next worker serves the listener that this label names. The kernel has to agree.
+    ///
+    /// To SEE THIS RED, drop one of the conditions of `legacy_socket_matches`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn legacy_reconciliation_asks_the_kernel_what_each_socket_is() {
+        use std::{
+            net::TcpListener,
+            os::{fd::OwnedFd, unix::net::UnixStream},
+        };
+
+        use socket2::{Domain, Socket, Type};
+
+        use super::ListenerKey;
+
+        let at = |ip: [u8; 4], port: u16| ListenerKey::from(SocketAddr::from((ip, port)));
+        let listening = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listening.local_addr().unwrap();
+        let copy = || OwnedFd::from(listening.try_clone().unwrap());
+        let bound = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        bound
+            .bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
+            .unwrap();
+        let bound_to = bound.local_addr().unwrap().as_socket().unwrap();
+        let unbound = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+        let (unix, _peer) = UnixStream::pair().unwrap();
+
+        let of_another_ip = at([127, 0, 0, 2], address.port());
+        let of_an_interface = ListenerKey::new(address, Some("lo"));
+        for (socket, key, fd, is_udp, is_taken) in [
+            ("the right one", address.into(), copy(), false, true),
+            ("on any port", at([127, 0, 0, 1], 0), copy(), false, true),
+            ("on another IP", of_another_ip, copy(), false, false),
+            ("on no interface", of_an_interface, copy(), false, false),
+            ("that is deaf", bound_to.into(), bound.into(), false, false),
+            ("on no port", at([0; 4], 0), unbound.into(), true, false),
+            ("of no IP", address.into(), unix.into(), false, false),
+        ] {
+            let mut returned = Listeners::default();
+            let entries = if is_udp {
+                &mut returned.udp
+            } else {
+                &mut returned.http
+            };
+            entries.push((key, fd.into_raw_fd()));
+            let manifest = listener_manifest(&returned);
+            let staged = StagedListeners(Some(returned));
+            let taken = reconcile_legacy_listeners(staged, Some(&manifest), &manifest)
+                .map(|listeners| StagedListeners(Some(listeners)));
+            assert_eq!(taken.is_ok(), is_taken, "a socket {socket}");
+            if let Err(reason) = taken {
+                assert!(reason.contains("does not match"), "{socket}: {reason}");
+            }
+        }
+    }
+
     #[test]
     fn batched_worker_handoff_manifest_is_exact_per_listener_protocol() {
         let mut state = ConfigState::new();
