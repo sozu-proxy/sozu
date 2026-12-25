@@ -102,6 +102,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "A large response that a backend writes together with an interim one reaches a client that is slow to take the interim one"
+tests = []
+gap = "The initial state answered 504 once the backend timeout had passed. `a_response_that_fills_the_buffer_behind_an_interim_head_is_delivered` came with the fix."
+
+[[behaviour]]
 name = "A request with Expect: 100-continue gets the final response of a backend that sends no 100 Continue first"
 tests = ["sozu_e2e::tests::tests::test_http_behaviors"]
 

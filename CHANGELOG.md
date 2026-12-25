@@ -620,6 +620,12 @@
 
 - An HTTP/1.1 client gets a 503 when an HTTP/2 backend that is about to leave refuses the request that Sōzu had just sent it (`GOAWAY`, RFC 9113 §6.8). The connection of that client was closed without a word. An HTTP/2 client was already told so (`RST_STREAM`, `REFUSED_STREAM`).
 
+<!-- changelog-slot:large-response-behind-an-interim-head -->
+
+### Fixed
+
+- A large response that an HTTP/1.1 backend sends right behind a `103 Early Hints` reaches a client that is slow to take that first head. The response could fill the buffer of Sōzu while it waited, and nothing read it any more: after `back_timeout` (30 seconds by default) the client got a 504.
+
 <!-- changelog-slot:idle-stream-behind-its-response -->
 
 ### Fixed

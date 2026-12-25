@@ -2864,6 +2864,13 @@ it: `make_room` does. `Kawa::consume`
 calls `make_room` too, because `Connection::try_resume_reading`
 (`connection.rs`) resumes a parked read only if the write left room.
 
+An interim head that leaves in several writes makes that room little by little,
+and a backend that has already sent its response fills it as fast. Once the head
+has left, the response then fills the buffer from its very start: there is
+nothing to shift, and no room for the read that would have it parsed.
+`ConnectionH1::poll_read_target` asks for the parse alone
+(`H1ReadTarget::Parse`).
+
 The backend may have hung up behind those bytes. The read that parses them then
 finds nothing new but the end, and the sweep of the dead backend, which comes
 before the write to the client, would cut the response there: the client of a
@@ -2872,6 +2879,7 @@ that beginning, head included. `ConnectionH1::handle_read` leaves the end to the
 next pass, which reads it again once the client was offered what was parsed.
 
 Pinned by `an_interim_head_is_not_a_whole_response`,
+`a_response_that_fills_the_buffer_behind_an_interim_head_is_delivered` (`mod.rs`),
 `a_response_goes_behind_an_encoded_interim_head_and_replaces_any_other`,
 `a_continue_outlives_the_interim_heads_behind_it`,
 `bytes_behind_an_interim_head_are_held_until_it_leaves`

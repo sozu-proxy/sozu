@@ -38,7 +38,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [Metrics](#metrics) | 7 | 69 | 15 | 5 |  |
 | [Logs](#logs) | 5 | 43 | 3 |  |  |
 | [HTTP/1, reading requests](#http1-reading-requests) | 31 | 31 | 16 |  | 4 |
-| [HTTP/1, reading responses](#http1-reading-responses) | 15 | 7 | 18 |  |  |
+| [HTTP/1, reading responses](#http1-reading-responses) | 16 | 7 | 18 |  | 1 |
 | [HTTP/1, message framing](#http1-message-framing) | 26 | 19 | 21 |  | 3 |
 | [HTTP/1, trailers](#http1-trailers) | 12 | 13 | 13 |  |  |
 | [HTTP/1, connection fields](#http1-connection-fields) | 15 | 15 | 11 |  |  |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 53 | 45 | 75 |  | 15 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1329 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1330 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -545,6 +545,7 @@ What a backend may answer, interim responses included.
 | An HTTP/1.0 backend response reaches an HTTP/1.1 client as HTTP/1.1<br><sub>`sozu_e2e::tests::mux_tests::test_h1_http10_close_delimited_response_is_forwarded_as_http11`</sub><br><sub>`sozu_e2e::tests::mux_tests::test_h1_http10_close_delimited_response_read_with_the_eof_is_forwarded_as_http11`</sub><br><sub>`sozu_e2e::tests::mux_tests::test_h1_http10_content_length_response_is_forwarded_as_http11`</sub><br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::an_http10_keep_alive_response_is_forwarded_as_http11`</sub><br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::an_http10_response_without_keep_alive_is_forwarded_as_http11_with_close`</sub> | 2 | 3 |  |  |
 | An interim response with another status than 100, 101 and 103, even an unassigned one such as 150, reaches an HTTP/1.1 client before the final response<br><sub>`sozu_e2e::tests::tests::test_h1_interim_102_and_final_in_one_write`</sub><br><sub>`sozu_e2e::tests::tests::test_h1_interim_102_before_final`</sub><br><sub>`sozu_e2e::tests::tests::test_h1_interim_150_before_final`</sub><br><sub>`sozu_e2e::tests::tests::test_h1_several_interims_and_final_in_one_write`</sub> |  | 4 |  |  |
 | Interim responses that a backend writes together with the final one are each forwarded to an HTTP/1.1 client, in order, before the final response<br><sub>`sozu_e2e::tests::tests::test_h1_interim_102_and_final_in_one_write`</sub><br><sub>`sozu_e2e::tests::tests::test_h1_interim_103_and_final_in_one_write`</sub><br><sub>`sozu_e2e::tests::tests::test_h1_several_interims_and_final_in_one_write`</sub> |  | 3 |  |  |
+| A large response that a backend writes together with an interim one reaches a client that is slow to take the interim one<br><sub>**Gap:** The initial state answered 504 once the backend timeout had passed. `a_response_that_fills_the_buffer_behind_an_interim_head_is_delivered` came with the fix.</sub> |  |  |  |  |
 | A request with Expect: 100-continue gets the final response of a backend that sends no 100 Continue first<br><sub>`sozu_e2e::tests::tests::test_http_behaviors`</sub> |  | 1 |  |  |
 | A response to HEAD that carries a Content-Length ends after its headers, and the next request on the connection is answered too<br><sub>`sozu_e2e::tests::tests::test_head`</sub> |  | 1 |  |  |
 
