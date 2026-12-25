@@ -19,7 +19,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [Command protocol](#command-protocol) | 16 | 141 | 3 |  | 1 |
 | [Configuration state](#configuration-state) | 16 | 176 | 12 | 6 | 5 |
 | [Protected health-check headers](#protected-health-check-headers) | 9 | 180 | 3 |  |  |
-| [Main process](#main-process) | 34 | 232 | 32 |  | 14 |
+| [Main process](#main-process) | 35 | 232 | 32 |  | 15 |
 | [Hot upgrade](#hot-upgrade) | 10 | 106 | 40 |  | 3 |
 | [Command line](#command-line) | 10 | 49 | 13 |  | 1 |
 | [`sozu top`](#sozu-top) | 9 | 52 | 2 |  |  |
@@ -71,11 +71,11 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, sticky sessions](#http-sticky-sessions) | 11 | 9 |  |  | 2 |
 | [HTTP, frontend policies](#http-frontend-policies) | 42 | 40 | 21 |  | 3 |
 | [HTTP, forwarded and correlation headers](#http-forwarded-and-correlation-headers) | 37 | 43 | 15 | 1 | 2 |
-| [HTTP, answers from Sōzu](#http-answers-from-sōzu) | 38 | 34 | 12 |  | 4 |
+| [HTTP, answers from Sōzu](#http-answers-from-sōzu) | 39 | 34 | 12 |  | 5 |
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 54 | 45 | 75 |  | 16 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1339 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1341 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -185,6 +185,7 @@ The supervisor: it validates a request, spreads it over the workers, gathers the
 | Certificates are found by domain, with the wildcard and expiration rules of the workers<br><sub>`sozu::command::requests::certificate_domain_filter_tests::*`</sub> | 9 |  |  |  |
 | A reload with a probe port and a Unix backend swapping converges<br><sub>`sozu::command::requests::health_check_port_transition_tests::*`</sub> | 4 |  |  |  |
 | A state file is private, replaced and not rewritten, and never written through a link<br><sub>`sozu::command::requests::save_state_file_tests::*`</sub> | 6 |  |  |  |
+| A saved state is read to its end, whatever the size and the place of its records<br><sub>**Gap:** The initial state stopped at a record of more than half of its buffer that began in the first half, and lost every record after it. `a_state_loads_whatever_the_size_and_the_place_of_its_records` came with the fix, with the unit tests of `crates/bin/src/command/saved_state.rs`.</sub> |  |  |  |  |
 | A client of the command socket only reads and writes files it owns<br><sub>`sozu::command::paths::tests::*`</sub><br><sub>`sozu::command::requests::path_confinement_tests::*`</sub> | 17 |  |  |  |
 | Every order is audited on one line that a client cannot forge<br><sub>`sozu::command::requests::audit_format_tests::*`</sub><br><sub>`sozu::command::sessions::tests::kv_*`</sub><br><sub>`sozu::command::sessions::tests::line_*`</sub><br><sub>`sozu::command::sessions::tests::*comm*`</sub><br><sub>`sozu::command::server::tests::a_process_chooses_*`</sub><br><sub>`sozu::command::server::tests::a_refused_reader_*`</sub><br><sub>`sozu::command::server::tests::task_completion_audit_*`</sub><br><sub>`sozu::command::server::tests::*debug*`</sub> | 39 |  |  |  |
 | A name in an order adds no column to its line of the audit trail<br><sub>**Gap:** In the initial state, a cluster named `x, result=ok` gave its line a second `result`. `an_order_cannot_forge_a_column`, `text_keeps_what_sozu_writes` and `text_holds_no_column` came with the fix.</sub> |  |  |  |  |
@@ -1723,6 +1724,7 @@ The pages Sōzu writes itself, and their templates.
 | A cluster's own page for a status wins over the listener's, until the cluster's pages are removed<br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::cluster_overrides_listener`</sub> | 1 |  |  |  |
 | Updating a cluster's pages replaces the whole set, or changes nothing when one of the new pages is invalid<br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::replace_cluster_answers_replaces_the_whole_set`</sub> | 1 |  |  |  |
 | Pages given in the legacy per-status fields are still served, and the new answers map wins when both define a status<br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::legacy_to_map_roundtrip`</sub><br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::merge_legacy_into_map_prefers_new`</sub> | 2 |  |  |  |
+| An update of a listener replaces a page that the listener was created with<br><sub>**Gap:** The initial state answered `Ok` and went on with the page of the configuration file, and dropped an update of the page of status 429. `an_updated_page_replaces_the_one_that_the_listener_serves` and `test_an_updated_page_is_served` came with the fix.</sub> |  |  |  |  |
 | A page configured for a status is refused when its status line carries another status<br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::a_403_or_500_template_must_carry_its_status`</sub> | 1 |  |  |  |
 | A page under a name Sōzu does not know is accepted whatever its status, is never served and does not stop the worker<br><sub>`sozu_e2e::tests::h1_security_tests::test_h1_custom_answer_with_out_of_range_status_does_not_kill_the_worker`</sub><br><sub>`sozu_e2e::tests::h1_security_tests::the_unselectable_000_guard_reads_the_status_line_not_the_whole_answer`</sub><br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::an_unrecognised_custom_answer_may_carry_an_out_of_range_status`</sub> | 1 | 2 |  |  |
 | A page that declares a chunked body is refused<br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::template_new_rejects_chunked_template`</sub> | 1 |  |  |  |

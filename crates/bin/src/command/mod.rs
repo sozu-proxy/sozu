@@ -15,6 +15,7 @@ mod protected;
 mod refusals;
 mod requests;
 mod rollback;
+mod saved_state;
 pub mod server;
 pub mod sessions;
 mod state_save;

@@ -81,6 +81,11 @@ name = "A state file is private, replaced and not rewritten, and never written t
 tests = ["sozu::command::requests::save_state_file_tests::*"]
 
 [[behaviour]]
+name = "A saved state is read to its end, whatever the size and the place of its records"
+tests = []
+gap = "The initial state stopped at a record of more than half of its buffer that began in the first half, and lost every record after it. `a_state_loads_whatever_the_size_and_the_place_of_its_records` came with the fix, with the unit tests of `crates/bin/src/command/saved_state.rs`."
+
+[[behaviour]]
 name = "A client of the command socket only reads and writes files it owns"
 tests = [
   "sozu::command::paths::tests::*",

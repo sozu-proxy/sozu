@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:updated-answer-page -->
+
+### Fixed
+
+- `sozu listener http update` and `sozu listener https update` change an answer page that the listener was created with, by the configuration file or by `sozu listener add`. The update of `--answer-404`, or of another status, was answered as a success and the old page was still served: the listener held it in a second place, which wins. `--answer-429` never had any effect. The new page also stays after a restart of a worker, an upgrade and a `sozu state save`.
+
+<!-- changelog-slot:events-reader-that-writes -->
+
+### Fixed
+
+- A client of the events socket (`events_socket`, new in this release) that writes to it no longer holds the main process. What such a client sends is discarded, but the main process read it until nothing was left: one that wrote without a pause kept it from every order and from every worker.
+
+<!-- changelog-slot:large-saved-records -->
+
+### Fixed
+
+- `sozu state load`, and the load of `saved_state` at startup, read a state that holds a large record to its end. A record of more than half of `max_command_buffer_size` (1 MB by default; 100 kB up to 2.2.1, whatever the setting) could stop the load, depending on its place in the file: every record after it was lost, with `Error consuming load state message` as the only sign. A CRL, a CA bundle or the answer pages of a cluster can be that large. So was a record whose JSON is longer than this setting, though its order is not.
+
 <!-- changelog-slot:columns-of-an-audit-line -->
 
 ### Security
