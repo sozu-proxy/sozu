@@ -3,7 +3,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{Error as IoError, ErrorKind, Write as _},
     os::{
         fd::{BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd},
@@ -239,6 +239,8 @@ pub struct Machine {
     pub asleep: Cell<Option<Sleep>>,
     /// When the main process began to look at the events of this turn.
     pub woke_at: Cell<Option<Duration>>,
+    /// The workers that it found dead since then.
+    pub found_dead: RefCell<BTreeSet<WorkerId>>,
     /// When the last new main process was ready.
     pub restored_at: Cell<Duration>,
     /// A signal cut the last wait short: it reported nothing.
@@ -322,6 +324,7 @@ impl Machine {
             is_stopping: Cell::default(),
             asleep: Cell::default(),
             woke_at: Cell::default(),
+            found_dead: RefCell::default(),
             restored_at: Cell::default(),
             is_interrupted: Cell::default(),
             idle_turns: Cell::default(),
@@ -576,6 +579,7 @@ impl System for Host {
         let now = machine.clock.get();
         machine.pass(TICK);
         machine.woke_at.set(Some(machine.clock.get()));
+        machine.found_dead.take();
         let is_interrupted = machine.rng.borrow_mut().chance(1, 64);
         machine.is_interrupted.set(is_interrupted);
         if is_interrupted {
@@ -727,6 +731,7 @@ impl System for Host {
             (worker.id, Ok(status))
         });
         if status.is_ok_and(|status| status != WaitStatus::StillAlive) {
+            machine.found_dead.borrow_mut().insert(id);
             machine.note(Event::Reaped(id));
         }
         status

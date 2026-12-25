@@ -109,6 +109,8 @@ const STOP_GIVEN_UP: &str = "the main process stays because a worker does not en
 const LOADED: &str = "a saved state is loaded";
 const LEASED_BY_SOME: &str = "some workers take a lease that another one refuses";
 const NONE_STARTS: &str = "the main process waits longest before it launches a worker again";
+const TWO_AT_ONCE: &str = "the main process reads the orders of two clients in one turn";
+const LEFT_UNREAD: &str = "a client leaves before the main process reads its order";
 
 /// More turns than the main process ever needs before it sleeps.
 const PATIENCE: usize = 200;
@@ -219,9 +221,15 @@ impl Model for World {
                 Action::TimePasses => self.time_passes(is_settling),
             }
             self.machine.exits_complete(is_settling);
-            self.run_main(is_settling);
+            // Now and then, something else happens before the main process runs again.
+            let runs = is_settling || !self.machine.rng.borrow_mut().chance(1, 8);
+            if runs {
+                self.run_main(is_settling);
+            }
             self.workers_work(is_settling);
-            self.run_main(is_settling);
+            if runs {
+                self.run_main(is_settling);
+            }
         }));
         for event in self.machine.log.take() {
             cx.record(event);
