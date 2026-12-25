@@ -3,7 +3,8 @@
 //! A worker is one thread. Its sessions, their metrics and its timer wheel read
 //! the time here, so they agree on it. In production it is the system's clock.
 //! Under a [`GivenClock`] it moves when a simulation says so: an hour passes in
-//! no time, and a seed replays with the same deadlines and the same durations.
+//! no time, and a seed replays with the same deadlines, the same durations and the
+//! same identifiers.
 //!
 //! This is for what drives a state machine or measures it. The state machine
 //! itself is given a `now: Instant`, like `ConnectionH1` and `ConnectionH2`
@@ -16,12 +17,15 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use rand::{SeedableRng, rngs::StdRng};
 use rusty_ulid::Ulid;
 
 #[derive(Clone, Copy)]
 struct Time {
     now: Instant,
     system_time: SystemTime,
+    /// How many times [`entropy`] was asked for.
+    draws: u64,
 }
 
 thread_local! {
@@ -55,10 +59,24 @@ pub fn unix_millis() -> u64 {
         .as_millis() as u64
 }
 
+/// Where the random bits of the identifiers of one session come from: the system, or
+/// how many sessions came before it under a [`GivenClock`]. No two are the same.
+pub(crate) fn entropy() -> StdRng {
+    let Some(time) = GIVEN.get() else {
+        return StdRng::from_rng(&mut rand::rng());
+    };
+    let draws = time.draws + 1;
+    GIVEN.set(Some(Time { draws, ..time }));
+    StdRng::seed_from_u64(draws)
+}
+
 /// A new identifier for a session: [`unix_millis`], then 80 random bits.
 /// `Ulid::generate` would read the date from the system.
 pub(crate) fn ulid() -> Ulid {
-    Ulid::from_timestamp_with_rng(unix_millis(), &mut rand::rng())
+    match GIVEN.get() {
+        None => Ulid::from_timestamp_with_rng(unix_millis(), &mut rand::rng()),
+        Some(_) => Ulid::from_timestamp_with_rng(unix_millis(), &mut entropy()),
+    }
 }
 
 /// Holds the clock of the thread that creates it, for a simulation or a test.
@@ -72,7 +90,11 @@ pub struct GivenClock {
 
 impl GivenClock {
     pub fn new(now: Instant, system_time: SystemTime) -> Self {
-        let before = GIVEN.replace(Some(Time { now, system_time }));
+        let before = GIVEN.replace(Some(Time {
+            now,
+            system_time,
+            draws: 0,
+        }));
         debug_assert!(before.is_none(), "a thread has one clock at a time");
         GivenClock {
             not_send: PhantomData,
@@ -82,9 +104,10 @@ impl GivenClock {
     pub fn advance(&self, by: Duration) {
         let time = GIVEN.get();
         debug_assert!(time.is_some(), "the clock is held until this is dropped");
-        GIVEN.set(time.map(|Time { now, system_time }| Time {
-            now: now + by,
-            system_time: system_time + by,
+        GIVEN.set(time.map(|time| Time {
+            now: time.now + by,
+            system_time: time.system_time + by,
+            ..time
         }));
     }
 }
@@ -129,5 +152,20 @@ mod tests {
         });
         assert!(failed.is_err());
         assert!(now() < start, "a panic gives the clock back too");
+    }
+
+    /// TO SEE THIS RED: answer `StdRng::from_rng(&mut rand::rng())` from `entropy`,
+    /// whatever the clock.
+    #[test]
+    fn a_given_clock_names_the_sessions_the_same_way_again() {
+        let start = Instant::now();
+        let names = || {
+            let _clock = GivenClock::new(start, SystemTime::UNIX_EPOCH);
+            [ulid(), ulid(), ulid()]
+        };
+        let first = names();
+        assert_eq!(names(), first);
+        assert!(first[0] != first[1] && first[1] != first[2], "{first:?}");
+        assert_ne!(ulid(), ulid(), "the system names them otherwise");
     }
 }

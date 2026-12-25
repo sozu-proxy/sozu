@@ -30,7 +30,7 @@ use kawa::response::{
     holds_bytes_behind_interim_head, holds_protocol_switch, holds_whole_response,
 };
 use mio::{Interest, Token, net::TcpStream};
-use rand::{SeedableRng, rngs::StdRng};
+use rand::rngs::StdRng;
 use rusty_ulid::Ulid;
 use sozu_command::{
     logging::ansi_palette, proto::command::ObserveMode, ready::Ready, state::ClusterId,
@@ -1304,12 +1304,13 @@ pub struct Context<L: ListenerHandler + L7ListenerHandler> {
     /// replaces the second with a field the embedder owns, exactly as
     /// [`Self::now_wall_ms`] replaces the first.
     ///
-    /// Seeded once per session in [`Self::new`] from `rand::rng()` — the
-    /// same OS-backed reseeding CSPRNG `Ulid::generate()` draws from, so the
-    /// unpredictability of a request id is unchanged. A request id that
-    /// repeats across sessions would be a regression, so nothing in the mux
-    /// re-seeds it; a deterministic simulator assigns this field directly
-    /// after construction instead.
+    /// Seeded once per session in [`Self::new`] from `clock::entropy`: in a
+    /// worker, `rand::rng()`, the same OS-backed reseeding CSPRNG
+    /// `Ulid::generate()` draws from, so the unpredictability of a request id is
+    /// unchanged. A request id that repeats across sessions would be a
+    /// regression, so nothing in the mux re-seeds it. A deterministic simulator
+    /// holds the clock ([`clock::GivenClock`]), or assigns this field directly
+    /// after construction.
     pub request_id_rng: StdRng,
     /// Backend accounting the core decided and the embedder has not performed
     /// yet (#1340, Question 12).
@@ -1393,7 +1394,7 @@ impl<L: ListenerHandler + L7ListenerHandler> Context<L> {
             tls_alpn: None,
             now: clock::now(),
             now_wall_ms: clock::unix_millis(),
-            request_id_rng: StdRng::from_rng(&mut rand::rng()),
+            request_id_rng: clock::entropy(),
             backend_deltas: Vec::new(),
             client_bytes_out: 0,
             loop_limit_bytes_out: None,

@@ -3980,8 +3980,9 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     `Context::next_request_id`, which composes the same ULID from
     `Context::now_wall_ms` (the wall-clock sibling of `Context::now`,
     refreshed by `Mux` at the same three sampling points) and
-    `Context::request_id_rng` (seeded once per session in `Context::new` from
-    the OS-backed `rand::rng()`). The general rule this leaves behind: a
+    `Context::request_id_rng` (seeded once per session in `Context::new` by
+    `clock::entropy`: from the OS-backed `rand::rng()`, or from the order of the
+    sessions under a `GivenClock`). The general rule this leaves behind: a
     reference sweep for an ambient reach must enumerate what each EXTERNAL
     call does, not only match the spellings a local reach would use — the
     second half of the criterion a search alone cannot express. Pinned by
