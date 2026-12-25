@@ -231,7 +231,7 @@ a late decrement can balance its earlier increment.
 Every request ends with a burst of emissions into the local drain
 (`SessionMetrics` end-of-session registration: two cluster-labelled times and,
 under `metrics.detail = "backend"`, up to seven backend-labelled metrics —
-the connection and header times are absent when not measured), so its
+the connection, header and response times are absent when not measured), so its
 lookup path is held to **zero heap allocation in steady state**. Each level is
 a `BTreeMap` keyed by an owned `String` — `cluster_metrics` by cluster id, each
 cluster's `backends` by backend id, each `MetricsMap` by metric name — and

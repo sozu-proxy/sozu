@@ -774,6 +774,12 @@
 
 - With `metrics.detail = "process"` or `"frontend"`, `bytes_in` and `bytes_out` of the proxy count the bytes of the clients only, as at the other levels, and `request_time` and `service_time` have one sample for each request. Without its labels, what Sōzu records for a backend under the same names was added to them: an HTTP request and its answer counted on both sides, and each request twice in the two times. `back_bytes_in` and `back_bytes_out` have the bytes of the backends at every level.
 
+<!-- changelog-slot:metrics-of-tcp-backends -->
+
+### Fixed
+
+- The clusters and the backends of TCP listeners have the metrics `requests`, `bytes_in`, `bytes_out` and `backend_connection_time`, which nothing recorded for them since 0.11.11: `sozu top` showed a TCP backend without traffic. A session is one request of the backend that accepted it, counted when it ends, so a dashboard that adds up `requests` over all the clusters now counts the TCP sessions too. They still have no `backend_response_time`, because how long a connection lasts is not a latency: the `request_time` of the cluster gives it.
+
 <!-- changelog-slot:late-listener-copies -->
 
 ### Fixed

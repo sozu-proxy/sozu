@@ -512,6 +512,9 @@ struct Worker {
     logged: i64,
     /// How many connects to the backends of each service failed so far.
     failed: Vec<usize>,
+    /// How many sessions of each service that closed had a backend that accepted, and the
+    /// bytes that the proxy read from these backends and wrote to them.
+    requests: Vec<[i64; 3]>,
     unplugged: BTreeSet<SocketAddr>,
 
     buffer: usize,
@@ -1002,6 +1005,25 @@ impl Worker {
             logged - self.logged
         );
         self.logged = logged;
+        // It is one request of the backend that accepted it.
+        if let (true, Some(back)) = (session.up, back) {
+            let moved = [1, back.read as i64, back.written as i64];
+            for (total, more) in self.requests[number].iter_mut().zip(moved) {
+                *total += more;
+            }
+        }
+        let counted = [
+            names::backend::REQUESTS,
+            names::backend::BYTES_IN,
+            names::backend::BYTES_OUT,
+        ]
+        .map(|counter| event_loop::count_of(&service.cluster, counter));
+        assert_eq!(
+            counted, self.requests[number],
+            "requests of {}, bytes from its backends and bytes to them, by its counters, once \
+             client {client} is closed: {because}",
+            service.cluster
+        );
         // A client that said something is counted once, whatever the end. One that
         // only knocked, as a health check does, is not.
         if service.hello && !matches!(cause, Cause::Kill | Cause::Stop(_)) {
@@ -1383,6 +1405,7 @@ impl Model for Worker {
             amounts.push(3_000);
         }
         let failed = vec![0; services.len()];
+        let requests = vec![[0; 3]; services.len()];
         let services = Rc::new(services);
         let world = Rc::new(RefCell::new(World {
             rng: rng.fork(),
@@ -1419,6 +1442,7 @@ impl Model for Worker {
             verdicts: [0; 2],
             logged: 0,
             failed,
+            requests,
             unplugged: BTreeSet::new(),
             buffer,
             attempts,

@@ -1365,7 +1365,10 @@ macro_rules! record_backend_metrics (
       m.receive_metric($crate::metrics::names::backend::REQUESTS, Some(cluster_id), Some(backend_id), MetricValue::Count(1));
     });
   };
-  ($cluster_id:expr, $backend_id:expr, $response_time:expr, $backend_connection_time:expr, $backend_header_time:expr, $bin:expr, $bout:expr, $incarnation:expr) => {
+  // The library's own sessions. Their response time is an `Option` as well: raw TCP has
+  // none, and must not record the life of its connection in its place. The form above
+  // keeps the milliseconds that other programs give it.
+  ($cluster_id:expr, $backend_id:expr, $backend_response_time:expr, $backend_connection_time:expr, $backend_header_time:expr, $bin:expr, $bout:expr, $incarnation:expr) => {
     use $crate::metrics::{MetricValue,Subscriber};
     $crate::metrics::METRICS.with(|metrics| {
       let m = &mut *metrics.borrow_mut();
@@ -1377,7 +1380,9 @@ macro_rules! record_backend_metrics (
       if m.accepts_cluster_capture(cluster_id, $incarnation) {
         m.receive_metric($crate::metrics::names::backend::BYTES_IN, Some(cluster_id), Some(backend_id), MetricValue::Count($bin as i64));
         m.receive_metric($crate::metrics::names::backend::BYTES_OUT, Some(cluster_id), Some(backend_id), MetricValue::Count($bout as i64));
-        m.receive_metric($crate::metrics::names::backend::RESPONSE_TIME, Some(cluster_id), Some(backend_id), MetricValue::Time($response_time as usize));
+        if let Some(t) = $backend_response_time {
+          m.receive_metric($crate::metrics::names::backend::RESPONSE_TIME, Some(cluster_id), Some(backend_id), MetricValue::Time(t.as_millis() as usize));
+        }
         if let Some(t) = $backend_connection_time {
           m.receive_metric($crate::metrics::names::backend::CONNECTION_TIME, Some(cluster_id), Some(backend_id), MetricValue::Time(t.as_millis() as usize));
         }

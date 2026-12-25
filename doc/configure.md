@@ -7241,12 +7241,16 @@ once.
 
 #### Byte counters
 
-| Metric           | Type    | Scope                   | Description                          |
-| ---------------- | ------- | ----------------------- | ------------------------------------ |
-| `bytes_in`       | counter | proxy, cluster, backend | Bytes received from frontend clients |
-| `bytes_out`      | counter | proxy, cluster, backend | Bytes sent to frontend clients       |
-| `back_bytes_in`  | counter | proxy                   | Bytes received from backend servers  |
-| `back_bytes_out` | counter | proxy                   | Bytes sent to backend servers        |
+| Metric           | Type    | Scope | Description                          |
+| ---------------- | ------- | ----- | ------------------------------------ |
+| `bytes_in`       | counter | proxy | Bytes received from frontend clients |
+| `bytes_out`      | counter | proxy | Bytes sent to frontend clients       |
+| `back_bytes_in`  | counter | proxy | Bytes received from backend servers  |
+| `back_bytes_out` | counter | proxy | Bytes sent to backend servers        |
+
+Those of a cluster or of a backend that are also named `bytes_in` and `bytes_out`
+count the other side, what Sōzu receives from the backends and sends to them: see
+[Backend metrics](#backend-metrics-per-clusterbackend).
 
 #### Timing / latency
 
@@ -7568,6 +7572,13 @@ These metrics are recorded with `cluster_id` and `backend_id` labels via the
 | `backend_response_time`   | time    | cluster, backend | Response time for this backend (ms)         |
 | `backend_connection_time` | time    | cluster, backend | Connection setup time for this backend (ms) |
 | `backend_header_time`     | time    | cluster, backend | Response-header time for this backend (ms)  |
+
+A raw-TCP cluster has no requests of its own: each session is one request of the
+backend that accepted it, recorded when the session ends. The bytes of a
+connection that stays open for an hour are therefore counted after that hour, all
+at once. A session that no backend accepted has no request. There is no
+`backend_response_time`, because how long a connection lasts is not a latency: read
+that in the `request_time` of the cluster.
 
 `backend_header_time` is the third of the three upstream timings nginx exposes
 (`$upstream_connect_time`, `$upstream_header_time`, `$upstream_response_time`),

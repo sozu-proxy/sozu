@@ -651,7 +651,13 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         let listener = self.listener.borrow();
         let context = self.log_context();
         let endpoint = self.log_endpoint();
-        metrics.register_end_of_session_for_incarnation(&context, self.cluster_metrics_incarnation);
+        // How long a connection lasts is its request time, not a latency.
+        let response_time = None;
+        metrics.register_end_of_session_for_incarnation(
+            &context,
+            response_time,
+            self.cluster_metrics_incarnation,
+        );
         // TCP SNI-preread sessions carry the matched frontend's own tags
         // key (`set_tags_key`); every other path keeps the historical
         // bare-address lookup.
@@ -670,7 +676,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
             client_rtt: self.frontend.rtt(),
             server_rtt: self.backend_socket.as_ref().and_then(transport::Transport::rtt),
             service_time: metrics.service_time(),
-            response_time: metrics.backend_response_time(),
+            response_time,
             request_time: metrics.request_time(),
             start_time_ns: metrics.start_wall_ns(),
             bytes_in: metrics.bin,

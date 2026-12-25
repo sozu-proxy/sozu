@@ -2256,9 +2256,13 @@ impl SessionMetrics {
         );
     }
 
+    /// [`Self::register_end_of_session`], for the lifetime of the cluster that the session
+    /// belongs to. `response_time` is the one of its access log line: raw TCP and WebSocket
+    /// have none, because the life of a connection is not a latency.
     pub(crate) fn register_end_of_session_for_incarnation(
         &self,
         context: &LogContext,
+        response_time: Option<Duration>,
         incarnation: metrics::ClusterMetricsCapture,
     ) {
         let request_time = self.request_time();
@@ -2282,12 +2286,12 @@ impl SessionMetrics {
         time!(names::event_loop::SERVICE_TIME, service_time.as_millis());
 
         if let Some(backend_id) = self.backend_id.as_ref()
-            && let Some(backend_response_time) = self.backend_response_time()
+            && self.backend_connected.is_some()
         {
             record_backend_metrics!(
                 context.cluster_id.as_str_or("-"),
                 backend_id,
-                backend_response_time.as_millis(),
+                response_time,
                 self.backend_connection_time(),
                 self.backend_header_time(),
                 self.backend_bin,
