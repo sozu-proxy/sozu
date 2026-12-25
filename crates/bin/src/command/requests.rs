@@ -33,11 +33,12 @@ use sozu_command_lib::{
         AddCertificate, AggregatedMetrics, AvailableMetrics, CertificateAndKey, CertificateSummary,
         CertificatesByAddress, CertificatesWithFingerprints, CloseSessions, ClusterHashes,
         ClusterInformations, CustomHttpAnswers, Event, EventKind, FilteredMetrics, FrontendFilters,
-        HardStop, MetricDetail, MetricDetailStatus, MetricsConfiguration, QueryCertificatesFilters,
-        QueryHealthChecks, QueryMetricsOptions, Request, ResponseContent, ResponseStatus, RunState,
-        SetMetricDetail, SoftStop, Status, UpdateHttpListenerConfig, UpdateHttpsListenerConfig,
-        UpdateTcpListenerConfig, UpdateUdpListenerConfig, WorkerInfo, WorkerInfos, WorkerRequest,
-        WorkerResponse, WorkerResponses, request::RequestType, response_content::ContentType,
+        HardStop, HstsConfig, MetricDetail, MetricDetailStatus, MetricsConfiguration,
+        QueryCertificatesFilters, QueryHealthChecks, QueryMetricsOptions, Request, ResponseContent,
+        ResponseStatus, RunState, SetMetricDetail, SoftStop, Status, UpdateHttpListenerConfig,
+        UpdateHttpsListenerConfig, UpdateTcpListenerConfig, UpdateUdpListenerConfig, WorkerInfo,
+        WorkerInfos, WorkerRequest, WorkerResponse, WorkerResponses, request::RequestType,
+        response_content::ContentType,
     },
     proto::display::{format_request_type, forwarded_headers_label},
     sd_notify,
@@ -47,7 +48,7 @@ use sozu_lib::{
     ListenerError,
     metrics::METRICS,
     protocol::kawa_h1::answers::{HttpAnswers, merge_legacy_into_map},
-    router::{MAX_HOSTNAME_LENGTH, pattern_trie::TrieNode},
+    router::{MAX_HOSTNAME_LENGTH, pattern_trie::TrieNode, render_hsts},
     tls::build_validated_certificate,
 };
 
@@ -471,13 +472,16 @@ macro_rules! audit_verb {
 /// but `target`, `cluster_id`, `backend_id`, `actor_comm`, `reason` can
 /// originate from attacker-influenced input (cluster IDs from sozu CLI
 /// arguments, hostnames from frontend configs, error messages from
-/// `state.dispatch`). All of them go through
-/// [`sozu_command_lib::sessions::sanitize_for_audit`] at render time to
-/// neutralise `\n`/`\t`/`\x1b` injection that would otherwise forge a
-/// second audit line.
+/// `state.dispatch`). All of them go through [`sanitize_for_audit`] at render
+/// time to neutralise `\n`/`\t`/`\x1b` injection that would otherwise forge a
+/// second audit line, and none can add a column to its own:
+/// [`sanitize_for_audit_text`] sees to it for `target` and `reason`,
+/// [`sanitize_for_audit_kv`] for the others.
 macro_rules! audit_log_context {
     ($server:expr, $client:expr, $request_id:expr, $entry:expr, $result:expr) => {{
-        use $crate::command::sessions::{sanitize_for_audit, sanitize_for_audit_kv};
+        use $crate::command::sessions::{
+            sanitize_for_audit, sanitize_for_audit_kv, sanitize_for_audit_text,
+        };
         let (open, reset, grey, gray, white) = ::sozu_command_lib::logging::ansi_palette();
         // The bracket comes before the columns: a `verb=` in an id would be the
         // first one of the line.
@@ -500,7 +504,7 @@ macro_rules! audit_log_context {
             ));
         }
         if let Some(reason) = $entry.extras.reason.as_deref() {
-            let sanitized = sanitize_for_audit(reason);
+            let sanitized = sanitize_for_audit_text(reason);
             let truncated = if sanitized.chars().count() > AUDIT_REASON_MAX_CHARS {
                 let cut: String = sanitized.chars().take(AUDIT_REASON_MAX_CHARS).collect();
                 format!("{cut}…")
@@ -598,7 +602,7 @@ macro_rules! audit_log_context {
             client_id = $client.id,
             connect_ts = connect_ts,
             socket_path = sanitize_for_audit(&$client.socket_path),
-            target = sanitize_for_audit(&$entry.target),
+            target = sanitize_for_audit_text(&$entry.target),
             result = $result,
             extras = extras,
             sozu_version = SOZU_VERSION,
@@ -6710,16 +6714,85 @@ fn trusted_sources_label(sources: &[String]) -> String {
     }
 }
 
+/// The statuses whose answer a patch changes, without the templates, which can
+/// be whole pages. An empty template keeps the one of the listener.
+fn patched_answers(answers: &BTreeMap<String, String>) -> Option<String> {
+    let statuses: Vec<&str> = answers
+        .iter()
+        .filter(|(_, template)| !template.is_empty())
+        .map(|(status, _)| status.as_str())
+        .collect();
+    (!statuses.is_empty()).then(|| format!("answers=<patched:{}>", statuses.join(",")))
+}
+
+/// One side of a change of the HSTS policy of a listener in the audit trail:
+/// the header that it gives, without the spaces, which separate two fields.
+fn hsts_label(policy: Option<&HstsConfig>) -> String {
+    let Some(policy) = policy else {
+        return "<none>".to_owned();
+    };
+    if policy.enabled != Some(true) {
+        return "<disabled>".to_owned();
+    }
+    let header = render_hsts(policy).unwrap_or_else(|| "<no max-age>".to_owned());
+    let replaces = match policy.force_replace_backend {
+        Some(true) => ";force_replace_backend",
+        _ => "",
+    };
+    format!("{}{replaces}", header.replace("; ", ";"))
+}
+
 fn format_patch_diff_http(
     p: &UpdateHttpListenerConfig,
     current: Option<&sozu_command_lib::proto::command::HttpListenerConfig>,
 ) -> String {
+    // Every field, so that one added to the schema does not compile until the trail
+    // says it.
+    let UpdateHttpListenerConfig {
+        address: _,
+        public_address,
+        expect_proxy,
+        sticky_name,
+        front_timeout,
+        back_timeout,
+        connect_timeout,
+        request_timeout,
+        http_answers,
+        h2_max_rst_stream_per_window,
+        h2_max_ping_per_window,
+        h2_max_settings_per_window,
+        h2_max_empty_data_per_window,
+        h2_max_continuation_frames,
+        h2_max_glitch_count,
+        h2_initial_connection_window,
+        h2_max_concurrent_streams,
+        h2_stream_shrink_ratio,
+        h2_max_rst_stream_lifetime,
+        h2_max_rst_stream_abusive_lifetime,
+        h2_max_rst_stream_emitted_lifetime,
+        h2_max_header_list_size,
+        h2_max_header_table_size,
+        h2_stream_idle_timeout_seconds,
+        h2_graceful_shutdown_deadline_seconds,
+        h2_max_window_update_stream0_per_window,
+        sozu_id_header,
+        answers,
+        elide_x_real_ip,
+        send_x_real_ip,
+        h2_max_header_fields,
+        forwarded_headers,
+        h2_stream_refusal_percent,
+        h2c_prior_knowledge,
+        drain_timeout_seconds,
+        proxy_protocol_trusted_sources,
+        elide_client_forwarding_headers,
+    } = p;
     let mut parts: Vec<String> = Vec::new();
     // Patch field is `Option<T>`, current field is `T` (required on the
     // stored listener): `to_string()` directly.
     macro_rules! diff_req_copy {
         ($field:ident) => {
-            if let Some(v) = p.$field {
+            if let Some(v) = $field {
                 let old = current
                     .map(|c| c.$field.to_string())
                     .unwrap_or_else(|| "?".to_owned());
@@ -6729,7 +6802,7 @@ fn format_patch_diff_http(
     }
     macro_rules! diff_req_str {
         ($field:ident) => {
-            if let Some(v) = p.$field.as_deref() {
+            if let Some(v) = $field.as_deref() {
                 let old = current
                     .map(|c| c.$field.clone())
                     .unwrap_or_else(|| "?".to_owned());
@@ -6741,7 +6814,7 @@ fn format_patch_diff_http(
     // the stored listener): flatten current via `and_then`.
     macro_rules! diff_opt_copy {
         ($field:ident) => {
-            if let Some(v) = p.$field {
+            if let Some(v) = $field {
                 let old = current
                     .and_then(|c| c.$field)
                     .map(|o| o.to_string())
@@ -6752,7 +6825,7 @@ fn format_patch_diff_http(
     }
     macro_rules! diff_opt_str {
         ($field:ident) => {
-            if let Some(v) = p.$field.as_deref() {
+            if let Some(v) = $field.as_deref() {
                 let old = current
                     .and_then(|c| c.$field.clone())
                     .unwrap_or_else(|| "?".to_owned());
@@ -6760,7 +6833,7 @@ fn format_patch_diff_http(
             }
         };
     }
-    if let Some(v) = p.public_address.as_ref() {
+    if let Some(v) = public_address {
         let old = current
             .and_then(|c| c.public_address)
             .map(|o| o.to_string())
@@ -6768,7 +6841,7 @@ fn format_patch_diff_http(
         parts.push(format!("public_address={old}→{v}"));
     }
     diff_req_copy!(expect_proxy);
-    if let Some(patch) = p.proxy_protocol_trusted_sources.as_ref() {
+    if let Some(patch) = proxy_protocol_trusted_sources {
         let old = current
             .map(|c| trusted_sources_label(&c.proxy_protocol_trusted_sources))
             .unwrap_or_else(|| "?".to_owned());
@@ -6782,9 +6855,10 @@ fn format_patch_diff_http(
     diff_req_copy!(back_timeout);
     diff_req_copy!(connect_timeout);
     diff_req_copy!(request_timeout);
-    if p.http_answers.is_some() {
+    if http_answers.is_some() {
         parts.push("http_answers=<patched>".to_owned());
     }
+    parts.extend(patched_answers(answers));
     diff_opt_copy!(h2_max_rst_stream_per_window);
     diff_opt_copy!(h2_max_ping_per_window);
     diff_opt_copy!(h2_max_settings_per_window);
@@ -6806,29 +6880,32 @@ fn format_patch_diff_http(
     diff_opt_copy!(drain_timeout_seconds);
     diff_opt_copy!(h2_max_window_update_stream0_per_window);
     diff_opt_str!(sozu_id_header);
-    if let Some(v) = p.forwarded_headers {
+    if let Some(v) = forwarded_headers {
         let old = current
             .and_then(|c| c.forwarded_headers)
             .map(forwarded_headers_label)
             .unwrap_or_else(|| "?".to_owned());
         parts.push(format!(
             "forwarded_headers={old}→{}",
-            forwarded_headers_label(v)
+            forwarded_headers_label(*v)
         ));
     }
     diff_opt_copy!(h2c_prior_knowledge);
     // An absent key is the default, `false`: shown as such, not as `?`,
     // which stays for a listener the main process does not know.
-    if let Some(v) = p.elide_client_forwarding_headers {
-        let old = current
-            .map(|c| {
-                c.elide_client_forwarding_headers
-                    .unwrap_or(false)
-                    .to_string()
-            })
-            .unwrap_or_else(|| "?".to_owned());
-        parts.push(format!("elide_client_forwarding_headers={old}→{v}"));
+    macro_rules! diff_flag {
+        ($field:ident) => {
+            if let Some(v) = $field {
+                let old = current
+                    .map(|c| c.$field.unwrap_or(false).to_string())
+                    .unwrap_or_else(|| "?".to_owned());
+                parts.push(format!("{}={old}→{v}", stringify!($field)));
+            }
+        };
     }
+    diff_flag!(elide_client_forwarding_headers);
+    diff_flag!(elide_x_real_ip);
+    diff_flag!(send_x_real_ip);
     if parts.is_empty() {
         "(no-op)".to_owned()
     } else {
@@ -6840,10 +6917,55 @@ fn format_patch_diff_https(
     p: &UpdateHttpsListenerConfig,
     current: Option<&sozu_command_lib::proto::command::HttpsListenerConfig>,
 ) -> String {
+    // Every field, so that one added to the schema does not compile until the trail
+    // says it.
+    let UpdateHttpsListenerConfig {
+        address: _,
+        public_address,
+        expect_proxy,
+        sticky_name,
+        front_timeout,
+        back_timeout,
+        connect_timeout,
+        request_timeout,
+        http_answers,
+        alpn_protocols,
+        strict_sni_binding,
+        disable_http11,
+        h2_max_rst_stream_per_window,
+        h2_max_ping_per_window,
+        h2_max_settings_per_window,
+        h2_max_empty_data_per_window,
+        h2_max_continuation_frames,
+        h2_max_glitch_count,
+        h2_initial_connection_window,
+        h2_max_concurrent_streams,
+        h2_stream_shrink_ratio,
+        h2_max_rst_stream_lifetime,
+        h2_max_rst_stream_abusive_lifetime,
+        h2_max_rst_stream_emitted_lifetime,
+        h2_max_header_list_size,
+        h2_max_header_table_size,
+        h2_stream_idle_timeout_seconds,
+        h2_graceful_shutdown_deadline_seconds,
+        h2_max_window_update_stream0_per_window,
+        sozu_id_header,
+        answers,
+        elide_x_real_ip,
+        send_x_real_ip,
+        hsts,
+        h2_max_header_fields,
+        forwarded_headers,
+        h2_stream_refusal_percent,
+        client_auth_policy,
+        drain_timeout_seconds,
+        proxy_protocol_trusted_sources,
+        elide_client_forwarding_headers,
+    } = p;
     let mut parts: Vec<String> = Vec::new();
     macro_rules! diff_req_copy {
         ($field:ident) => {
-            if let Some(v) = p.$field {
+            if let Some(v) = $field {
                 let old = current
                     .map(|c| c.$field.to_string())
                     .unwrap_or_else(|| "?".to_owned());
@@ -6853,7 +6975,7 @@ fn format_patch_diff_https(
     }
     macro_rules! diff_req_str {
         ($field:ident) => {
-            if let Some(v) = p.$field.as_deref() {
+            if let Some(v) = $field.as_deref() {
                 let old = current
                     .map(|c| c.$field.clone())
                     .unwrap_or_else(|| "?".to_owned());
@@ -6863,7 +6985,7 @@ fn format_patch_diff_https(
     }
     macro_rules! diff_opt_copy {
         ($field:ident) => {
-            if let Some(v) = p.$field {
+            if let Some(v) = $field {
                 let old = current
                     .and_then(|c| c.$field)
                     .map(|o| o.to_string())
@@ -6874,7 +6996,7 @@ fn format_patch_diff_https(
     }
     macro_rules! diff_opt_str {
         ($field:ident) => {
-            if let Some(v) = p.$field.as_deref() {
+            if let Some(v) = $field.as_deref() {
                 let old = current
                     .and_then(|c| c.$field.clone())
                     .unwrap_or_else(|| "?".to_owned());
@@ -6882,7 +7004,7 @@ fn format_patch_diff_https(
             }
         };
     }
-    if let Some(v) = p.public_address.as_ref() {
+    if let Some(v) = public_address {
         let old = current
             .and_then(|c| c.public_address)
             .map(|o| o.to_string())
@@ -6890,7 +7012,7 @@ fn format_patch_diff_https(
         parts.push(format!("public_address={old}→{v}"));
     }
     diff_req_copy!(expect_proxy);
-    if let Some(patch) = p.proxy_protocol_trusted_sources.as_ref() {
+    if let Some(patch) = proxy_protocol_trusted_sources {
         let old = current
             .map(|c| trusted_sources_label(&c.proxy_protocol_trusted_sources))
             .unwrap_or_else(|| "?".to_owned());
@@ -6904,10 +7026,11 @@ fn format_patch_diff_https(
     diff_req_copy!(back_timeout);
     diff_req_copy!(connect_timeout);
     diff_req_copy!(request_timeout);
-    if p.http_answers.is_some() {
+    if http_answers.is_some() {
         parts.push("http_answers=<patched>".to_owned());
     }
-    if let Some(ref alpn) = p.alpn_protocols {
+    parts.extend(patched_answers(answers));
+    if let Some(alpn) = alpn_protocols {
         let old = current
             .map(|c| c.alpn_protocols.join(","))
             .unwrap_or_else(|| "?".to_owned());
@@ -6918,7 +7041,7 @@ fn format_patch_diff_https(
         };
         parts.push(format!("alpn_protocols={old}→{new}"));
     }
-    if let Some(ref policy) = p.client_auth_policy {
+    if let Some(policy) = client_auth_policy {
         // Mode and counts only: the CA and CRL entries are PEM bodies.
         let summary = |policy: &sozu_command_lib::proto::command::ClientAuthPolicy| {
             format!(
@@ -6956,27 +7079,36 @@ fn format_patch_diff_https(
     diff_opt_copy!(drain_timeout_seconds);
     diff_opt_copy!(h2_max_window_update_stream0_per_window);
     diff_opt_str!(sozu_id_header);
-    if let Some(v) = p.forwarded_headers {
+    if let Some(v) = forwarded_headers {
         let old = current
             .and_then(|c| c.forwarded_headers)
             .map(forwarded_headers_label)
             .unwrap_or_else(|| "?".to_owned());
         parts.push(format!(
             "forwarded_headers={old}→{}",
-            forwarded_headers_label(v)
+            forwarded_headers_label(*v)
         ));
     }
     // An absent key is the default, `false`: shown as such, not as `?`,
     // which stays for a listener the main process does not know.
-    if let Some(v) = p.elide_client_forwarding_headers {
+    macro_rules! diff_flag {
+        ($field:ident) => {
+            if let Some(v) = $field {
+                let old = current
+                    .map(|c| c.$field.unwrap_or(false).to_string())
+                    .unwrap_or_else(|| "?".to_owned());
+                parts.push(format!("{}={old}→{v}", stringify!($field)));
+            }
+        };
+    }
+    diff_flag!(elide_client_forwarding_headers);
+    diff_flag!(elide_x_real_ip);
+    diff_flag!(send_x_real_ip);
+    if let Some(policy) = hsts {
         let old = current
-            .map(|c| {
-                c.elide_client_forwarding_headers
-                    .unwrap_or(false)
-                    .to_string()
-            })
+            .map(|c| hsts_label(c.hsts.as_ref()))
             .unwrap_or_else(|| "?".to_owned());
-        parts.push(format!("elide_client_forwarding_headers={old}→{v}"));
+        parts.push(format!("hsts={old}→{}", hsts_label(Some(policy))));
     }
     if parts.is_empty() {
         "(no-op)".to_owned()
@@ -6989,10 +7121,22 @@ fn format_patch_diff_tcp(
     p: &UpdateTcpListenerConfig,
     current: Option<&sozu_command_lib::proto::command::TcpListenerConfig>,
 ) -> String {
+    // Every field, so that one added to the schema does not compile until the trail
+    // says it.
+    let UpdateTcpListenerConfig {
+        address: _,
+        public_address,
+        expect_proxy,
+        front_timeout,
+        back_timeout,
+        connect_timeout,
+        drain_timeout_seconds,
+        proxy_protocol_trusted_sources,
+    } = p;
     let mut parts: Vec<String> = Vec::new();
     macro_rules! diff_req_copy {
         ($field:ident) => {
-            if let Some(v) = p.$field {
+            if let Some(v) = $field {
                 let old = current
                     .map(|c| c.$field.to_string())
                     .unwrap_or_else(|| "?".to_owned());
@@ -7000,7 +7144,7 @@ fn format_patch_diff_tcp(
             }
         };
     }
-    if let Some(v) = p.public_address.as_ref() {
+    if let Some(v) = public_address {
         let old = current
             .and_then(|c| c.public_address)
             .map(|o| o.to_string())
@@ -7008,7 +7152,7 @@ fn format_patch_diff_tcp(
         parts.push(format!("public_address={old}→{v}"));
     }
     diff_req_copy!(expect_proxy);
-    if let Some(patch) = p.proxy_protocol_trusted_sources.as_ref() {
+    if let Some(patch) = proxy_protocol_trusted_sources {
         let old = current
             .map(|c| trusted_sources_label(&c.proxy_protocol_trusted_sources))
             .unwrap_or_else(|| "?".to_owned());
@@ -7020,7 +7164,7 @@ fn format_patch_diff_tcp(
     diff_req_copy!(front_timeout);
     diff_req_copy!(back_timeout);
     diff_req_copy!(connect_timeout);
-    if let Some(v) = p.drain_timeout_seconds {
+    if let Some(v) = drain_timeout_seconds {
         let old = current
             .and_then(|c| c.drain_timeout_seconds)
             .map(|o| o.to_string())
@@ -7042,10 +7186,20 @@ fn format_patch_diff_udp(
     p: &UpdateUdpListenerConfig,
     current: Option<&sozu_command_lib::proto::command::UdpListenerConfig>,
 ) -> String {
+    // Every field, so that one added to the schema does not compile until the trail
+    // says it.
+    let UpdateUdpListenerConfig {
+        address: _,
+        public_address,
+        front_timeout,
+        back_timeout,
+        max_rx_datagram_size,
+        max_flows,
+    } = p;
     let mut parts: Vec<String> = Vec::new();
     macro_rules! diff_req_copy {
         ($field:ident) => {
-            if let Some(v) = p.$field {
+            if let Some(v) = $field {
                 let old = current
                     .map(|c| c.$field.to_string())
                     .unwrap_or_else(|| "?".to_owned());
@@ -7053,7 +7207,7 @@ fn format_patch_diff_udp(
             }
         };
     }
-    if let Some(v) = p.public_address.as_ref() {
+    if let Some(v) = public_address {
         let old = current
             .and_then(|c| c.public_address)
             .map(|o| o.to_string())
@@ -7796,6 +7950,114 @@ mod listener_validation_tests {
         assert_eq!(
             format_patch_diff_https(&https_patch(true), Some(&https)),
             "elide_client_forwarding_headers=false→true"
+        );
+    }
+
+    /// The audit trail of an HTTP or HTTPS listener patch names the flags of the
+    /// `X-Real-IP` header, the statuses whose answer it changes, and the HSTS
+    /// policy. A patch of these fields alone read `(no-op)`, though the workers
+    /// apply it.
+    ///
+    /// TO SEE THIS RED: drop the `hsts` block of `format_patch_diff_https`.
+    #[test]
+    fn the_audit_diff_names_the_answers_the_real_ip_flags_and_hsts() {
+        use sozu_command_lib::proto::command::{
+            HstsConfig, HttpListenerConfig, HttpsListenerConfig, UpdateHttpListenerConfig,
+            UpdateHttpsListenerConfig,
+        };
+
+        use super::{format_patch_diff_http, format_patch_diff_https};
+
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8094);
+        let answers: BTreeMap<String, String> = [("404", "a page"), ("429", ""), ("503", "b")]
+            .map(|(status, page)| (status.to_owned(), page.to_owned()))
+            .into();
+        let http = ListenerBuilder::new_http(address)
+            .to_http(None)
+            .expect("default HTTP listener config");
+        let http_on = HttpListenerConfig {
+            elide_x_real_ip: Some(true),
+            send_x_real_ip: Some(true),
+            ..http.clone()
+        };
+        let patch = UpdateHttpListenerConfig {
+            address,
+            elide_x_real_ip: Some(true),
+            send_x_real_ip: Some(false),
+            answers: answers.clone(),
+            ..Default::default()
+        };
+        for (current, expected) in [
+            (
+                Some(&http),
+                "answers=<patched:404,503> elide_x_real_ip=false→true send_x_real_ip=false→false",
+            ),
+            (
+                Some(&http_on),
+                "answers=<patched:404,503> elide_x_real_ip=true→true send_x_real_ip=true→false",
+            ),
+            (
+                None,
+                "answers=<patched:404,503> elide_x_real_ip=?→true send_x_real_ip=?→false",
+            ),
+        ] {
+            assert_eq!(format_patch_diff_http(&patch, current), expected);
+        }
+        // An empty template keeps the one of the listener.
+        let kept = UpdateHttpListenerConfig {
+            address,
+            answers: [("404".to_owned(), String::new())].into(),
+            ..Default::default()
+        };
+        assert_eq!(format_patch_diff_http(&kept, Some(&http)), "(no-op)");
+
+        let https = https_config(address, true);
+        let policy = |enabled, max_age, more| HstsConfig {
+            enabled: Some(enabled),
+            max_age,
+            include_subdomains: more,
+            preload: more,
+            force_replace_backend: more,
+        };
+        let on = policy(true, Some(300), None);
+        let all = policy(true, Some(31_536_000), Some(true));
+        let with = |hsts| HttpsListenerConfig {
+            hsts,
+            ..https.clone()
+        };
+        const ALL: &str = "max-age=31536000;includeSubDomains;preload;force_replace_backend";
+        for (current, new, expected) in [
+            (Some(with(None)), on, "hsts=<none>→max-age=300".to_owned()),
+            (Some(with(Some(on))), all, format!("hsts=max-age=300→{ALL}")),
+            (
+                Some(with(Some(all))),
+                policy(false, None, None),
+                format!("hsts={ALL}→<disabled>"),
+            ),
+            (None, on, "hsts=?→max-age=300".to_owned()),
+            (
+                None,
+                policy(true, None, None),
+                "hsts=?→<no max-age>".to_owned(),
+            ),
+        ] {
+            let patch = UpdateHttpsListenerConfig {
+                address,
+                hsts: Some(new),
+                ..Default::default()
+            };
+            assert_eq!(format_patch_diff_https(&patch, current.as_ref()), expected);
+        }
+        let patch = UpdateHttpsListenerConfig {
+            address,
+            elide_x_real_ip: Some(true),
+            send_x_real_ip: Some(true),
+            answers,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_patch_diff_https(&patch, Some(&https)),
+            "answers=<patched:404,503> elide_x_real_ip=false→true send_x_real_ip=false→true"
         );
     }
 

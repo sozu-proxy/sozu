@@ -66,6 +66,7 @@ use super::upgrade::{
 };
 use crate::{
     command::{
+        ListenError, listen_with_mode,
         protected::ProtectedRuntime,
         refusals::RefusalLedger,
         requests::{
@@ -295,10 +296,10 @@ pub enum HubError {
 
 /// Bind the dedicated events listener described by `config`, if any.
 ///
-/// The same three steps as the command socket's bind in `begin_main_process`:
-/// unlink a stale socket, bind, then set the mode once. Shared so the two
-/// cannot drift, and so an upgraded main produces a socket with exactly the
-/// permissions a cold start would.
+/// The same steps as the command socket's bind in `begin_main_process`: unlink
+/// a stale socket, then `listen_with_mode`. Shared so the two cannot drift, and
+/// so an upgraded main produces a socket with exactly the permissions a cold
+/// start would.
 ///
 /// Called on a cold start, and on an upgrade **only** when the snapshot
 /// carries no `events_socket_fd` — that is, when the replacement is taking
@@ -322,11 +323,12 @@ pub(crate) fn bind_events_listener(config: &Config) -> Result<Option<UnixListene
             HubError::BindEventsListener(format!("could not delete {path:?}: {error}"))
         })?;
     }
-    let listener = UnixListener::bind(path)
-        .map_err(|error| HubError::BindEventsListener(format!("bind {path:?}: {error}")))?;
-    std::fs::set_permissions(path, Permissions::from_mode(config.events_socket_mode)).map_err(
-        |error| HubError::BindEventsListener(format!("set permissions on {path:?}: {error}")),
-    )?;
+    let listener = listen_with_mode(path, config.events_socket_mode).map_err(|error| {
+        HubError::BindEventsListener(match error {
+            ListenError::Bind(error) => format!("bind {path:?}: {error}"),
+            ListenError::SetMode(error) => format!("set permissions on {path:?}: {error}"),
+        })
+    })?;
 
     Ok(Some(listener))
 }

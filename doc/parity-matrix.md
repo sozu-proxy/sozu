@@ -19,7 +19,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [Command protocol](#command-protocol) | 16 | 141 | 3 |  | 1 |
 | [Configuration state](#configuration-state) | 16 | 176 | 12 | 6 | 5 |
 | [Protected health-check headers](#protected-health-check-headers) | 9 | 180 | 3 |  |  |
-| [Main process](#main-process) | 31 | 232 | 32 |  | 11 |
+| [Main process](#main-process) | 34 | 232 | 32 |  | 14 |
 | [Hot upgrade](#hot-upgrade) | 10 | 106 | 40 |  | 3 |
 | [Command line](#command-line) | 10 | 49 | 13 |  | 1 |
 | [`sozu top`](#sozu-top) | 9 | 52 | 2 |  |  |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 54 | 45 | 75 |  | 16 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1336 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1339 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -187,6 +187,8 @@ The supervisor: it validates a request, spreads it over the workers, gathers the
 | A state file is private, replaced and not rewritten, and never written through a link<br><sub>`sozu::command::requests::save_state_file_tests::*`</sub> | 6 |  |  |  |
 | A client of the command socket only reads and writes files it owns<br><sub>`sozu::command::paths::tests::*`</sub><br><sub>`sozu::command::requests::path_confinement_tests::*`</sub> | 17 |  |  |  |
 | Every order is audited on one line that a client cannot forge<br><sub>`sozu::command::requests::audit_format_tests::*`</sub><br><sub>`sozu::command::sessions::tests::kv_*`</sub><br><sub>`sozu::command::sessions::tests::line_*`</sub><br><sub>`sozu::command::sessions::tests::*comm*`</sub><br><sub>`sozu::command::server::tests::a_process_chooses_*`</sub><br><sub>`sozu::command::server::tests::a_refused_reader_*`</sub><br><sub>`sozu::command::server::tests::task_completion_audit_*`</sub><br><sub>`sozu::command::server::tests::*debug*`</sub> | 39 |  |  |  |
+| A name in an order adds no column to its line of the audit trail<br><sub>**Gap:** In the initial state, a cluster named `x, result=ok` gave its line a second `result`. `an_order_cannot_forge_a_column`, `text_keeps_what_sozu_writes` and `text_holds_no_column` came with the fix.</sub> |  |  |  |  |
+| The audit line of a listener update names every field that it changes<br><sub>**Gap:** The initial state left out `answers`, `elide_x_real_ip`, `send_x_real_ip` and `hsts`. `the_audit_diff_names_the_answers_the_real_ip_flags_and_hsts` came with the fix.</sub> |  |  |  |  |
 | The audit trail says how an order ended when the main process stops before its workers answer<br><sub>**Gap:** The initial state wrote no last line for such an order, and a state load or a protected health check has no other. `the_trail_of_an_order_has_its_end_when_the_main_process_stops_before` and a case of `a_protected_change_is_on_the_audit_trail_without_its_values` came with the fix, and the simulation `main_process_simulation` after it.</sub> |  |  |  |  |
 | The audit trail says how an order ended, in the name of the client that sent it, even if this client has left<br><sub>**Gap:** The initial state wrote no last line once the client had left. `the_trail_of_an_order_is_the_same_whether_its_author_waits_or_leaves` and `a_new_main_process_signs_the_end_of_an_order_with_its_author` came with the fix, and the simulation `main_process_simulation` after it.</sub> |  |  |  |  |
 | A client session survives a malformed or partial frame, and closes on an oversized one<br><sub>`sozu::command::sessions::tests::client_session_*`</sub><br><sub>`sozu::command::sessions::tests::oversized_worker_order_*`</sub><br><sub>`sozu::command::server::tests::a_bulk_scatter_*`</sub><br><sub>`sozu::command::server::tests::client_channel_initial_capacity_*`</sub><br><sub>`sozu::command::server::tests::stopping_main_does_not_wait_forever_*`</sub> | 10 |  |  |  |
@@ -201,6 +203,7 @@ The supervisor: it validates a request, spreads it over the workers, gathers the
 | A worker process is hardened: no core dump, not dumpable<br><sub>`sozu::util::tests::*hardened*`</sub> | 3 |  |  |  |
 | Workers are pinned to CPUs only when asked, within the CPUs allowed<br><sub>`sozu::util::tests::*affinity*`</sub><br><sub>`sozu::util::tests::allowed_cpus_*`</sub><br><sub>`process_affinity_e2e::*`</sub> | 3 | 2 |  |  |
 | The PID file is published late, through links, and a slow clock source is reported<br><sub>`sozu::util::tests::open_pid_file_*`</sub><br><sub>`sozu::util::tests::slow_clocksource_*`</sub><br><sub>`sozu::util::tests::get_executable_exec_path_*`</sub> | 10 |  |  |  |
+| The sockets of the main process have their mode before anybody can connect<br><sub>**Gap:** The initial state listened first, with the rights that the umask leaves, and set the mode next. `a_socket_has_its_mode_before_anybody_can_connect` came with the fix.</sub> |  |  |  |  |
 | Backend events are published on the events socket<br><sub>`crates/bin/tests/events_socket_e2e.rs::*`</sub><br><sub>`sozu::ctl::top::transport::events_socket_tests::*`</sub> | 3 | 1 |  |  |
 | Packages never ship the test keys of the repository<br><sub>`package_recipes::*`</sub> |  | 2 |  |  |
 

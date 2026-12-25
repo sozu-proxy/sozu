@@ -4,6 +4,7 @@
 //! trail where an operator does: in the file of `audit_logs_json_target`.
 
 use std::{
+    collections::BTreeSet,
     fs,
     io::Write as _,
     os::{fd::AsRawFd, unix::net::UnixStream as StdUnixStream},
@@ -24,8 +25,9 @@ use sozu_command_lib::{
         AddBackend, CloseSessions, Cluster, Event, EventKind, HealthCheckConfig, MetricDetail,
         MetricDetailTransition, QueryClustersHashes, QueryHealthChecks, QueryMaxConnectionsPerIp,
         QueryMaxConnectionsPerSubnet, RemoveBackend, RequestHttpFrontend, ResponseStatus, RunState,
-        SetHealthCheck, SetMetricDetail, SocketAddress, Status, WorkerRequest, WorkerResponse,
-        filtered_metrics, request::RequestType, response_content::ContentType,
+        SetHealthCheck, SetMetricDetail, SocketAddress, Status, UpdateHttpListenerConfig,
+        WorkerRequest, WorkerResponse, filtered_metrics, request::RequestType,
+        response_content::ContentType,
     },
     ready::Ready,
     scm_socket::ScmSocket,
@@ -35,6 +37,7 @@ use sozu_lib::metrics::METRICS;
 use super::{
     requests::{begin_stop, load_static_config},
     server::{CommandHub, ServerState},
+    sessions::AUDIT_COLUMNS,
     tasks::{TaskRestoreTiming, TaskSnapshot},
 };
 
@@ -926,6 +929,103 @@ fn an_order_cannot_forge_a_line() {
             let id = record[id].as_str().unwrap_or_default();
             assert!(!id.contains(char::is_control), "{id:?}");
         }
+    }
+}
+
+/// The columns that a reader finds in a line of the text when it cuts it at every
+/// `, `, and each piece at its first `=`.
+fn columns(line: &str) -> Vec<(&str, &str)> {
+    let (_, command) = line.split_once("Command(").expect("a command");
+    let command = command.strip_suffix(')').expect("the end of the command");
+    let pieces = command.split(", ");
+    pieces.filter_map(|piece| piece.split_once('=')).collect()
+}
+
+/// Orders that hold `name` where a client chooses what a line says: the target of
+/// each, and the reason why some are refused.
+fn orders_with_a_name(name: &str, dir: &Path) -> [RequestType; 7] {
+    let path = |file: String| dir.join(file).display().to_string();
+    let address = SocketAddress::new_v4(127, 0, 0, 1, 8080);
+    [
+        add_cluster(name),
+        RequestType::RemoveCluster(format!("no {name}")),
+        RequestType::SaveState(path(name.to_owned())),
+        RequestType::LoadState(path(format!("no {name}"))),
+        RequestType::Logging(format!("sozu=no {name}")),
+        RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
+            address,
+            sticky_name: Some(name.to_owned()),
+            ..UpdateHttpListenerConfig::default()
+        }),
+        RequestType::SetMetricDetail(SetMetricDetail {
+            client_id: "top".to_owned(),
+            detail: Some(MetricDetail::DetailBackend.into()),
+            reason: Some(name.to_owned()),
+            ..SetMetricDetail::default()
+        }),
+    ]
+}
+
+/// A name that holds a column stays in its own one: the line has the columns that it
+/// has for any other name, once each. A reader could otherwise take from it the author
+/// of the order, or how it ended.
+///
+/// TO SEE THIS RED: in `audit_log_context!`
+/// (`crates/bin/src/command/requests.rs`), clean `target` or `reason` with
+/// `sanitize_for_audit`.
+#[test]
+fn an_order_cannot_forge_a_column() {
+    let trail_of = |name: &str| {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let text = dir.path().join("trail.log");
+        let target = text.display().to_string();
+        let mut rig = Rig::with(|config| config.audit_logs_target = Some(target));
+        let client = rig.connect();
+        for order in orders_with_a_name(name, dir.path()) {
+            rig.send(&client, order);
+            rig.answer(ResponseStatus::Ok);
+            rig.end();
+        }
+        let transition = Event {
+            kind: EventKind::MetricDetailChanged.into(),
+            metric_detail: Some(MetricDetailTransition {
+                transition_kind: name.to_owned(),
+                client_id: Some(name.to_owned()),
+                ..MetricDetailTransition::default()
+            }),
+            ..Event::default()
+        };
+        let response = WorkerResponse {
+            content: Some(ContentType::Event(transition).into()),
+            ..WorkerResponse::default()
+        };
+        rig.hub.handle_worker_response(0, response);
+        let text = fs::read_to_string(text).expect("the text of the trail");
+        (text, rig.lines())
+    };
+
+    let (plain, _) = trail_of("x");
+    let written = plain.lines().flat_map(columns).map(|(name, _)| name);
+    assert_eq!(
+        written.collect::<BTreeSet<_>>(),
+        BTreeSet::from(AUDIT_COLUMNS),
+        "the columns of every line that Sōzu writes"
+    );
+    for column in AUDIT_COLUMNS {
+        let name = format!("x, {column}=forged");
+        let (forged, records) = trail_of(&name);
+        assert_eq!(forged.lines().count(), plain.lines().count(), "{forged}");
+        for (line, plain) in forged.lines().zip(plain.lines()) {
+            let names = |line| columns(line).into_iter().map(|(name, _)| name);
+            assert!(names(line).eq(names(plain)), "{line}");
+            assert!(!line.contains("=forged"), "{line}");
+        }
+        let exact = |record: &&Value| record["target"].as_str().unwrap().contains(&name);
+        assert_eq!(
+            records.iter().filter(exact).count(),
+            7,
+            "the JSON keeps the name"
+        );
     }
 }
 

@@ -579,6 +579,60 @@ pub fn sanitize_for_audit_kv(s: &str) -> String {
         .collect()
 }
 
+/// The names of the columns of an audit line.
+pub(super) const AUDIT_COLUMNS: [&str; 26] = [
+    "ts",
+    "verb",
+    "actor_uid",
+    "actor_gid",
+    "actor_pid",
+    "actor_role",
+    "actor_user",
+    "actor_comm",
+    "client_id",
+    "worker_id",
+    "connect_ts",
+    "socket",
+    "target",
+    "result",
+    "error_code",
+    "reason",
+    "transition_kind",
+    "elapsed_ms",
+    "fanout",
+    "workers",
+    "request_sha256",
+    "lease_id",
+    "metric_detail_reason",
+    "sozu_version",
+    "build_git_sha",
+    "boot_generation",
+];
+
+/// [`sanitize_for_audit`] for `target` and `reason`, the two columns of free
+/// text. They hold `,` and `=` that Sōzu wrote, such as `front_timeout=60→30`,
+/// which [`sanitize_for_audit_kv`] would blur, and names that a client chose.
+/// A cluster named `x, result=ok` would add a `result=ok` pair of its own to
+/// the line: the `=` behind the name of a column becomes `?`.
+pub fn sanitize_for_audit_text(s: &str) -> String {
+    let mut text = String::with_capacity(s.len());
+    for c in sanitize_for_audit(s).chars() {
+        let is_forged = c == '=' && ends_with_a_column(&text);
+        text.push(if is_forged { '?' } else { c });
+    }
+    text
+}
+
+/// Whether a reader that looks for `<column>=` would find it if `=` came next.
+/// `ts` has to be a word of its own, because `hsts` is a field of a listener.
+fn ends_with_a_column(text: &str) -> bool {
+    AUDIT_COLUMNS.iter().any(|&column| {
+        text.strip_suffix(column).is_some_and(|before| {
+            column != "ts" || !before.ends_with(|c: char| c.is_alphanumeric() || c == '_')
+        })
+    })
+}
+
 /// Characters that would break the audit log's row-or-line shape if they
 /// reached the text sink unsanitised. Covers the full Unicode control
 /// category (`char::is_control()` matches C0, DEL, and C1 — NEL/CSI are in
@@ -1592,9 +1646,9 @@ mod tests {
     };
 
     use super::{
-        ClientResult, ClientSession, LegacySerializedWorkerSession, SessionSnapshotError,
-        WorkerResult, WorkerSession, extract_messages, sanitize_for_audit, sanitize_for_audit_kv,
-        wants_to_tick,
+        AUDIT_COLUMNS, ClientResult, ClientSession, LegacySerializedWorkerSession,
+        SessionSnapshotError, WorkerResult, WorkerSession, extract_messages, sanitize_for_audit,
+        sanitize_for_audit_kv, sanitize_for_audit_text, wants_to_tick,
     };
     use crate::command::server::PeerCred;
 
@@ -1704,6 +1758,31 @@ mod tests {
         // shape (the `reason=` column is one big quoted blob), so `,` is
         // legal text and must survive sanitisation.
         assert_eq!(sanitize_for_audit("x,y"), "x,y");
+    }
+
+    #[test]
+    fn text_keeps_what_sozu_writes() {
+        for text in [
+            "listener:http:127.0.0.1:80:front_timeout=60→30 sticky_name=A→B",
+            "listener:https:127.0.0.1:443:hsts=off→max-age=300 alpn_protocols=h2,http/1.1→h2",
+            "certificate:127.0.0.1:443:old=ab:new=cd",
+            "logging:info,sozu_lib=debug",
+        ] {
+            assert_eq!(sanitize_for_audit_text(text), text);
+        }
+    }
+
+    #[test]
+    fn text_holds_no_column() {
+        for column in AUDIT_COLUMNS {
+            assert_eq!(
+                sanitize_for_audit_text(&format!("cluster:x, {column}=y={column}=z")),
+                format!("cluster:x, {column}?y={column}?z")
+            );
+        }
+        // A reader may look for the name without what comes before it.
+        assert_eq!(sanitize_for_audit_text("xresult=ok"), "xresult?ok");
+        assert_eq!(sanitize_for_audit_text("x\tresult=ok"), "x?result?ok");
     }
 
     #[test]

@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:columns-of-an-audit-line -->
+
+### Security
+
+- A name in an order can no longer add a column to its line of the audit trail. The lines of the log and of `audit_logs_target` separate their columns with `, `, and `target` and `reason` hold names that the client of the command socket chose: adding a cluster named `x, result=err, actor_uid=1234` wrote a second `result` and a second `actor_uid`, the false `result` before the real one. In these two columns, the `=` behind the name of a column is now replaced with `?`. The records of `audit_logs_json_target` were not affected, and keep the name as the client sent it.
+- The audit trail names every field that an order changes on an HTTP or HTTPS listener. It left out `answers`, `elide_x_real_ip`, `send_x_real_ip` and `hsts`: an order that changed nothing else was written `(no-op)`, though every worker applied it. A client of the command socket could replace the error pages of a listener, or stop its HSTS policy, and the trail said that nothing had changed.
+
+<!-- changelog-slot:mode-of-a-new-socket -->
+
+### Security
+
+- The command socket has its mode (`command_socket_mode`, `"0600"` by default) before it accepts a connection. Sōzu created it with the rights that its umask leaves, listened, and only then set the mode. For the few microseconds in between, a local account that the mode keeps out could connect if the umask of Sōzu let it write, and it kept its connection, with every right of a client of this socket. The usual umask, `0022`, which systemd gives to its services, lets nobody else write, so such an installation was not exposed. It took a umask of `0002` and an account of the group of the socket, or a umask of `0000`. The events socket (`events_socket`, new in this release) has its mode first too.
+
 <!-- changelog-slot:packages-without-test-hooks -->
 
 ### Fixed
