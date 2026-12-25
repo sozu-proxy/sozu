@@ -84,6 +84,10 @@ sockets with ingress paused. It starts reading after its configuration replay
 and readiness check succeed. The old worker drains after the replacement
 confirms activation.
 
+If the old worker does not send a batch within one `worker_timeout`, the upgrade
+fails and this worker keeps serving. The main closes the copies that come later
+as soon as the worker answers.
+
 The main has one `worker_timeout` (at least one second) for the whole
 forwarding step. It resumes sending when the replacement's SCM socket
 becomes writable. Management requests and their deadlines continue to be

@@ -110,9 +110,9 @@ fn names(request: &RequestType) -> Vec<String> {
         RequestType::AddUdpFrontend(front) | RequestType::RemoveUdpFrontend(front) => {
             vec![format!("Udp frontend {}", SocketAddr::from(front.address))]
         }
-        RequestType::AddHttpListener(config) => listener(ListenerType::Http, key(config.address)),
-        RequestType::AddTcpListener(config) => listener(ListenerType::Tcp, key(config.address)),
-        RequestType::AddUdpListener(config) => listener(ListenerType::Udp, key(config.address)),
+        RequestType::AddHttpListener(config) => listener(ListenerType::Http, config.listener_key()),
+        RequestType::AddTcpListener(config) => listener(ListenerType::Tcp, config.listener_key()),
+        RequestType::AddUdpListener(config) => listener(ListenerType::Udp, config.listener_key()),
         RequestType::RemoveListener(remove) => listener(kind(remove.proxy), remove.listener_key()),
         RequestType::UpdateHttpListener(patch) => {
             listener(ListenerType::Http, key(patch.address)).split_off(1)
@@ -135,6 +135,22 @@ fn names(request: &RequestType) -> Vec<String> {
         }
         _ => Vec::new(),
     }
+}
+
+/// Whether `request` changes a listener.
+pub fn is_about_listener(request: &RequestType) -> bool {
+    matches!(
+        request,
+        RequestType::AddHttpListener(_)
+            | RequestType::AddTcpListener(_)
+            | RequestType::AddUdpListener(_)
+            | RequestType::UpdateHttpListener(_)
+            | RequestType::UpdateTcpListener(_)
+            | RequestType::UpdateUdpListener(_)
+            | RequestType::RemoveListener(_)
+            | RequestType::ActivateListener(_)
+            | RequestType::DeactivateListener(_)
+    )
 }
 
 /// The object that `request` is about, if it changes one.
@@ -244,6 +260,7 @@ pub fn label(request: &RequestType) -> String {
     let verb = debug.split(['(', ' ']).next().unwrap_or_default();
     match (request, object(request)) {
         (RequestType::UpgradeWorker(worker), _) => format!("{verb}: worker {worker}"),
+        (RequestType::ListenerHandoff(step), _) => format!("{verb}: {step:?}"),
         (_, Some(object)) => format!("{verb}: {object}"),
         (_, None) => verb.to_owned(),
     }

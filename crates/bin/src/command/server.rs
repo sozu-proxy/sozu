@@ -2531,6 +2531,9 @@ pub struct Unsettled {
     /// Those of them that may listen on nothing, and are asked to listen again as
     /// soon as they answer.
     pub deaf_workers: BTreeSet<WorkerId>,
+    /// The orders that change a listener are turned away: a worker hands its listening
+    /// sockets over in several messages, or a replacement may still hold them.
+    pub holds_listener_set: bool,
     pub is_stopping: bool,
     /// The file of `automatic_state_save` does not hold the last changes.
     pub state_to_save: bool,
@@ -2677,6 +2680,7 @@ impl Server {
                 .filter(|worker_id| !self.worker_upgrade_in_flight(*worker_id))
                 .collect(),
             deaf_workers,
+            holds_listener_set: self.listener_handoff_holds_listener_set(),
             is_stopping: self.pending_stop.is_some(),
             state_to_save: self.state_save.is_pending(),
         }
@@ -3650,6 +3654,20 @@ pub(super) mod tests {
         let line = refused_event_reader_line(&PeerCred::default(), comm.as_deref());
         assert_eq!(line.lines().count(), 1, "{line:?}");
         assert!(line.contains("comm=a?FAKE root ok)"), "{line:?}");
+    }
+
+    /// The trail names the account that sent an order. The names are kept, and that of one
+    /// account is never given to another.
+    ///
+    /// TO SEE THIS RED: in `peer_user`, take the first name that is kept.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_uid_never_gets_the_name_of_another_one() {
+        const NO_ACCOUNT: u32 = 3_999_999_999;
+        for _ in 0..2 {
+            assert_eq!(peer_user(0).as_deref(), Some("root"));
+            assert_eq!(peer_user(NO_ACCOUNT), None);
+        }
     }
 
     /// The line of the report: a peer refused on the events socket whose
@@ -6273,6 +6291,141 @@ pub(super) mod tests {
             .expect("no handoff is in doubt any more");
     }
 
+    /// A worker that sends a batch of its listening sockets once its upgrade was given up
+    /// goes on with them. The copies are closed as soon as it answers, with no client to
+    /// ask for it: the port of a listener would stay open after its removal otherwise, and
+    /// a client that connects would wait for ever.
+    ///
+    /// TO SEE THIS RED: have `recover_listeners` return when the worker has nothing but
+    /// copies to send. No order follows the late answer.
+    #[test]
+    fn a_batch_that_comes_after_its_upgrade_was_given_up_is_closed() {
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 60;
+        let (client_token, mut client_peer) = register_observable_client(&mut hub);
+        let (mut worker_side, _scm_owner, scm_peer) = listener_handoff_test_worker(&mut hub);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+        let bound = listener.local_addr().unwrap();
+        let queued_peer = std::net::TcpStream::connect(bound).expect("queue connection");
+        let address = add_active_http_listener(&mut hub, bound.port());
+        let others = (10_000..).filter(|port| *port != bound.port());
+        for port in others.take(200) {
+            add_active_http_listener(&mut hub, port);
+        }
+        upgrade_worker_7_answer(&mut hub, client_token, &mut client_peer);
+        let prepare = next_listener_handoff_order(&mut hub, &mut worker_side);
+        hub.handle_worker_response(7, status_answer(&prepare.id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+        let batch = next_listener_handoff_order(&mut hub, &mut worker_side);
+        assert!(matches!(
+            &batch.content.request_type,
+            Some(RequestType::ListenerHandoff(handoff)) if handoff.batch == Some(0)
+        ));
+        hub.finish_ready_tasks(Instant::now() + Duration::from_secs(61));
+        let given_up = last_answer(&mut hub, client_token, &mut client_peer);
+        assert!(
+            given_up.as_ref().is_some_and(|answer| {
+                answer.status == ResponseStatus::Failure as i32
+                    && answer.message.ends_with("the old worker keeps serving")
+            }),
+            "the upgrade is given up; got {given_up:?}"
+        );
+
+        ScmSocket::new(scm_peer.as_raw_fd())
+            .expect("worker SCM socket")
+            .send_listeners(&Listeners {
+                http: vec![(address.into(), listener.as_raw_fd())],
+                ..Listeners::default()
+            })
+            .expect("the worker sends a batch after the end of the upgrade");
+        hub.handle_worker_response(7, status_answer(&batch.id, ResponseStatus::Ok));
+        let barrier = next_listener_handoff_order(&mut hub, &mut worker_side);
+        assert!(
+            matches!(barrier.content.request_type, Some(RequestType::Status(_))),
+            "a barrier comes before the copies are closed; got {barrier:?}"
+        );
+        hub.handle_worker_response(7, status_answer(&barrier.id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+
+        // The worker closes its own, as when the listener is removed.
+        drop(listener);
+        assert_rejected_listener_closed(queued_peer);
+        let orders = drain_worker_requests(&mut hub.server, &mut worker_side);
+        assert!(
+            orders.is_empty(),
+            "nobody asks for this upgrade any more; got {orders:?}"
+        );
+        assert_eq!(hub.live_task_count(), 0);
+        flush_client_responses(&mut hub, client_token, &mut client_peer);
+        assert!(
+            client_peer.read_message().is_err(),
+            "the client had its last answer"
+        );
+        hub.generate_upgrade_data(client_token)
+            .expect("no handoff is in doubt any more");
+    }
+
+    /// A client that asks for the upgrade of a worker while the main process looks for its
+    /// listening sockets on its own takes this over. A worker that is busy answers the
+    /// barrier once it has treated all that came before: the client waits for it, as it
+    /// does when the main process has yet to look.
+    ///
+    /// TO SEE THIS RED: have `UpgradeWorkerTask::give_recovery_to` return `false`. The
+    /// client is told that worker 7 is already being upgraded.
+    #[test]
+    fn an_upgrade_takes_over_the_recovery_of_the_listening_sockets() {
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 60;
+        let (client_token, mut client_peer) = register_observable_client(&mut hub);
+        let (mut worker_side, _scm_owner, scm_peer) = listener_handoff_test_worker(&mut hub);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("old listener");
+        let address = add_active_http_listener(&mut hub, listener.local_addr().unwrap().port());
+        upgrade_worker_7_answer(&mut hub, client_token, &mut client_peer);
+        let handoff = next_listener_handoff_order(&mut hub, &mut worker_side);
+        hub.finish_ready_tasks(Instant::now() + Duration::from_secs(61));
+        next_listener_handoff_order(&mut hub, &mut worker_side);
+        hub.finish_ready_tasks(Instant::now() + Duration::from_secs(61));
+        let given_up = last_answer(&mut hub, client_token, &mut client_peer);
+        assert!(
+            given_up.is_some_and(|answer| answer.status == ResponseStatus::Failure as i32),
+            "the first upgrade is given up"
+        );
+        ScmSocket::new(scm_peer.as_raw_fd())
+            .expect("worker SCM socket")
+            .send_listeners(&Listeners {
+                http: vec![(address.into(), listener.as_raw_fd())],
+                ..Listeners::default()
+            })
+            .expect("the worker hands its listener over after the end of the upgrade");
+        hub.handle_worker_response(7, status_answer(&handoff.id, ResponseStatus::Ok));
+        let barrier = next_listener_handoff_order(&mut hub, &mut worker_side);
+        for task in hub.server.task_table.queued_tasks.values_mut() {
+            // The main process has waited for it for a long time.
+            task.timeout = Some(Instant::now());
+        }
+
+        let answer = upgrade_worker_7_answer(&mut hub, client_token, &mut client_peer);
+        assert!(
+            answer.is_some_and(|answer| answer.status == ResponseStatus::Processing as i32),
+            "the client waits"
+        );
+        hub.finish_ready_tasks(Instant::now() + Duration::from_secs(59));
+        assert_eq!(hub.live_task_count(), 1, "the client has a whole minute");
+        let other = upgrade_worker_7_answer(&mut hub, client_token, &mut client_peer);
+        assert!(
+            is_already_upgrading_refusal(&other),
+            "somebody waits for it now; got {other:?}"
+        );
+        let orders = drain_worker_requests(&mut hub.server, &mut worker_side);
+        assert!(orders.is_empty(), "one barrier is enough; got {orders:?}");
+        hub.handle_worker_response(7, status_answer(&barrier.id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+        assert_eq!(
+            hub.server.next_worker_id, 9,
+            "a replacement gets the late listener"
+        );
+    }
+
     /// Send `upgrade --worker 7` for the client `token`, and return the last
     /// answer it got.
     fn upgrade_worker_7_answer(
@@ -6282,6 +6435,15 @@ pub(super) mod tests {
     ) -> Option<Response> {
         let (server, client) = hub.get_client_mut(&token).expect("the client");
         server.handle_client_request(client, RequestType::UpgradeWorker(7).into());
+        last_answer(hub, token, peer)
+    }
+
+    /// The last answer that the client `token` got since its `peer` was read.
+    fn last_answer(
+        hub: &mut CommandHub,
+        token: Token,
+        peer: &mut Channel<Request, Response>,
+    ) -> Option<Response> {
         flush_client_responses(hub, token, peer);
         let mut last = None;
         while let Ok(message) = peer.read_message() {
@@ -11247,6 +11409,78 @@ pub(super) mod tests {
             "{responses:?}"
         );
         assert_eq!(hub.server.run_state, ServerState::Stopping);
+    }
+
+    /// `sozu shutdown` prints the last of these messages: whether every worker stopped as
+    /// it was told to. A client that asks once it is over is told that it is.
+    ///
+    /// TO SEE THIS RED: in `StopTask::on_finish` (`crates/bin/src/command/requests.rs`),
+    /// swap two of the three messages.
+    #[test]
+    fn a_stop_says_which_one_it_is_and_how_it_ended() {
+        use sozu_command_lib::proto::command::HardStop;
+
+        const CLOSED: &str =
+            "Successfully closed 1 workers, 0 errors, stopping the main process...";
+        let soft = || RequestType::SoftStop(SoftStop {});
+        let hard = || RequestType::HardStop(HardStop {});
+        let cases = [
+            (
+                soft(),
+                Some(ResponseStatus::Ok),
+                "Performing soft stop...",
+                (ResponseStatus::Ok, CLOSED),
+            ),
+            (
+                hard(),
+                Some(ResponseStatus::Ok),
+                "Performing hard stop...",
+                (ResponseStatus::Ok, CLOSED),
+            ),
+            (
+                soft(),
+                Some(ResponseStatus::Failure),
+                "Performing soft stop...",
+                (
+                    ResponseStatus::Failure,
+                    "Worker stops: 0 acknowledged, 1 failed. The main is stopping.",
+                ),
+            ),
+            (
+                hard(),
+                None,
+                "Performing hard stop...",
+                (
+                    ResponseStatus::Failure,
+                    "Hard stop timed out (0 acknowledged, 0 failed). The main is stopping.",
+                ),
+            ),
+        ];
+        for (order, answer, progress, end) in cases {
+            let mut hub = create_test_hub();
+            hub.server.config.worker_timeout = 1;
+            let (mut worker, _scm) = register_ready_test_worker(&mut hub.server, 7, 4096, 65536);
+            let (token, mut peer) = register_observable_client(&mut hub);
+            let (server, client) = hub.get_client_mut(&token).expect("client");
+            server.handle_client_request(client, order.into());
+            if let Some(status) = answer {
+                let stop = next_listener_handoff_order(&mut hub, &mut worker);
+                hub.handle_worker_response(7, status_answer(&stop.id, status));
+            }
+            hub.finish_ready_tasks(Instant::now() + Duration::from_secs(1));
+            assert_eq!(hub.server.run_state, ServerState::Stopping);
+            let (server, client) = hub.get_client_mut(&token).expect("client");
+            server.handle_client_request(client, soft().into());
+
+            flush_client_responses(&mut hub, token, &mut peer);
+            let replies = crate::command::sessions::extract_messages(&mut peer);
+            let replies: Vec<_> = replies
+                .iter()
+                .map(|reply| (reply.status(), reply.message.as_str()))
+                .collect();
+            let late = (ResponseStatus::Ok, "The main process is already stopping");
+            assert_eq!(replies, [(ResponseStatus::Processing, progress), end, late]);
+        }
     }
 
     #[test]

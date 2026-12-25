@@ -499,6 +499,18 @@
 
 - A worker that is frozen while `sozu upgrade --worker` waits for its listening sockets, for longer than two `worker_timeout`, serves again once it wakes up. It gave these sockets away when it came to the order, after the main process had given the upgrade up: it then stayed `RUNNING` and accepted no connection any more, until someone asked for its upgrade again. The main process now has it listen again as soon as it answers, and the failure of the upgrade says what to expect.
 
+<!-- changelog-slot:late-listener-copies -->
+
+### Fixed
+
+- After `sozu upgrade --worker` failed because a worker with more than 200 listening sockets (or 4,096 bytes of listener names) did not hand them over in time, the main process closes the copies that this worker sends later. They stayed unread until someone asked for its upgrade again. If a listener was removed or deactivated in between, its port stayed open: new clients connected and waited, and nobody accepted them. `sozu upgrade` was also refused until then.
+
+<!-- changelog-slot:cli-words -->
+
+### Fixed
+
+- A `sozu` command that refuses one of its arguments, or does not find the cluster it is about, says so. Every such error was told as a choice between two arguments, such as `Please provide either one, cluster not found OR api`.
+
 <!-- changelog-slot:last-worker-responses -->
 
 ### Fixed

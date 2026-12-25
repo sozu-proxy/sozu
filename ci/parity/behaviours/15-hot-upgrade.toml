@@ -41,6 +41,11 @@ tests = []
 gap = "The initial state left it without a listening socket until someone asked for another upgrade of it, and did not say so. `a_worker_that_answers_after_its_upgrade_was_given_up_listens_again` and `a_worker_that_wakes_up_after_its_upgrade_was_given_up_serves_again` came with the fix, and the simulation `main_process_simulation` asks for it since."
 
 [[behaviour]]
+name = "The copies of listening sockets that come after an upgrade was given up are closed"
+tests = []
+gap = "The initial state left them unread until someone asked for another upgrade of the worker: the port of a listener that was removed stayed open, and nobody accepted its connections. `a_batch_that_comes_after_its_upgrade_was_given_up_is_closed` came with the fix, and the simulation `main_process_simulation` asks for it since."
+
+[[behaviour]]
 name = "The main process is replaced with its clients, tasks, routes and pending bytes"
 tests = [
   "sozu::command::server::tests::hub_snapshot_*",

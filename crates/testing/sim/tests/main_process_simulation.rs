@@ -23,8 +23,11 @@
 //!    the configuration says, but for the replacements under way. A new worker gets the
 //!    listening sockets of the one that it replaces, and no other descriptor.
 //! 7. A worker is replaced on order: the new one listens, then the old one leaves. This
-//!    fails for a reason only, and the old one then listens again. One that says nothing
-//!    does as soon as it answers.
+//!    fails for a reason only. The old one then listens again before a client is told so.
+//!    One that says nothing does as soon as it answers. The main process keeps none of
+//!    the listening sockets for itself, and leaves none unread. When they take several
+//!    messages, one worker at a time accepts connections on them, and no order changes a
+//!    listener before the new one does.
 //! 8. A new main process knows all that the old one had to see through. If it does
 //!    not take over, the old one goes on.
 //! 9. The main process stops once its workers have ended, and stays, and says so, when
@@ -37,6 +40,9 @@
 //!     one copy each time that a record was not read, was refused or was undone.
 //! 11. The audit trail says what each client asked for, then how it ended, once and in
 //!     the name of this client, even if it has left.
+//! 12. A client that listens to the events is told once, and in order, of each line of
+//!     the trail that has one, of each worker that dies or starts without an order, and
+//!     of what each worker says of its backends. A new main process goes on.
 //!
 //! # How it is driven
 //!
@@ -56,8 +62,7 @@
 //!
 //! A message arrives whole or not at all: `command_channel_walk.rs` cuts them. What only
 //! the kernel can say (`fork`, `exec`, the signals) is up to `crates/bin/tests/`. Left
-//! out: more listening sockets than one message holds, the health checks with
-//! protected values, and the readers of the events.
+//! out: the health checks with protected values, and the readers of `events_socket`.
 
 use std::{
     convert::Infallible,
@@ -70,6 +75,8 @@ use sozu_sim::Campaign;
 
 #[path = "main_process_simulation/actors.rs"]
 mod actors;
+#[path = "main_process_simulation/events.rs"]
+mod events;
 #[path = "main_process_simulation/files.rs"]
 mod files;
 #[path = "main_process_simulation/history.rs"]
@@ -120,10 +127,17 @@ const LEASED_BY_SOME: &str = "some workers take a lease that another one refuses
 const NONE_STARTS: &str = "the main process waits longest before it launches a worker again";
 const TWO_AT_ONCE: &str = "the main process reads the orders of two clients in one turn";
 const LEFT_UNREAD: &str = "a client leaves before the main process reads its order";
+const GIVEN_IN_PARTS: &str = "a worker with too many sockets for one message is replaced";
+const TAKEN_BACK: &str = "a worker takes back sockets that it gave in several messages";
+const LISTENERS_HELD: &str = "no listener changes while a worker gives its sockets";
+const HEARD_OF_WORKER: &str = "a client is told of a worker that dies or starts";
+const HEARD_FROM_BOTH: &str = "a client listens to a main process, then to the next one";
 
 /// More turns than the main process ever needs before it sleeps.
 const PATIENCE: usize = 200;
+/// The clients that ask, and those that listen.
 const CLIENTS: usize = 4;
+const LISTENERS: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
@@ -139,6 +153,8 @@ pub enum Action {
     ClientRetriesUpgrade,
     /// A client has the main process replaced.
     ClientUpgradesMain,
+    /// A client listens to the events from now on.
+    ClientListens,
     /// A client stops the service.
     ClientStops,
     /// A client leaves, without the answer it waits for if there is one.
@@ -169,6 +185,7 @@ impl Model for World {
             Action::ClientUpgradesWorker,
             Action::ClientRetriesUpgrade,
             Action::ClientUpgradesMain,
+            Action::ClientListens,
             Action::ClientStops,
             Action::ClientLeaves,
             Action::SystemStops,
@@ -198,6 +215,7 @@ impl Model for World {
                 | Action::ClientUpgradesMain,
                 _,
             ) => 8,
+            (Action::ClientListens, _) => 3,
             (Action::ClientLeaves | Action::WorkerDies | Action::LaunchesFail, _) => 2,
             (Action::ClientStops | Action::SystemStops, _) => 1,
         }
@@ -214,6 +232,7 @@ impl Model for World {
                 Action::ClientUpgradesWorker => self.client_upgrades_worker(),
                 Action::ClientRetriesUpgrade => self.client_retries_upgrade(),
                 Action::ClientUpgradesMain => self.client_upgrades_main(),
+                Action::ClientListens => self.client_listens(),
                 Action::ClientStops => self.client_stops(is_settling),
                 Action::ClientLeaves => self.client_leaves(),
                 Action::SystemStops => self.system_stops(),
@@ -284,6 +303,11 @@ impl Model for World {
             LEFT_UNANSWERED,
             LEASED_BY_SOME,
             NONE_STARTS,
+            GIVEN_IN_PARTS,
+            TAKEN_BACK,
+            LISTENERS_HELD,
+            HEARD_OF_WORKER,
+            HEARD_FROM_BOTH,
         ]
     }
 }

@@ -3,7 +3,7 @@
 use std::{
     fmt::Write as _,
     fs,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
 };
 
 use moonpool_walk::Rng;
@@ -18,7 +18,7 @@ use sozu_command_lib::{
     },
 };
 
-use crate::{machine::Machine, trail::TRAIL};
+use crate::{machine::Machine, objects::object, trail::TRAIL};
 
 /// The configuration that the main process starts with, and that a plain reload reads
 /// again.
@@ -42,8 +42,22 @@ const LISTENERS: [(ListenerType, u8); 4] = [
     (ListenerType::Udp, 4),
 ];
 
+/// The network interface of the listeners of a crowd ([`Machine::crowd`]). No name is
+/// longer, nor is any address: each of them takes 65 bytes of a message that holds 4,096.
+const INTERFACE: &str = "sozu-simulation";
+
 fn address(number: u8) -> SocketAddr {
     SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, number), 0).into()
+}
+
+fn address_in_crowd(number: u64) -> SocketAddr {
+    let address = Ipv6Addr::from_bits(u128::MAX - u128::from(number));
+    SocketAddr::new(address.into(), u16::MAX)
+}
+
+/// Whether `request` changes a listener of a crowd.
+pub fn is_about_crowd(request: &RequestType) -> bool {
+    object(request).is_some_and(|object| object.ends_with(&format!("%{INTERFACE}")))
 }
 
 /// Write the configuration file `name`. Now and then, one that nobody can read, if
@@ -60,7 +74,7 @@ pub fn write_configuration(machine: &Machine, name: &str, rng: &mut Rng, may_be_
          activate_listeners = {}\n",
         machine.path("sozu.sock"),
         machine.path(TRAIL),
-        1 + rng.below(3),
+        1 + rng.below(if machine.crowd > 0 { 2 } else { 3 }),
         rng.pick(&[1, 10]).expect("not empty"),
         rng.chance(3, 4),
     );
@@ -81,6 +95,15 @@ pub fn write_configuration(machine: &Machine, name: &str, rng: &mut Rng, may_be_
         writeln!(
             text,
             "[[listeners]]\nprotocol = {protocol:?}\naddress = \"{address}\""
+        )
+        .expect("a string takes all");
+    }
+    let is_crowded = rng.chance(3, 4);
+    for number in (0..machine.crowd).filter(|_| is_crowded) {
+        let address = address_in_crowd(number);
+        writeln!(
+            text,
+            "[[listeners]]\nprotocol = \"udp\"\naddress = \"{address}\"\ninterface = {INTERFACE:?}"
         )
         .expect("a string takes all");
     }
@@ -124,7 +147,7 @@ pub fn orders_of(config: &Config) -> Vec<Request> {
 pub fn write_state(machine: &Machine, name: &str, rng: &mut Rng) {
     let mut bytes = Vec::new();
     for index in 0..=rng.below(12) {
-        let record = WorkerRequest::new(format!("SAVE-{index}"), draw_change(rng).into());
+        let record = WorkerRequest::new(format!("SAVE-{index}"), draw_change(machine, rng).into());
         serde_json::to_writer(&mut bytes, &record).expect("a record");
         bytes.extend(b"\n\0");
     }
@@ -150,10 +173,16 @@ pub fn read_records(path: &str) -> Option<(Vec<Request>, bool)> {
     Some((requests, rest.is_empty()))
 }
 
-pub fn draw_change(rng: &mut Rng) -> RequestType {
+pub fn draw_change(machine: &Machine, rng: &mut Rng) -> RequestType {
     let cluster = (*rng.pick(&CLUSTERS).expect("not empty")).to_owned();
     let (proxy, number) = *rng.pick(&LISTENERS).expect("not empty");
-    let listener = SocketAddress::from(address(number));
+    let (proxy, listener, interface) = if machine.crowd > 0 && rng.chance(1, 2) {
+        let address = address_in_crowd(rng.below(machine.crowd));
+        (ListenerType::Udp, address, Some(INTERFACE.to_owned()))
+    } else {
+        (proxy, address(number), None)
+    };
+    let listener = SocketAddress::from(listener);
     let http_front = RequestHttpFrontend {
         cluster_id: Some(cluster.to_owned()),
         address: address(1).into(),
@@ -175,7 +204,9 @@ pub fn draw_change(rng: &mut Rng) -> RequestType {
     };
     let backend_id = (*rng.pick(&BACKENDS).expect("not empty")).to_owned();
     let backend_address = SocketAddress::new_v4(10, 0, 0, 1, 80);
-    match rng.weighted(&[4, 2, 4, 2, 6, 6, 3, 3, 3, 3, 6, 3, 6, 3, 3]) {
+    // A patch does not say on which interface its listener is.
+    let patches = if interface.is_some() { 0 } else { 3 };
+    match rng.weighted(&[4, 2, 4, 2, 6, 6, 3, 3, 3, 3, 6, 3, 6, 3, patches]) {
         Some(0) => RequestType::AddCluster(Cluster {
             cluster_id: cluster,
             sticky_session: rng.chance(1, 2),
@@ -207,6 +238,7 @@ pub fn draw_change(rng: &mut Rng) -> RequestType {
             }),
             ListenerType::Udp => RequestType::AddUdpListener(UdpListenerConfig {
                 address: listener,
+                interface,
                 ..Default::default()
             }),
             _ => RequestType::AddHttpListener(HttpListenerConfig {
@@ -218,16 +250,18 @@ pub fn draw_change(rng: &mut Rng) -> RequestType {
         Some(11) => RequestType::RemoveListener(RemoveListener {
             address: listener,
             proxy: proxy.into(),
-            ..Default::default()
+            interface,
         }),
         Some(12) => RequestType::ActivateListener(ActivateListener {
             address: listener,
             proxy: proxy.into(),
+            interface,
             ..Default::default()
         }),
         Some(13) => RequestType::DeactivateListener(DeactivateListener {
             address: listener,
             proxy: proxy.into(),
+            interface,
             ..Default::default()
         }),
         _ => {

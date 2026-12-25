@@ -475,9 +475,13 @@ pub fn upgrade_worker(server: &mut Server, client: &mut ClientSession, old_worke
     // A worker can still report Running throughout its upgrade. A retry
     // reconciles only an earlier attempt whose task has already finished.
     if (source_ready || replacement.is_some()) && server.worker_upgrade_in_flight(old_worker_id) {
-        client.finish_failure(format!(
-            "Worker {old_worker_id} is already being upgraded, wait for that upgrade to finish"
-        ));
+        if server.give_recovery_to(client.token, old_worker_id) {
+            client.return_processing(waits_for_handoff(old_worker_id));
+        } else {
+            client.finish_failure(format!(
+                "Worker {old_worker_id} is already being upgraded, wait for that upgrade to finish"
+            ));
+        }
         return;
     }
 
@@ -559,10 +563,20 @@ pub fn upgrade_worker(server: &mut Server, client: &mut ClientSession, old_worke
     }
 }
 
-/// Have `worker_id` listen again if its last upgrade was given up before it said
-/// whether it had handed its listening sockets over
-/// ([`WorkerSession::may_be_deaf`]). It answers now, and may still have to come to that
-/// order: a barrier goes first, as in an upgrade.
+/// What a client is told while the barrier of [`UpgradeWorkerTask::reconcile_listener_handoff`]
+/// is out.
+fn waits_for_handoff(worker_id: WorkerId) -> String {
+    format!("Waiting for worker {worker_id} to finish its previous listener handoff")
+}
+
+/// Look for the listening sockets that `worker_id` may have sent since its last upgrade
+/// was given up. It answers now, and may still have to come to that order: a barrier goes
+/// first, as in an upgrade.
+///
+/// One that may have handed its only ones over ([`WorkerSession::may_be_deaf`]) is asked
+/// to listen again. The others sent copies, which are closed: left unread, one of them
+/// keeps the port of a listener open after its removal, and nobody accepts the
+/// connections.
 ///
 /// The client had its answer, so the log gets this one. A worker that does not answer
 /// the barrier in time is asked again when it answers next.
@@ -570,15 +584,20 @@ pub(super) fn recover_listeners(server: &mut Server, worker_id: WorkerId) {
     let Some(worker) = server.get_active_worker_by_id(worker_id) else {
         return;
     };
-    let is_deaf = worker.may_be_deaf();
+    let outcome = match worker.listener_handoff_recovery {
+        Some(ListenerHandoffRecovery::ReceiveLegacy(_)) => {
+            "may have handed its listening sockets over: it is asked to listen again"
+        }
+        Some(ListenerHandoffRecovery::Discard) => {
+            "may have sent copies of its listening sockets: they are closed"
+        }
+        Some(ListenerHandoffRecovery::Resume(_)) | None => return,
+    };
     let old_worker = (worker.token, worker_id);
-    if is_deaf
-        && server.run_state == ServerState::Running
-        && !server.worker_upgrade_in_flight(worker_id)
-    {
+    if server.run_state == ServerState::Running && !server.worker_upgrade_in_flight(worker_id) {
         warn!(
-            "Worker {} answers after its upgrade was given up, and may have handed its listening sockets over: it is asked to listen again",
-            worker_id
+            "Worker {} answers after its upgrade was given up, and {}",
+            worker_id, outcome
         );
         UpgradeWorkerTask::reconcile_listener_handoff(None, server, &mut None, old_worker);
     }
@@ -644,9 +663,7 @@ impl UpgradeWorkerTask {
         client: &mut OptionalClient,
         (old_worker_token, old_worker_id): (Token, WorkerId),
     ) {
-        client.return_processing(format!(
-            "Waiting for worker {old_worker_id} to finish its previous listener handoff"
-        ));
+        client.return_processing(waits_for_handoff(old_worker_id));
         server.scatter(
             RequestType::Status(Status {}).into(),
             Box::new(UpgradeWorkerTask {
@@ -1485,6 +1502,19 @@ impl GatheringTask for UpgradeWorkerTask {
         }
     }
 
+    fn give_recovery_to(&mut self, client: Token, worker: WorkerId) -> bool {
+        let is_free = self.client_token.is_none()
+            && matches!(
+                self.progress,
+                UpgradeWorkerProgress::ReconcilingListenerHandoff { old_worker_id, .. }
+                    if old_worker_id == worker
+            );
+        if is_free {
+            self.client_token = Some(client);
+        }
+        is_free
+    }
+
     /// Keep the replacement until readiness, activation or exit is known.
     /// Activation also needs the source's termination state to order its drain.
     fn retained_worker_ids(&self) -> Vec<WorkerId> {
@@ -1644,7 +1674,15 @@ impl GatheringTask for UpgradeWorkerTask {
                             ));
                             return;
                         }
-                        Self::start_listener_handoff(self.client_token, server, client, old_worker);
+                        // With no client, nobody asks for this upgrade any more.
+                        if self.client_token.is_some() {
+                            Self::start_listener_handoff(
+                                self.client_token,
+                                server,
+                                client,
+                                old_worker,
+                            );
+                        }
                     }
                     None => {
                         client.finish_failure(format!(

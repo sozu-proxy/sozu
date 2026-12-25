@@ -8,17 +8,17 @@ use sozu_command_lib::{
     channel::Channel,
     proto::command::{
         ClusterHashes, HardStop, MetricDetail, QueryClustersHashes, Request, RunState,
-        SetMetricDetail, SoftStop, Status, UpgradeMain, WorkerMetricDetailStatus, WorkerRequest,
-        request::RequestType, response_content::ContentType,
+        SetMetricDetail, SoftStop, Status, SubscribeEvents, UpgradeMain, WorkerMetricDetailStatus,
+        WorkerRequest, request::RequestType, response_content::ContentType,
     },
 };
 
 use crate::{
-    CLIENTS, LEFT_UNREAD, PATIENCE,
-    files::{self, CONFIGURATION, OTHER_STATE, RELOAD, SAVED_STATE, draw_change},
+    CLIENTS, LEFT_UNREAD, LISTENERS, PATIENCE,
+    files::{self, CONFIGURATION, OTHER_STATE, RELOAD, SAVED_STATE, draw_change, is_about_crowd},
     history::{Answer, Reception},
     machine::{Event, Fault, shuffle},
-    objects::{hashes, label, touched},
+    objects::{hashes, is_about_listener, label, touched},
     worker::{Draining, Outcome, Worker, write},
     world::{Client, Task, Waiting, World, parts_of},
 };
@@ -106,7 +106,28 @@ impl World {
                 }
                 self.worker_works(number, !at_once);
             }
+            if !at_once {
+                self.worker_tells(number);
+            }
         }
+    }
+
+    /// Now and then, a backend of the worker `number` goes away.
+    fn worker_tells(&mut self, number: u32) {
+        let mut workers = self.machine.workers.borrow_mut();
+        let worker = workers.get_mut(&number).expect("a worker");
+        let is_serving = worker.is_running() && worker.is_ready && !worker.is_frozen;
+        if is_serving && self.machine.rng.borrow_mut().chance(1, 8) {
+            worker.tell();
+            self.is_stirred = true;
+        }
+    }
+
+    /// Whether a worker has something to do.
+    fn has_work(&self) -> bool {
+        let numbers: Vec<u32> = self.machine.workers.borrow().keys().copied().collect();
+        let mut numbers = numbers.into_iter();
+        numbers.any(|number| self.is_at_work(number, true))
     }
 
     fn is_at_work(&self, number: u32, at_once: bool) -> bool {
@@ -120,6 +141,7 @@ impl World {
         let is_leaving = |draining: &Draining| may_leave && !draining.is_endless;
         worker.is_running()
             && !worker.is_frozen
+            && !worker.awaits_sockets()
             && (has_order
                 || worker.unfinished.is_some()
                 || worker.draining.as_ref().is_some_and(is_leaving))
@@ -189,11 +211,17 @@ impl World {
             }
             (_, RequestType::ReturnListenSockets(_)) => {
                 let is_repeated = fault == Some(Fault::Repeats);
+                if is_repeated || worker.is_in_crowd() {
+                    machine.go_wrong();
+                }
+                worker.return_sockets(is_repeated).map(|()| None)
+            }
+            (_, RequestType::ListenerHandoff(step)) => {
+                let is_repeated = fault == Some(Fault::Repeats);
                 if is_repeated {
                     machine.go_wrong();
                 }
-                worker.return_sockets(is_repeated);
-                Ok(None)
+                worker.hand_over(step, is_repeated).map(|()| None)
             }
             _ => worker.apply(&order.content).map(|()| None),
         };
@@ -221,6 +249,11 @@ impl World {
         } else if task == Task::Undo && outcome.is_err() {
             // It keeps what the main process undoes.
             self.excused.entry(number).or_default().extend(touched);
+        }
+        if task == Task::Upkeep {
+            let is_refused = matches!(request, RequestType::Status(_)) && outcome.is_err();
+            worker.is_silent =
+                is_refused || matches!(fault, Some(Fault::KeepsQuiet | Fault::Forgets));
         }
         match fault {
             Some(Fault::KeepsQuiet | Fault::Forgets) => {
@@ -276,7 +309,16 @@ impl World {
         // The main process waits for these ones without a deadline.
         let is_awaited = matches!(request, RequestType::SoftStop(_))
             || (task == Task::Upkeep && matches!(request, RequestType::ActivateListener(_)));
-        let is_struck = may_fail && rng.chance(1, if is_awaited { 2 } else { 4 });
+        let odds = match request {
+            // No worker would have a whole crowd if each of its listeners had the odds of
+            // the others.
+            _ if is_about_crowd(request) => 4 * self.machine.crowd,
+            _ if is_awaited => 2,
+            // A worker that gives a crowd of sockets gets many of these.
+            RequestType::ListenerHandoff(_) => 12,
+            _ => 4,
+        };
+        let is_struck = may_fail && rng.chance(1, odds);
         let faults = self.machine.faults.borrow();
         let fault = is_struck.then(|| rng.pick(&faults).copied()).flatten();
         fault.filter(|fault| *fault != Fault::Dies || may_leave)
@@ -300,10 +342,9 @@ impl World {
         let says_so = !matches!(fault, Some(Fault::KeepsQuiet | Fault::Dies));
         let is_stuck = fault == Some(Fault::Forgets);
         if !is_hard_stop(&order) && fault != Some(Fault::Dies) {
-            worker.sockets.clear();
             // It answers the last of these orders only.
             let is_endless = is_stuck || worker.draining.as_ref().is_some_and(|d| d.is_endless);
-            worker.draining = Some(Draining {
+            worker.drain(Draining {
                 order: order.id,
                 says_so,
                 is_endless,
@@ -335,7 +376,7 @@ impl World {
 
     pub fn client_changes(&mut self) {
         let mut rng = self.machine.rng.borrow_mut().fork();
-        let change = draw_change(&mut rng);
+        let change = draw_change(&self.machine, &mut rng);
         self.client_sends(change, &mut rng);
     }
 
@@ -356,14 +397,7 @@ impl World {
     /// A client has the main process save its configuration, or change it as a file
     /// says.
     pub fn client_uses_file(&mut self) {
-        let mut clients = self.clients.values();
-        let is_busy = clients.any(|client| {
-            let Some(Waiting::Unread(request)) = &client.waiting else {
-                return false;
-            };
-            request.request_type.as_ref().is_some_and(is_about_file)
-        });
-        if is_busy {
+        if self.has_unread(is_about_file) {
             // It must find the file as it was when it was asked.
             return;
         }
@@ -421,16 +455,17 @@ impl World {
     }
 
     pub fn client_upgrades_main(&mut self) {
-        let mut clients = self.clients.values();
-        let is_asked = clients.any(|client| {
-            let Some(Waiting::Unread(request)) = &client.waiting else {
-                return false;
-            };
-            matches!(request.request_type, Some(RequestType::UpgradeMain(_)))
-        });
-        if !is_asked {
+        if !self.has_unread(|request| matches!(request, RequestType::UpgradeMain(_))) {
             let mut rng = self.machine.rng.borrow_mut().fork();
             self.client_sends(RequestType::UpgradeMain(UpgradeMain {}), &mut rng);
+        }
+    }
+
+    pub fn client_listens(&mut self) {
+        let clients = self.clients.values();
+        if clients.filter(|client| client.listens()).count() < LISTENERS {
+            let mut rng = self.machine.rng.borrow_mut().fork();
+            self.client_sends(RequestType::SubscribeEvents(SubscribeEvents {}), &mut rng);
         }
     }
 
@@ -474,9 +509,30 @@ impl World {
         }
     }
 
+    /// Whether a request on its way to the main process `is_such`.
+    fn has_unread(&self, is_such: impl Fn(&RequestType) -> bool) -> bool {
+        self.clients.values().any(|client| {
+            let Some(Waiting::Unread(request)) = &client.waiting else {
+                return false;
+            };
+            request.request_type.as_ref().is_some_and(&is_such)
+        })
+    }
+
+    /// Whether the main process must not read `request` in the same turn as another one: a
+    /// worker that gives its sockets in several messages has it turn away what changes a
+    /// listener, and the model learns only at the end of a turn that it does.
+    fn has_to_wait(&self, request: &RequestType) -> bool {
+        let is_upgrade = |request: &RequestType| matches!(request, RequestType::UpgradeWorker(_));
+        let is_held = |request: &RequestType| is_about_listener(request) || is_about_file(request);
+        self.machine.crowd > 0
+            && ((is_upgrade(request) && self.has_unread(is_held))
+                || (is_held(request) && self.has_unread(is_upgrade)))
+    }
+
     /// A client that waits for nothing sends `request`, or a new one does.
     fn client_sends(&mut self, request: RequestType, rng: &mut Rng) {
-        if !self.has_seen_departures() {
+        if !self.has_seen_departures() || self.has_to_wait(&request) {
             return;
         }
         let clients = self.clients.iter();
@@ -484,9 +540,11 @@ impl World {
             .filter(|(_, client)| client.waiting.is_none())
             .map(|(id, _)| *id)
             .collect();
+        let asking = self.clients.values().filter(|client| !client.listens());
+        let is_full = asking.count() == CLIENTS;
         let id = match rng.pick(&idle) {
-            Some(id) if self.clients.len() == CLIENTS || rng.chance(3, 4) => *id,
-            _ if self.newcomer.is_some() || self.clients.len() == CLIENTS => return,
+            Some(id) if is_full || rng.chance(3, 4) => *id,
+            _ if self.newcomer.is_some() || is_full => return,
             _ => {
                 let id = self.arrivals;
                 self.arrivals += 1;
@@ -565,6 +623,11 @@ impl World {
     /// Time passes. The main process wakes up on its way as often as it asked to.
     pub fn time_passes(&mut self, is_settling: bool) {
         self.run_main(true);
+        while is_settling && self.has_work() {
+            // An upgrade takes many orders, one behind the other.
+            self.workers_work(true);
+            self.run_main(true);
+        }
         let start = self.machine.clock.get();
         let sleep = self.machine.asleep.get().expect("the main process sleeps");
         let target = {

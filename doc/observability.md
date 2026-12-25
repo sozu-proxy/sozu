@@ -865,7 +865,9 @@ surfaces:
      `uid_not_permitted` (`command_allowed_uids` does not list the client).
      Present when `result=err`.
    - `reason` — truncated human-readable failure detail (max 256 chars,
-     sanitized). Pairs with `error_code`.
+     sanitized; the JSON record keeps it whole). Pairs with `error_code`. With
+     `result=ok`, it says why a removal changed nothing: the object had left
+     with its cluster.
    - `elapsed_ms` — wall-clock time between request acceptance and audit
      emission. Set on completion-time lines.
    - `fanout` — worker fan-out outcome: `ok`, `partial`, `timeout`, or
@@ -877,6 +879,9 @@ surfaces:
      proto `Request` wire-encoding. Set for verbs that flow through
      `worker_request`, and for `CloseSessions`. Useful for dedupe / replay
      detection.
+   - `lease_id`, `metric_detail_reason` — the `client_id` and the `reason` of a
+     `SetMetricDetail`: which lease it sets or clears, and the note that came
+     with it (max 256 chars, sanitized).
 
    ### Dedicated sink: `audit_logs_target`
 
