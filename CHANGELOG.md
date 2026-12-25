@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:log-filters -->
+
+### Fixed
+
+- The filters of `log_level`, `RUST_LOG` and `sozu logging` obey the longest module name that matches a line, in whatever order they are written, as `doc/debugging_strategies.md` says. `sozu_lib=debug,error` kept only the errors, and `error,sozu_lib=debug` worked. A space around a filter no longer makes it useless.
+- Sōzu warns, at startup and in `sozu config check`, of a `log_level` that it cannot read. One that is not a level, such as `warning`, logs every line, and `sozu config check` said that the file was valid.
+
 <!-- changelog-slot:keys-without-effect -->
 
 ### Fixed

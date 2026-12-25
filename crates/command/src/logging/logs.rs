@@ -510,7 +510,7 @@ impl InnerLogger {
     }
 
     pub fn enabled(&self, meta: Metadata) -> bool {
-        // Search for the longest match, the vector is assumed to be pre-sorted.
+        // The longest module name that matches decides: `read_logging_spec` puts it last.
         for directive in self.directives.iter().rev() {
             match &directive.name {
                 Some(name) if !meta.target.starts_with(name) => {}
@@ -521,7 +521,7 @@ impl InnerLogger {
     }
 
     fn compat_enabled(&self, meta: &log::Metadata) -> bool {
-        // Search for the longest match, the vector is assumed to be pre-sorted.
+        // The longest module name that matches decides: `read_logging_spec` puts it last.
         for directive in self.directives.iter().rev() {
             match &directive.name {
                 Some(name) if !meta.target().starts_with(name) => {}
@@ -775,7 +775,22 @@ pub enum LogSpecParseError {
     InvalidLogLevel(String),
 }
 
+/// Read the filters of the logs, as `log_level`, `RUST_LOG` and `sozu logging` hold them:
+/// `error,sozu_lib::protocol::mux=debug`. What cannot be read is printed.
 pub fn parse_logging_spec(spec: &str) -> (Vec<LogDirective>, Vec<LogSpecParseError>) {
+    let (directives, errors) = read_logging_spec(spec);
+    for error in &errors {
+        print_line(format_args!("{error:?}"));
+    }
+    (directives, errors)
+}
+
+/// [`parse_logging_spec`], for a caller that tells the errors by itself.
+///
+/// The logger obeys the last directive that matches a line. So they come from the shortest
+/// module name to the longest, whatever the order they are written in, and the last one
+/// written wins between two of the same name.
+pub(crate) fn read_logging_spec(spec: &str) -> (Vec<LogDirective>, Vec<LogSpecParseError>) {
     let mut dirs = Vec::new();
     let mut errors = Vec::new();
 
@@ -786,37 +801,36 @@ pub fn parse_logging_spec(spec: &str) -> (Vec<LogDirective>, Vec<LogSpecParseErr
         errors.push(LogSpecParseError::TooManySlashes(spec.to_string()));
     }
     if let Some(m) = mods {
-        for s in m.split(',') {
+        for s in m.split(',').map(str::trim) {
             if s.is_empty() {
                 continue;
             }
-            let mut parts = s.split('=');
-            let (log_level, name) =
-                match (parts.next(), parts.next().map(|s| s.trim()), parts.next()) {
-                    (Some(part0), None, None) => {
-                        // if the single argument is a log-level string or number,
-                        // treat that as a global fallback
-                        match part0.parse() {
-                            Ok(num) => (num, None),
-                            Err(_) => {
-                                errors.push(LogSpecParseError::InvalidLogLevel(s.to_string()));
-                                (LogLevelFilter::max(), None)
-                            }
-                        }
-                    }
-                    (Some(part0), Some(""), None) => (LogLevelFilter::max(), Some(part0)),
-                    (Some(part0), Some(part1), None) => match part1.parse() {
-                        Ok(num) => (num, Some(part0)),
+            let mut parts = s.split('=').map(str::trim);
+            let (log_level, name) = match (parts.next(), parts.next(), parts.next()) {
+                (Some(part0), None, None) => {
+                    // if the single argument is a log-level string or number,
+                    // treat that as a global fallback
+                    match part0.parse() {
+                        Ok(num) => (num, None),
                         Err(_) => {
                             errors.push(LogSpecParseError::InvalidLogLevel(s.to_string()));
-                            continue;
+                            (LogLevelFilter::max(), None)
                         }
-                    },
-                    _ => {
-                        errors.push(LogSpecParseError::TooManyEquals(s.to_string()));
+                    }
+                }
+                (Some(part0), Some(""), None) => (LogLevelFilter::max(), Some(part0)),
+                (Some(part0), Some(part1), None) => match part1.parse() {
+                    Ok(num) => (num, Some(part0)),
+                    Err(_) => {
+                        errors.push(LogSpecParseError::InvalidLogLevel(s.to_string()));
                         continue;
                     }
-                };
+                },
+                _ => {
+                    errors.push(LogSpecParseError::TooManyEquals(s.to_string()));
+                    continue;
+                }
+            };
             dirs.push(LogDirective {
                 name: name.map(|s| s.to_string()),
                 level: log_level,
@@ -824,9 +838,7 @@ pub fn parse_logging_spec(spec: &str) -> (Vec<LogDirective>, Vec<LogSpecParseErr
         }
     }
 
-    for error in &errors {
-        print_line(format_args!("{error:?}"));
-    }
+    dirs.sort_by_key(|directive| directive.name.as_ref().map_or(0, String::len));
     (dirs, errors)
 }
 
@@ -1428,8 +1440,8 @@ mod tests {
     //! (81.7 `send(2)` per access-log line before, 1 after; see the
     //! `perf(logging)` CHANGELOG entry).
     use super::{
-        AccessLogFormat, InnerLogger, LogLevel, LoggerBackend, LoggerBuffer,
-        encode_protobuf_access_log, now, target_to_backend, write_stream_record,
+        AccessLogFormat, InnerLogger, LogLevel, Logger, LoggerBackend, LoggerBuffer, Metadata,
+        encode_protobuf_access_log, now, read_logging_spec, target_to_backend, write_stream_record,
     };
     use crate::{
         logging::{EndpointRecord, LogContext, RequestRecord},
@@ -1443,6 +1455,60 @@ mod tests {
         net::{Shutdown, TcpListener},
         time::Duration,
     };
+
+    /// As with `env_logger`, whose rule the documentation promises: the longest module
+    /// name that a line matches decides, whatever the order of the filters. The spaces
+    /// around a filter do not matter.
+    ///
+    /// TO SEE THIS RED: in `read_logging_spec`, drop the sort. Measured: `sozu_lib=warn`
+    /// written before `error` says nothing of a warning of `sozu_lib`.
+    #[test]
+    fn the_longest_module_name_decides_whatever_the_order() {
+        let filters = ["error, ", " sozu_lib=warn", "sozu_lib::protocol = debug"];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let spec = order.map(|i| filters[i]).join(",");
+            let (directives, errors) = read_logging_spec(&spec);
+            assert!(errors.is_empty(), "{spec}: {errors:?}");
+            let mut logger = Logger::new();
+            logger.set_directives(directives);
+
+            for (target, most) in [
+                ("sozu_lib::protocol::mux", log::Level::Debug),
+                ("sozu_lib::server", log::Level::Warn),
+                ("sozu::command", log::Level::Error),
+            ] {
+                for level in log::Level::iter() {
+                    let line = log::Metadata::builder().target(target).level(level).build();
+                    let is_logged = level <= most;
+                    assert_eq!(logger.compat_enabled(&line), is_logged, "{spec}: {line:?}");
+                    let level = LogLevel::from(level);
+                    let line = Metadata { level, target };
+                    assert_eq!(
+                        logger.enabled(line),
+                        is_logged,
+                        "{spec}: {target} {level:?}"
+                    );
+                }
+            }
+        }
+        let (directives, _) = read_logging_spec("sozu_lib=error,sozu_lib=info");
+        let mut logger = Logger::new();
+        logger.set_directives(directives);
+        assert!(
+            logger.enabled(Metadata {
+                level: LogLevel::Info,
+                target: "sozu_lib"
+            }),
+            "the last one written wins between two of the same name"
+        );
+    }
 
     /// Counts the calls a record arrives in, and records every chunk.
     #[derive(Default)]

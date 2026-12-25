@@ -15,7 +15,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 
 | Family | Behaviours | Unit | E2E | Simulation | Without a test |
 |---|--:|--:|--:|--:|--:|
-| [Configuration file](#configuration-file) | 22 | 157 | 9 |  | 2 |
+| [Configuration file](#configuration-file) | 23 | 157 | 9 |  | 3 |
 | [Command protocol](#command-protocol) | 16 | 141 | 3 |  | 1 |
 | [Configuration state](#configuration-state) | 16 | 176 | 12 | 6 | 5 |
 | [Protected health-check headers](#protected-health-check-headers) | 10 | 180 | 3 |  | 1 |
@@ -36,7 +36,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [Admission, limits and timers](#admission-limits-and-timers) | 8 | 55 | 16 |  | 2 |
 | [Listeners and shutdown](#listeners-and-shutdown) | 7 | 128 | 38 |  |  |
 | [Metrics](#metrics) | 9 | 69 | 15 | 5 | 2 |
-| [Logs](#logs) | 5 | 43 | 3 |  |  |
+| [Logs](#logs) | 6 | 43 | 3 |  | 1 |
 | [HTTP/1, reading requests](#http1-reading-requests) | 31 | 31 | 16 |  | 4 |
 | [HTTP/1, reading responses](#http1-reading-responses) | 16 | 7 | 18 |  | 1 |
 | [HTTP/1, message framing](#http1-message-framing) | 26 | 19 | 21 |  | 3 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1357 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1359 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -105,6 +105,7 @@ The TOML file `sozu start` reads: what each key accepts, what is refused before 
 | `sozu config check` and client commands follow the log targets of the file without creating them<br><sub>`client_log_targets::*`</sub><br><sub>`sozu_command_lib::logging::logs::log_file_tests::a_check_*`</sub> | 3 | 5 |  |  |
 | A file that loads says which of its keys have no effect where they stand<br><sub>**Gap:** The initial state loaded such a file without a word: a certificate without its key, for example, whose site was then not served. `a_key_that_nothing_reads_is_told`, `a_certificate_without_its_key_is_told`, `a_key_that_changes_nothing_is_not_told` and `a_tcp_cluster_on_another_listener_learns_its_protocol` came with the fix.</sub> |  |  |  |  |
 | A file that loads names its top-level keys that Sōzu does not know<br><sub>**Gap:** The initial state loaded such a file without a word, where every other table refuses an unknown key. `an_unknown_top_level_key_is_told` and `the_sample_files_give_no_warning` came with the fix.</sub> |  |  |  |  |
+| A log level or a log filter that cannot be read is named when the file loads<br><sub>**Gap:** The initial state told it on the standard output only, at startup, and `sozu config check` said nothing. `a_log_level_that_cannot_be_read_is_told` came with the fix.</sub> |  |  |  |  |
 
 ## Command protocol
 
@@ -498,6 +499,7 @@ Access logs and error logs: format, destination, and what they never print.
 | Behaviour | Unit | E2E | Simulation | Fuzz |
 |---|--:|--:|--:|--:|
 | A log line is formatted, escaped and coloured as documented<br><sub>`sozu_command_lib::logging::display::tests::*`</sub><br><sub>`sozu_command_lib::logging::logs::tests::*`</sub><br><sub>`sozu_e2e::tests::access_log_tests::*`</sub> | 21 | 2 |  |  |
+| The longest module name that a line matches decides whether it is logged, whatever the order of the filters<br><sub>**Gap:** In the initial state, the last filter that matched decided, so `sozu_lib=debug,error` kept only the errors. `the_longest_module_name_decides_whatever_the_order` came with the fix.</sub> |  |  |  |  |
 | Lines reach their file or socket whole, before the process ends<br><sub>`sozu_command_lib::logging::logs::log_file_tests::*`</sub><br><sub>`sozu_command_lib::writer::tests::*`</sub><br><sub>`logger_flush::*`</sub> | 9 |  |  |  |
 | An access log line allocates nothing<br><sub>`access_log_allocations::*`</sub> | 2 |  |  |  |
 | A log line of the proxy carries its session context, in one layout<br><sub>`log_layout::*`</sub><br><sub>`sozu_lib::backend_header_time_tests::*`</sub><br><sub>`sozu_e2e::tests::h2_log_context_tests::*`</sub> | 3 | 1 |  |  |

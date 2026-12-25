@@ -63,7 +63,7 @@ use crate::{
     ObjectKind,
     certificate::split_certificate_chain,
     listener_key::{InterfaceError, ListenerKey, validate_listener_interface},
-    logging::AccessLogFormat,
+    logging::{AccessLogFormat, LogSpecParseError, read_logging_spec},
     proto::command::{
         ActivateListener, AddBackend, AddCertificate, CertificateAndKey, ClientAuthMode, Cluster,
         CustomHttpAnswers, ForwardedHeaders, Header, HeaderMatchKind, HeaderPosition,
@@ -6436,6 +6436,22 @@ impl ConfigBuilder {
                     cap, third
                 );
             }
+        }
+
+        for error in read_logging_spec(&self.built.log_level).1 {
+            let effect = match &error {
+                LogSpecParseError::InvalidLogLevel(filter) if !filter.contains('=') => {
+                    "every line is logged, as with \"trace\""
+                }
+                LogSpecParseError::TooManySlashes(_) => "what follows the first '/' is ignored",
+                LogSpecParseError::InvalidLogLevel(_) | LogSpecParseError::TooManyEquals(_) => {
+                    "this filter is ignored"
+                }
+            };
+            warn!(
+                "log_level = {:?}: {}, {}. A level is off, error, warn, info, debug or trace",
+                self.built.log_level, error, effect
+            );
         }
 
         // The eviction batch is 1% of what a worker can hold, by design:
@@ -14952,6 +14968,41 @@ client_auth = "require"
                  [[listeners]] entry"
             )]
         );
+    }
+
+    /// TO SEE THIS RED: in `ConfigBuilder::into_config`, drop the loop on the errors of
+    /// `read_logging_spec`.
+    #[test]
+    fn a_log_level_that_cannot_be_read_is_told() {
+        let told = |log_level: &str| {
+            let ((config, _), warnings) =
+                collect_warnings(|| build_file(&format!("log_level = {log_level:?}\n")));
+            config.expect("the file loads");
+            warnings
+        };
+        let levels = "A level is off, error, warn, info, debug or trace";
+        assert_eq!(
+            told("warning"),
+            [format!(
+                "log_level = \"warning\": Invalid log level: warning, every line is logged, \
+                 as with \"trace\". {levels}"
+            )]
+        );
+        assert_eq!(
+            told("error,sozu_lib=verbose"),
+            [format!(
+                "log_level = \"error,sozu_lib=verbose\": Invalid log level: sozu_lib=verbose, \
+                 this filter is ignored. {levels}"
+            )]
+        );
+        for readable in [
+            "off",
+            "Info",
+            "error, sozu_lib=debug",
+            "sozu_lib=trace,warn",
+        ] {
+            assert_eq!(told(readable), Vec::<String>::new(), "{readable}");
+        }
     }
 
     /// The two sample files load without a warning: each of their keys is known,

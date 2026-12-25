@@ -66,7 +66,10 @@ its event loop: a crash, or a `SIGKILL`, including the one systemd sends once `T
 expires. Use `unix://` or `udp://` when even those records matter: they send each record as it is
 logged.
 
-`log_level` follows [env_logger's level directives](https://docs.rs/env_logger/0.5.13/env_logger/).
+`log_level` follows [env_logger's level directives](https://docs.rs/env_logger/0.5.13/env_logger/):
+a level, or filters such as `error,sozu_lib::protocol::mux=debug`. The longest module name that a
+line matches decides, whatever the order of the filters. Two things differ from env_logger: a name
+alone is not a filter (write `sozu_lib=trace`, not `sozu_lib`), and what follows a `/` is not read.
 Moreover, the `RUST_LOG` environment variable can be used to override the log level.
 
 If sozu is built in release mode, the `DEBUG` and `TRACE` log levels are not compiled in,

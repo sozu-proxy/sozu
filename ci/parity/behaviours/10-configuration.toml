@@ -179,3 +179,8 @@ gap = "The initial state loaded such a file without a word: a certificate withou
 name = "A file that loads names its top-level keys that Sōzu does not know"
 tests = []
 gap = "The initial state loaded such a file without a word, where every other table refuses an unknown key. `an_unknown_top_level_key_is_told` and `the_sample_files_give_no_warning` came with the fix."
+
+[[behaviour]]
+name = "A log level or a log filter that cannot be read is named when the file loads"
+tests = []
+gap = "The initial state told it on the standard output only, at startup, and `sozu config check` said nothing. `a_log_level_that_cannot_be_read_is_told` came with the fix."

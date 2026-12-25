@@ -10,6 +10,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "The longest module name that a line matches decides whether it is logged, whatever the order of the filters"
+tests = []
+gap = "In the initial state, the last filter that matched decided, so `sozu_lib=debug,error` kept only the errors. `the_longest_module_name_decides_whatever_the_order` came with the fix."
+
+[[behaviour]]
 name = "Lines reach their file or socket whole, before the process ends"
 tests = [
   "sozu_command_lib::logging::logs::log_file_tests::*",
