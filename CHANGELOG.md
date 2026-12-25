@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:readable-lists -->
+
+### Fixed
+
+- `sozu listener list` and `sozu frontend list` write their cells as the configuration file does: `127.0.0.1:8443`, `TLS_V12`, `prefix '/api'`, `GET`, `PRE`, and `-` for what is not set. They wrote the inside of the program: `SocketAddress { ip: IpAddress { inner: Some(V4(2130706433)) }, port: 8443 }` for an address, `4` for TLS 1.2, `Some("GET")` for a method. The list of the TCP listeners is no longer titled `TCP frontends`. The answers of `--json` do not change.
+
 <!-- changelog-slot:response-too-long -->
 
 ### Fixed

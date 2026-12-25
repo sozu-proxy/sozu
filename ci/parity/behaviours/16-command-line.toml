@@ -62,6 +62,11 @@ tests = []
 gap = "The initial state left the cell out when a worker had nothing, so the next ones moved to the left, and it compared only the workers that had the cluster. `a_worker_without_a_cluster_keeps_its_column_and_marks_the_row` and `a_frontend_is_marked_under_the_workers_that_have_it` came with the fix."
 
 [[behaviour]]
+name = "`sozu listener list` and `sozu frontend list` write an address, a TLS version, a path, a method and a position in the words of the configuration file"
+tests = []
+gap = "The initial state wrote the inside of the program, such as `SocketAddress { ip: IpAddress { inner: Some(V4(2130706433)) }, port: 8443 }`. `a_list_is_written_in_the_words_of_the_configuration` and `a_tls_version_is_written_as_the_configuration_file_takes_it` came with the fix."
+
+[[behaviour]]
 name = "`sozu --json metrics get` writes one JSON document and nothing else, and `--refresh` clears nothing but a terminal"
 tests = []
 gap = "The initial state wrote an escape sequence before each answer, wherever it went. `the_metrics_in_json_are_nothing_but_json`, `refreshed_metrics_hold_no_escape_sequence_outside_a_terminal` and `refreshed_metrics_take_the_place_of_the_last_ones_on_a_terminal` came with the fix."
