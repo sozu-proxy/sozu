@@ -23,9 +23,9 @@ use sozu_command_lib::{
 };
 
 use crate::{
-    FOLLOWED, HEARD_FROM_BOTH, KEPT, LEASED_BY_SOME, LISTENS_AGAIN, LOADED, MAIN_STOPPED,
-    MAIN_UPGRADED, NEVER_ANSWERED, NONE_STARTS, SAVED_LAST, STOP_GIVEN_UP, TWO_AT_ONCE,
-    UNDONE_LATE, UPGRADED,
+    FOLLOWED, GIVEN_IN_PARTS, HEARD_FROM_BOTH, KEPT, LEASED_BY_SOME, LISTENERS_HELD, LISTENS_AGAIN,
+    LOADED, MAIN_STOPPED, MAIN_UPGRADED, NEVER_ANSWERED, NONE_STARTS, SAVED_LAST, STOP_GIVEN_UP,
+    TWO_AT_ONCE, UNDONE_LATE, UPGRADED,
     events::{Fate, SUBSCRIBED, Subscriber},
     files::{self, CONFIGURATION, SAVED_STATE, read_records},
     history::{History, Kind, STOP_TASK, Tally},
@@ -33,9 +33,12 @@ use crate::{
         Event, Host, LAUNCH_PACE, LONGEST_PAUSE, LOOK_PACE, Machine, Sleep, Stage, TICK,
         is_inheritable,
     },
-    objects::{active_listeners, assert_same, clusters, hashes, label, object, rules, whole},
+    objects::{
+        active_listeners, assert_same, clusters, hashes, is_about_listener, label, object, rules,
+        whole,
+    },
     trail::Trail,
-    worker::{Exit, read_all},
+    worker::{Exit, Worker, identities, open_sockets, read_all},
 };
 
 /// The signal handler of the main process, among the sockets that it watches.
@@ -204,6 +207,15 @@ pub struct World {
     /// For each worker, the objects on which it may differ from the main process,
     /// because they did not decide alike.
     pub excused: BTreeMap<u32, BTreeSet<String>>,
+}
+
+/// Whether `request` may change the listeners of the workers.
+fn changes_listeners(request: &RequestType) -> bool {
+    let is_file = matches!(
+        request,
+        RequestType::LoadState(_) | RequestType::ReloadConfiguration(_)
+    );
+    is_file || is_about_listener(request)
 }
 
 /// The system starts a main process.
@@ -687,6 +699,10 @@ impl World {
                 return Waiting::Upgrade(self.upgrade_of(*worker, now));
             }
             _ if self.has_unproven_exit() => return Waiting::TurnedAway,
+            request if self.unsettled.holds_listener_set && changes_listeners(request) => {
+                sometimes!(true, LISTENERS_HELD);
+                return Waiting::TurnedAway;
+            }
             RequestType::SetMetricDetail(_) => Kind::Lease,
             RequestType::LoadState(path) => return self.main_loads(path, now),
             RequestType::ReloadConfiguration(path) => {
@@ -839,9 +855,10 @@ impl World {
             let is_gone = has_left && !unsettled.unproven_exits.contains(&session.id);
             let is_unread = unread.contains(&number);
             let worker = workers.get_mut(&number).expect("a worker");
-            // It reads the last answers first, and sees the end in its next turn.
+            // It reads the last answers first. It sees the end in its next turn, or at
+            // once if it had something to write to this worker.
             let has_spoken = !is_unread && std::mem::take(&mut worker.has_spoken);
-            if !session.channel.interest.is_empty() && (!is_gone || is_unread || has_spoken) {
+            if !session.channel_close_handled && (!is_gone || is_unread || has_spoken) {
                 open.insert(number);
             }
             for order in &self.history.orders[first..] {
@@ -943,8 +960,23 @@ impl World {
         let workers = self.machine.workers.borrow();
         let mut new = workers.range(launches + 1..);
         assert!(
-            new.any(|(_, worker)| self.were_there.contains(&worker.id)),
+            new.any(|(_, worker)| {
+                self.were_there.contains(&worker.id) || worker.has_taken_over()
+            }),
             "worker {old} is told to leave, and no new one is there"
+        );
+    }
+
+    /// The main process has `worker` accept traffic again on the sockets that it gave in the
+    /// `handoff`.
+    fn check_return(&self, worker: WorkerId, handoff: &str) {
+        let workers = self.machine.workers.borrow();
+        let mut heirs = workers
+            .values()
+            .filter(|heir| heir.heir_of.as_deref() == Some(handoff));
+        assert!(
+            heirs.all(|heir| !heir.is_running()),
+            "worker {worker} takes its sockets back, and a new one has them"
         );
     }
 
@@ -952,31 +984,38 @@ impl World {
     fn check_upgrade(&self, upgrade: &Upgrade, status: ResponseStatus, message: &str) {
         let workers = self.machine.workers.borrow();
         if status == ResponseStatus::Ok {
-            for worker in workers.values().filter(|w| w.id == upgrade.worker) {
-                assert!(!worker.is_running(), "the old worker still runs");
-                let is_over = match &worker.farewell {
-                    Some(order) => worker.done.contains(order),
-                    // It died before.
-                    None => message.contains("was already stopped"),
-                };
-                assert!(
-                    is_over,
-                    "the old worker did not say that its sessions are over"
-                );
-            }
+            let mut old = workers.values().filter(|w| w.id == upgrade.worker);
+            let old = old.next().expect("a worker to replace");
+            assert!(!old.is_running(), "the old worker still runs");
+            let is_over = match &old.farewell {
+                Some(order) => old.done.contains(order),
+                // It died before.
+                None => message.contains("was already stopped"),
+            };
+            assert!(
+                is_over,
+                "the old worker did not say that its sessions are over"
+            );
             let orders = |id| {
                 let orders = self.upkeep.iter();
                 orders.filter(move |order| parts_of(order).0 == id)
             };
-            let mut new = workers.range(upgrade.launches + 1..);
-            assert!(
-                new.any(|(_, worker)| {
-                    let has_done_all = orders(worker.id).all(|order| worker.done.contains(order));
-                    // An upgrade of the new worker can have failed since.
-                    worker.is_ready && (has_done_all || self.upgraded.contains_key(&worker.id))
-                }),
-                "no new worker did all that it was asked"
-            );
+            // One that has the sockets of the old one goes on, whoever asked for it.
+            let has_its_sockets =
+                |worker: &Worker| worker.heir_of.is_some() && worker.heir_of == old.paused;
+            let new = workers.iter().find(|(number, worker)| {
+                let is_new = **number > upgrade.launches || has_its_sockets(worker);
+                // One that says nothing when it is told to accept traffic is told again:
+                // what it makes of the first order no longer counts.
+                let has_done_all = worker.has_taken_over()
+                    || orders(worker.id).all(|order| worker.done.contains(order));
+                // An upgrade of the new worker can have failed since.
+                is_new
+                    && worker.is_ready
+                    && (has_done_all || self.upgraded.contains_key(&worker.id))
+            });
+            let (_, new) = new.expect("a new worker that did all that it was asked");
+            sometimes!(new.has_taken_over(), GIVEN_IN_PARTS);
             return;
         }
         assert!(
@@ -985,6 +1024,65 @@ impl World {
                 || self.machine.clock.get() > upgrade.deadline,
             "an upgrade fails, and nothing went wrong"
         );
+        if message.ends_with("keeps serving") {
+            self.check_kept(&workers[&self.machine.number(upgrade.worker)], message);
+        }
+    }
+
+    /// A client is told that the worker `old`, that it had replaced, keeps serving.
+    fn check_kept(&self, old: &Worker, message: &str) {
+        let serves = if message.ends_with("listens again and keeps serving") {
+            // It said so. It can have died since.
+            let mut orders = self.upkeep.iter().filter(|order| {
+                let (worker, task, _) = parts_of(order);
+                worker == old.id && Some(task) == old.told_to_listen
+            });
+            old.told_to_listen.is_some() && orders.all(|order| old.done.contains(order))
+        } else {
+            let mut wanted = active_listeners(&self.hub.state);
+            // It may still be at the orders that it was launched with.
+            for order in &old.inbox {
+                let (_, task, _) = parts_of(&order.id);
+                if let Some(RequestType::ActivateListener(activate)) = &order.content.request_type
+                    && self.tasks[&task] != Task::Upkeep
+                {
+                    wanted.remove(&(activate.proxy, activate.listener_key()));
+                }
+            }
+            // The main process may not know that it died.
+            !old.is_running() || old.paused.is_none() && old.missing(&wanted).is_empty()
+        };
+        assert!(
+            serves,
+            "a client is told that worker {} serves, and it does not: {message}",
+            old.id
+        );
+    }
+
+    /// The main process keeps none of the listening sockets that a worker gave: the kernel
+    /// would have new connections wait there, and nobody would accept them.
+    fn check_given_sockets(&self) {
+        let Some(open) = open_sockets() else {
+            return;
+        };
+        let workers = self.machine.workers.borrow();
+        let mut held = BTreeMap::new();
+        for socket in workers
+            .values()
+            .flat_map(|w| identities(&w.sockets).into_values())
+        {
+            *held.entry(socket).or_insert(0) += 1;
+        }
+        for (worker, socket) in workers
+            .values()
+            .flat_map(|w| w.given.iter().map(|s| (w.id, s)))
+        {
+            assert_eq!(
+                open.get(socket),
+                held.get(socket),
+                "the main process keeps a listening socket of worker {worker}"
+            );
+        }
     }
 
     /// Whether a worker has left, or was told to, and the main process has no proof
@@ -1221,9 +1319,14 @@ impl World {
     /// launches the missing ones, then reads what the others say.
     fn check_pace(&mut self, began: Duration) {
         let (before, after) = (&self.doubts, &self.unsettled);
-        let has_done = |worker, order| {
-            let workers = self.machine.workers.borrow();
-            workers[&self.machine.number(worker)].done.contains(order)
+        let workers = self.machine.workers.borrow();
+        let has_done = |id, order| workers[&self.machine.number(id)].done.contains(order);
+        // One that is given its sockets in several messages waits to be told to use them.
+        // It is not ready if the main process learns with its answer that it has ended.
+        let kept: BTreeSet<_> = self.kept().collect();
+        let is_ready = |id| {
+            let worker = &workers[&self.machine.number(id)];
+            worker.heir_of.is_none() || (worker.has_taken_over() && kept.contains(&id))
         };
         let (mut is_one_lost, mut is_one_ready) = (false, false);
         for order in &self.upkeep {
@@ -1234,11 +1337,13 @@ impl World {
                     && before.unready_workers.contains(&worker)
                     && is_awaited
                     && !after.unanswered.contains(order)
-                    && has_done(worker, order);
+                    && has_done(worker, order)
+                    && is_ready(worker);
             } else if before.tasks.get(&task) == Some(&START_TASK) {
                 is_one_lost |= is_awaited || !has_done(worker, order);
             }
         }
+        drop(workers);
         if is_one_lost && self.pause.is_none_or(|end| end <= began) {
             let pause = LAUNCH_PACE * 2u32.pow(self.false_starts.min(5));
             self.pause = Some(began + pause.min(LONGEST_PAUSE));
@@ -1260,7 +1365,7 @@ impl World {
 
     /// Read all that the main process wrote.
     fn collect(&mut self) {
-        let mut replaced = Vec::new();
+        let (mut replaced, mut taken_back, mut given) = (Vec::new(), Vec::new(), Vec::new());
         for (number, worker) in self.machine.workers.borrow_mut().iter_mut() {
             let (orders, is_cut) = worker.read();
             for order in orders {
@@ -1285,20 +1390,38 @@ impl World {
                         );
                         sometimes!(true, UNDONE_LATE);
                     }
-                    Task::Upkeep if matches!(request, RequestType::SoftStop(_)) => {
-                        worker.farewell = Some(order.id);
-                        replaced.push(id);
-                    }
-                    Task::Upkeep => {}
+                    Task::Upkeep => match request {
+                        RequestType::SoftStop(_) => {
+                            worker.farewell = Some(order.id);
+                            replaced.push(id);
+                        }
+                        RequestType::ActivateListener(_) => worker.told_to_listen = Some(task),
+                        RequestType::ListenerHandoff(step) if step.resume() => {
+                            worker.told_to_listen = Some(task);
+                            if worker.heir_of.as_ref() != Some(&step.transfer_id) {
+                                taken_back.push((id, step.transfer_id));
+                            }
+                        }
+                        _ => {}
+                    },
                 }
             }
             if is_cut && self.may_cut(*number) {
                 // What it had not been sent yet is lost.
                 worker.due.clear();
             }
+            if let Some(sockets) = worker.receive_sockets() {
+                given.push((worker.id, sockets, worker.state.clone()));
+            }
+        }
+        for (worker, sockets, state) in given {
+            self.machine.check_inherited(worker, &sockets, &state);
         }
         for worker in replaced {
             self.check_replacement(worker);
+        }
+        for (worker, handoff) in taken_back {
+            self.check_return(worker, &handoff);
         }
         let mut answers = Vec::new();
         for (id, client) in &mut self.clients {
@@ -1592,6 +1715,7 @@ impl World {
             return;
         }
         assert_eq!(*unsettled, Unsettled::default(), "it sleeps for ever");
+        self.check_given_sockets();
         self.check_followed();
         for (id, client) in &self.clients {
             let is_served = matches!(client.waiting, None | Some(Waiting::Events(_)));
@@ -1615,6 +1739,21 @@ impl World {
         for session in self.hub.workers.values() {
             let number = self.machine.number(session.id);
             let worker = &workers[&number];
+            if session.run_state == RunState::Stopping {
+                // Its sessions never end, and the main process gave up on them.
+                let farewell = worker.farewell.as_ref();
+                assert!(
+                    farewell.is_some_and(|order| worker.has_swallowed(order)),
+                    "worker {} is told to leave, and has yet to",
+                    session.id
+                );
+                continue;
+            }
+            assert!(
+                worker.paused.is_none(),
+                "worker {} accepts nothing at rest",
+                session.id
+            );
             assert_eq!(
                 (session.run_state, worker.exit),
                 (RunState::Running, Exit::Running),
@@ -1646,11 +1785,7 @@ impl World {
                 "worker {} listens on {listening:?}, and not on {active:?} only",
                 session.id
             );
-            let missing: Vec<_> = active
-                .intersection(&wanted)
-                .filter(|listener| !listening.contains(*listener))
-                .filter(|listener| !worker.closed.contains(*listener))
-                .collect();
+            let missing = worker.missing(&wanted);
             assert!(
                 missing.is_empty(),
                 "worker {} does not listen on {missing:?}",

@@ -2531,6 +2531,9 @@ pub struct Unsettled {
     /// Those of them that may listen on nothing, and are asked to listen again as
     /// soon as they answer.
     pub deaf_workers: BTreeSet<WorkerId>,
+    /// The orders that change a listener are turned away: a worker hands its listening
+    /// sockets over in several messages, or a replacement may still hold them.
+    pub holds_listener_set: bool,
     pub is_stopping: bool,
     /// The file of `automatic_state_save` does not hold the last changes.
     pub state_to_save: bool,
@@ -2677,6 +2680,7 @@ impl Server {
                 .filter(|worker_id| !self.worker_upgrade_in_flight(*worker_id))
                 .collect(),
             deaf_workers,
+            holds_listener_set: self.listener_handoff_holds_listener_set(),
             is_stopping: self.pending_stop.is_some(),
             state_to_save: self.state_save.is_pending(),
         }

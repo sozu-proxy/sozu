@@ -919,7 +919,7 @@ pub struct WorkerSession<S: ChannelStream = MioUnixStream> {
     /// the first one is logged at `info`, and shuts the channel down. Never part
     /// of a snapshot: a main started by an upgrade logs the first close it sees
     /// itself.
-    pub(super) channel_close_handled: bool,
+    pub channel_close_handled: bool,
     /// The main ordered this worker to stop: its end is no event of its own
     /// (`Server::announce_dead_worker`, `crates/bin/src/command/server/workers.rs`).
     pub(super) stop_requested: bool,

@@ -208,6 +208,9 @@ pub struct Machine {
     kernel: Kernel,
     /// Where the command socket and the files of the service are.
     directory: TempDir,
+    /// How many listeners more than usual the files of the service hold: a few more than
+    /// one message to a new worker takes.
+    pub crowd: u64,
     pub workers: RefCell<BTreeMap<u32, Worker>>,
     /// The process of each worker, for the main process that runs.
     pub numbers: RefCell<BTreeMap<WorkerId, u32>>,
@@ -302,6 +305,11 @@ impl Machine {
             .into_iter()
             .filter(|_| rng.chance(1, 3))
             .collect();
+        let crowd = if rng.chance(1, 8) {
+            64 + rng.below(8)
+        } else {
+            0
+        };
         let year = Duration::from_secs(365 * 24 * 3_600);
         Rc::new(Machine {
             epoch: Instant::now() + year,
@@ -309,6 +317,7 @@ impl Machine {
             rng: RefCell::new(rng.fork()),
             kernel: Kernel::default(),
             directory: tempfile::tempdir().expect("a temporary directory"),
+            crowd,
             workers: RefCell::default(),
             numbers: RefCell::default(),
             launches: Cell::default(),
@@ -370,19 +379,28 @@ impl Machine {
         )
     }
 
-    /// Whether a worker gave back these sockets, and no other one for the listeners that
-    /// accept traffic in `state`.
-    fn gave_back(&self, sockets: &BTreeMap<Listener, u64>, state: &ConfigState) -> bool {
+    /// The new worker `id` is `given` these sockets: a worker gave them back, and no other
+    /// one for the listeners that accept traffic in `state`.
+    pub fn check_inherited(
+        &self,
+        id: WorkerId,
+        given: &BTreeMap<Listener, u64>,
+        state: &ConfigState,
+    ) {
         let active = active_listeners(state);
         let workers = self.workers.borrow();
         let mut returned = workers
             .values()
             .filter_map(|worker| worker.returned.as_ref());
-        returned.any(|returned| {
+        let is_its_due = returned.any(|returned| {
             let returned = returned.iter();
             let wanted = returned.filter(|(listener, _)| active.contains(*listener));
-            wanted.eq(sockets)
-        })
+            wanted.eq(given)
+        });
+        assert!(
+            is_its_due,
+            "worker {id} gets other sockets than those of the one that it replaces"
+        );
     }
 
     /// The main process did not hear of the worker `number` in time.
@@ -597,11 +615,10 @@ impl System for Host {
         shuffle(&mut ready, &mut machine.rng.borrow_mut());
         // The kernel decides alone when it says that a socket has room again: that
         // must not change what the seed does.
-        let reported: Vec<Token> = ready
-            .iter()
-            .filter(|(_, ready)| *ready != Ready::WRITABLE)
-            .map(|(token, _)| *token)
-            .collect();
+        let is_told_nothing = ready.iter().all(|(_, ready)| *ready == Ready::WRITABLE);
+        // It only writes on the sockets that take listeners to a new worker.
+        let read = ready.iter().filter(|(_, ready)| ready.is_readable());
+        let reported: Vec<Token> = read.map(|(token, _)| *token).collect();
         if !reported.is_empty() && machine.rng.borrow_mut().chance(1, 32) {
             // It gets no processor time for a while, then reads all this.
             let mut rng = machine.rng.borrow_mut();
@@ -609,7 +626,7 @@ impl System for Host {
             machine.pass(Duration::from_millis(1 + rng.below(scale)));
             machine.woke_at.set(Some(machine.clock.get()));
         }
-        let sleeps = reported.is_empty() && timeout != Some(Duration::ZERO);
+        let sleeps = is_told_nothing && timeout != Some(Duration::ZERO);
         machine.asleep.set(sleeps.then(|| Sleep {
             deadline: timeout.map(|timeout| now + timeout),
             wake: timeout.map(|timeout| {
@@ -617,7 +634,7 @@ impl System for Host {
                 now + KERNEL_TICK * u32::try_from(ticks).expect("a short wait")
             }),
         }));
-        let idle = if reported.is_empty() && !sleeps {
+        let idle = if is_told_nothing && !sleeps {
             machine.idle_turns.get() + 1
         } else {
             0
@@ -634,13 +651,16 @@ impl System for Host {
     fn launch_worker(&self, launch: WorkerLaunch<'_>) -> Result<LaunchedWorker, WorkerError> {
         let machine = &self.machine;
         assert!(!machine.is_stopping.get(), "a worker starts while all stop");
-        let inherited = own(launch.listeners.expect("a transfer in one message"));
-        let given = identities(&inherited);
-        assert!(
-            given.is_empty() || machine.gave_back(&given, launch.state),
-            "worker {} gets other sockets than those of the one that it replaces",
+        assert_eq!(
+            launch.listeners.is_none(),
+            launch.paused_transfer.is_some(),
+            "worker {} gets its sockets now, or later",
             launch.id
         );
+        let inherited = launch.listeners.map(own);
+        if let Some(inherited) = inherited.as_ref().filter(|sockets| !sockets.is_empty()) {
+            machine.check_inherited(launch.id, &identities(inherited), launch.state);
+        }
         let failures = machine.launch_failures.get();
         // One that a client had replaced starts before the wait.
         if machine.woke_at.get().is_some() {
@@ -675,9 +695,16 @@ impl System for Host {
             peer,
             peer_scm,
             inherited,
+            launch.paused_transfer,
         );
         let mut rng = machine.rng.borrow_mut();
-        worker.pace = *rng.pick(&[1, 1, 2, 8]).expect("not empty");
+        // A slow one would never see the end of so many orders.
+        let paces: &[u64] = if machine.crowd > 0 {
+            &[1]
+        } else {
+            &[1, 1, 2, 8]
+        };
+        worker.pace = *rng.pick(paces).expect("not empty");
         if rng.chance(1, 8) {
             worker.agony = 3 * Duration::from_secs(launch.config.worker_timeout.into());
         }
@@ -714,6 +741,12 @@ impl System for Host {
             assert!(
                 worker.parent == self.generation && !worker.is_reaped,
                 "another process may have the number of worker {} by now",
+                worker.id
+            );
+            let has_taken_over = worker.is_running() && worker.has_taken_over();
+            assert!(
+                !has_taken_over || machine.is_stopping.get(),
+                "worker {} accepts the traffic of another one, and is killed",
                 worker.id
             );
             worker.is_killed |= worker.is_running();

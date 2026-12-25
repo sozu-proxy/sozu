@@ -23,8 +23,11 @@
 //!    the configuration says, but for the replacements under way. A new worker gets the
 //!    listening sockets of the one that it replaces, and no other descriptor.
 //! 7. A worker is replaced on order: the new one listens, then the old one leaves. This
-//!    fails for a reason only, and the old one then listens again. One that says nothing
-//!    does as soon as it answers.
+//!    fails for a reason only. The old one then listens again before a client is told so.
+//!    One that says nothing does as soon as it answers. The main process keeps none of
+//!    the listening sockets for itself. When they take several messages, one worker at a
+//!    time accepts connections on them, and no order changes a listener before the new
+//!    one does.
 //! 8. A new main process knows all that the old one had to see through. If it does
 //!    not take over, the old one goes on.
 //! 9. The main process stops once its workers have ended, and stays, and says so, when
@@ -59,8 +62,7 @@
 //!
 //! A message arrives whole or not at all: `command_channel_walk.rs` cuts them. What only
 //! the kernel can say (`fork`, `exec`, the signals) is up to `crates/bin/tests/`. Left
-//! out: more listening sockets than one message holds, the health checks with
-//! protected values, and the readers of `events_socket`.
+//! out: the health checks with protected values, and the readers of `events_socket`.
 
 use std::{
     convert::Infallible,
@@ -125,6 +127,9 @@ const LEASED_BY_SOME: &str = "some workers take a lease that another one refuses
 const NONE_STARTS: &str = "the main process waits longest before it launches a worker again";
 const TWO_AT_ONCE: &str = "the main process reads the orders of two clients in one turn";
 const LEFT_UNREAD: &str = "a client leaves before the main process reads its order";
+const GIVEN_IN_PARTS: &str = "a worker with too many sockets for one message is replaced";
+const TAKEN_BACK: &str = "a worker takes back sockets that it gave in several messages";
+const LISTENERS_HELD: &str = "no listener changes while a worker gives its sockets";
 const HEARD_OF_WORKER: &str = "a client is told of a worker that dies or starts";
 const HEARD_FROM_BOTH: &str = "a client listens to a main process, then to the next one";
 
@@ -298,6 +303,9 @@ impl Model for World {
             LEFT_UNANSWERED,
             LEASED_BY_SOME,
             NONE_STARTS,
+            GIVEN_IN_PARTS,
+            TAKEN_BACK,
+            LISTENERS_HELD,
             HEARD_OF_WORKER,
             HEARD_FROM_BOTH,
         ]
