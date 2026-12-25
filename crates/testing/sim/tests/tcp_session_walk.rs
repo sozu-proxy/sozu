@@ -126,6 +126,8 @@ enum Outbound {
 struct Service {
     cluster: String,
     address: SocketAddr,
+    /// The address that its clients call, when something in front translates it.
+    public_address: Option<SocketAddr>,
     listener: Token,
     /// Whether its clients begin with a PROXY header.
     header: bool,
@@ -254,7 +256,7 @@ impl World {
                 Outbound::Relayed => prelude[..header].to_vec(),
                 Outbound::Own => {
                     let address = self.clients[&client].address;
-                    proxy_header(PROXY, address, service.address, &[])
+                    proxy_header(PROXY, address, service.called_by(address), &[])
                 }
             };
             let hears = Speech {
@@ -504,6 +506,8 @@ struct Worker {
     event_loop: Rc<EventLoop>,
 }
 
+const PUBLIC: &str = "a backend is told the public address of a listener";
+const LEFT_OUT: &str = "a public address of the other family is left out";
 const RETRIED: &str = "a session calls another backend after a connect that failed";
 const EXHAUSTED: &str = "a session closes because no backend answers";
 const LIMITED: &str = "a session closes because its address has too many";
@@ -1115,10 +1119,11 @@ impl fmt::Debug for Service {
             .collect();
         write!(
             f,
-            "{} at {}: takes {before}then bytes, sends {:?} first to {} backends, {:?} per \
-             address, drains for {:?}",
+            "{} at {}, known as {:?}: takes {before}then bytes, sends {:?} first to {} \
+             backends, {:?} per address, drains for {:?}",
             self.cluster,
             self.address,
+            self.public_address,
             self.outbound,
             self.backends.len(),
             self.per_address,
@@ -1128,6 +1133,16 @@ impl fmt::Debug for Service {
 }
 
 impl Service {
+    /// The address that Sōzu tells a backend `client` called. A PROXY header has one
+    /// family for its two addresses, so a public address of the other one is left out.
+    fn called_by(&self, client: SocketAddr) -> SocketAddr {
+        let is_told = |public: &SocketAddr| public.is_ipv4() == client.is_ipv4();
+        let told = self.public_address.filter(is_told);
+        sometimes!(told.is_some(), PUBLIC);
+        sometimes!(self.public_address.is_some() && told.is_none(), LEFT_OUT);
+        told.unwrap_or(self.address)
+    }
+
     fn failures(&self) -> Vec<usize> {
         let failures = |backend: &Rc<RefCell<Backend>>| backend.borrow().failures;
         self.backends.iter().map(failures).collect()
@@ -1236,12 +1251,20 @@ impl Model for Worker {
                 true => (Ipv6Addr::LOCALHOST, 8_000 + index as u16).into(),
                 false => (Ipv4Addr::LOCALHOST, 8_000 + index as u16).into(),
             };
+            let public_address = *rng
+                .pick(&[
+                    None,
+                    Some((Ipv4Addr::new(203, 0, 113, 10), 443).into()),
+                    Some((Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 10), 443).into()),
+                ])
+                .expect("not empty");
             let cluster = format!("cluster-{index}");
             let per_address = rng.chance(1, 3).then(|| 1 + rng.below(2));
             let drain = Duration::from_secs(1 + rng.below(8));
             let drain = rng.chance(3, 4).then_some(drain);
             let config = TcpListenerConfig {
                 address: address.into(),
+                public_address: public_address.map(Into::into),
                 expect_proxy: header,
                 front_timeout: seconds(front_timeout),
                 back_timeout: seconds(back_timeout),
@@ -1282,6 +1305,7 @@ impl Model for Worker {
                 backends: backends.backends[&cluster[..]].backends().to_vec(),
                 cluster,
                 address,
+                public_address,
                 listener,
                 header,
                 hello,
