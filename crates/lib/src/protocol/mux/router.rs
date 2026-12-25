@@ -2474,7 +2474,7 @@ mod tests {
         config::ListenerBuilder,
         proto::command::{
             Cluster, ForwardedHeaders, HstsConfig, ListenerType, PathRule, RedirectPolicy,
-            RequestHttpFrontend, RulePosition, SocketAddress,
+            RedirectScheme, RequestHttpFrontend, RulePosition, SocketAddress,
         },
     };
 
@@ -2815,6 +2815,96 @@ mod tests {
             super::build_redirect_location("https", &context, None, Some("admin.internal"), None),
             "https://admin.internal/users"
         );
+    }
+
+    /// The scheme of a redirect is the one that its frontend asks for, and its port is
+    /// left out when that scheme has it by default.
+    ///
+    /// TO SEE THIS RED: in `resolve_redirect_scheme`, answer `"https"` for `UseHttp`; in
+    /// `build_redirect_location`, drop either arm that leaves the port out, or its guard.
+    #[test]
+    fn a_redirect_goes_to_the_scheme_asked_for_and_names_no_default_port() {
+        let port = crate::testing::provide_port();
+        let address = SocketAddress::new_v4(127, 0, 0, 1, port);
+        let config = ListenerBuilder::new_http(address)
+            .to_http(None)
+            .expect("test http listener config must build");
+        let parts = crate::testing::prebuild_server(10, 16_384, false)
+            .expect("test server parts must build");
+        let pool = parts.pool.clone();
+        let mut proxy = HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends);
+        let token = mio::Token(0);
+        proxy
+            .add_listener(config, token)
+            .expect("test listener must register");
+        let cases = [
+            (RedirectScheme::UseHttp, None, "http://HOST/"),
+            (RedirectScheme::UseHttp, Some(80), "http://HOST/"),
+            (RedirectScheme::UseHttp, Some(443), "http://HOST:443/"),
+            (RedirectScheme::UseHttp, Some(8080), "http://HOST:8080/"),
+            (RedirectScheme::UseHttps, None, "https://HOST/"),
+            (RedirectScheme::UseHttps, Some(443), "https://HOST/"),
+            (RedirectScheme::UseHttps, Some(80), "https://HOST:80/"),
+            (RedirectScheme::UseHttps, Some(8443), "https://HOST:8443/"),
+        ];
+        let hostname = |case: usize| format!("case-{case}.example.com");
+        for (case, (scheme, rewrite_port, _)) in cases.into_iter().enumerate() {
+            proxy
+                .add_http_frontend(RequestHttpFrontend {
+                    address,
+                    hostname: hostname(case),
+                    path: PathRule::prefix("/".to_owned()),
+                    position: RulePosition::Tree.into(),
+                    redirect: Some(RedirectPolicy::Permanent.into()),
+                    redirect_scheme: Some(scheme.into()),
+                    rewrite_port,
+                    ..Default::default()
+                })
+                .unwrap_or_else(|error| panic!("{}: {error}", hostname(case)));
+        }
+        let listener = proxy
+            .get_listener(&token)
+            .expect("the registered listener must be reachable");
+        let view = RoutingView::new(proxy.clusters(), proxy.kind());
+        let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
+        for (case, (scheme, rewrite_port, location)) in cases.into_iter().enumerate() {
+            let mut context = HttpContext::new(
+                rusty_ulid::Ulid::generate(),
+                rusty_ulid::Ulid::generate(),
+                crate::Protocol::HTTP,
+                "127.0.0.1:80"
+                    .parse()
+                    .expect("test public address must parse"),
+                None,
+                "SOZUBALANCEID".to_owned(),
+                "Sozu-Id".to_owned(),
+                false,
+                false,
+            );
+            // The client named the port that it called.
+            context.authority = Some(format!("{}:{port}", hostname(case)));
+            context.path = Some("/".to_owned());
+            context.method = Some(Method::Get);
+            let mut stream = Stream::new(
+                &mut PoolBufferSource::new(Rc::downgrade(&pool)),
+                context,
+                crate::protocol::mux::test_support::test_answers(),
+                65_535,
+            )
+            .expect("test stream must check out its buffers");
+            let split = &mut stream;
+            let result =
+                router.route_from_request(&mut split.context, &mut split.front, &listener, &view);
+            assert!(
+                matches!(result, Err(crate::RetrieveClusterError::HttpsRedirect)),
+                "{scheme:?} to port {rewrite_port:?}: {result:?}"
+            );
+            assert_eq!(
+                stream.context.redirect_location,
+                Some(location.replace("HOST", &hostname(case))),
+                "{scheme:?} to port {rewrite_port:?}"
+            );
+        }
     }
 
     /// `HttpContext::original_authority` records the authority the client
@@ -5305,33 +5395,42 @@ mod backend_selection_order_tests {
     use mio::Token;
     use rusty_ulid::Ulid;
     use sozu_command::{
-        config::ListenerBuilder,
+        config::{DEFAULT_MAX_CONNECTION_ATTEMPTS, ListenerBuilder},
         proto::command::{
             Cluster, ListenerType, PathRule, RequestHttpFrontend, RulePosition, SocketAddress,
         },
+        ready::Ready,
     };
 
     use super::Router;
     use crate::{
-        BackendConnectionError, L7Proxy,
+        BackendConnectionError, L7Proxy, Protocol, ProxySession, RetrieveClusterError,
+        SessionMetrics, SessionResult,
         backends::{Backend, max_connections_tests::cluster_count},
         http::{HttpListener, HttpProxy},
         metrics::names,
         pool::Pool,
         protocol::{
+            SessionState,
             http::parser::Method,
             mux::{
-                BackendId, BackendRegistry, BackendStatus, Connection, Context, Position,
-                StreamState,
+                BackendId, BackendRegistry, BackendStatus, Connection, Context, Mux, MuxSetup,
+                Position, StreamState,
                 buffer_source::PoolBufferSource,
-                h2::H2ConnectionConfig,
+                h2::{self, H2ConnectionConfig},
                 h2_flood_detector::H2FloodConfig,
                 router::{ConnectPlan, ConnectStep, IpGateVerdict, RoutingView},
                 shared::{EndStreamAction, end_stream_decision},
             },
         },
+        server::ListenSession,
         socket::SessionTcpStream,
+        timer::TimeoutContainer,
+        transport::MemoryTransport,
     };
+
+    /// A whole session whose client is held in memory, and whose backends are sockets.
+    type MemoryMux = Mux<MemoryTransport, HttpListener, SessionTcpStream>;
 
     /// Unwrap a step these fixtures can only produce one way.
     ///
@@ -5984,6 +6083,84 @@ mod backend_selection_order_tests {
             "with no cluster or global override the resolved Retry-After is 0, which is \
              stashed as None so the 429 mapping elides the header rather than sending 0"
         );
+    }
+
+    /// A request that is only sent to HTTPS never asks for one of the connections that its
+    /// cluster gives to an address: it opens none to a backend. A client that comes back
+    /// over TLS finds them all, and one at its limit still gets the redirect, not a 429.
+    ///
+    /// TO SEE THIS RED: in `Router::plan_connect`, answer the redirect of the cluster
+    /// behind the limit instead of before it.
+    #[test]
+    fn a_redirect_to_https_takes_no_connection_of_the_limit_per_address() {
+        let fixture = routing_fixture();
+        let sessions = fixture.proxy.borrow().sessions();
+        let source: SocketAddr = "203.0.113.7:51000"
+            .parse()
+            .expect("test source address must parse");
+        let cluster = |https_redirect| {
+            HashMap::from([(
+                H1_CLUSTER.into(),
+                Cluster {
+                    cluster_id: H1_CLUSTER.to_owned(),
+                    https_redirect,
+                    max_connections_per_ip: Some(1),
+                    ..Default::default()
+                },
+            )])
+        };
+        let plan = |https_redirect| {
+            let mut context = Context::new(
+                Ulid::generate(),
+                Rc::downgrade(&fixture.pool),
+                fixture.listener.clone(),
+                Some(source),
+                "127.0.0.1:80"
+                    .parse()
+                    .expect("test public address must parse"),
+            );
+            let stream_id = context
+                .create_stream(Ulid::generate(), 65_535)
+                .expect("the test pool must hand out a stream");
+            let stream = &mut context.streams[stream_id];
+            stream.state = StreamState::Link;
+            stream.context.authority = Some(H1_AUTHORITY.to_owned());
+            stream.context.path = Some("/".to_owned());
+            stream.context.method = Some(Method::Get);
+            Router::new(Duration::from_secs(10), Duration::from_secs(10)).plan_connect(
+                stream_id,
+                &mut context,
+                &RoutingView::new(&cluster(https_redirect), ListenerType::Http),
+            )
+        };
+        let gate = |token, step| match step {
+            Ok(ConnectStep::CheckIpLimit(resume)) => {
+                super::super::consult_ip_gate(&sessions, token, &H1_CLUSTER.into(), &resume)
+            }
+            step => panic!("a request to forward asks for a connection, got {step:?}"),
+        };
+
+        // The only connection of the address is free, then taken.
+        for taken in [false, true] {
+            for _ in 0..3 {
+                let step = plan(true);
+                assert!(
+                    matches!(
+                        step,
+                        Err(BackendConnectionError::RetrieveClusterError(
+                            RetrieveClusterError::HttpsRedirect
+                        ))
+                    ),
+                    "taken: {taken}, {step:?}"
+                );
+            }
+            let verdict = gate(Token(1 + usize::from(taken)), plan(false));
+            assert_eq!(
+                matches!(verdict, IpGateVerdict::Admitted),
+                !taken,
+                "taken: {taken}"
+            );
+        }
     }
 
     /// A source holding a whole subnet defeats the per-(cluster, source-IP)
@@ -7563,6 +7740,189 @@ mod backend_selection_order_tests {
             EndStreamAction::SendDefault(502),
             "a request lost on a dialled connection is not replayed"
         );
+    }
+
+    /// A request that goes on a connection already open counts in `backend.pool.hit`, and
+    /// one that needs a new connection in `backend.pool.miss`.
+    ///
+    /// TO SEE THIS RED: in `Router::decide_after_gate`, drop either increment, or swap the
+    /// two.
+    #[test]
+    fn a_reused_connection_counts_as_a_hit_and_a_new_one_as_a_miss() {
+        let counts =
+            || [names::backend::POOL_HIT, names::backend::POOL_MISS].map(h2::tests::proxy_counter);
+        let start = counts();
+        let moved = || {
+            let now = counts();
+            [now[0] - start[0], now[1] - start[1]]
+        };
+        let fixture = routing_fixture();
+        let (mut router, mut context, stream_id, _peer) = attached_to_a_pooled_connection(&fixture);
+        assert_eq!(moved(), [1, 0]);
+
+        lose_the_pooled_connection(&mut router, &mut context, stream_id, b"");
+        let plan = plan_again(&mut router, &mut context, stream_id, &fixture);
+        assert!(
+            matches!(plan, Ok(ConnectPlan::Dial { .. })),
+            "premise: no connection is pooled any more, got {plan:?}"
+        );
+        assert_eq!(moved(), [1, 1]);
+    }
+
+    /// A request is given up once it used all its attempts, and then counts once in
+    /// `backend.connect.retries_exhausted`, for its cluster.
+    ///
+    /// TO SEE THIS RED: drop `incr!(names::backend::CONNECT_RETRIES_EXHAUSTED, …)` from
+    /// `Router::plan_connect`.
+    #[test]
+    fn a_request_that_used_all_its_attempts_is_counted_once() {
+        let given_up = || cluster_count(H1_CLUSTER, names::backend::CONNECT_RETRIES_EXHAUSTED);
+        let fixture = routing_fixture();
+        let (mut router, mut context, stream_id, _peer) = attached_to_a_pooled_connection(&fixture);
+        lose_the_pooled_connection(&mut router, &mut context, stream_id, b"");
+        // Its first attempt was on the pooled connection.
+        for attempt in 2..=DEFAULT_MAX_CONNECTION_ATTEMPTS {
+            let plan = plan_again(&mut router, &mut context, stream_id, &fixture);
+            assert!(
+                matches!(plan, Ok(ConnectPlan::Dial { .. })),
+                "attempt {attempt}: {plan:?}"
+            );
+            assert_eq!(given_up(), 0, "attempt {attempt}");
+        }
+        let plan = plan_again(&mut router, &mut context, stream_id, &fixture);
+        assert!(
+            matches!(plan, Err(BackendConnectionError::MaxConnectionRetries(_))),
+            "{plan:?}"
+        );
+        assert_eq!(given_up(), 1);
+    }
+
+    /// The whole session of an HTTP/1.1 client that already sent a request for `host`, in
+    /// front of the frontends of `fixture`. `accept` sets what the session knows of its
+    /// connection before it creates its stream.
+    fn session_of_a_client(
+        fixture: &RoutingFixture,
+        host: &str,
+        accept: impl FnOnce(&mut Context<HttpListener>),
+    ) -> MemoryMux {
+        let timeout = Duration::from_secs(10);
+        let mut context = Context::new(
+            Ulid::generate(),
+            Rc::downgrade(&fixture.pool),
+            fixture.listener.clone(),
+            None,
+            "127.0.0.1:80".parse().expect("test address must parse"),
+        );
+        accept(&mut context);
+        let setup = MuxSetup {
+            frontend_token: Token(0),
+            context,
+            timeout: TimeoutContainer::new_empty(timeout),
+            backends: fixture.backends.clone(),
+            configured_frontend_timeout: timeout,
+            configured_backend_timeout: timeout,
+            configured_connect_timeout: timeout,
+        };
+        let client = MemoryTransport {
+            arrived: format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").into_bytes(),
+            room: usize::MAX,
+            ..Default::default()
+        };
+        setup
+            .http1(client, Ulid::generate())
+            .expect("the test pool must hand out a stream")
+    }
+
+    /// Give `mux` its events, turn after turn, until its client has an answer or the session
+    /// closes.
+    fn answer_of(fixture: &RoutingFixture, mut mux: MemoryMux) -> String {
+        let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(ListenSession {
+            protocol: Protocol::HTTPListen,
+        }));
+        for _ in 0..100 {
+            let dialled: Vec<Token> = mux
+                .router
+                .backends
+                .iter()
+                .map(|(token, _)| *token)
+                .collect();
+            for token in dialled {
+                mux.update_readiness(token, Ready::WRITABLE | Ready::ERROR | Ready::HUP);
+            }
+            mux.update_readiness(Token(0), Ready::READABLE | Ready::WRITABLE);
+            let metrics = &mut SessionMetrics::new(None);
+            let result = mux.ready(session.clone(), fixture.proxy.clone(), metrics);
+            let sent = &mux.frontend.socket_handler_mut().sent;
+            if result != SessionResult::Continue || !sent.is_empty() {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&mux.frontend.socket_handler_mut().sent).into_owned()
+    }
+
+    /// A request whose backend refuses every connection is answered 503, and that is no
+    /// error of the session: it does not count in `http.errors`, however many times the
+    /// dial was tried.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::handle_write`
+    /// (`crates/lib/src/protocol/mux/h1.rs`), log the request that ends there
+    /// (`H1::Complete`) as an error.
+    #[test]
+    fn a_backend_that_refuses_connections_does_not_count_in_the_http_errors() {
+        // Bound, so that nobody takes the port, and not listening.
+        let refusing = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+            .expect("a socket must open");
+        let any_port: SocketAddr = "127.0.0.1:0".parse().expect("test address must parse");
+        refusing
+            .bind(&any_port.into())
+            .expect("a loopback port must be free");
+        let address = refusing
+            .local_addr()
+            .ok()
+            .and_then(|address| address.as_socket())
+            .expect("a bound socket has an address");
+        let fixture = routing_fixture();
+        fixture.backends.borrow_mut().add_backend(
+            H1_CLUSTER,
+            Backend::new("refusing", address, None, None, None),
+        );
+
+        let sent = answer_of(
+            &fixture,
+            session_of_a_client(&fixture, H1_AUTHORITY, |_| ()),
+        );
+        assert!(sent.starts_with("HTTP/1.1 503 "), "{sent:?}");
+        let count = |name| cluster_count(H1_CLUSTER, name);
+        assert!(
+            count(names::backend::CONNECTIONS_ERROR) > 0,
+            "premise: the backend refused a connection"
+        );
+        assert_eq!(count(names::http::STATUS_5XX), 1, "premise: it is logged");
+        assert_eq!(count(names::http::ERRORS), 0);
+    }
+
+    /// Over TLS, an HTTP/1.1 client is held to the names of the certificate that it was
+    /// served, like an HTTP/2 one: a request for another `Host` is answered 421, although a
+    /// frontend serves that host.
+    ///
+    /// TO SEE THIS RED: in `Router::route_from_request`, ask for the match only when
+    /// `tls_alpn` is `h2`.
+    #[test]
+    fn an_http1_request_for_a_host_outside_the_certificate_is_answered_421() {
+        for (certificate, status) in [(H1_AUTHORITY, 503), (H2_AUTHORITY, 421)] {
+            let fixture = routing_fixture();
+            let mux = session_of_a_client(&fixture, H1_AUTHORITY, |context| {
+                context.tls_server_name = Some(certificate.to_owned());
+                context.tls_cert_names = Some(vec![certificate.to_owned()].into());
+                context.tls_alpn = Some("http/1.1");
+            });
+            // No backend serves the host: the request that is let through is answered 503.
+            let sent = answer_of(&fixture, mux);
+            assert!(
+                sent.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{certificate}: {sent:?}"
+            );
+        }
     }
 
     /// The bytes the tests below replay.

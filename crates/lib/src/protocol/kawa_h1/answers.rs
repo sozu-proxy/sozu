@@ -2156,6 +2156,33 @@ mod tests {
         }
     }
 
+    /// The opposite case: what a page may only say in its body is refused in a header. The
+    /// message and the octets of a request that did not parse are such text.
+    ///
+    /// TO SEE THIS RED: drop the `valid_in_header` check from `Template::new`, or let one
+    /// of these variables in a header in `HttpAnswers::template`.
+    #[test]
+    fn a_page_with_body_only_text_in_a_header_is_refused() {
+        for (status, variable) in [
+            ("400", "MESSAGE"),
+            ("400", "SUCCESSFULLY_PARSED"),
+            ("400", "PARTIALLY_PARSED"),
+            ("400", "INVALID"),
+            ("503", "MESSAGE"),
+        ] {
+            let page = |header: &str, body: &str| {
+                let page = format!("HTTP/1.1 {status} No\r\nX-Why: {header}\r\n\r\n{body}");
+                HttpAnswers::template(status, &page)
+            };
+            let variable_name = format!("%{variable}");
+            page("because", &variable_name).expect("the body of the page may hold it");
+            match page(&variable_name, "") {
+                Err((_, TemplateError::NotAllowedInHeader(name))) => assert_eq!(name, variable),
+                other => panic!("{status}, {variable}: {other:?}"),
+            }
+        }
+    }
+
     /// `Template::new` enforces `VariableOnce` semantics: a one-shot
     /// variable referenced twice must error at compile time.
     #[test]

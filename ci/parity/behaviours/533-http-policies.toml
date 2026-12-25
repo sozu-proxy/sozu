@@ -198,17 +198,17 @@ tests = [
 [[behaviour]]
 name = "A non-zero basic_auth_max_credential_bytes changes the largest credential accepted"
 tests = []
-gap = "Tests only set the limit to zero, which keeps the default, and check sizes against that default."
+gap = "No test of the initial state. `basic_auth_credential_limit::the_largest_credentials_are_those_of_the_configuration` proves it since."
 
 [[behaviour]]
 name = "A redirect Location leaves out the port when it is the default one of its scheme, 80 for http and 443 for https"
 tests = []
-gap = "The redirect tests that set a port use only 8443 or 2."
+gap = "No test of the initial state. `router::tests::a_redirect_goes_to_the_scheme_asked_for_and_names_no_default_port` proves it since."
 
 [[behaviour]]
 name = "A redirect whose redirect_scheme is use-http points to an http Location"
 tests = []
-gap = "No test gives a frontend use-http; only use-https and use-same are exercised."
+gap = "No test of the initial state. `router::tests::a_redirect_goes_to_the_scheme_asked_for_and_names_no_default_port` proves it since."
 
 [[behaviour]]
 name = "A request header an operator adds reaches the backend, over HTTP/1.1 and HTTP/2"

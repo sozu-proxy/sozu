@@ -4271,6 +4271,7 @@ mod sni_routing_tests {
 
     use super::*;
     use crate::{
+        DrainedSession, SoftStopDrain,
         backends::max_connections_tests::cluster_count,
         retry::RetryPolicy,
         testing::{ServerParts, prebuild_server, provide_port},
@@ -7068,6 +7069,41 @@ mod sni_routing_tests {
         assert!(
             !memory.sessions.borrow().slab.contains(back_token.0),
             "a closed session gives the backend's token back"
+        );
+    }
+
+    /// `drain_timeout_seconds` set on a running listener holds for the sessions that it has
+    /// already: a soft stop, which closed them at once, keeps them for as long.
+    ///
+    /// To SEE THIS RED: drop `drain_timeout_seconds` from `TcpListener::update_config`.
+    #[test]
+    fn a_drain_set_at_runtime_keeps_the_open_sessions() {
+        let memory = MemorySession::new(b"ping", 1);
+        assert!(memory.event(memory.front_token, Ready::READABLE | Ready::WRITABLE));
+        let soft_stop_at = Instant::now();
+        let now = soft_stop_at + Duration::from_secs(10);
+        let drain = || {
+            let mut session = memory.session.borrow_mut();
+            session.soft_stop_drain(soft_stop_at, now)
+        };
+
+        assert_eq!(drain(), SoftStopDrain::Close);
+        let listener = memory.session.borrow().listener.clone();
+        let address = listener.borrow().address.into();
+        listener
+            .borrow_mut()
+            .update_config(&UpdateTcpListenerConfig {
+                address,
+                drain_timeout_seconds: Some(30),
+                ..Default::default()
+            })
+            .expect("a drain timeout alone is a valid patch");
+        assert_eq!(
+            drain(),
+            SoftStopDrain::Draining {
+                kind: DrainedSession::Tcp,
+                remaining: Duration::from_secs(20),
+            }
         );
     }
 

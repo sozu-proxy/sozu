@@ -64,4 +64,4 @@ tests = [
 [[behaviour]]
 name = "A request whose only cookie is the sticky one reaches an HTTP/1.1 backend with an empty Cookie header"
 tests = []
-gap = "Every test that sends a sticky cookie sends another cookie beside it."
+gap = "No test of the initial state. Such a request has no Cookie header any more, since the fix that came with `a_lone_session_cookie_leaves_no_cookie_line`."
