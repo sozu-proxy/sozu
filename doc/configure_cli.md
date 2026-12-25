@@ -446,11 +446,12 @@ smallest channels. The supervisor log records the full failure details.
 Custom command-socket clients should wait for a terminal reply before sending
 another command, as the CLI does. The server dispatches complete requests in
 receive order. Reply frames carry no request ID, and asynchronous commands
-can complete in a different order. The main logs and closes a connection if a
-reply exceeds `max_command_buffer_size` or its deferred reply queue exceeds
-twice that size, counting identical consecutive replies once. If a main
-upgrade reports deferred client replies, let the affected connection drain
-and retry the upgrade.
+can complete in a different order. The main replaces a reply that exceeds
+`max_command_buffer_size` with a failure that names this key, and logs it. It
+logs and closes a connection if its deferred reply queue exceeds twice that
+size, counting identical consecutive replies once. If a main upgrade reports
+deferred client replies, let the affected connection drain and retry the
+upgrade.
 
 After the worker drain, a replacement retained after failed
 batched listener setup goes straight to process exit verification, even with

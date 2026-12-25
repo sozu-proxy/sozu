@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:response-too-long -->
+
+### Fixed
+
+- A `sozu` command whose answer is longer than `max_command_buffer_size` (2 MB by default) says so. The main process closed the connection, and the command said `could not read message on a blocking channel: no byte left to read on the channel`: only the log of the main process told why. A large configuration meets it with `sozu frontend list`. `sozu metrics get` tells why a worker is missing from its totals: the same limit, for example.
+
 <!-- changelog-slot:connection-limit-show -->
 
 ### Fixed

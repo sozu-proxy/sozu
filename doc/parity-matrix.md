@@ -19,7 +19,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [Command protocol](#command-protocol) | 16 | 141 | 3 |  | 1 |
 | [Configuration state](#configuration-state) | 16 | 176 | 12 | 6 | 5 |
 | [Protected health-check headers](#protected-health-check-headers) | 10 | 180 | 3 |  | 1 |
-| [Main process](#main-process) | 36 | 232 | 32 |  | 16 |
+| [Main process](#main-process) | 37 | 232 | 32 |  | 17 |
 | [Hot upgrade](#hot-upgrade) | 10 | 106 | 40 |  | 3 |
 | [Command line](#command-line) | 12 | 49 | 13 |  | 3 |
 | [`sozu top`](#sozu-top) | 9 | 52 | 2 |  |  |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1353 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1354 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -194,6 +194,7 @@ The supervisor: it validates a request, spreads it over the workers, gathers the
 | The file of the audit trail loses the rights beyond `0640` at a start, gains none, and a target that is no regular file keeps its mode<br><sub>**Gap:** The initial state set every existing target to `0640`, which opened a `0600` file to its group. `an_audit_log_file_never_gains_a_right` and `an_audit_target_that_is_no_regular_file_keeps_its_mode` came with the fix.</sub> |  |  |  |  |
 | The audit trail says how an order ended when the main process stops before its workers answer<br><sub>**Gap:** The initial state wrote no last line for such an order, and a state load or a protected health check has no other. `the_trail_of_an_order_has_its_end_when_the_main_process_stops_before` and a case of `a_protected_change_is_on_the_audit_trail_without_its_values` came with the fix, and the simulation `main_process_simulation` after it.</sub> |  |  |  |  |
 | The audit trail says how an order ended, in the name of the client that sent it, even if this client has left<br><sub>**Gap:** The initial state wrote no last line once the client had left. `the_trail_of_an_order_is_the_same_whether_its_author_waits_or_leaves` and `a_new_main_process_signs_the_end_of_an_order_with_its_author` came with the fix, and the simulation `main_process_simulation` after it.</sub> |  |  |  |  |
+| A client whose answer is longer than a channel can carry reads a failure that names the limit, and stays connected<br><sub>**Gap:** The initial state closed the connection, and only the log of the main process told why. `an_answer_too_long_for_the_channel_is_replaced_by_a_failure` came with the fix.</sub> |  |  |  |  |
 | A client session survives a malformed or partial frame, and closes on an oversized one<br><sub>`sozu::command::sessions::tests::client_session_*`</sub><br><sub>`sozu::command::sessions::tests::oversized_worker_order_*`</sub><br><sub>`sozu::command::server::tests::a_bulk_scatter_*`</sub><br><sub>`sozu::command::server::tests::client_channel_initial_capacity_*`</sub><br><sub>`sozu::command::server::tests::stopping_main_does_not_wait_forever_*`</sub> | 10 |  |  |  |
 | A dead worker is reaped, removed and replaced, at a bounded pace<br><sub>`sozu::command::server::tests::a_*worker*`</sub><br><sub>`sozu::command::server::tests::a_failed_*`</sub><br><sub>`sozu::command::server::tests::clos*`</sub><br><sub>`sozu::command::server::tests::the_spawn_delay_*`</sub><br><sub>`sozu::command::server::tests::unconfirmed_*`</sub><br><sub>`sozu::command::server::tests::an_*`</sub><br><sub>`sozu::command::server::tests::terra_regression_*`</sub><br><sub>`sozu::command::server::tests::regression_*`</sub><br><sub>`sozu::command::server::tests::a_successful_kill_request_*`</sub><br><sub>`sozu::command::server::tests::a_state_file_cannot_give_orders_*`</sub><br><sub>`sozu::command::sessions::tests::new_worker_session_*`</sub><br><sub>`sozu::command::sessions::tests::dropping_paused_worker_*`</sub><br><sub>`broken_stdout_e2e::*`</sub> | 35 | 1 |  |  |
 | Task deadlines wake the main process and are charged for the time a handoff takes<br><sub>`sozu::command::server::tests::poll_*`</sub><br><sub>`sozu::command::server::tests::task_*`</sub><br><sub>`sozu::command::server::tests::stalled_listener_forward_*`</sub><br><sub>`sozu::command::server::tests::zero_worker_timeout_*`</sub><br><sub>`sozu::command::requests::load_state_rollback_tests::a_bulk_replay_*`</sub> | 9 |  |  |  |

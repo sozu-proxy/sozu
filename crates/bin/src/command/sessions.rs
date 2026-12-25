@@ -363,10 +363,31 @@ impl<S: ChannelStream> ClientSession<S> {
     /// Append after all earlier responses. The back buffer is the fast path.
     /// The overflow budget holds the equivalent of two full frames, charging
     /// identical consecutive replies once so a shared stop can finish in order.
-    pub(super) fn queue_response(&mut self, response: Response, mut count: usize) -> bool {
+    ///
+    /// No channel can carry a response longer than its ceiling
+    /// (`max_command_buffer_size`): the client is told so with a failure in its
+    /// place, as a worker does with its own. One that is no answer yet is dropped.
+    pub(super) fn queue_response(&mut self, mut response: Response, mut count: usize) -> bool {
         debug_assert!(count > 0);
         if self.channel.readiness.is_error() || self.channel.readiness.is_hup() {
             return false;
+        }
+        let frame_len = response.encoded_len() + delimiter_size();
+        let max = self.channel.max_buffer_size();
+        if frame_len > max {
+            error!(
+                "Dropping a response to client {}: its {} bytes exceed the {} bytes the command \
+                 channel can carry (max_command_buffer_size)",
+                self.id, frame_len, max
+            );
+            if response.status() == ResponseStatus::Processing {
+                return true;
+            }
+            let message = format!(
+                "the response of {frame_len} bytes exceeds the {max} bytes the command channel \
+                 can carry (max_command_buffer_size)"
+            );
+            response = Response::new(ResponseStatus::Failure, message, None);
         }
         if self.deferred_responses.is_empty() {
             match self.write_responses(&response, &mut count) {
@@ -377,7 +398,6 @@ impl<S: ChannelStream> ClientSession<S> {
         }
 
         let frame_len = response.encoded_len() + delimiter_size();
-        let max = self.channel.max_buffer_size();
         if frame_len > max {
             error!(
                 "could not queue response for client {}: {}-byte frame exceeds {}-byte ceiling",
@@ -2391,6 +2411,59 @@ mod tests {
         assert!(
             peer.read_message().is_err(),
             "retrying admission must not duplicate the terminal response"
+        );
+    }
+
+    /// A client whose answer is longer than what a channel can carry reads why, and
+    /// stays: the main process closed its connection, and the command said that no
+    /// byte was left to read. A step of an order that is too long is left out, since
+    /// the answer comes behind it.
+    ///
+    /// TO SEE THIS RED: in `ClientSession::queue_response`, queue the response
+    /// whatever its length. Measured: the client gets nothing and its session ends.
+    #[test]
+    fn an_answer_too_long_for_the_channel_is_replaced_by_a_failure() {
+        let (channel, mut peer): (Channel<Response, Request>, Channel<Request, Response>) =
+            Channel::generate_nonblocking(64, 512).expect("could not generate client channels");
+        let mut client = ClientSession::new(
+            channel,
+            1,
+            Token(1),
+            PeerCred::default(),
+            None,
+            None,
+            Arc::from("/tmp/sozu-test.sock"),
+        );
+        let of = |status, length: usize| Response::new(status, "x".repeat(length), None);
+        let mut answers = |response: Response| {
+            assert!(client.queue_response(response, 1));
+            client.update_readiness(Ready::WRITABLE);
+            assert!(matches!(client.ready(), ClientResult::NothingToDo));
+            peer.handle_events(Ready::READABLE);
+            peer.run().expect("the channel of the client");
+            std::iter::from_fn(|| peer.read_message().ok()).collect::<Vec<_>>()
+        };
+
+        // The longest answer that fits behind the length of the frame, the status
+        // and what announces the text.
+        let longest = of(ResponseStatus::Ok, 512 - 8 - 2 - 3);
+        assert_eq!(answers(longest.to_owned()), [longest]);
+
+        let refused = answers(of(ResponseStatus::Ok, 512 - 8 - 2 - 2));
+        assert_eq!(refused.len(), 1, "one answer: {refused:?}");
+        assert_eq!(refused[0].status(), ResponseStatus::Failure);
+        assert_eq!(
+            refused[0].message,
+            "the response of 513 bytes exceeds the 512 bytes the command channel can carry \
+             (max_command_buffer_size)"
+        );
+
+        assert_eq!(answers(of(ResponseStatus::Processing, 600)), []);
+        let done = of(ResponseStatus::Ok, 4);
+        assert_eq!(
+            answers(done.to_owned()),
+            [done],
+            "the client is still served"
         );
     }
 

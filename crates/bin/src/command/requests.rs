@@ -5906,9 +5906,12 @@ impl GatheringTask for QueryMetricsTask {
         }
 
         let expected_workers = self.gatherer.expected_responses;
-        let workers_metrics: BTreeMap<String, WorkerMetrics> = self
+        let (refusals, answers): (Vec<_>, Vec<_>) = self
             .gatherer
             .responses
+            .into_iter()
+            .partition(|(_, response)| response.status() == ResponseStatus::Failure);
+        let workers_metrics: BTreeMap<String, WorkerMetrics> = answers
             .into_iter()
             .filter_map(
                 |(worker_id, worker_response)| match worker_response.content {
@@ -5919,7 +5922,12 @@ impl GatheringTask for QueryMetricsTask {
                 },
             )
             .collect();
-        let message = aggregated_metrics_message(&self.options, &workers_metrics, expected_workers);
+        let message = aggregated_metrics_message(
+            &self.options,
+            &workers_metrics,
+            expected_workers,
+            &worker_answers(&refusals),
+        );
 
         let mut aggregated_metrics = AggregatedMetrics {
             main: main_metrics,
@@ -5952,7 +5960,8 @@ fn main_process_metrics(options: &QueryMetricsOptions) -> BTreeMap<String, Filte
     })
 }
 
-/// What a client is told beside the metrics it gets: what is missing from them.
+/// What a client is told beside the metrics it gets: what is missing from them, and why
+/// when a worker said it (`refusals`).
 ///
 /// It stays a success, because what the other workers measured is worth having: a scrape
 /// must not lose every worker for a slow one, and a cluster without a metric may only be
@@ -5961,6 +5970,7 @@ fn aggregated_metrics_message(
     options: &QueryMetricsOptions,
     workers: &BTreeMap<String, WorkerMetrics>,
     expected_workers: usize,
+    refusals: &[String],
 ) -> String {
     let mut message = if workers.len() < expected_workers {
         format!(
@@ -5970,6 +5980,9 @@ fn aggregated_metrics_message(
     } else {
         "Successfully aggregated all metrics".to_owned()
     };
+    for refusal in refusals {
+        message.push_str(&format!(". Worker {refusal}"));
+    }
 
     let clusters = || workers.values().flat_map(|worker| &worker.clusters);
     let unknown_clusters = options
@@ -6103,9 +6116,10 @@ mod query_metrics_completion_tests {
         );
     }
 
-    /// The sums of the workers that answered were given as those of all of them.
+    /// The sums of the workers that answered were given as those of all of them. A worker
+    /// says why it gives no metrics, for example when they are too long for the channel.
     ///
-    /// TO SEE THIS RED: give `workers.len()` for `expected_workers`.
+    /// TO SEE THIS RED: give `workers.len()` for `expected_workers`, or no `refusals`.
     #[test]
     fn a_worker_without_an_answer_is_counted_in_the_message() {
         let replies = vec![
@@ -6115,7 +6129,8 @@ mod query_metrics_completion_tests {
         let response = finish(QueryMetricsOptions::default(), replies);
         assert_eq!(
             response.message,
-            "Aggregated the metrics of 1 out of 2 workers, the others did not give theirs"
+            "Aggregated the metrics of 1 out of 2 workers, the others did not give theirs. \
+             Worker 1: no"
         );
         let content = response.content.and_then(|content| content.content_type);
         let Some(ContentType::Metrics(metrics)) = content else {
