@@ -32,7 +32,9 @@
 //!    under way end as if their time were over.
 //! 10. A saved state holds the whole configuration. With `automatic_state_save`, so does
 //!     the file of `saved_state` once a client changed something and nothing moves any
-//!     more, and when the main process stops.
+//!     more, and when the main process stops. If the main process could not read that
+//!     file to its end when it started, a copy of it stays beside. There is no more than
+//!     one copy each time that a record was not read, was refused or was undone.
 //! 11. The audit trail says what each client asked for, then how it ended, once and in
 //!     the name of this client, even if it has left.
 //!
@@ -111,6 +113,7 @@ const MAIN_STOPPED: &str = "the main process stops after its workers";
 const STOP_GIVEN_UP: &str = "the main process stays because a worker does not end";
 const LOADED: &str = "a saved state is loaded";
 const FOLLOWED: &str = "the file of the saved state follows the changes of the clients";
+const KEPT: &str = "a state file that was not all loaded is kept beside the new one";
 const SAVED_LAST: &str = "the main process stops with a change that it has yet to save";
 const LEFT_UNANSWERED: &str = "the main process stops before the order of a client is over";
 const LEASED_BY_SOME: &str = "some workers take a lease that another one refuses";
@@ -276,6 +279,7 @@ impl Model for World {
             STOP_GIVEN_UP,
             LOADED,
             FOLLOWED,
+            KEPT,
             SAVED_LAST,
             LEFT_UNANSWERED,
             LEASED_BY_SOME,

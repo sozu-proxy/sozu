@@ -48,6 +48,7 @@ use sozu_lib::{
     router::{MAX_HOSTNAME_LENGTH, pattern_trie::TrieNode, render_hsts},
     tls::build_validated_certificate,
 };
+use tempfile::NamedTempFile;
 
 use crate::command::{
     rollback::{
@@ -1378,6 +1379,7 @@ fn save_state(server: &mut Server, client: &mut ClientSession, path: &str) {
     debug!("saving state to file {}", &path.display());
     match write_state_file(&server.state, &path) {
         Ok(count) => {
+            server.note_state_file(&path, true);
             let (verb, counter) = audit_verb!("state_saved");
             audit_emit_inline(
                 server,
@@ -1430,6 +1432,8 @@ pub(crate) enum SaveStateError {
     Write(sozu_command_lib::state::StateError),
     #[error("Failed writing state to file: could not move it to {0}: {1}")]
     Persist(PathBuf, IoError),
+    #[error("Cannot copy {0}, some records of which may not be loaded, before replacing it: {1}")]
+    Keep(PathBuf, IoError),
 }
 
 /// Write the state to `path`, readable by its owner only.
@@ -1455,19 +1459,7 @@ pub(crate) fn write_state_file(state: &ConfigState, path: &Path) -> Result<usize
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(SaveStateError::Create(path.to_owned(), error)),
     }
-    // Only `/` has no parent, and it is not a regular file.
-    let Some(directory) = path.parent() else {
-        return Err(SaveStateError::NotARegularFile(path.to_owned()));
-    };
-
-    // `O_CREAT | O_EXCL` under a random name: never an existing file, never
-    // through a symbolic link. The umask can only narrow the mode further.
-    let mut file = tempfile::Builder::new()
-        .prefix(".sozu-state-")
-        .suffix(".tmp")
-        .permissions(Permissions::from_mode(STATE_FILE_MODE))
-        .tempfile_in(directory)
-        .map_err(|error| SaveStateError::Create(path.to_owned(), error))?;
+    let mut file = new_state_file(path)?;
 
     // Dropping `file` on any error below removes the temporary file.
     let count = state
@@ -1476,11 +1468,32 @@ pub(crate) fn write_state_file(state: &ConfigState, path: &Path) -> Result<usize
     file.persist(path)
         .map_err(|persist| SaveStateError::Persist(path.to_owned(), persist.error))?;
 
-    // Make the rename durable. Best effort: the dump itself is already synced.
-    if let Ok(directory) = File::open(directory) {
+    sync_directory(path);
+    Ok(count)
+}
+
+/// Make what was just renamed to `path` durable. Best effort: the file itself is
+/// already synced.
+pub(crate) fn sync_directory(path: &Path) {
+    if let Some(Ok(directory)) = path.parent().map(File::open) {
         let _ = directory.sync_all();
     }
-    Ok(count)
+}
+
+/// A new file beside `path`, readable by its owner only, removed when it is dropped.
+pub(crate) fn new_state_file(path: &Path) -> Result<NamedTempFile, SaveStateError> {
+    // Only `/` has no parent, and it is not a regular file.
+    let Some(directory) = path.parent() else {
+        return Err(SaveStateError::NotARegularFile(path.to_owned()));
+    };
+    // `O_CREAT | O_EXCL` under a random name: never an existing file, never
+    // through a symbolic link. The umask can only narrow the mode further.
+    tempfile::Builder::new()
+        .prefix(".sozu-state-")
+        .suffix(".tmp")
+        .permissions(Permissions::from_mode(STATE_FILE_MODE))
+        .tempfile_in(directory)
+        .map_err(|error| SaveStateError::Create(path.to_owned(), error))
 }
 
 /// change logging level on the main process, and on all workers
@@ -5949,6 +5962,10 @@ fn load_state_from(
     // the tally only needs to reach the operator, which the `return_processing`
     // below does.
     let mut skipped_invalid = 0usize;
+    // Those of them that the state refused for the sake of an object that it holds
+    // already. The configuration file is loaded first, and its settings win
+    // (`doc/configure.md`): the state file is not kept for that.
+    let mut outranked = 0usize;
     let mut deferral = PortConflictDeferral::default();
 
     let status = loop {
@@ -6024,6 +6041,7 @@ fn load_state_from(
             task_id,
             &mut scatter_request_counter,
             &mut skipped_invalid,
+            &mut outranked,
         );
     };
 
@@ -6035,6 +6053,7 @@ fn load_state_from(
                 task_id,
                 &mut scatter_request_counter,
                 &mut skipped_invalid,
+                &mut outranked,
             );
         }
     }
@@ -6045,6 +6064,7 @@ fn load_state_from(
                 task_id,
                 bulk_replay_timeout(worker_timeout, scatter_request_counter),
             );
+            server.note_state_file(Path::new(path), skipped_invalid == outranked);
             if skipped_invalid > 0 {
                 // sozu#1313: the load is deliberately NOT aborted — every valid
                 // entry still applies — but the operator must learn that the
@@ -6075,6 +6095,7 @@ fn load_state_from(
                     },
                 );
             }
+            server.note_state_file(Path::new(path), false);
             // The records before the one that cannot be read stay applied, and
             // `LoadStateTask::on_finish` will not run.
             server.mark_state_changed(client.is_some());
@@ -6107,6 +6128,7 @@ fn apply_saved_entry(
     task_id: usize,
     scatter_request_counter: &mut usize,
     skipped_invalid: &mut usize,
+    outranked: &mut usize,
 ) {
     // A frontend removal in the file reaches the workers with the position of
     // the frontend the state holds, as a live one does in `worker_request`. A
@@ -6131,6 +6153,10 @@ fn apply_saved_entry(
         // the state refused is just as absent from the loaded state as one
         // validation refused.
         *skipped_invalid += 1;
+        // A state that holds nothing would take it.
+        if ConfigState::new().dispatch(&request).is_ok() {
+            *outranked += 1;
+        }
     } else {
         // The state file decides the clusters it adds, removes or rewrites the
         // health check of: a file-backed order of a cold start never replaces
@@ -6224,6 +6250,9 @@ impl GatheringTask for LoadStateTask {
         // frontend/backend gauges reflect the reverted state.
         let reverted = revert_unacknowledged(server, &gatherer, timed_out);
         server.update_counts();
+        if reverted > 0 || gatherer.has_refused_change(timed_out) {
+            server.note_state_file(Path::new(&path), false);
+        }
         server.mark_state_changed(author.is_some());
         // A timeout is a failure, never a success: entries were left
         // unacknowledged, and the reverts above already assume as much.

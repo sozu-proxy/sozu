@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    fs::remove_file,
+    fs::{self, remove_file},
     ops::ControlFlow,
     rc::Rc,
     time::Duration,
@@ -22,8 +22,8 @@ use sozu_command_lib::{
 };
 
 use crate::{
-    FOLLOWED, LEASED_BY_SOME, LISTENS_AGAIN, LOADED, MAIN_STOPPED, MAIN_UPGRADED, NEVER_ANSWERED,
-    NONE_STARTS, SAVED_LAST, STOP_GIVEN_UP, TWO_AT_ONCE, UNDONE_LATE, UPGRADED,
+    FOLLOWED, KEPT, LEASED_BY_SOME, LISTENS_AGAIN, LOADED, MAIN_STOPPED, MAIN_UPGRADED,
+    NEVER_ANSWERED, NONE_STARTS, SAVED_LAST, STOP_GIVEN_UP, TWO_AT_ONCE, UNDONE_LATE, UPGRADED,
     files::{self, CONFIGURATION, SAVED_STATE, read_records},
     history::{History, Kind, STOP_TASK, Tally},
     machine::{
@@ -170,6 +170,11 @@ pub struct World {
     /// A client changed it since the main process started, or this one replaced
     /// another. With `automatic_state_save`, the file of `saved_state` then follows.
     has_diverged: bool,
+    /// What the file of `saved_state` held when the main process started, if it could
+    /// not read it to its end. An order to save the state there may lose it.
+    unloaded: Option<Vec<u8>>,
+    /// How many times a main process lost a record of a saved state that it loaded.
+    losses: usize,
     /// For each worker, the objects on which it may differ from the main process,
     /// because they did not decide alike.
     pub excused: BTreeMap<u32, BTreeSet<String>>,
@@ -226,6 +231,8 @@ impl World {
             is_stirred: true,
             has_moved: true,
             has_diverged: false,
+            unloaded: None,
+            losses: 0,
             excused: BTreeMap::new(),
         };
         world.has_booted();
@@ -237,11 +244,16 @@ impl World {
         self.timeout = Duration::from_secs(self.config.worker_timeout.into());
         let now = self.machine.clock.get();
         self.push(Kind::Configuration, files::orders_of(&self.config), now);
+        self.unloaded = None;
         let saved_state = self.config.saved_state.to_owned();
-        if let Some((requests, is_whole)) = saved_state.and_then(|path| read_records(&path)) {
+        if let Some(path) = saved_state
+            && let Some((requests, is_whole)) = read_records(&path)
+        {
+            self.count_loss(&requests, is_whole);
             let order = self.push(Kind::SavedState, requests, now);
             if !is_whole {
                 self.history.forget(order);
+                self.unloaded = fs::read(&path).ok();
             }
         }
         for order in &mut self.history.orders {
@@ -306,12 +318,32 @@ impl World {
         self.history.push(kind, requests, now, self.timeout)
     }
 
+    /// The main process is about to load the saved state that holds `requests`. It loses
+    /// what comes after a record that is not whole, and a record that even an empty
+    /// configuration refuses.
+    fn count_loss(&mut self, requests: &[Request], is_whole: bool) {
+        let mut state = self.history.state.clone();
+        let is_lost = |request: &Request| {
+            state.dispatch(request).is_err() && ConfigState::default().dispatch(request).is_err()
+        };
+        if !is_whole || requests.iter().any(is_lost) {
+            self.losses += 1;
+        }
+    }
+
     /// The main process ends the orders that are over at the time `now`, or all those of
     /// its clients if it stops.
     fn conclude(&mut self, now: Duration, stops: bool) {
         for order in self.history.conclude(now, stops, &self.machine) {
             self.has_moved = true;
-            self.trail.ends(order, &self.history.orders[order]);
+            let order_that_ended = &self.history.orders[order];
+            self.trail.ends(order, order_that_ended);
+            let is_success = order_that_ended
+                .tally
+                .is_some_and(|tally| tally.is_success());
+            if matches!(order_that_ended.kind, Kind::SavedState) && !is_success {
+                self.losses += 1;
+            }
         }
     }
 
@@ -531,6 +563,7 @@ impl World {
             }
             RequestType::SaveState(path) => {
                 self.check_saved(path);
+                self.unloaded = None;
                 return Waiting::Known(ResponseStatus::Ok);
             }
             RequestType::QueryClustersHashes(_) => Kind::Hashes(hashes(&self.history.state)),
@@ -584,6 +617,7 @@ impl World {
         let Some((requests, is_whole)) = read_records(path) else {
             return Waiting::Known(ResponseStatus::Failure);
         };
+        self.count_loss(&requests, is_whole);
         let order = self.push(Kind::SavedState, requests, now);
         self.has_diverged = true;
         if is_whole {
@@ -883,6 +917,16 @@ impl World {
         if let Some(path) = path {
             sometimes!(true, FOLLOWED);
             self.check_saved(path);
+            let copies = (1..).map_while(|n| fs::read(format!("{path}.kept-{n}")).ok());
+            let copies: Vec<Vec<u8>> = copies.collect();
+            assert!(copies.len() <= self.losses, "a copy for nothing");
+            if let Some(unloaded) = &self.unloaded {
+                sometimes!(true, KEPT);
+                assert!(
+                    copies.contains(unloaded),
+                    "the records that the main process could not read are lost"
+                );
+            }
         }
     }
 

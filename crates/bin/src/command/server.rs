@@ -1525,6 +1525,7 @@ impl CommandHub {
             events_socket_fd,
             events_sequence,
             rollbacks,
+            loaded_state_file,
         } = upgrade_data.into_snapshot()?;
 
         if workers.iter().any(|worker| {
@@ -1665,6 +1666,7 @@ impl CommandHub {
         // Carried, so a reader sees an upgrade as a gap in `sequence` rather
         // than as a publisher restart.
         server.events_sequence = events_sequence;
+        server.state_save.loaded = loaded_state_file;
         server.rollbacks = RollbackLedger::restore(rollbacks).ok_or_else(|| {
             HubError::InvalidUpgradeSnapshot("two orders hold one rollback ticket".to_owned())
         })?;
@@ -3354,6 +3356,7 @@ impl CommandHub {
                 .map(|listener| listener.as_raw_fd()),
             events_sequence: self.server.events_sequence,
             rollbacks: self.server.rollbacks.snapshot(),
+            loaded_state_file: self.server.state_save.loaded.clone(),
         }))
     }
 }
