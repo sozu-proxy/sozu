@@ -489,6 +489,16 @@ in the log. A main process that stops writes what still waits just before
 whether a change waits, so `PausedCommandHub::activate` marks the state it takes
 over.
 
+A write replaces the whole file, so a record of the file that is not in the state
+would be lost. `StateSave::loaded` names the file whose records are all there.
+`Server::note_state_file` sets it when `load_state_from` read the file to its end and
+lost nothing (a record refused because the state holds the object already is not
+lost), and when `save_state` wrote it. It clears it when the load stopped early, when a
+record was refused, or when `LoadStateTask::on_finish` reverted one. Before it replaces
+any other file, `Server::keep_unloaded_file` copies it to `<file>.kept-<n>`. The
+snapshot of a main upgrade carries the name (`UpgradeSnapshot::loaded_state_file`); a
+main that predates the field gives none, and its file is copied once.
+
 An order still in flight is in `ConfigState`, so a write made for another change
 puts it in the file, as `SaveState` does. Its end marks the state again, also when
 the main process stops and ends the orders in flight itself

@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    fs::remove_file,
+    fs::{self, remove_file},
     ops::ControlFlow,
     rc::Rc,
     time::Duration,
@@ -22,8 +22,8 @@ use sozu_command_lib::{
 };
 
 use crate::{
-    FOLLOWED, LEASED_BY_SOME, LISTENS_AGAIN, LOADED, MAIN_STOPPED, MAIN_UPGRADED, NEVER_ANSWERED,
-    NONE_STARTS, SAVED_LAST, STOP_GIVEN_UP, TWO_AT_ONCE, UNDONE_LATE, UPGRADED,
+    FOLLOWED, KEPT, LEASED_BY_SOME, LISTENS_AGAIN, LOADED, MAIN_STOPPED, MAIN_UPGRADED,
+    NEVER_ANSWERED, NONE_STARTS, SAVED_LAST, STOP_GIVEN_UP, TWO_AT_ONCE, UNDONE_LATE, UPGRADED,
     files::{self, CONFIGURATION, SAVED_STATE, read_records},
     history::{History, Kind, STOP_TASK, Tally},
     machine::{
@@ -170,6 +170,9 @@ pub struct World {
     /// A client changed it since the main process started, or this one replaced
     /// another. With `automatic_state_save`, the file of `saved_state` then follows.
     has_diverged: bool,
+    /// What the file of `saved_state` held when the main process started, if it could
+    /// not load it all. An order to save the state there may lose it.
+    unloaded: Option<Vec<u8>>,
     /// For each worker, the objects on which it may differ from the main process,
     /// because they did not decide alike.
     pub excused: BTreeMap<u32, BTreeSet<String>>,
@@ -226,6 +229,7 @@ impl World {
             is_stirred: true,
             has_moved: true,
             has_diverged: false,
+            unloaded: None,
             excused: BTreeMap::new(),
         };
         world.has_booted();
@@ -237,11 +241,15 @@ impl World {
         self.timeout = Duration::from_secs(self.config.worker_timeout.into());
         let now = self.machine.clock.get();
         self.push(Kind::Configuration, files::orders_of(&self.config), now);
+        self.unloaded = None;
         let saved_state = self.config.saved_state.to_owned();
-        if let Some((requests, is_whole)) = saved_state.and_then(|path| read_records(&path)) {
+        if let Some(path) = saved_state
+            && let Some((requests, is_whole)) = read_records(&path)
+        {
             let order = self.push(Kind::SavedState, requests, now);
             if !is_whole {
                 self.history.forget(order);
+                self.unloaded = fs::read(&path).ok();
             }
         }
         for order in &mut self.history.orders {
@@ -531,6 +539,7 @@ impl World {
             }
             RequestType::SaveState(path) => {
                 self.check_saved(path);
+                self.unloaded = None;
                 return Waiting::Known(ResponseStatus::Ok);
             }
             RequestType::QueryClustersHashes(_) => Kind::Hashes(hashes(&self.history.state)),
@@ -883,6 +892,14 @@ impl World {
         if let Some(path) = path {
             sometimes!(true, FOLLOWED);
             self.check_saved(path);
+            if let Some(unloaded) = &self.unloaded {
+                sometimes!(true, KEPT);
+                let copies = (1..).map_while(|n| fs::read(format!("{path}.kept-{n}")).ok());
+                assert!(
+                    copies.into_iter().any(|copy| copy == *unloaded),
+                    "the records that the main process could not load are lost"
+                );
+            }
         }
     }
 

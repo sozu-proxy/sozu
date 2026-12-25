@@ -171,6 +171,16 @@ previous one, so the account Sōzu runs as needs write access to its directory,
 and a `saved_state` that is a symbolic link is refused. When the main process cannot
 write it, it logs an error, keeps running, and tries again every 10 seconds.
 
+The main process may not have loaded everything that the file holds: a record is
+damaged, a later version of Sōzu wrote it, this version refuses it, or no worker
+accepted it. Before the main process replaces such a file, or one that it never
+read because `sozu reload` changed `saved_state`, it copies the file beside it as
+`<file>.kept-1` and logs a warning with the name of the copy. If that name is taken,
+it uses `.kept-2`, and so on. A record that cannot be read ends the load, so the copy
+is where to find all that came after it: correct the copy, then load it with
+`sozu state load`. Sōzu never deletes these copies. They hold the same private
+keys, with the same mode `0600`: delete them when you no longer need them.
+
 Nothing is written at the start. A record of the file that Sōzu refuses then is
 logged. It stays in the file, like one that no worker accepts, until the first change
 or the first `sozu upgrade`, which replaces the whole file: keep a copy of a file that

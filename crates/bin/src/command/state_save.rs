@@ -10,14 +10,20 @@
 //!
 //! What the main process loads when it starts is not a reason to write: a record
 //! that it refuses then stays in the file until a client changes something.
+//!
+//! A write replaces the whole file, so everything the file holds has to be in the
+//! state first. When it is not, because the load stopped at a record that this version
+//! cannot read, the main process copies the file beside it before the first write
+//! ([`Server::keep_unloaded_file`]).
 
 use std::{
-    path::Path,
+    fs, io,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use crate::command::{
-    requests::{SaveStateError, write_state_file},
+    requests::{SaveStateError, new_state_file, write_state_file},
     server::Server,
 };
 
@@ -27,8 +33,8 @@ const SAVE_INTERVAL: Duration = Duration::from_secs(1);
 /// How long after a write that failed the next one is tried.
 const RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
-/// What `automatic_state_save` still has to write. Never part of an upgrade
-/// snapshot: a new main process writes the state it takes over.
+/// What `automatic_state_save` still has to write. An upgrade snapshot carries only
+/// `loaded`: a new main process writes the state it takes over.
 #[derive(Debug, Default)]
 pub(crate) struct StateSave {
     /// A client changed something: the file is to follow the state from now on, also
@@ -40,6 +46,10 @@ pub(crate) struct StateSave {
     not_before: Option<Instant>,
     /// The last write failed, and the log says so already.
     failing: bool,
+    /// The file of `saved_state` whose records are all in the state, because this main
+    /// process, or the one before it, loaded them all or wrote the file. A write
+    /// replaces no other file before a copy of it is made.
+    pub(super) loaded: Option<PathBuf>,
 }
 
 impl StateSave {
@@ -52,6 +62,19 @@ impl StateSave {
 }
 
 impl Server {
+    /// The file `path` was loaded or written. If it is the file of `saved_state`,
+    /// remember whether the state `has_it_all`.
+    pub(super) fn note_state_file(&mut self, path: &Path, has_it_all: bool) {
+        let Some(saved_state) = self.config.saved_state.as_ref().map(PathBuf::from) else {
+            return;
+        };
+        // A client may name the same file in another way.
+        let is_same = |real: PathBuf| fs::canonicalize(&saved_state).is_ok_and(|it| it == real);
+        if path == saved_state || fs::canonicalize(path).is_ok_and(is_same) {
+            self.state_save.loaded = has_it_all.then_some(saved_state);
+        }
+    }
+
     /// The orders that change the state ended, or this main process took the state of
     /// another one over: with `automatic_state_save`, the file has to follow. Without
     /// a client that `asked_for_it`, only if it already follows.
@@ -120,32 +143,81 @@ impl Server {
 
     fn save_pending_state(&mut self) -> Result<(), SaveStateError> {
         // A reload can turn the key off while a change waits.
-        if let Some(path) = self
-            .config
-            .saved_state
-            .as_deref()
-            .filter(|_| self.config.automatic_state_save)
-        {
-            let count = write_state_file(&self.state, Path::new(path))?;
-            debug!("saved {} records of the state to {}", count, path);
+        let path = self.config.saved_state.as_ref().map(PathBuf::from);
+        if let Some(path) = path.filter(|_| self.config.automatic_state_save) {
+            self.keep_unloaded_file(&path)?;
+            let count = write_state_file(&self.state, &path)?;
+            debug!("saved {} records of the state to {}", count, path.display());
+            self.state_save.loaded = Some(path);
         }
         self.state_save.pending = false;
         Ok(())
+    }
+
+    /// Copy the file `path`, about to be replaced, when the state may lack some of its
+    /// records. Without a copy, they would be lost.
+    fn keep_unloaded_file(&mut self, path: &Path) -> Result<(), SaveStateError> {
+        if self.state_save.loaded.as_deref() == Some(path) {
+            return Ok(());
+        }
+        if let Some(copy) = copy_aside(path)? {
+            warn!(
+                "automatic_state_save: the state may lack some records of {}. The file is \
+                 copied to {} before the state replaces it",
+                path.display(),
+                copy.display()
+            );
+            // One copy, also when the write that follows fails and is tried again.
+            self.state_save.loaded = Some(path.to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// Copy the state file `path` to the first free name of `<path>.kept-1`,
+/// `<path>.kept-2`, and so on. The copy is readable by its owner only, like any state
+/// file. `None` when there is nothing to copy: no file, an empty one, or something that
+/// [`write_state_file`] refuses to replace.
+fn copy_aside(path: &Path) -> Result<Option<PathBuf>, SaveStateError> {
+    let failed = |error| SaveStateError::Keep(path.to_owned(), error);
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && metadata.len() > 0 => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(failed(error)),
+    }
+    let mut original = fs::File::open(path).map_err(failed)?;
+    let mut copy = new_state_file(path)?;
+    io::copy(&mut original, copy.as_file_mut()).map_err(failed)?;
+    copy.as_file().sync_all().map_err(failed)?;
+
+    let mut number = 1;
+    loop {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".kept-{number}"));
+        // Never over an earlier copy.
+        match copy.persist_noclobber(&name) {
+            Ok(_) => return Ok(Some(name.into())),
+            Err(taken) if taken.error.kind() == io::ErrorKind::AlreadyExists => {
+                copy = taken.file;
+                number += 1;
+            }
+            Err(persist) => return Err(failed(persist.error)),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
-        fs,
+        fs::Permissions,
         ops::ControlFlow,
         os::unix::fs::{PermissionsExt, symlink},
-        path::PathBuf,
     };
 
     use sozu_command_lib::{
         proto::command::{
-            Cluster, MetricsConfiguration, PathRule, RequestHttpFrontend, ResponseStatus,
+            Cluster, HardStop, MetricsConfiguration, PathRule, RequestHttpFrontend, ResponseStatus,
             SocketAddress, WorkerRequest, request::RequestType,
         },
         state::ConfigState,
@@ -205,6 +277,11 @@ mod tests {
     fn record(order: RequestType) -> String {
         let record = WorkerRequest::new("SAVE-0".to_owned(), order.into());
         serde_json::to_string(&record).expect("a record") + "\n\0"
+    }
+
+    /// The copy number `number` of the state file `path`.
+    fn kept(path: &Path, number: u32) -> PathBuf {
+        PathBuf::from(format!("{}.kept-{number}", path.display()))
     }
 
     /// The clusters, then the hostnames of the HTTP frontends, that a main process
@@ -280,7 +357,8 @@ mod tests {
     ///
     /// TO SEE THIS RED: remove the call of [`Server::mark_state_changed`] from
     /// `LoadStateTask::on_finish`, from `load_state_from` or from
-    /// `LoadStaticConfigTask::on_finish` (`crates/bin/src/command/requests.rs`).
+    /// `LoadStaticConfigTask::on_finish` (`crates/bin/src/command/requests.rs`), or do
+    /// not compare the paths in [`Server::note_state_file`].
     #[test]
     fn what_a_client_loads_is_saved() {
         let (mut main, path) = saving();
@@ -302,6 +380,7 @@ mod tests {
         main.answer(0, ResponseStatus::Ok);
         assert_eq!(turn(&mut main), None);
         assert_eq!(saved(&path), ["cut", "loaded", "reloaded"]);
+        assert!(!kept(&path, 1).exists(), "another file was cut");
     }
 
     /// A client changes something while the load of the start is under way, and the
@@ -367,6 +446,170 @@ mod tests {
         accepted(&mut main, add("changed"));
         assert_eq!(turn(&mut main), None);
         assert_eq!(saved(&path), ["changed", "saved"]);
+    }
+
+    /// The file that a main process starts with holds a record that it cannot load: an
+    /// order that a later version of Sōzu added, a damaged one, an order to stop. The
+    /// first change of a client replaces the file, and what was there stays beside it,
+    /// once, for its owner only, and never over an earlier copy.
+    ///
+    /// TO SEE THIS RED: remove the call of [`Server::keep_unloaded_file`], or call
+    /// [`Server::note_state_file`] with `true` in `load_state_from`
+    /// (`crates/bin/src/command/requests.rs`).
+    #[test]
+    fn a_file_that_was_not_all_loaded_is_kept_beside() {
+        let unknown = "{\"id\":\"SAVE-1\",\"content\":{\"request_type\":{\"ADD_NEWS\":{}}}}\n\0";
+        let stop = record(RequestType::HardStop(HardStop {}));
+        for (lost, loads_the_rest) in [(unknown, false), ("{\"id\"\n\0", false), (&stop, true)] {
+            let (mut main, path) = saving();
+            let content = record(add("before")) + lost + &record(add("after"));
+            fs::write(&path, &content).expect("the file");
+            fs::set_permissions(&path, Permissions::from_mode(0o644)).expect("its mode");
+            fs::write(kept(&path, 1), "an earlier copy").expect("a file");
+
+            load_state(&mut main.hub.server, None, path.to_str().expect("UTF-8"));
+            assert_eq!(turn(&mut main), None);
+            assert_eq!(fs::read_to_string(&path).expect("the file"), content);
+
+            for change in ["client", "client again"] {
+                accepted(&mut main, add(change));
+                assert_eq!(turn(&mut main), None);
+                main.wait(SAVE_INTERVAL);
+            }
+            let after = loads_the_rest.then_some("after");
+            let expected: Vec<&str> = after
+                .into_iter()
+                .chain(["before", "client", "client again"])
+                .collect();
+            assert_eq!(saved(&path), expected, "{lost}");
+
+            let earlier = fs::read_to_string(kept(&path, 1)).expect("the earlier copy");
+            assert_eq!(earlier, "an earlier copy");
+            let copy = fs::read_to_string(kept(&path, 2)).expect("the copy");
+            assert_eq!(copy, content);
+            let mode = fs::metadata(kept(&path, 2))
+                .expect("the copy")
+                .permissions();
+            assert_eq!(mode.mode() & 0o777, 0o600);
+            assert!(!kept(&path, 3).exists(), "one copy is enough");
+        }
+    }
+
+    /// No worker accepts a record of the start: the main process undoes it, and the
+    /// file that held it is kept beside.
+    ///
+    /// TO SEE THIS RED: remove the call of [`Server::note_state_file`] from
+    /// `LoadStateTask::on_finish` (`crates/bin/src/command/requests.rs`).
+    #[test]
+    fn a_file_with_a_record_that_no_worker_accepted_is_kept_beside() {
+        let (mut main, path) = saving();
+        let content = record(add("start")) + &record(add_frontend("start"));
+        fs::write(&path, &content).expect("the file");
+        load_state(&mut main.hub.server, None, path.to_str().expect("UTF-8"));
+        main.answer(0, ResponseStatus::Failure);
+        assert_eq!(turn(&mut main), None);
+
+        accepted(&mut main, add("client"));
+        assert_eq!(turn(&mut main), None);
+        assert!(!saved(&path).contains(&"start.example.com".to_owned()));
+        let copy = fs::read_to_string(kept(&path, 1)).expect("the copy");
+        assert_eq!(copy, content);
+    }
+
+    /// No copy of a file whose records are all in the state: also when the
+    /// configuration file holds some of them already, and after `sozu upgrade`. Nor of
+    /// one over which a client saves the state: that is what it asked for.
+    ///
+    /// TO SEE THIS RED: in `load_state_from` (`crates/bin/src/command/requests.rs`),
+    /// count the records that the state holds already as lost, remove the call of
+    /// [`Server::note_state_file`] from `save_state`, or do not restore
+    /// [`StateSave::loaded`] in `CommandHub::prepare_with_system`
+    /// (`crates/bin/src/command/server.rs`).
+    #[test]
+    fn a_file_that_was_all_loaded_is_not_kept() {
+        let (mut main, path) = saving();
+        let content = record(add("start")) + &record(add_frontend("start"));
+        fs::write(&path, &content).expect("the file");
+        for order in [add("start"), add_frontend("start")] {
+            let order = order.into();
+            main.hub.server.state.dispatch(&order).expect("a change");
+        }
+        load_state(&mut main.hub.server, None, path.to_str().expect("UTF-8"));
+        main.answer(0, ResponseStatus::Ok);
+        assert_eq!(turn(&mut main), None);
+
+        let mut main = main.upgraded();
+        assert_eq!(turn(&mut main), None, "the new main process saves");
+        accepted(&mut main, add("client"));
+        main.wait(SAVE_INTERVAL);
+        assert_eq!(turn(&mut main), None);
+        assert_eq!(saved(&path), ["client", "start", "start.example.com"]);
+        assert!(!kept(&path, 1).exists());
+
+        let (mut main, path) = saving();
+        fs::write(&path, "never loaded").expect("the file");
+        accepted(&mut main, add("client"));
+        let save = RequestType::SaveState(path.display().to_string());
+        let (server, client) = main.hub.get_client_mut(&main.client).expect("the client");
+        server.handle_client_request(client, save.into());
+        assert_eq!(saved(&path), ["client"]);
+        assert_eq!(turn(&mut main), None);
+        assert!(!kept(&path, 1).exists());
+    }
+
+    /// Somebody puts another file in place, and has the main process load it under
+    /// another name. It cannot be read to its end, and is kept beside.
+    ///
+    /// TO SEE THIS RED: in [`Server::note_state_file`], only compare the paths as they
+    /// are written.
+    #[test]
+    fn a_file_that_a_client_loads_under_another_name_is_kept_too() {
+        let (mut main, path) = saving();
+        accepted(&mut main, add("a"));
+        assert_eq!(turn(&mut main), None);
+
+        let content = record(add("b")) + "{\"id\"\n\0" + &record(add("c"));
+        fs::write(&path, &content).expect("the file");
+        let name = main.files.path().join("name");
+        symlink(&path, &name).expect("another name");
+        let (server, client) = main.hub.get_client_mut(&main.client).expect("the client");
+        load_state(server, Some(client), name.to_str().expect("UTF-8"));
+        main.wait(SAVE_INTERVAL);
+        assert_eq!(turn(&mut main), None);
+        assert_eq!(saved(&path), ["a", "b"]);
+        let copy = fs::read_to_string(kept(&path, 1)).expect("the copy");
+        assert_eq!(copy, content);
+    }
+
+    /// The new main process of `sozu upgrade` saves the state it takes over, and keeps
+    /// the file that the one before it could not load. So does a main process that a
+    /// reload gives another file, which it never read.
+    ///
+    /// TO SEE THIS RED: let `CommandHub::prepare_with_system`
+    /// (`crates/bin/src/command/server.rs`) take the file of `saved_state` for a loaded
+    /// one.
+    #[test]
+    fn a_file_that_another_main_process_did_not_load_is_kept_too() {
+        let (mut main, path) = saving();
+        let content = record(add("before")) + "{\"id\"\n\0";
+        fs::write(&path, &content).expect("the file");
+        load_state(&mut main.hub.server, None, path.to_str().expect("UTF-8"));
+        assert_eq!(turn(&mut main), None);
+
+        let mut main = main.upgraded();
+        assert_eq!(turn(&mut main), None);
+        assert_eq!(saved(&path), ["before"]);
+        let copy = fs::read_to_string(kept(&path, 1)).expect("the copy");
+        assert_eq!(copy, content);
+
+        let other = main.files.path().join("other.json");
+        fs::write(&other, record(add("other"))).expect("another file");
+        main.hub.server.config.saved_state = Some(other.display().to_string());
+        accepted(&mut main, add("client"));
+        main.wait(SAVE_INTERVAL);
+        assert_eq!(turn(&mut main), None);
+        assert_eq!(saved(&other), ["before", "client"]);
+        assert_eq!(saved(&kept(&other, 1)), ["other"]);
     }
 
     /// `saved_state` alone names the file of `sozu state save`: only a client writes

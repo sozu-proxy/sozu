@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
+    path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -2357,6 +2358,11 @@ pub(crate) struct UpgradeSnapshot {
     /// a main that predates the field, whose tasks hold no claim on them either.
     #[serde(default)]
     pub rollbacks: RollbackLedgerSnapshot,
+    /// The file of `saved_state` whose records are all in `state`
+    /// (`crates/bin/src/command/state_save.rs`). `None` from a main that predates the
+    /// field: `automatic_state_save` then copies the file before it replaces it.
+    #[serde(default)]
+    pub loaded_state_file: Option<PathBuf>,
 }
 
 /// The old main keeps running after a failed main upgrade: close again what
@@ -2758,6 +2764,7 @@ pub(crate) mod tests {
             events_socket_fd: Some(17),
             events_sequence: 18,
             rollbacks: RollbackLedgerSnapshot::default(),
+            loaded_state_file: None,
         })
     }
 
