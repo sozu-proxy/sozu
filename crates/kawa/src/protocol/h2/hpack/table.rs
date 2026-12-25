@@ -282,3 +282,41 @@ impl DynamicTable {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_allocations::allocations;
+
+    /// The buffer of a table follows its size, not the number of fields that a connection carries:
+    /// what the evicted entries leave behind is used again. Then an insertion allocates nothing.
+    #[test]
+    fn the_buffer_stays_a_small_multiple_of_the_size() {
+        for max_size in [64, 256, DEFAULT_MAX_SIZE, 65_536] {
+            let mut table = DynamicTable::new(max_size);
+            let name = vec![b'n'; max_size / 8];
+            let value = vec![b'v'; max_size / 2];
+            let mut insert = |at: usize| table.insert(&name, &value[..at * 37 % value.len()]);
+            (0..2_000).for_each(&mut insert);
+            let before = allocations();
+            (2_000..20_000).for_each(&mut insert);
+            assert_eq!(allocations() - before, 0, "a table of {max_size} octets");
+            let capacity = table.bytes.capacity();
+            assert!(
+                capacity <= 4 * max_size,
+                "{capacity} octets kept for a table of {max_size}"
+            );
+        }
+    }
+
+    /// The first fields of a connection grow no buffer step by step.
+    #[test]
+    fn the_first_entries_take_one_allocation_for_each_buffer() {
+        let mut table = DynamicTable::new(DEFAULT_MAX_SIZE);
+        let before = allocations();
+        for length in 0..INITIAL_ENTRIES {
+            table.insert(b"x-name", &b"0123456789abcdef"[..length]);
+        }
+        assert_eq!(allocations() - before, 2);
+    }
+}
