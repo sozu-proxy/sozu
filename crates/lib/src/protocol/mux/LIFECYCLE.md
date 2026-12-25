@@ -1715,6 +1715,8 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
   `h2.streams.reaped.{idle_timeout,window_stall}` per guard as `MetricEvent`s
   the shell records, plus `h2.streams.reaped.stall_budget` (a subset of
   `window_stall`) when the reaped stream had dribbled progress below the floor.
+  `a_response_that_waits_for_a_dripping_client_is_reset` (`mod.rs`) pins which
+  guard reaps, and what each counts.
 
 ### 7.3 Backend timeout
 

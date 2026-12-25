@@ -161,7 +161,7 @@ gap = "The tests of these resets check the frames, never the counter."
 [[behaviour]]
 name = "Timed out streams are counted by cause in h2.streams.reaped.idle_timeout, window_stall and stall_budget"
 tests = []
-gap = "The timeout tests check the resets, never these counters."
+gap = "The timeout tests of the initial state check the resets, never these counters. `a_response_that_waits_for_a_dripping_client_is_reset` reads all three."
 
 [[behaviour]]
 name = "Flow-control stalls are counted in h2.flow_control_stall, and those toward a backend in backend.flow_control.paused"

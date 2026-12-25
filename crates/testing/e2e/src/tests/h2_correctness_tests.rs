@@ -630,6 +630,11 @@ fn try_h2_window_stall_inbound_drip_reaped() -> State {
     let front_addr: SocketAddr = format!("127.0.0.1:{front_port}").parse().unwrap();
     let mut tls = raw_h2_connection(front_addr);
     h2_handshake_with_initial_window(&mut tls, 0);
+    // A read of this client waits 2 s for bytes that do not come. The drip would then
+    // be slower than the idle timeout, which would reset the stream in its place.
+    tls.sock
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
 
     // POST WITHOUT END_STREAM: the request body stays open so we can drip
     // inbound DATA. The backend (one read + immediate response) buffers the
@@ -757,6 +762,11 @@ fn try_h2_window_stall_wu_drip_reaped() -> State {
     let mut tls = raw_h2_connection(front_addr);
     // Zero stream window: response HEADERS flow, response DATA stays blocked.
     h2_handshake_with_initial_window(&mut tls, 0);
+    // As in `try_h2_window_stall_inbound_drip_reaped`: a drip faster than the idle
+    // timeout.
+    tls.sock
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
 
     let header_block = vec![
         0x82, // :method GET

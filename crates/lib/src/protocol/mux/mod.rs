@@ -6943,6 +6943,18 @@ mod tests {
         std::net::TcpStream,
         std::net::TcpStream,
     ) {
+        response_behind_a_closed_window_to(pool, true)
+    }
+
+    /// [`response_behind_a_closed_window`], for a request that has ended or not.
+    fn response_behind_a_closed_window_to(
+        pool: &Rc<RefCell<Pool>>,
+        request_has_ended: bool,
+    ) -> (
+        Mux<mio::net::TcpStream, test_support::TestListener>,
+        std::net::TcpStream,
+        std::net::TcpStream,
+    ) {
         /// SETTINGS_INITIAL_WINDOW_SIZE = 0.
         const NO_WINDOW: [u8; 15] = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0];
         const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody";
@@ -6951,7 +6963,11 @@ mod tests {
         let (mut mux, mut client) = h2_mux_past_preface(pool);
         let mut encoder = crate::protocol::mux::hpack::Encoder::new();
         let mut frames = NO_WINDOW.to_vec();
-        frames.extend(h2_get_frame(&mut encoder, 1, b"/held"));
+        let mut request = h2_get_frame(&mut encoder, 1, b"/held");
+        if !request_has_ended {
+            request[4] &= !parser::FLAG_END_STREAM;
+        }
+        frames.extend(request);
         let slots = read_h2_requests(&mut mux, &mut client, &frames, 1);
         let mut backend = link_to_new_h1_backend(&mut mux, slots[0], BACKEND);
         backend_reads_request(&mut mux, &mut backend, "/held");
@@ -6974,6 +6990,60 @@ mod tests {
             "premise: the body waits for the window of the client"
         );
         (mux, client, backend)
+    }
+
+    /// A client that does not take its response keeps the stream from idling with
+    /// what it sends now and then: a byte of its request, or room for one byte of
+    /// the response. The stream is reset all the same, once the response has waited
+    /// for the idle timeout. The metrics tell this reset from that of an idle
+    /// stream, and the second drip from the first.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::poll_write_target`
+    /// (`crates/lib/src/protocol/mux/h2.rs`), do not call `arm_fc_stall`. Or make
+    /// `fc_stall_budget_decision` (same file) clear the stall as soon as `consumed`
+    /// is over 0: the second drip then holds the stream.
+    #[test]
+    fn a_response_that_waits_for_a_dripping_client_is_reset() {
+        const ONE_OF_THE_REQUEST: &[u8] = &[0, 0, 1, 0, 0, 0, 0, 0, 1, b'x'];
+        const ROOM_FOR_ONE: &[u8] = &[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 1];
+        /// Two drips are closer than the idle timeout, and the third comes after it.
+        const BETWEEN_TWO: Duration = Duration::from_secs(50);
+        assert!(BETWEEN_TWO * 2 < STAGED_BACK_TIMEOUT && BETWEEN_TWO * 3 > STAGED_BACK_TIMEOUT);
+
+        // What each drip adds to `reaped`, in its order.
+        let reaped = || {
+            [
+                names::h2::STREAMS_REAPED_WINDOW_STALL,
+                names::h2::STREAMS_REAPED_STALL_BUDGET,
+                names::h2::STREAMS_REAPED_IDLE_TIMEOUT,
+            ]
+            .map(h2::tests::proxy_counter)
+        };
+        for (drip, added) in [(ONE_OF_THE_REQUEST, [1, 0, 0]), (ROOM_FOR_ONE, [1, 1, 0])] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16_384)));
+            let (mut mux, mut client, _backend) = response_behind_a_closed_window_to(&pool, false);
+            let before = reaped();
+            let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+            for _ in 0..2 {
+                clock.advance(BETWEEN_TWO);
+                deliver(&mut mux, Token(0), &mut client, drip);
+                serve(&mut mux);
+                assert_eq!(reaped(), before, "the response has not waited long enough");
+            }
+            clock.advance(BETWEEN_TWO);
+            deliver(&mut mux, Token(0), &mut client, drip);
+            serve(&mut mux);
+            let expected: [i64; 3] = std::array::from_fn(|at| before[at] + added[at]);
+            assert_eq!(reaped(), expected, "the drip {drip:?}");
+
+            let mut received = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while h2_reset_codes(&received, 1).is_empty() && Instant::now() < deadline {
+                drain_into(&mut client, &mut received);
+            }
+            const CANCEL: u32 = 8;
+            assert_eq!(h2_reset_codes(&received, 1), [CANCEL], "{received:?}");
+        }
     }
 
     /// One `Mux::ready` pass, and how many times it reached
