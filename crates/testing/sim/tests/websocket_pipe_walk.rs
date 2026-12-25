@@ -85,7 +85,7 @@ use sozu_lib::{
 };
 use sozu_sim::{
     Campaign, Speech,
-    event_loop::{self, Cause, EventLoop, sum_of},
+    event_loop::{self, Cause, EventLoop, count_of, sum_of},
     net::{ConnectionId, ConnectionView, Ending, SimNetwork, SimStream},
     tls::{Brings, Handshake, Secured, TlsClient},
 };
@@ -1036,10 +1036,15 @@ enum Step {
     DamagedRecord,
 }
 
+/// How many bytes the backends of each cluster of [`HOSTS`] sent, and how many they got.
+type OfBackends = [[i64; 2]; HOSTS.len()];
+
 /// An open session.
 struct Live {
     session: Rc<RefCell<Session>>,
     token: Token,
+    /// What the metrics of the clusters gained while it was served.
+    counted: OfBackends,
     /// When a pipe took over, or last read a byte.
     heard: Duration,
     /// When it was last given an event.
@@ -1070,9 +1075,11 @@ struct Worker {
     live: BTreeMap<usize, Live>,
     /// The sessions that closed in this turn.
     closed: Vec<Closed>,
-    /// How many lines the access log has, and how many errors were counted for pipes.
+    /// How many lines the access log has, how many errors were counted for pipes, and what
+    /// the metrics of the clusters say of their backends.
     logs: i64,
     errors: i64,
+    counted: OfBackends,
 
     request_timeout: Duration,
     front_timeout: Duration,
@@ -1197,6 +1204,7 @@ impl Worker {
             Live {
                 session,
                 token,
+                counted: OfBackends::default(),
                 heard: self.now(),
                 served: self.now(),
             },
@@ -1355,7 +1363,7 @@ impl Worker {
         }
         let is_stopping = self.event_loop.stops_since().is_some();
         sometimes!(is_pipe && !was_pipe && is_stopping, LATE);
-        self.check_accounts(client, &live, was_pipe, over);
+        self.check_accounts(client, &mut live, was_pipe, over);
         if over {
             self.judge(client, &live, was_pipe, cause, cx);
         } else {
@@ -1374,9 +1382,21 @@ impl Worker {
     /// The bytes that a pipe counts are those that passed since it took over. The access
     /// log gets one line when the multiplexer lets an upgrade pass, and one when a pipe
     /// ends, whoever ends it. That is an error only when something broke.
-    fn check_accounts(&mut self, client: usize, live: &Live, was_pipe: bool, over: bool) {
+    ///
+    /// A cluster counts what a session exchanged with its backends when it logs it.
+    fn check_accounts(&mut self, client: usize, live: &mut Live, was_pipe: bool, over: bool) {
         let logs = sum_of(names::access_logs::COUNT);
         let errors = sum_of(names::pipe::ERRORS);
+        if logs != self.logs {
+            let ways = [names::backend::BYTES_IN, names::backend::BYTES_OUT];
+            let counted = HOSTS.map(|(host, _)| ways.map(|way| count_of(host, way)));
+            for (cluster, ways) in counted.iter().enumerate() {
+                for (way, total) in ways.iter().enumerate() {
+                    live.counted[cluster][way] += total - self.counted[cluster][way];
+                }
+            }
+            self.counted = counted;
+        }
         let session = live.session.borrow();
         if let Some(before) = session.before {
             let counted = Passed {
@@ -1397,6 +1417,27 @@ impl Worker {
             );
         }
         let world = self.world.borrow();
+        if over {
+            let is_its_own = |id| {
+                world
+                    .peers
+                    .iter()
+                    .any(|it| it.id == id && it.client == client)
+            };
+            let mut exchanged = OfBackends::default();
+            for (id, view) in self.network.connections() {
+                if view.dialed && is_its_own(id) {
+                    let is_it = |(_, address): &(_, _)| SocketAddr::from(*address) == view.peer;
+                    let cluster = HOSTS.iter().position(is_it).expect("a known backend");
+                    exchanged[cluster][0] += view.read as i64;
+                    exchanged[cluster][1] += view.written as i64;
+                }
+            }
+            assert_eq!(
+                live.counted, exchanged,
+                "bytes that the clusters of client {client} counted, and those of their backends"
+            );
+        }
         let is_broken = |who: usize| world.peers[who].reset || world.peers[who].damaged;
         let broke = is_broken(client) || world.backend_of(client).is_some_and(is_broken);
         assert!(
@@ -1826,6 +1867,7 @@ impl Model for Worker {
             closed: Vec::new(),
             logs: 0,
             errors: 0,
+            counted: OfBackends::default(),
             request_timeout,
             front_timeout,
             back_timeout,

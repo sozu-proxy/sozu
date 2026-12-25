@@ -7580,6 +7580,10 @@ at once. A session that no backend accepted has no request. There is no
 `backend_response_time`, because how long a connection lasts is not a latency: read
 that in the `request_time` of the cluster.
 
+A WebSocket session is the request that opened it, recorded with its bytes and its
+times when the backend switches protocols. The bytes that pass after that are added
+to `bytes_in` and `bytes_out` when the session ends.
+
 `backend_header_time` is the third of the three upstream timings nginx exposes
 (`$upstream_connect_time`, `$upstream_header_time`, `$upstream_response_time`),
 and it is emitted only where a response has headers to time — the HTTP/1.x and

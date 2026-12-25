@@ -780,6 +780,12 @@
 
 - The clusters and the backends of TCP listeners have the metrics `requests`, `bytes_in`, `bytes_out` and `backend_connection_time`, which nothing recorded for them since 0.11.11: `sozu top` showed a TCP backend without traffic. A session is one request of the backend that accepted it, counted when it ends, so a dashboard that adds up `requests` over all the clusters now counts the TCP sessions too. They still have no `backend_response_time`, because how long a connection lasts is not a latency: the `request_time` of the cluster gives it.
 
+<!-- changelog-slot:bytes-of-a-websocket -->
+
+### Fixed
+
+- `bytes_in` and `bytes_out` of a cluster and of a backend count what its WebSocket sessions carry, once each session ends. They only had the bytes of the request that opened it and of its `101` response, so `sozu top` showed a backend of WebSocket sessions almost without traffic.
+
 <!-- changelog-slot:late-listener-copies -->
 
 ### Fixed

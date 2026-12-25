@@ -1197,7 +1197,21 @@ macro_rules! count (
     $crate::metrics::METRICS.with(|metrics| {
       (*metrics.borrow_mut()).count_add($key, v);
     });
-  })
+  });
+  ($key:expr, $value:expr, $cluster_id:expr, $backend_id:expr, $incarnation:expr) => {
+    {
+        let v = $value;
+        $crate::metrics::METRICS.with(|metrics| {
+          (*metrics.borrow_mut()).receive_metric_for_incarnation(
+            $key,
+            $cluster_id,
+            $backend_id,
+            $incarnation,
+            $crate::metrics::MetricValue::Count(v),
+          );
+        });
+    }
+  }
 );
 
 /// adds 1 to a counter
