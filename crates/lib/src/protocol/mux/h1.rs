@@ -788,6 +788,14 @@ impl ConnectionH1 {
         }
         crate::protocol::mux::h2::record_metric(self.position.bytes_in_event(size));
         self.position.count_bytes_in(parts.metrics, size);
+        // A client whose read failed is gone, whatever came before it: the
+        // socket broke, or TLS did, on a record that does not open or on a
+        // fatal alert, and carries nothing more in either direction (RFC 8446
+        // §6.2). ERROR records it (`Mux::client_is_gone`).
+        if status == SocketResult::Error && self.position.is_server() {
+            self.readiness.event.insert(Ready::ERROR);
+            return H1StepTarget::Done(MuxResult::CloseSession);
+        }
         // A backend read that met the EOF records it as HUP, with or without
         // bytes (sozu-proxy/sozu#1603). `Closed` from a backend socket means
         // `read(2)` returned 0 or the connection was reset: the fact

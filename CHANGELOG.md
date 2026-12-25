@@ -248,6 +248,12 @@
 
 - The requests of an HTTP/2 client that is slow to read are served while it still has a response to take. Sōzu could stop reading this client after a single `PING`, or a few, when the client had taken only the first bytes of the frame under way: its next requests then waited until it read again.
 
+<!-- changelog-slot:broken-tls-connection -->
+
+### Fixed
+
+- A session whose TLS connection broke behind the handshake closes at once, and the client is told why. When a record of the client did not open, or when the client sent a fatal alert, Sōzu read nothing more but kept the session until its timeout: `front_timeout`, 60 s by default, or twice that with HTTP/2. The alert that says why left with that timeout, and never with HTTP/1.1. A WebSocket tunnel already closed at once.
+
 <!-- changelog-slot:websocket-late-drain -->
 
 ### Fixed

@@ -571,6 +571,11 @@ a client that reads nothing does not keep its session. With `crypto-openssl`, a
 record that does not decrypt gets no alert, because rustls has none for the error
 that this provider reports.
 
+A connection that breaks behind the handshake ends the same way, at once: a record
+that rustls cannot read, or a fatal alert of the client. The read fails with
+`SocketResult::Error` (`FrontRustls::socket_read`, `crates/lib/src/socket.rs`), on
+which the mux and `Pipe` close the session, and the close writes the alert.
+
 ### 4.4 Handshake telemetry
 
 Successful handshakes report `tls.handshake_ms` as a histogram
@@ -939,7 +944,9 @@ well, on H1 (`ConnectionH1::client_write_failed`) and on H2 (`H2Shell::writable`
 the connection then reports nothing left to flush, so the delayed close does
 not wait for a flush that cannot happen
 ([#1779](https://github.com/sozu-proxy/sozu/issues/1779),
-[#1792](https://github.com/sozu-proxy/sozu/issues/1792)).
+[#1792](https://github.com/sozu-proxy/sozu/issues/1792)). A read from the client
+that fails closes it too, and records ERROR, on H1 (`ConnectionH1::handle_read`) and on
+H2 (`ConnectionH2::handle_read`).
 
 ## 9. TCP (pipe) session lifecycle
 

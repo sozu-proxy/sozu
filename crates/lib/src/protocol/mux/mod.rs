@@ -10280,6 +10280,79 @@ mod tests {
         );
     }
 
+    /// A TLS connection that broke carries nothing more (RFC 8446 §6.2): a record of the
+    /// client does not open, and Sōzu tells it with an alert, or the client could not open
+    /// one and sent such an alert itself. The session ends in the pass that reads it. It
+    /// used to sleep until its timeout, and over HTTP/1.1 the alert of Sōzu never left.
+    ///
+    /// TO SEE THIS RED: drop the check on `SocketResult::Error` from
+    /// `ConnectionH1::handle_read`, or from `ConnectionH2::handle_read`.
+    #[test]
+    fn a_session_whose_tls_connection_broke_ends_at_once() {
+        use std::io::Write;
+
+        use rustls::{AlertDescription, Error};
+
+        /// No record begins like this.
+        const NOISE: [u8; 64] = [b'G'; 64];
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        for is_h2 in [false, true] {
+            for client_complains in [false, true] {
+                let case = format!("HTTP/2: {is_h2}, the client complains: {client_complains}");
+                let (socket, mut wire, mut client) = h2::tests::handshaken_front_rustls();
+                let mut mux = if is_h2 {
+                    h2_mux_past_its_preface_over(&pool, socket)
+                } else {
+                    let mut frontend =
+                        Connection::new_h1_server(Ulid::generate(), socket, STAGED_FRONT_TIMEOUT);
+                    let Connection::H1(h1) = &mut frontend else {
+                        unreachable!("new_h1_server builds an H1 connection")
+                    };
+                    h1.stream = Some(0);
+                    let mut mux = mux_over(&pool, frontend);
+                    mux.context
+                        .create_stream(Ulid::generate(), 1 << 16)
+                        .expect("test context must create a stream");
+                    mux
+                };
+
+                if client_complains {
+                    client.read_tls(&mut &NOISE[..]).expect("room for it");
+                    client
+                        .process_new_packets()
+                        .expect_err("the client takes noise for a record");
+                    client.write_tls(&mut wire).expect("the alert must leave");
+                } else {
+                    wire.write_all(&NOISE).expect("the noise must leave");
+                }
+                test_support::wait_for_input(mux.frontend.socket());
+                assert_eq!(
+                    pass(&mut mux, Token(0), Ready::READABLE | Ready::WRITABLE),
+                    SessionResult::Close,
+                    "{case}"
+                );
+                mux.close(
+                    Rc::new(RefCell::new(RemoveOnlyProxy)),
+                    &mut SessionMetrics::new(None),
+                );
+
+                if client_complains {
+                    continue;
+                }
+                wire.set_nonblocking(false)
+                    .and_then(|()| wire.set_read_timeout(Some(Duration::from_secs(5))))
+                    .expect("the client waits for its alert, and not for ever");
+                client.read_tls(&mut wire).expect("the client must read");
+                assert_eq!(
+                    client.process_new_packets().map(|_| ()),
+                    Err(Error::AlertReceived(AlertDescription::DecodeError)),
+                    "{case}"
+                );
+            }
+        }
+    }
+
     /// What a client sends right behind its settings waits until those of Sōzu are out.
     /// Its READABLE edge has to wait as well, because no other one comes: a pass that
     /// had nothing to read yet used to spend it, and the session slept until its

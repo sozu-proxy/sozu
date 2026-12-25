@@ -429,7 +429,16 @@ from `Mux::ready`. Termination may be triggered by:
   client that fails closes the session too, on H1 (`ConnectionH1::client_write_failed`)
   and on H2 (`H2Shell::writable`), and the connection then reports nothing
   left to flush, so the session closes at once
-  ([#1792](https://github.com/sozu-proxy/sozu/issues/1792)). Output already
+  ([#1792](https://github.com/sozu-proxy/sozu/issues/1792)). So does a read from
+  the client that fails (`SocketResult::Error` in `ConnectionH1::handle_read` and
+  `ConnectionH2::handle_read`): its socket broke, or its TLS did, on a record that
+  does not open or on a fatal alert, and nothing more can pass in either direction
+  (RFC 8446 §6.2). That read records ERROR, and the alert that rustls owes leaves
+  with the last flush of the close (`drain_tls_close_notify`, `shared.rs`). Without
+  it, the session slept until its timeout, and over HTTP/1.1 the alert never left.
+  Pinned by `a_session_whose_tls_connection_broke_ends_at_once` (`mod.rs`) and
+  `test_a_broken_tls_connection_ends_its_session`
+  (`crates/testing/e2e/src/tests/session_end_tests.rs`). Output already
   pending is flushed as a delayed close would, without `close_notify`. A lingering
   frontend counts as unread input from `H1Shell::start_linger`, which
   raises READABLE, until its drain reads the EOF. The request reader keeps

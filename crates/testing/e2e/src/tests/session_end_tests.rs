@@ -1,32 +1,35 @@
 //! How an HTTP session ends when its client has said its last word, or one
 //! word too many: a client that half-closed waits for one answer more, and a
 //! client that pipelined a request behind the last one still reads the
-//! response to that one. And what a client that reads late gets of a response
-//! whose backend has left.
+//! response to that one. A client whose TLS connection broke waits for nothing.
+//! And what a client that reads late gets of a response whose backend has left.
 
 use std::{
-    io::{Read, Write},
-    net::{Shutdown, TcpStream},
+    io::{self, Read, Write},
+    net::{Shutdown, SocketAddr, TcpStream},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
+use rustls::AlertDescription;
 use sozu_command_lib::proto::command::{Cluster, UpdateHttpsListenerConfig, request::RequestType};
 
 use super::{
     h1_unsolicited_upgrade_tests::read_to_eof,
     h2_utils::{
-        H2_FLAG_END_STREAM, H2_FRAME_DATA, H2Frame, contains_rst_stream, h2_handshake,
-        h2_handshake_with_initial_window, parse_h2_frames, raw_h2_connection,
+        H2_FLAG_END_STREAM, H2_FRAME_DATA, H2Frame, contains_rst_stream, finish_tls_handshake,
+        h2_handshake, h2_handshake_with_initial_window, parse_h2_frames, raw_h2_connection,
         setup_h2_listener_only, stream_status_matches,
     },
     interim_response_tests::{
-        BUDGET, GET, accept, body_of, finish, frames_until, receive, request, setup_http,
+        BUDGET, GET, POST, TlsStream, accept, body_of, finish, frames_until, receive, request,
+        setup, setup_http,
     },
     tests::create_local_address,
 };
 use crate::{
-    mock::raw_h2_response_backend::RawH2ResponseBackend,
+    mock::{https_client::Verifier, raw_h2_response_backend::RawH2ResponseBackend},
     sozu::worker::Worker,
     tests::{State, repeat_until_error_or},
 };
@@ -262,6 +265,114 @@ fn test_a_late_client_gets_the_response_of_an_h2_backend_that_left() {
             3,
             "H2->H2: a client that reads late, and a backend that left",
             try_a_late_client_gets_the_response_of_an_h2_backend_that_left
+        ),
+        State::Success
+    );
+}
+
+/// A client of the HTTPS listener at `front`, past its handshake, that speaks `protocol`.
+fn tls_client(front: SocketAddr, protocol: &str) -> TlsStream {
+    let mut config = crate::crypto::client_config_builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Verifier))
+        .with_no_client_auth();
+    config.alpn_protocols = vec![protocol.as_bytes().to_vec()];
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let connection = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+    let socket = TcpStream::connect(front).expect("connect to sozu");
+    // `h2_handshake` acknowledges the settings of Sōzu once a read has timed out.
+    socket
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let mut client = rustls::StreamOwned::new(connection, socket);
+    finish_tls_handshake(&mut client).expect("the handshake must complete");
+    client
+}
+
+/// The alert that ends what `client` reads, if one does.
+fn alert_to(client: &mut TlsStream) -> Option<AlertDescription> {
+    let error = io::copy(client, &mut io::sink()).err()?;
+    match error.get_ref()?.downcast_ref()? {
+        rustls::Error::AlertReceived(alert) => Some(*alert),
+        _ => None,
+    }
+}
+
+/// The TLS connection of a client breaks in the middle of an upload: what comes next is no
+/// record, or the client received something like that itself, and says so with a fatal
+/// alert. Nothing more can pass in either direction (RFC 8446 §6.2), so the session ends at
+/// once, and the request with it. It used to stay for one `front_timeout`, 60 s here, and
+/// for two over HTTP/2. Over HTTP/1.1 the client was not told either.
+///
+/// TO SEE THIS RED: drop the check on `SocketResult::Error` from
+/// `ConnectionH1::handle_read` (`crates/lib/src/protocol/mux/h1.rs`) for a client that
+/// speaks HTTP/1.1, and from `ConnectionH2::handle_read`
+/// (`crates/lib/src/protocol/mux/h2.rs`) for the other one.
+fn try_a_broken_tls_connection_ends_its_session() -> State {
+    /// No record begins like this.
+    const NOISE: [u8; 64] = [b'G'; 64];
+
+    let (worker, mut backend, front) = setup("BROKEN-TLS");
+    let mut checks = Vec::new();
+    let cases = [(false, false), (false, true), (true, false), (true, true)];
+    for (connection, (is_h2, client_complains)) in cases.into_iter().enumerate() {
+        let mut client = tls_client(front, if is_h2 { "h2" } else { "http/1.1" });
+        let upload = if is_h2 {
+            h2_handshake(&mut client);
+            let head = H2Frame::headers(1, request(POST, "/upload"), true, false);
+            [head, H2Frame::data(1, b"half".to_vec(), false)]
+                .map(|frame| frame.encode())
+                .concat()
+        } else {
+            b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 8\r\n\r\nhalf".to_vec()
+        };
+        client.sock.set_read_timeout(Some(BUDGET)).unwrap();
+        client.write_all(&upload).expect("the client must ask");
+        client.flush().expect("the client must ask");
+        let asked =
+            accept(&mut backend, connection) && receive(&mut backend, connection, "half", BUDGET);
+
+        if client_complains {
+            let connection = &mut client.conn;
+            connection.read_tls(&mut &NOISE[..]).expect("room for it");
+            connection
+                .process_new_packets()
+                .expect_err("the client takes noise for a record");
+            connection
+                .write_tls(&mut client.sock)
+                .expect("the alert must leave");
+        } else {
+            client.sock.write_all(&NOISE).expect("the noise must leave");
+        }
+        let broke_at = Instant::now();
+        let told = client_complains || alert_to(&mut client) == Some(AlertDescription::DecodeError);
+        let (_, ended) = read_to_eof(&mut client.sock, BUDGET);
+        let kept_for = broke_at.elapsed();
+        let released = backend
+            .clients
+            .get_mut(&connection)
+            .is_some_and(|upstream| read_to_eof(upstream, BUDGET).1);
+        println!(
+            "HTTP/2: {is_h2}, the client complains: {client_complains}: told: {told}, \
+             ended: {ended} after {kept_for:?}, backend released: {released}"
+        );
+        checks.extend([
+            ("the backend was asked", asked),
+            ("the client is told", told),
+            ("its session ends", ended && kept_for < BUDGET),
+            ("the request ends", released),
+        ]);
+    }
+    finish(worker, "a broken TLS connection", &checks)
+}
+
+#[test]
+fn test_a_broken_tls_connection_ends_its_session() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "TLS: a client whose connection breaks in the middle of an upload",
+            try_a_broken_tls_connection_ends_its_session
         ),
         State::Success
     );

@@ -1140,10 +1140,9 @@ fn rustls_socket_read<R: Read>(
 ) -> (usize, SocketResult, Option<RustlsReadFault>) {
     // `Error` is sticky. Once `process_new_packets` has failed, plaintext it
     // appended from records that preceded the bad one may still sit in the
-    // reader; serving it would hand the mux frames from a session that is
-    // already dead, and the mux only drops READABLE on `Error`, so the next
-    // peer bytes would be parsed. The failure was logged on the pass that
-    // hit it; later passes answer silently.
+    // reader; serving it would hand a caller that reads again bytes from a
+    // connection that is already dead. The failure was logged on the pass
+    // that hit it; later passes answer silently.
     if *tls_fatal {
         return (0, SocketResult::Error, None);
     }
