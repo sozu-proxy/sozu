@@ -2847,6 +2847,13 @@ it: `make_room` does. `Kawa::consume`
 calls `make_room` too, because `Connection::try_resume_reading`
 (`connection.rs`) resumes a parked read only if the write left room.
 
+The backend may have hung up behind those bytes. The read that parses them then
+finds nothing new but the end, and the sweep of the dead backend, which comes
+before the write to the client, would cut the response there: the client of a
+backend that sent a `103`, the beginning of its response and a FIN at once lost
+that beginning, head included. `ConnectionH1::handle_read` leaves the end to the
+next pass, which reads it again once the client was offered what was parsed.
+
 Pinned by `an_interim_head_is_not_a_whole_response`,
 `a_response_goes_behind_an_encoded_interim_head_and_replaces_any_other`,
 `a_continue_outlives_the_interim_heads_behind_it`,
@@ -2855,6 +2862,8 @@ Pinned by `an_interim_head_is_not_a_whole_response`,
 `a_frontend_timeout_does_not_take_an_interim_head_for_the_response` (`mod.rs`),
 `a_response_that_fails_on_a_parked_stream_is_reset` (`h2.rs`),
 `no_answer_is_written_inside_an_interim_head` (`stream.rs`),
+`a_response_cut_behind_an_interim_one_reaches_its_client`
+(`crates/lib/src/http.rs`),
 `trailers_cut_by_the_end_of_the_buffer_get_room` and
 `trailers_that_fill_the_buffer_after_the_last_write_get_room`
 (`crates/kawa/tests/shift_with_queued_blocks.rs`),

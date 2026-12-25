@@ -677,6 +677,59 @@ fn test_a_response_cut_while_its_client_is_stalled_is_reset() {
     );
 }
 
+/// The backend sends a 103 and the beginning of its response, and dies: the
+/// client gets that beginning before it is told of the end.
+///
+/// Whether Sōzu learns of the end with the bytes or after them is the kernel's
+/// to say, so twenty clients ask.
+///
+/// TO SEE THIS RED: in `ConnectionH1::handle_read`
+/// (`crates/lib/src/protocol/mux/h1.rs`), set `end_waits` to `false`.
+fn try_a_response_cut_behind_an_interim_one_reaches_its_client() -> State {
+    let (worker, mut backend, front) = setup("INTERIM-THEN-CUT");
+    let mut asked = true;
+    let missed: Vec<_> = (1..=20)
+        .filter(|&connection| {
+            let mut client = StalledClient::connect(front);
+            let get = H2Frame::headers(1, request(GET, "/cut"), true, true);
+            client.tls.write_all(&get.encode()).unwrap();
+            client.tls.flush().unwrap();
+            asked &= accept(&mut backend, connection)
+                && receive(&mut backend, connection, "/cut", BUDGET);
+            // Half of them say that they will close.
+            let close = ["", "Connection: close\r\n"][connection % 2];
+            let part = format!("HTTP/1.1 200 OK\r\n{close}Content-Length: 5\r\n\r\nabc");
+            send(&mut backend, connection, format!("{EARLY_HINTS}{part}"));
+            backend.close(connection);
+            let frames = frames_until(&mut client.tls, &contains_rst_stream);
+            !(contains_rst_stream(&frames)
+                && stream_status_matches(&frames, 1, 200)
+                && body_of(&frames, 1) == "abc")
+        })
+        .collect();
+    println!("clients that missed the beginning of the response: {missed:?}");
+    finish(
+        worker,
+        "a response cut behind an interim one",
+        &[
+            ("the backend got every request", asked),
+            ("every client got what was sent", missed.is_empty()),
+        ],
+    )
+}
+
+#[test]
+fn test_a_response_cut_behind_an_interim_one_reaches_its_client() {
+    assert_eq!(
+        repeat_until_error_or(
+            1,
+            "H2->H1: a backend lost after a 103 and the beginning of its response",
+            try_a_response_cut_behind_an_interim_one_reaches_its_client
+        ),
+        State::Success
+    );
+}
+
 /// A client whose `/large` is served by the first backend, everything else by
 /// the second one, over HTTP/2.
 fn setup_h2_backend(name: &str) -> (Worker, SocketAddr, SyncBackend, RawH2ResponseBackend) {

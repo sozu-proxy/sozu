@@ -1296,6 +1296,12 @@
 - A client that speaks HTTP/1.0 no longer waits for `front_timeout` (60 seconds by default) behind a response. Such a client waits for the connection to close unless it sends `Connection: keep-alive`: `ab` without `-k` is one. Sōzu closed it only when the backend closed its own connection, so never with an HTTP/2 backend, nor with an HTTP/1.1 one that does not look at the version of the request, and the client then read a `408` page behind the response. Sōzu now closes the connection behind the response, which says so. A client that asked for `keep-alive` keeps it when the response has a length or no content, and the response says that too.
 - Such a client is no longer sent what HTTP/1.0 does not have: interim responses, `103 Early Hints` for one, which it took for the response, and the chunks that Sōzu makes of an HTTP/2 response without a length, whose sizes it took for content.
 
+<!-- changelog-slot:response-cut-behind-interim -->
+
+### Fixed
+
+- When an HTTP/1.1 backend sends an interim response (`100 Continue`, `103 Early Hints`) and the beginning of the final one, then closes its connection at once, the client gets that beginning before the response is cut, as it does without the interim response. About half of the time it got the interim response alone, without even the status of the final one. Covered by `a_response_cut_behind_an_interim_one_reaches_its_client` and `test_a_response_cut_behind_an_interim_one_reaches_its_client`.
+
 <!-- changelog-slot:kawa-status-code-digits -->
 
 ### Fixed

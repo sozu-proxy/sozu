@@ -505,6 +505,13 @@ impl Write for MemoryTransport {
         Ok(size)
     }
 
+    /// Every slice there is room for, as a socket does. The provided method takes
+    /// the first one alone.
+    fn write_vectored(&mut self, bufs: &[IoSlice]) -> io::Result<usize> {
+        let bytes: Vec<u8> = bufs.iter().flat_map(|slice| slice.to_vec()).collect();
+        self.write(&bytes)
+    }
+
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
