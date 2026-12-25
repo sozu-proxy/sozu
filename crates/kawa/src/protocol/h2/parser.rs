@@ -1200,6 +1200,7 @@ pub const PRIORITY_UPDATE_MAX_VALUE: usize = 1024;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::h2::serializer::serialize_frame_type;
 
     /// Default max frame size per RFC 9113 §6.5.2 (2^14 = 16384)
     const DEFAULT_MAX_FRAME_SIZE: u32 = 1 << 14;
@@ -1451,6 +1452,34 @@ mod tests {
             }
             other => panic!("expected Frame::PriorityUpdate, got {other:?}"),
         }
+    }
+
+    /// The type of a frame is written as it is read, whatever the octet.
+    #[test]
+    fn every_type_of_frame_keeps_its_number() {
+        for number in 0..=u8::MAX {
+            let frame_type = convert_frame_type(number);
+            assert_eq!(serialize_frame_type(&frame_type), number, "{frame_type:?}");
+        }
+    }
+
+    /// The prioritized stream identifier has 31 bits, over four octets, and the
+    /// reserved bit in front of them is ignored.
+    #[test]
+    fn a_priority_update_names_any_stream() {
+        let input = [
+            0x00, 0x00, 0x04, // payload_len = 4
+            0x10, // type = PRIORITY_UPDATE (0x10)
+            0x00, // flags = 0
+            0x00, 0x00, 0x00, 0x00, // stream_id = 0 (connection-scoped)
+            0x81, 0x02, 0x03, 0x05, // the reserved bit, then the prioritized stream ID
+        ];
+        let (rest, header) = frame_header(&input, DEFAULT_MAX_FRAME_SIZE).unwrap();
+        let (_, frame) = frame_body(rest, &header).unwrap();
+        let Frame::PriorityUpdate(update) = frame else {
+            panic!("expected Frame::PriorityUpdate, got {frame:?}");
+        };
+        assert_eq!(update.prioritized_stream_id, 0x0102_0305);
     }
 
     /// RFC 9218 §7.1: PRIORITY_UPDATE MUST carry at least the 4-byte

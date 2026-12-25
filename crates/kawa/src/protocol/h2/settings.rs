@@ -59,6 +59,17 @@ impl Default for H2Settings {
 mod tests {
     use super::*;
 
+    /// An intermediary neither pushes nor accepts a push, does not offer the
+    /// extended CONNECT of RFC 8441, and tells its peer that it ignores the
+    /// priorities of RFC 7540.
+    #[test]
+    fn an_intermediary_offers_no_more_than_it_does() {
+        let settings = H2Settings::default();
+        assert!(!settings.settings_enable_push);
+        assert!(!settings.settings_enable_connect_protocol);
+        assert!(settings.settings_no_rfc7540_priorities);
+    }
+
     /// The initial values of RFC 9113 §6.5.2.
     #[test]
     fn the_initial_values_are_those_of_the_rfc() {

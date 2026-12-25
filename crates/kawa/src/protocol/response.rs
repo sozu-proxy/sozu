@@ -391,6 +391,28 @@ mod tests {
         }
     }
 
+    /// The 100 that is put back ends its own head and nothing else: over HTTP/2,
+    /// the response comes behind it on the same stream.
+    #[test]
+    fn a_requeued_continue_leaves_its_stream_open() {
+        let mut buf = [0; 256];
+        let mut kawa = make_kawa(&mut buf);
+        parse_into(&mut kawa, EARLY_HINTS);
+        requeue_continue(&mut kawa);
+        assert!(matches!(
+            kawa.blocks.make_contiguous(),
+            [
+                Block::StatusLine,
+                Block::Flags(Flags {
+                    end_body: false,
+                    end_chunk: false,
+                    end_header: true,
+                    end_stream: false,
+                })
+            ]
+        ));
+    }
+
     /// A client may wait for a 100 before it sends its body, and for no other
     /// interim head: one that is not encoded yet takes the place of the head
     /// that dropped it, behind what is already on its way.

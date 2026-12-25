@@ -1480,6 +1480,48 @@ mod tests {
         assert!(!kawa.blocks.is_empty());
     }
 
+    /// A stall is a pass that finds the window empty. A frame that takes the last octets of the
+    /// window ends the pass without one, also when no larger frame was allowed.
+    #[test]
+    fn a_frame_that_takes_the_whole_window_is_no_stall() {
+        for max_frame_size in [16_384, 5] {
+            let mut encoder = Encoder::new();
+            let mut conv = test_converter(&mut encoder);
+            (conv.max_frame_size, conv.window) = (max_frame_size, 5);
+            let mut buf = vec![0u8; 4096];
+            let mut kawa = make_kawa(&mut buf, Kind::Response);
+
+            let data = Store::Static(b"hello world");
+            assert!(!conv.call(Block::Chunk(Chunk { data }), &mut kawa));
+            assert_eq!(conv.window, 0);
+            assert_eq!(conv.events, [ConverterEvent::DataFrame]);
+        }
+    }
+
+    /// The buffers that a stream grew serve the next stream of the pass, and then the next pass.
+    #[test]
+    fn a_pass_gives_back_the_buffers_it_grew() {
+        let mut encoder = Encoder::new();
+        let mut pass =
+            H2ConverterPass::new(16_384, b"https", Vec::new(), Vec::new(), Vec::new(), None);
+        let mut converter = pass.converter(&mut encoder, 1, 65_535, false, 0);
+        converter.out.reserve(1_000);
+        converter.lowercase_buf.reserve(2_000);
+        converter.cookie_buf.reserve(3_000);
+        pass.reclaim(converter, &mut Vec::new());
+
+        let converter = pass.converter(&mut encoder, 3, 65_535, false, 0);
+        assert!(converter.out.capacity() >= 1_000);
+        assert!(converter.lowercase_buf.capacity() >= 2_000);
+        assert!(converter.cookie_buf.capacity() >= 3_000);
+        pass.reclaim(converter, &mut Vec::new());
+
+        let (out, lowercase_buf, cookie_buf) = pass.into_buffers();
+        assert!(out.capacity() >= 1_000);
+        assert!(lowercase_buf.capacity() >= 2_000);
+        assert!(cookie_buf.capacity() >= 3_000);
+    }
+
     // ── A body held back by the window, across a buffer shift ───────────
 
     /// A body that spells its own offsets: bytes `4k` to `4k + 3` are `k`,
@@ -2755,6 +2797,177 @@ mod tests {
         let longest = MAX_HEADER_LIST_SIZE - (sent(shorter).1 - shorter);
         assert_eq!(sent(longest), (0x1, MAX_HEADER_LIST_SIZE));
         assert_eq!(sent(longest + 1), (0x3, 4), "RST_STREAM instead");
+    }
+
+    fn value_of(len: usize) -> Store {
+        Store::from_vec(vec![b'v'; len])
+    }
+
+    /// The start line of a request, of values of these lengths.
+    fn request_line(method: usize, authority: usize, path: usize) -> StatusLine {
+        StatusLine::Request {
+            version: Version::V20,
+            method: value_of(method),
+            uri: Store::Empty,
+            authority: value_of(authority),
+            path: value_of(path),
+        }
+    }
+
+    /// A head that grows too large at any of its fields is dropped whole, and it is
+    /// told once: whatever stands behind that field opens no other block.
+    #[test]
+    fn a_head_too_large_at_any_field_is_dropped_whole() {
+        const TOO_LONG: usize = MAX_HEADER_LIST_SIZE + 1;
+        let response_line = StatusLine::Response {
+            version: Version::V20,
+            code: 200,
+            status: value_of(TOO_LONG),
+            reason: Store::Empty,
+        };
+        let cases: [(&str, StatusLine, &[usize], bool); 6] = [
+            (":method", request_line(TOO_LONG, 1, 1), &[1], true),
+            (":authority", request_line(1, TOO_LONG, 1), &[1], true),
+            (":path", request_line(1, 1, TOO_LONG), &[1], true),
+            (":status", response_line, &[1], true),
+            ("cookie", request_line(1, 1, 1), &[TOO_LONG, 1], true),
+            ("last cookie", request_line(1, 1, 1), &[TOO_LONG], false),
+        ];
+        for (field, status_line, cookies, has_header) in cases {
+            let (kind, reset): (_, &[u8]) = match status_line {
+                StatusLine::Request { .. } => (Kind::Request, &[]),
+                _ => (Kind::Response, &[0x3]),
+            };
+            let mut buf = vec![0u8; 64];
+            let mut kawa = make_kawa(&mut buf, kind);
+            kawa.detached.status_line = status_line;
+            kawa.detached.jar.extend(cookies.iter().map(|len| Pair {
+                key: Store::Static(b"a"),
+                val: value_of(*len),
+            }));
+            kawa.blocks.push_back(Block::StatusLine);
+            kawa.blocks.push_back(Block::Cookies);
+            if has_header {
+                kawa.blocks.push_back(header(b"x-a", b"1"));
+            }
+            queue_header_end(&mut kawa);
+
+            let events = events_of(&mut new_pass(16384), &mut Encoder::new(), &mut kawa, 65535);
+            assert!(
+                matches!(events[..], [ConverterEvent::FieldBlockTooLarge { .. }]),
+                "{field}: {events:?}"
+            );
+            assert!(kawa.is_error() && kawa.blocks.is_empty(), "{field}");
+            let frames = take_out_frames(&mut kawa);
+            let kinds: Vec<_> = frames.iter().map(|(kind, ..)| *kind).collect();
+            assert_eq!(kinds, reset, "{field}");
+        }
+    }
+
+    /// `:scheme` is the last field of the start line, and one octet. It counts as
+    /// the others do: near the limit a head goes out whole, or not at all.
+    #[test]
+    fn a_scheme_may_be_the_octet_too_many() {
+        for has_header in [false, true] {
+            let mut longest = 0;
+            for path in MAX_HEADER_LIST_SIZE - 32..=MAX_HEADER_LIST_SIZE {
+                let mut buf = vec![0u8; 64];
+                let mut kawa = make_kawa(&mut buf, Kind::Request);
+                kawa.detached.status_line = request_line(1, 1, path);
+                kawa.blocks.push_back(Block::StatusLine);
+                if has_header {
+                    kawa.blocks.push_back(header(b"x-a", b"1"));
+                }
+                queue_header_end(&mut kawa);
+                events_of(&mut new_pass(16384), &mut Encoder::new(), &mut kawa, 65535);
+                let frames = take_out_frames(&mut kawa);
+                let sent = frames.iter().map(|(.., payload)| payload.len()).sum();
+                assert!(sent == 0 || sent > path, "{sent} octets for {path}");
+                longest = longest.max(sent);
+            }
+            assert_eq!(longest, MAX_HEADER_LIST_SIZE);
+        }
+    }
+
+    /// The first and the last visible characters of ASCII may be in the name of a
+    /// field, `!` and `~`, but neither of the octets next to them.
+    #[test]
+    fn a_name_is_made_of_visible_characters() {
+        for (name, is_written) in [
+            (&b"x!"[..], true),
+            (b"x~", true),
+            (b"x ", false),
+            (b"x\x7f", false),
+        ] {
+            let mut buf = vec![0u8; 64];
+            let mut kawa = make_kawa(&mut buf, Kind::Response);
+            kawa.blocks.push_back(header(name, b"1"));
+            queue_header_end(&mut kawa);
+            let events = events_of(&mut new_pass(16384), &mut Encoder::new(), &mut kawa, 65535);
+            let expected = if is_written {
+                ConverterEvent::HeadersFrame
+            } else {
+                ConverterEvent::InvalidFieldName
+            };
+            assert_eq!(events, [expected], "{name:?}");
+        }
+    }
+
+    /// A message in error writes its RST_STREAM and nothing behind it, whatever
+    /// is still queued.
+    #[test]
+    fn a_message_in_error_writes_its_reset_only() {
+        for (kind, code) in [
+            (H2Error::Cancel.as_str().into(), H2Error::Cancel),
+            // What the parser of `h1` could not read has no code of its own.
+            (0.into(), H2Error::InternalError),
+        ] {
+            let mut buf = vec![0u8; 64];
+            let mut kawa = make_kawa(&mut buf, Kind::Response);
+            kawa.blocks.push_back(header(b"x-a", b"1"));
+            queue_header_end(&mut kawa);
+            kawa.blocks.push_back(Block::Chunk(Chunk {
+                data: Store::Static(b"body"),
+            }));
+            kawa.parsing_phase = ParsingPhase::Error {
+                marker: ParsingPhaseMarker::Body,
+                kind,
+            };
+            let events = events_of(&mut new_pass(16384), &mut Encoder::new(), &mut kawa, 65535);
+            assert_eq!(events, []);
+            let code = (code as u32).to_be_bytes().to_vec();
+            assert_eq!(take_out_frames(&mut kawa), [(0x3, 0, code)]);
+        }
+    }
+
+    /// A pass says that it wrote a size update once a field block carries it, not
+    /// when it starts, nor for a message that writes no field.
+    #[test]
+    fn a_pass_tells_when_it_wrote_a_size_update() {
+        let mut encoder = Encoder::new();
+        encoder.change_max_table_size(256);
+        let mut pass = H2ConverterPass {
+            pending_table_size_update: Some(256),
+            ..new_pass(16384)
+        };
+        let owed =
+            |pass: &H2ConverterPass| (pass.size_update_emitted(), pass.pending_table_size_update());
+        assert_eq!(owed(&pass), (false, Some(256)));
+
+        let mut buf = vec![0u8; 64];
+        let mut kawa = make_kawa(&mut buf, Kind::Response);
+        kawa.blocks.push_back(Block::Chunk(Chunk {
+            data: Store::Static(b"body"),
+        }));
+        events_of(&mut pass, &mut encoder, &mut kawa, 65535);
+        assert_eq!(owed(&pass), (false, Some(256)));
+
+        for _ in 0..2 {
+            kawa.blocks.push_back(header(b"x-a", b"1"));
+            queue_header_end(&mut kawa);
+            events_of(&mut pass, &mut encoder, &mut kawa, 65535);
+            assert_eq!(owed(&pass), (true, None));
+        }
     }
 
     /// Every way a field block is lost has its own event: too large, cut

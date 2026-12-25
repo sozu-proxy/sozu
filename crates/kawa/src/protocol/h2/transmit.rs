@@ -888,6 +888,24 @@ mod tests {
             assert_eq!(frame_tail_walk(&slices, total - 1), (1, blocks.len()));
         }
 
+        /// Frames may stand in one slice, as those of a connection that are written
+        /// together do. What a cut owes is the same as with a slice for each.
+        #[test]
+        fn frames_may_share_a_slice() {
+            let frames = [
+                frame(4, 0x1, b""),
+                frame(1, 0, b"hpack-1"),
+                frame(9, 0x4, b"hpack-2"),
+                frame(0, 0x1, b"body"),
+            ];
+            let apart: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+            let together = frames.concat();
+            for written in 0..=together.len() {
+                let expected = tail(&apart, written);
+                assert_eq!(tail(&[&together], written), expected, "{written} octets");
+            }
+        }
+
         #[test]
         fn an_end_headers_headers_frame_closes_its_block() {
             let headers = frame(1, 0x4 | 0x1, b"hpack");
@@ -913,6 +931,28 @@ mod tests {
     fn holds_header_frame_finds_an_empty_one() {
         let mut buf = vec![0u8; 64];
         let kawa = kawa_with_out(&mut buf, &[0, 0, 0, 1, 1, 0, 0, 0, 1], &[]);
+        assert!(holds_header_frame(&kawa));
+    }
+
+    /// It is found in front of other frames too: the walk stops there.
+    #[test]
+    fn holds_header_frame_finds_an_empty_one_in_front_of_data() {
+        let headers = [0, 0, 0, 1, 4, 0, 0, 0, 1];
+        let data = [0, 0, 1, 0, 0, 0, 0, 0, 1, b'a'];
+        let mut buf = vec![0u8; 64];
+        let kawa = kawa_with_out(&mut buf, &[&headers[..], &data].concat(), &[]);
+        assert!(holds_header_frame(&kawa));
+    }
+
+    /// An empty frame does not end the walk: what is queued behind it counts too.
+    #[test]
+    fn the_walk_goes_on_behind_an_empty_frame() {
+        let empty = [0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let data = [0, 0, 3, 0, 0, 0, 0, 0, 1, b'a', b'b', b'c'];
+        let trailers = [0, 0, 1, 1, 5, 0, 0, 0, 1, 0x88];
+        let mut buf = vec![0u8; 64];
+        let kawa = kawa_with_out(&mut buf, &[&empty[..], &data, &trailers].concat(), &[]);
+        assert_eq!(queued_data_payload(&kawa), 3);
         assert!(holds_header_frame(&kawa));
     }
 
