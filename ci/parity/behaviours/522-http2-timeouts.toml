@@ -89,7 +89,7 @@ tests = ["sozu_e2e::tests::h2_correctness_tests::test_h2_backend_upload_window_s
 [[behaviour]]
 name = "A client that is still sending a request when the timer of its backend fires keeps its connection if it has the whole response"
 tests = []
-gap = "The initial state closed the connection, with the other requests on it. `a_backend_timeout_behind_a_whole_response_leaves_the_other_streams_alone` came with the fix."
+gap = "The initial state closed the connection, with the other requests on it. `a_backend_timeout_behind_a_whole_response_leaves_the_other_streams_alone` came with the fix, and the simulation `http_session_sim` after it."
 
 [[behaviour]]
 name = "A connection paused because a stream's buffer is full reads again once that stream times out"

@@ -237,7 +237,7 @@ tests = ["sozu_e2e::tests::h2_tests::test_h2_frontend_hangup_does_not_spin"]
 [[behaviour]]
 name = "A client that ends its side of the connection inside a frame that Sōzu ignores gets its other responses, and its session ends with them"
 tests = []
-gap = "The initial state waited for the rest of that frame until a timeout. `a_client_that_ends_inside_a_dropped_frame_has_its_other_answers` came with the fix, and `a_dropped_frame_ends_with_the_last_octets_of_a_tls_client` for a client behind TLS."
+gap = "The initial state waited for the rest of that frame until a timeout. `a_client_that_ends_inside_a_dropped_frame_has_its_other_answers` came with the fix, `a_dropped_frame_ends_with_the_last_octets_of_a_tls_client` for a client behind TLS, and the simulation `http_session_sim` after them."
 
 [[behaviour]]
 name = "However its frames are split and interleaved, a connection never has more open streams than configured, and those past the limit are refused with REFUSED_STREAM"

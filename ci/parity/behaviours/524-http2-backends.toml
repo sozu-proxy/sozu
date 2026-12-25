@@ -79,7 +79,7 @@ gap = "No test makes a backend send GOAWAY below a request it has already receiv
 [[behaviour]]
 name = "An HTTP/1.1 client whose request was already sent to an HTTP/2 backend that refuses it with GOAWAY gets a 503"
 tests = []
-gap = "The initial state closed its connection without a word. `a_sent_request_that_a_goaway_refuses_is_refused_to_its_client` came with the fix."
+gap = "The initial state closed its connection without a word. `a_sent_request_that_a_goaway_refuses_is_refused_to_its_client` came with the fix, and the simulation `http_session_sim` after it."
 
 [[behaviour]]
 name = "A request already encoded for a backend whose connection is lost is answered 502, never sent to another"

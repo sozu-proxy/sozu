@@ -197,7 +197,7 @@ tests = [
 [[behaviour]]
 name = "A client over TLS that ends with a close_notify and keeps its TCP connection open gets the one of Sōzu at once, behind the response that it is still owed"
 tests = []
-gap = "The initial state let such a client wait for a timeout. `test_a_client_that_says_goodbye_over_tls_is_let_go_at_once` came with the fix."
+gap = "The initial state let such a client wait for a timeout. `test_a_client_that_says_goodbye_over_tls_is_let_go_at_once` came with the fix, and the simulation `http_session_sim` after it."
 
 [[behaviour]]
 name = "A client still reading a response when its backend closes receives all of it"

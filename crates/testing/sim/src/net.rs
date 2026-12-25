@@ -153,6 +153,7 @@ impl SimNetwork {
                 send_buffer,
                 receive_buffer,
                 failing_dials: BTreeMap::new(),
+                failed_dials: Vec::new(),
                 failing_registration: None,
             })),
             meanwhile: Rc::default(),
@@ -184,6 +185,11 @@ impl SimNetwork {
             Some(error) => kernel.failing_dials.insert(address, error),
             None => kernel.failing_dials.remove(&address),
         };
+    }
+
+    /// The dials that failed that way since the last call, in order.
+    pub fn take_failed_dials(&self) -> Vec<SocketAddr> {
+        std::mem::take(&mut self.kernel.borrow_mut().failed_dials)
     }
 
     /// Make the next [`Network::register`] fail with `error`.
@@ -221,7 +227,8 @@ impl SimNetwork {
     pub fn send(&self, id: ConnectionId, bytes: &[u8]) -> usize {
         let mut kernel = self.kernel.borrow_mut();
         let socket = kernel.connected(id);
-        assert!(!socket.peer_ended, "the peer of {id:?} ended its stream");
+        let ended = socket.peer_ended || socket.farewell != Farewell::Unsaid;
+        assert!(!ended, "the peer of {id:?} ended its stream");
         if socket.phase == Phase::Closed || bytes.is_empty() {
             return 0;
         }
@@ -252,6 +259,24 @@ impl SimNetwork {
         (socket.peer_ended, socket.receive_ended) = (true, true);
         socket.close_when_done();
         kernel.wake(id, Wake::State);
+    }
+
+    /// The peer says inside its stream that it ends there, as a TLS client does
+    /// (`close_notify`). [`Transport::socket_read`] gives that end along with the last
+    /// bytes, and no event tells it apart from them. The peer may also [end](Self::end)
+    /// the stream, right behind.
+    ///
+    /// # Panics
+    ///
+    /// When the peer ended its stream before, or nobody accepted the connection.
+    pub fn say_the_end(&self, id: ConnectionId) {
+        let mut kernel = self.kernel.borrow_mut();
+        let socket = kernel.connected(id);
+        assert!(!socket.peer_ended, "the peer of {id:?} ended its stream");
+        if socket.phase != Phase::Closed && socket.farewell == Farewell::Unsaid {
+            socket.farewell = Farewell::Unread;
+            kernel.wake(id, Wake::Readable);
+        }
     }
 
     /// The peer resets the connection. The proxy can still read what arrived
@@ -376,9 +401,12 @@ impl Network for SimNetwork {
     type Stream = SimStream;
 
     fn dial(&self, address: SocketAddr, unix_path: Option<&str>) -> io::Result<SimStream> {
-        if let Some(error) = self.call().failing_dials.get(&address) {
-            return Err((*error).into());
+        let mut kernel = self.call();
+        if let Some(error) = kernel.failing_dials.get(&address).copied() {
+            kernel.failed_dials.push(address);
+            return Err(error.into());
         }
+        drop(kernel);
         let (_, stream) = self.open(|send_buffer, receive_buffer| Socket {
             dialed: true,
             unix_path: unix_path.map(ToOwned::to_owned),
@@ -514,7 +542,12 @@ impl HttpStream for SimStream {
 
 impl Transport for SimStream {
     fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult) {
-        transport::read_stream(self, buf)
+        let (size, result) = transport::read_stream(self, buf);
+        let socket = &mut self.network.kernel.borrow_mut().sockets[self.id.0];
+        match result == SocketResult::WouldBlock && socket.hears_the_end() {
+            true => (size, SocketResult::Closed),
+            false => (size, result),
+        }
     }
 
     fn socket_write(&mut self, buf: &[u8]) -> (usize, SocketResult) {
@@ -534,8 +567,13 @@ impl Transport for SimStream {
         self.reset
     }
 
+    /// Plain TCP, or TLS once the peer [said its end](SimNetwork::say_the_end) as a TLS
+    /// client does.
     fn protocol(&self) -> TransportProtocol {
-        TransportProtocol::Tcp
+        match self.network.kernel.borrow().sockets[self.id.0].farewell {
+            Farewell::Unsaid => TransportProtocol::Tcp,
+            Farewell::Unread | Farewell::Read => TransportProtocol::Tls1_3,
+        }
     }
 
     // The two addresses go into log lines, which are not all written: `meanwhile`
@@ -590,6 +628,7 @@ struct Kernel {
     send_buffer: usize,
     receive_buffer: usize,
     failing_dials: BTreeMap<SocketAddr, ErrorKind>,
+    failed_dials: Vec<SocketAddr>,
     failing_registration: Option<ErrorKind>,
 }
 
@@ -615,6 +654,8 @@ struct Socket {
     peer_ended: bool,
     /// No byte arrives any more (`RCV_SHUTDOWN`).
     receive_ended: bool,
+    /// What the peer said of its end, behind `arrived` too.
+    farewell: Farewell,
 
     /// What the proxy wrote, and the peer did not receive.
     sending: VecDeque<u8>,
@@ -627,6 +668,15 @@ struct Socket {
     /// What went wrong, until a call reports it (`SO_ERROR`).
     error: Option<ErrorKind>,
     ending: Option<Ending>,
+}
+
+/// Whether the peer said inside its stream that it ends, and the proxy read it. The kernel
+/// knows nothing of it: for it, these are bytes like others.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Farewell {
+    Unsaid,
+    Unread,
+    Read,
 }
 
 /// What epoll was asked to report for a socket.
@@ -790,6 +840,7 @@ impl Socket {
             receive_buffer,
             peer_ended: false,
             receive_ended: false,
+            farewell: Farewell::Unsaid,
             sending: VecDeque::new(),
             send_buffer,
             send_ended: false,
@@ -818,7 +869,7 @@ impl Socket {
             error: self.error.is_some(),
         };
         if self.phase != Phase::Connecting {
-            mask.readable |= !self.arrived.is_empty();
+            mask.readable |= !self.arrived.is_empty() || self.farewell == Farewell::Unread;
             mask.writable = self.send_ended || self.is_writable();
             self.no_room |= !mask.writable;
         }
@@ -856,6 +907,15 @@ impl Socket {
             (false, Phase::Closed) => Err(ErrorKind::NotConnected.into()),
             (false, _) => Err(ErrorKind::WouldBlock.into()),
         }
+    }
+
+    /// Whether a read that found nothing more stops at the end that the peer said.
+    fn hears_the_end(&mut self) -> bool {
+        let said = self.arrived.is_empty() && self.farewell != Farewell::Unsaid;
+        if said {
+            self.farewell = Farewell::Read;
+        }
+        said
     }
 
     /// `tcp_sendmsg`.
@@ -1029,6 +1089,7 @@ mod tests {
             failed.map_err(|error| error.kind()),
             Err(ErrorKind::HostUnreachable)
         );
+        assert_eq!(network.take_failed_dials(), [address(1)]);
         network.fail_dials(address(1), None);
 
         let mut dialed = network.dial(address(1), None).expect("a connect");
@@ -1107,6 +1168,33 @@ mod tests {
         network.end(peer);
         assert_eq!(read(&mut stream), (0, SocketResult::Closed));
         assert!(!stream.was_reset(), "the peer ended its stream");
+    }
+
+    /// As a TLS client whose alert is in the segment of its last bytes: see
+    /// `FrontRustls::read_plaintext` (`crates/lib/src/socket.rs`).
+    #[test]
+    fn an_end_said_inside_the_stream_comes_with_the_last_bytes() {
+        let network = SimNetwork::new(64, 64);
+        let (peer, mut stream) = network.accept(address(1), address(2));
+        network
+            .register(&mut stream, Token(0), BOTH)
+            .expect("a registration");
+        let _connected = network.epoll_wait();
+        let mut buf = [0; 4];
+
+        network.send(peer, b"at last");
+        network.say_the_end(peer);
+        let ready = Ready::READABLE | Ready::WRITABLE;
+        assert_eq!(network.epoll_wait(), [(Token(0), ready)], "nobody hung up");
+        assert_eq!(stream.socket_read(&mut buf), (4, SocketResult::Continue));
+        assert_eq!(stream.socket_read(&mut buf), (3, SocketResult::Closed));
+        assert_eq!(stream.socket_read(&mut buf), (0, SocketResult::Closed));
+        assert!(network.epoll_wait().is_empty(), "nothing else tells it");
+        assert_eq!(stream.socket_write(b"bye"), (3, SocketResult::Continue));
+
+        network.end(peer);
+        let hup = ready | Ready::HUP;
+        assert_eq!(network.epoll_wait(), [(Token(0), hup)]);
     }
 
     #[test]

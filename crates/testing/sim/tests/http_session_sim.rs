@@ -1,0 +1,3921 @@
+//! Whole HTTP sessions, between clients and backends that do anything HTTP allows.
+//!
+//! The worker of `sozu_sim::worker` serves simulated clients and dials simulated
+//! backends. Everything between the two is the code of a real worker: `HttpSession` from
+//! the first byte of a client, `Mux`, its router, its connections and its deadlines, on
+//! an event loop that takes the same steps, over sockets that give their events as Linux
+//! does. Each client and each cluster speaks HTTP/1.1 or HTTP/2. A seed runs one worker
+//! after the other, and each has its own limits, timeouts and peers.
+//!
+//! Two parts of a session have their own harness: `session_start_walk` has what may come
+//! before the first request, the PROXY header and the handshake of TLS, and
+//! `websocket_pipe_walk` has what follows a `101`. Here nobody asks for an upgrade, and
+//! everything is in clear. One trait of TLS is there all the same: some clients say
+//! inside their stream that they end, as a `close_notify` does, and the kernel tells
+//! nothing of it ([`SimNetwork::say_the_end`]).
+//!
+//! # The model
+//!
+//! The model is a proxy that never fails. Each request says which answer its backend
+//! will give ([`Exchange`]), so what its client must receive is known when it is
+//! asked. Everything else that a client can see needs an [`Excuse`], and that is
+//! something that a peer or the network did: a client that went silent, a backend that
+//! died before the end of its answer. The model knows nothing of buffers, of
+//! streams or of readiness.
+//!
+//! # What it holds the worker to
+//!
+//! - An answer goes to the request that it answers, once, with every byte of both
+//!   bodies. One that its backend cut is never presented as whole, and its beginning
+//!   comes all the same.
+//! - A session that can move does: once everybody cooperates, every request ends
+//!   without any time passing ([`Harness::settle`]). It does not run for nothing
+//!   either.
+//! - A request reaches a second backend only if the first cannot have acted on it.
+//! - A connection to a backend carries a second request only when nothing is left of
+//!   the first.
+//! - No byte leaves outside the windows, the limits and the framing of the version
+//!   that the peer speaks ([`Endpoint`]).
+//! - Each request is logged once, for the cluster that answered it.
+//! - At the end nothing is left: no session, no buffer, no deadline, no count.
+
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    io::ErrorKind,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    ops::Range,
+    rc::Rc,
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use moonpool_sim::{
+    RandomProvider, SimContext, SimRandomProvider, SimulationResult, Workload, assert_reachable,
+    assert_sometimes, current_sim_seed,
+};
+use sozu_command_lib::{
+    config::{DEFAULT_MAX_CONNECTION_ATTEMPTS, ListenerBuilder},
+    logging::setup_default_logging,
+    proto::command::{
+        Cluster, Header, HeaderPosition, HttpListenerConfig, PathRule, RequestHttpFrontend,
+        RulePosition, SocketAddress,
+    },
+};
+use sozu_sim::{
+    Campaign, Grammar, Run, SwarmConfig,
+    http1::Kind,
+    net::{ConnectionId, ConnectionView, Ending, Phase, SimNetwork},
+    peer::{
+        Chat, Endpoint, Event, Head, Malformed, Part, Version,
+        http1::{Http1, chunked},
+        http2::{Http2, Settings, Style},
+    },
+    run_seeds,
+    worker::{Limits, Worker},
+};
+
+const CAMPAIGN: Campaign = Campaign {
+    harness: env!("CARGO_CRATE_NAME"),
+    knob: "HTTP_SESSION",
+    seeds: 256,
+    steps: 400,
+};
+
+/// The clusters, by the host that names them, and how many backends each has.
+const CLUSTERS: [(&str, usize); 2] = [("one.test", 2), ("two.test", 1)];
+
+/// The cluster whose frontend adds one field to every message, and hides another one that
+/// every peer writes.
+const EDITED: usize = 1;
+const ADDED: &str = "x-edge";
+const HIDDEN: &str = "x-inside";
+
+/// The field behind a body.
+const TRAILER: &str = "x-behind";
+
+/// The field of an interim head.
+const HINT: &str = "link";
+
+/// The address of every client.
+const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+
+/// A response that answers nothing. No other one has its status.
+const BABBLE: &[u8] = b"HTTP/1.1 202 Accepted\r\nx-exchange: babble\r\ncontent-length: 0\r\n\r\n";
+
+const NO_ERROR: u32 = 0;
+const PROTOCOL_ERROR: u32 = 1;
+const INTERNAL_ERROR: u32 = 2;
+const SETTINGS_TIMEOUT: u32 = 4;
+const REFUSED_STREAM: u32 = 7;
+const CANCEL: u32 = 8;
+
+/// The stream that a worker names when it is about to stop, before it knows which one will
+/// be the last (RFC 9113 §6.8).
+const EVERY_STREAM: u32 = i32::MAX as u32;
+
+/// So many buffers that every session finds one.
+const ENOUGH_BUFFERS: usize = 1000;
+
+/// How early a deadline can come: the wheel has slots of this size.
+const TICK: Duration = Duration::from_millis(100);
+
+/// How long the worker waits for the acknowledgement of its SETTINGS, at least.
+const SETTINGS_ACK_TIMEOUT: Duration = Duration::from_millis(4900);
+
+/// How long a worker that stops waits for its HTTP/2 clients.
+const GRACE: Duration = Duration::from_secs(5);
+
+/// How long the worker listens to a client that broke the rules of its connection, and how
+/// much it hears, so that the client learns why it is sent away.
+const LAST_WORDS: Duration = Duration::from_secs(1);
+const LAST_BYTES: usize = 256 * 1024;
+
+/// How many streams an HTTP/2 session keeps room for when it has none
+/// (`h2_stream_shrink_ratio`).
+const SPARE_STREAMS: usize = 2;
+
+/// How a seed ends.
+#[derive(Clone, Copy, Debug)]
+enum Finale {
+    /// The clients go away.
+    Leave,
+    /// The worker stops, and its peers go on.
+    Stop,
+    /// Nobody does anything any more.
+    Silence,
+}
+
+/// The peers of the worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Clients,
+    Backends,
+}
+
+/// What a seed can do at each step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    /// The worker takes a turn.
+    Turn,
+    /// Everybody does all they can, until nothing moves.
+    Settle,
+    /// One side sends and receives until nothing moves. The other one does nothing.
+    Rush(Side),
+    /// A client connects.
+    Connect,
+    /// A client asks for one thing or for several, behind what it asked before.
+    Ask,
+    ClientSends,
+    ClientReceives,
+    /// A backend accepts a connection.
+    Accept,
+    BackendSends,
+    BackendReceives,
+    /// The next request is a special one.
+    Next(Twist),
+    /// Time passes.
+    Sleep,
+    /// A client goes away.
+    ClientLeaves,
+    /// A client sends nothing more, and waits for its answers.
+    ClientEnds,
+    /// A client gives up on one request, when it can say so.
+    ClientCancels,
+    /// A client breaks a rule of HTTP/2, on one of its streams or on its connection.
+    ClientBreaks,
+    /// A backend refuses a connection.
+    Refuse,
+    /// A connection of a backend dies.
+    BackendDies,
+    /// A backend finishes what it does on a connection, and takes nothing else there, when
+    /// it can say so.
+    BackendRetires,
+    /// An idle backend sends bytes that nobody asked for.
+    BackendBabbles,
+    /// The worker loses its route to a backend, or finds it again.
+    Route,
+    /// A peer lets the worker send more on one stream or on its connection.
+    OpenWindow,
+    /// A peer changes a setting, or asks whether the worker is there.
+    Chat,
+    /// The worker closes the session that has been quiet for the longest.
+    Evict,
+    /// A backend leaves the configuration.
+    RemoveBackend,
+    /// One that left comes back.
+    AddBackend,
+}
+
+/// What makes a request, or the answer to it, special.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Twist {
+    /// Nobody serves its host.
+    UnknownHost,
+    /// Its head breaks a rule of HTTP.
+    Broken,
+    /// The first backends that hear of it die.
+    Deadly,
+    /// Its answer has no body, whatever its fields say.
+    Bodiless,
+    /// Its bodies are large.
+    Large,
+    /// Its client waits for a `100 Continue` before it sends the body.
+    Expect,
+    /// It is the last one of its client's connection, and says so.
+    LastOfClient,
+    /// Interim responses come before the answer.
+    Interim,
+    /// The answer does not wait for the end of the request.
+    Early,
+    /// Nothing but its end says how long the answer is.
+    UntilClose,
+    /// The answer says that it is the last one of the backend's connection.
+    LastOfBackend,
+    /// The backend gives up in the middle of the answer.
+    Cut,
+    /// More bytes come behind the answer.
+    Surplus,
+    /// A field comes behind each body that has a place for it.
+    Trailers,
+}
+
+impl Grammar<40> for Action {
+    const SIM: &'static str = "http_session";
+    const MANDATORY: usize = 9;
+    const TABLE: [(Self, u32); 40] = [
+        (Action::Turn, 30),
+        (Action::Settle, 2),
+        (Action::Connect, 3),
+        (Action::Ask, 8),
+        (Action::ClientSends, 14),
+        (Action::ClientReceives, 10),
+        (Action::Accept, 6),
+        (Action::BackendSends, 14),
+        (Action::BackendReceives, 10),
+        (Action::Rush(Side::Clients), 2),
+        (Action::Rush(Side::Backends), 2),
+        (Action::Next(Twist::UnknownHost), 2),
+        (Action::Next(Twist::Broken), 1),
+        (Action::Next(Twist::Deadly), 3),
+        (Action::Next(Twist::Bodiless), 2),
+        (Action::Next(Twist::Large), 2),
+        (Action::Next(Twist::Expect), 2),
+        (Action::Next(Twist::LastOfClient), 2),
+        (Action::Next(Twist::Interim), 2),
+        (Action::Next(Twist::Early), 2),
+        (Action::Next(Twist::UntilClose), 2),
+        (Action::Next(Twist::LastOfBackend), 1),
+        (Action::Next(Twist::Cut), 2),
+        (Action::Next(Twist::Surplus), 1),
+        (Action::Next(Twist::Trailers), 2),
+        (Action::Sleep, 4),
+        (Action::ClientLeaves, 1),
+        (Action::ClientEnds, 2),
+        (Action::ClientCancels, 1),
+        (Action::ClientBreaks, 1),
+        (Action::Refuse, 1),
+        (Action::BackendDies, 2),
+        (Action::BackendRetires, 1),
+        (Action::BackendBabbles, 1),
+        (Action::Route, 1),
+        (Action::OpenWindow, 6),
+        (Action::Chat, 2),
+        (Action::Evict, 1),
+        (Action::RemoveBackend, 1),
+        (Action::AddBackend, 1),
+    ];
+}
+
+/// What the peers do while the worker works: all of it, or its beginning only.
+const MOVES: [Action; 6] = [
+    Action::ClientReceives,
+    Action::BackendSends,
+    Action::ClientSends,
+    Action::Accept,
+    Action::BackendReceives,
+    Action::OpenWindow,
+];
+
+/// How a message says where its body ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Framing {
+    /// It has no body.
+    Bare,
+    Length,
+    /// In chunks of this size. HTTP/2 has none, and says nothing.
+    Chunked(usize),
+    /// With the connection. HTTP/2 says nothing.
+    Close,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Body {
+    framing: Framing,
+    size: usize,
+    /// How long the value of the field behind it is, when there is one.
+    trailer: Option<usize>,
+}
+
+/// One request, and the answer that its backend will give.
+#[derive(Debug)]
+struct Exchange {
+    client: usize,
+    method: &'static str,
+    /// The cluster that serves its host.
+    cluster: Option<usize>,
+    body: Body,
+    expects: bool,
+    last: bool,
+    broken: bool,
+    /// How many more backends die when they hear of it.
+    deadly: usize,
+    answer: Answer,
+    /// Where its head starts and ends in what its client writes.
+    head: Range<usize>,
+
+    /// Each time that the request reached a backend.
+    attempts: Vec<Attempt>,
+    /// The tries that no backend saw, at the most: a connection died before the request
+    /// arrived.
+    misses: usize,
+    /// The backends of its cluster that the worker could not reach since. It tries each of
+    /// them once, unless time passes.
+    unreachable: BTreeSet<SocketAddr>,
+    got: Got,
+    excuses: BTreeSet<Excuse>,
+    /// The worker had the whole answer when everybody went silent. It waits for the client,
+    /// so nothing may take its place.
+    in_hand: bool,
+    /// How long nothing of it moved. Over HTTP/2, nothing else that its client says counts.
+    quiet: Duration,
+    /// The same, for its client alone: what moves on the side of its backend does not count.
+    still: Duration,
+    /// Its client went away before it ended the stream of the request, which is whole for
+    /// the worker all the same ([`Self::whole_at`]).
+    unended: bool,
+    /// The worker had the head of the answer, and maybe no room for it in the socket of the
+    /// client.
+    crowded: bool,
+    /// The other streams of the client whose frames it was in the middle of by then
+    /// ([`World::obstacles`]).
+    behind: BTreeSet<u32>,
+}
+
+#[derive(Debug)]
+struct Answer {
+    interim: Vec<u16>,
+    /// How long the field is that each interim head carries.
+    hint: usize,
+    status: u16,
+    body: Body,
+    early: bool,
+    last: bool,
+    /// How much of it leaves, in thousandths, and how the backend gives up then.
+    cut: Option<(usize, Cut)>,
+    surplus: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    Connection(Ending),
+    /// Only this stream, when there are streams.
+    Stream(u32),
+}
+
+/// How far a request is on one connection of a backend.
+#[derive(Debug)]
+struct Attempt {
+    link: ConnectionId,
+    stream: u32,
+    /// How much of its body arrived.
+    body: usize,
+    whole: bool,
+    /// Where the heads of the answer are in what the backend writes on the connection, the
+    /// final one behind the interim ones.
+    heads: Vec<Range<usize>>,
+    /// Where its body starts, when nothing but the end of the connection ends it.
+    endless: Option<usize>,
+    /// Where the backend ended such a body.
+    ended: Option<usize>,
+    /// The whole answer left before the whole request arrived.
+    overtaken: bool,
+}
+
+/// How far its client is with an answer.
+#[derive(Debug, Default)]
+struct Got {
+    interim: usize,
+    /// The status of a response of Sōzu's own, or 0 for the one of the backend.
+    head: Option<u16>,
+    body: usize,
+    whole: bool,
+}
+
+/// Why a client may not get the answer of its backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Excuse {
+    /// The client went away.
+    ClientLeft,
+    /// The client broke a rule.
+    Broken,
+    /// A connection to a backend that carried the request, or would have, failed.
+    BackendFailed,
+    /// Its backend had just sent bytes that pass for the answer.
+    Babble,
+    /// Every backend of its cluster refused a connection not long ago.
+    NoBackend,
+    /// Nobody said anything for as long as a timeout.
+    Silence,
+    /// The worker closed its session to make room.
+    Evicted,
+    /// The worker stops, and did not hold the request yet.
+    Stopping,
+    /// The worker has few buffers.
+    NoBuffer,
+    /// Its client address has other connections to its cluster, as many as it may.
+    Crowd,
+}
+
+/// The addresses of the backends of a cluster.
+fn backends(cluster: usize) -> impl Iterator<Item = SocketAddr> {
+    let ports = (0..CLUSTERS[cluster].1).map(move |backend| 100 * (cluster + 1) + backend);
+    ports.map(|port| SocketAddr::from(([10, 0, 0, 1], port as u16)))
+}
+
+/// The cluster of a backend.
+fn cluster_of(backend: SocketAddr) -> usize {
+    usize::from(backend.port() / 100) - 1
+}
+
+/// What the bodies are made of: each is a piece of this ring, and starts at a place of its
+/// own ([`body_bytes`]).
+static NOISE: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let scatter = |place: u64| (place.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32).pow(2);
+    (0..65_521).map(|it| (scatter(it) >> 24) as u8).collect()
+});
+
+/// The bytes of a body from `offset`, up to `most` of them. Bytes that come from another
+/// body, or that moved, do not pass for the ones that were sent.
+fn body_bytes(exchange: usize, answer: bool, offset: usize, most: usize) -> &'static [u8] {
+    let start = (2 * exchange + usize::from(answer)) * 7919;
+    let bytes = &NOISE[(start + offset) % NOISE.len()..];
+    &bytes[..bytes.len().min(most)]
+}
+
+/// Check that `got` comes at `offset` of a body.
+fn check_bytes(exchange: usize, answer: bool, mut offset: usize, mut got: &[u8]) {
+    while !got.is_empty() {
+        let sent = body_bytes(exchange, answer, offset, got.len());
+        let (piece, rest) = got.split_at(sent.len());
+        assert!(
+            piece == sent,
+            "{exchange}: other bytes than those sent, behind {offset}"
+        );
+        (offset, got) = (offset + piece.len(), rest);
+    }
+}
+
+type Fields = Vec<(&'static str, String)>;
+
+/// What the frontend of `cluster` made of the fields of a head. An interim head loses what
+/// it hides, and gains nothing.
+fn check_edits(cluster: usize, head: &Head, interim: bool) {
+    let edited = cluster == EDITED;
+    let count = |name| head.fields(name).count();
+    assert_eq!(count(HIDDEN), usize::from(!edited), "{head:?}");
+    assert_eq!(count(ADDED), usize::from(edited && !interim), "{head:?}");
+}
+
+impl Body {
+    /// The fields that say how the body ends, and the body.
+    fn encode(self, exchange: usize, answer: bool, version: Version) -> (Fields, Vec<u8>) {
+        let mut bytes = Vec::with_capacity(self.size);
+        while bytes.len() < self.size {
+            let left = self.size - bytes.len();
+            bytes.extend_from_slice(body_bytes(exchange, answer, bytes.len(), left));
+        }
+        match self.framing {
+            Framing::Bare => (vec![], vec![]),
+            Framing::Length => (vec![("content-length", self.size.to_string())], bytes),
+            Framing::Chunked(size) if version == Version::Http1 => (
+                vec![("transfer-encoding", "chunked".to_owned())],
+                chunked(&bytes, size, &self.trailers(exchange, answer)),
+            ),
+            Framing::Chunked(_) | Framing::Close => (vec![], bytes),
+        }
+    }
+
+    /// The fields behind it.
+    fn trailers(self, exchange: usize, answer: bool) -> Fields {
+        let side = if answer { "answer" } else { "request" };
+        let value = |size| format!("{side} {} {exchange}", "x".repeat(size));
+        let trailer = self.trailer.map(|size| (TRAILER, value(size)));
+        trailer.into_iter().collect()
+    }
+
+    /// Check the fields that came behind it. HTTP/1.1 has a place for them in chunks only
+    /// (RFC 9112 §7.1.2).
+    fn check_trailers(self, id: usize, answer: bool, version: Version, got: &[(String, String)]) {
+        let place = version == Version::Http2 || self.framing != Framing::Length;
+        let mut sent = self.trailers(id, answer);
+        sent.retain(|_| place);
+        let sent = sent.into_iter();
+        let sent: Vec<_> = sent.map(|(name, value)| (name.to_owned(), value)).collect();
+        assert_eq!(got, sent, "{id}: other trailers");
+    }
+}
+
+impl Exchange {
+    /// Whether an answer has no body, whatever its fields say.
+    fn is_bodiless(&self, status: u16) -> bool {
+        self.method == "HEAD" || status == 204 || status == 304
+    }
+
+    /// Where the request ends for the worker, in what its client writes. `end` is where its
+    /// client ends the stream: behind a `Content-Length: 0`, nobody waits for that.
+    fn whole_at(&self, end: Option<usize>) -> Option<usize> {
+        let empty = self.body.framing == Framing::Length && self.body.size == 0;
+        if empty { Some(self.head.end) } else { end }
+    }
+
+    /// Whether the client has all that the head of the answer announces. It needs nothing
+    /// else, even when the backend gives up before it says that it is done.
+    fn is_all_there(&self) -> bool {
+        let announces = self.answer.body.framing == Framing::Length;
+        let announces = announces || self.is_bodiless(self.answer.status);
+        announces && self.got.body == self.body_owed()
+    }
+
+    /// How many bytes of body the client must receive.
+    fn body_owed(&self) -> usize {
+        match self.is_bodiless(self.answer.status) {
+            true => 0,
+            false => self.answer.body.size,
+        }
+    }
+
+    /// Whether the worker sends it again when a kept connection dies under it, before a
+    /// byte of the answer. It keeps the few bytes of one without a body.
+    fn can_come_twice(&self) -> bool {
+        self.method != "POST" && self.body.framing == Framing::Bare
+    }
+
+    /// Whether the worker may have tried to serve it as often as it does.
+    fn is_given_up(&self) -> bool {
+        let tries = self.attempts.len() + self.misses + self.unreachable.len();
+        tries >= DEFAULT_MAX_CONNECTION_ATTEMPTS as usize
+    }
+
+    fn check_head(&self, id: usize, head: &Head) {
+        assert_eq!(head.status(), self.answer.status, "{id}: another status");
+        if self.answer.body.framing == Framing::Length {
+            let length = self.answer.body.size.to_string();
+            assert_eq!(
+                head.field("content-length"),
+                Some(&*length),
+                "{id}: {head:?}"
+            );
+        }
+    }
+
+    fn check_body(&mut self, id: usize, bytes: &[u8]) {
+        check_bytes(id, true, self.got.body, bytes);
+        self.got.body += bytes.len();
+        assert!(
+            self.got.body <= self.body_owed(),
+            "{id} got more than its answer"
+        );
+    }
+
+    /// Sōzu answered by itself. It needs a reason to.
+    fn check_default_answer(&self, id: usize, status: u16, streams: bool) {
+        let excused = |excuse| self.excuses.contains(&excuse);
+        let silence = excused(Excuse::Silence) && !self.in_hand;
+        let allowed = match status {
+            400 => excused(Excuse::Broken),
+            404 => self.cluster.is_none(),
+            408 | 504 => silence,
+            502 => {
+                // An HTTP/2 backend that acknowledges nothing breaks its connection.
+                excused(Excuse::BackendFailed) || excused(Excuse::Babble) || (streams && silence)
+            }
+            429 => excused(Excuse::Crowd),
+            503 => {
+                excused(Excuse::BackendFailed)
+                    || excused(Excuse::NoBackend)
+                    || silence
+                    || excused(Excuse::NoBuffer)
+                    || self.is_given_up()
+            }
+            _ => false,
+        };
+        assert!(
+            allowed,
+            "{id}: Sōzu answers {status} without a reason, {self:?}"
+        );
+    }
+}
+
+/// What the worker did with one connection, and when. Its peer learns it later: what the
+/// worker writes waits until the peer receives it.
+#[derive(Default)]
+struct Work {
+    /// How long the worker has neither read nor written a byte there.
+    quiet: Duration,
+    /// Its last words did not all have room.
+    choked: bool,
+    /// The turns whose words the peer has not all received.
+    turns: VecDeque<Words>,
+    /// What the worker had read there before the last words that the peer has all received.
+    heard: usize,
+    /// What had come from the peer when the last turn began in which the worker held the
+    /// connection, and when the one before began. The worker runs its sessions in the order
+    /// of the events, so it only knows of the latter in all of the last turn.
+    come: usize,
+    known: usize,
+}
+
+/// What the worker wrote in one turn.
+struct Words {
+    /// How much it had written there by the end of it, and read before it.
+    written: usize,
+    read: usize,
+    /// How long ago it had them ready, at the most.
+    age: Duration,
+}
+
+impl Work {
+    fn turn(&mut self, before: Option<&ConnectionView>, after: &ConnectionView) {
+        let (read, written) = before.map_or((0, 0), |it| (it.read, it.written));
+        if let Some(before) = before.filter(|it| it.held) {
+            self.known = std::mem::replace(&mut self.come, before.read + before.unread);
+        }
+        // What the worker writes once there is room may have waited for it all along.
+        let choked = std::mem::replace(&mut self.choked, after.waits_for_room);
+        let age = if choked { self.quiet } else { Duration::ZERO };
+        if (read, written) != (after.read, after.written) {
+            self.quiet = Duration::ZERO;
+        }
+        if after.written > written {
+            let written = after.written;
+            self.turns.push_back(Words { written, read, age });
+        }
+    }
+
+    fn time_passes(&mut self, time: Duration) {
+        self.quiet += time;
+        for words in &mut self.turns {
+            words.age += time;
+        }
+    }
+
+    /// The peer received all that the worker wrote before `received`.
+    fn reaches(&mut self, received: usize) {
+        while let Some(words) = self.turns.pop_front_if(|words| words.written <= received) {
+            self.heard = words.read;
+        }
+    }
+
+    /// How old the words that the peer receives now are, at the most.
+    fn age(&self) -> Duration {
+        self.turns.front().map_or(Duration::ZERO, |words| words.age)
+    }
+
+    /// What the worker had read there before its last words.
+    fn last_word(&self) -> usize {
+        self.turns.back().map_or(self.heard, |words| words.read)
+    }
+}
+
+/// Whether the worker gave up on a peer that acknowledges nothing (RFC 9113 §6.5.3).
+fn is_lapsed(unsettled: Duration) -> bool {
+    unsettled + TICK >= SETTINGS_ACK_TIMEOUT
+}
+
+/// One connection of a client.
+struct Client {
+    id: ConnectionId,
+    version: Version,
+    peer: Box<dyn Endpoint>,
+    /// What has no whole answer yet, by stream.
+    streams: BTreeMap<u32, usize>,
+    /// The stream of the next request.
+    next: u32,
+    /// The bodies that wait for a `100 Continue`, by stream.
+    held: BTreeMap<u32, Vec<u8>>,
+    /// The requests that may have had their answer before the worker read the whole of
+    /// them, or behind a mistake of their client, by stream.
+    overtaken: BTreeMap<u32, usize>,
+    /// The requests that it gave up on, by stream, and where it says so.
+    dropped: BTreeMap<u32, (usize, usize)>,
+    work: Work,
+    sent: usize,
+    /// How much it receives at once until everybody cooperates, at most.
+    gulp: usize,
+    /// Nothing more is asked on it.
+    closing: bool,
+    /// The last stream that the worker says it looks at, over HTTP/2.
+    told: Option<u32>,
+    /// It broke the rules of its connection, over HTTP/2.
+    broken: Option<Broken>,
+    /// The client ended its stream. It still receives.
+    mute: bool,
+    /// The client went away.
+    left: bool,
+    /// The whole requests that it left without their answers.
+    owed: Vec<usize>,
+    /// It received the end of the connection.
+    ended: bool,
+    /// How long a worker that stops kept the connection when it had nothing more to write
+    /// there, nor to read.
+    lingered: Duration,
+    /// How long the worker has waited for the rest of a head, over HTTP/1.1, and for which
+    /// one, once there was a first one.
+    late: (Duration, Option<usize>),
+    /// How long ago it connected.
+    age: Duration,
+    /// Whether nothing moved for as long as a timeout since the last whole answer.
+    silent: bool,
+    /// How long its settings have waited to be acknowledged, over HTTP/2.
+    unsettled: Duration,
+    /// It received a whole answer since.
+    served: bool,
+    /// The worker closed its session to make room.
+    evicted: bool,
+    /// How things stood when the worker let go of the connection.
+    parting: Parting,
+}
+
+/// How things stood between the worker and a client when their connection closed.
+#[derive(Clone, Copy, Debug, Default)]
+struct Parting {
+    /// The last words of the worker had no room.
+    choked: bool,
+    /// The client had not received the ones before for as long as the worker waits.
+    deaf: bool,
+    /// The worker was about to stop.
+    stopping: bool,
+}
+
+impl Client {
+    /// How long ago something last moved that gives the client more time. Over HTTP/2, that
+    /// is a piece of a request or of an answer.
+    fn idle(&self, number: usize, exchanges: &[Exchange]) -> Duration {
+        let its = exchanges.iter().filter(|it| it.client == number);
+        let quiet = its.map(|exchange| exchange.quiet).chain([self.age]).min();
+        match (self.version, quiet) {
+            (Version::Http2, Some(quiet)) => quiet.max(self.work.quiet),
+            _ => self.work.quiet,
+        }
+    }
+
+    /// Its last answer is whole, and so was the request when the worker answered it. One
+    /// that stops does not wait for what the client may still say.
+    fn check_linger(&self, number: usize) {
+        assert!(
+            self.lingered <= TICK * 2 || !self.overtaken.is_empty(),
+            "the worker stops, and keeps client {number} for {:?} after its last answer",
+            self.lingered
+        );
+    }
+
+    /// The answer to `exchange` is whole. `read` is what the worker had read when it ended
+    /// it, at the latest. Tells whether that was before the end of the request.
+    fn note_answer(&mut self, stream: u32, id: usize, exchange: &Exchange, read: usize) -> bool {
+        let end = self.peer.end_of(stream);
+        let unread = end.is_none_or(|end| end > read);
+        let early = match exchange.got.head {
+            Some(0) => exchange.attempts.last().is_some_and(|it| it.overtaken),
+            // The worker answers as soon as it likes.
+            _ => end != Some(exchange.head.end),
+        };
+        if unread || early || exchange.excuses.contains(&Excuse::Broken) {
+            self.overtaken.insert(stream, id);
+        }
+        unread
+    }
+}
+
+/// A connection that its client broke.
+struct Broken {
+    /// How much the client had written by then.
+    at: usize,
+    /// How long ago the worker read it.
+    age: Duration,
+}
+
+/// One connection to a backend.
+struct Link {
+    cluster: usize,
+    version: Version,
+    peer: Box<dyn Endpoint>,
+    /// The client whose session dialed it, once a request came.
+    client: Option<usize>,
+    /// The requests that it carries, by stream, until both sides are done with them.
+    streams: BTreeMap<u32, usize>,
+    /// The highest stream that ever carried one.
+    last: u32,
+    sent: usize,
+    received: usize,
+    /// How much it receives at once until everybody cooperates, at most.
+    gulp: usize,
+    /// Whether the worker took a turn since the backend accepted it.
+    known: bool,
+    /// How it ends once that many bytes left.
+    then: Option<(usize, Ending)>,
+    /// How it ends once the backend heard what comes.
+    doomed: Option<Ending>,
+    /// Why no other request may come, once that many bytes left.
+    spoiled: Option<(usize, &'static str)>,
+    spent: Option<Spent>,
+    /// The worker took what the backend said out of turn for the answer to a request that
+    /// left at the same time. Nothing tells it since: each request gets the answer to the
+    /// one before.
+    misled: bool,
+    /// The backend received the end of the connection.
+    ended: bool,
+    /// The backend ended its stream. It still receives.
+    mute: bool,
+    /// Nothing moves any more.
+    dead: bool,
+    /// The backend reset it.
+    reset: bool,
+    work: Work,
+    /// How long the settings of the worker have waited to be acknowledged, over HTTP/2.
+    unsettled: Duration,
+}
+
+/// A connection that can take no other request.
+#[derive(Clone, Copy, Debug)]
+struct Spent {
+    why: &'static str,
+    /// How much the worker had written once it had to know.
+    known_at: Option<usize>,
+}
+
+/// A connection to a backend that left the configuration since. Only the requests that the
+/// worker held then may still go there.
+struct Retired {
+    held: Rc<BTreeSet<usize>>,
+    /// How much it had written there.
+    written: usize,
+    /// How many bytes its client and the worker had exchanged.
+    exchanged: usize,
+}
+
+/// The peers of the worker, and what each request became.
+struct World {
+    network: SimNetwork,
+    random: SimRandomProvider,
+    config: HttpListenerConfig,
+    /// Whether some of them speak HTTP/2.
+    http2: bool,
+    /// What each cluster speaks.
+    versions: [Version; 2],
+    /// How many streams a backend of each cluster takes at once, over HTTP/2.
+    streams: [u32; 2],
+    /// How much the worker can have on its way to a client.
+    to_clients: usize,
+    /// The largest body.
+    largest: usize,
+    /// How likely a peer is to receive nothing until everybody cooperates.
+    slowness: f64,
+    /// Whether the clients take large answers little by little: the backends then wait for
+    /// room in the buffers of the worker, and the worker for room in its sockets.
+    congested: bool,
+    /// How many clients there are at once, at most. More happens to each when they are few.
+    crowd: usize,
+    twists: BTreeSet<Twist>,
+    exchanges: Vec<Exchange>,
+    clients: Vec<Client>,
+    links: BTreeMap<ConnectionId, Link>,
+    /// The connections as the last turn of the worker found them.
+    before: Rc<BTreeMap<ConnectionId, ConnectionView>>,
+    /// How long the connections that nobody answered have waited.
+    dialing: BTreeMap<ConnectionId, Duration>,
+    /// The backends that refused a connection, and how long ago.
+    refusals: BTreeMap<SocketAddr, Duration>,
+    limits: Limits,
+    /// The backends that refuse the next connection.
+    down: BTreeSet<SocketAddr>,
+    /// The backends that the worker has no route to.
+    lost: BTreeSet<SocketAddr>,
+    /// The backends that are out of the configuration.
+    removed: BTreeSet<SocketAddr>,
+    retired: BTreeMap<ConnectionId, Retired>,
+    /// How long ago the worker was told to stop.
+    stopping: Option<Duration>,
+    /// What the peers may do.
+    swarm: SwarmConfig<Action, 40>,
+    /// How likely one of them is to move at each call that the worker makes to the network.
+    haste: f64,
+    /// What they do then.
+    moves: &'static [Action],
+    /// Nobody moves while the worker works.
+    calm: bool,
+    log: Vec<String>,
+    logged: bool,
+    verbose: bool,
+}
+
+/// Write down what happens, when someone will read it.
+macro_rules! log {
+    ($world:expr, $($line:tt)*) => {
+        if $world.verbose {
+            eprintln!($($line)*);
+        }
+        if $world.logged {
+            $world.log.push(format!($($line)*));
+        }
+    };
+}
+
+/// Everything that `bytes` say to `peer`, whose requests are `streams`.
+fn hear(
+    exchanges: &[Exchange],
+    streams: &BTreeMap<u32, usize>,
+    peer: &mut dyn Endpoint,
+    bytes: &[u8],
+) -> Result<Vec<Event>, Malformed> {
+    let bodiless = |stream: u32, head: &Head| {
+        // A 408 answers a request that did not arrive: Sōzu could not know that it would
+        // be a HEAD.
+        let exchange = streams.get(&stream).filter(|_| head.status() != 408);
+        exchange.is_some_and(|id| exchanges[*id].is_bodiless(head.status()))
+    };
+    let mut events = Vec::new();
+    peer.receive(bytes);
+    while let Some(event) = peer.next(&bodiless)? {
+        events.push(event);
+    }
+    Ok(events)
+}
+
+/// The choices of the peers.
+impl World {
+    /// A number of bytes, small more often than not.
+    fn piece(&self) -> usize {
+        match self.random.random_range(0..6) {
+            0 => 1,
+            1 => self.random.random_range(1..20),
+            2 => self.random.random_range(1..500),
+            3 => self.random.random_range(1..20_000),
+            _ => usize::MAX,
+        }
+    }
+
+    /// How much a new connection takes at once. Whatever it leaves keeps the socket of the
+    /// worker full.
+    fn gulp(&self) -> usize {
+        let gulps = [usize::MAX, usize::MAX, 100, 3000];
+        match self.random.random_bool(self.slowness) {
+            true => 0,
+            false => self.pick(&gulps).expect("one of them"),
+        }
+    }
+
+    fn pick<T: Copy>(&self, choices: &[T]) -> Option<T> {
+        (!choices.is_empty()).then(|| choices[self.random.random_range(0..choices.len())])
+    }
+
+    fn size(&self, large: bool) -> usize {
+        let size = match self.random.random_range(0..6) {
+            0 => 0,
+            1 => 1,
+            _ if large => self.random.random_range(1..self.largest),
+            _ => self.random.random_range(1..300),
+        };
+        // Around the sizes of the buffers and of the frames.
+        let edge = self.pick(&[4096, 16_384, 16_393]).expect("a size");
+        match large && edge < self.largest && self.random.random_bool(0.3) {
+            true => edge - 5 + self.random.random_range(0..10),
+            false => size,
+        }
+    }
+
+    /// One side of a connection. `streams` is how many the other one can open at once.
+    fn endpoint(&self, kind: Kind, version: Version, streams: u32) -> Box<dyn Endpoint> {
+        if version == Version::Http1 {
+            return Box::new(Http1::new(kind));
+        }
+        let settings = Settings {
+            header_table_size: self.pick(&[0, 100, 4096]).expect("a size"),
+            max_concurrent_streams: streams,
+            initial_window: self.pick(&[0, 1, 100, 65_535, 1 << 20]).expect("a size"),
+            max_frame_size: self.pick(&[16_384, 100_000]).expect("a size"),
+        };
+        let style = Style {
+            piece: self.pick(&[20, 500, 16_384]).expect("a size"),
+            ends_alone: self.random.random_bool(0.3),
+            starts_alone: self.random.random_bool(0.2),
+            pauses: self.random.random_bool(0.2),
+            padding: self
+                .pick(&[None, None, None, Some(0), Some(3), Some(255)])
+                .expect("one"),
+        };
+        Box::new(Http2::new(kind, settings, style))
+    }
+
+    fn plan(&mut self, client: usize, cluster: usize) -> Exchange {
+        let twists = self.twists.clone();
+        let has = |twist| twists.contains(&twist);
+        // Several may come together, as long as none keeps the next requests from their
+        // backends.
+        let stays = |twist: &Twist| {
+            let ends = [
+                Twist::UnknownHost,
+                Twist::Broken,
+                Twist::Deadly,
+                Twist::LastOfClient,
+            ];
+            !ends.contains(twist) && self.random.random_bool(0.5)
+        };
+        self.twists.retain(stays);
+        let large = has(Twist::Large);
+
+        let sends = has(Twist::Expect) || self.random.random_bool(0.4);
+        let methods: &[&'static str] = match sends {
+            true => &["POST", "PUT"],
+            false => &["GET", "GET", "GET", "DELETE", "OPTIONS"],
+        };
+        let mut method = self.pick(methods).expect("a method");
+        let framing = |world: &World| match world.random.random_bool(0.5) {
+            true => Framing::Length,
+            false => Framing::Chunked(world.random.random_range(1..5000)),
+        };
+        let trailer = |world: &World, version, framing| {
+            let place = version == Version::Http2 || matches!(framing, Framing::Chunked(_));
+            let trailer = world.pick(&[0, 100, 2000]).filter(|_| place);
+            trailer.filter(|_| has(Twist::Trailers))
+        };
+        let mut body = Body {
+            framing: Framing::Bare,
+            size: 0,
+            trailer: None,
+        };
+        if sends {
+            body.framing = framing(self);
+            body.size = self.size(large).max(usize::from(has(Twist::Expect)));
+            body.trailer = trailer(self, self.clients[client].version, body.framing);
+        }
+
+        let mut status = self.pick(&[200, 200, 201, 404, 500, 503]).expect("one");
+        let mut answer_body = Body {
+            framing: framing(self),
+            size: self.size(large || (self.congested && self.random.random_bool(0.7))),
+            trailer: None,
+        };
+        if has(Twist::Bodiless) {
+            match self.random.random_range(0..3) {
+                0 if !sends => method = "HEAD",
+                1 => status = 304,
+                _ => {
+                    status = 204;
+                    answer_body.framing = Framing::Bare;
+                }
+            }
+        } else if has(Twist::UntilClose) {
+            answer_body.framing = Framing::Close;
+        }
+        // HTTP/1.1 has no place for one behind an answer without a body.
+        let version = self.versions[cluster];
+        let bodiless = method == "HEAD" || status == 204 || status == 304;
+        if !bodiless || version == Version::Http2 {
+            answer_body.trailer = trailer(self, version, answer_body.framing);
+        }
+        let until_close = answer_body.framing == Framing::Close;
+        let mut interim = Vec::new();
+        if has(Twist::Expect) && self.random.random_bool(0.7) {
+            interim.push(100);
+        }
+        if has(Twist::Interim) {
+            interim.extend(self.pick(&[100, 102, 103]));
+            interim.extend(self.pick(&[102, 103]));
+        }
+        let cuts = [
+            Cut::Connection(Ending::Fin),
+            Cut::Connection(Ending::Reset),
+            Cut::Stream(INTERNAL_ERROR),
+            Cut::Stream(CANCEL),
+            Cut::Stream(REFUSED_STREAM),
+        ];
+        let cuts = match version {
+            Version::Http1 => &cuts[..2],
+            Version::Http2 => &cuts[..],
+        };
+        let cut = self.pick(cuts).filter(|_| has(Twist::Cut));
+        // Before its first byte, just before its last one, or anywhere.
+        let share = self.pick(&[0, 999, self.random.random_range(0..1000)]);
+        let cut = share.zip(cut);
+        let last = has(Twist::LastOfBackend) || (cut.is_some() && self.random.random_bool(0.3));
+
+        // The worker may have closed the connection of a silent client already.
+        let asking = &self.clients[client];
+        let silent = asking.silent || is_lapsed(asking.unsettled);
+        let silent = silent.then_some(Excuse::Silence);
+        // An HTTP/2 client learns which of its requests a worker that stops looked at, as
+        // long as the worker is there.
+        let over = |stopping: &Duration| *stopping + TICK >= GRACE;
+        let stopping = self.stopping.as_ref();
+        let stopping = stopping.filter(|it| !self.speaks_http2(asking) || over(it));
+        let stopping = stopping.map(|_| Excuse::Stopping);
+        let refused = self.is_unavailable(cluster).then_some(Excuse::NoBackend);
+        let poor = (self.limits.buffers < ENOUGH_BUFFERS).then_some(Excuse::NoBuffer);
+        let broken = has(Twist::Broken).then_some(Excuse::Broken);
+        // The worker may not know yet that a backend spoke out of turn, that it leaves, or
+        // that it reset the connection.
+        let mut links = self.links.values().filter(|link| {
+            let spoiled = link.spoiled.is_some_and(|(at, _)| link.sent >= at);
+            link.client.is_none_or(|it| it == client)
+                && link.cluster == cluster
+                && (spoiled || link.reset)
+                && link.spent.is_some_and(|spent| spent.known_at.is_none())
+        });
+        let misled = links.next().map(|link| match link.version {
+            Version::Http1 if !link.reset => Excuse::Babble,
+            _ => Excuse::BackendFailed,
+        });
+        Exchange {
+            client,
+            method,
+            cluster: (!has(Twist::UnknownHost)).then_some(cluster),
+            body,
+            expects: has(Twist::Expect),
+            last: has(Twist::LastOfClient),
+            broken: has(Twist::Broken),
+            deadly: match has(Twist::Deadly) {
+                true => self.random.random_range(1..3),
+                false => 0,
+            },
+            answer: Answer {
+                hint: self
+                    .pick(&[1, 1, 3000])
+                    .filter(|_| !interim.is_empty())
+                    .unwrap_or(0),
+                interim,
+                status,
+                body: answer_body,
+                early: has(Twist::Early),
+                last: last || until_close,
+                cut,
+                surplus: has(Twist::Surplus) && !until_close && cut.is_none(),
+            },
+            head: 0..0,
+            attempts: Vec::new(),
+            misses: 0,
+            unreachable: BTreeSet::new(),
+            got: Got::default(),
+            excuses: [silent, stopping, refused, misled, poor, broken]
+                .into_iter()
+                .flatten()
+                .collect(),
+            in_hand: false,
+            // Until the worker has read its head, it gives its client no more time.
+            quiet: {
+                let its = self.exchanges.iter().filter(|it| it.client == client);
+                let quiet = its.map(|exchange| exchange.quiet);
+                quiet.chain([asking.age]).min().expect("one at least")
+            },
+            still: Duration::ZERO,
+            unended: false,
+            crowded: false,
+            behind: BTreeSet::new(),
+        }
+    }
+}
+
+/// The clients.
+impl World {
+    fn connects(&mut self, id: ConnectionId, version: Version) {
+        log!(self, "client {} connects, {version:?}", self.clients.len());
+        self.network.set_send_buffer(id, self.to_clients);
+        self.clients.push(Client {
+            id,
+            version,
+            peer: self.endpoint(Kind::Response, version, 100),
+            streams: BTreeMap::new(),
+            next: if version == Version::Http2 { 1 } else { 0 },
+            held: BTreeMap::new(),
+            overtaken: BTreeMap::new(),
+            dropped: BTreeMap::new(),
+            work: Work::default(),
+            sent: 0,
+            gulp: match self.congested {
+                true => self.pick(&[0, 100, 3000, 20_000]).expect("one of them"),
+                false => self.gulp(),
+            },
+            closing: false,
+            told: None,
+            broken: None,
+            mute: false,
+            left: false,
+            owed: Vec::new(),
+            ended: false,
+            lingered: Duration::ZERO,
+            late: (Duration::ZERO, None),
+            age: Duration::ZERO,
+            silent: false,
+            unsettled: Duration::ZERO,
+            served: false,
+            evicted: false,
+            parting: Parting::default(),
+        });
+    }
+
+    /// Whether the worker knows that a client speaks HTTP/2. It reads nothing before.
+    fn speaks_http2(&self, client: &Client) -> bool {
+        client.version == Version::Http2 && self.network.connection(client.id).read > 0
+    }
+
+    /// The clients that still hold their connection.
+    fn present_clients(&self) -> Vec<usize> {
+        let clients = self.clients.iter().enumerate();
+        let present = clients.filter(|(_, client)| !client.left && !client.ended);
+        present.map(|(number, _)| number).collect()
+    }
+
+    /// The clients that can ask for something, behind what they asked before.
+    fn asking_clients(&self) -> Vec<usize> {
+        let mut clients = self.present_clients();
+        clients.retain(|client| {
+            let client = &self.clients[*client];
+            let room = match client.version {
+                Version::Http1 => client.held.is_empty(),
+                Version::Http2 => client.streams.len() < 12,
+            };
+            room && !client.closing
+        });
+        clients
+    }
+
+    fn ask(&mut self, client: usize, cluster: usize) {
+        let id = self.exchanges.len();
+        let mut exchange = self.plan(client, cluster);
+        log!(self, "client {client} asks {id}: {exchange:?}");
+
+        let asking = &mut self.clients[client];
+        let stream = asking.next;
+        let (mut fields, body) = exchange.body.encode(id, false, asking.version);
+        let host_cluster = exchange.cluster;
+        let host = host_cluster.map_or("nowhere.test", |cluster| CLUSTERS[cluster].0);
+        fields.push(("host", host.to_owned()));
+        fields.push(("x-exchange", id.to_string()));
+        fields.push((HIDDEN, "client".to_owned()));
+        if exchange.expects {
+            fields.push(("expect", "100-continue".to_owned()));
+        }
+        if exchange.broken {
+            fields.push(("a name", "holds no space".to_owned()));
+        }
+        if exchange.last && asking.version == Version::Http1 {
+            fields.push(("connection", "close".to_owned()));
+        }
+        let start = [exchange.method, &format!("/{id}"), "HTTP/1.1"];
+        let bare = exchange.body.framing == Framing::Bare;
+        exchange.head.start = asking.peer.written();
+        exchange.head.end = asking.peer.head(stream, start, &fields, bare);
+        if exchange.expects {
+            asking.held.insert(stream, body);
+        } else if !bare {
+            let trailers = exchange.body.trailers(id, false);
+            asking.peer.body(stream, &body, Some(&trailers));
+        }
+        if exchange.last && asking.version == Version::Http2 {
+            asking.peer.go_away(0, NO_ERROR);
+        }
+        asking.next += if asking.version == Version::Http2 {
+            2
+        } else {
+            1
+        };
+        asking.streams.insert(stream, id);
+        asking.closing |= exchange.last;
+        self.exchanges.push(exchange);
+        if let Some(cluster) = host_cluster {
+            self.crowds(cluster);
+        }
+    }
+
+    /// Every client has the same address. One that never reached the cluster may not, when
+    /// enough others are there.
+    fn crowds(&mut self, cluster: usize) {
+        let there = |exchange: &&Exchange| exchange.cluster == Some(cluster);
+        let asking = self.exchanges.iter().filter(there);
+        let asking = self.served(asking.map(|exchange| exchange.client).collect());
+        let limit = self.limits.connections_per_ip;
+        if limit == 0 || asking.len() as u64 <= limit {
+            return;
+        }
+        let known = self.clients_of(cluster);
+        for exchange in self.exchanges.iter_mut() {
+            let waits = exchange.cluster == Some(cluster) && !exchange.got.whole;
+            if waits && !known.contains(&exchange.client) {
+                exchange.excuses.insert(Excuse::Crowd);
+            }
+        }
+    }
+
+    /// The clients whose requests reached the cluster, and that the worker still serves.
+    fn clients_of(&self, cluster: usize) -> BTreeSet<usize> {
+        let reached = self
+            .exchanges
+            .iter()
+            .filter(|exchange| exchange.cluster == Some(cluster) && !exchange.attempts.is_empty());
+        self.served(reached.map(|exchange| exchange.client).collect())
+    }
+
+    /// Those of these clients that the worker still serves.
+    fn served(&self, mut clients: BTreeSet<usize>) -> BTreeSet<usize> {
+        clients.retain(|client| self.network.connection(self.clients[*client].id).held);
+        clients
+    }
+
+    /// The requests without a whole answer whose head the worker read. An HTTP/1.1 client
+    /// may have sent some behind the one that the worker is busy with.
+    fn read_heads(&self) -> BTreeSet<usize> {
+        let read = self.exchanges.iter().enumerate().filter(|(_, exchange)| {
+            let client = self.clients[exchange.client].id;
+            !exchange.got.whole && exchange.head.end <= self.network.connection(client).read
+        });
+        read.map(|(id, _)| id).collect()
+    }
+
+    fn client_sends(&mut self, client: usize, max: usize) -> bool {
+        let sender = &mut self.clients[client];
+        if sender.mute || sender.ended {
+            return false;
+        }
+        let bytes = sender.peer.out().make_contiguous();
+        let sent = self.network.send(sender.id, &bytes[..bytes.len().min(max)]);
+        sender.peer.out().drain(..sent);
+        sender.sent += sent;
+        if sent > 0 {
+            log!(self, "client {client} sends {sent}");
+        }
+        sent > 0
+    }
+
+    /// A client that waits for a `100 Continue` sends the body all the same.
+    fn release_body(&mut self, client: usize, stream: u32) {
+        let client = &mut self.clients[client];
+        if let Some(body) = client.held.remove(&stream) {
+            let id = client.streams[&stream];
+            let trailers = self.exchanges[id].body.trailers(id, false);
+            client.peer.body(stream, &body, Some(&trailers));
+        }
+    }
+
+    fn client_receives(&mut self, number: usize, max: usize) -> bool {
+        self.notice_failed_dials();
+        // A request that reached a backend after its last words explains what comes.
+        for id in self.live_links() {
+            if self.links[&id].mute {
+                self.backend_receives(id, usize::MAX);
+            }
+        }
+        let client = &mut self.clients[number];
+        let bytes = self.network.receive(client.id, max);
+        let ending = self.network.connection(client.id).ending;
+        if client.ended || (bytes.is_empty() && ending.is_none()) {
+            return false;
+        }
+        log!(
+            self,
+            "client {number} receives {}, ending {ending:?}",
+            bytes.len()
+        );
+        let events = hear(&self.exchanges, &client.streams, &mut *client.peer, &bytes);
+        let events = events.unwrap_or_else(|error| panic!("client {number} received {error}"));
+        for event in events {
+            self.client_hears(number, event);
+        }
+        let silence = self.shortest_timeout();
+        let client = &mut self.clients[number];
+        let connection = self.network.connection(client.id);
+        let received = connection.written - connection.unsent;
+        let fresh = client.work.turns.back().is_none_or(|it| it.age < silence)
+            && client.idle(number, &self.exchanges) < silence;
+        client.work.reaches(received);
+        // Whatever came of its silence has arrived too, unless the silence is younger.
+        if client.served && fresh && connection.unsent == 0 && ending.is_none() {
+            (client.served, client.silent) = (false, false);
+        }
+        if let Some(ending) = ending {
+            self.client_loses_connection(number, ending);
+        }
+        true
+    }
+
+    /// What reaches a client that went away resets the connection.
+    fn nobody_receives(&self, client: usize) -> bool {
+        let id = self.clients[client].id;
+        let reached = self.network.connection(id).unsent > 0;
+        if reached {
+            self.network.reset(id);
+        }
+        reached
+    }
+
+    fn client_hears(&mut self, number: usize, event: Event) {
+        let client = &mut self.clients[number];
+        match event {
+            Event::Part(stream, part) => match (client.streams.get(&stream).copied(), part) {
+                (Some(id), part) => self.response_part(number, stream, id, part),
+                (None, Part::Head(head)) => {
+                    let timeout = head.status() == 408 && client.silent;
+                    assert!(
+                        timeout,
+                        "client {number} asked for nothing and gets {head:?}"
+                    );
+                    client.closing = true;
+                }
+                (None, _) => {}
+            },
+            Event::Reset(stream, code) => {
+                log!(self, "client {number} sees the reset of {stream}, {code}");
+                let Some(id) = client.streams.remove(&stream) else {
+                    // The worker may give up on the rest of a request that has its answer,
+                    // but not with an error: the client may throw the answer away (RFC 9113
+                    // §8.1).
+                    let answered = client.overtaken.remove(&stream);
+                    let broken = |id: usize| self.exchanges[id].excuses.contains(&Excuse::Broken);
+                    let allowed = match code {
+                        NO_ERROR => answered.is_some(),
+                        PROTOCOL_ERROR => answered.is_some_and(broken),
+                        _ => false,
+                    };
+                    assert!(allowed, "{stream} was whole, {code}");
+                    return;
+                };
+                client.held.remove(&stream);
+                let exchange = &self.exchanges[id];
+                // A worker that stops takes no new request, and a backend that leaves does
+                // not look at the last ones.
+                let stopping = self.stopping.is_some() && exchange.attempts.is_empty();
+                let refused = stopping || exchange.excuses.contains(&Excuse::BackendFailed);
+                assert!(
+                    (refused && code == REFUSED_STREAM) || self.may_be_lost(id),
+                    "client {number} sees the reset of {id}, {code}: {exchange:?}"
+                );
+                assert_sometimes!(code == REFUSED_STREAM, "a client may ask again elsewhere");
+                self.check_beginning(number, stream, id);
+                let cut = exchange.got.head == Some(0);
+                assert_sometimes!(cut, "a client learns that its answer is cut");
+            }
+            Event::GoAway(last, code) => {
+                log!(
+                    self,
+                    "client {number} is told to go, {last} was the last, {code}"
+                );
+                let timeout = code == SETTINGS_TIMEOUT && is_lapsed(client.unsettled);
+                let broken = code == PROTOCOL_ERROR && client.broken.is_some();
+                assert!(
+                    timeout || broken || code == NO_ERROR,
+                    "client {number} did nothing wrong"
+                );
+                client.closing = true;
+                client.told = Some(last);
+                for id in client.streams.split_off(&(last.saturating_add(1))).values() {
+                    let exchange = &self.exchanges[*id];
+                    assert!(
+                        exchange.attempts.is_empty(),
+                        "{id} was not looked at, and yet {exchange:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A client received a piece of the response to one of its requests.
+    fn response_part(&mut self, client: usize, stream: u32, id: usize, part: Part) {
+        let answered = self.is_answered(id);
+        let exchange = &mut self.exchanges[id];
+        let cluster = exchange.cluster;
+        let streams = cluster.is_some_and(|it| self.versions[it] == Version::Http2);
+        exchange.quiet = self.clients[client].work.age();
+        exchange.still = exchange.quiet;
+        match part {
+            Part::Head(head) if head.status() < 200 => {
+                log!(self, "  {id}: interim {}", head.status());
+                assert!(exchange.got.head.is_none(), "{id} already has a response");
+                let from = head.field("x-exchange");
+                if from.is_some_and(|from| *from != id.to_string()) {
+                    let babble = exchange.excuses.contains(&Excuse::Babble);
+                    assert!(babble, "{id} gets what another request does: {head:?}");
+                    return;
+                }
+                let coming = &exchange.answer.interim[exchange.got.interim..];
+                // A 100 comes back without its fields once another interim head has taken
+                // its place (`requeue_continue`).
+                let replaced = coming.split_last().is_some_and(|(_, it)| it.contains(&100));
+                let bare = streams && replaced && head.status() == 100;
+                if let Some(cluster) = cluster.filter(|_| from.is_some()) {
+                    check_edits(cluster, &head, true);
+                }
+                assert!(from.is_some() || bare, "{id}: {head:?}");
+                let hint = head.field(HINT).map_or(0, str::len);
+                assert!(hint == exchange.answer.hint || bare, "{id}: {head:?}");
+                let mut coming = coming.iter();
+                let place = coming.position(|status| *status == head.status());
+                let lost = place.unwrap_or_else(|| panic!("{id} got another response"));
+                let lost = &exchange.answer.interim[exchange.got.interim..][..lost];
+                // An HTTP/2 backend does not wait for its client, and the worker keeps one
+                // head of each stream. The client may need a 100 all the same.
+                let skipped = lost.is_empty() || (streams && !lost.contains(&100));
+                assert!(skipped, "{id}: {lost:?} are lost");
+                exchange.got.interim += lost.len() + 1;
+                assert_sometimes!(exchange.got.interim > 1, "two interim heads come");
+                if head.status() == 100 {
+                    self.release_body(client, stream);
+                }
+            }
+            Part::Head(head) => {
+                assert!(exchange.got.head.is_none(), "{id} already has a response");
+                log!(self, "  {id}: {:?}", head.start);
+                let own = head.status();
+                exchange.got.head = Some(match head.field("x-exchange") {
+                    Some(from) if from != id.to_string() => {
+                        let babble = exchange.excuses.contains(&Excuse::Babble);
+                        assert!(babble, "{id} gets the response of another request, {from}");
+                        own
+                    }
+                    Some(_) => {
+                        let lost = &exchange.answer.interim[exchange.got.interim..];
+                        assert!(lost.is_empty() || streams, "{id}: {lost:?} are lost");
+                        exchange.check_head(id, &head);
+                        check_edits(cluster.expect("the one of its backend"), &head, false);
+                        0
+                    }
+                    None => {
+                        exchange.check_default_answer(id, own, streams);
+                        assert_sometimes!(own == 400, "a broken request gets a 400");
+                        assert_sometimes!(own == 404, "a host that nobody serves gets a 404");
+                        assert_sometimes!(own == 408, "a request that never ends gets a 408");
+                        assert_sometimes!(own == 429, "one client too many gets a 429");
+                        assert_sometimes!(own == 502, "a backend that fails gives a 502");
+                        assert_sometimes!(own == 503, "a cluster without a backend gives a 503");
+                        assert_sometimes!(own == 504, "a backend that is silent gives a 504");
+                        own
+                    }
+                });
+                let mut connection = head.fields("connection");
+                let closing = connection.any(|value| value.eq_ignore_ascii_case("close"));
+                self.clients[client].closing |= closing;
+            }
+            Part::Body(bytes) => {
+                if exchange.got.head == Some(0) {
+                    exchange.check_body(id, &bytes);
+                }
+            }
+            Part::End(trailers) => {
+                exchange.got.whole = true;
+                if exchange.got.head == Some(0) {
+                    log!(self, "  {id}: whole");
+                    let retried = exchange.attempts.len() > 1;
+                    assert_sometimes!(retried, "a request is answered at its second try");
+                    assert_sometimes!(!trailers.is_empty(), "trailers follow an answer");
+                    let mute = self.clients[client].mute;
+                    assert_sometimes!(mute, "a client that said its last word gets its answer");
+                    let stopping = self.stopping.is_some();
+                    assert_sometimes!(stopping, "a worker that stops ends an answer");
+                    let whole = answered || exchange.is_all_there();
+                    assert!(whole, "a cut response passes for whole");
+                    assert_eq!(exchange.got.body, exchange.body_owed(), "{id} is short");
+                    let version = self.clients[client].version;
+                    let bodiless = exchange.is_bodiless(exchange.answer.status);
+                    let mut body = exchange.answer.body;
+                    if !answered || (bodiless && version == Version::Http1) {
+                        // They may be missing, but none may come in their place.
+                        body.trailer = body.trailer.filter(|_| !trailers.is_empty());
+                    }
+                    body.check_trailers(id, true, version, &trailers);
+                }
+                let client = &mut self.clients[client];
+                client.streams.remove(&stream);
+                let read = client.work.turns.front().map_or(0, |words| words.read);
+                let unread = client.note_answer(stream, id, exchange, read);
+                // The worker does not read the rest of a request for nothing, nor does it
+                // look at what a backend cut: it ends the connection. A backend that
+                // babbles may well have been the first to end, whatever it did after.
+                let babble = exchange.excuses.contains(&Excuse::Babble);
+                let attempt = exchange.attempts.last();
+                let overtaken = attempt.is_some_and(|it| it.overtaken) || (babble && unread);
+                assert_sometimes!(overtaken, "an answer comes before the end of its request");
+                client.closing |= overtaken || (exchange.got.head == Some(0) && !answered);
+                // The end of a request that is already answered may be of no use.
+                let held = client.held.remove(&stream).is_some();
+                client.served |= client.version == Version::Http1 || !held;
+            }
+        }
+    }
+
+    /// The worker ended the connection of a client.
+    fn client_loses_connection(&mut self, number: usize, ending: Ending) {
+        let client = &mut self.clients[number];
+        let expected = client.closing;
+        (client.ended, client.closing) = (true, true);
+        client.held.clear();
+        let whole = client.peer.close();
+        let waiting = std::mem::take(&mut client.streams);
+        let (version, lapsed) = (client.version, is_lapsed(client.unsettled));
+        // The worker closed behind an answer that says so. It had read whole requests, and
+        // every byte that it was told of. It knows nothing of the next request, which resets
+        // the connection, and with it what the client had yet to receive (RFC 9112 §9.6). One
+        // that stops does not wait for the end of a request that it will not serve, and none
+        // waits for ever for the client to receive.
+        let read = self.network.connection(client.id).read;
+        let Parting { deaf, stopping, .. } = client.parting;
+        let is_last = |stream: &u32| {
+            let end = client.peer.end_of(*stream);
+            end == Some(read) || (stopping && end.is_some_and(|end| end < read))
+        };
+        let surprised = read >= client.work.known && waiting.keys().any(is_last);
+        let surprised = ending == Ending::Reset && (surprised || deaf);
+        if !client.left && self.random.random_bool(0.5) {
+            client.left = true;
+            self.network.end(client.id);
+        }
+        log!(
+            self,
+            "client {number} sees the end, {ending:?}, expected {expected}, whole {whole}"
+        );
+        if version == Version::Http2 {
+            let waiting: Vec<usize> = waiting.into_values().collect();
+            self.check_farewell(number, ending, &waiting);
+            for id in waiting {
+                let exchange = &self.exchanges[id];
+                assert!(
+                    lapsed || self.may_be_lost(id),
+                    "client {number} lost its connection before the answer to {id}: {exchange:?}"
+                );
+            }
+            return;
+        }
+        let Some((&stream, &oldest)) = waiting.first_key_value() else {
+            return self.clients[number].check_linger(number);
+        };
+        let (answered, may_be_lost) = (self.is_answered(oldest), self.may_be_lost(oldest));
+        let exchange = &mut self.exchanges[oldest];
+        // The body may have no other end.
+        let delimited = match exchange.got.head {
+            Some(0) => {
+                let framing = exchange.answer.body.framing;
+                matches!(framing, Framing::Close | Framing::Chunked(_))
+                    && exchange.got.body == exchange.body_owed()
+                    && answered
+            }
+            head => head.is_some(),
+        };
+        if delimited && whole {
+            exchange.got.whole = true;
+            let client = &mut self.clients[number];
+            client.note_answer(stream, oldest, exchange, client.work.heard);
+            client.check_linger(number);
+            return;
+        }
+        // The last response said that no other would come, or nobody knows which one it was:
+        // it may answer a request that had yet to come whole.
+        if surprised || (expected && exchange.got.head.is_none()) {
+            let client = &self.clients[number];
+            let mut waiting = waiting.iter();
+            let answered = client.work.last_word();
+            let cut = waiting.any(|(stream, id)| {
+                let Exchange { broken, head, .. } = &self.exchanges[*id];
+                let unread = client.peer.end_of(*stream).is_none_or(|end| end > answered);
+                *broken || (head.start < read && unread)
+            });
+            if !cut {
+                client.check_linger(number);
+            }
+            return;
+        }
+        assert!(
+            may_be_lost,
+            "client {number} lost its connection before the answer to {oldest}: {exchange:?}"
+        );
+        let cut = exchange.got.head == Some(0);
+        self.check_beginning(number, stream, oldest);
+        assert_sometimes!(cut, "a connection ends in the middle of an answer");
+    }
+
+    /// An HTTP/2 client that loses its connection knows why, and which of the requests that
+    /// it still waits for nobody looked at (RFC 9113 §6.8). One that ended its stream in the
+    /// middle of a request, or that said nothing for as long as a timeout, does not, nor
+    /// does one that receives nothing. A worker that stops says it even to the one that
+    /// waits for nothing.
+    fn check_farewell(&self, number: usize, ending: Ending, waiting: &[usize]) {
+        let client = &self.clients[number];
+        if !self.speaks_http2(client) || client.parting.choked {
+            return;
+        }
+        let read = self.network.connection(client.id).read;
+        // What the worker says to a client that does not listen may be lost.
+        if let Some(broken) = &client.broken
+            && (broken.at..broken.at + LAST_BYTES).contains(&read)
+            && broken.age + TICK < LAST_WORDS
+            && !client.evicted
+        {
+            assert!(client.told.is_some(), "client {number} does not know why");
+        }
+        let told = client.told.is_some_and(|last| last != EVERY_STREAM);
+        let unheard = client.silent || client.mute || client.left || client.evicted;
+        assert!(
+            !client.parting.stopping
+                || told
+                || unheard
+                || is_lapsed(client.unsettled)
+                || client.broken.is_some()
+                || ending == Ending::Reset,
+            "client {number} does not know that the worker stops"
+        );
+        let asked = |id: &usize| {
+            let exchange = &self.exchanges[*id];
+            let excused = |excuse| exchange.excuses.contains(&excuse);
+            exchange.head.start < client.sent
+                && !excused(Excuse::Silence)
+                && !excused(Excuse::ClientLeft)
+        };
+        let unsure = waiting.iter().find(|id| asked(id));
+        assert!(
+            client.told != Some(EVERY_STREAM)
+                || ending == Ending::Reset
+                || client.evicted
+                || unsure.is_none(),
+            "client {number} does not know whether {unsure:?} was looked at"
+        );
+    }
+
+    /// The client says that it has nothing more to send, and waits.
+    fn client_ends(&mut self, number: usize) {
+        let client = &mut self.clients[number];
+        if client.mute {
+            return;
+        }
+        // It cannot open them any more.
+        if self.random.random_bool(0.7) {
+            client.peer.open_window(0, 1 << 24);
+            for stream in client.streams.keys() {
+                client.peer.open_window(*stream, 1 << 24);
+            }
+        } else if client.version == Version::Http2 {
+            for id in client.streams.values() {
+                self.exchanges[*id].excuses.insert(Excuse::ClientLeft);
+            }
+        }
+        self.client_sends(number, usize::MAX);
+        let client = &mut self.clients[number];
+        if !client.peer.out().is_empty() && client.version == Version::Http2 {
+            return self.client_leaves(number, Ending::Fin);
+        }
+        self.client_falls_silent(number);
+    }
+
+    /// How much is still to come of the frame that a client is in the middle of, when the
+    /// worker drops that frame and still owes the client other answers.
+    fn dropped_rest(&self, number: usize) -> Option<usize> {
+        let client = &self.clients[number];
+        let (stream, rest) = client.peer.frame_at(client.sent)?;
+        let is_whole = |(stream, id): (&u32, &usize)| {
+            let end = self.exchanges[*id].whole_at(client.peer.end_of(*stream));
+            end.is_some_and(|end| end <= client.sent)
+        };
+        let dropped = stream != 0 && !client.streams.contains_key(&stream);
+        (dropped && client.streams.iter().any(is_whole)).then_some(rest)
+    }
+
+    /// The client ends its stream in the middle of a frame, `rest` bytes before the end of
+    /// it. It can open no window any more, but the answers that fit must come.
+    fn client_breaks_off(&mut self, number: usize, rest: usize) {
+        self.client_sends(number, self.random.random_range(0..rest));
+        let client = &self.clients[number];
+        let to_come = |id: usize| {
+            let exchange = &self.exchanges[id];
+            // It may be a page of the worker instead.
+            let size = exchange.body_owed().max(4096);
+            size.saturating_sub(exchange.got.body)
+        };
+        // The worker does not know that the client gave up on these.
+        let dropped = client.dropped.values().filter(|(_, at)| *at > client.sent);
+        let ids = client.streams.values().chain(dropped.map(|(id, _)| id));
+        let all: usize = ids.map(|id| to_come(*id)).sum();
+        let unsent = self.network.connection(client.id).unsent;
+        let open = client.peer.is_acknowledged() && all + unsent <= client.peer.window(0);
+        let fits = |stream: u32, id: usize| open && to_come(id) <= client.peer.window(stream);
+        let streams = client.streams.iter().map(|(stream, id)| (*stream, *id));
+        let narrow: Vec<usize> = streams
+            .filter(|(stream, id)| !fits(*stream, *id))
+            .map(|(_, id)| id)
+            .collect();
+        assert_sometimes!(
+            narrow.len() < client.streams.len(),
+            "a client ends its stream inside a frame that the worker drops, and waits"
+        );
+        for id in narrow {
+            self.exchanges[id].excuses.insert(Excuse::ClientLeft);
+        }
+        self.client_falls_silent(number);
+    }
+
+    /// The stream of the client ends behind what it sent, and the client waits.
+    fn client_falls_silent(&mut self, number: usize) {
+        log!(self, "client {number} ends its stream");
+        let client = &mut self.clients[number];
+        (client.mute, client.closing) = (true, true);
+        client.held.clear();
+        for (stream, id) in &client.streams {
+            let exchange = &mut self.exchanges[*id];
+            let end = client.peer.end_of(*stream);
+            exchange.unended = end.is_none_or(|end| end > client.sent);
+            if exchange.whole_at(end).is_none_or(|end| end > client.sent) {
+                exchange.excuses.insert(Excuse::ClientLeft);
+            }
+        }
+        let id = client.id;
+        let says = self.says_its_end(number);
+        if says {
+            self.network.say_the_end(id);
+        }
+        // The worker looks at the first bytes of a client before it knows what it speaks.
+        let known = self.network.connection(id).read > 0;
+        if !says || !known || number % 4 == 1 {
+            self.network.end(id);
+        }
+    }
+
+    /// Whether a client says inside its stream that it ends, as one does over TLS. The worker
+    /// then reads the end with the last bytes, and learns it from no event.
+    fn says_its_end(&self, number: usize) -> bool {
+        number % 2 == 1
+    }
+
+    fn client_leaves(&mut self, number: usize, ending: Ending) {
+        log!(self, "client {number} leaves, {ending:?}");
+        let client = &mut self.clients[number];
+        (client.left, client.closing) = (true, true);
+        client.held.clear();
+        let mut asked = std::mem::take(&mut client.streams);
+        // The worker does not know what it had no time to say.
+        let dropped = std::mem::take(&mut client.dropped).into_iter();
+        let unsaid = dropped.filter(|(_, (_, at))| *at > client.sent);
+        asked.extend(unsaid.map(|(stream, (id, _))| (stream, id)));
+        for (stream, id) in asked {
+            let exchange = &mut self.exchanges[id];
+            exchange.excuses.insert(Excuse::ClientLeft);
+            let end = client.peer.end_of(stream);
+            exchange.unended = end.is_none_or(|end| end > client.sent);
+            let end = exchange.whole_at(end);
+            if ending == Ending::Fin && end.is_some_and(|end| end <= client.sent) {
+                client.owed.push(id);
+            }
+        }
+        let (id, mute) = (client.id, client.mute);
+        match ending {
+            Ending::Fin => {
+                if self.says_its_end(number) && !mute {
+                    self.network.say_the_end(id);
+                }
+                self.network.end(id);
+            }
+            Ending::Reset => self.network.reset(id),
+        }
+    }
+
+    fn client_cancels(&mut self, number: usize) {
+        let client = &self.clients[number];
+        let streams: Vec<u32> = client.streams.keys().copied().collect();
+        if let Some(stream) = self.pick(&streams).filter(|_| !client.mute)
+            && self.clients[number].peer.reset(stream, CANCEL)
+        {
+            log!(self, "client {number} gives up on {stream}");
+            let client = &mut self.clients[number];
+            client.held.remove(&stream);
+            let id = client.streams.remove(&stream).expect("one of them");
+            client.dropped.insert(stream, (id, client.peer.written()));
+            self.exchanges[id].excuses.insert(Excuse::ClientLeft);
+        }
+    }
+
+    /// The client breaks a rule of HTTP/2. The worker gives up on the stream, or on the
+    /// whole connection, and on nothing else.
+    fn client_breaks(&mut self, number: usize) {
+        let client = &mut self.clients[number];
+        let streams: Vec<u32> = client.streams.keys().copied().collect();
+        let stream = match self.random.random_bool(0.7) {
+            true => self.pick(&streams),
+            false => Some(0),
+        };
+        let client = &mut self.clients[number];
+        let stream = stream.filter(|stream| !client.mute && client.peer.misbehave(*stream));
+        let Some(stream) = stream else {
+            return;
+        };
+        log!(self, "client {number} breaks {stream}");
+        let mut broken: Vec<usize> = client.streams.get(&stream).copied().into_iter().collect();
+        if stream == 0 {
+            client.closing = true;
+            client.broken.get_or_insert(Broken {
+                at: client.peer.written(),
+                age: Duration::ZERO,
+            });
+            broken.extend(client.streams.values());
+        }
+        for id in broken {
+            self.exchanges[id].excuses.insert(Excuse::Broken);
+        }
+    }
+}
+
+/// The backends.
+impl World {
+    fn link(&mut self, id: ConnectionId) -> &mut Link {
+        self.links.get_mut(&id).expect("an accepted connection")
+    }
+
+    /// The connections that a backend still holds.
+    fn live_links(&self) -> Vec<ConnectionId> {
+        let live = self.links.iter().filter(|(_, link)| !link.dead);
+        live.map(|(id, _)| *id).collect()
+    }
+
+    /// The connections that no backend answered yet.
+    fn dialed(&self) -> Vec<ConnectionId> {
+        let connections = self.network.connections().into_iter();
+        connections
+            .filter(|(_, view)| view.dialed && view.phase == Phase::Connecting)
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// A backend answers a connection. One that just died refuses it, and starts again.
+    fn answer_dial(&mut self, id: ConnectionId) {
+        match self.down.remove(&self.network.connection(id).peer) {
+            true => self.refuse(id),
+            false => self.accept(id),
+        }
+    }
+
+    fn accept(&mut self, id: ConnectionId) {
+        let peer = self.network.connection(id).peer;
+        let cluster = cluster_of(peer);
+        let version = self.versions[cluster];
+        log!(self, "{id:?} is accepted by {peer}, {version:?}");
+        self.check_dial(id);
+        self.network.establish(id);
+        let link = Link {
+            cluster,
+            version,
+            peer: self.endpoint(Kind::Request, version, self.streams[cluster]),
+            client: None,
+            streams: BTreeMap::new(),
+            last: 0,
+            sent: 0,
+            received: 0,
+            gulp: self.gulp(),
+            known: false,
+            then: None,
+            doomed: None,
+            spoiled: None,
+            spent: None,
+            misled: false,
+            ended: false,
+            mute: false,
+            dead: false,
+            reset: false,
+            work: Work::default(),
+            unsettled: Duration::ZERO,
+        };
+        self.links.insert(id, link);
+    }
+
+    fn refuse(&mut self, id: ConnectionId) {
+        let peer = self.network.connection(id).peer;
+        log!(self, "{id:?} is refused by {peer}");
+        self.check_dial(id);
+        self.network.refuse(id, ErrorKind::ConnectionRefused);
+        self.sets_aside(id);
+    }
+
+    /// The worker takes this for a backend that is down.
+    fn sets_aside(&mut self, id: ConnectionId) {
+        let peer = self.network.connection(id).peer;
+        self.refusals.insert(peer, Duration::ZERO);
+        self.notice_unreachable(peer);
+        self.notice_unavailable(cluster_of(peer));
+    }
+
+    /// A connection to this backend failed. Nobody knows which request it was for.
+    fn notice_unreachable(&mut self, backend: SocketAddr) {
+        let cluster = Some(cluster_of(backend));
+        let exchanges = self.exchanges.iter_mut();
+        for exchange in exchanges.filter(|it| it.cluster == cluster && !it.got.whole) {
+            exchange.unreachable.insert(backend);
+        }
+    }
+
+    /// The same, for the ones that found no route.
+    fn notice_failed_dials(&mut self) {
+        for backend in self.network.take_failed_dials() {
+            self.notice_unreachable(backend);
+        }
+    }
+
+    /// A backend leaves the configuration. What its connections carry goes on.
+    fn remove(&mut self, backend: SocketAddr) {
+        log!(self, "{backend} is removed");
+        self.removed.insert(backend);
+        let held = Rc::new(self.read_heads());
+        for (id, view) in self.network.connections() {
+            if view.dialed && view.peer == backend {
+                let client = self.links.get(&id).and_then(|link| link.client);
+                let exchanged = client.map_or(0, |client| self.exchanged(client));
+                self.retired.entry(id).or_insert_with(|| Retired {
+                    held: Rc::clone(&held),
+                    written: view.written,
+                    exchanged,
+                });
+            }
+        }
+        self.notice_unavailable(cluster_of(backend));
+    }
+
+    /// It comes back, as another one: the worker knows nothing of it.
+    fn add(&mut self, backend: SocketAddr) {
+        log!(self, "{backend} comes back");
+        self.removed.remove(&backend);
+        self.refusals.remove(&backend);
+    }
+
+    /// How many bytes a client and the worker exchanged.
+    fn exchanged(&self, client: usize) -> usize {
+        let connection = self.network.connection(self.clients[client].id);
+        connection.read + connection.written
+    }
+
+    /// The worker loses its route to a backend: a connection to it fails before it leaves.
+    /// Or it finds the route again.
+    fn route(&mut self, backend: SocketAddr) {
+        let error = match self.lost.remove(&backend) {
+            true => None,
+            false => {
+                self.lost.insert(backend);
+                Some(ErrorKind::NetworkUnreachable)
+            }
+        };
+        log!(self, "the route to {backend}: {error:?}");
+        self.network.fail_dials(backend, error);
+        self.refusals.insert(backend, Duration::ZERO);
+        self.notice_unavailable(cluster_of(backend));
+    }
+
+    fn check_dial(&self, id: ConnectionId) {
+        let peer = self.network.connection(id).peer;
+        let wrong = self.removed.contains(&peer) && !self.retired.contains_key(&id);
+        assert!(
+            !wrong,
+            "{id:?} goes to {peer}, which left the configuration"
+        );
+    }
+
+    /// The worker waits for a backend that does not answer until the connect timeout, and
+    /// takes it for one that is down.
+    fn notice_dead_dials(&mut self) {
+        let timeout = Duration::from_secs(self.config.connect_timeout.into());
+        let dialed = self.dialed();
+        let mut over = std::mem::take(&mut self.dialing);
+        self.dialing = over.extract_if(.., |id, _| dialed.contains(id)).collect();
+        for (id, waited) in over {
+            // Its backend may have answered at the same moment.
+            if !self.network.connection(id).held && waited + TICK >= timeout {
+                log!(self, "{id:?} is given up");
+                self.sets_aside(id);
+            }
+        }
+    }
+
+    /// Whether no backend of the cluster may be tried, for now.
+    fn is_unavailable(&self, cluster: usize) -> bool {
+        let mut backends = backends(cluster);
+        backends.all(|it| {
+            let aside = self.refusals.contains_key(&it) || self.lost.contains(&it);
+            aside || self.removed.contains(&it)
+        })
+    }
+
+    /// The configuration changed, or a backend is taken for one that is down.
+    fn notice_unavailable(&mut self, cluster: usize) {
+        if self.is_unavailable(cluster) {
+            for exchange in &mut self.exchanges {
+                if exchange.cluster == Some(cluster) && !exchange.got.whole {
+                    exchange.excuses.insert(Excuse::NoBackend);
+                }
+            }
+        }
+    }
+
+    fn backend_receives(&mut self, id: ConnectionId, max: usize) -> bool {
+        let bytes = self.network.receive(id, max);
+        let ending = self.network.connection(id).ending;
+        let link = self.links.get_mut(&id).expect("an accepted connection");
+        if link.ended || (bytes.is_empty() && ending.is_none()) {
+            return false;
+        }
+        link.ended = ending.is_some();
+        link.received += bytes.len();
+        log!(self, "{id:?} receives {}, ending {ending:?}", bytes.len());
+        let events = hear(&self.exchanges, &link.streams, &mut *link.peer, &bytes);
+        let events = events.unwrap_or_else(|error| panic!("{id:?} received {error}"));
+        for event in events {
+            match event {
+                Event::Part(stream, part) => self.request_part(id, stream, part),
+                Event::Reset(stream, code) => {
+                    log!(self, "{id:?} sees the reset of {stream}, {code}");
+                    self.link(id).streams.remove(&stream);
+                }
+                Event::GoAway(_, code) => {
+                    let timeout = code == SETTINGS_TIMEOUT && is_lapsed(self.links[&id].unsettled);
+                    assert!(
+                        timeout || code == NO_ERROR,
+                        "{id:?} did nothing wrong, {code}"
+                    );
+                }
+            }
+        }
+        let link = self.link(id);
+        link.work.reaches(link.received);
+        if link.mute && link.peer.is_inside_a_message() {
+            self.blame(id);
+        }
+        if ending.is_some() && !self.links[&id].dead {
+            self.network.end(id);
+            let link = self.link(id);
+            (link.dead, link.mute) = (true, true);
+        }
+        if let Some(ending) = self.link(id).doomed.take() {
+            self.backend_ends(id, ending);
+        }
+        true
+    }
+
+    /// A backend received a piece of a request.
+    fn request_part(&mut self, link_id: ConnectionId, stream: u32, part: Part) {
+        if let Part::Head(head) = part {
+            return self.request_head(link_id, stream, &head);
+        }
+        let link = self
+            .links
+            .get_mut(&link_id)
+            .expect("an accepted connection");
+        let Some(&id) = link.streams.get(&stream) else {
+            // It said that it would not look at this stream.
+            return;
+        };
+        let exchange = &mut self.exchanges[id];
+        exchange.quiet = link.work.age();
+        let mut attempts = exchange.attempts.iter_mut();
+        let attempt = attempts.find(|attempt| (attempt.link, attempt.stream) == (link_id, stream));
+        let attempt = attempt.expect("the one on this connection");
+        if let Part::Body(bytes) = part {
+            check_bytes(id, false, attempt.body, &bytes);
+            attempt.body += bytes.len();
+            return;
+        }
+        log!(self, "  {id} is whole at {link_id:?}");
+        assert_eq!(attempt.body, exchange.body.size, "{id} reaches it short");
+        if let Part::End(trailers) = part {
+            let body = exchange.body;
+            body.check_trailers(id, false, link.version, &trailers);
+        }
+        attempt.whole = true;
+        if !exchange.answer.early {
+            self.answer(link_id, stream, id);
+        }
+        self.finish(link_id);
+    }
+
+    fn request_head(&mut self, link_id: ConnectionId, stream: u32, head: &Head) {
+        let id = head.field("x-exchange").and_then(|id| id.parse().ok());
+        let id: usize = id.expect("a request that a client sent");
+        log!(self, "  {id} reaches {link_id:?}, stream {stream}");
+        let link = &self.links[&link_id];
+        if let Some(Spent { why, known_at }) = link.spent {
+            let late = known_at.is_some_and(|known_at| head.at >= known_at);
+            assert!(!late, "{link_id:?} could not take {id}: {why}");
+        }
+        if let Some(Retired { held, written, .. }) = self.retired.get(&link_id) {
+            let before = head.at < *written || held.contains(&id);
+            assert!(before, "{id} reaches a backend that is removed");
+        }
+        assert!(
+            link.version == Version::Http2 || link.misled || link.streams.is_empty(),
+            "{id} comes behind {:?}, unfinished",
+            link.streams
+        );
+        let exchange = &self.exchanges[id];
+        assert!(!exchange.broken, "{id} is not HTTP");
+        assert_eq!(exchange.cluster, Some(link.cluster), "{id} is misrouted");
+        check_edits(link.cluster, head, false);
+        assert_eq!(
+            (&*head.start[0], &*head.start[1]),
+            (exchange.method, &*format!("/{id}"))
+        );
+        assert!(
+            exchange.attempts.len() < DEFAULT_MAX_CONNECTION_ATTEMPTS as usize,
+            "{id} comes again and again"
+        );
+        let safe = !self.is_begun(id) && exchange.method != "POST";
+        // The connection that Sōzu tried first may be the last to be read. Its backend had
+        // ended it already then, and serves nothing on it.
+        assert!(
+            link.mute
+                || exchange.attempts.is_empty()
+                || safe
+                || exchange.excuses.contains(&Excuse::Babble),
+            "{id} reaches a second backend, the first may have served it"
+        );
+
+        let link = self
+            .links
+            .get_mut(&link_id)
+            .expect("an accepted connection");
+        let exchange = &mut self.exchanges[id];
+        exchange.quiet = link.work.age();
+        let owner = link.client.get_or_insert(exchange.client);
+        assert_eq!(*owner, exchange.client, "a connection serves two clients");
+        let babbled = link.spoiled.is_some() && link.version == Version::Http1;
+        if babbled {
+            exchange.excuses.insert(Excuse::Babble);
+        }
+        let again = link.version == Version::Http1 && stream > 0 && exchange.can_come_twice();
+        if (link.mute && !again) || link.spoiled.is_some() {
+            exchange.excuses.insert(Excuse::BackendFailed);
+        }
+        if link.mute || (link.spoiled.is_some() && link.version == Version::Http2) {
+            // Nobody will look at it.
+            exchange.misses += 1;
+            return;
+        }
+        assert_sometimes!(link.last > 0, "a connection to a backend serves again");
+        assert_sometimes!(
+            !link.streams.is_empty(),
+            "a backend serves two requests at once"
+        );
+        link.streams.insert(stream, id);
+        link.last = stream;
+        let mut heads = Vec::new();
+        for status in &exchange.answer.interim {
+            let fields = [
+                ("x-exchange", id.to_string()),
+                (HIDDEN, "backend".to_owned()),
+                (HINT, "h".repeat(exchange.answer.hint)),
+            ];
+            let start = ["HTTP/1.1", &status.to_string(), "Interim"];
+            let before = link.peer.written();
+            heads.push(before..link.peer.head(stream, start, &fields, false));
+        }
+        exchange.attempts.push(Attempt {
+            link: link_id,
+            stream,
+            body: 0,
+            whole: false,
+            heads,
+            endless: None,
+            ended: None,
+            overtaken: false,
+        });
+        if exchange.deadly > 0 {
+            exchange.deadly -= 1;
+            link.doomed = Some(match self.random.random_bool(0.5) {
+                true => Ending::Fin,
+                false => Ending::Reset,
+            });
+            if self.random.random_bool(0.5) {
+                self.down.insert(self.network.connection(link_id).peer);
+            }
+        } else if exchange.answer.early {
+            self.answer(link_id, stream, id);
+        }
+        let limit = self.limits.connections_per_ip;
+        let there = self.clients_of(self.links[&link_id].cluster).len() as u64;
+        assert!(
+            limit == 0 || there <= limit,
+            "{there} clients at {link_id:?}"
+        );
+    }
+
+    /// The backend writes its final response.
+    fn answer(&mut self, link_id: ConnectionId, stream: u32, id: usize) {
+        let link = self
+            .links
+            .get_mut(&link_id)
+            .expect("an accepted connection");
+        let exchange = &mut self.exchanges[id];
+        if link.mute {
+            return;
+        }
+        let before = link.peer.written();
+        let bodiless = exchange.is_bodiless(exchange.answer.status);
+        let attempt = exchange
+            .attempts
+            .last_mut()
+            .expect("the one that it answers");
+
+        let answer = &exchange.answer;
+        let status = answer.status.to_string();
+        let start = ["HTTP/1.1", &*status, "Final"];
+        let (mut fields, mut body) = answer.body.encode(id, true, link.version);
+        fields.push(("x-exchange", id.to_string()));
+        fields.push((HIDDEN, "backend".to_owned()));
+        if answer.last && link.version == Version::Http1 {
+            fields.push(("connection", "close".to_owned()));
+        }
+        if let Some((share, Cut::Stream(code))) = answer.cut {
+            body.truncate(body.len() * share / 1000);
+            let head = before..link.peer.head(stream, start, &fields, false);
+            attempt.heads.push(head);
+            link.peer.body(stream, &body, None);
+            link.peer.reset(stream, code);
+            link.streams.remove(&stream);
+            exchange.excuses.insert(Excuse::BackendFailed);
+            return;
+        }
+        let trailers = answer.body.trailers(id, true);
+        if bodiless {
+            body.clear();
+        }
+        let bare = bodiless && trailers.is_empty();
+        let head = before..link.peer.head(stream, start, &fields, bare);
+        attempt.heads.push(head);
+        if !bare {
+            if answer.body.framing == Framing::Close && link.version == Version::Http1 {
+                attempt.endless = Some(link.peer.written());
+            }
+            link.peer.body(stream, &body, Some(&trailers));
+        }
+        let behind = link.peer.written();
+        if let Some((share, cut)) = answer.cut {
+            let ending = match cut {
+                Cut::Connection(ending) => ending,
+                Cut::Stream(_) => Ending::Fin,
+            };
+            link.then = Some((before + (behind - before) * share / 1000, ending));
+        } else if answer.last && link.version == Version::Http1 {
+            link.then = Some((behind, Ending::Fin));
+            link.spent = Some(Spent {
+                why: "its backend said that it would close it",
+                known_at: None,
+            });
+        } else if answer.last {
+            self.backend_retires(link_id);
+        } else if answer.surplus && link.peer.babble(BABBLE) {
+            link.spoiled = Some((behind + 1, "its backend sent more than its answer"));
+        }
+    }
+
+    fn backend_sends(&mut self, id: ConnectionId, max: usize) -> bool {
+        let link = self.links.get_mut(&id).expect("an accepted connection");
+        if link.mute {
+            return false;
+        }
+        let left = link.then.map_or(usize::MAX, |(at, _)| at - link.sent);
+        let bytes = link.peer.out().make_contiguous();
+        let sent = self
+            .network
+            .send(id, &bytes[..bytes.len().min(max).min(left)]);
+        link.peer.out().drain(..sent);
+        link.sent += sent;
+        if sent > 0 {
+            log!(self, "{id:?} sends {sent}");
+        }
+        let ending = link.then.filter(|(at, _)| link.sent >= *at);
+        if let Some((_, why)) = link.spoiled.filter(|(at, _)| link.sent >= *at)
+            && link.spent.is_none()
+        {
+            link.spent = Some(Spent {
+                why,
+                known_at: None,
+            });
+            let cluster = link.cluster;
+            let excuse = match link.version {
+                Version::Http1 => Excuse::Babble,
+                Version::Http2 => Excuse::BackendFailed,
+            };
+            if let Some(client) = link.client {
+                self.excuse(client, cluster, excuse);
+            }
+        }
+        if let Some((_, ending)) = ending {
+            self.backend_ends(id, ending);
+        }
+        self.finish(id);
+        sent > 0 || ending.is_some()
+    }
+
+    /// The requests that are on their way to a backend that just spoke out of turn, or
+    /// that just said that it leaves, may suffer from it. Neither the client nor the
+    /// worker can tell the bytes that answer nothing from an answer.
+    fn excuse(&mut self, client: usize, cluster: usize, excuse: Excuse) {
+        for id in 0..self.exchanges.len() {
+            let exchange = &self.exchanges[id];
+            let its = (exchange.client, exchange.cluster) == (client, Some(cluster));
+            if its && !exchange.got.whole && !self.is_coming(id) {
+                self.exchanges[id].excuses.insert(excuse);
+            }
+        }
+    }
+
+    /// Forget the requests that both sides of a connection are done with.
+    fn finish(&mut self, link_id: ConnectionId) {
+        let link = &self.links[&link_id];
+        let served = |attempt: &Attempt| attempt.link == link_id && attempt.whole;
+        let mut streams = link.streams.clone();
+        let answered = streams.values().filter(|id| self.is_answered(**id));
+        for id in answered.copied().collect::<Vec<_>>() {
+            let attempts = &mut self.exchanges[id].attempts;
+            let attempt = attempts.last_mut().expect("the one that it answers");
+            attempt.overtaken |= !attempt.whole;
+        }
+        streams.retain(|_, id| {
+            let exchange = &self.exchanges[*id];
+            !(exchange.attempts.iter().any(served) && self.is_answered(*id))
+        });
+        let link = self.link(link_id);
+        link.streams = streams;
+        let leaving = link.version == Version::Http2 && link.spoiled.is_some();
+        if leaving && link.streams.is_empty() {
+            link.then.get_or_insert((link.peer.written(), Ending::Fin));
+        }
+    }
+
+    /// Whether the client of a request may lose what it has not received yet. Sōzu needs
+    /// no backend to say that one failed before it answered.
+    fn may_be_lost(&self, id: usize) -> bool {
+        let exchange = &self.exchanges[id];
+        let page = exchange.got.head.is_some_and(|status| status != 0);
+        let said = !page && self.is_begun(id);
+        let needless = [Excuse::BackendFailed, Excuse::NoBackend, Excuse::Crowd];
+        let mut excuses = exchange.excuses.iter();
+        excuses.any(|excuse| said || !needless.contains(excuse))
+    }
+
+    /// Whether the worker read the head of an answer from a backend that did not reset the
+    /// connection.
+    fn has_head(&self, id: usize) -> bool {
+        let exchange = &self.exchanges[id];
+        exchange.attempts.last().is_some_and(|attempt| {
+            let read = self.network.connection(attempt.link).read;
+            let head = attempt.heads.get(exchange.answer.interim.len());
+            head.is_some_and(|head| read >= head.end) && !self.links[&attempt.link].reset
+        })
+    }
+
+    /// What may have kept the worker from writing to a client since its last turn began:
+    /// whether there was no room left in the socket, and the streams whose frames it was in
+    /// the middle of. It writes no answer until one that it drops is over.
+    fn obstacles(&self, client: usize) -> (bool, Vec<u32>) {
+        let client = &self.clients[client];
+        let after = self.network.connection(client.id);
+        let before = self.before.get(&client.id);
+        let (unsent, written) = before.map_or((0, 0), |view| (view.unsent, view.written));
+        let full = unsent + after.written - written >= self.to_clients;
+        let views = before.into_iter().chain([&after]);
+        // Nothing comes behind the end of its stream, which ends the frame too.
+        let views = views.filter(|view| !client.mute || view.unread > 0);
+        let frames = views.filter_map(|view| client.peer.frame_at(view.read));
+        let frames = frames.map(|(stream, _)| stream);
+        (full, frames.filter(|stream| *stream != 0).collect())
+    }
+
+    /// A client that takes what comes has the beginning of an answer before it learns that
+    /// the rest will not come.
+    fn check_beginning(&self, client: usize, stream: u32, id: usize) {
+        let exchange = &self.exchanges[id];
+        let failed = |excuse: &Excuse| *excuse == Excuse::BackendFailed;
+        let (full, frames) = self.obstacles(client);
+        let mut behind = exchange.behind.iter().chain(&frames);
+        let dropped =
+            |frame: &u32| *frame != stream && !self.clients[client].streams.contains_key(frame);
+        assert!(
+            exchange.got.head.is_some()
+                || exchange.crowded
+                || full
+                || behind.any(dropped)
+                || !self.has_head(id)
+                || !exchange.excuses.iter().all(failed),
+            "client {client} knows nothing of the answer to {id}, which was cut: {exchange:?}"
+        );
+    }
+
+    /// Whether a backend began to answer.
+    fn is_begun(&self, id: usize) -> bool {
+        self.exchanges[id].attempts.iter().any(|attempt| {
+            let sent = self.links[&attempt.link].sent;
+            attempt.heads.first().is_some_and(|head| sent > head.start)
+        })
+    }
+
+    /// Whether a backend sent its whole answer.
+    fn is_answered(&self, id: usize) -> bool {
+        self.exchanges[id].attempts.iter().any(|attempt| {
+            let link = &self.links[&attempt.link];
+            let end = attempt.ended.or(link.peer.end_of(attempt.stream));
+            end.is_some_and(|end| link.sent >= end)
+        })
+    }
+
+    /// Whether the worker has a whole answer, or can read it: its backend may have ended the
+    /// connection behind it, but did not reset it.
+    fn is_coming(&self, id: usize) -> bool {
+        self.exchanges[id].attempts.iter().any(|attempt| {
+            let link = &self.links[&attempt.link];
+            let end = attempt.ended.or(link.peer.end_of(attempt.stream));
+            end.is_some_and(|end| link.sent >= end) && !link.reset
+        })
+    }
+
+    /// Whether the worker read a whole answer, and nothing that its client did not take
+    /// comes before it.
+    fn is_in_hand(&self, id: usize) -> bool {
+        let exchange = &self.exchanges[id];
+        let mut attempts = exchange.attempts.iter();
+        exchange.got.interim == exchange.answer.interim.len()
+            && attempts.any(|Attempt { link, stream, .. }| {
+                let read = self.network.connection(*link).read;
+                let end = self.links[link].peer.end_of(*stream);
+                end.is_some_and(|end| read >= end)
+            })
+    }
+
+    /// The backend ends the connection.
+    fn backend_ends(&mut self, id: ConnectionId, ending: Ending) {
+        self.link(id).then = None;
+        // What was written before reached the backend.
+        self.backend_receives(id, usize::MAX);
+        if self.links[&id].mute {
+            return;
+        }
+        log!(self, "{id:?} ends, {ending:?}");
+        match ending {
+            Ending::Fin => self.network.end(id),
+            Ending::Reset => self.network.reset(id),
+        }
+        let link = self.links.get_mut(&id).expect("an accepted connection");
+        // Nothing says that the rest of such a body is missing: it is just shorter. A reset
+        // does say it (RFC 9112 §8).
+        for exchange in link.streams.values().filter(|_| ending == Ending::Fin) {
+            let exchange = &mut self.exchanges[*exchange];
+            let attempt = exchange.attempts.last_mut().expect("the one it carries");
+            if let Some(start) = attempt.endless.filter(|start| link.sent >= *start) {
+                attempt.ended = Some(link.sent);
+                exchange.answer.body.size = link.sent - start;
+            }
+        }
+        link.reset = ending == Ending::Reset;
+        link.dead |= link.reset;
+        link.mute = true;
+        link.peer.out().clear();
+        link.spent.get_or_insert(Spent {
+            why: "its backend ended it",
+            known_at: None,
+        });
+        let carried: Vec<usize> = link.streams.values().copied().collect();
+        // One may be on its way that the backend cannot name, or that never arrives.
+        let started = link.version == Version::Http2
+            || link.reset
+            || link.peer.is_inside_a_message()
+            || !link.known;
+        let (version, sent) = (link.version, link.sent);
+        if !link.known {
+            // It looks like a refusal.
+            self.sets_aside(id);
+        }
+        for request in carried {
+            let exchange = &self.exchanges[request];
+            let attempt = exchange.attempts.last().expect("the one it carries");
+            let untouched = attempt.heads.first().is_none_or(|head| sent <= head.start);
+            let kept = attempt.stream > 0 && version == Version::Http1;
+            let again = kept && untouched && exchange.can_come_twice() && !exchange.is_given_up();
+            if !again && !self.is_answered(request) {
+                let excuses = &mut self.exchanges[request].excuses;
+                excuses.insert(Excuse::BackendFailed);
+            }
+        }
+        if started {
+            self.blame(id);
+        }
+    }
+
+    /// A connection dies under the requests that are on their way to its backend, which
+    /// cannot name them.
+    fn blame(&mut self, id: ConnectionId) {
+        let link = &self.links[&id];
+        let (client, cluster) = (link.client, link.cluster);
+        let kept = link.version == Version::Http1 && client.is_some();
+        let arrived: BTreeSet<usize> = link.streams.values().copied().collect();
+        for id in 0..self.exchanges.len() {
+            let exchange = &self.exchanges[id];
+            let client = client.is_none_or(|client| exchange.client == client);
+            let there = client && exchange.cluster == Some(cluster);
+            if !there || exchange.got.whole || self.is_coming(id) {
+                continue;
+            }
+            let exchange = &mut self.exchanges[id];
+            exchange.misses += usize::from(!arrived.contains(&id));
+            if !kept || !exchange.can_come_twice() {
+                exchange.excuses.insert(Excuse::BackendFailed);
+            }
+        }
+    }
+
+    /// The backend looks at no request that comes from now on.
+    fn backend_retires(&mut self, id: ConnectionId) {
+        let link = self.links.get_mut(&id).expect("an accepted connection");
+        if link.version == Version::Http1 || link.mute || link.spoiled.is_some() {
+            return;
+        }
+        log!(self, "{id:?} retires");
+        link.peer.go_away(link.last, NO_ERROR);
+        link.spoiled = Some((link.peer.written(), "its backend is about to leave"));
+        self.finish(id);
+    }
+
+    /// A backend that serves nobody speaks.
+    fn backend_babbles(&mut self, id: ConnectionId) {
+        self.backend_receives(id, usize::MAX);
+        let link = self.links.get_mut(&id).expect("an accepted connection");
+        let idle = link.streams.is_empty() && link.client.is_some() && !link.mute;
+        if idle && link.peer.out().is_empty() && link.peer.babble(BABBLE) {
+            log!(self, "{id:?} babbles");
+            link.spoiled = Some((link.sent + 1, "its backend spoke out of turn"));
+            self.backend_sends(id, usize::MAX);
+        }
+    }
+}
+
+/// Everybody.
+impl World {
+    /// Whether something waits for the peer of a connection: bytes, or the end of it unless
+    /// the peer `knows` that already.
+    fn is_reached(&self, id: ConnectionId, knows: bool) -> bool {
+        let connection = self.network.connection(id);
+        connection.unsent > 0 || (connection.ending.is_some() && !knows)
+    }
+
+    /// The clients that have something to send.
+    fn speaking_clients(&self) -> Vec<usize> {
+        let mut clients = self.present_clients();
+        clients.retain(|client| {
+            let client = &self.clients[*client];
+            !client.mute && client.peer.has_words()
+        });
+        clients
+    }
+
+    /// The clients that something waits for, without those that receive nothing until
+    /// everybody cooperates.
+    fn reached_clients(&self) -> Vec<usize> {
+        let mut clients: Vec<usize> = (0..self.clients.len()).collect();
+        clients.retain(|client| {
+            let client = &self.clients[*client];
+            let knows = client.left || client.ended;
+            (client.left || client.gulp > 0) && self.is_reached(client.id, knows)
+        });
+        clients
+    }
+
+    /// The connections on which a backend has something to say.
+    fn speaking_links(&self) -> Vec<ConnectionId> {
+        let mut links = self.live_links();
+        links.retain(|link| {
+            let link = &self.links[link];
+            !link.mute && (link.peer.has_words() || link.then.is_some())
+        });
+        links
+    }
+
+    /// The connections on which something waits for a backend, without those where it
+    /// receives nothing until everybody cooperates.
+    fn reached_links(&self) -> Vec<ConnectionId> {
+        let mut links = self.live_links();
+        links.retain(|id| {
+            let link = &self.links[id];
+            link.gulp > 0 && self.is_reached(*id, link.ended)
+        });
+        links
+    }
+
+    /// Whether `action` would change something.
+    fn can(&self, action: Action) -> bool {
+        let there = |cluster| backends(cluster).any(|it| !self.removed.contains(&it));
+        match action {
+            Action::Turn => !self.network.is_quiet(),
+            Action::Settle | Action::Rush(_) | Action::Sleep | Action::Route => true,
+            Action::Connect => self.present_clients().len() < self.crowd,
+            Action::Ask => !self.asking_clients().is_empty(),
+            Action::ClientSends => !self.speaking_clients().is_empty(),
+            Action::ClientReceives => !self.reached_clients().is_empty(),
+            Action::Accept | Action::Refuse => !self.dialed().is_empty(),
+            Action::BackendSends => !self.speaking_links().is_empty(),
+            Action::BackendReceives => !self.reached_links().is_empty(),
+            Action::Next(twist) => !self.twists.contains(&twist),
+            Action::ClientLeaves | Action::ClientEnds | Action::Evict => {
+                !self.present_clients().is_empty()
+            }
+            Action::ClientCancels | Action::ClientBreaks => {
+                let mut clients = self.present_clients().into_iter();
+                clients.any(|client| self.clients[client].version == Version::Http2)
+            }
+            Action::BackendDies | Action::BackendRetires | Action::BackendBabbles => {
+                !self.live_links().is_empty()
+            }
+            Action::OpenWindow | Action::Chat => self.http2,
+            Action::RemoveBackend => (0..CLUSTERS.len()).any(there),
+            Action::AddBackend => !self.removed.is_empty(),
+        }
+    }
+
+    /// A peer does `action`. Those of the worker are in [`Harness::step`].
+    fn act(&mut self, action: Action) {
+        let clients = self.present_clients();
+        let links = self.live_links();
+        let size = self.piece();
+        match action {
+            Action::Turn
+            | Action::Settle
+            | Action::Rush(_)
+            | Action::Connect
+            | Action::Sleep
+            | Action::Evict
+            | Action::RemoveBackend
+            | Action::AddBackend => unreachable!("the harness does it"),
+            Action::Next(twist) => {
+                self.twists.insert(twist);
+            }
+            Action::Ask => {
+                let client = self.pick(&self.asking_clients());
+                let count = self.pick(&[1, 1, 1, 1, 3, 12]).expect("a number");
+                let cluster = || self.random.random_range(0..CLUSTERS.len());
+                // They may all go to the same one.
+                let one = cluster();
+                let same = self.random.random_bool(0.5).then_some(one);
+                let clusters: Vec<_> = (0..count).map(|_| same.unwrap_or_else(cluster)).collect();
+                for cluster in clusters {
+                    let client = client.filter(|it| self.asking_clients().contains(it));
+                    if let Some(client) = client {
+                        self.ask(client, cluster);
+                    }
+                }
+            }
+            Action::ClientSends => {
+                if let Some(client) = self.pick(&self.speaking_clients()) {
+                    match self.dropped_rest(client) {
+                        Some(rest) if self.random.random_bool(0.3) => {
+                            self.client_breaks_off(client, rest);
+                        }
+                        _ => {
+                            self.client_sends(client, size);
+                        }
+                    }
+                }
+            }
+            Action::ClientReceives => match self.pick(&self.reached_clients()) {
+                Some(client) if self.clients[client].left => {
+                    self.nobody_receives(client);
+                }
+                Some(client) => {
+                    let size = size.min(self.clients[client].gulp);
+                    self.client_receives(client, size);
+                }
+                None => {}
+            },
+            Action::ClientLeaves | Action::BackendDies => {
+                let ending = match self.random.random_bool(0.5) {
+                    true => Ending::Fin,
+                    false => Ending::Reset,
+                };
+                if action == Action::ClientLeaves {
+                    if let Some(client) = self.pick(&clients) {
+                        // In the middle of what it was saying, more often than not.
+                        self.client_sends(client, size);
+                        self.client_leaves(client, ending);
+                    }
+                } else {
+                    // One that waits for a request may well get it at the same time.
+                    let kept = links.iter().filter(|id| self.links[id].streams.is_empty());
+                    let kept: Vec<ConnectionId> = kept.copied().collect();
+                    let links = if self.random.random_bool(0.5) {
+                        kept
+                    } else {
+                        links
+                    };
+                    if let Some(link) = self.pick(&links) {
+                        self.backend_ends(link, ending);
+                    }
+                }
+            }
+            Action::ClientEnds => {
+                if let Some(client) = self.pick(&clients) {
+                    self.client_ends(client);
+                }
+            }
+            Action::ClientCancels => {
+                if let Some(client) = self.pick(&clients) {
+                    self.client_cancels(client);
+                }
+            }
+            Action::ClientBreaks => {
+                if let Some(client) = self.pick(&clients) {
+                    self.client_breaks(client);
+                }
+            }
+            Action::Accept => {
+                if let Some(id) = self.pick(&self.dialed()) {
+                    self.answer_dial(id);
+                }
+            }
+            Action::Refuse => {
+                if let Some(id) = self.pick(&self.dialed()) {
+                    self.refuse(id);
+                }
+            }
+            Action::BackendSends => {
+                if let Some(link) = self.pick(&self.speaking_links()) {
+                    self.backend_sends(link, size);
+                }
+            }
+            Action::BackendReceives => {
+                if let Some(link) = self.pick(&self.reached_links()) {
+                    let size = size.min(self.links[&link].gulp);
+                    self.backend_receives(link, size);
+                }
+            }
+            Action::BackendRetires => {
+                if let Some(link) = self.pick(&links) {
+                    self.backend_retires(link);
+                }
+            }
+            Action::BackendBabbles => {
+                if let Some(link) = self.pick(&links) {
+                    self.backend_babbles(link);
+                }
+            }
+            Action::Route => {
+                let every: Vec<SocketAddr> = (0..CLUSTERS.len()).flat_map(backends).collect();
+                if let Some(backend) = self.pick(&every) {
+                    self.route(backend);
+                }
+            }
+            Action::OpenWindow | Action::Chat => {
+                let words = [
+                    Chat::Ping,
+                    Chat::Window(self.pick(&[0, 100, 65_535]).expect("a size")),
+                    Chat::TableSize(self.pick(&[0, 100, 4096]).expect("a size")),
+                    Chat::Streams(self.pick(&[0, 1, 3, 100]).expect("a limit")),
+                ];
+                let words = self.pick(&words).expect("something to say");
+                let size = self.pick(&[1, 100, 65_535, 1 << 20]).expect("a size");
+                let random = self.random.clone();
+                let one = |streams: &BTreeMap<u32, usize>| {
+                    let open: Vec<u32> = [0].into_iter().chain(streams.keys().copied()).collect();
+                    open[random.random_range(0..open.len())]
+                };
+                let (peer, stream) = match self.random.random_bool(0.5) {
+                    true => match self.pick(&clients) {
+                        Some(client) => {
+                            let client = &mut self.clients[client];
+                            (&mut client.peer, one(&client.streams))
+                        }
+                        None => return,
+                    },
+                    false => match self.pick(&links) {
+                        Some(link) => {
+                            let link = self.link(link);
+                            (&mut link.peer, one(&link.streams))
+                        }
+                        None => return,
+                    },
+                };
+                match action {
+                    Action::Chat => peer.chat(words),
+                    _ => peer.open_window(stream, size),
+                };
+            }
+        }
+    }
+
+    /// The worker makes a call, and the peers may move first.
+    fn interrupt(&mut self) {
+        if self.calm || !self.random.random_bool(self.haste) {
+            return;
+        }
+        let rare = [
+            Action::ClientLeaves,
+            Action::ClientEnds,
+            Action::BackendDies,
+            Action::BackendRetires,
+        ];
+        let action = match self.random.random_bool(0.03) {
+            true => self.pick(&rare),
+            false => self.pick(self.moves),
+        };
+        if let Some(action) = action.filter(|action| self.swarm.is_enabled(*action)) {
+            log!(self, "meanwhile, {action:?}");
+            self.act(action);
+            assert_reachable!("the peers move while the worker works");
+        }
+    }
+
+    /// The worker is told to stop. It owes an answer to the requests that it holds. It
+    /// tells its HTTP/2 clients which ones that is.
+    fn stops(&mut self) {
+        log!(self, "the worker stops");
+        self.stopping = Some(Duration::ZERO);
+        let held = self.read_heads();
+        for client in &self.clients {
+            if self.speaks_http2(client) {
+                continue;
+            }
+            for (place, id) in client.streams.values().enumerate() {
+                if place > 0 || !held.contains(id) {
+                    self.exchanges[*id].excuses.insert(Excuse::Stopping);
+                }
+            }
+        }
+    }
+
+    /// The worker may have closed the session of one of these clients to make room.
+    fn evicts(&mut self, mut clients: BTreeSet<usize>) {
+        let still = self.served(clients.clone());
+        clients.retain(|client| !still.contains(client));
+        assert_sometimes!(!clients.is_empty(), "a session is closed to make room");
+        for number in clients {
+            log!(self, "client {number} is evicted");
+            let client = &mut self.clients[number];
+            (client.evicted, client.closing) = (true, true);
+            for id in client.streams.values() {
+                self.exchanges[*id].excuses.insert(Excuse::Evicted);
+            }
+        }
+    }
+
+    /// How soon the worker may give up on somebody that does nothing.
+    fn shortest_timeout(&self) -> Duration {
+        let config = &self.config;
+        let timeout = [
+            config.front_timeout,
+            config.back_timeout,
+            config.request_timeout,
+            config.connect_timeout,
+        ];
+        let shortest = timeout.into_iter().min().expect("four of them");
+        Duration::from_secs(shortest.into()) - TICK
+    }
+
+    fn time_passes(&mut self, time: Duration) {
+        // How much of that time the settings of the worker waited to be acknowledged.
+        let unsettled = |peer: &dyn Endpoint, view: &ConnectionView, time: Duration| {
+            let settled = peer.settled_at().is_some_and(|at| at <= view.read);
+            let waits = view.held && view.written > 0 && !settled;
+            if waits { time } else { Duration::ZERO }
+        };
+        let silence = self.shortest_timeout();
+        for id in self.dialed() {
+            *self.dialing.entry(id).or_default() += time;
+        }
+        if let Some(stopping) = &mut self.stopping {
+            *stopping += time;
+            // HTTP/2 clients do not get longer than that.
+            let over = *stopping + TICK >= GRACE;
+            for client in self.clients.iter().filter(|_| over) {
+                if client.version == Version::Http2 {
+                    for id in client.streams.values() {
+                        self.exchanges[*id].excuses.insert(Excuse::Stopping);
+                    }
+                }
+            }
+        }
+        // Once the worker has closed a connection, no time that passes explains why.
+        for exchange in &mut self.exchanges {
+            let client = self.clients[exchange.client].id;
+            if self.network.connection(client).held {
+                exchange.quiet += time;
+                exchange.still += time;
+            }
+        }
+        for (number, client) in self.clients.iter_mut().enumerate() {
+            let view = self.network.connection(client.id);
+            if !view.held {
+                continue;
+            }
+            client.work.time_passes(time);
+            client.age += time;
+            if self.stopping.is_some() && view.send_ended && view.unread == 0 {
+                client.lingered += time;
+            }
+            client.silent |= client.idle(number, &self.exchanges) >= silence;
+            client.unsettled += unsettled(&*client.peer, &view, time);
+            if let Some(broken) = client.broken.as_mut().filter(|it| it.at <= view.read) {
+                broken.age += time;
+            }
+
+            // The first head is due from the start of the connection, a later one from its
+            // first byte. No other byte gives it more time.
+            let awaited = client.streams.values().next().copied();
+            let read = view.read;
+            let first = client.next == client.streams.len() as u32;
+            let head = awaited.filter(|_| !first);
+            let oldest = awaited.map(|id| &mut self.exchanges[id]);
+            let due = client.version == Version::Http1
+                && oldest.as_ref().map_or(first, |exchange| {
+                    read < exchange.head.end && (first || read > exchange.head.start)
+                });
+            let (waited, before) = client.late;
+            let waited = if head == before {
+                waited
+            } else {
+                Duration::ZERO
+            };
+            let waited = if due { waited + time } else { Duration::ZERO };
+            client.late = (waited, head);
+            if waited + TICK >= Duration::from_secs(self.config.request_timeout.into()) {
+                client.silent = true;
+                if let Some(exchange) = oldest {
+                    exchange.excuses.insert(Excuse::Silence);
+                }
+            }
+        }
+        for (id, link) in &mut self.links {
+            link.work.time_passes(time);
+            link.unsettled += unsettled(&*link.peer, &self.network.connection(*id), time);
+        }
+        for id in self.live_links() {
+            if is_lapsed(self.links[&id].unsettled) {
+                self.blame(id);
+            }
+        }
+        // The longest that a backend stays aside after a refusal.
+        self.refusals.retain(|backend, since| {
+            *since = match self.lost.contains(backend) {
+                true => Duration::ZERO,
+                false => *since + time,
+            };
+            *since < Duration::from_secs(64)
+        });
+        // Nor does what an HTTP/2 client says of a request that the worker refused.
+        let mut still = vec![Duration::MAX; self.clients.len()];
+        for exchange in &self.exchanges {
+            if !exchange.attempts.is_empty() {
+                still[exchange.client] = still[exchange.client].min(exchange.still);
+            }
+        }
+        for id in 0..self.exchanges.len() {
+            let exchange = &self.exchanges[id];
+            let client = &self.clients[exchange.client];
+            if !self.network.connection(client.id).held {
+                continue;
+            }
+            let still = exchange.still.min(still[exchange.client]);
+            let links = self.links.values();
+            let quiet = links
+                .filter(|link| link.client.is_none_or(|client| client == exchange.client))
+                .map(|link| link.work.quiet)
+                .chain([client.work.quiet])
+                .chain((client.version == Version::Http2).then_some(exchange.quiet.max(still)))
+                .max();
+            if !exchange.got.whole && quiet >= Some(silence) {
+                let in_hand = self.is_in_hand(id);
+                let exchange = &mut self.exchanges[id];
+                exchange.in_hand |= exchange.excuses.insert(Excuse::Silence) && in_hand;
+            }
+        }
+    }
+
+    /// What the worker had to end by now.
+    fn check_deadlines(&self) {
+        let over = |waited, limit| waited > limit + TICK * 2;
+        let connect_timeout = Duration::from_secs(self.config.connect_timeout.into());
+        for (id, waited) in &self.dialing {
+            assert!(
+                !over(*waited, connect_timeout),
+                "{id:?} is not given up after {waited:?}"
+            );
+        }
+        let request_timeout = Duration::from_secs(self.config.request_timeout.into());
+        for (number, client) in self.clients.iter().enumerate() {
+            let connection = self.network.connection(client.id);
+            // The worker has yet to see that a client broke its connection.
+            if !connection.held || connection.error.is_some() {
+                continue;
+            }
+            // The answer that says so may have no room to leave, or no end but the one of
+            // the connection. Behind it, the worker waits for the client to leave.
+            let mut streams = client.streams.values();
+            let awaited = streams.next().map(|id| &self.exchanges[*id]);
+            let answered = awaited.is_some_and(|exchange| exchange.got.head.is_some());
+            assert!(
+                !over(client.late.0, request_timeout)
+                    || connection.unsent > 0
+                    || answered
+                    || client.ended,
+                "client {number} never ends its request, and stays after {:?}",
+                client.late.0
+            );
+            let Some(stopping) = self.stopping else {
+                continue;
+            };
+            match client.version {
+                Version::Http2 => assert!(
+                    !over(stopping, GRACE),
+                    "client {number} stays when the worker stops"
+                ),
+                Version::Http1 if client.ended => client.check_linger(number),
+                Version::Http1 => {}
+            }
+        }
+    }
+
+    /// Whether an answer waits behind another one that cannot leave, or for the end of a
+    /// request that never comes. Only a timeout ends that.
+    // FIXME the worker reads nothing more of a connection once one stream has more than
+    // its buffer holds, so what lets the bytes of that buffer leave may be stuck behind, on
+    // both sides at once. RFC 9113 §5.2.2 warns of that very case.
+    fn is_jammed(&self) -> bool {
+        let unread = |id| self.network.connection(id).unread > 0;
+        // The worker does not wait for that end, but a backend that speaks HTTP/2 does.
+        let mut unended = self.exchanges.iter().filter(|exchange| exchange.unended);
+        let endless = unended.any(|exchange| {
+            let cluster = exchange.cluster.map(|it| self.versions[it]);
+            cluster == Some(Version::Http2)
+                && self
+                    .network
+                    .connection(self.clients[exchange.client].id)
+                    .held
+        });
+        endless
+            || self.links.iter().any(|(id, link)| {
+                let Some(client) = link.client.map(|client| &self.clients[client]) else {
+                    return false;
+                };
+                // It ended its stream, and can open no window any more.
+                let mut exchanges = client.streams.values().map(|id| &self.exchanges[*id]);
+                let shut = exchanges.any(|it| it.excuses.contains(&Excuse::ClientLeft));
+                let gone = (client.mute && shut) || (client.left && !client.owed.is_empty());
+                link.version == Version::Http2
+                    && client.version == Version::Http2
+                    && unread(*id)
+                    && (unread(client.id) || gone)
+            })
+    }
+
+    fn everybody_leaves(&mut self) {
+        for client in 0..self.clients.len() {
+            if !self.clients[client].left {
+                self.client_leaves(client, Ending::Fin);
+            }
+        }
+    }
+
+    /// Everybody does all they can. The answer says whether something moved.
+    fn cooperate(&mut self) -> bool {
+        const ENOUGH: u32 = 100_000;
+        for number in 0..self.clients.len() {
+            let held: Vec<u32> = self.clients[number].held.keys().copied().collect();
+            for stream in held {
+                self.release_body(number, stream);
+            }
+            let client = &mut self.clients[number];
+            client.peer.open_window(0, ENOUGH);
+            for stream in client.streams.keys() {
+                client.peer.open_window(*stream, ENOUGH);
+            }
+        }
+        let clients_moved = self.rush(Side::Clients, true);
+        for id in self.live_links() {
+            let link = self.link(id);
+            link.peer.open_window(0, ENOUGH);
+            for stream in link.streams.keys() {
+                link.peer.open_window(*stream, ENOUGH);
+            }
+        }
+        self.rush(Side::Backends, true) || clients_moved
+    }
+
+    /// The peers of one side send and receive. Those that receive nothing until everybody
+    /// cooperates do so only when `all` do. The answer says whether something moved.
+    fn rush(&mut self, side: Side, all: bool) -> bool {
+        let mut moved = false;
+        if side == Side::Backends {
+            for id in self.dialed() {
+                self.answer_dial(id);
+                moved = true;
+            }
+            for id in self.live_links() {
+                let receives = all || self.links[&id].gulp > 0;
+                moved |= receives && self.backend_receives(id, usize::MAX);
+                moved |= !self.links[&id].dead && self.backend_sends(id, usize::MAX);
+            }
+            return moved;
+        }
+        for number in 0..self.clients.len() {
+            if self.clients[number].left {
+                moved |= self.nobody_receives(number);
+                continue;
+            }
+            moved |= self.client_sends(number, usize::MAX);
+            let receives = all || self.clients[number].gulp > 0;
+            moved |= receives && self.client_receives(number, usize::MAX);
+            // It goes once it sees the end. An HTTP/2 client that is told to go does as
+            // well, once it has all its answers.
+            let client = &self.clients[number];
+            let told = client.told.is_some_and(|last| last != EVERY_STREAM);
+            if !client.left && (client.ended || (told && client.streams.is_empty())) {
+                self.client_leaves(number, Ending::Fin);
+                moved = true;
+            }
+        }
+        moved
+    }
+
+    /// Whether the worker has read a piece of a head that comes for a client. It keeps an
+    /// HTTP/2 session for the rest of it, even behind a request that never ends.
+    fn awaits_a_head(&self, client: &Client) -> bool {
+        let attempts = client.streams.values();
+        let mut attempts = attempts.filter_map(|id| self.exchanges[*id].attempts.last());
+        client.version == Version::Http2
+            && attempts.any(|attempt| {
+                let read = self.network.connection(attempt.link).read;
+                let cut = |head: &Range<usize>| head.start < read && read < head.end;
+                self.links[&attempt.link].version == Version::Http1 && attempt.heads.iter().any(cut)
+            })
+    }
+
+    /// A client that ended its stream, and waits for nothing that can still come, must see
+    /// the end of its connection. Nothing else happens on it. The worker keeps nothing for
+    /// one that went away either.
+    fn check_ends(&self) {
+        for (number, client) in self.clients.iter().enumerate() {
+            let connection = self.network.connection(client.id);
+            let ends = client.streams.iter();
+            let ends = ends.map(|(it, id)| self.exchanges[*id].whole_at(client.peer.end_of(*it)));
+            let mut whole = ends.flatten().filter(|end| *end <= client.sent);
+            let waits =
+                connection.unread > 0 || whole.next().is_some() || self.awaits_a_head(client);
+            assert!(
+                !client.mute || client.ended || client.left || waits,
+                "client {number} ended its stream, and waits for the end of the connection"
+            );
+            let gone = client.left && connection.unread == 0 && client.owed.is_empty();
+            assert!(
+                !gone || !connection.held,
+                "client {number} went away, nobody owes it anything, and its session stays"
+            );
+        }
+    }
+}
+
+/// The worker and the world around it.
+struct Harness {
+    worker: Worker,
+    world: Rc<RefCell<World>>,
+}
+
+impl Harness {
+    fn new(ctx: &SimContext, run: Run, logged: bool) -> Self {
+        let random = SimRandomProvider::new();
+        let pick = |choices: &[usize]| choices[random.random_range(0..choices.len())];
+        // One seed in two has no timeout that comes before a worker is done stopping.
+        let shortest = pick(&[0, 1, 2, 3]);
+        let seconds = || u32::try_from(pick(&[1, 5, 10, 60][shortest..])).expect("a small number");
+        let address = SocketAddress::new_v4(192, 0, 2, 1, 80);
+        let mut config = ListenerBuilder::new_http(address)
+            .to_http(None)
+            .expect("a valid listener");
+        config.front_timeout = seconds();
+        config.back_timeout = seconds();
+        config.request_timeout = seconds();
+        config.connect_timeout = seconds();
+
+        let sizes = [200, 3000, 20_000, 200_000];
+        let congested = random.random_bool(0.25);
+        let (to_backends, received) = (pick(&sizes), pick(&sizes));
+        let to_clients = pick(match congested {
+            true => &[200, 200, 3000, 20_000],
+            false => &sizes,
+        });
+        let network = SimNetwork::new(to_backends, received);
+        // A buffer of a worker that speaks HTTP/2 holds a whole frame.
+        let http2 = random.random_bool(0.9);
+        config.h2c_prior_knowledge = Some(http2);
+        let version = || match http2 && random.random_bool(0.5) {
+            true => Version::Http2,
+            false => Version::Http1,
+        };
+        let versions = CLUSTERS.map(|_| version());
+        let streams = CLUSTERS.map(|_| pick(&[1, 3, 100]) as u32);
+        let limits = Limits {
+            buffers: pick(&[8, ENOUGH_BUFFERS, ENOUGH_BUFFERS, ENOUGH_BUFFERS]),
+            buffer_size: if http2 { 16_393 } else { 4096 },
+            connections: 50,
+            connections_per_ip: pick(&[0, 0, 1, 2]) as u64,
+        };
+        let seed = current_sim_seed();
+        let mut worker = Worker::new(network.clone(), config.clone(), limits.clone(), seed);
+        // An empty value hides the field.
+        let edits = [(ADDED, "sozu"), (HIDDEN, "")].into_iter();
+        let edits = edits.map(|(name, value)| Header {
+            position: HeaderPosition::Both.into(),
+            key: name.to_owned(),
+            val: value.to_owned(),
+        });
+        for (cluster, (host, _)) in CLUSTERS.into_iter().enumerate() {
+            worker.add_cluster(Cluster {
+                cluster_id: host.to_owned(),
+                http2: Some(versions[cluster] == Version::Http2),
+                ..Default::default()
+            });
+            worker.add_frontend(RequestHttpFrontend {
+                cluster_id: Some(host.to_owned()),
+                address,
+                hostname: host.to_owned(),
+                path: PathRule::prefix(String::from("/")),
+                position: RulePosition::Tree.into(),
+                headers: edits.clone().filter(|_| cluster == EDITED).collect(),
+                ..Default::default()
+            });
+            for backend in backends(cluster) {
+                worker.add_backend(host, &backend.to_string(), backend);
+            }
+        }
+        let swarm = match run.swarm {
+            true => SwarmConfig::draw(ctx, seed),
+            false => SwarmConfig::full(),
+        };
+        let world = World {
+            network: network.clone(),
+            random: random.clone(),
+            config,
+            http2,
+            versions,
+            streams,
+            to_clients,
+            largest: (to_backends.min(to_clients).min(received) * 20).max(20_000),
+            slowness: [0.0, 0.0, 0.2, 0.5][random.random_range(0..4)],
+            congested,
+            crowd: pick(&[1, 2, 4, 50]),
+            twists: BTreeSet::new(),
+            exchanges: Vec::new(),
+            clients: Vec::new(),
+            links: BTreeMap::new(),
+            before: Rc::default(),
+            dialing: BTreeMap::new(),
+            refusals: BTreeMap::new(),
+            limits: limits.clone(),
+            down: BTreeSet::new(),
+            lost: BTreeSet::new(),
+            removed: BTreeSet::new(),
+            retired: BTreeMap::new(),
+            stopping: None,
+            swarm,
+            haste: [0.0, 0.0, 0.05, 0.3][random.random_range(0..4)],
+            moves: [&MOVES[..], &MOVES[..1], &MOVES[..2]][random.random_range(0..3)],
+            calm: false,
+            log: Vec::new(),
+            logged,
+            verbose: run.verbose,
+        };
+        let world = Rc::new(RefCell::new(world));
+        let peers = Rc::downgrade(&world);
+        network.meanwhile(move |_| {
+            if let Some(peers) = peers.upgrade() {
+                peers.borrow_mut().interrupt();
+            }
+        });
+        Harness { worker, world }
+    }
+
+    fn step(&mut self, ctx: &SimContext) {
+        let world = self.world.borrow();
+        let mut draws = (0..20).map(|_| world.swarm.pick(ctx));
+        let action = draws.find(|action| world.can(*action));
+        let action = action.unwrap_or(Action::Turn);
+        drop(world);
+        match action {
+            Action::Turn => {
+                self.turn();
+            }
+            Action::Settle => self.settle(),
+            Action::Rush(side) => self.rush(side),
+            Action::Connect => self.connect(ctx),
+            Action::Sleep => {
+                let time = match ctx.random().random_range(0..4) {
+                    0 => Duration::from_millis(ctx.random().random_range(1..500)),
+                    1 => Duration::from_millis(ctx.random().random_range(500..70_000)),
+                    // The next deadline comes, and no other.
+                    _ => {
+                        self.run_dry();
+                        self.worker.event_loop().wait(Duration::from_secs(70))
+                    }
+                };
+                self.sleep(time);
+                if ctx.random().random_bool(0.3) {
+                    self.clients_listen();
+                }
+            }
+            Action::Evict => {
+                let world = self.world.borrow();
+                let served = world.served((0..world.clients.len()).collect());
+                drop(world);
+                self.worker.evict();
+                self.world.borrow_mut().evicts(served);
+            }
+            Action::RemoveBackend | Action::AddBackend => {
+                let mut world = self.world.borrow_mut();
+                let every = (0..CLUSTERS.len()).flat_map(backends);
+                let (there, gone): (Vec<_>, Vec<_>) =
+                    every.partition(|backend| !world.removed.contains(backend));
+                let cluster = |backend| CLUSTERS[cluster_of(backend)].0;
+                if action == Action::RemoveBackend {
+                    if let Some(backend) = world.pick(&there) {
+                        let id = backend.to_string();
+                        self.worker.remove_backend(cluster(backend), &id, backend);
+                        world.remove(backend);
+                    }
+                } else if let Some(backend) = world.pick(&gone) {
+                    let id = backend.to_string();
+                    self.worker.add_backend(cluster(backend), &id, backend);
+                    world.add(backend);
+                }
+            }
+            action => self.world.borrow_mut().act(action),
+        }
+    }
+
+    fn connect(&mut self, ctx: &SimContext) {
+        let world = self.world.borrow();
+        if world.present_clients().len() >= world.crowd {
+            return;
+        }
+        drop(world);
+        let port = 1000 + self.world.borrow().clients.len();
+        let peer = SocketAddr::from((CLIENT, port as u16));
+        let version = match self.world.borrow().http2 && ctx.random().random_bool(0.5) {
+            true => Version::Http2,
+            false => Version::Http1,
+        };
+        if let Some(id) = self.worker.accept(peer) {
+            self.world.borrow_mut().connects(id, version);
+        }
+    }
+
+    /// One turn of the worker. The answer says whether there was more to do than to look
+    /// at the deadlines.
+    fn turn(&mut self) -> bool {
+        let mut world = self.world.borrow_mut();
+        let before = Rc::new(world.network.connections().into_iter().collect());
+        world.before = Rc::clone(&before);
+        let links = world.links.iter();
+        let accepted: Vec<ConnectionId> = links.clone().map(|(id, _)| *id).collect();
+        let written = |world: &World, id: ConnectionId| {
+            world.links[&id].received + world.network.connection(id).unsent
+        };
+        let spent = links
+            .filter(|(_, link)| !link.misled && link.spent.is_some_and(|it| it.known_at.is_none()));
+        let spent: Vec<(ConnectionId, usize)> =
+            spent.map(|(id, _)| (*id, written(&world, *id))).collect();
+        drop(world);
+
+        let was_busy = self.worker.turn();
+        let world = &mut *self.world.borrow_mut();
+        if was_busy {
+            log!(world, "turn");
+        }
+        world.notice_dead_dials();
+        world.notice_failed_dials();
+        for id in accepted {
+            world.link(id).known = true;
+        }
+        let held: usize = world
+            .clients
+            .iter()
+            .map(|client| self.worker.buffers_of(client.id))
+            .sum();
+        assert_eq!(
+            held,
+            self.worker.buffers_in_use(),
+            "the sessions do not hold what they say"
+        );
+        for exchange in &mut world.exchanges {
+            let client = world.clients[exchange.client].id;
+            let known = before.get(&client).map_or(0, |view| view.read);
+            let read = world.network.connection(client).read;
+            if known < exchange.head.end && exchange.head.end <= read {
+                exchange.quiet = Duration::ZERO;
+            }
+        }
+        for client in &world.clients {
+            let known = before.get(&client.id).map_or(0, |view| view.read);
+            let read = world.network.connection(client.id).read;
+            for (stream, id) in &client.streams {
+                let exchange = &mut world.exchanges[*id];
+                let more = client.peer.end_of(*stream).is_none_or(|end| known < end);
+                if more && read > known.max(exchange.head.start) {
+                    exchange.still = Duration::ZERO;
+                }
+            }
+        }
+        for number in 0..world.clients.len() {
+            let (full, frames) = world.obstacles(number);
+            if !full && frames.is_empty() {
+                continue;
+            }
+            let streams = world.clients[number].streams.iter();
+            let waiting = streams.map(|(stream, id)| (*stream, *id));
+            let waiting: Vec<_> = waiting.filter(|(_, id)| world.has_head(*id)).collect();
+            for (stream, id) in waiting {
+                let exchange = &mut world.exchanges[id];
+                exchange.crowded |= full;
+                let others = frames.iter().filter(|frame| **frame != stream);
+                exchange.behind.extend(others);
+            }
+        }
+        for number in 0..world.clients.len() {
+            let id = world.clients[number].id;
+            let after = world.network.connection(id);
+            if let Some(before) = before.get(&id).filter(|it| it.held && !after.held) {
+                log!(
+                    world,
+                    "client {number} is let go: {before:?}, then {after:?}"
+                );
+                let patience = Duration::from_secs(world.config.request_timeout.into());
+                world.clients[number].parting = Parting {
+                    choked: before.waits_for_room || after.waits_for_room,
+                    deaf: world.clients[number].work.age() + TICK >= patience,
+                    stopping: world.stopping.is_some(),
+                };
+            }
+        }
+        let clients = world.clients.iter_mut().map(|it| (it.id, &mut it.work));
+        let links = world.links.iter_mut().map(|(id, it)| (*id, &mut it.work));
+        for (id, work) in clients.chain(links) {
+            work.turn(before.get(&id), &world.network.connection(id));
+        }
+        for (id, before) in spent {
+            let written = written(world, id);
+            let read = world.network.connection(id).read;
+            let link = world.link(id);
+            // It says that it leaves behind an answer that has no room yet.
+            let unread = link.spoiled.is_some_and(|(at, _)| read < at) && !link.mute;
+            if link.version == Version::Http2 && unread {
+                continue;
+            }
+            link.misled = link.spoiled.is_some()
+                && link.version == Version::Http1
+                && (written > before || link.peer.is_inside_a_message());
+            if !link.misled {
+                let spent = link.spent.as_mut().expect("it was there before the turn");
+                spent.known_at = Some(written);
+            }
+            assert_sometimes!(link.misled, "bytes that answer nothing pass for an answer");
+        }
+        was_busy
+    }
+
+    /// The worker runs until it has nothing to do. The answer says whether it had.
+    fn run_dry(&mut self) -> bool {
+        for turn in 0..1000 {
+            if !self.turn() && !self.worker.is_due() {
+                return turn > 0;
+            }
+        }
+        panic!("the worker never rests");
+    }
+
+    fn sleep(&mut self, time: Duration) {
+        log!(self.world.borrow_mut(), "{time:?} pass");
+        self.run_dry();
+        let mut left = time;
+        while !left.is_zero() {
+            let step = self.worker.event_loop().wait(left);
+            self.worker.event_loop().advance(step);
+            self.world.borrow_mut().time_passes(step);
+            left -= step;
+            self.run_dry();
+            self.world.borrow().check_deadlines();
+        }
+    }
+
+    /// The peers of one side go on until nothing moves.
+    fn rush(&mut self, side: Side) {
+        log!(self.world.borrow_mut(), "the {side:?} rush");
+        for round in 0.. {
+            assert!(round < 10_000, "they never settle");
+            let moved = self.world.borrow_mut().rush(side, false);
+            if !self.run_dry() && !moved {
+                return;
+            }
+        }
+    }
+
+    /// Everybody does all they can, until nothing moves. Every request ends.
+    fn settle(&mut self) {
+        let mut world = self.world.borrow_mut();
+        let was_calm = std::mem::replace(&mut world.calm, true);
+        log!(world, "settle");
+        drop(world);
+        self.clients_listen();
+        for round in 0.. {
+            assert!(round < 10_000, "it never settles");
+            let moved = self.world.borrow_mut().cooperate();
+            if self.run_dry() || moved {
+                continue;
+            }
+            if !self.world.borrow().is_jammed() {
+                break;
+            }
+            log!(self.world.borrow_mut(), "jammed");
+            self.sleep(Duration::from_secs(5));
+        }
+        self.check_rest();
+        self.world.borrow_mut().calm = was_calm;
+    }
+
+    /// The clients receive what is on its way to them, and do nothing else.
+    fn clients_listen(&mut self) {
+        for round in 0.. {
+            assert!(round < 10_000, "it never settles");
+            let mut world = self.world.borrow_mut();
+            let mut moved = false;
+            for client in 0..world.clients.len() {
+                moved |= match world.clients[client].left {
+                    true => world.nobody_receives(client),
+                    false => world.client_receives(client, usize::MAX),
+                };
+            }
+            drop(world);
+            if !self.run_dry() && !moved {
+                break;
+            }
+        }
+        self.world.borrow().check_ends();
+    }
+
+    /// What must be true once everybody did all they could, and nothing moves.
+    fn check_rest(&self) {
+        let world = self.world.borrow();
+        let connection = |id| world.network.connection(id);
+        for (number, client) in world.clients.iter().enumerate() {
+            if let Some(oldest) = client.streams.values().next() {
+                panic!(
+                    "client {number} waits for ever for the answer to {oldest}: {:?}",
+                    world.exchanges[*oldest]
+                );
+            }
+            assert!(
+                !client.left || !connection(client.id).held,
+                "client {number} went away, and its session stays"
+            );
+            if client.left || client.ended {
+                continue;
+            }
+            assert!(
+                client.peer.is_acknowledged(),
+                "client {number} waits for ever for an acknowledgement"
+            );
+            assert!(!client.mute, "client {number} waits for ever for the end");
+
+            // A client that has its answer may never end its request.
+            let mut overtaken = client.overtaken.keys();
+            if overtaken.any(|stream| client.peer.end_of(*stream).is_none()) {
+                continue;
+            }
+            let links = world.links.iter().filter(|(id, link)| {
+                let its = link.client.is_none_or(|client| client == number);
+                its && link.version == Version::Http2 && connection(**id).held
+            });
+            let room = match client.version {
+                Version::Http1 => 2,
+                Version::Http2 => 2 * SPARE_STREAMS + 1,
+            };
+            let held = self.worker.buffers_of(client.id);
+            assert!(
+                held <= room + links.count(),
+                "client {number} asks for nothing, and holds {held} buffers"
+            );
+        }
+        for (id, retired) in &world.retired {
+            let Some(link) = world.links.get(id).filter(|it| it.streams.is_empty()) else {
+                continue;
+            };
+            // Its session learns of the removal when it runs next.
+            let client = link.client;
+            let ran = client.is_some_and(|it| world.exchanged(it) > retired.exchanged);
+            assert!(
+                !ran || !connection(*id).held,
+                "{id:?} is kept, and its backend is removed"
+            );
+        }
+    }
+
+    /// Clients ask for large answers, which fill the worker, and take them as it works.
+    fn downloads_begin(&mut self, ctx: &SimContext) {
+        log!(self.world.borrow_mut(), "downloads begin");
+        self.connect(ctx);
+        let mut world = self.world.borrow_mut();
+        world.twists = BTreeSet::from([Twist::Large]);
+        for client in world.present_clients() {
+            world.act(Action::Ask);
+            world.client_sends(client, usize::MAX);
+        }
+        (world.haste, world.moves) = (0.3, &MOVES[..1]);
+        drop(world);
+        self.rush(Side::Backends);
+    }
+
+    /// The seed ends in one of several ways, and nothing is left after any.
+    fn end(&mut self, ctx: &SimContext) {
+        let finales = [Finale::Leave, Finale::Stop, Finale::Stop, Finale::Silence];
+        let mut world = self.world.borrow_mut();
+        let finale = world.pick(&finales).expect("one of them");
+        log!(world, "the end: {finale:?}");
+        drop(world);
+        match finale {
+            Finale::Leave => {
+                self.settle();
+                self.world.borrow_mut().everybody_leaves();
+                self.settle();
+                assert_eq!(self.worker.sessions(), (0, 0), "sessions are left");
+            }
+            Finale::Stop => {
+                if ctx.random().random_bool(0.5) {
+                    self.downloads_begin(ctx);
+                }
+                self.world.borrow_mut().stops();
+                self.worker.stop();
+                for _ in 0..ctx.random().random_range(0..50) {
+                    self.step(ctx);
+                }
+                if ctx.random().random_bool(0.5) {
+                    self.sleep(GRACE + TICK * 3);
+                }
+                self.world.borrow_mut().calm = true;
+                // It looks at its sessions again once in a while.
+                for _ in 0..3 {
+                    self.settle();
+                    self.sleep(TICK * 2);
+                }
+                assert_eq!(self.worker.sessions(), (0, 0), "the worker never stops");
+            }
+            Finale::Silence => {}
+        }
+        self.world.borrow_mut().calm = true;
+        // Longer than all that a session waits for, one thing after the other: a connection
+        // to a backend fails after a minute at most, and a request may dial five times.
+        self.sleep(Duration::from_secs(600));
+        self.check_nothing_left();
+    }
+
+    fn check_nothing_left(&self) {
+        let mut connections = self.world.borrow().network.connections();
+        connections.retain(|(_, connection)| connection.held);
+        let left = self.worker.sessions();
+        assert_eq!(left, (0, 0), "sessions are left: {connections:?}");
+        assert_eq!(self.worker.buffers_in_use(), 0, "buffers are left");
+        self.worker.event_loop().check_timers();
+        assert_eq!(self.worker.count("http.infinite_loop.error"), 0);
+        for backends in self.worker.backends().borrow().backends.values() {
+            for backend in backends.backends() {
+                let backend = backend.borrow();
+                assert_eq!(backend.active_connections, 0, "{backend:?}");
+                assert_eq!(backend.active_requests, 0, "{backend:?}");
+            }
+        }
+        for (cluster, _) in CLUSTERS {
+            let counts = self.worker.counts(CLIENT, cluster);
+            assert!(!counts, "a client still counts for {cluster}");
+        }
+        let gauges = self.worker.gauges();
+        assert!(gauges.is_empty(), "gauges are not back at 0: {gauges:?}");
+        self.check_logs();
+    }
+
+    /// Each request is logged once, with the answer that its client had, and for the
+    /// cluster that gave that answer. A cluster gives a 503 or not, so that one is left out.
+    fn check_logs(&self) {
+        const STATUSES: [u16; 6] = [200, 201, 204, 304, 404, 500];
+        let logged = self.worker.logged(&STATUSES);
+        let mut begun = BTreeMap::new();
+        let mut received = BTreeMap::new();
+        for exchange in &self.world.borrow().exchanges {
+            // What its cluster answers, how many times, and what the client sees then.
+            let (answer, answers, head) = match exchange.cluster {
+                Some(cluster) => {
+                    let begins = |attempt: &&Attempt| !attempt.heads.is_empty();
+                    let answers = exchange.attempts.iter().filter(begins).count();
+                    let answer = (CLUSTERS[cluster].0, exchange.answer.status);
+                    (answer, answers, 0)
+                }
+                None => (("", 404), 1, 404),
+            };
+            *begun.entry(answer).or_default() += answers;
+            let got = &exchange.got;
+            let babble = exchange.excuses.contains(&Excuse::Babble);
+            if got.whole && got.head == Some(head) && !babble {
+                *received.entry(answer).or_default() += 1;
+            }
+        }
+        for cluster in CLUSTERS.map(|(cluster, _)| cluster).into_iter().chain([""]) {
+            for status in STATUSES {
+                let count = |counts: &BTreeMap<_, usize>| {
+                    counts.get(&(cluster, status)).copied().unwrap_or(0) as i64
+                };
+                let logs = logged.get(&(cluster.to_owned(), status)).copied();
+                let logs = logs.unwrap_or(0);
+                assert!(
+                    (count(&received)..=count(&begun)).contains(&logs),
+                    "{logs} requests are logged with {status} for {cluster:?}: it gave {} such \
+                     answers, and clients had {}",
+                    count(&begun),
+                    count(&received)
+                );
+            }
+        }
+    }
+}
+
+struct HttpSessions {
+    run: Run,
+    /// What each seed did.
+    logs: Option<Arc<Mutex<Vec<Vec<String>>>>>,
+}
+
+#[async_trait]
+impl Workload for HttpSessions {
+    fn name(&self) -> &'static str {
+        "http_session_sim"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        if self.run.verbose {
+            // RUST_LOG says how much of what Sōzu logs comes with it.
+            let _ = setup_default_logging(false, "off", "sozu");
+        }
+        let mut log = Vec::new();
+        let mut left = self.run.steps;
+        // One worker after the other. Most of what goes wrong when one ends does not need
+        // that it lived long.
+        while left > 0 {
+            let longest = [30, 100, 400][ctx.random().random_range(0..3)];
+            let steps = ctx.random().random_range(1..longest).min(left);
+            left -= steps;
+            let mut harness = Harness::new(ctx, self.run, self.logs.is_some());
+            if self.run.verbose {
+                let swarm = harness.world.borrow().swarm;
+                let line = swarm.log_line(current_sim_seed(), self.run.swarm);
+                eprintln!("{line}");
+            }
+            for _ in 0..steps {
+                harness.step(ctx);
+            }
+            harness.end(ctx);
+            let world = &mut *harness.world.borrow_mut();
+            assert_sometimes!(
+                world.exchanges.iter().any(|exchange| exchange.got.whole),
+                "a client receives a whole response"
+            );
+            log.append(&mut world.log);
+        }
+        if let Some(logs) = &self.logs {
+            let mut logs = logs.lock().expect("no run panics with the lock");
+            logs.push(log);
+        }
+        Ok(())
+    }
+}
+
+fn budget(_steps: usize) -> Duration {
+    Duration::from_secs(1)
+}
+
+#[test]
+fn http_session_seed_sweep() {
+    CAMPAIGN.sweep(budget, |run| HttpSessions { run, logs: None });
+}
+
+#[test]
+fn a_seed_always_does_the_same() {
+    let run = Run {
+        steps: 400,
+        verbose: false,
+        swarm: true,
+        counted: false,
+    };
+    let logs = Arc::default();
+    for _ in 0..2 {
+        let logs = Some(Arc::clone(&logs));
+        run_seeds((0..8).collect(), budget(0), HttpSessions { run, logs });
+    }
+    let logs = logs.lock().expect("no run panics with the lock");
+    let (first, second) = logs.split_at(8);
+    assert_eq!(first, second);
+}
