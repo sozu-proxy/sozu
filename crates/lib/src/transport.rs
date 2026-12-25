@@ -474,6 +474,8 @@ pub(crate) struct MemoryTransport {
     /// Whether the peer reset the connection: once a call was told the error, a
     /// write finds a broken pipe.
     pub(crate) reset: bool,
+    /// Whether that reset came behind the last write: a shutdown finds nobody.
+    pub(crate) left: bool,
     pub(crate) peer: Option<SocketAddr>,
     pub(crate) local: Option<SocketAddr>,
 }
@@ -587,7 +589,10 @@ impl Transport for MemoryTransport {
     }
 
     fn shutdown(&self, _how: Shutdown) -> io::Result<()> {
-        Ok(())
+        match self.left {
+            true => Err(ErrorKind::NotConnected.into()),
+            false => Ok(()),
+        }
     }
 
     fn connect_outcome(&self) -> io::Result<bool> {

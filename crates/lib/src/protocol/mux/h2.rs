@@ -10131,6 +10131,10 @@ impl<Front: transport::Transport> H2Shell<Front> {
                 log_context!(self.core),
                 e
             );
+            // The client reset the connection since the last write (`ENOTCONN`), and only
+            // its next event would say so. `Mux::delay_close_for_frontend_flush` would wait
+            // until then for what a stream still holds, which nobody reads any more.
+            self.core.readiness.event.insert(Ready::ERROR);
             return MuxResult::CloseSession;
         }
         debug!(

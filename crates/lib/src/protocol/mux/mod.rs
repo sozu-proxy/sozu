@@ -10883,6 +10883,44 @@ mod tests {
         assert!(matches!(result, MuxResult::CloseSession), "{result:?}");
     }
 
+    /// The reset of a client can come between the last write to it and the shutdown that
+    /// begins a linger, which then fails. The session closes at once. What a stream still
+    /// held behind the window of that client kept the close waiting: the pass ran to
+    /// `MAX_LOOP_ITERATIONS`, and wrote nothing.
+    ///
+    /// TO SEE THIS RED: remove the `Ready::ERROR` that `H2Shell::linger_instead_of_closing`
+    /// (`crates/lib/src/protocol/mux/h2.rs`) raises.
+    #[test]
+    fn a_client_that_resets_behind_the_last_goaway_is_not_waited_for() {
+        const BODY: usize = 100_000;
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, slot) = memory_exchange(&pool, true, false);
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {BODY}\r\n\r\n");
+        let backend = memory_backend(&mut mux).socket_handler_mut();
+        backend.arrived = [head.into_bytes(), vec![b'x'; BODY]].concat();
+        memory_pass(&mut mux, usize::MAX);
+        let held = &mux.context.streams[slot].back;
+        assert!(!held.blocks.is_empty(), "premise: the window is full");
+
+        // DATA belongs to a stream (RFC 9113, section 6.1): the connection ends.
+        let client = mux.frontend.socket_handler_mut();
+        client.arrived = vec![0; 9];
+        client.left = true;
+        mux.update_readiness(Token(0), Ready::READABLE | Ready::WRITABLE);
+        LOOP_LIMIT_HITS.with(|hits| hits.set(0));
+        let result = mux.ready(
+            Rc::new(RefCell::new(NoDialSession)),
+            Rc::new(RefCell::new(RemoveOnlyProxy)),
+            &mut SessionMetrics::new(None),
+        );
+        assert_eq!(LOOP_LIMIT_HITS.with(|hits| hits.get()), 0);
+        assert_eq!(result, SessionResult::Close);
+        let sent = &mux.frontend.socket_handler_mut().sent;
+        let goaway = [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1];
+        assert!(sent.ends_with(&goaway), "the client is told first");
+    }
+
     /// `request_timeout` of the frontends of the next three tests.
     const STAGED_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 

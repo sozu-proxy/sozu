@@ -2315,7 +2315,12 @@ session drops, at the latest at the short deadline. With that, lingering after
 an error costs a session slot, two stream buffers per recycled slot and a
 socket for at most 1 s and 256 KiB of reads. The write side is shut by then, so
 what a recycled slot still holds does not delay the close that the client's EOF
-decides (`Mux::delay_close_for_frontend_flush`). Pinned by
+decides (`Mux::delay_close_for_frontend_flush`). A client can reset its
+connection between the last write and `shutdown_write`, which then fails:
+nothing lingers, and `H2Shell::linger_instead_of_closing` raises the `ERROR`
+that the next event would bring, so the session closes at once, whatever its
+streams hold. Pinned by
+`a_client_that_resets_behind_the_last_goaway_is_not_waited_for`,
 `a_lingering_session_closes_at_the_clients_eof_whatever_its_streams_hold`,
 `an_error_goaway_lingers_under_the_short_budget_and_a_graceful_one_keeps_its_own`,
 `an_error_goaway_linger_releases_its_streams_and_backends_when_it_starts`

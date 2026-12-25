@@ -248,6 +248,12 @@
 
 - The requests of an HTTP/2 client that is slow to read are served while it still has a response to take. Sōzu could stop reading this client after a single `PING`, or a few, when the client had taken only the first bytes of the frame under way: its next requests then waited until it read again.
 
+<!-- changelog-slot:reset-behind-the-last-goaway -->
+
+### Fixed
+
+- An HTTP/2 client that resets its connection at the very moment when Sōzu closes it no longer makes the worker turn 10,000 times for nothing. It took a response still waiting for the window of that client, and a reset between the last write and the shutdown of the socket. Each time counted one `http.infinite_loop.error`, and logged a warning.
+
 <!-- changelog-slot:broken-tls-connection -->
 
 ### Fixed
