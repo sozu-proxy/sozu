@@ -7,6 +7,7 @@
 ### Security
 
 - A name in an order can no longer add a column to its line of the audit trail. The lines of the log and of `audit_logs_target` separate their columns with `, `, and `target` and `reason` hold names that the client of the command socket chose: adding a cluster named `x, result=err, actor_uid=1234` wrote a second `result` and a second `actor_uid`, the false `result` before the real one. In these two columns, the `=` behind the name of a column is now replaced with `?`. The records of `audit_logs_json_target` were not affected, and keep the name as the client sent it.
+- The audit trail names every field that an order changes on an HTTP or HTTPS listener. It left out `answers`, `elide_x_real_ip`, `send_x_real_ip` and `hsts`: an order that changed nothing else was written `(no-op)`, though every worker applied it. A client of the command socket could replace the error pages of a listener, or stop its HSTS policy, and the trail said that nothing had changed.
 
 <!-- changelog-slot:packages-without-test-hooks -->
 

@@ -837,7 +837,9 @@ surfaces:
    - `target` — free-form verb-specific descriptor (e.g.
      `cluster:my-cluster`, `file:/var/lib/sozu/state.bin`, `stop:hard`,
      `listener:http:127.0.0.1:8080`). For `UpdateHttp/Https/TcpListener`,
-     each patched field is rendered as `field=old→new`. For
+     each patched field is rendered as `field=old→new`. `answers` names the
+     statuses whose template changes (`answers=<patched:404,503>`), and `hsts`
+     the header, without its spaces (`hsts=<none>→max-age=300;preload`). For
      `ReplaceCertificate`, both old and new cert fingerprints are included
      (`certificate:<addr>:old=<fp>:new=<fp>`). Sanitized.
    - `result` — `ok` or `err`.
