@@ -167,17 +167,17 @@ tests = [
 [[behaviour]]
 name = "A request target that is not a path, an absolute URL, * or the authority of a CONNECT is refused"
 tests = []
-gap = "The parser tests cover only valid targets; no test sends one that ends in the parser's 'Invalid URI' error."
+gap = "No test of the initial state. `edge_cases::a_request_target_in_no_form_is_refused` proves it since."
 
 [[behaviour]]
 name = "A request line with an HTTP version other than 1.0 or 1.1, such as HTTP/1.2, is refused"
 tests = []
-gap = "Only the HTTP/2 preface sent to a cleartext listener is tested; no test sends a request with another version number."
+gap = "No test of the initial state. `edge_cases::a_version_other_than_1_0_and_1_1_is_refused` proves it since."
 
 [[behaviour]]
 name = "An HTTP/0.9 request line is answered with an error status and never forwarded"
 tests = []
-gap = "The only test (test_h1_http09_request_rejection) accepts any answer and only checks that the worker still serves."
+gap = "No test of the initial state. `mux::tests::a_request_that_does_not_parse_is_answered_400_and_calls_no_backend` proves it since."
 
 [[behaviour]]
 name = "A request head larger than the buffer is never forwarded, and is answered 413 as soon as the buffer is full; a response head larger than the buffer is replaced with a 507"

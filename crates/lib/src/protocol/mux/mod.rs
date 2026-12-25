@@ -15003,6 +15003,73 @@ mod tests {
         }
     }
 
+    /// A request that is not HTTP/1.0 or HTTP/1.1, whose target has no form of RFC
+    /// 9112 §3.2, or whose length has two values (§6.3) is answered 400, and no
+    /// backend is called for it.
+    ///
+    /// TO SEE THIS RED: in `process_headers`
+    /// (`crates/kawa/src/protocol/h1/parser/mod.rs`), keep the first of two
+    /// lengths that disagree, or take a target without a form for a path; or in
+    /// `crates/kawa/src/protocol/h1/parser/primitives.rs`, take a `2` for a minor
+    /// version (`http_version`), or a request line without a version for one of
+    /// HTTP/1.0 (`parse_request_line`).
+    #[test]
+    fn a_request_that_does_not_parse_is_answered_400_and_calls_no_backend() {
+        let lengths = |second: &str| {
+            format!(
+                "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nContent-Length: {second}\r\n\r\nabcd"
+            )
+        };
+        let session = || {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(2, 4, 16384)));
+            h1_mux_with_idle_stream(&pool, STAGED_FRONT_TIMEOUT)
+        };
+        for request in [
+            // The whole request of an HTTP/0.9 client.
+            "GET /\r\n",
+            "GET /\n",
+            "GET /index.html\r\n\r\n",
+            "GET / HTTP/0.9\r\nHost: a\r\n\r\n",
+            "GET / HTTP/1.2\r\nHost: a\r\n\r\n",
+            "GET / HTTP/2.0\r\nHost: a\r\n\r\n",
+            "GET index.html HTTP/1.1\r\nHost: a\r\n\r\n",
+            "GET * HTTP/1.1\r\nHost: a\r\n\r\n",
+            &lengths("4"),
+            &lengths("03, 4"),
+        ] {
+            let (mut mux, mut client) = session();
+            deliver(&mut mux, Token(0), &mut client, request.as_bytes());
+            let mut received = Vec::new();
+            for _ in 0..200 {
+                let result = mux.ready(
+                    Rc::new(RefCell::new(NoDialSession)),
+                    Rc::new(RefCell::new(RemoveOnlyProxy)),
+                    &mut SessionMetrics::new(None),
+                );
+                drain_into(&mut client, &mut received);
+                if result != SessionResult::Continue || !received.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let answer = String::from_utf8_lossy(&received);
+            assert!(
+                answer.starts_with("HTTP/1.1 400 "),
+                "{request:?}: {answer:?}"
+            );
+            assert_ne!(mux.context.streams[0].state, StreamState::Link);
+            assert!(
+                mux.context.pending_links.is_empty() && mux.router.backends.is_empty(),
+                "{request:?}: the request went no further"
+            );
+        }
+        // Without its fault, such a request waits for a backend.
+        for request in ["GET / HTTP/1.1\r\nHost: a\r\n\r\n", &lengths("3")] {
+            let (mut mux, mut client) = session();
+            read_h2_requests(&mut mux, &mut client, request.as_bytes(), 1);
+        }
+    }
+
     /// A response whose head does not fit in the buffer ends its request as
     /// soon as the buffer is full, with a 507, which follows the interim
     /// response that the client may have. The connection of the backend, which

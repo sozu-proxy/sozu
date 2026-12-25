@@ -537,9 +537,9 @@ The request line, the headers and what the parser refuses, before any routing.
 | An HTTP request behind a PROXY protocol v2 header is served<br><sub>`sozu_e2e::tests::mux_tests::test_proxy_protocol_mixed_traffic`</sub><br><sub>`sozu_e2e::tests::mux_tests::test_proxy_protocol_request`</sub><br><sub>`sozu_e2e::tests::mux_tests::test_rapid_proxy_protocol_healthchecks`</sub> |  | 3 |  |  |
 | A typical request head, short or long, is parsed whole when it arrives at once, ten million times in a row<br><sub>`bench::bench_long`</sub><br><sub>`bench::bench_short`</sub> | 2 |  |  |  |
 | A typical request head, short or long, is parsed whole when it arrives one byte at a time<br><sub>`streaming::bench_long`</sub><br><sub>`streaming::bench_short`</sub> | 2 |  |  |  |
-| A request target that is not a path, an absolute URL, * or the authority of a CONNECT is refused<br><sub>**Gap:** The parser tests cover only valid targets; no test sends one that ends in the parser's 'Invalid URI' error.</sub> |  |  |  |  |
-| A request line with an HTTP version other than 1.0 or 1.1, such as HTTP/1.2, is refused<br><sub>**Gap:** Only the HTTP/2 preface sent to a cleartext listener is tested; no test sends a request with another version number.</sub> |  |  |  |  |
-| An HTTP/0.9 request line is answered with an error status and never forwarded<br><sub>**Gap:** The only test (test_h1_http09_request_rejection) accepts any answer and only checks that the worker still serves.</sub> |  |  |  |  |
+| A request target that is not a path, an absolute URL, * or the authority of a CONNECT is refused<br><sub>**Gap:** No test of the initial state. `edge_cases::a_request_target_in_no_form_is_refused` proves it since.</sub> |  |  |  |  |
+| A request line with an HTTP version other than 1.0 or 1.1, such as HTTP/1.2, is refused<br><sub>**Gap:** No test of the initial state. `edge_cases::a_version_other_than_1_0_and_1_1_is_refused` proves it since.</sub> |  |  |  |  |
+| An HTTP/0.9 request line is answered with an error status and never forwarded<br><sub>**Gap:** No test of the initial state. `mux::tests::a_request_that_does_not_parse_is_answered_400_and_calls_no_backend` proves it since.</sub> |  |  |  |  |
 | A request head larger than the buffer is never forwarded, and is answered 413 as soon as the buffer is full; a response head larger than the buffer is replaced with a 507<br><sub>**Gap:** In the initial state the one waited for the request timeout and a 408, the other for the backend timeout and a 504, and the only test (test_h1_oversized_headers) accepts any answer. `test_a_request_head_over_the_buffer_is_answered_413` and `test_a_response_head_over_the_buffer_is_answered_507` came with the change.</sub> |  |  |  |  |
 | A request head that arrives in many pieces, cut inside its lines, is forwarded once it is complete, and the request is answered<br><sub>`sozu_e2e::tests::tests::test_status_header_split`</sub> |  | 1 |  |  |
 
@@ -595,9 +595,9 @@ Where a message ends. A disagreement here is a request smuggling flaw.
 | A worker keeps serving after a request that carries both Transfer-Encoding and Content-Length<br><sub>`sozu_e2e::tests::h1_security_tests::test_h1_smuggling_te_cl`</sub><br><sub>`sozu_e2e::tests::mux_tests::test_h1_rejects_ambiguous_cl_te`</sub> |  | 2 |  |  |
 | A worker keeps serving after a request with a repeated or whitespace-padded Transfer-Encoding<br><sub>`sozu_e2e::tests::h1_security_tests::test_h1_smuggling_te_te_obfuscated`</sub> |  | 1 |  |  |
 | A worker keeps serving after a chunked request with a chunk extension or an early zero-length chunk<br><sub>`sozu_e2e::tests::h1_security_tests::test_h1_chunked_encoding_edge_cases`</sub> |  | 1 |  |  |
-| A request whose Content-Length lines disagree is answered 400 and never reaches the backend<br><sub>**Gap:** The parser test proves only the refusal, and the e2e test (test_h1_smuggling_double_content_length) accepts any answer.</sub> |  |  |  |  |
-| A chunk size followed by a chunk extension is refused<br><sub>**Gap:** No parser test uses an extension, and the only e2e test (test_h1_chunked_encoding_edge_cases) accepts any answer.</sub> |  |  |  |  |
-| A chunk size too large for an integer is refused<br><sub>**Gap:** No test sends a chunk size that overflows.</sub> |  |  |  |  |
+| A request whose Content-Length lines disagree is answered 400 and never reaches the backend<br><sub>**Gap:** No test of the initial state. `mux::tests::a_request_that_does_not_parse_is_answered_400_and_calls_no_backend` proves it since.</sub> |  |  |  |  |
+| A chunk size followed by a chunk extension is refused<br><sub>**Gap:** No test of the initial state. `edge_cases::a_chunk_size_is_a_number_and_nothing_else` proves it since.</sub> |  |  |  |  |
+| A chunk size too large for an integer is refused<br><sub>**Gap:** No test of the initial state. `edge_cases::a_chunk_size_is_a_number_and_nothing_else` proves it since.</sub> |  |  |  |  |
 | A body the client sends after a 100 Continue reaches the backend without the bytes past its Content-Length<br><sub>`sozu_e2e::tests::tests::test_http_behaviors`</sub> |  | 1 |  |  |
 
 ## HTTP/1, trailers

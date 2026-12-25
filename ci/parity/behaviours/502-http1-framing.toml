@@ -155,17 +155,17 @@ tests = ["sozu_e2e::tests::h1_security_tests::test_h1_chunked_encoding_edge_case
 [[behaviour]]
 name = "A request whose Content-Length lines disagree is answered 400 and never reaches the backend"
 tests = []
-gap = "The parser test proves only the refusal, and the e2e test (test_h1_smuggling_double_content_length) accepts any answer."
+gap = "No test of the initial state. `mux::tests::a_request_that_does_not_parse_is_answered_400_and_calls_no_backend` proves it since."
 
 [[behaviour]]
 name = "A chunk size followed by a chunk extension is refused"
 tests = []
-gap = "No parser test uses an extension, and the only e2e test (test_h1_chunked_encoding_edge_cases) accepts any answer."
+gap = "No test of the initial state. `edge_cases::a_chunk_size_is_a_number_and_nothing_else` proves it since."
 
 [[behaviour]]
 name = "A chunk size too large for an integer is refused"
 tests = []
-gap = "No test sends a chunk size that overflows."
+gap = "No test of the initial state. `edge_cases::a_chunk_size_is_a_number_and_nothing_else` proves it since."
 
 [[behaviour]]
 name = "A body the client sends after a 100 Continue reaches the backend without the bytes past its Content-Length"
