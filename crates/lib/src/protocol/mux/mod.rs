@@ -10714,6 +10714,53 @@ mod tests {
         }
     }
 
+    /// A response that its backend cuts ends the connection of an HTTP/1.1
+    /// client, which may have sent its next request, and may have yet to receive
+    /// the end of the whole response before this one. Sōzu reads what the client
+    /// sent before it closes, as it does behind a whole response. It does not
+    /// wait for that to log the request.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::handle_write`
+    /// (`crates/lib/src/protocol/mux/h1.rs`), take out one of the two calls of
+    /// `linger_behind` that come before `H1::Complete`: the session closes. Leave
+    /// the log of the first one to `Mux::close`: it comes with the linger.
+    #[test]
+    fn a_close_lingers_when_another_request_waits_behind_a_cut_response() {
+        // The interim head is still queued when its backend leaves.
+        for (response, first_room, message) in [
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\ncut",
+                usize::MAX,
+                "session close",
+            ),
+            ("HTTP/1.1 103 Early Hints\r\n\r\n", 0, "H1::Interim"),
+        ] {
+            let output = crate::capture_test_logs(move || {
+                let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+                let (mut mux, _) = memory_exchange(&pool, false, false);
+                mux.frontend.socket_handler_mut().arrived = b"GET /next HTTP/1.1\r\n".to_vec();
+                let backend = memory_backend(&mut mux).socket_handler_mut();
+                backend.arrived = response.into();
+                backend.ended = true;
+                mux.update_readiness(MEMORY_BACKEND, Ready::HUP);
+                memory_pass(&mut mux, first_room);
+                memory_pass(&mut mux, usize::MAX);
+
+                let client = mux.frontend.socket_handler_mut();
+                assert!(client.sent.starts_with(b"HTTP/1.1"), "premise: it began");
+                assert!(client.arrived.is_empty(), "what the client sent is read");
+                assert!(mux.frontend.is_lingering(), "{:?}", mux.frontend);
+                assert!(
+                    mux.context.streams[0].metrics.start.is_none(),
+                    "the request is logged when its exchange ends"
+                );
+                let proxy = Rc::new(RefCell::new(RemoveOnlyProxy));
+                mux.close(proxy, &mut SessionMetrics::new(None));
+            });
+            assert_eq!(output.matches(message).count(), 1, "one log: {output}");
+        }
+    }
+
     /// A session that lingers behind a response has logged its request. What the
     /// client sends meanwhile is dropped, and is no request to log.
     ///
@@ -10741,6 +10788,26 @@ mod tests {
         });
         assert_eq!(output.matches("H1::Complete").count(), 1, "{output}");
         assert!(!output.contains("session close"), "{output}");
+    }
+
+    /// The first request of a connection may be refused without an answer. The
+    /// client has nothing to receive then, whatever it sent behind that request,
+    /// and Sōzu keeps nothing for it.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::linger_behind`
+    /// (`crates/lib/src/protocol/mux/h1.rs`), let `answered` be `true`.
+    #[test]
+    fn a_refusal_without_an_answer_closes_at_once() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, slot) = memory_exchange(&pool, false, false);
+        let stream = &mut mux.context.streams[slot];
+        let readiness = mux.frontend.readiness_mut();
+        readiness.event.insert(Ready::READABLE);
+        let listener = mux.context.listener.clone();
+        let _ = answers::silent_close_answer(stream, readiness, listener, None);
+        let endpoint = EndpointClient(&mut mux.router);
+        let result = mux.frontend.writable(&mut mux.context, endpoint);
+        assert!(matches!(result, MuxResult::CloseSession), "{result:?}");
     }
 
     /// `request_timeout` of the frontends of the next three tests.

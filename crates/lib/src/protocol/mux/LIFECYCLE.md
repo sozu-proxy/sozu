@@ -2953,10 +2953,16 @@ next one are read already or wait in the socket: a client is not read while its
 request is in flight, but the READABLE event stays. Closed on those bytes, a
 client that pipelined behind a `Connection: close` lost the end of a large
 response. The next request may also come after the close, and then the reset
-still cuts what the client has not read. A
+still cuts what the client has not read. The two closes behind a response that
+its backend did not end, `incomplete-response` and `interim`, linger on the same
+terms (`ConnectionH1::linger_behind`): the client may have yet to receive the
+end of the response before that one. The request of a cut response is then
+logged at once, since the time of a linger is not its own. A
 request of which no byte arrived (the 408 `client_timeout` to a silent client,
 whose `stream.front` is still at `StatusLine` with empty storage) has nothing
-in flight to drain and closes at once, as before. The branch ends the linked
+in flight to drain and closes at once, as before. So does the first request of a
+connection when it is refused without a byte (`RedirectPolicy::SilentClose`,
+§7.1): its client has nothing to receive. The branch ends the linked
 backend stream through `endpoint.end_stream` whether it lingers or not — the
 backend is done with the stream either way, and the call is what records the
 stream's `StreamsEnded` (invariant 14). `ConnectionH1::end_stream` then
@@ -3012,7 +3018,9 @@ e2e `test_h1_early_response_mid_content_length_upload`,
 `test_h1_early_response_survives_the_rest_of_the_upload`,
 `test_h1_early_response_survives_the_rest_of_the_upload_during_a_soft_stop` and
 `test_a_request_behind_the_last_one_does_not_cut_its_response`, and the units
-`a_close_lingers_when_another_request_waits_behind_the_answered_one` (`mod.rs`),
+`a_close_lingers_when_another_request_waits_behind_the_answered_one`,
+`a_close_lingers_when_another_request_waits_behind_a_cut_response` and
+`a_refusal_without_an_answer_closes_at_once` (`mod.rs`),
 `a_backend_that_answered_before_the_whole_request_is_not_pooled`,
 `a_deferred_tls_close_completes_the_response_once`,
 `a_drained_response_is_completed_once`,

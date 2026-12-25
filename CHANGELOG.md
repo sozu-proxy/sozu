@@ -644,6 +644,12 @@
 
 - An HTTP/2 client keeps its connection when it is still sending a request `back_timeout` (30 seconds by default) after it got the whole response, such as an upload that its backend refused. Sōzu closed the connection then, with the other requests on it.
 
+<!-- changelog-slot:next-request-behind-a-cut-response -->
+
+### Fixed
+
+- An HTTP/1.1 client that sends its requests one behind the other gets everything that Sōzu has for it when a backend cuts one of the responses. With another request waiting behind that one, the end of the connection was a reset, and the client could lose the end of the responses that it had yet to read.
+
 <!-- changelog-slot:request-logged-twice -->
 
 ### Fixed

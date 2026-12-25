@@ -82,6 +82,11 @@ name = "A response the backend follows with an immediate close is flushed whole 
 tests = ["sozu_e2e::tests::mux_tests::test_h1_close_delimited_response_fully_delivered"]
 
 [[behaviour]]
+name = "A client that has sent its next request already gets the end of the responses before it when a backend cuts one"
+tests = []
+gap = "The initial state closed on that request, and the reset could destroy what the client had yet to read. `a_close_lingers_when_another_request_waits_behind_a_cut_response` came with the fix."
+
+[[behaviour]]
 name = "An HTTP/1.1 client over TLS that stops reading a large response does not make the event loop spin, and gets the whole body once it reads again"
 tests = ["sozu_e2e::tests::h2_tests::test_tls_h1_stalled_reader_does_not_exhaust_loop_budget"]
 

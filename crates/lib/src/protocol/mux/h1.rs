@@ -8,8 +8,9 @@
 //! `crates/lib/src/protocol/mux/LIFECYCLE.md`.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     io::{ErrorKind, IoSlice},
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -1494,7 +1495,7 @@ impl ConnectionH1 {
             // response may follow those bytes on this connection, so close
             // it: the client sees a close before the end of the message, which
             // RFC 9112 §6.3 rule 5 makes the incomplete-message signal. Never
-            // kept alive; `Mux::close` logs the stream as an error.
+            // kept alive; the stream is logged as an error.
             debug_assert!(
                 !kawa.is_terminated(),
                 "an errored response must not also be terminated"
@@ -1504,6 +1505,18 @@ impl ConnectionH1 {
                 log_context!(self),
                 stream_id
             );
+            // Over TLS this pass runs again once `close_notify` is flushed, and
+            // then it only closes.
+            let closing = std::mem::replace(&mut stream.context.closing, true);
+            if !(closing && self.close_notify_sent) {
+                self.linger_behind(stream, now);
+                // `Mux::close` logs the request, unless it comes behind a
+                // linger, whose time is not that of the request.
+                if self.linger != Linger::Off && stream.metrics.start.is_some() {
+                    Self::log_request(stream, &endpoint, &context.listener, true, "session close");
+                    stream.metrics.reset();
+                }
+            }
             return H1StepTarget::Close("incomplete-response");
         }
         if kawa.is_terminated() && kawa.is_completed() {
@@ -1557,23 +1570,13 @@ impl ConnectionH1 {
                                 return H1StepTarget::Close("unsolicited-upgrade");
                             }
                             debug!("{} ============== HANDLE UPGRADE!", log_context!(self));
-                            stream.metrics.backend_stop();
-                            let client_rtt = endpoint.local_rtt();
-                            let server_rtt =
-                                stream.linked_token().and_then(|t| endpoint.peer_rtt(t));
-                            for event in stream
-                                .generate_access_log(
-                                    false,
-                                    Some("H1::Upgrade"),
-                                    context.listener.clone(),
-                                    client_rtt,
-                                    server_rtt,
-                                )
-                                .into_iter()
-                                .flatten()
-                            {
-                                crate::protocol::mux::h2::record_metric(event);
-                            }
+                            Self::log_request(
+                                stream,
+                                &endpoint,
+                                &context.listener,
+                                false,
+                                "H1::Upgrade",
+                            );
                             return H1StepTarget::Done(MuxResult::Upgrade);
                         }
                         // A 100 whose stream is no longer linked (the backend
@@ -1636,23 +1639,13 @@ impl ConnectionH1 {
                                 stream.metrics.backend_stop();
                                 return H1StepTarget::Done(MuxResult::Continue);
                             } else {
-                                stream.metrics.backend_stop();
-                                let client_rtt = endpoint.local_rtt();
-                                let server_rtt =
-                                    stream.linked_token().and_then(|t| endpoint.peer_rtt(t));
-                                for event in stream
-                                    .generate_access_log(
-                                        false,
-                                        Some("H1::Interim"),
-                                        context.listener.clone(),
-                                        client_rtt,
-                                        server_rtt,
-                                    )
-                                    .into_iter()
-                                    .flatten()
-                                {
-                                    crate::protocol::mux::h2::record_metric(event);
-                                }
+                                Self::log_request(
+                                    stream,
+                                    &endpoint,
+                                    &context.listener,
+                                    false,
+                                    "H1::Interim",
+                                );
                                 // The request is logged: leave `Mux::close`
                                 // nothing to log again for this open stream
                                 // (it logs every open stream whose metrics
@@ -1667,28 +1660,14 @@ impl ConnectionH1 {
                                 // time, as the close of a completed response
                                 // does below.
                                 stream.context.closing = true;
+                                self.linger_behind(stream, now);
                                 return H1StepTarget::Close("interim");
                             }
                         }
                         _ => {}
                     }
                     incr!(names::http::E2E_HTTP11);
-                    stream.metrics.backend_stop();
-                    let client_rtt = endpoint.local_rtt();
-                    let server_rtt = stream.linked_token().and_then(|t| endpoint.peer_rtt(t));
-                    for event in stream
-                        .generate_access_log(
-                            false,
-                            Some("H1::Complete"),
-                            context.listener.clone(),
-                            client_rtt,
-                            server_rtt,
-                        )
-                        .into_iter()
-                        .flatten()
-                    {
-                        crate::protocol::mux::h2::record_metric(event);
-                    }
+                    Self::log_request(stream, &endpoint, &context.listener, false, "H1::Complete");
                     stream.metrics.reset();
                     let old_state = std::mem::replace(&mut stream.state, StreamState::Unlinked);
                     if let StreamState::Linked(token) = old_state {
@@ -1867,26 +1846,7 @@ impl ConnectionH1 {
                         // re-taking the keep-alive decision after
                         // `close_notify`.
                         stream.context.closing = true;
-                        // No byte of the request arrived (a 408 to a silent
-                        // client): nothing is in flight, the close cannot
-                        // reset anything away, so it does not linger.
-                        let request_started =
-                            !matches!(stream.front.parsing_phase, kawa::ParsingPhase::StatusLine)
-                                || !stream.front.storage.is_empty();
-                        // The client sends requests one behind the other, and
-                        // this close drops the ones that follow. READABLE is
-                        // not asked for while a whole request is in flight, but
-                        // its event stays.
-                        let pipelining = !stream.front.storage.unparsed_data().is_empty()
-                            || self.readiness.event.is_readable();
-                        if (!request_complete && request_started) || pipelining {
-                            // The client may still be sending: drain it once
-                            // the response is flushed, so the close does not
-                            // reset the response away (RFC 9112 §9.6).
-                            self.linger = Linger::Pending {
-                                deadline: now + self.request_timeout,
-                            };
-                        }
+                        self.linger_behind(stream, now);
                         // The backend is done with the stream either way. It
                         // is ended here, whatever the request's state: the
                         // `remove_backend_stream` above emptied the reverse
@@ -1930,6 +1890,60 @@ impl ConnectionH1 {
             }
         }
         H1StepTarget::Done(MuxResult::Continue)
+    }
+
+    /// Log the request of `stream`, whose exchange ends on this pass.
+    fn log_request<E, L>(
+        stream: &mut super::Stream,
+        endpoint: &E,
+        listener: &Rc<RefCell<L>>,
+        error: bool,
+        message: &'static str,
+    ) where
+        E: Endpoint,
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        stream.metrics.backend_stop();
+        let client_rtt = endpoint.local_rtt();
+        let server_rtt = stream.linked_token().and_then(|t| endpoint.peer_rtt(t));
+        for event in stream
+            .generate_access_log(
+                error,
+                Some(message),
+                listener.clone(),
+                client_rtt,
+                server_rtt,
+            )
+            .into_iter()
+            .flatten()
+        {
+            crate::protocol::mux::h2::record_metric(event);
+        }
+    }
+
+    /// Have the close behind the last response, on `stream`, drain a client that
+    /// may still be sending. What reaches a closed socket resets the connection,
+    /// and the client loses what it has yet to receive: that response, or the end
+    /// of the ones before it (RFC 9112 §9.6).
+    fn linger_behind(&mut self, stream: &super::Stream, now: Instant) {
+        let request = &stream.front;
+        // No byte of the request arrived (a 408 to a silent client): nothing is
+        // in flight, the close cannot reset anything away.
+        let started = !matches!(request.parsing_phase, kawa::ParsingPhase::StatusLine)
+            || !request.storage.is_empty();
+        // The client sends requests one behind the other, and this close drops
+        // the ones that follow. READABLE is not asked for while a whole request
+        // is in flight, but its event stays.
+        let pipelining =
+            !request.storage.unparsed_data().is_empty() || self.readiness.event.is_readable();
+        // Not for a first request refused without a byte, such as by
+        // `RedirectPolicy::SilentClose`.
+        let answered = stream.back.consumed || self.requests > 1;
+        if answered && ((started && !request.is_terminated()) || pipelining) {
+            self.linger = Linger::Pending {
+                deadline: now + self.request_timeout,
+            };
+        }
     }
 
     /// What this connection received while idle in the keep-alive pool, or
