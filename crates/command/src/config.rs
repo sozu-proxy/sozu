@@ -5701,6 +5701,20 @@ impl FileConfig {
                 )));
             }
         };
+        // Every table of the file refuses a key that it does not know. The top
+        // level ignores it, so that a file written for another version loads.
+        for key in unknown_top_level_keys(&data) {
+            let elsewhere = if keys_of::<ListenerBuilder>().contains(&key.as_str()) {
+                ". A listener has a key of that name: write it in its [[listeners]] entry"
+            } else {
+                ""
+            };
+            warn!(
+                "{}: the top-level key {:?} is unknown, it has no effect and neither has what is \
+                 written under it{}",
+                path, key, elsewhere
+            );
+        }
         // Only the text tells a root `hsts` opened by a table header, the
         // one that takes the listener keys written after it, from one
         // written in place.
@@ -7455,6 +7469,56 @@ where
         keys,
         opened_by_header: false,
     }))
+}
+
+/// The keys of the top level of `text`, in alphabetical order, that
+/// [`FileConfig`] does not read.
+fn unknown_top_level_keys(text: &str) -> Vec<String> {
+    let known = keys_of::<FileConfig>();
+    toml::from_str::<BTreeMap<String, serde::de::IgnoredAny>>(text)
+        .unwrap_or_default()
+        .into_keys()
+        .filter(|key| !known.contains(&key.as_str()))
+        .collect()
+}
+
+/// The keys that the struct `T` is read from, which its `Deserialize` gives to
+/// the deserializer that it asks for a struct.
+fn keys_of<T: serde::de::DeserializeOwned>() -> &'static [&'static str] {
+    struct Keys(&'static [&'static str]);
+
+    impl<'de> serde::Deserializer<'de> for &mut Keys {
+        type Error = serde::de::value::Error;
+
+        fn deserialize_struct<V: serde::de::Visitor<'de>>(
+            self,
+            _name: &'static str,
+            keys: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.0 = keys;
+            self.deserialize_any(visitor)
+        }
+
+        /// There is no value to give.
+        fn deserialize_any<V: serde::de::Visitor<'de>>(
+            self,
+            _visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            Err(serde::de::Error::custom("only the keys are asked for"))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map enum identifier ignored_any
+        }
+    }
+
+    let mut keys = Keys(&[]);
+    let read = T::deserialize(&mut keys);
+    debug_assert!(read.is_err() && !keys.0.is_empty(), "`T` is a struct");
+    keys.0
 }
 
 /// Whether a table header opened the root `hsts` value of `text`, or a table
@@ -14841,6 +14905,73 @@ backends = []
                 error.to_string(),
                 format!("Can not set this frontend on a {named} listener")
             );
+        }
+    }
+
+    /// The file at the top level takes any key, and says which ones it does not
+    /// know. The table of a listener written without its prefix is one of them:
+    /// it takes the keys written after it away from the listener,
+    /// `client_auth` included.
+    ///
+    /// TO SEE THIS RED: in `FileConfig::load_from_path`, drop the loop on
+    /// `unknown_top_level_keys`, or its hint.
+    #[test]
+    fn an_unknown_top_level_key_is_told() {
+        let told = |toml: &str| {
+            let ((config, path), warnings) = collect_warnings(|| build_file(toml));
+            config.expect("the file loads");
+            let prefix = format!("{path}: the top-level key ");
+            let warnings = warnings.iter().map(|warning| {
+                let told = warning.strip_prefix(&prefix);
+                told.unwrap_or_else(|| panic!("{warning}")).to_owned()
+            });
+            warnings.collect::<Vec<_>>()
+        };
+        let no_effect = "is unknown, it has no effect and neither has what is written under it";
+        assert_eq!(
+            told(
+                "worker_cout = 4\nworker_count = 2\nmetrics.address = \"127.0.0.1:8125\"\n\
+                 \"a\\nb\" = 1\n[metriks]\naddress = \"127.0.0.1:8125\"\n[[listener]]\n"
+            ),
+            ["a\\nb", "listener", "metriks", "worker_cout"]
+                .map(|key| format!("\"{key}\" {no_effect}"))
+        );
+        assert_eq!(
+            told(
+                r#"
+[[listeners]]
+protocol = "https"
+address = "127.0.0.1:8443"
+[answers]
+"404" = "HTTP/1.1 404 Not Found\r\n\r\n"
+client_auth = "require"
+"#
+            ),
+            [format!(
+                "\"answers\" {no_effect}. A listener has a key of that name: write it in its \
+                 [[listeners]] entry"
+            )]
+        );
+    }
+
+    /// The two sample files load without a warning: each of their keys is known,
+    /// and does something where it is.
+    ///
+    /// TO SEE THIS RED: write `worker_cout = 2` at the top of
+    /// `crates/bin/config.toml`.
+    #[test]
+    fn the_sample_files_give_no_warning() {
+        for path in ["../bin/config.toml", "../../os-build/config.toml"] {
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/").to_owned() + path;
+            let (file, warnings) = collect_warnings(|| FileConfig::load_from_path(&path));
+            let file = file.unwrap_or_else(|error| panic!("{path}: {error}"));
+            assert_eq!(warnings, Vec::<String>::new(), "{path}");
+            let (config, warnings) = collect_warnings(|| {
+                let mut builder = ConfigBuilder::new(file, &path).without_backend_resolution();
+                builder.into_config()
+            });
+            config.unwrap_or_else(|error| panic!("{path}: {error}"));
+            assert_eq!(warnings, Vec::<String>::new(), "{path}");
         }
     }
 

@@ -22,6 +22,9 @@ check` writes the same warnings on its standard error, one per line after
 `warning: `, and still finds the file valid. The other `sozu` commands read the
 file to find the command socket and do not repeat them.
 
+An unknown key in a table refuses the file. At the top level, before the first
+table header or as a header of its own, it gives such a warning instead.
+
 ### Reloading the file
 
 `sozu reload`, which `systemctl reload sozu` runs, makes the main process read
@@ -908,7 +911,7 @@ The configuration is rejected rather than silently degraded in every case below.
 | `client_auth = "none"` with stale CA/CRL paths still present         | **Allowed, with a warning** — the paths are not read at all in `none` mode, so a leftover path never blocks configuration loading.          |
 | A configured CRL already past its `nextUpdate`                       | **Error** `ListenerError::ClientAuth` when the main process accepts a listener or a policy patch an operator states (configuration load, reload, a client request): it would reject every client it covers. A CRL that lapses while the listener runs is **rejected at handshake**, since Sōzu enables `enforce_revocation_expiration()` (rustls defaults to ignoring expiration, which would keep trusting a stale CRL); workers, and the replay of a saved state, still build such a listener, so the reload that brings a current CRL can patch it. |
 
-One case is not refused: unknown top-level keys and tables are still ignored, so a table other than `hsts` written bare after a `[[listeners]]` entry, `[answers]` for example (the listener's own is `[listeners.answers]`), still takes every key written after it, `client_auth` included, away from the listener, and `sozu config check` accepts the file. Write the mTLS keys before the listener's first table header, and once Sōzu runs on the file, check with `sozu listener list` that the listener shows the client authentication you configured.
+One case is not refused: unknown top-level keys and tables are ignored, with a warning. A table other than `hsts` written bare after a `[[listeners]]` entry, `[answers]` for example (the listener's own is `[listeners.answers]`), takes every key written after it, `client_auth` included, away from the listener. The file loads, `sozu config check` finds it valid, and the only sign is `warning: …: the top-level key "answers" is unknown`. Write the mTLS keys before the listener's first table header, and once Sōzu runs on the file, check with `sozu listener list` that the listener shows the client authentication you configured.
 
 The rejections above happen at two distinct stages, both in the main process. Reading the CA/CRL files and refusing mTLS keys on a non-HTTPS listener happen at config-load. Parsing the PEM bodies and building the verifier happen when the main process validates the listener (or a policy patch) before committing it to its state, so a listener it refuses never reaches a worker; each worker builds the verifier again when it creates the listener, as a second check. In every case the listener is never activated without its verifier: `create_rustls_context` returns an error, so there is no fallback to an unauthenticated listener.
 
