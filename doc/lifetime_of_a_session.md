@@ -99,7 +99,9 @@ frontend token, in every session state: a byte that arrived after the proof
 raised an edge that is either pending in epoll, and re-arms READABLE when the
 next `epoll_wait` delivers it, or already delivered, which cleared the memory.
 HUP or ERROR turns the memory off for good, a HUP that the handshake saw
-included (`RecvMemory::after_handshake`).
+included (`RecvMemory::after_handshake`). A FIN can also cut a record in two.
+READABLE stays only behind bytes, and half a record gives none, so
+`rustls_socket_read` then reads on to the EOF in the same call.
 
 The stop has a price, and it is HAProxy's (`src/raw_sock.c`: stop when
 `ret < try`, let the poller report the EOF). When a backend's FIN lands after

@@ -33,3 +33,12 @@ moonpool = "0.9.0"
 commit = "290444be7"
 issue = "https://github.com/sozu-proxy/sozu/pull/2150"
 note = "an HTTP/2 client that reset its connection behind the last GOAWAY: its close turned for nothing"
+
+[[seed]]
+harness = "session_start_walk"
+seed = "4300009252"
+steps = 300
+moonpool = "0.9.0"
+commit = "fbc8d0277"
+issue = "https://github.com/sozu-proxy/sozu/pull/2164"
+note = "an HTTP/2 client that ended its stream in the middle of a TLS record: that end was never read"

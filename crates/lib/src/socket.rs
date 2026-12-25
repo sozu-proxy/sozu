@@ -1134,7 +1134,8 @@ impl<R: Read> Read for ShortReadProbe<'_, R> {
 /// when every call began with `read_tls`. A TCP FIN queued behind a short
 /// read is likewise seen by the next call, which the mux makes once it has
 /// seen HUP (`update_readiness_after_read`), and which reads because that HUP
-/// turned the memory off.
+/// turned the memory off. That FIN can cut a record in two: the call then has no
+/// plaintext to deliver, the mux makes no next one, and it sees the FIN itself.
 fn rustls_socket_read<R: Read>(
     session: &mut ServerConnection,
     stream: &mut R,
@@ -1234,7 +1235,12 @@ fn rustls_socket_read<R: Read>(
         // `wants_read()` is false with the plaintext drained — still runs:
         // it answers `Ok(0)` without touching the socket
         // (rustls-0.23.45/src/conn.rs:768-770) and reports the close.
-        if drained && session.wants_read() {
+        //
+        // Behind a HUP, that `recv` answers the EOF. The next call reads it once
+        // this one has delivered plaintext, but not behind `(0, WouldBlock)`: the
+        // mux drops READABLE there, and no edge announces the EOF any more.
+        let has_the_eof_to_read = memory.hup_seen && size == 0;
+        if drained && !has_the_eof_to_read && session.wants_read() {
             can_read = false;
             break;
         }
@@ -3723,6 +3729,35 @@ pub(crate) mod rustls_read_tests {
             assert_eq!(result, SocketResult::Continue, "frame block {index}");
         }
         assert_eq!(transport.reads, 2, "the rest of the record costs one recv");
+    }
+
+    /// A client can end its stream in the middle of a record, with a
+    /// `shutdown(SHUT_WR)` or behind a proxy that does it for a client that died.
+    /// The call that reads the half record has nothing to deliver, so it reads on
+    /// to the EOF: behind `(0, WouldBlock)` the mux drops READABLE
+    /// (`update_readiness_after_read`), and never knows that the stream ended.
+    #[test]
+    fn a_fin_behind_half_a_record_is_reported_by_the_same_call() {
+        let (mut front, mut client) = front_and_client();
+        let record = seal(&mut client, &client_frames().concat());
+        let (head, _) = record.split_at(record.len() / 2);
+        let mut transport = CountingTransport {
+            wire: head.iter().copied().collect(),
+            eof: true,
+            ..Default::default()
+        };
+        // The FIN came with the data: one edge, delivered as HUP.
+        front.deliver(Ready::READABLE | Ready::HUP);
+
+        let (read, result) = front.read(&mut transport, FRAME_HEADER_LEN);
+        assert!(read.is_empty(), "half a record decrypts to nothing");
+        assert_eq!(result, SocketResult::Closed);
+        assert!(front.peer_disconnected && !front.peer_reset);
+        assert_eq!(
+            (transport.reads, transport.eagains),
+            (2, 0),
+            "one recv for the half record, one for the EOF"
+        );
     }
 
     /// `close_notify` behind the data in the same flight: every frame is

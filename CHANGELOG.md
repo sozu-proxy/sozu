@@ -297,6 +297,12 @@
 
 - An HTTP/2 client that ends its stream in the last flight of its TLS 1.3 handshake, together with its request, has its connection closed at once too when the response waits for a flow-control window. Sōzu read the request of that flight, and not the end of the stream behind it. It then waited for a window that no `WINDOW_UPDATE` could open any more, and kept the connection for 5 seconds, until it gave up on the acknowledgement of its settings. The simulation of the beginning of a session found it.
 
+<!-- changelog-slot:end-of-stream-inside-a-record -->
+
+### Fixed
+
+- An HTTP/2 client that ends its stream in the middle of a TLS record has its connection closed as soon as it has read what Sōzu had for it. A proxy in front of Sōzu can do so when its own client dies. Sōzu did not read the end of that stream, and a client that was slow to read could then keep its connection for twice `front_timeout`, 2 minutes by default. The simulation of the beginning of a session found it.
+
 <!-- changelog-slot:websocket-late-drain -->
 
 ### Fixed

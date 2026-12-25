@@ -1255,7 +1255,7 @@ turns it off for good, so the EOF behind a short read is still read. EOF and
 `close_notify` are answered `Closed` by the first call that finds no plaintext
 left, after the frames that preceded them; a TCP FIN behind a short read is
 read by the next call, which `update_readiness_after_read` makes once HUP was
-seen.
+seen, or by the same call when the FIN cut a record and nothing is left to give.
 `Error` is sticky: once `process_new_packets` fails, `FrontRustls::tls_fatal`
 makes every later call answer `(0, Error)` without serving plaintext decrypted
 from the records before the bad one. `handle_read` closes the session of a client
