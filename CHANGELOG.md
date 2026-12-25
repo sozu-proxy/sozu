@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:events-reader-that-writes -->
+
+### Fixed
+
+- A client of the events socket (`events_socket`, new in this release) that writes to it no longer holds the main process. What such a client sends is discarded, but the main process read it until nothing was left: one that wrote without a pause kept it from every order and from every worker.
+
 <!-- changelog-slot:large-saved-records -->
 
 ### Fixed

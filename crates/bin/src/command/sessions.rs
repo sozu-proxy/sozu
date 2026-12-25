@@ -1636,7 +1636,7 @@ mod tests {
 
     use mio::{Poll, Token};
     use sozu_command_lib::{
-        channel::{Channel, ChannelError},
+        channel::{Channel, ChannelError, ChannelStream},
         proto::command::{
             Request, Response, ResponseStatus, RunState, SoftStop, WorkerRequest, WorkerResponse,
             request::RequestType,
@@ -2056,6 +2056,82 @@ mod tests {
             extract_messages(&mut peer),
             [event("before"), event("after")]
         );
+    }
+
+    /// The bytes that a peer sent and that nobody read yet.
+    struct Unread(usize);
+
+    impl Read for Unread {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            let read = buf.len().min(self.0);
+            self.0 -= read;
+            Ok(read)
+        }
+    }
+
+    impl std::io::Write for Unread {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl AsRawFd for Unread {
+        fn as_raw_fd(&self) -> i32 {
+            -1
+        }
+    }
+
+    impl ChannelStream for Unread {
+        fn is_blocking(&self) -> std::io::Result<bool> {
+            Ok(false)
+        }
+        fn set_nonblocking(&self, _: bool) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn set_read_timeout(&self, _: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn now(&self) -> Instant {
+            Instant::now()
+        }
+    }
+
+    /// A reader has nothing to say, but nothing stops it from writing. The main process
+    /// takes what it sent a part at a time, and serves its other sessions in between.
+    ///
+    /// TO SEE THIS RED: in `EventSession::drain_input`, read until nothing is left. Or
+    /// leave the rest to the poller, in `EventSession::wants_to_tick`: it reports these
+    /// bytes only once.
+    #[test]
+    fn an_events_reader_that_writes_does_not_hold_the_main_process() {
+        let mut left = 1 << 20;
+        let mut reader = super::EventSession::new(
+            Channel::with_stream(Unread(left), 64, 256),
+            7,
+            Token(74),
+            PeerCred::default(),
+            None,
+            None,
+            Arc::from("/run/sozu/events.sock"),
+            16,
+        );
+        reader.update_readiness(Ready::READABLE);
+        while reader.wants_to_tick() {
+            assert!(matches!(
+                reader.ready(),
+                super::EventSessionResult::NothingToDo
+            ));
+            let read = left - reader.channel.sock.0;
+            assert!(read <= 1 << 16, "{read} bytes in one turn");
+            left -= read;
+        }
+        assert_eq!(left, 0, "bytes that nobody will read");
     }
 
     // -----------------------------------------------------------------
@@ -2975,6 +3051,10 @@ mod tests {
 // -----------------------------------------------------------------------------
 // EventSession
 
+/// The reads that a reader of the events socket gets in one turn of the main process, of
+/// 4096 bytes each.
+const READS_PER_TURN: usize = 16;
+
 /// Outcome of driving one [`EventSession`].
 ///
 /// There is deliberately **no** `NewRequest` variant. The events socket is
@@ -3142,12 +3222,15 @@ impl<S: ChannelStream> EventSession<S> {
     /// full nothing moves before the poller reports that it has room again: a tick
     /// asked for in the meantime would come back at once, and for ever if the reader
     /// stopped reading.
+    ///
+    /// Bytes that [`Self::ready`] left for the next turn are the other reason: the poller
+    /// said once that they were there, and does not say it again.
     pub fn wants_to_tick(&self) -> bool {
         debug_assert!(
             self.queued.is_empty() || self.channel.back_buf.available_data() > 0,
             "a frame waits in the queue of a channel that has nothing left to send"
         );
-        wants_to_tick(&self.channel)
+        self.channel.readiness.is_readable() || wants_to_tick(&self.channel)
     }
 
     /// Publish one event to this reader, or count it as dropped.
@@ -3254,17 +3337,26 @@ impl<S: ChannelStream> EventSession<S> {
     /// A reader has nothing to say, but it may still write — and bytes left
     /// unread would sit in the kernel receive buffer for the life of the
     /// connection. Reading them is also how EOF is observed.
+    ///
+    /// At most [`READS_PER_TURN`] reads: a peer that writes without a pause would
+    /// otherwise hold the main process, which has every other session to serve. The
+    /// channel stays readable until a read finds nothing, and [`Self::wants_to_tick`]
+    /// brings the loop back for the rest.
     fn drain_input(&mut self) -> bool {
-        let mut scratch = [0u8; 512];
-        loop {
+        let mut scratch = [0u8; 4096];
+        for _ in 0..READS_PER_TURN {
             match self.channel.sock.read(&mut scratch) {
                 Ok(0) => return true,
                 Ok(_) => continue,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return false,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.channel.readiness.remove(Ready::READABLE);
+                    return false;
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => return true,
             }
         }
+        false
     }
 
     /// Drive the channel: flush what is queued, then notice a close.
