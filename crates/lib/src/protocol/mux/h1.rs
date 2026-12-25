@@ -7101,6 +7101,10 @@ mod tests {
             None
         }
 
+        fn is_http2(&self, _: mio::Token) -> bool {
+            false
+        }
+
         fn end_stream<L: ListenerHandler + L7ListenerHandler>(
             &mut self,
             _: mio::Token,

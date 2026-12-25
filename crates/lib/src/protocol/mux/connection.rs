@@ -858,6 +858,9 @@ impl<Front: transport::Transport + Debug> Endpoint for EndpointServer<'_, Front>
     fn local_rtt(&self) -> Option<Duration> {
         None
     }
+    fn is_http2(&self, _token: Token) -> bool {
+        matches!(self.0, Connection::H2(_))
+    }
 
     fn end_stream<L>(&mut self, _token: Token, stream: GlobalStreamId, context: &mut Context<L>)
     where
@@ -915,6 +918,9 @@ impl<Back: transport::Transport + Debug> Endpoint for EndpointClient<'_, Back> {
     }
     fn local_rtt(&self) -> Option<Duration> {
         None
+    }
+    fn is_http2(&self, token: Token) -> bool {
+        matches!(self.0.backends.get(&token), Some(Connection::H2(_)))
     }
 
     fn end_stream<L>(&mut self, token: Token, stream: GlobalStreamId, context: &mut Context<L>)

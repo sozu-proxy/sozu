@@ -962,6 +962,11 @@ pub trait Endpoint: Debug {
     /// connection through `memoized_rtt`. The cores still never reach a
     /// socket.
     fn local_rtt(&self) -> Option<Duration>;
+    /// Whether the connection behind `token` speaks HTTP/2, which ends one
+    /// request and not the others (RST_STREAM). An HTTP/1.1 client learns what
+    /// became of its request from a response only. `token` is ignored as in
+    /// [`Self::peer_rtt`].
+    fn is_http2(&self, token: Token) -> bool;
     /// If end_stream is called on a client it means the stream has PROPERLY finished,
     /// the server has completed serving the response and informs the endpoint that this stream won't be used anymore.
     /// If end_stream is called on a server it means the stream was BROKEN, the client was most likely disconnected or encountered an error
@@ -11315,6 +11320,63 @@ mod tests {
             "fresh!",
             "the client reads its new request's own answer"
         );
+    }
+
+    /// A backend that leaves names the last stream that it looked at (RFC 9113
+    /// §6.8). A request behind it that was sent already cannot be sent again,
+    /// and its client is told so: RST_STREAM(REFUSED_STREAM) over HTTP/2, which
+    /// lets the client try again (§8.7), or a 503 over HTTP/1.1.
+    ///
+    /// Sōzu used to close the connection of the HTTP/1.1 client without a word.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::handle_goaway_frame`
+    /// (`crates/lib/src/protocol/mux/h2.rs`), let `forcefully_terminate_answer`
+    /// end each request that was sent, whatever its client speaks. The HTTP/1.1
+    /// client reads nothing.
+    #[test]
+    fn a_sent_request_that_a_goaway_refuses_is_refused_to_its_client() {
+        const BACKEND: Token = Token(1);
+
+        for http2 in [true, false] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 16, 16384)));
+            let (mut mux, mut client) = match http2 {
+                true => h2_mux_past_preface(&pool),
+                false => h1_mux_with_idle_stream(&pool, Duration::from_secs(60)),
+            };
+            let request = match &mut mux.frontend {
+                Connection::H1(h1) => {
+                    h1.stream = Some(0);
+                    b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec()
+                }
+                Connection::H2(_) => {
+                    h2_get_frame(&mut crate::protocol::mux::hpack::Encoder::new(), 1, b"/")
+                }
+            };
+            let slots = read_h2_requests(&mut mux, &mut client, &request, 1);
+            let mut back_peer = link_to_new_h2_backend(&mut mux, &pool, slots[0], BACKEND);
+            mux.update_readiness(Token(0), Ready::WRITABLE);
+            serve(&mut mux);
+            assert!(
+                mux.context.streams[slots[0]].front.consumed,
+                "premise: the request was sent"
+            );
+
+            // GOAWAY(NO_ERROR), whose last stream is 0.
+            let mut goaway = vec![0, 0, 8, 7];
+            goaway.resize(17, 0);
+            deliver(&mut mux, BACKEND, &mut back_peer, &goaway);
+            let (result, _) = counted_ready_pass(&mut mux);
+            let mut received = Vec::new();
+            drain_into(&mut client, &mut received);
+            if http2 {
+                let refused = H2Error::RefusedStream as u32;
+                assert_eq!(h2_reset_codes(&received, 1), [refused], "{received:?}");
+                assert_eq!(result, SessionResult::Continue, "nothing else ends");
+            } else {
+                let received = String::from_utf8_lossy(&received);
+                assert!(received.starts_with("HTTP/1.1 503 "), "{received:?}");
+            }
+        }
     }
 
     /// A backend whose request the frontend timeout answered must not outlive

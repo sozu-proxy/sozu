@@ -3249,11 +3249,15 @@ kawa where a slot takes a new request (`Context::create_stream`'s reuse,
 `ConnectionH1`'s keep-alive reset). `ConnectionH2::handle_goaway_frame` reads
 it too: a stream above `last_stream_id` was not processed (RFC 9113 §6.8), but
 a bound one is answered a whole `503` (the backend refused it unprocessed,
-RFC 9110 §15.6.4) instead of re-linked. Not REFUSED_STREAM: its answer,
-`forcefully_terminate_answer`, is an empty response kawa in `Error`, which an H2
-frontend turns into a RST_STREAM but an H1 frontend cannot write at all, and
-the backend core cannot tell which frontend it serves
-(`an_h1_client_behind_a_goaway_refusing_its_encoded_request_gets_a_response`). As defense in depth,
+RFC 9110 §15.6.4) instead of re-linked
+(`an_h1_client_behind_a_goaway_refusing_its_encoded_request_gets_a_response`).
+So is one that was sent (`front.consumed`), for an HTTP/1.1 client
+(`a_sent_request_that_a_goaway_refuses_is_refused_to_its_client`). For an
+HTTP/2 client that one gets REFUSED_STREAM, which tells the client that it may
+send the request again. REFUSED_STREAM cannot serve both
+(`Endpoint::is_http2`): its answer, `forcefully_terminate_answer`, is an empty
+response kawa in `Error`, which an H2 frontend turns into a RST_STREAM, but on
+which an H1 frontend closes the connection without a word. As defense in depth,
 `ConnectionH2::start_stream` refuses a request whose `front.out` already holds
 output, before allocating an id. An H1 backend never sets the flag: its output
 is protocol bytes a fresh H1 connection sends as they are, so its untouched

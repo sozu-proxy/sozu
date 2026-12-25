@@ -614,6 +614,12 @@
 
 - An HTTP/2 client gets its other answers when it ends its side of the connection in the middle of a frame that Sōzu drops. Sōzu drops what still comes for a request that it has reset, such as the rest of an upload whose response was cut, and sends nothing until that frame is over. It waited for the rest of the frame, which never came, and kept the connection for a minute with the default timeouts, also when the client had left.
 
+<!-- changelog-slot:refused-by-a-backend-that-leaves -->
+
+### Fixed
+
+- An HTTP/1.1 client gets a 503 when an HTTP/2 backend that is about to leave refuses the request that Sōzu had just sent it (`GOAWAY`, RFC 9113 §6.8). The connection of that client was closed without a word. An HTTP/2 client was already told so (`RST_STREAM`, `REFUSED_STREAM`).
+
 <!-- changelog-slot:idle-stream-behind-its-response -->
 
 ### Fixed

@@ -8354,11 +8354,6 @@ impl ConnectionH2 {
                 self.relink_stream(*stream_id, *global_stream_id, context);
                 continue;
             }
-            // Remove from reverse index before transitioning away from Linked.
-            if let StreamState::Linked(token) = context.streams[*global_stream_id].state {
-                remove_backend_stream(&mut context.backend_streams, token, *global_stream_id);
-            }
-            let stream = &mut context.streams[*global_stream_id];
             // A stream above `last_stream_id` was not processed (RFC 9113
             // §6.8), but it is only replayable if its request can be sent
             // again. Once this connection encoded it, `front.out` holds
@@ -8366,56 +8361,51 @@ impl ConnectionH2 {
             // and its header blocks are gone: re-linked, those frames would
             // reach another backend connection of this session, possibly one
             // this frontend connection's other streams share (sozu#1632).
-            if stream.front.consumed {
-                // Request was already sent to this backend — we can't
-                // replay it. Use the linked token's readiness (via
-                // endpoint) so the RST_STREAM reaches the client.
+            let StreamState::Linked(token) = stream.state else {
+                warn!(
+                    "{} GOAWAY: stream {} not Linked, cannot notify frontend",
+                    log_context!(self),
+                    stream_id
+                );
+                self.retire_backend_stream(*stream_id, *global_stream_id, context);
+                continue;
+            };
+            // Remove from reverse index before transitioning away from Linked.
+            remove_backend_stream(&mut context.backend_streams, token, *global_stream_id);
+            let stream = &mut context.streams[*global_stream_id];
+            if stream.front.consumed && (endpoint.is_http2(token) || stream.back.consumed) {
+                // The request was sent to this backend. An HTTP/2 client hears
+                // that nobody looked at it, and may send it again (RFC 9113
+                // §8.7). A response of which a part has left can only be cut.
                 debug!(
                     "{} GOAWAY: stream {} already consumed, cannot retry",
                     log_context!(self),
                     stream_id
                 );
-                if let StreamState::Linked(token) = stream.state {
-                    let front_readiness = endpoint.readiness_mut(token);
-                    forcefully_terminate_answer(stream, front_readiness, H2Error::RefusedStream);
-                } else {
-                    warn!(
-                        "{} GOAWAY: stream {} consumed but not Linked, cannot notify frontend",
-                        log_context!(self),
-                        stream_id
-                    );
-                }
+                let front_readiness = endpoint.readiness_mut(token);
+                forcefully_terminate_answer(stream, front_readiness, H2Error::RefusedStream);
             } else {
-                // Encoded for this backend, not sent, not processed: answered
-                // with a whole 503 response rather than an error-terminated
-                // one. `forcefully_terminate_answer` leaves an empty response
-                // kawa in `Error`, which an H2 frontend turns into a
-                // RST_STREAM but an H1 frontend cannot write at all, so its
-                // client would wait for its timeout; this core cannot tell
-                // which frontend it serves. 503, not 502: the backend refused
-                // the request explicitly and did not process it (RFC 9110
-                // §15.6.4), which is what a draining GOAWAY means.
+                // Encoded for this backend and not sent, or sent for an
+                // HTTP/1.1 client: answered with a whole 503 response rather
+                // than an error-terminated one. `forcefully_terminate_answer`
+                // leaves an empty response kawa in `Error`, which an H2
+                // frontend turns into a RST_STREAM, but on which an H1 frontend
+                // closes the connection without a word. 503, not 502: the
+                // backend refused the request explicitly and did not process it
+                // (RFC 9110 §15.6.4), which is what a draining GOAWAY means.
                 debug!(
-                    "{} GOAWAY: stream {} encoded for this backend and unsent, answering 503",
+                    "{} GOAWAY: stream {} refused by this backend, answering 503",
                     log_context!(self),
                     stream_id
                 );
-                if let StreamState::Linked(token) = stream.state {
-                    let answers_rc = stream.answers.clone();
-                    let answers = answers_rc.borrow();
-                    let front_readiness = endpoint.readiness_mut(token);
-                    set_default_answer(stream, front_readiness, 503, &answers);
-                    debug_assert!(
-                        stream.state == StreamState::Unlinked && !stream.back.is_error(),
-                        "a refused, unsent request gets a whole answer, never a silent error"
-                    );
-                } else {
-                    warn!(
-                        "{} GOAWAY: stream {} encoded but not Linked, cannot notify frontend",
-                        log_context!(self),
-                        stream_id
-                    );
-                }
+                let answers_rc = stream.answers.clone();
+                let answers = answers_rc.borrow();
+                let front_readiness = endpoint.readiness_mut(token);
+                set_default_answer(stream, front_readiness, 503, &answers);
+                debug_assert!(
+                    stream.state == StreamState::Unlinked && !stream.back.is_error(),
+                    "a refused request gets a whole answer, never a silent error"
+                );
             }
             self.retire_backend_stream(*stream_id, *global_stream_id, context);
         }

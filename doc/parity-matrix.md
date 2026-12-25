@@ -60,7 +60,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/2, GOAWAY and shutdown](#http2-goaway-and-shutdown) | 44 | 50 | 24 |  | 2 |
 | [HTTP/2, timeouts](#http2-timeouts) | 27 | 21 | 15 | 1 | 3 |
 | [HTTP/2, flood protection](#http2-flood-protection) | 65 | 81 | 19 |  | 4 |
-| [HTTP/2, backend connections](#http2-backend-connections) | 33 | 28 | 21 |  | 4 |
+| [HTTP/2, backend connections](#http2-backend-connections) | 34 | 28 | 21 |  | 5 |
 | [HTTP/2, errors and default answers](#http2-errors-and-default-answers) | 15 | 12 | 10 |  |  |
 | [HTTP/2, authority and routing](#http2-authority-and-routing) | 15 | 21 | 13 |  |  |
 | [HTTP/2, negotiation](#http2-negotiation) | 14 | 8 | 8 |  | 2 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 53 | 45 | 75 |  | 15 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1328 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1329 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -1382,6 +1382,7 @@ Connections Sōzu opens in HTTP/2, and shares.
 | A request not yet encoded for an HTTP/2 backend that refuses it with GOAWAY is sent on another connection<br><sub>**Gap:** The unit tests cover requests already encoded, and the e2e test runs over HTTP/1.1 and accepts any outcome.</sub> |  |  |  |  |
 | A request already encoded for a backend that refuses it with GOAWAY is answered 503, not retried<br><sub>`sozu_lib::protocol::mux::h2::tests::a_request_encoded_for_a_backend_is_refused_on_goaway_not_relinked`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::an_h1_client_behind_a_goaway_refusing_its_encoded_request_gets_a_response`</sub> | 2 |  |  |  |
 | A request already sent to an HTTP/2 backend that refuses it with GOAWAY is reset with REFUSED_STREAM, not sent again<br><sub>**Gap:** No test makes a backend send GOAWAY below a request it has already received whole or in part.</sub> |  |  |  |  |
+| An HTTP/1.1 client whose request was already sent to an HTTP/2 backend that refuses it with GOAWAY gets a 503<br><sub>**Gap:** The initial state closed its connection without a word. `a_sent_request_that_a_goaway_refuses_is_refused_to_its_client` came with the fix.</sub> |  |  |  |  |
 | A request already encoded for a backend whose connection is lost is answered 502, never sent to another<br><sub>`sozu_lib::protocol::mux::h2::tests::a_request_encoded_for_a_lost_backend_is_answered_not_relinked`</sub><br><sub>`sozu_lib::protocol::mux::stream::tests::a_request_encoded_for_an_h2_backend_is_not_reconnected`</sub> | 2 |  |  |  |
 | The frames encoded for one backend connection are never sent on another<br><sub>`sozu_lib::protocol::mux::h2::tests::a_request_encoded_for_one_backend_never_reaches_another`</sub> | 1 |  |  |  |
 | A stream the backend never saw is forgotten without an RST_STREAM<br><sub>`sozu_lib::protocol::mux::h2::tests::a_backend_stream_ended_before_its_headers_left_is_not_reset`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::a_backend_stream_ended_before_the_preface_leaves_the_preface_first`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::a_backend_stream_ended_with_its_headers_parked_is_not_reset`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::a_backend_stream_reaped_before_its_headers_left_is_not_reset`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::a_backend_stream_whose_request_failed_before_its_headers_left_is_not_reset`</sub> | 5 |  |  |  |

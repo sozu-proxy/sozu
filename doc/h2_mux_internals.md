@@ -1184,7 +1184,7 @@ frontend reads go away.
 
 ### readable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:10084-10088
+```rust crates/lib/src/protocol/mux/h2.rs:10074-10078
 pub fn readable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1373,7 +1373,7 @@ each CONTINUATION frame's payload has actually been read, not derived from a
 
 ### writable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:10266-10270
+```rust crates/lib/src/protocol/mux/h2.rs:10256-10260
 pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1880,7 +1880,7 @@ invariant 26 for why the trailing urgency buckets are the ones that suffer.
 
 ### flush_output_to_socket()
 
-```rust crates/lib/src/protocol/mux/h2.rs:9574
+```rust crates/lib/src/protocol/mux/h2.rs:9564
 fn flush_output_to_socket(&mut self) -> bool {
 ```
 
@@ -2290,8 +2290,8 @@ encoded it (one store in the `Position::Client` prepare, no allocation), and
 the three places that could send it elsewhere check it:
 `end_stream_decision` answers `SendDefault(502)` instead of `Reconnect`;
 `ConnectionH2::handle_goaway_frame` answers a whole `503` (refused and not
-processed, RFC 9110 §15.6.4) instead of re-linking — not REFUSED_STREAM, whose
-empty error answer an H1 frontend cannot write;
+processed, RFC 9110 §15.6.4) instead of re-linking — not REFUSED_STREAM, on whose
+empty error answer an H1 frontend closes its connection;
 and `ConnectionH2::start_stream` refuses any request whose `front.out` already
 holds output, before it allocates an id. Encoding it again for the new
 connection would need the blocks `kawa.prepare` popped, so every request would

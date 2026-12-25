@@ -354,6 +354,9 @@ impl<E: Endpoint, Front: Transport> Endpoint for ShellEndpoint<'_, E, Front> {
     fn local_rtt(&self) -> Option<Duration> {
         memoized_rtt(self.sample, self.socket)
     }
+    fn is_http2(&self, token: Token) -> bool {
+        self.inner.is_http2(token)
+    }
     fn end_stream<L: ListenerHandler + L7ListenerHandler>(
         &mut self,
         token: Token,
