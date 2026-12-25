@@ -624,6 +624,8 @@ impl Exchange {
 struct Work {
     /// How long the worker has neither read nor written a byte there.
     quiet: Duration,
+    /// How long it has written none.
+    mute: Duration,
     /// Its last words did not all have room.
     choked: bool,
     /// The turns whose words the peer has not all received.
@@ -654,11 +656,12 @@ impl Work {
         }
         // What the worker writes once there is room may have waited for it all along.
         let choked = std::mem::replace(&mut self.choked, after.waits_for_room);
-        let age = if choked { self.quiet } else { Duration::ZERO };
+        let age = if choked { self.mute } else { Duration::ZERO };
         if (read, written) != (after.read, after.written) {
             self.quiet = Duration::ZERO;
         }
         if after.written > written {
+            self.mute = Duration::ZERO;
             let written = after.written;
             self.turns.push_back(Words { written, read, age });
         }
@@ -666,6 +669,7 @@ impl Work {
 
     fn time_passes(&mut self, time: Duration) {
         self.quiet += time;
+        self.mute += time;
         for words in &mut self.turns {
             words.age += time;
         }
@@ -760,6 +764,15 @@ struct Parting {
 }
 
 impl Client {
+    /// The requests that it waits for, by stream, for all that the worker knows: it may
+    /// have given up on one in words that did not leave.
+    fn awaits(&self) -> impl Iterator<Item = (u32, usize)> + '_ {
+        let unsaid = self.dropped.iter().filter(|(_, (_, at))| *at > self.sent);
+        let unsaid = unsaid.map(|(stream, (id, _))| (*stream, *id));
+        let streams = self.streams.iter().map(|(stream, id)| (*stream, *id));
+        streams.chain(unsaid)
+    }
+
     /// How long ago something last moved that gives the client more time. Over HTTP/2, that
     /// is a piece of a request or of an answer.
     fn idle(&self, number: usize, exchanges: &[Exchange]) -> Duration {
@@ -843,8 +856,21 @@ struct Link {
     /// The backend reset it.
     reset: bool,
     work: Work,
+    /// How long ago a piece of a message last moved there, over HTTP/2.
+    still: Duration,
     /// How long the settings of the worker have waited to be acknowledged, over HTTP/2.
     unsettled: Duration,
+}
+
+impl Link {
+    /// How long ago something last moved that gives the backend more time. Over HTTP/2, that
+    /// is a piece of a request or of an answer.
+    fn idle(&self) -> Duration {
+        match self.version {
+            Version::Http1 => self.work.quiet,
+            Version::Http2 => self.still.max(self.work.quiet),
+        }
+    }
 }
 
 /// A connection that can take no other request.
@@ -1696,6 +1722,8 @@ impl World {
             "client {number} lost its connection before the answer to {oldest}: {exchange:?}"
         );
         let cut = exchange.got.head == Some(0);
+        let client = &mut self.clients[number];
+        client.note_answer(stream, oldest, exchange, client.work.heard);
         self.check_beginning(number, stream, oldest);
         assert_sometimes!(cut, "a connection ends in the middle of an answer");
     }
@@ -1796,10 +1824,7 @@ impl World {
             let size = exchange.body_owed().max(4096);
             size.saturating_sub(exchange.got.body)
         };
-        // The worker does not know that the client gave up on these.
-        let dropped = client.dropped.values().filter(|(_, at)| *at > client.sent);
-        let ids = client.streams.values().chain(dropped.map(|(id, _)| id));
-        let all: usize = ids.map(|id| to_come(*id)).sum();
+        let all: usize = client.awaits().map(|(_, id)| to_come(id)).sum();
         let unsent = self.network.connection(client.id).unsent;
         let open = client.peer.is_acknowledged() && all + unsent <= client.peer.window(0);
         let fits = |stream: u32, id: usize| open && to_come(id) <= client.peer.window(stream);
@@ -1855,11 +1880,9 @@ impl World {
         let client = &mut self.clients[number];
         (client.left, client.closing) = (true, true);
         client.held.clear();
-        let mut asked = std::mem::take(&mut client.streams);
-        // The worker does not know what it had no time to say.
-        let dropped = std::mem::take(&mut client.dropped).into_iter();
-        let unsaid = dropped.filter(|(_, (_, at))| *at > client.sent);
-        asked.extend(unsaid.map(|(stream, (id, _))| (stream, id)));
+        let asked: Vec<_> = client.awaits().collect();
+        client.streams.clear();
+        client.dropped.clear();
         for (stream, id) in asked {
             let exchange = &mut self.exchanges[id];
             exchange.excuses.insert(Excuse::ClientLeft);
@@ -1984,6 +2007,7 @@ impl World {
             dead: false,
             reset: false,
             work: Work::default(),
+            still: Duration::ZERO,
             unsettled: Duration::ZERO,
         };
         self.links.insert(id, link);
@@ -2173,6 +2197,7 @@ impl World {
         };
         let exchange = &mut self.exchanges[id];
         exchange.quiet = link.work.age();
+        link.still = link.still.min(exchange.quiet);
         let mut attempts = exchange.attempts.iter_mut();
         let attempt = attempts.find(|attempt| (attempt.link, attempt.stream) == (link_id, stream));
         let attempt = attempt.expect("the one on this connection");
@@ -2241,6 +2266,7 @@ impl World {
             .expect("an accepted connection");
         let exchange = &mut self.exchanges[id];
         exchange.quiet = link.work.age();
+        link.still = link.still.min(exchange.quiet);
         let owner = link.client.get_or_insert(exchange.client);
         assert_eq!(*owner, exchange.client, "a connection serves two clients");
         let babbled = link.spoiled.is_some() && link.version == Version::Http1;
@@ -3047,6 +3073,7 @@ impl World {
         }
         for (id, link) in &mut self.links {
             link.work.time_passes(time);
+            link.still += time;
             link.unsettled += unsettled(&*link.peer, &self.network.connection(*id), time);
         }
         for id in self.live_links() {
@@ -3069,21 +3096,29 @@ impl World {
                 still[exchange.client] = still[exchange.client].min(exchange.still);
             }
         }
+        // A connection to a backend is given up on at its own time, whoever waits for it.
+        let connect_timeout = Duration::from_secs(self.config.connect_timeout.into());
+        let overdue = self.dialing.iter();
+        let overdue = overdue.filter(|(_, waited)| **waited + TICK >= connect_timeout);
+        let overdue: BTreeSet<usize> = overdue
+            .map(|(id, _)| cluster_of(self.network.connection(*id).peer))
+            .collect();
         for id in 0..self.exchanges.len() {
             let exchange = &self.exchanges[id];
             let client = &self.clients[exchange.client];
             if !self.network.connection(client.id).held {
                 continue;
             }
+            let dialed = exchange.cluster.is_some_and(|it| overdue.contains(&it));
             let still = exchange.still.min(still[exchange.client]);
             let links = self.links.values();
             let quiet = links
                 .filter(|link| link.client.is_none_or(|client| client == exchange.client))
-                .map(|link| link.work.quiet)
+                .map(Link::idle)
                 .chain([client.work.quiet])
                 .chain((client.version == Version::Http2).then_some(exchange.quiet.max(still)))
                 .max();
-            if !exchange.got.whole && quiet >= Some(silence) {
+            if !exchange.got.whole && (dialed || quiet >= Some(silence)) {
                 let in_hand = self.is_in_hand(id);
                 let exchange = &mut self.exchanges[id];
                 exchange.in_hand |= exchange.excuses.insert(Excuse::Silence) && in_hand;
@@ -3250,17 +3285,39 @@ impl World {
             })
     }
 
+    /// Whether the worker waits for the end of an answer that an HTTP/1.1 client has whole.
+    /// One without a body ends with its head there, but an HTTP/2 backend says apart that it
+    /// is done, and can send trailers before.
+    fn awaits_an_end(&self, number: usize) -> bool {
+        let mut exchanges = self.exchanges.iter().rev();
+        let last = exchanges.find(|exchange| exchange.client == number && exchange.got.whole);
+        // Not behind a page of the worker.
+        let last = last.filter(|exchange| exchange.got.head == Some(0));
+        let Some(attempt) = last.and_then(|exchange| exchange.attempts.last()) else {
+            return false;
+        };
+        let connection = self.network.connection(attempt.link);
+        let link = &self.links[&attempt.link];
+        let end = attempt.ended.or(link.peer.end_of(attempt.stream));
+        self.clients[number].version == Version::Http1
+            && link.version == Version::Http2
+            && connection.held
+            && end.is_none_or(|end| connection.read < end)
+    }
+
     /// A client that ended its stream, and waits for nothing that can still come, must see
     /// the end of its connection. Nothing else happens on it. The worker keeps nothing for
     /// one that went away either.
     fn check_ends(&self) {
         for (number, client) in self.clients.iter().enumerate() {
             let connection = self.network.connection(client.id);
-            let ends = client.streams.iter();
-            let ends = ends.map(|(it, id)| self.exchanges[*id].whole_at(client.peer.end_of(*it)));
+            let ends = client.awaits();
+            let ends = ends.map(|(it, id)| self.exchanges[id].whole_at(client.peer.end_of(it)));
             let mut whole = ends.flatten().filter(|end| *end <= client.sent);
-            let waits =
-                connection.unread > 0 || whole.next().is_some() || self.awaits_a_head(client);
+            let waits = connection.unread > 0
+                || whole.next().is_some()
+                || self.awaits_a_head(client)
+                || self.awaits_an_end(number);
             assert!(
                 !client.mute || client.ended || client.left || waits,
                 "client {number} ended its stream, and waits for the end of the connection"
@@ -3351,7 +3408,7 @@ impl Harness {
             true => SwarmConfig::draw(ctx, seed),
             false => SwarmConfig::full(),
         };
-        let world = World {
+        let mut world = World {
             network: network.clone(),
             random: random.clone(),
             config,
@@ -3384,6 +3441,14 @@ impl Harness {
             logged,
             verbose: run.verbose,
         };
+        log!(
+            world,
+            "timeouts: front {}s, back {}s, request {}s, connect {}s; {limits:?}",
+            world.config.front_timeout,
+            world.config.back_timeout,
+            world.config.request_timeout,
+            world.config.connect_timeout,
+        );
         let world = Rc::new(RefCell::new(world));
         let peers = Rc::downgrade(&world);
         network.meanwhile(move |_| {
@@ -3517,11 +3582,21 @@ impl Harness {
             let known = before.get(&client.id).map_or(0, |view| view.read);
             let read = world.network.connection(client.id).read;
             for (stream, id) in &client.streams {
-                let exchange = &mut world.exchanges[*id];
-                let more = client.peer.end_of(*stream).is_none_or(|end| known < end);
-                if more && read > known.max(exchange.head.start) {
-                    exchange.still = Duration::ZERO;
+                if client.peer.moves(*stream, known..read) {
+                    world.exchanges[*id].still = Duration::ZERO;
                 }
+            }
+        }
+        for (id, link) in &mut world.links {
+            let known = before.get(id).map_or(0, |view| view.read);
+            let read = world.network.connection(*id).read;
+            // What comes for a request that nobody waits for any more does not count.
+            let mut awaited = link.streams.iter().filter(|(_, id)| {
+                let client = &world.clients[world.exchanges[**id].client];
+                client.streams.values().any(|it| it == *id)
+            });
+            if awaited.any(|(stream, _)| link.peer.moves(*stream, known..read)) {
+                link.still = Duration::ZERO;
             }
         }
         for number in 0..world.clients.len() {

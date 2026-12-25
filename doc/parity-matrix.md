@@ -52,12 +52,12 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/2, reading headers](#http2-reading-headers) | 50 | 74 | 31 | 1 | 5 |
 | [HTTP/2, bodies](#http2-bodies) | 22 | 16 | 32 |  | 1 |
 | [HTTP/2, trailers](#http2-trailers) | 20 | 17 | 8 |  | 2 |
-| [HTTP/2, interim responses and responses without content](#http2-interim-responses-and-responses-without-content) | 15 | 4 | 15 |  |  |
-| [HTTP/2, writing messages](#http2-writing-messages) | 40 | 93 | 1 |  | 3 |
+| [HTTP/2, interim responses and responses without content](#http2-interim-responses-and-responses-without-content) | 16 | 4 | 15 |  | 1 |
+| [HTTP/2, writing messages](#http2-writing-messages) | 41 | 93 | 1 |  | 4 |
 | [HTTP/2, flow control](#http2-flow-control) | 35 | 42 | 14 | 3 | 1 |
 | [HTTP/2, scheduling and priorities](#http2-scheduling-and-priorities) | 38 | 65 | 17 |  | 2 |
 | [HTTP/2, streams](#http2-streams) | 38 | 41 | 26 | 3 | 1 |
-| [HTTP/2, GOAWAY and shutdown](#http2-goaway-and-shutdown) | 44 | 50 | 24 |  | 2 |
+| [HTTP/2, GOAWAY and shutdown](#http2-goaway-and-shutdown) | 45 | 50 | 24 |  | 3 |
 | [HTTP/2, timeouts](#http2-timeouts) | 27 | 21 | 15 | 1 | 3 |
 | [HTTP/2, flood protection](#http2-flood-protection) | 65 | 81 | 19 |  | 4 |
 | [HTTP/2, backend connections](#http2-backend-connections) | 35 | 28 | 21 |  | 6 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1348 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1351 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -1036,6 +1036,7 @@ The header block that ends a message.
 | The 100 Continue of an HTTP/1.1 backend is forwarded to the HTTP/2 client as its own HEADERS frame, before the final response<br><sub>`sozu_e2e::tests::h2_tests::test_h2_to_h1_1xx_informational_forwarded`</sub> |  | 1 |  |  |
 | Interim responses that a backend writes together with the final one are each forwarded, in order, and the final response still completes<br><sub>`sozu_e2e::tests::h2_tests::test_h2_to_h1_102_103_and_final_in_one_write`</sub><br><sub>`sozu_e2e::tests::h2_tests::test_h2_to_h1_103_and_final_in_one_write`</sub> |  | 2 |  |  |
 | An interim response other than 101 from an HTTP/2 backend reaches the client on its own, before the final response<br><sub>`sozu_e2e::tests::h2_security_header_injection::test_h2_backend_interim_response_reaches_the_client`</sub><br><sub>`sozu_lib::protocol::mux::pkawa::tests::a_101_response_is_a_stream_protocol_error`</sub> | 1 | 1 |  |  |
+| A final response head as long as a buffer reaches a client that has yet to take a long interim one from the same HTTP/2 backend<br><sub>**Gap:** In the initial state the two shared one buffer for an HTTP/1.1 client, which lost its response. `a_long_response_behind_a_long_interim_head_is_delivered` came with the fix.</sub> |  |  |  |  |
 | A 101 response from an HTTP/2 backend is refused with PROTOCOL_ERROR on its stream<br><sub>`sozu_lib::protocol::mux::pkawa::tests::a_101_response_is_a_stream_protocol_error`</sub> | 1 |  |  |  |
 | An HTTP/2 client whose HTTP/1.1 backend answers 101 receives 502, never :status 101 nor the bytes behind it<br><sub>`sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_h2_client_never_receives_a_101_from_an_h1_backend`</sub> |  | 1 |  |  |
 
@@ -1051,6 +1052,7 @@ A message turned into HEADERS, CONTINUATION and DATA.
 | The Host field is not forwarded as a regular field over HTTP/2<br><sub>`sozu_lib::protocol::mux::converter::tests::test_converter_filters_host_header`</sub> | 1 |  |  |  |
 | The Trailer field is not forwarded over HTTP/2<br><sub>`sozu_lib::protocol::mux::converter::tests::test_converter_filters_trailer_header`</sub> | 1 |  |  |  |
 | A TE field is forwarded over HTTP/2 with the value trailers, and removed with another value<br><sub>`sozu_lib::protocol::mux::converter::tests::test_converter_filters_te_non_trailers`</sub><br><sub>`sozu_lib::protocol::mux::converter::tests::test_converter_keeps_te_trailers`</sub> | 2 |  |  |  |
+| The Content-Length that an HTTP/1.1 backend puts in a 1xx or a 204 is not sent over HTTP/2<br><sub>**Gap:** The initial state forwarded it, and curl refused the whole response. `a_1xx_and_a_204_are_written_without_a_length` came with the fix.</sub> |  |  |  |  |
 | A field removed from a message is not sent over HTTP/2<br><sub>`sozu_lib::protocol::mux::converter::tests::test_converter_skips_elided_header`</sub> | 1 |  |  |  |
 | A field whose name holds a control or a non-ASCII byte is not sent over HTTP/2, and the message goes on without it<br><sub>`sozu_lib::protocol::mux::converter::tests::test_converter_skips_header_with_control_chars`</sub><br><sub>`sozu_lib::protocol::mux::converter::tests::test_converter_skips_header_with_high_bytes`</sub> | 2 |  |  |  |
 | A field whose value holds a CR, an LF, a NUL or another control character is not sent over HTTP/2, and the message goes on without it<br><sub>**Gap:** The tests of fields left out for a bad byte only put it in the name.</sub> |  |  |  |  |
@@ -1252,6 +1254,7 @@ How a connection ends without losing a request.
 | A client that aborts with an error GOAWAY in the middle of a response gets no more of it<br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_peer_goaway_during_response_body`</sub> |  | 1 |  |  |
 | An abrupt client disconnection, with or without GOAWAY, leaves the worker serving other clients and able to stop<br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_peer_goaway_during_response_body`</sub><br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_peer_goaway_protocol_error_then_rst_clean_drain`</sub><br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_session_teardown_clean_with_active_backends`</sub><br><sub>`sozu_e2e::tests::h2_security_session::e2e_session_tls_client_fin_not_truncated`</sub> |  | 4 |  |  |
 | A client that closes its sending side right after its request still receives the response<br><sub>`sozu_e2e::tests::h2_security_session::e2e_session_tls_client_fin_not_truncated`</sub> |  | 1 |  |  |
+| A client that leaves with its whole response ends its session at once, even if it never ended the stream of its request<br><sub>**Gap:** The initial state kept such a session until the frontend timeout. `a_client_that_half_closes_behind_its_whole_answer_closes_the_session_at_once` came with the fix.</sub> |  |  |  |  |
 | A client that half-closes during a drain still receives the rest of the frame being sent<br><sub>`sozu_lib::protocol::mux::h2::tests::a_half_closed_client_still_receives_the_frame_a_short_write_cut_while_draining`</sub> | 1 |  |  |  |
 | A Connection: close or HTTP/1.0 response of an HTTP/1.1 backend never closes the HTTP/2 client connection<br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_close_delimited_body_keeps_the_h2_connection`</sub><br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_content_length_with_connection_close_keeps_the_h2_connection`</sub><br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_http10_close_delimited_body_keeps_the_h2_connection`</sub> |  | 3 |  |  |
 | A closing connection stays open, for a client still there, until its pending TLS records are flushed<br><sub>`sozu_lib::protocol::mux::h2::tests::a_flush_that_does_not_drain_keeps_the_connection_open`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::a_force_disconnect_raised_inside_handle_read_is_settled_before_the_pass_returns`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::a_refused_goaway_flush_waits_for_the_kernel_edge_then_closes`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::a_rustls_frontend_in_error_state_stays_open_until_its_records_drain`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::a_rustls_frontend_in_goaway_stays_open_until_its_records_drain`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::force_disconnect_over_a_real_rustls_frontend_waits_for_the_records_to_drain`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::force_disconnect_re_arms_while_tls_records_are_pending`</sub><br><sub>`sozu_lib::protocol::mux::h2_close::tests::error_arm_is_exhaustive`</sub><br><sub>`sozu_lib::protocol::mux::h2_close::tests::force_disconnect_arm_is_exhaustive`</sub><br><sub>`sozu_lib::protocol::mux::h2_close::tests::goaway_after_flush_is_exhaustive_and_ignores_peer_gone`</sub><br><sub>`sozu_lib::protocol::mux::h2_close::tests::goaway_before_flush_is_exhaustive`</sub><br><sub>`sozu_lib::protocol::mux::h2_close::tests::no_site_closes_on_a_live_peer_with_records_pending`</sub> | 12 |  |  |  |

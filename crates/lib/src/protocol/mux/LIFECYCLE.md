@@ -405,10 +405,18 @@ from `Mux::ready`. Termination may be triggered by:
   (`crates/testing/e2e/src/tests/session_end_tests.rs`). While
   `Mux::frontend_exchange_in_flight` (`mod.rs`) holds — input is still
   unread (`Connection::has_unread_input`), a stream whose request was
-  received whole is open, or a page that Sōzu wrote itself has not all left —
-  the session serves the exchange and closes once
+  received whole owes a part of its response, or a page that Sōzu wrote itself
+  has not all left — the session serves the exchange and closes once
   the response is complete
-  ([#1779](https://github.com/sozu-proxy/sozu/issues/1779)). A request left
+  ([#1779](https://github.com/sozu-proxy/sozu/issues/1779)). A
+  `Content-Length: 0` makes an HTTP/2 request whole before its END_STREAM, and its
+  stream stays open behind the response for as long as the client does not end it.
+  That holds nothing once the response has left (`is_answered`, `h2.rs`), because
+  the EOF says that no END_STREAM follows. Pinned by
+  `a_client_that_half_closes_behind_its_whole_answer_closes_the_session_at_once`
+  (`mod.rs`). An HTTP/1.1 stream still holds there: when the last TLS records of a
+  101 have no room in the socket, its tunnel is to come. Pinned by
+  `crates/testing/sim/tests/websocket_pipe_walk.rs`. A request left
   incomplete at the client's EOF holds nothing, but the page that answers it
   already, a 400, a 408 or a 413, goes out whole. Pinned by
   `a_page_leaves_whole_whatever_its_client_does_meanwhile` (`mod.rs`), which also
@@ -2858,15 +2866,16 @@ further interim head is dropped the same way rather than refused: its block is
 decoded all the same, which keeps the HPACK table of the connection in step. A
 `100 Continue` is the exception. A client may wait for it to send its body, so
 when what comes behind it is one more interim head, that one is dropped and the
-100 queued again (`kawa::response::requeue_continue`). The bytes of a dropped head stay
-in the buffer until the encoded one leaves, so a backend that sends many long
-ones behind a stalled client can still have its final head refused for lack of
-room. When that final head is refused behind one
-the client has part of, `shared::end_stream_decision` resets the stream rather
-than write a 502 in the middle of a head. DATA in place of the final head is
-malformed (RFC 9113 §8.1): `ConnectionH2::handle_data_frame` resets the backend
-stream before it queues a byte, which an HTTP/1.1 client would have read as the
-start of a response.
+100 queued again (`kawa::response::requeue_continue`). The bytes of the encoded head
+move out of the buffer, so what follows has all of it: a long final head is not
+refused because a slow client still has a long interim one to take. That stops
+once more than a buffer of them is queued: a backend that goes on sending them to
+an HTTP/1.1 client that stalls can still have its final head refused for lack of
+room. When that final head is refused behind one the client has part of,
+`shared::end_stream_decision` resets the stream rather than write a 502 in the
+middle of a head. DATA in place of the final head is malformed (RFC 9113 §8.1):
+`ConnectionH2::handle_data_frame` resets the backend stream before it queues a
+byte, which an HTTP/1.1 client would have read as the start of a response.
 
 A response that fails while its head is parked behind an exhausted window ends
 with RST_STREAM. The arm of `ConnectionH2::poll_write_target` that resumes the
@@ -3190,6 +3199,15 @@ of any other status keeps it, as the same section allows. Pinned by
 (`crates/testing/sim/tests/kawa_h1_walk.rs`) and by
 `test_h1_a_response_without_content_says_no_transfer_encoding`
 (`crates/testing/e2e/src/tests/h1_security_tests.rs`).
+
+An H2 client gets no `content-length` in a 1xx or a 204, whichever protocol the
+backend speaks. A server MUST NOT send one there (RFC 9110 §8.6), but some
+HTTP/1.1 backends do, and a client built on nghttp2, such as curl, refuses the
+whole response for it. `drop_content_length`
+(`crates/kawa/src/protocol/h2/converter.rs`) takes it out as the head is written.
+An H1 client gets it as the backend sent it: it ends these responses at their
+head whatever the field says. Pinned by
+`a_1xx_and_a_204_are_written_without_a_length` (same file).
 
 A client that speaks HTTP/1.0 knows neither interim responses nor chunks.
 `ConnectionH1::fit_http10_client`, the last call before `kawa.prepare`, takes both

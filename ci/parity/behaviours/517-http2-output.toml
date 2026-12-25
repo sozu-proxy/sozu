@@ -35,6 +35,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "The Content-Length that an HTTP/1.1 backend puts in a 1xx or a 204 is not sent over HTTP/2"
+tests = []
+gap = "The initial state forwarded it, and curl refused the whole response. `a_1xx_and_a_204_are_written_without_a_length` came with the fix."
+
+[[behaviour]]
 name = "A field removed from a message is not sent over HTTP/2"
 tests = ["sozu_lib::protocol::mux::converter::tests::test_converter_skips_elided_header"]
 

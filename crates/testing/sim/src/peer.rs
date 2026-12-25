@@ -12,7 +12,7 @@
 pub mod http1;
 pub mod http2;
 
-use std::{collections::VecDeque, fmt};
+use std::{collections::VecDeque, fmt, ops::Range};
 
 /// The versions of HTTP that a peer can speak.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +164,13 @@ pub trait Endpoint {
     /// stream, and how much of it is still to come. HTTP/1.1 has no frames.
     fn frame_at(&self, _at: usize) -> Option<(u32, usize)> {
         None
+    }
+
+    /// Whether the other side read a piece of a message of `stream` in those bytes: over
+    /// HTTP/2, the end of a block of fields, or some of what a DATA frame holds. HTTP/1.1
+    /// has no frames.
+    fn moves(&self, _stream: u32, _read: Range<usize>) -> bool {
+        false
     }
 
     /// How much the other side may still send, on a stream or on the whole connection

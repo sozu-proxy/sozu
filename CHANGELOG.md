@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:long-response-behind-an-interim-head -->
+
+### Fixed
+
+- An HTTP/1.1 client that is slow to take a long interim head, such as a `103 Early Hints`, gets the response that its HTTP/2 backend sends right behind it, whatever its length. The two had to fit in one buffer together (`buffer_size`, 16,393 octets by default). When they did not, the client lost the response: its connection closed behind the interim head, or it got a 502.
+
+<!-- changelog-slot:served-client-that-leaves -->
+
+### Fixed
+
+- The session of an HTTP/2 client that closes its connection ends at once when the client has its whole response, and had announced `content-length: 0` without ending the stream of its request. It kept its place, its buffers and its connections to the backends until `front_timeout`, 60 seconds by default.
+
+<!-- changelog-slot:length-of-a-204-over-h2 -->
+
+### Fixed
+
+- An HTTP/2 client gets the response of an HTTP/1.1 backend that puts a `Content-Length` in an interim response (`100`, `103`), or one other than 0 in a `204`. A server must not send the field there (RFC 9110 §8.6). Sōzu forwarded it, and curl, like any client built on nghttp2, then refused the whole response: `Invalid HTTP header field was received`. Sōzu now leaves it out over HTTP/2. Over HTTP/1.1 it is still forwarded.
+
 <!-- changelog-slot:listed-private-keys -->
 
 ### Security

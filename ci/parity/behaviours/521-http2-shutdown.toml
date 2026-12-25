@@ -183,6 +183,11 @@ name = "A client that closes its sending side right after its request still rece
 tests = ["sozu_e2e::tests::h2_security_session::e2e_session_tls_client_fin_not_truncated"]
 
 [[behaviour]]
+name = "A client that leaves with its whole response ends its session at once, even if it never ended the stream of its request"
+tests = []
+gap = "The initial state kept such a session until the frontend timeout. `a_client_that_half_closes_behind_its_whole_answer_closes_the_session_at_once` came with the fix."
+
+[[behaviour]]
 name = "A client that half-closes during a drain still receives the rest of the frame being sent"
 tests = [
   "sozu_lib::protocol::mux::h2::tests::a_half_closed_client_still_receives_the_frame_a_short_write_cut_while_draining",

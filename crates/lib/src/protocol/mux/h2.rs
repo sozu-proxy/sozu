@@ -578,7 +578,7 @@ fn waits_for_window(kawa: &GenericHttpStream, window: i32) -> bool {
 
 /// Whether the client was sent the whole response of `stream`. Its request
 /// may still be on its way.
-fn is_answered(stream: &Stream) -> bool {
+pub(super) fn is_answered(stream: &Stream) -> bool {
     kawa::response::holds_whole_response(&stream.back) && stream.back.is_completed()
 }
 

@@ -86,6 +86,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "A final response head as long as a buffer reaches a client that has yet to take a long interim one from the same HTTP/2 backend"
+tests = []
+gap = "In the initial state the two shared one buffer for an HTTP/1.1 client, which lost its response. `a_long_response_behind_a_long_interim_head_is_delivered` came with the fix."
+
+[[behaviour]]
 name = "A 101 response from an HTTP/2 backend is refused with PROTOCOL_ERROR on its stream"
 tests = ["sozu_lib::protocol::mux::pkawa::tests::a_101_response_is_a_stream_protocol_error"]
 
