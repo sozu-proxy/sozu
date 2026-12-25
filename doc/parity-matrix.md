@@ -52,7 +52,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/2, reading headers](#http2-reading-headers) | 50 | 74 | 31 | 1 | 5 |
 | [HTTP/2, bodies](#http2-bodies) | 22 | 16 | 32 |  | 1 |
 | [HTTP/2, trailers](#http2-trailers) | 20 | 17 | 8 |  | 2 |
-| [HTTP/2, interim responses and responses without content](#http2-interim-responses-and-responses-without-content) | 15 | 4 | 15 |  |  |
+| [HTTP/2, interim responses and responses without content](#http2-interim-responses-and-responses-without-content) | 16 | 4 | 15 |  | 1 |
 | [HTTP/2, writing messages](#http2-writing-messages) | 41 | 93 | 1 |  | 4 |
 | [HTTP/2, flow control](#http2-flow-control) | 35 | 42 | 14 | 3 | 1 |
 | [HTTP/2, scheduling and priorities](#http2-scheduling-and-priorities) | 38 | 65 | 17 |  | 2 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1350 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1351 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -1036,6 +1036,7 @@ The header block that ends a message.
 | The 100 Continue of an HTTP/1.1 backend is forwarded to the HTTP/2 client as its own HEADERS frame, before the final response<br><sub>`sozu_e2e::tests::h2_tests::test_h2_to_h1_1xx_informational_forwarded`</sub> |  | 1 |  |  |
 | Interim responses that a backend writes together with the final one are each forwarded, in order, and the final response still completes<br><sub>`sozu_e2e::tests::h2_tests::test_h2_to_h1_102_103_and_final_in_one_write`</sub><br><sub>`sozu_e2e::tests::h2_tests::test_h2_to_h1_103_and_final_in_one_write`</sub> |  | 2 |  |  |
 | An interim response other than 101 from an HTTP/2 backend reaches the client on its own, before the final response<br><sub>`sozu_e2e::tests::h2_security_header_injection::test_h2_backend_interim_response_reaches_the_client`</sub><br><sub>`sozu_lib::protocol::mux::pkawa::tests::a_101_response_is_a_stream_protocol_error`</sub> | 1 | 1 |  |  |
+| A final response head as long as a buffer reaches a client that has yet to take a long interim one from the same HTTP/2 backend<br><sub>**Gap:** In the initial state the two shared one buffer for an HTTP/1.1 client, which lost its response. `a_long_response_behind_a_long_interim_head_is_delivered` came with the fix.</sub> |  |  |  |  |
 | A 101 response from an HTTP/2 backend is refused with PROTOCOL_ERROR on its stream<br><sub>`sozu_lib::protocol::mux::pkawa::tests::a_101_response_is_a_stream_protocol_error`</sub> | 1 |  |  |  |
 | An HTTP/2 client whose HTTP/1.1 backend answers 101 receives 502, never :status 101 nor the bytes behind it<br><sub>`sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_h2_client_never_receives_a_101_from_an_h1_backend`</sub> |  | 1 |  |  |
 

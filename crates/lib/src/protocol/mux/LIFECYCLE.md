@@ -2866,15 +2866,16 @@ further interim head is dropped the same way rather than refused: its block is
 decoded all the same, which keeps the HPACK table of the connection in step. A
 `100 Continue` is the exception. A client may wait for it to send its body, so
 when what comes behind it is one more interim head, that one is dropped and the
-100 queued again (`kawa::response::requeue_continue`). The bytes of a dropped head stay
-in the buffer until the encoded one leaves, so a backend that sends many long
-ones behind a stalled client can still have its final head refused for lack of
-room. When that final head is refused behind one
-the client has part of, `shared::end_stream_decision` resets the stream rather
-than write a 502 in the middle of a head. DATA in place of the final head is
-malformed (RFC 9113 §8.1): `ConnectionH2::handle_data_frame` resets the backend
-stream before it queues a byte, which an HTTP/1.1 client would have read as the
-start of a response.
+100 queued again (`kawa::response::requeue_continue`). The bytes of the encoded head
+move out of the buffer, so what follows has all of it: a long final head is not
+refused because a slow client still has a long interim one to take. That stops
+once more than a buffer of them is queued: a backend that goes on sending them to
+an HTTP/1.1 client that stalls can still have its final head refused for lack of
+room. When that final head is refused behind one the client has part of,
+`shared::end_stream_decision` resets the stream rather than write a 502 in the
+middle of a head. DATA in place of the final head is malformed (RFC 9113 §8.1):
+`ConnectionH2::handle_data_frame` resets the backend stream before it queues a
+byte, which an HTTP/1.1 client would have read as the start of a response.
 
 A response that fails while its head is parked behind an exhausted window ends
 with RST_STREAM. The arm of `ConnectionH2::poll_write_target` that resumes the

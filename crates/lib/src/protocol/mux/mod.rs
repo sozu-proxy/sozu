@@ -9804,6 +9804,80 @@ mod tests {
         }
     }
 
+    /// An HTTP/2 backend is read while the client still takes an interim head: its
+    /// response can come behind that head, and be as long as a buffer all the same.
+    ///
+    /// The two had one buffer to share for an HTTP/1.1 client. A response that did not
+    /// fit in what the interim head left was refused: the client got a 502, or saw its
+    /// connection close behind the interim head.
+    ///
+    /// TO SEE THIS RED: in `kawa::response::reopen_behind_interim_head`
+    /// (`crates/kawa/src/protocol/response.rs`), empty the storage only when nothing
+    /// is queued; the HTTP/1.1 client gets a 502, or 100 octets.
+    #[test]
+    fn a_long_response_behind_a_long_interim_head_is_delivered() {
+        // With the rest of its head, a buffer.
+        const LONG: usize = 16384 - b"103x-long".len();
+
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let mut head = |status: &[u8], filler: u8, flags: u8| {
+            let block = encoder.encode([
+                (&b":status"[..], status),
+                (&b"x-long"[..], &[filler; LONG][..]),
+            ]);
+            // It does not fit in one frame.
+            let (first, rest) = block.split_at(16_000);
+            let parts = [(1, flags, first), (9, parser::FLAG_END_HEADERS, rest)];
+            let frames = parts.map(|(kind, flags, part)| {
+                let mut frame = (part.len() as u32).to_be_bytes()[1..].to_vec();
+                frame.extend([kind, flags, 0, 0, 0, 1]);
+                frame.extend_from_slice(part);
+                frame
+            });
+            frames.concat()
+        };
+        let interim = head(b"103", b'a', 0);
+        let response = head(b"200", b'b', parser::FLAG_END_STREAM);
+
+        for (http2, room) in [(true, 0), (true, 100), (false, 0), (false, 100)] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, _) = memory_exchange(&pool, http2, true);
+            memory_backend(&mut mux).socket_handler_mut().arrived = interim.clone();
+            memory_pass(&mut mux, room);
+            memory_backend(&mut mux).socket_handler_mut().arrived = response.clone();
+            memory_pass(&mut mux, 0);
+            memory_pass(&mut mux, usize::MAX);
+
+            let sent = &mux.frontend.socket_handler_mut().sent;
+            let mut fields = Vec::new();
+            if http2 {
+                let mut decoder = crate::protocol::mux::hpack::Decoder::new();
+                let mut block = Vec::new();
+                let frames = h2_frames(sent).into_iter();
+                for (_, flags, _, part) in frames.filter(|frame| matches!(frame.0, 1 | 9)) {
+                    block.extend_from_slice(part);
+                    if flags & parser::FLAG_END_HEADERS != 0 {
+                        let decoded = decoder.decode_with_cb(&block, |name, value| {
+                            if &*name == b"x-long" {
+                                fields.push(value.to_vec());
+                            }
+                        });
+                        decoded.expect("the client reads every field block");
+                        block.clear();
+                    }
+                }
+                assert!(h2_stream_ended(sent, 1), "the response is whole");
+            } else {
+                let lines = sent.split(|byte| *byte == b'\n');
+                let lines = lines.filter_map(|line| line.strip_prefix(b"x-long: "));
+                fields.extend(lines.map(|value| value.trim_ascii_end().to_vec()));
+                assert!(sent.ends_with(b"\r\n\r\n"), "the response is whole");
+            }
+            let whole = [vec![b'a'; LONG], vec![b'b'; LONG]];
+            assert!(fields == whole, "both heads reach it: {http2} {room}");
+        }
+    }
+
     /// The access log of a request that a timer ended names that timer, not
     /// the place that retired the stream: a 504 sent after `back_timeout`
     /// reads `backend_timeout`, where `H1::Complete` would read like any

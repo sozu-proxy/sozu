@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:long-response-behind-an-interim-head -->
+
+### Fixed
+
+- An HTTP/1.1 client that is slow to take a long interim head, such as a `103 Early Hints`, gets the response that its HTTP/2 backend sends right behind it, whatever its length. The two had to fit in one buffer together (`buffer_size`, 16,393 octets by default). When they did not, the client lost the response: its connection closed behind the interim head, or it got a 502.
+
 <!-- changelog-slot:served-client-that-leaves -->
 
 ### Fixed

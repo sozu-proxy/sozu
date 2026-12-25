@@ -6,7 +6,7 @@
 //! head, so [`crate::Kawa::is_terminated`] does not say that a response is over:
 //! [`holds_whole_response`] does.
 
-use crate::{AsBuffer, Block, Flags, Kawa, ParsingPhase, StatusLine, Store, Version};
+use crate::{AsBuffer, Block, Flags, Kawa, OutBlock, ParsingPhase, StatusLine, Store, Version};
 
 /// Whether a response of status `code` has no content by definition: a 1xx, a
 /// 204 or a 304 (RFC 9110 §6.4.1).
@@ -81,13 +81,20 @@ pub fn holds_bytes_behind_interim_head<T: AsBuffer>(kawa: &Kawa<T>) -> bool {
 /// ([`holds_bytes_behind_interim_head`]).
 ///
 /// An interim head already encoded for the client stays queued, and the
-/// response is encoded behind it. One that is not is dropped: `kawa` holds a
-/// single status line, and a client about to receive the response needs no
-/// interim one (RFC 9110 §15.2). When what follows is not the response but
-/// another interim head, a dropped `100 Continue` comes back in its place
-/// ([`requeue_continue`]). The two can be there together, when a second
-/// interim head came behind the first. Both converters encode a head whole,
-/// so `blocks` never holds the rest of a head `out` starts.
+/// response is encoded behind it. The bytes of that head leave the storage for
+/// an allocation of their own: the response may need all of the storage, and
+/// nobody can ask the backend to send it later. One that is not encoded is
+/// dropped: `kawa` holds a single status line, and a client about to receive
+/// the response needs no interim one (RFC 9110 §15.2). When what follows is not
+/// the response but another interim head, a dropped `100 Continue` comes back in
+/// its place ([`requeue_continue`]). The two can be there together, when a
+/// second interim head came behind the first. Both converters encode a head
+/// whole, so `blocks` never holds the rest of a head `out` starts.
+///
+/// Once more than the size of the storage is queued apart from it, the next heads
+/// stay there, and what follows has only the rest of it: a backend that keeps
+/// sending them to an HTTP/1.1 client that stalls does not fill the memory. What an
+/// HTTP/2 client has yet to take is never in the storage.
 pub fn reopen_behind_interim_head<T: AsBuffer>(kawa: &mut Kawa<T>) -> bool {
     if !kawa.is_terminated() || !holds_interim_head(kawa) {
         return false;
@@ -98,12 +105,22 @@ pub fn reopen_behind_interim_head<T: AsBuffer>(kawa: &mut Kawa<T>) -> bool {
     );
     // [`Kawa::clear`], but for what is queued and for `consumed`, which says
     // whether the client has part of it.
-    let out = std::mem::take(&mut kawa.out);
+    let mut out = std::mem::take(&mut kawa.out);
     let consumed = kawa.consumed;
     kawa.clear();
-    if out.is_empty() {
-        // Nothing points into the storage any more, and the response may need
-        // all of it.
+    let apart = out.iter().map(|block| match block {
+        OutBlock::Store(Store::Slice(_) | Store::Detached(_) | Store::Static(_)) => 0,
+        OutBlock::Store(store) => store.len(),
+        OutBlock::Delimiter => 0,
+    });
+    if apart.sum::<usize>() <= kawa.storage.capacity() {
+        let buffer = kawa.storage.buffer();
+        for block in &mut out {
+            if let OutBlock::Store(store) = block {
+                *store = std::mem::replace(store, Store::Empty).capture(buffer);
+            }
+        }
+        // Nothing points into it any more.
         kawa.storage.clear();
     }
     kawa.out = out;
@@ -160,7 +177,7 @@ pub fn requeue_continue<T: AsBuffer>(kawa: &mut Kawa<T>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{h1, Buffer, Kind, SliceBuffer};
+    use crate::{h1, Buffer, Kind, Pair, SliceBuffer};
 
     fn make_kawa(buf: &mut [u8]) -> Kawa<SliceBuffer<'_>> {
         Kawa::new(Kind::Response, Buffer::new(SliceBuffer(buf)))
@@ -304,6 +321,73 @@ mod tests {
                 parse_into(&mut kawa, EARLY_HINTS);
             }
             assert_eq!(queued(&mut kawa), EARLY_HINTS);
+        }
+    }
+
+    /// A response has the whole storage, whatever the client has yet to take of the
+    /// interim head before it. That one can be longer than the storage, in its HTTP/1.1
+    /// form and with the fields that a proxy adds.
+    ///
+    /// TO SEE THIS RED: in `reopen_behind_interim_head`, empty the storage only when
+    /// nothing is queued; the response has no room behind the 103. Or count the
+    /// `Store::Slice` and the `Store::Static` as well.
+    #[test]
+    fn a_response_has_the_whole_storage_behind_a_queued_interim_head() {
+        let link = "h".repeat(128);
+        let hints = format!("HTTP/1.1 103 FromH2\r\nLink: {link}\r\nX-Id: 1\r\n\r\n");
+        let response = format!("HTTP/1.1 204 Any\r\nX-Final: {}\r\n\r\n", "f".repeat(90));
+        for taken in [0, 1, 40, hints.len() - 1, hints.len()] {
+            let mut buf = [b'h'; 128];
+            let mut kawa = make_kawa(&mut buf);
+            kawa.storage.fill(128);
+            let link = Store::new_slice(kawa.storage.buffer(), kawa.storage.data());
+            kawa.detached.status_line = StatusLine::Response {
+                version: Version::V11,
+                code: 103,
+                status: Store::Static(b"103"),
+                reason: Store::Static(b"FromH2"),
+            };
+            kawa.push_block(Block::StatusLine);
+            for (key, val) in [("Link", link), ("X-Id", Store::from_slice(b"1"))] {
+                let key = Store::Static(key.as_bytes());
+                kawa.push_block(Block::Header(Pair { key, val }));
+            }
+            kawa.push_block(Block::Flags(Flags {
+                end_body: false,
+                end_chunk: false,
+                end_header: true,
+                end_stream: false,
+            }));
+            kawa.parsing_phase = ParsingPhase::Terminated;
+            assert_eq!(queued(&mut kawa), hints);
+            kawa.consume(taken);
+            assert!(reopen_behind_interim_head(&mut kawa));
+            assert_eq!(kawa.storage.available_space(), 128, "taken={taken}");
+            parse_into(&mut kawa, &response);
+            assert!(holds_whole_response(&kawa), "taken={taken}");
+            let expected = format!("{}{response}", &hints[taken..]);
+            assert_eq!(queued(&mut kawa), expected, "taken={taken}");
+            kawa.consume(expected.len());
+            assert!(kawa.is_completed(), "taken={taken}");
+        }
+    }
+
+    /// Interim heads do not pile up in memory when a client stalls: once they take more
+    /// than the size of the storage, the next ones have to fit behind the last.
+    ///
+    /// TO SEE THIS RED: in `reopen_behind_interim_head`, drop the comparison with the
+    /// capacity of the storage; the storage is always empty.
+    #[test]
+    fn queued_interim_heads_never_fill_the_memory() {
+        let mut buf = [0; 128];
+        let mut kawa = make_kawa(&mut buf);
+        for heads in 1..=7 {
+            parse_into(&mut kawa, EARLY_HINTS);
+            assert_eq!(queued(&mut kawa).len(), heads * EARLY_HINTS.len());
+            assert!(reopen_behind_interim_head(&mut kawa));
+            // Each has 26 octets that are not constants, so five of them pass 128.
+            let room = 128 - EARLY_HINTS.len() * heads.saturating_sub(5);
+            assert_eq!(kawa.storage.available_space(), room, "{heads}");
         }
     }
 
