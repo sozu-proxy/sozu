@@ -16,14 +16,17 @@ use sozu_command_lib::{
     channel::Channel,
     proto::command::{
         ListenerType, Request, ResponseContent, ResponseStatus, WorkerRequest, WorkerResponse,
-        request::RequestType,
+        request::RequestType, response_content::ContentType,
     },
     ready::Ready,
     scm_socket::{Listeners, ScmSocket},
     state::ConfigState,
 };
 
-use crate::objects::{Listener, active_listeners};
+use crate::{
+    events::backend_event,
+    objects::{Listener, active_listeners},
+};
 
 /// The end of a process, as its parent sees it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -112,6 +115,10 @@ pub struct Worker {
     pub farewell: Option<String>,
     /// It wrote something that the main process has not read.
     pub has_spoken: bool,
+    /// How many events it told of its backends.
+    pub events: u32,
+    /// Those that the main process had read when its last turn ended.
+    pub events_read: u32,
     /// It runs, and does nothing more.
     pub is_frozen: bool,
     /// It did all that it was asked, in time.
@@ -154,6 +161,8 @@ impl Worker {
             draining: None,
             farewell: None,
             has_spoken: false,
+            events: 0,
+            events_read: 0,
             is_frozen: false,
             is_sound: true,
             is_ready: false,
@@ -247,6 +256,17 @@ impl Worker {
             status: ResponseStatus::Processing.into(),
             message: String::new(),
             content: None,
+        });
+    }
+
+    /// Tell of a backend, as `push_event` does (`crates/lib/src/server.rs`).
+    pub fn tell(&mut self) {
+        self.events += 1;
+        self.say(WorkerResponse {
+            id: "EVENT".to_owned(),
+            status: ResponseStatus::Processing.into(),
+            message: String::new(),
+            content: Some(ContentType::Event(backend_event(self.events)).into()),
         });
     }
 

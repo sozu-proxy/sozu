@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use sozu_command_lib::proto::command::{ResponseStatus, request::RequestType};
 
 use crate::{
+    events::SUBSCRIBED,
     files::read_records,
     history::{Kind, Order},
     machine::Machine,
@@ -72,6 +73,7 @@ fn verb_of(request: &RequestType) -> Option<&'static str> {
         RequestType::UpgradeWorker(_) => "worker_upgraded",
         RequestType::UpgradeMain(_) => "main_upgraded",
         RequestType::SoftStop(_) | RequestType::HardStop(_) => "sozu_stop_requested",
+        RequestType::SubscribeEvents(_) => SUBSCRIBED,
         _ => unreachable!("no client sends {request:?}"),
     })
 }
@@ -189,11 +191,13 @@ impl Trail {
     }
 
     /// The main process wrote the lines that it owed, in this order, and no other one.
-    pub fn check(&mut self) {
+    /// Returns them.
+    pub fn check(&mut self) -> Vec<Value> {
         let mut text = String::new();
         self.file.read_to_string(&mut text).expect("the new lines");
         let lines = text.lines().map(serde_json::from_str::<Value>);
         let mut lines = lines.map(|line| line.expect("an object")).peekable();
+        let mut written = Vec::new();
         for due in self.due.drain(..) {
             let expected = &due.line;
             let is_there = lines.peek().is_some_and(|line| says(line, expected));
@@ -208,6 +212,7 @@ impl Trail {
             let session = &line["session_ulid"];
             let known = self.sessions.entry(client).or_insert(session.to_owned());
             assert_eq!(known, session, "the session of client {client}");
+            written.push(line.to_owned());
             if let Some(order) = due.order {
                 let fields = line.as_object_mut().expect("an object");
                 fields.retain(|name, _| !OF_ITS_OWN.contains(&name.as_str()));
@@ -217,5 +222,11 @@ impl Trail {
         if let Some(line) = lines.next() {
             panic!("the trail says {line} for nothing");
         }
+        written
+    }
+
+    /// Whether `line` is about the order of `client`.
+    pub fn is_of(&self, line: &Value, client: usize) -> bool {
+        line["client_id"] == client - self.first_client
     }
 }

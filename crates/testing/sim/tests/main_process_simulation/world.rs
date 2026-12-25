@@ -10,20 +10,23 @@ use std::{
 
 use mio::{Token, net::UnixListener};
 use moonpool_walk::{Rng, sometimes};
+use serde_json::Value;
 use sozu::command::server::{CommandHub, ServerState, Unsettled, WorkerId};
 use sozu_command_lib::{
     channel::Channel,
     config::Config,
     proto::command::{
-        ClusterHashes, HardStop, Request, Response, ResponseStatus, RunState, SoftStop,
+        ClusterHashes, EventKind, HardStop, Request, Response, ResponseStatus, RunState, SoftStop,
         WorkerResponses, request::RequestType, response_content::ContentType,
     },
     state::ConfigState,
 };
 
 use crate::{
-    FOLLOWED, KEPT, LEASED_BY_SOME, LISTENS_AGAIN, LOADED, MAIN_STOPPED, MAIN_UPGRADED,
-    NEVER_ANSWERED, NONE_STARTS, SAVED_LAST, STOP_GIVEN_UP, TWO_AT_ONCE, UNDONE_LATE, UPGRADED,
+    FOLLOWED, HEARD_FROM_BOTH, KEPT, LEASED_BY_SOME, LISTENS_AGAIN, LOADED, MAIN_STOPPED,
+    MAIN_UPGRADED, NEVER_ANSWERED, NONE_STARTS, SAVED_LAST, STOP_GIVEN_UP, TWO_AT_ONCE,
+    UNDONE_LATE, UPGRADED,
+    events::{Fate, SUBSCRIBED, Subscriber},
     files::{self, CONFIGURATION, SAVED_STATE, read_records},
     history::{History, Kind, STOP_TASK, Tally},
     machine::{
@@ -72,6 +75,8 @@ pub enum Waiting {
     Known(ResponseStatus),
     /// The main process refused to look at it for now, or did not manage to hand over.
     TurnedAway,
+    /// Nothing more: it listens to the events.
+    Events(Box<Subscriber>),
 }
 
 /// The replacement of a worker that a client asked for.
@@ -119,6 +124,16 @@ impl Client {
             _ => None,
         }
     }
+
+    /// Whether it listens to the events, or asked to.
+    pub fn listens(&self) -> bool {
+        match &self.waiting {
+            Some(Waiting::Unread(request)) => {
+                matches!(request.request_type, Some(RequestType::SubscribeEvents(_)))
+            }
+            waiting => matches!(waiting, Some(Waiting::Events(_))),
+        }
+    }
 }
 
 pub struct World {
@@ -156,6 +171,15 @@ pub struct World {
     false_starts: u32,
     /// The workers that took orders, and had not left, when the last turn ended.
     were_there: BTreeSet<WorkerId>,
+    /// Those that the main process had not given up by then.
+    were_kept: BTreeSet<WorkerId>,
+    /// The workers that died or were launched without an order, as the main process
+    /// learnt it.
+    fates: Vec<Fate>,
+    /// How many of these it had learnt before this turn.
+    earlier_fates: usize,
+    /// What the clients that listen were told in this turn.
+    heard: Vec<(usize, Response)>,
     /// The workers that a client had replaced since the last rest, and how many
     /// processes had been launched by the first time.
     upgraded: BTreeMap<WorkerId, u32>,
@@ -225,6 +249,10 @@ impl World {
             pause: None,
             false_starts: 0,
             were_there: BTreeSet::new(),
+            were_kept: BTreeSet::new(),
+            fates: Vec::new(),
+            earlier_fates: 0,
+            heard: Vec::new(),
             upkeep: BTreeSet::new(),
             upgraded: BTreeMap::new(),
             abandoned: BTreeSet::new(),
@@ -274,7 +302,10 @@ impl World {
     fn restart(&mut self) {
         for (id, client) in &self.clients {
             assert!(
-                matches!(client.waiting, None | Some(Waiting::Unread(_))),
+                matches!(
+                    client.waiting,
+                    None | Some(Waiting::Unread(_) | Waiting::Events(_))
+                ),
                 "the main process leaves, and client {id} waits: {:?}",
                 client.waiting
             );
@@ -308,6 +339,8 @@ impl World {
         self.upkeep.clear();
         self.stop = None;
         self.has_a_start();
+        self.were_kept.clear();
+        self.fates.clear();
         self.upgraded.clear();
         self.abandoned.clear();
         self.excused.clear();
@@ -391,12 +424,13 @@ impl World {
             self.check_count();
         }
         self.collect();
-        self.trail.check();
+        self.tell_events();
         self.machine.is_stopping.set(self.stop.is_some());
         if flow == ControlFlow::Break(false) {
             sometimes!(self.doubts.state_to_save, SAVED_LAST);
             assert!(!self.unsettled.state_to_save, "a change is lost");
             self.check_followed();
+            self.check_events();
             self.restart();
         }
         let workers = self.machine.workers.borrow();
@@ -410,6 +444,7 @@ impl World {
         let sessions = self.hub.workers.values();
         let cut_off = sessions.filter(|session| session.channel.readiness.is_hup());
         self.cut_off = cut_off.map(|session| session.id).collect();
+        self.were_kept = self.kept().collect();
     }
 
     /// The main process ends, and the one that it launched goes on in its place.
@@ -436,6 +471,8 @@ impl World {
         close_descriptors(&mut old);
         let is_busy = self.history.open_entries().next().is_some();
         sometimes!(is_busy, MAIN_UPGRADED);
+        let mut clients = self.clients.values();
+        sometimes!(clients.any(Client::listens), HEARD_FROM_BOTH);
         self.history.hand_over(self.machine.restored_at.get());
         self.has_diverged = true;
         self.machine.note(Event::TookOver);
@@ -480,9 +517,13 @@ impl World {
         let unproven = &self.doubts.unproven_exits;
         self.unproven.retain(|worker| unproven.contains(worker));
         let requests = self.unread_requests();
+        self.earlier_fates = self.fates.len();
+        self.learn_fates(&reported);
         for token in reported {
             if let Some(session) = self.hub.workers.get(&token) {
-                self.dying.remove(&session.id);
+                let id = session.id;
+                self.dying.remove(&id);
+                self.learn_end(id);
                 continue;
             }
             if token == Token(0) {
@@ -504,7 +545,65 @@ impl World {
         }
         self.unproven.clear();
         sometimes!(requests > self.unread_requests() + 1, TWO_AT_ONCE);
+        // Once it has cut its link with a worker that runs, it reads nothing of it.
+        let sessions = self.hub.workers.values();
+        let cut_off = sessions.filter(|session| session.channel.readiness.is_hup());
+        let cut_off: BTreeSet<u32> = cut_off
+            .map(|session| self.machine.number(session.id))
+            .collect();
+        for (number, worker) in self.machine.workers.borrow_mut().iter_mut() {
+            let is_lost = worker.is_running() && cut_off.contains(number);
+            if !unread.contains(number) && !is_lost {
+                worker.events_read = worker.events;
+            }
+        }
         unread
+    }
+
+    /// The workers that the main process has not given up.
+    fn kept(&self) -> impl Iterator<Item = WorkerId> {
+        let sessions = self.hub.workers.values();
+        let kept = sessions.filter(|session| session.run_state != RunState::Stopped);
+        kept.map(|session| session.id)
+    }
+
+    /// What became of the workers in this turn, but for those whose end the main process
+    /// learns from what was `reported`.
+    fn learn_fates(&mut self, reported: &[Token]) {
+        let launched = self.machine.relaunched.take().into_iter();
+        self.fates.extend(launched.map(|worker| Fate {
+            kind: EventKind::WorkerRelaunched,
+            worker,
+            is_told: Some(true),
+        }));
+        let sessions = reported.iter().map(|token| self.hub.workers.get(token));
+        let ids = sessions.flatten().map(|session| session.id);
+        let read: BTreeSet<_> = ids.filter(|id| !self.dying.contains(id)).collect();
+        let known: Vec<_> = self.were_kept.difference(&read).copied().collect();
+        for worker in known {
+            self.learn_end(worker);
+        }
+    }
+
+    /// The main process may have learnt in this turn that `worker` has died, or had it
+    /// killed.
+    fn learn_end(&mut self, worker: WorkerId) {
+        let is_kept = self.kept().any(|id| id == worker);
+        if is_kept || !self.were_kept.remove(&worker) {
+            return;
+        }
+        // One that was told to leave ends as it should.
+        let workers = self.machine.workers.borrow();
+        let has_farewell = workers[&self.machine.number(worker)].farewell.is_some();
+        self.fates.push(Fate {
+            kind: EventKind::WorkerKilled,
+            worker,
+            is_told: if self.stop.is_some() || has_farewell {
+                Some(false)
+            } else {
+                (!self.upgraded.contains_key(&worker)).then_some(true)
+            },
+        });
     }
 
     /// The workers among `reported` that the main process had already killed at the time
@@ -567,6 +666,12 @@ impl World {
                 self.check_saved(path);
                 self.unloaded = None;
                 return Waiting::Known(ResponseStatus::Ok);
+            }
+            RequestType::SubscribeEvents(_) => {
+                let workers = self.machine.workers.borrow();
+                let missed = self.earlier_fates..self.fates.len();
+                let subscriber = Subscriber::new(workers.iter(), missed);
+                return Waiting::Events(Box::new(subscriber));
             }
             RequestType::QueryClustersHashes(_) => Kind::Hashes(hashes(&self.history.state)),
             RequestType::Status(_) => {
@@ -1210,6 +1315,9 @@ impl World {
         let client = self.clients.get_mut(&id).expect("a client");
         if status == ResponseStatus::Processing {
             assert!(client.waiting.is_some(), "client {id} waits for nothing");
+            if client.listens() {
+                self.heard.push((id, response));
+            }
             return;
         }
         let waiting = client.waiting.take();
@@ -1229,6 +1337,7 @@ impl World {
                 self.killed(&response.message);
                 status
             }
+            Some(Waiting::Events(_)) => panic!("client {id} is told that its events are over"),
             Some(Waiting::TurnedAway) => ResponseStatus::Failure,
             Some(Waiting::TakeOver) => ResponseStatus::Ok,
             Some(Waiting::Stop) => self.end_of_stop(&response.message),
@@ -1241,6 +1350,37 @@ impl World {
         };
         let message = &response.message;
         assert_eq!(status, expected, "client {id} is told {message:?}");
+    }
+
+    /// The main process wrote the trail, and told the clients that listen of it, and of the
+    /// workers.
+    fn tell_events(&mut self) {
+        let lines = self.trail.check();
+        let is_start = |line: &Value| line["verb"] == SUBSCRIBED;
+        for (id, client) in &mut self.clients {
+            if let Some(Waiting::Events(subscriber)) = &mut client.waiting {
+                for line in &lines {
+                    subscriber.follows(line, is_start(line) && self.trail.is_of(line, *id));
+                }
+            }
+        }
+        for (id, response) in self.heard.drain(..) {
+            let client = self.clients.get_mut(&id).expect("a client");
+            let Some(Waiting::Events(subscriber)) = &mut client.waiting else {
+                panic!("client {id} is told of an event before it listens");
+            };
+            subscriber.hears(response, |worker| self.machine.number(worker), &self.fates);
+        }
+    }
+
+    /// The main process has told the clients that listen all that it knows.
+    fn check_events(&self) {
+        let workers = self.machine.workers.borrow();
+        for client in self.clients.values() {
+            if let Some(Waiting::Events(subscriber)) = &client.waiting {
+                subscriber.check(workers.iter(), &self.fates);
+            }
+        }
     }
 
     /// What a client is told of the order `index`, which is over: whether it is a
@@ -1351,7 +1491,7 @@ impl World {
         assert_ne!(self.hub.run_state, ServerState::Stopping, "it stops");
         for (id, client) in &self.clients {
             let may_wait = match &client.waiting {
-                None | Some(Waiting::Unread(_)) => true,
+                None | Some(Waiting::Unread(_) | Waiting::Events(_)) => true,
                 Some(Waiting::Known(_) | Waiting::TurnedAway | Waiting::TakeOver) => false,
                 Some(Waiting::Upgrade(_)) => self.stop.is_none(),
                 Some(Waiting::Stop) => self.stop.as_ref().is_some_and(|s| !s.is_given_up),
@@ -1360,6 +1500,7 @@ impl World {
             let waiting = &client.waiting;
             assert!(may_wait, "client {id} was not told: {waiting:?}");
         }
+        self.check_events();
         self.check_alarm(sleep);
         self.machine.note(Event::Slept {
             at: self.machine.clock.get(),
@@ -1453,7 +1594,8 @@ impl World {
         assert_eq!(*unsettled, Unsettled::default(), "it sleeps for ever");
         self.check_followed();
         for (id, client) in &self.clients {
-            assert!(client.waiting.is_none(), "client {id} waits for ever");
+            let is_served = matches!(client.waiting, None | Some(Waiting::Events(_)));
+            assert!(is_served, "client {id} waits for ever");
         }
         self.machine.note(Event::AtRest {
             at: self.machine.clock.get(),

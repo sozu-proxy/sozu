@@ -8,13 +8,13 @@ use sozu_command_lib::{
     channel::Channel,
     proto::command::{
         ClusterHashes, HardStop, MetricDetail, QueryClustersHashes, Request, RunState,
-        SetMetricDetail, SoftStop, Status, UpgradeMain, WorkerMetricDetailStatus, WorkerRequest,
-        request::RequestType, response_content::ContentType,
+        SetMetricDetail, SoftStop, Status, SubscribeEvents, UpgradeMain, WorkerMetricDetailStatus,
+        WorkerRequest, request::RequestType, response_content::ContentType,
     },
 };
 
 use crate::{
-    CLIENTS, LEFT_UNREAD, PATIENCE,
+    CLIENTS, LEFT_UNREAD, LISTENERS, PATIENCE,
     files::{self, CONFIGURATION, OTHER_STATE, RELOAD, SAVED_STATE, draw_change},
     history::{Answer, Reception},
     machine::{Event, Fault, shuffle},
@@ -106,6 +106,20 @@ impl World {
                 }
                 self.worker_works(number, !at_once);
             }
+            if !at_once {
+                self.worker_tells(number);
+            }
+        }
+    }
+
+    /// Now and then, a backend of the worker `number` goes away.
+    fn worker_tells(&mut self, number: u32) {
+        let mut workers = self.machine.workers.borrow_mut();
+        let worker = workers.get_mut(&number).expect("a worker");
+        let is_serving = worker.is_running() && worker.is_ready && !worker.is_frozen;
+        if is_serving && self.machine.rng.borrow_mut().chance(1, 8) {
+            worker.tell();
+            self.is_stirred = true;
         }
     }
 
@@ -434,6 +448,14 @@ impl World {
         }
     }
 
+    pub fn client_listens(&mut self) {
+        let clients = self.clients.values();
+        if clients.filter(|client| client.listens()).count() < LISTENERS {
+            let mut rng = self.machine.rng.borrow_mut().fork();
+            self.client_sends(RequestType::SubscribeEvents(SubscribeEvents {}), &mut rng);
+        }
+    }
+
     /// The workers that still run although the main process gave up on the stop of the
     /// service, since it cannot tell that they have ended.
     fn workers_in_the_way(&self) -> Vec<u32> {
@@ -484,9 +506,11 @@ impl World {
             .filter(|(_, client)| client.waiting.is_none())
             .map(|(id, _)| *id)
             .collect();
+        let asking = self.clients.values().filter(|client| !client.listens());
+        let is_full = asking.count() == CLIENTS;
         let id = match rng.pick(&idle) {
-            Some(id) if self.clients.len() == CLIENTS || rng.chance(3, 4) => *id,
-            _ if self.newcomer.is_some() || self.clients.len() == CLIENTS => return,
+            Some(id) if is_full || rng.chance(3, 4) => *id,
+            _ if self.newcomer.is_some() || is_full => return,
             _ => {
                 let id = self.arrivals;
                 self.arrivals += 1;

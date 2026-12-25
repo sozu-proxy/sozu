@@ -216,6 +216,8 @@ pub struct Machine {
     pub launch_failures: Cell<u32>,
     /// How many of the next workers cannot start.
     pub false_starts: Cell<u32>,
+    /// The workers that it launched by itself.
+    pub relaunched: RefCell<Vec<WorkerId>>,
     /// The last launch of this turn that the main process decided by itself: when, and
     /// whether it failed.
     pub replacement: Cell<Option<(Duration, bool)>>,
@@ -312,6 +314,7 @@ impl Machine {
             launches: Cell::default(),
             launch_failures: Cell::default(),
             false_starts: Cell::default(),
+            relaunched: RefCell::default(),
             replacement: Cell::default(),
             faults: RefCell::new(faults),
             troubles: Cell::default(),
@@ -438,6 +441,7 @@ impl Machine {
             .retain(|generation, _| *generation >= next);
         if is_fresh {
             self.numbers.borrow_mut().clear();
+            self.relaunched.borrow_mut().clear();
             self.launch_failures.set(0);
             self.false_starts.set(0);
             self.signals.set(0);
@@ -653,6 +657,9 @@ impl System for Host {
             machine.note(Event::LaunchFailed(launch.id));
             return Err(WorkerError::Fork(Errno::EAGAIN));
         }
+        if machine.woke_at.get().is_some() {
+            machine.relaunched.borrow_mut().push(launch.id);
+        }
         let number = machine.launches.get() + 1;
         machine.launches.set(number);
         let (channel, peer) = Channel::generate_nonblocking(
@@ -704,6 +711,11 @@ impl System for Host {
     fn kill_worker(&self, pid: pid_t) -> Result<(), Errno> {
         let machine = &self.machine;
         let id = machine.with_worker(pid, |worker| {
+            assert!(
+                worker.parent == self.generation && !worker.is_reaped,
+                "another process may have the number of worker {} by now",
+                worker.id
+            );
             worker.is_killed |= worker.is_running();
             worker.id
         });
