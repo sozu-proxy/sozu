@@ -270,19 +270,53 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   none of them is mistaken for one. An HTTP/1.1 close-delimited response is
   forwarded as the backend sent it, its `Connection` options aside (above),
   with no `Connection` line added: its
-  framing already tells the client the body ends with the close. Two kinds of
-  such responses are told apart (`may_end_too_early`), because some clients
-  end their body earlier, and would send their next request while Sōzu still
-  forwards what this backend sends: one that asks for `keep-alive`, which
-  Varnish takes for an empty body, and one with a `Transfer-Encoding` line that
-  names `chunked` anywhere (`names_chunked_coding`), as in `chunked, identity`
-  or in a line `chunked` followed by another one, which nginx before 1.23,
-  Varnish or curl end at the last chunk. Their `Connection` options are merged
-  into a line ending in `close`, as for an HTTP/1.0 response below, so no
-  client sends another request on the connection. Pinned by
+  framing already tells the client the body ends with the close.
+
+  Some clients end a response before Sōzu does. They would send their next
+  request on the connection while Sōzu still forwards what this backend sends,
+  and read it as the answer, so these responses announce the close
+  (`may_end_too_early`): their `Connection` options are merged into a line
+  ending in `close`, as for an HTTP/1.0 response below, and no client sends
+  another request on the connection. They are of three kinds:
+
+  - A 205, unless it states a length of zero (`is_read_as_empty`). RFC 9110
+    §15.3.6 forbids content in it, but RFC 9112 §6.3, which ends a 204 and a 304
+    at their head, does not end a 205 there, so a backend that writes some has
+    it forwarded. Chromium, Apache HttpClient 4 and Ruby's `Net::HTTP` do end a
+    205 at its head. An empty chunked body counts as content, because its last
+    chunk would be left on the connection. `Net::HTTP` reads a 305, a deprecated
+    status (RFC 9110 §15.4.6), as it does a 205.
+  - A response with a `Content-Range` that does not name its `Content-Length`
+    (`content_range_length`). wget and aria2 end the content at the length of
+    the range, or at the complete length behind its `/`, whatever length the
+    response states, and wget does so in chunks too. `Net::HTTP` does when the
+    response states none. The content of a 206 is as long as its range (RFC 9110
+    §15.3.7.1), so an honest one keeps the connection, unless it comes in
+    chunks: nothing tells the length of those from the head.
+  - A close-delimited response whose status is not a 2xx, which wget ends at
+    its head; one with a `Content-Encoding`, which aria2 ends with the
+    compressed stream; one that asks for `keep-alive`, which Varnish takes for
+    an empty body; and one with a `Transfer-Encoding` line that names `chunked`
+    anywhere (`names_chunked_coding`), as in `chunked, identity` or in a line
+    `chunked` followed by another one, which nginx before 1.23, Varnish or curl
+    end at the last chunk.
+
+  Behind the first two kinds the callback clears `keep_alive_frontend` too,
+  since nothing else would close the connection behind a response that has a
+  length or chunks. It cannot see that the head of a response read over HTTP/2
+  ends the stream, so one of them that states no length closes the connection
+  even when it is empty. Pinned by
+  `a_response_that_a_client_may_end_early_announces_the_close`,
   `an_unframed_response_that_asks_for_keep_alive_announces_the_close` and
   `a_response_that_names_chunked_without_being_chunked_announces_the_close`
-  (`editor.rs`), and by the e2e tests of the same names in `mux_tests.rs`.
+  (`editor.rs`), by the e2e tests of the last two names in `mux_tests.rs`, by
+  `test_h1_a_response_that_a_client_may_end_early_ends_the_connection`
+  (`crates/testing/e2e/src/tests/h1_security_tests.rs`) and, behind an H2
+  backend, by `an_h1_client_keeps_its_connection_behind_an_h2_response_it_reads_whole`
+  (`crates/lib/src/protocol/mux/h1.rs`) and
+  `test_a_205_with_content_from_an_h2_backend_closes_the_h1_client`
+  (`crates/testing/e2e/src/tests/h2_security_header_injection.rs`).
+
   A response whose codings end with `chunked` and then empty elements, as in
   `chunked,` or in a line `chunked` followed by an empty one, is not among
   them: a recipient ignores empty elements (RFC 9110 §5.6.1), so kawa reads
@@ -292,7 +326,8 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   `a_response_that_ends_with_empty_codings_is_chunked` (`editor.rs`) and
   `test_h2_chunked_body_behind_an_empty_coding_is_decoded`
   (`h2_correctness_tests.rs`).
-  The cleared flag is what sends a backend EOF into
+
+  The cleared `keep_alive_backend` is what sends a backend EOF into
   `ConnectionH1::terminate_close_delimited` (`crates/lib/src/protocol/mux/h1.rs`),
   where only a body with neither `Content-Length` nor chunked coding ends
   cleanly: a body the close cut short ends in `ParsingPhase::Error`,
@@ -302,10 +337,12 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   client connection after the response, cleanly ended or not:
   `ConnectionH1::handle_write` keeps the connection only while both
   `keep_alive_frontend` and `keep_alive_backend` hold (RFC 9112 §9.6,
-  sozu-proxy/sozu#1642). The callback clears `keep_alive_frontend` itself for
-  an HTTP/1.0 client only (below): `HttpContext` also serves H2 frontends,
-  where that flag sends a GOAWAY (`ConnectionH2::write_streams`,
-  `crates/lib/src/protocol/mux/h2.rs`).
+  sozu-proxy/sozu#1642). The callback clears `keep_alive_frontend` itself
+  behind a response that a client may end early (above) and for an HTTP/1.0
+  client (below). An H2 client keeps its connection all the same: `HttpContext` also
+  serves H2 frontends, but `ConnectionH2::write_streams`
+  (`crates/lib/src/protocol/mux/h2.rs`) does not read that flag
+  (sozu-proxy/sozu#1740).
 
   The status line carries Sōzu's own version, not the backend's (RFC 9110
   §6.2, sozu-proxy/sozu#16). kawa's H1 converter writes `HTTP/1.1` for

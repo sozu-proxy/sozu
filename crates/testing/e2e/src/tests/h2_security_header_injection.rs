@@ -1620,6 +1620,61 @@ fn test_a_request_sent_before_the_end_of_an_h2_response_is_served() {
     );
 }
 
+/// An H2 backend answers 205 and writes content all the same. HTTP/2 frames it,
+/// so nothing is wrong on that side, but some H1 clients end a 205 at its head
+/// and would read the content as the answer to their next request: the client
+/// is told of the close, which Sōzu makes behind the whole content while the
+/// backend connection stays open. The H1 twin is
+/// `test_h1_a_response_that_a_client_may_end_early_ends_the_connection`
+/// (`h1_security_tests.rs`).
+fn try_a_205_with_content_from_an_h2_backend_closes_the_h1_client() -> State {
+    let (mut worker, backend, mut h1_backend, front) =
+        setup_h1_front_with_raw_h2_backend("H2-205-CONTENT-H1");
+    backend.set_status("205");
+    backend.set_body_with_delay("content", Duration::ZERO);
+    // Its close must not be what ends the client connection.
+    backend.set_hold(Duration::from_secs(10));
+
+    let mut client = TcpStream::connect(front).expect("could not connect");
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut answer = Vec::new();
+    let end = client.read_to_end(&mut answer);
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    drop(client);
+    drop(backend);
+    h1_backend.stop_and_get_aggregator();
+    worker.hard_stop();
+    worker.wait_for_server_stop();
+
+    if end.is_ok()
+        && answer.starts_with("HTTP/1.1 205 ")
+        && answer.contains("\r\nConnection: close\r\n")
+        && answer.ends_with("\r\n\r\n7\r\ncontent\r\n0\r\n\r\n")
+    {
+        State::Success
+    } else {
+        println!("a 205 with content: end={end:?} answer={answer:?}");
+        State::Fail
+    }
+}
+
+#[test]
+fn test_a_205_with_content_from_an_h2_backend_closes_the_h1_client() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H1->H2: a 205 with content announces the close of the client connection",
+            try_a_205_with_content_from_an_h2_backend_closes_the_h1_client
+        ),
+        State::Success
+    );
+}
+
 /// An H2 backend answers a `method` request with `:status` `status` and no
 /// `content-length`, then ends the stream with a trailer HEADERS frame; a
 /// second request on the same keep-alive H1 client connection, routed to an

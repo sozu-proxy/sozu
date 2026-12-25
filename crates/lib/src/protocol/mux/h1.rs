@@ -6603,6 +6603,76 @@ mod tests {
         }
     }
 
+    /// An H1 client keeps its connection behind the response of an HTTP/2
+    /// backend, unless it may end that response early. The head is judged
+    /// before its framing is settled, so a length of zero and a status without
+    /// content are read from the head itself, and a `content-range` is held
+    /// against `content-length` in whichever order the two fields come. A `205`
+    /// that states no length may still have content.
+    ///
+    /// TO SEE THIS RED, leave `BodySize::Length(0)` or `status_has_no_content`
+    /// out of `may_have_content` in `HttpContext::on_response_headers`
+    /// (`crates/lib/src/protocol/kawa_h1/editor.rs`).
+    #[test]
+    fn an_h1_client_keeps_its_connection_behind_an_h2_response_it_reads_whole() {
+        // (fields of the response, keeps the client connection)
+        let cases = [
+            (
+                ":status: 206\ncontent-length: 5\ncontent-range: bytes 0-4/5",
+                true,
+            ),
+            (
+                ":status: 206\ncontent-range: bytes 0-4/5\ncontent-length: 5",
+                true,
+            ),
+            (
+                ":status: 206\ncontent-length: 5\ncontent-range: bytes 0-0/1",
+                false,
+            ),
+            (
+                ":status: 206\ncontent-range: bytes 0-0/1\ncontent-length: 5",
+                false,
+            ),
+            (
+                ":status: 416\ncontent-range: bytes */5\ncontent-length: 0",
+                true,
+            ),
+            (":status: 304\ncontent-range: bytes 0-0/1", true),
+            (":status: 103\ncontent-range: bytes 0-0/1", true),
+            (":status: 205\ncontent-length: 0", true),
+            (":status: 205\ncontent-length: 5", false),
+            (":status: 205", false),
+        ];
+        for (fields, is_kept) in cases {
+            let mut pool = Pool::with_capacity(1, 1, 4096);
+            let checkout = pool
+                .checkout()
+                .expect("the test pool must hand out a buffer");
+            let mut kawa: super::super::GenericHttpStream =
+                kawa::Kawa::new(kawa::Kind::Response, kawa::Buffer::new(checkout));
+            let mut context = test_http_context(Ulid::generate());
+            let mut head = Vec::new();
+            let mut encoder = super::super::hpack::Encoder::new();
+            for field in fields.lines() {
+                let (name, value) = field.rsplit_once(": ").expect("premise: a field");
+                encoder.encode_header_into((name.as_bytes(), value.as_bytes()), &mut head);
+            }
+            let (_, result) = kawa::h2::headers::decode_head(
+                &mut super::super::hpack::Decoder::new(),
+                &mut kawa,
+                &head,
+                false,
+                kawa::h2::headers::FieldBlockLimits {
+                    max_list_size: 4096,
+                    max_fields: 3,
+                },
+                &mut context,
+            );
+            assert_eq!(result, Ok(()), "{fields:?}");
+            assert_eq!(context.keep_alive_frontend, is_kept, "{fields:?}");
+        }
+    }
+
     /// What kawa's H1 serializer writes to an H1 client for the header
     /// section `head` of an H2 backend response to a `method` request, whose
     /// HEADERS frame carries END_STREAM if `end_stream`, and whether the
