@@ -2223,6 +2223,12 @@ impl ConnectionH1 {
                 // pooled onto it as that body (RFC 9112 §9.3,
                 // sozu-proxy/sozu#1721).
                 //
+                // The request must not have announced the close of this
+                // connection, which then carries no other one (RFC 9112
+                // §9.6), whatever the response says
+                // (`HttpContext::record_upgrade_request`,
+                // `crates/lib/src/protocol/kawa_h1/editor.rs`).
+                //
                 // The backend must also have sent nothing past its response.
                 // RFC 9112 §9.2: data received on a connection that has no
                 // outstanding request is not a valid response, and the
@@ -2251,6 +2257,7 @@ impl ConnectionH1 {
                 // - a backend that does not read the trailers of a request
                 //   takes them for the next one, and answers them.
                 let exchange_complete = stream_context.keep_alive_backend
+                    && !stream_context.upgrade_closes_backend
                     && !stream_context.response_has_two_framings
                     && !stream_context.request_has_trailers
                     && holds_whole_response(&stream.back)
@@ -3408,6 +3415,7 @@ mod tests {
             request_has_two_framings: false,
             request_has_trailers: false,
             response_has_two_framings: false,
+            upgrade_closes_backend: false,
             client_is_http10: false,
             sticky_session_found: None,
             method: None,
@@ -4989,6 +4997,44 @@ mod tests {
                 "a request in {request_phase:?} (unwritten bytes: {unwritten}) must {}pool the backend connection",
                 if expect_pooled { "" } else { "not " }
             );
+        }
+    }
+
+    /// A backend that was told that the connection closes behind the request
+    /// gets no other one, even when its response keeps the connection: RFC 9112
+    /// §9.6 lets it ignore what comes next.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::end_stream`, drop
+    /// `upgrade_closes_backend` from `exchange_complete`.
+    #[test]
+    fn a_backend_told_that_the_connection_closes_is_not_pooled() {
+        for closes in [false, true] {
+            let mut fixture = linked_backend_connection();
+            let BackendReadFixture {
+                context,
+                frontend,
+                client,
+                backend_peer,
+                ..
+            } = &mut fixture;
+            feed_backend(
+                backend_peer,
+                client,
+                context,
+                frontend,
+                FIRST_RESPONSE,
+                |context| context.streams[0].back.is_terminated(),
+            );
+            let stream = &mut context.streams[0];
+            stream.front.parsing_phase = kawa::ParsingPhase::Terminated;
+            stream.context.upgrade_closes_backend = closes;
+            assert!(stream.context.keep_alive_backend, "the response keeps it");
+            client.end_stream(0, context);
+            let is_pooled = matches!(
+                client.position,
+                Position::Client(_, _, BackendStatus::KeepAlive)
+            );
+            assert_eq!(is_pooled, !closes);
         }
     }
 

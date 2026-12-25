@@ -595,6 +595,7 @@ mod tests {
             request_has_two_framings: false,
             request_has_trailers: false,
             response_has_two_framings: false,
+            upgrade_closes_backend: false,
             client_is_http10: false,
             sticky_session_found: None,
             method: None,

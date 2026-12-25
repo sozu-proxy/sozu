@@ -176,7 +176,7 @@ impl<T: AsBuffer> Kawa<T> {
     }
 
     /// The header lines among `blocks`, taken from this message, without the elided ones.
-    fn lines_among<'a>(
+    pub(crate) fn lines_among<'a>(
         &'a self,
         blocks: impl Iterator<Item = &'a Block>,
     ) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {

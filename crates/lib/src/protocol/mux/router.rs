@@ -9102,6 +9102,61 @@ mod upgrade_request_tests {
         );
     }
 
+    /// The close behind an upgrade that has a body
+    /// (`HttpContext::upgrade_closes_backend`) follows the edits of the operator
+    /// too, and is announced in the head, which is closed by then. The backend
+    /// connection closes when, and only when, the request that leaves says so.
+    ///
+    /// TO SEE THIS RED: drop the `HttpContext::record_upgrade_request`
+    /// re-read at the end of `apply_request_rewrites_and_headers`; have
+    /// `record_upgrade_request` forget the close it announced, or keep it
+    /// whatever the edits left; or have
+    /// `kawa::h1::connection::merge_connection_options_into_close` push its line
+    /// behind the last block.
+    #[test]
+    fn operator_request_edits_decide_whether_an_upgrade_closes_the_backend() {
+        const POST: &str = "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n";
+        const UPGRADE: &str = "Upgrade: websocket\r\nConnection: Upgrade\r\n";
+        for (fields, edits, connection) in [
+            (UPGRADE, vec![edit("X-Tenant", "acme")], "upgrade, close"),
+            (
+                UPGRADE,
+                vec![edit("Connection", ""), edit("Connection", "upgrade")],
+                "upgrade, close",
+            ),
+            (
+                "",
+                vec![edit("Upgrade", "websocket"), edit("Connection", "upgrade")],
+                "upgrade, close",
+            ),
+            // The close was announced before the edit, and still is.
+            (UPGRADE, vec![edit("Upgrade", "")], "upgrade, close"),
+            (UPGRADE, vec![edit("Connection", "")], ""),
+        ] {
+            let mut pool = Pool::with_capacity(1, 1, 4096);
+            let request = format!("{POST}{fields}\r\nhello");
+            let (mut kawa, mut context) = parsed(&mut pool, request.as_bytes());
+            assert_eq!(
+                context.upgrade_closes_backend,
+                !fields.is_empty(),
+                "premise"
+            );
+            apply_request_rewrites_and_headers(&mut kawa, &mut context, None, None, &edits);
+            let closes = !connection.is_empty();
+            assert_eq!(
+                context.upgrade_closes_backend, closes,
+                "{fields:?} {edits:?}"
+            );
+            let expected = closes.then(|| format!("connection: {connection}"));
+            let lines = forwarded_lines(&mut kawa);
+            assert_eq!(
+                field(&lines, "connection"),
+                expected.iter().collect::<Vec<_>>(),
+                "{fields:?} {edits:?}: {lines:?}"
+            );
+        }
+    }
+
     /// An operator edit that replaces the protocols `Upgrade` offers also
     /// replaces the offer a backend 101 is judged against
     /// (`HttpContext::upgrade_offer`): the 101 must name what the backend
