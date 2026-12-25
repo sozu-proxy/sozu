@@ -768,6 +768,12 @@
 
 - The access log has a line for each TCP session that Sōzu ends itself: one that reaches `front_timeout`, `back_timeout` or `connect_timeout`, that finds no backend, whose client is at its limit of connections, or that a soft stop or `sozu cluster close-sessions` closes. A WebSocket session that one of these last two closes has its line too. None of them left a trace there, nor in `access_logs.count`, `request_time` and `service_time`. The message of the line says what ended the session: see [`doc/configure.md`](doc/configure.md#access-log-message-field-on-timeout). A session whose client leaves while Sōzu calls the backend that its server name chose has a line as well.
 
+<!-- changelog-slot:proxy-metrics-without-labels -->
+
+### Fixed
+
+- With `metrics.detail = "process"` or `"frontend"`, `bytes_in` and `bytes_out` of the proxy count the bytes of the clients only, as at the other levels, and `request_time` and `service_time` have one sample for each request. Without its labels, what Sōzu records for a backend under the same names was added to them: an HTTP request and its answer counted on both sides, and each request twice in the two times. `back_bytes_in` and `back_bytes_out` have the bytes of the backends at every level.
+
 <!-- changelog-slot:late-listener-copies -->
 
 ### Fixed

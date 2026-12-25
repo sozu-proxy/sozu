@@ -6973,6 +6973,15 @@ Each level is a SUPERSET of the previous one:
 | `cluster`  | Keeps `cluster_id`, drops `backend_id`. **Default** — preserves the historical pre-knob behaviour.                                                                                                                                 | The current shape of every existing dashboard.                                                             |
 | `backend`  | Keeps both labels. Highest cardinality.                                                                                                                                                                                            | Per-backend SLOs / hotspot debugging when the cluster has few backends.                                    |
 
+At `process` and `frontend`, what Sōzu records for a cluster or a backend goes
+to the metric of the proxy that has the same name: `requests` is then the total
+over all the clusters. Four metrics have a value of the proxy at every level,
+which stays as it is: `bytes_in`, `bytes_out`, `request_time` and
+`service_time`. Four gauges say nothing there, because each cluster or backend
+writes over the value of the others: `backend.available`,
+`cluster.available_backends`, `cluster.total_backends` and
+`health_check.healthy_backends`. Read those from `cluster` up.
+
 Memory note for `Time` histograms: per-bucket counters are `Histogram<u64>`
 (widened from `Histogram<u32>` to avoid saturation at sustained
 high-RPS — `u32` saturates a single popular bucket in ≈72 minutes at

@@ -74,6 +74,22 @@ fn filter_labels_for_detail<'a>(
     (out_cluster, out_backend)
 }
 
+/// Whether the proxy has its own value of this metric, recorded besides the one of a cluster
+/// or a backend for the same event.
+///
+/// That value is whole without theirs. For `bytes_in` and `bytes_out` it is not even about the
+/// same bytes: what the clients sent and got for the proxy, what the backend sent and got for a
+/// backend.
+fn is_whole_for_the_proxy(label: &str) -> bool {
+    matches!(
+        label,
+        names::backend::BYTES_IN
+            | names::backend::BYTES_OUT
+            | names::event_loop::REQUEST_TIME
+            | names::event_loop::SERVICE_TIME
+    )
+}
+
 /// Map a numeric HTTP status code to its dedicated counter name, if any.
 ///
 /// Returns `Some("http.status.<code>")` for the eighteen status codes Sōzu
@@ -1126,8 +1142,13 @@ impl Subscriber for Aggregator {
         // CLI view consistent with what statsd receives on the wire. Reads
         // `effective` (max of the configured floor and any active leases),
         // which is recomputed off the hot path.
+        let of_a_cluster = cluster_id.is_some();
         let (cluster_id, backend_id) =
             filter_labels_for_detail(self.effective, cluster_id, backend_id);
+        // Without its label it would add to a value that the proxy already has.
+        if of_a_cluster && cluster_id.is_none() && is_whole_for_the_proxy(label) {
+            return;
+        }
         if let Some(ref mut net) = self.network.as_mut() {
             net.receive_metric(label, cluster_id, backend_id, metric.to_owned());
         }

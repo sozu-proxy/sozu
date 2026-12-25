@@ -2836,6 +2836,59 @@ mod session_metrics_tests {
         metrics.mark_request_start();
         assert_eq!(metrics.start_wall_ns(), Some(1_126_000_000));
     }
+
+    /// The proxy counts a session once, whatever the level of detail: the bytes of its client
+    /// and not those of its backend, one `request_time` and one `service_time`. What only a
+    /// cluster and a backend record goes to the proxy at a level that drops their labels.
+    ///
+    /// TO SEE THIS RED: drop the early return of `Aggregator::receive_metric`
+    /// (`crates/lib/src/metrics/mod.rs`). At `Process` and `Frontend`, `bytes_in` is then 75.
+    #[test]
+    fn the_proxy_counts_a_session_once_at_every_level_of_detail() {
+        use sozu_command::{
+            config::MetricDetailLevel::{Backend, Cluster, Frontend, Process},
+            proto::command::filtered_metrics::Inner,
+        };
+
+        for (detail, requests) in [(Process, 1), (Frontend, 1), (Cluster, 0), (Backend, 0)] {
+            // The metrics are those of a thread.
+            let recorded = std::thread::spawn(move || {
+                metrics::METRICS.with(|metrics| metrics.borrow_mut().set_up_detail(detail));
+                let mut session = SessionMetrics::new(None);
+                session.backend_id = Some("of-the-cluster".into());
+                session.backend_connected();
+                (session.backend_bin, session.backend_bout) = (70, 50);
+                count!(names::backend::BYTES_IN, 5);
+                count!(names::backend::BYTES_OUT, 7);
+                session.register_end_of_session(&LogContext {
+                    session_id: Ulid::generate(),
+                    request_id: None,
+                    cluster_id: Some("a-cluster"),
+                    backend_id: session.backend_id.as_deref(),
+                });
+                metrics::METRICS.with(|metrics| metrics.borrow_mut().dump_local_proxy_metrics())
+            });
+            let recorded = recorded.join().expect("the session ends");
+
+            let of_the_proxy = [
+                (names::backend::BYTES_IN, 5),
+                (names::backend::BYTES_OUT, 7),
+                (names::event_loop::REQUEST_TIME, 1),
+                (names::event_loop::SERVICE_TIME, 1),
+                (names::backend::REQUESTS, requests),
+                (names::backend::RESPONSE_TIME, requests),
+            ];
+            for (name, expected) in of_the_proxy {
+                let metric = recorded.get(name).and_then(|metric| metric.inner.as_ref());
+                let found = match metric {
+                    Some(Inner::Count(count)) => *count,
+                    Some(Inner::Percentiles(times)) => times.samples as i64,
+                    other => other.map_or(0, |other| panic!("{name}: {other:?}")),
+                };
+                assert_eq!(found, expected, "{name} at {detail:?}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
