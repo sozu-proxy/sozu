@@ -254,6 +254,12 @@
 
 - A session whose TLS connection broke behind the handshake closes at once, and the client is told why. When a record of the client did not open, or when the client sent a fatal alert, Sōzu read nothing more but kept the session until its timeout: `front_timeout`, 60 s by default, or twice that with HTTP/2. The alert that says why left with that timeout, and never with HTTP/1.1. A WebSocket tunnel already closed at once.
 
+<!-- changelog-slot:end-of-stream-with-the-handshake -->
+
+### Fixed
+
+- An HTTP/2 client that ends its stream in the last flight of its TLS 1.3 handshake, together with its request, has its connection closed at once too when the response waits for a flow-control window. Sōzu read the request of that flight, and not the end of the stream behind it. It then waited for a window that no `WINDOW_UPDATE` could open any more, and kept the connection for 5 seconds, until it gave up on the acknowledgement of its settings. The simulation of the beginning of a session found it.
+
 <!-- changelog-slot:websocket-late-drain -->
 
 ### Fixed

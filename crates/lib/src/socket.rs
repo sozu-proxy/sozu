@@ -907,15 +907,16 @@ pub struct RecvMemory {
 }
 
 impl RecvMemory {
-    /// The memory a session starts with once its handshake is over. `drained`
-    /// is what the handshake proved: a `recv` that answered short or EAGAIN
-    /// dropped READABLE from its event, and only a delivered event with
+    /// The memory a session starts with once its handshake is over, from the
+    /// `event` that the handshake leaves. A `recv` that answered short or
+    /// EAGAIN dropped READABLE from it, and only a delivered event with
     /// READABLE put it back (`handshake_read`, `crates/lib/src/protocol/rustls.rs`).
-    /// A handshake closes on HUP or ERROR, so none was seen.
-    pub fn after_handshake(drained: bool) -> Self {
+    /// A client can end its stream with the last flight of its handshake, and
+    /// its HUP is then in the event.
+    pub fn after_handshake(event: Ready) -> Self {
         RecvMemory {
-            drained,
-            hup_seen: false,
+            drained: !event.is_readable(),
+            hup_seen: event.is_hup() || event.is_error(),
         }
     }
 

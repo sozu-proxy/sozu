@@ -1440,6 +1440,7 @@ const JOINED: &str = "the bytes behind a PROXY header came with it";
 const EARLY: &str = "a request came with the end of the handshake";
 const ASKED_AGAIN: &str = "a proxy asked for a second ClientHello";
 const PIECES: &str = "a session waits for the rest of an HTTP/2 preface";
+const HURRIED: &str = "a client ended its stream with the end of its handshake";
 const LEFT: &str = "a client that ended its stream got its answer";
 const GONE: &str = "a client left before its request was whole";
 const LATE: &str = "a client had no time left for its request";
@@ -1707,6 +1708,8 @@ impl Worker {
         sometimes!(came_with(Stage::Header, client.header), JOINED);
         let handshake = client.handshake.unwrap_or(usize::MAX);
         sometimes!(came_with(Stage::Handshake, handshake), EARLY);
+        let ends_its_handshake = before.stage == Stage::Handshake && reached > Stage::Handshake;
+        sometimes!(ends_its_handshake && client.ended, HURRIED);
         let mut expected: Vec<&str> = Vec::new();
         let enters_http = before.stage < Stage::Http && reached == Stage::Http;
         if enters_http {
@@ -2334,6 +2337,7 @@ impl Model for Worker {
             EARLY,
             ASKED_AGAIN,
             PIECES,
+            HURRIED,
             LEFT,
             GONE,
             LATE,

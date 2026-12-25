@@ -113,7 +113,8 @@ enum HandshakeReadFault {
 ///   in `crates/lib/src/protocol/mux/mod.rs`): a client whose FIN arrived before its
 ///   handshake completed can never send its `Finished`, so
 ///   `TlsHandshake::readable` closes such a handshake instead of reading to
-///   the EOF;
+///   the EOF. Behind a handshake that did complete, the EOF is for the mux to
+///   read (`HttpsSession::upgrade_handshake`, `crates/lib/src/https.rs`);
 /// - TCP urgent data is the exception to "a short read empties the queue":
 ///   `recv` stops before an urgent mark with bytes queued behind it (see
 ///   `plain_socket_read` in `crates/lib/src/socket.rs`), so a peer that sends OOB

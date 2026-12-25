@@ -98,7 +98,8 @@ not `recv` again for an `EAGAIN`. `HttpsSession::update_readiness`
 frontend token, in every session state: a byte that arrived after the proof
 raised an edge that is either pending in epoll, and re-arms READABLE when the
 next `epoll_wait` delivers it, or already delivered, which cleared the memory.
-HUP or ERROR turns the memory off for good.
+HUP or ERROR turns the memory off for good, a HUP that the handshake saw
+included (`RecvMemory::after_handshake`).
 
 The stop has a price, and it is HAProxy's (`src/raw_sock.c`: stop when
 `ret < try`, let the poller report the EOF). When a backend's FIN lands after
@@ -511,6 +512,10 @@ handshake saw survives the upgrade, with WRITE_CLOSED when it was a hang-up. Wit
 request and its half-close FIN can arrive together, so `TlsHandshake::ready`
 closes on a HUP only when no read is due, and the mux serves that request
 before it closes ([#1779](https://github.com/sozu-proxy/sozu/issues/1779)).
+The EOF behind them is left to the mux too, and no edge will announce it, so
+`HttpsSession::upgrade_handshake` arms READABLE beside such a HUP: a mux that
+does not know that its client ended its stream waits for a WINDOW_UPDATE that
+cannot come.
 A HUP still set after a read that left the handshake incomplete closes it
 (`TlsHandshake::readable`): that client can never send its `Finished`. The
 handshake loop counts only READABLE, WRITABLE and ERROR as work, so a HUP

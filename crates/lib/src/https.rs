@@ -280,6 +280,9 @@ fn successful_tls_handshake_summary(sni: Option<&str>, alpn: Option<&str>) -> St
 ///   `close_notify`. Neither will raise an edge, and the mux read serves both
 ///   without a `recv`.
 ///
+/// `HttpsSession::upgrade_handshake` puts READABLE back beside a HUP: the EOF
+/// of a client that ended its stream is left to read, and its edge is spent.
+///
 /// Anything else means the socket was drained after the last edge, and bytes
 /// arriving later raise their own event (mio registers edge-triggered, see
 /// `plain_socket_read` in `crates/lib/src/socket.rs`), so an unconditional READABLE
@@ -711,15 +714,21 @@ impl<N: Network<Stream: HttpsStream> + 'static> HttpsSession<N> {
         };
 
         // Read before `handshake.session` moves into `FrontRustls` below.
-        let frontend_events = upgraded_frontend_events(
-            handshake.frontend_readiness.event,
-            !handshake.session.wants_read(),
-        );
+        let mut handshake_event = handshake.frontend_readiness.event;
+        // The client ended its stream with the last flight of its handshake.
+        // `handshake_read` dropped READABLE behind that flight, and no edge
+        // will announce the EOF: it is left to the mux, as
+        // `update_readiness_after_read` (`crates/lib/src/protocol/mux/mod.rs`)
+        // leaves it to its next pass.
+        if handshake_event.is_hup() {
+            handshake_event.insert(Ready::READABLE);
+        }
+        let frontend_events =
+            upgraded_frontend_events(handshake_event, !handshake.session.wants_read());
         // No READABLE left in the handshake's event: its last `recv` proved
         // the socket empty and no data event was delivered since, so the
         // first mux read serves what rustls holds without a `recv`.
-        let recv_memory =
-            RecvMemory::after_handshake(!handshake.frontend_readiness.event.is_readable());
+        let recv_memory = RecvMemory::after_handshake(handshake_event);
 
         let session_ulid = clock::ulid();
         let front_stream = FrontRustls {
@@ -5183,6 +5192,20 @@ mod tests {
     /// with the accepted peer standing in for the client. The TLS handshake
     /// never ran; nothing here reads what the client receives beyond the FIN.
     fn https_mux_session_with_peer() -> (HttpsSession, std::net::TcpStream) {
+        let (mut session, client) = https_session_with_peer();
+        let handshake = match session.state.take() {
+            HttpsStateMachine::Handshake(handshake) => handshake,
+            _ => panic!("a non-expect-proxy session must start in the TLS handshake state"),
+        };
+        session.state = session
+            .upgrade_handshake(handshake)
+            .expect("the handshake must upgrade to a mux session");
+        (session, client)
+    }
+
+    /// An HTTPS session that waits for the first byte of its client, over a
+    /// live loopback connection whose accepted peer stands in for that client.
+    fn https_session_with_peer() -> (HttpsSession, std::net::TcpStream) {
         let proxy = proxy_with_certificate_domain("lolcatho.st".to_owned());
         let listener = proxy
             .listeners
@@ -5210,7 +5233,7 @@ mod tests {
             .set_nonblocking(true)
             .expect("mio requires a nonblocking stream");
 
-        let mut session = HttpsSession::new(
+        let session = HttpsSession::new(
             Duration::from_secs(30),
             Duration::from_secs(30),
             Duration::from_secs(30),
@@ -5226,13 +5249,6 @@ mod tests {
             Token(0),
             Duration::from_secs(0),
         );
-        let handshake = match session.state.take() {
-            HttpsStateMachine::Handshake(handshake) => handshake,
-            _ => panic!("a non-expect-proxy session must start in the TLS handshake state"),
-        };
-        session.state = session
-            .upgrade_handshake(handshake)
-            .expect("the handshake must upgrade to a mux session");
         (session, client)
     }
 
@@ -5375,6 +5391,154 @@ mod tests {
             let _ = client.reader().read_to_end(&mut received);
         }
         assert_eq!(received, SWITCH);
+    }
+
+    /// A client can end its stream with the last flight of its TLS handshake:
+    /// its `Finished`, its request and its FIN come together, and one event
+    /// announces them all. The handshake reads the bytes, and leaves the EOF to
+    /// the multiplexer, which must read it although no event will announce it.
+    ///
+    /// This client gives no window for the body of its answer, and after its FIN
+    /// it cannot give one any more. The session has nothing left to do once the
+    /// head of the answer is out, so it closes at once. Without the EOF it waits
+    /// for the window until a timeout.
+    ///
+    /// The handshake reads a short last flight whole. Of a long one it reads the
+    /// first 4,096 bytes, and the rest waits in the socket in front of the EOF.
+    ///
+    /// To SEE THIS RED: make `RecvMemory::after_handshake`
+    /// (`crates/lib/src/socket.rs`) say that no HUP was seen, and the long flight
+    /// fails. The short one does if, besides, `HttpsSession::upgrade_handshake`
+    /// does not put READABLE back beside the HUP.
+    #[test]
+    fn a_client_that_ends_its_stream_with_its_handshake_is_not_waited_for() {
+        use std::io::{Read, Write};
+
+        use mio::{Events, Interest, Poll};
+        use rustls::{ClientConfig, ClientConnection, NamedGroup, version::TLS13};
+
+        use crate::{
+            protocol::mux::hpack,
+            socket::rustls_read_tests::{AcceptAnyServerCertificate, TEST_SNI},
+            turn::{self, AfterRun, SharedSession},
+        };
+
+        /// What `poll` says of the client, once `is_awaited` accepts it.
+        fn events(poll: &mut Poll, is_awaited: fn(&Ready) -> bool) -> Ready {
+            let mut heard = Ready::EMPTY;
+            while !is_awaited(&heard) {
+                let mut events = Events::with_capacity(1);
+                poll.poll(&mut events, Some(Duration::from_secs(5)))
+                    .expect("the poll must answer");
+                assert!(!events.is_empty(), "nothing came behind {heard:?}");
+                for event in &events {
+                    heard |= Ready::from(event);
+                }
+            }
+            heard
+        }
+
+        // The only group of the listener, so the handshake takes one round trip.
+        let mut provider = crate::crypto::default_provider();
+        provider
+            .kx_groups
+            .retain(|group| group.name() == NamedGroup::secp256r1);
+        let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&TLS13])
+            .expect("the test provider must support TLS 1.3")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCertificate))
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let config = Arc::new(config);
+
+        for (flight, padding) in [("short", 0), ("long", 5_000)] {
+            let (mut session, mut socket) = https_session_with_peer();
+            let HttpsStateMachine::Handshake(handshake) = &mut session.state else {
+                unreachable!("the session waits for a ClientHello")
+            };
+            let mut poll = Poll::new().expect("the test needs a poll");
+            let both = Interest::READABLE | Interest::WRITABLE;
+            poll.registry()
+                .register(&mut handshake.stream, Token(0), both)
+                .expect("the poll must watch the client");
+            let shared: SharedSession = Rc::new(RefCell::new(session));
+            let mut run = |is_awaited| {
+                let events = events(&mut poll, is_awaited);
+                shared.borrow_mut().update_readiness(Token(0), events);
+                turn::run(&shared)
+            };
+            socket
+                .set_nonblocking(false)
+                .and_then(|()| socket.set_read_timeout(Some(Duration::from_secs(5))))
+                .expect("the client must wait for its bytes, and not for ever");
+            let name = TEST_SNI.try_into().expect("the test SNI must be a name");
+            let mut client = ClientConnection::new(config.clone(), name)
+                .expect("the client session must initialize");
+
+            client.write_tls(&mut socket).expect("a ClientHello");
+            assert_eq!(run(Ready::is_readable), AfterRun::Wait);
+            while client.is_handshaking() {
+                let read = client.read_tls(&mut socket);
+                assert!(matches!(read, Ok(1..)), "the server's flight: {read:?}");
+                client
+                    .process_new_packets()
+                    .expect("the server's flight must be valid");
+            }
+
+            // The preface, and `SETTINGS_INITIAL_WINDOW_SIZE` of zero.
+            let mut opening = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+            opening.extend([0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0]);
+            let padding = vec![b'a'; padding];
+            let fields: [(&[u8], &[u8]); 5] = [
+                (b":method", b"GET"),
+                (b":scheme", b"https"),
+                (b":path", b"/"),
+                (b":authority", TEST_SNI.as_bytes()),
+                (b"x-padding", &padding),
+            ];
+            let block = hpack::Encoder::new().encode(fields);
+            // HEADERS, END_STREAM | END_HEADERS, on the stream 1.
+            let mut request = (block.len() as u32).to_be_bytes()[1..].to_vec();
+            request.extend([1, 0x5, 0, 0, 0, 1]);
+            request.extend(block);
+            // Two records: the first one alone fits in what the handshake reads.
+            for record in [opening, request] {
+                client
+                    .writer()
+                    .write_all(&record)
+                    .expect("the client must take its request");
+            }
+            while client.wants_write() {
+                client.write_tls(&mut socket).expect("the last flight");
+            }
+            socket
+                .shutdown(std::net::Shutdown::Write)
+                .expect("the client must end its stream");
+            assert_eq!(
+                run(Ready::is_hup),
+                AfterRun::Close,
+                "{flight} flight: the session waits for a window that nobody can give"
+            );
+            shared.borrow_mut().close();
+            drop(shared);
+
+            let mut received = Vec::new();
+            rustls::Stream::new(&mut client, &mut socket)
+                .read_to_end(&mut received)
+                .expect("the client must be told that its session ends");
+            let mut kinds = Vec::new();
+            let mut rest = &received[..];
+            while let [high, mid, low, kind, ..] = *rest {
+                kinds.push(kind);
+                let length = u32::from_be_bytes([0, high, mid, low]) as usize;
+                rest = &rest[9 + length..];
+            }
+            assert!(
+                kinds.contains(&1) && !kinds.contains(&0),
+                "{flight} flight: the head of an answer, and nothing of its body: {kinds:?}"
+            );
+        }
     }
 
     /// The current process-local value of the gauge `name`, treating an
