@@ -2603,6 +2603,137 @@ mod tests {
         assert_eq!(fields, [(b"x-good".to_vec(), b"1".to_vec())]);
     }
 
+    /// The peer refuses the whole message for a control character in a value,
+    /// the tab excepted (RFC 9113 §8.2.1, RFC 9110 §5.5). The field that holds
+    /// one is left out, and those around it are written.
+    ///
+    /// TO SEE THIS RED: in [`H2BlockConverter::call`], take any of the bytes out
+    /// of the pattern in front of `InvalidFieldValue`.
+    #[test]
+    fn a_value_with_a_control_character_is_left_out() {
+        for byte in 0..=u8::MAX {
+            let mut encoder = Encoder::new();
+            let mut buf = vec![0u8; 64];
+            let mut kawa = make_kawa(&mut buf, Kind::Response);
+            kawa.blocks.push_back(header(b"x-before", b"1"));
+            kawa.blocks.push_back(Block::Header(Pair {
+                key: Store::Static(b"x-value"),
+                val: Store::from_slice(&[b'a', byte, b'b']),
+            }));
+            kawa.blocks.push_back(header(b"x-after", b"2"));
+            queue_header_end(&mut kawa);
+            let events = events_of(&mut new_pass(16384), &mut encoder, &mut kawa, 65535);
+
+            let is_text = byte == b'\t' || !byte.is_ascii_control();
+            let mut expected = vec![(b"x-before".to_vec(), b"1".to_vec())];
+            if is_text {
+                expected.push((b"x-value".to_vec(), vec![b'a', byte, b'b']));
+            }
+            expected.push((b"x-after".to_vec(), b"2".to_vec()));
+            assert_eq!(
+                decoded(&take_out_frames(&mut kawa)),
+                expected,
+                "{byte:#04x}"
+            );
+            assert_eq!(
+                events.contains(&ConverterEvent::InvalidFieldValue),
+                !is_text,
+                "{byte:#04x}"
+            );
+        }
+    }
+
+    /// The fields that `frames`, those of one block, hold for the peer.
+    fn decoded(frames: &[(u8, u8, Vec<u8>)]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let block: Vec<u8> = frames.iter().flat_map(|(.., part)| part).copied().collect();
+        let mut fields = Vec::new();
+        Decoder::new()
+            .decode_with_cb(&block, |name, value| {
+                fields.push((name.to_vec(), value.to_vec()));
+            })
+            .expect("the block decodes");
+        fields
+    }
+
+    /// A field block larger than the frames of the peer goes on in CONTINUATION
+    /// frames (RFC 9113 §6.10). END_STREAM is on the first frame, END_HEADERS on
+    /// the last one.
+    ///
+    /// TO SEE THIS RED: in [`H2BlockConverter::call`], write one HEADERS frame
+    /// whatever the size of the block; or swap the two flags.
+    #[test]
+    fn a_field_block_larger_than_a_frame_goes_on_in_continuation_frames() {
+        const FRAME: usize = 16384;
+        const HEADERS: u8 = 0x1;
+        const CONTINUATION: u8 = 0x9;
+        let frames_of = |value: &[u8], end_stream: bool| {
+            let mut encoder = Encoder::new();
+            let mut buf = vec![0u8; 64];
+            let mut kawa = make_kawa(&mut buf, Kind::Response);
+            kawa.blocks.push_back(Block::Header(Pair {
+                key: Store::Static(b"etag"),
+                val: Store::from_slice(value),
+            }));
+            kawa.blocks.push_back(Block::Flags(Flags {
+                end_body: end_stream,
+                end_chunk: false,
+                end_header: true,
+                end_stream,
+            }));
+            let events = events_of(&mut new_pass(FRAME), &mut encoder, &mut kawa, 65535);
+            let frames = take_out_frames(&mut kawa);
+            assert_eq!(
+                decoded(&frames),
+                [(b"etag".to_vec(), value.to_vec())],
+                "the peer joins the frames again"
+            );
+            let shape: Vec<_> = frames
+                .iter()
+                .map(|(kind, flags, part)| (*kind, *flags, part.len()))
+                .collect();
+            (shape, events)
+        };
+        // How many bytes of a block the name and the length of the value take.
+        let (shape, _) = frames_of(&[b'v'; 1000], false);
+        let around = shape[0].2 - 1000;
+        let end_headers = parser::FLAG_END_HEADERS;
+        for end_stream in [false, true] {
+            let first = if end_stream {
+                parser::FLAG_END_STREAM
+            } else {
+                0
+            };
+            let whole = vec![b'v'; FRAME - around];
+            let (shape, events) = frames_of(&whole, end_stream);
+            assert_eq!(shape, [(HEADERS, first | end_headers, FRAME)]);
+            assert_eq!(events, [ConverterEvent::HeadersFrame]);
+
+            let one_more = vec![b'v'; FRAME - around + 1];
+            let (shape, events) = frames_of(&one_more, end_stream);
+            assert_eq!(
+                shape,
+                [(HEADERS, first, FRAME), (CONTINUATION, end_headers, 1)]
+            );
+            assert_eq!(
+                events,
+                [
+                    ConverterEvent::HeadersFrame,
+                    ConverterEvent::ContinuationFrame
+                ]
+            );
+
+            let (shape, _) = frames_of(&[b'v'; 2 * FRAME], end_stream);
+            assert_eq!(
+                shape[..2],
+                [(HEADERS, first, FRAME), (CONTINUATION, 0, FRAME)]
+            );
+            assert!(
+                matches!(shape[2..], [(CONTINUATION, flags, _)] if flags == end_headers),
+                "{shape:?}"
+            );
+        }
+    }
+
     /// A field block may be as long as [`MAX_HEADER_LIST_SIZE`], and no longer.
     #[test]
     fn the_longest_field_block_is_sent() {
@@ -2720,6 +2851,49 @@ mod tests {
         assert_eq!(
             names("GET / HTTP/1.1\r\nX-A: 1\r\n\r\n"),
             [":method", ":path", ":scheme", "x-a"]
+        );
+    }
+
+    /// Each pair of a `Cookie` has a field of its own (RFC 9113 §8.2.3), so that
+    /// those that do not change are found in the table of HPACK. A pair that was
+    /// taken out has none.
+    ///
+    /// TO SEE THIS RED: in [`H2BlockConverter::call`], join the pairs with `; ` in
+    /// one field.
+    #[test]
+    fn each_cookie_has_a_field_of_its_own() {
+        let cookies = |message: &str| -> Vec<String> {
+            let fields = converted_head(message).into_iter();
+            fields
+                .filter(|(name, _)| name == b"cookie")
+                .map(|(_, value)| String::from_utf8(value).unwrap())
+                .collect()
+        };
+        assert_eq!(
+            cookies(
+                "GET / HTTP/1.1\r\nHost: a\r\nCookie: a=1; b=2; c=x=y\r\nX-A: 1\r\nCookie: d=\r\n\r\n"
+            ),
+            ["a=1", "b=2", "c=x=y", "d="]
+        );
+        assert_eq!(cookies("GET / HTTP/1.1\r\nHost: a\r\n\r\n"), [""; 0]);
+
+        let mut encoder = Encoder::new();
+        let mut buf = vec![0u8; 64];
+        let mut kawa = make_kawa(&mut buf, Kind::Request);
+        for (key, val) in [(b"a", b"1"), (b"b", b"2"), (b"c", b"3")] {
+            kawa.detached.jar.push_back(Pair {
+                key: Store::Static(key),
+                val: Store::Static(val),
+            });
+        }
+        kawa.detached.jar[1].elide();
+        kawa.blocks.push_back(Block::Cookies);
+        queue_header_end(&mut kawa);
+        events_of(&mut new_pass(16384), &mut encoder, &mut kawa, 65535);
+        let cookie = |value: &[u8]| (b"cookie".to_vec(), value.to_vec());
+        assert_eq!(
+            decoded(&take_out_frames(&mut kawa)),
+            [cookie(b"a=1"), cookie(b"c=3")]
         );
     }
 

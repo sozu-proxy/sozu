@@ -100,7 +100,7 @@ tests = [
 [[behaviour]]
 name = "A field name that holds a space, a colon or another byte not allowed in a token is refused"
 tests = []
-gap = "Tests of refused HTTP/2 field names only use upper-case letters and an empty name."
+gap = "No test of the initial state. `h2::headers::tests::a_field_name_is_a_token_in_lower_case` proves it since."
 
 [[behaviour]]
 name = "A connection-specific field (connection, keep-alive, proxy-connection, transfer-encoding, upgrade) in an HTTP/2 message is refused, whatever its case"
@@ -219,12 +219,12 @@ tests = [
 [[behaviour]]
 name = "A tab inside a pseudo-header value is refused, although it is allowed in a regular field value"
 tests = []
-gap = "No test puts a tab in a pseudo-header value."
+gap = "No test of the initial state. `h2::headers::tests::a_tab_is_refused_in_a_pseudo_header_alone` proves it since."
 
 [[behaviour]]
 name = "A :method that holds a printable byte not allowed in a token, such as a space, is refused"
 tests = []
-gap = "The only :method with a forbidden byte in the tests holds a control character."
+gap = "No test of the initial state. `h2::headers::tests::a_method_is_a_token` proves it since."
 
 [[behaviour]]
 name = "A request scheme other than http and https is refused"
@@ -303,7 +303,7 @@ tests = [
 [[behaviour]]
 name = "Two identical Host fields are refused with PROTOCOL_ERROR"
 tests = []
-gap = "The only test with two Host fields gives them different values."
+gap = "No test of the initial state. `h2::headers::tests::a_refused_head_says_why` proves it since."
 
 [[behaviour]]
 name = "The cookie fields of an HTTP/2 request are gathered in order and reach an HTTP/1.1 backend as one Cookie line joined with semicolons"
@@ -344,7 +344,7 @@ tests = [
 [[behaviour]]
 name = "A response from an HTTP/2 backend that carries an unknown pseudo-header, or a request one such as :path, is refused"
 tests = []
-gap = "The only pseudo-header the tests of backend responses get wrong is :status."
+gap = "No test of the initial state. `h2::headers::tests::a_response_has_no_other_pseudo_header_than_its_status` proves it since."
 
 [[behaviour]]
 name = "The test suite reads the status of an HTTP/2 response from its decoded :status field, never from look-alike bytes"
