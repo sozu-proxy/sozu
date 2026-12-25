@@ -6277,6 +6277,80 @@ pub(super) mod tests {
             .expect("no handoff is in doubt any more");
     }
 
+    /// A worker that sends a batch of its listening sockets once its upgrade was given up
+    /// goes on with them. The copies are closed as soon as it answers, with no client to
+    /// ask for it: the port of a listener would stay open after its removal otherwise, and
+    /// a client that connects would wait for ever.
+    ///
+    /// TO SEE THIS RED: have `recover_listeners` return when the worker has nothing but
+    /// copies to send. No order follows the late answer.
+    #[test]
+    fn a_batch_that_comes_after_its_upgrade_was_given_up_is_closed() {
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 60;
+        let (client_token, mut client_peer) = register_observable_client(&mut hub);
+        let (mut worker_side, _scm_owner, scm_peer) = listener_handoff_test_worker(&mut hub);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+        let bound = listener.local_addr().unwrap();
+        let queued_peer = std::net::TcpStream::connect(bound).expect("queue connection");
+        let address = add_active_http_listener(&mut hub, bound.port());
+        let others = (10_000..).filter(|port| *port != bound.port());
+        for port in others.take(200) {
+            add_active_http_listener(&mut hub, port);
+        }
+        upgrade_worker_7_answer(&mut hub, client_token, &mut client_peer);
+        let prepare = next_listener_handoff_order(&mut hub, &mut worker_side);
+        hub.handle_worker_response(7, status_answer(&prepare.id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+        let batch = next_listener_handoff_order(&mut hub, &mut worker_side);
+        assert!(matches!(
+            &batch.content.request_type,
+            Some(RequestType::ListenerHandoff(handoff)) if handoff.batch == Some(0)
+        ));
+        hub.finish_ready_tasks(Instant::now() + Duration::from_secs(61));
+        let given_up = last_answer(&mut hub, client_token, &mut client_peer);
+        assert!(
+            given_up.as_ref().is_some_and(|answer| {
+                answer.status == ResponseStatus::Failure as i32
+                    && answer.message.ends_with("the old worker keeps serving")
+            }),
+            "the upgrade is given up; got {given_up:?}"
+        );
+
+        ScmSocket::new(scm_peer.as_raw_fd())
+            .expect("worker SCM socket")
+            .send_listeners(&Listeners {
+                http: vec![(address.into(), listener.as_raw_fd())],
+                ..Listeners::default()
+            })
+            .expect("the worker sends a batch after the end of the upgrade");
+        hub.handle_worker_response(7, status_answer(&batch.id, ResponseStatus::Ok));
+        let barrier = next_listener_handoff_order(&mut hub, &mut worker_side);
+        assert!(
+            matches!(barrier.content.request_type, Some(RequestType::Status(_))),
+            "a barrier comes before the copies are closed; got {barrier:?}"
+        );
+        hub.handle_worker_response(7, status_answer(&barrier.id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+
+        // The worker closes its own, as when the listener is removed.
+        drop(listener);
+        assert_rejected_listener_closed(queued_peer);
+        let orders = drain_worker_requests(&mut hub.server, &mut worker_side);
+        assert!(
+            orders.is_empty(),
+            "nobody asks for this upgrade any more; got {orders:?}"
+        );
+        assert_eq!(hub.live_task_count(), 0);
+        flush_client_responses(&mut hub, client_token, &mut client_peer);
+        assert!(
+            client_peer.read_message().is_err(),
+            "the client had its last answer"
+        );
+        hub.generate_upgrade_data(client_token)
+            .expect("no handoff is in doubt any more");
+    }
+
     /// A client that asks for the upgrade of a worker while the main process looks for its
     /// listening sockets on its own takes this over. A worker that is busy answers the
     /// barrier once it has treated all that came before: the client waits for it, as it

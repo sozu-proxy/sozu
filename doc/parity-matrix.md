@@ -20,7 +20,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [Configuration state](#configuration-state) | 16 | 176 | 12 | 6 | 5 |
 | [Protected health-check headers](#protected-health-check-headers) | 10 | 180 | 3 |  | 1 |
 | [Main process](#main-process) | 37 | 232 | 32 |  | 17 |
-| [Hot upgrade](#hot-upgrade) | 10 | 106 | 40 |  | 3 |
+| [Hot upgrade](#hot-upgrade) | 11 | 106 | 40 |  | 4 |
 | [Command line](#command-line) | 13 | 49 | 13 |  | 4 |
 | [`sozu top`](#sozu-top) | 9 | 52 | 2 |  |  |
 | [`sozu-client`](#sozu-client) | 11 | 16 |  |  | 6 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1362 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1363 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -224,6 +224,7 @@ Replacing a worker, or the main process itself, without closing a listener or lo
 | A replacement that is not ready is fenced, and the old worker listens again<br><sub>`sozu::command::server::tests::upgrade_*`</sub><br><sub>`sozu::command::server::tests::replacement_fence_*`</sub><br><sub>`sozu::command::server::tests::reversible_*`</sub> | 31 |  |  |  |
 | Listeners are handed over in batches, reconciled when a batch is late or wrong<br><sub>`sozu::command::server::tests::listener_*`</sub><br><sub>`sozu::command::server::tests::candidate_preparation_*`</sub><br><sub>`sozu::command::upgrade::tests::*handoff*`</sub><br><sub>`sozu::command::upgrade::tests::legacy_reconciliation_*`</sub><br><sub>`sozu::command::upgrade::tests::dropping_staged_*`</sub><br><sub>`sozu_lib::server::scm_listener_handoff_tests::*`</sub><br><sub>`upgrade_fd_inheritance_e2e::*`</sub> | 18 | 5 |  |  |
 | A worker that says nothing during its upgrade listens again once it answers<br><sub>**Gap:** The initial state left it without a listening socket until someone asked for another upgrade of it, and did not say so. `a_worker_that_answers_after_its_upgrade_was_given_up_listens_again` and `a_worker_that_wakes_up_after_its_upgrade_was_given_up_serves_again` came with the fix, and the simulation `main_process_simulation` asks for it since.</sub> |  |  |  |  |
+| The copies of listening sockets that come after an upgrade was given up are closed<br><sub>**Gap:** The initial state left them unread until someone asked for another upgrade of the worker: the port of a listener that was removed stayed open, and nobody accepted its connections. `a_batch_that_comes_after_its_upgrade_was_given_up_is_closed` came with the fix, and the simulation `main_process_simulation` asks for it since.</sub> |  |  |  |  |
 | The main process is replaced with its clients, tasks, routes and pending bytes<br><sub>`sozu::command::server::tests::hub_snapshot_*`</sub><br><sub>`sozu::command::server::tests::re*tored_*`</sub><br><sub>`sozu::command::server::tests::retained_*`</sub><br><sub>`sozu::command::server::tests::prepare_from_upgrade_data_*`</sub><br><sub>`sozu::command::server::tests::inherited_*`</sub><br><sub>`sozu::command::server::tests::worker_exit_handle_*`</sub><br><sub>`sozu::command::server::tests::main_upgrade_*`</sub><br><sub>`sozu::command::sessions::tests::*worker*`</sub><br><sub>`sozu::command::sessions::tests::main_upgrade_*`</sub><br><sub>`sozu::command::requests::upgrade_task_snapshot_tests::*`</sub><br><sub>`sozu::command::upgrade::tests::*`</sub><br><sub>`main_upgrade_notify_e2e::*`</sub><br><sub>`upgrade_keeps_draining_worker_e2e::*`</sub> | 41 | 2 |  |  |
 | The main process sleeps while the workers that an upgrade replaced exit<br><sub>**Gap:** The initial state kept a core busy until each one had exited. `the_loop_sleeps_while_a_worker_that_closed_its_channel_exits` came with the fix, and the simulation `main_process_simulation` after it.</sub> |  |  |  |  |
 | The orders in flight are undone newest first after the main process was replaced too<br><sub>**Gap:** The initial state undid each one on its own, the oldest first. `unanswered_orders_are_undone_newest_first_across_an_upgrade` and `an_order_of_an_older_main_process_is_undone_on_its_own` came with the fix, and the simulation `main_process_simulation` after it.</sub> |  |  |  |  |

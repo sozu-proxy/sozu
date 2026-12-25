@@ -101,6 +101,19 @@ pub fn open_sockets() -> Option<BTreeMap<u64, usize>> {
     Some(open)
 }
 
+/// The sockets that have a port, even if they only wait unread between two processes.
+/// Linux tells it.
+pub fn bound_sockets() -> Option<BTreeSet<u64>> {
+    let mut bound = BTreeSet::new();
+    for table in ["/proc/net/tcp", "/proc/net/udp"] {
+        for line in fs::read_to_string(table).ok()?.lines().skip(1) {
+            let inode = line.split_whitespace().nth(9).expect("an inode");
+            bound.insert(inode.parse().expect("a number"));
+        }
+    }
+    Some(bound)
+}
+
 /// What a worker says of an order.
 pub type Outcome = Result<Option<ResponseContent>, String>;
 
@@ -129,6 +142,8 @@ pub struct Worker {
     pub returned: Option<BTreeMap<Listener, u64>>,
     /// Every socket that it sent to the main process.
     pub given: BTreeSet<u64>,
+    /// It sent some of them twice, which the main process cannot expect.
+    pub has_sent_twice: bool,
     /// The last task by which the main process has it listen.
     pub told_to_listen: Option<usize>,
     /// The handoff that gave it its sockets, if they came in several messages.
@@ -149,6 +164,11 @@ pub struct Worker {
     pub done: BTreeSet<String>,
     /// The orders that it will never answer.
     pub swallowed: BTreeSet<String>,
+    /// It did not tell whether it is done with the last order of an upgrade, and the main
+    /// process has not heard of it since.
+    pub is_silent: bool,
+    /// It answered something that the main process has not read.
+    pub has_answered: bool,
     /// The order it said that it was at work on.
     pub unfinished: Option<(String, Outcome)>,
     pub draining: Option<Draining>,
@@ -196,6 +216,7 @@ impl Worker {
             sockets: Sockets::new(),
             returned: None,
             given: BTreeSet::new(),
+            has_sent_twice: false,
             told_to_listen: None,
             heir_of: handoff.to_owned(),
             awaited: handoff.as_ref().map(|_| Sockets::new()),
@@ -206,6 +227,8 @@ impl Worker {
             due: VecDeque::new(),
             done: BTreeSet::new(),
             swallowed: BTreeSet::new(),
+            is_silent: false,
+            has_answered: false,
             unfinished: None,
             draining: None,
             farewell: None,
@@ -379,6 +402,7 @@ impl Worker {
         if outcome.is_ok() {
             self.done.insert(order.to_owned());
         }
+        self.has_answered = true;
         self.say(match outcome {
             Ok(None) => WorkerResponse::ok(order),
             Ok(Some(content)) => WorkerResponse::ok_with_content(order, content.to_owned()),
@@ -388,6 +412,7 @@ impl Worker {
 
     /// Say that `order` is in progress.
     pub fn stall(&mut self, order: &str) {
+        self.has_answered = true;
         self.say(WorkerResponse {
             id: order.to_owned(),
             status: ResponseStatus::Processing.into(),
@@ -447,6 +472,7 @@ impl Worker {
     /// Send a message of listening sockets, or do so twice.
     fn send(&mut self, listeners: &Listeners, is_repeated: bool) -> Result<(), String> {
         self.given.extend(identities(&self.sockets).into_values());
+        self.has_sent_twice |= is_repeated;
         for _ in 0..1 + u32::from(is_repeated) {
             let sent = self.scm().send_listeners(listeners);
             sent.map_err(|error| error.to_string())?;

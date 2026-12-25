@@ -38,7 +38,7 @@ use crate::{
         whole,
     },
     trail::Trail,
-    worker::{Exit, Worker, identities, open_sockets, read_all},
+    worker::{Exit, Worker, bound_sockets, identities, open_sockets, read_all},
 };
 
 /// The signal handler of the main process, among the sockets that it watches.
@@ -904,6 +904,13 @@ impl World {
                 sometimes!(!self.is_waited_for(worker), LISTENS_AGAIN);
             }
         }
+        let upkeep = self.upkeep.iter().map(|order| parts_of(order));
+        let under_way = upkeep.filter(|(_, task, _)| unsettled.tasks.contains_key(task));
+        let in_upkeep: BTreeSet<_> = under_way.map(|(worker, ..)| worker).collect();
+        for (number, worker) in workers.iter_mut() {
+            let is_heard = !unread.contains(number) && std::mem::take(&mut worker.has_answered);
+            worker.is_silent &= !is_heard || in_upkeep.contains(&worker.id);
+        }
     }
 
     /// Whether the main process has a reason not to hand over in this turn: something
@@ -1075,10 +1082,11 @@ impl World {
         );
     }
 
-    /// The main process keeps none of the listening sockets that a worker gave: the kernel
-    /// would have new connections wait there, and nobody would accept them.
+    /// The main process keeps none of the listening sockets that a worker gave, and leaves
+    /// none unread: the kernel would have new connections wait there, and nobody would
+    /// accept them.
     fn check_given_sockets(&self) {
-        let Some(open) = open_sockets() else {
+        let (Some(open), Some(bound)) = (open_sockets(), bound_sockets()) else {
             return;
         };
         let workers = self.machine.workers.borrow();
@@ -1089,6 +1097,11 @@ impl World {
         {
             *held.entry(socket).or_insert(0) += 1;
         }
+        // It cannot know that a worker sent some, unless this one says so.
+        let surprising = workers
+            .values()
+            .filter(|w| w.is_running() && (w.is_silent || w.has_sent_twice));
+        let unread: BTreeSet<_> = surprising.flat_map(|w| &w.given).collect();
         for (worker, socket) in workers
             .values()
             .flat_map(|w| w.given.iter().map(|s| (w.id, s)))
@@ -1097,6 +1110,10 @@ impl World {
                 open.get(socket),
                 held.get(socket),
                 "the main process keeps a listening socket of worker {worker}"
+            );
+            assert!(
+                held.contains_key(socket) || unread.contains(socket) || !bound.contains(socket),
+                "a listening socket of worker {worker} waits unread, and nobody accepts its connections"
             );
         }
     }
@@ -1701,21 +1718,14 @@ impl World {
     fn check_rest(&mut self) {
         let unsettled = &self.unsettled;
         let workers = self.machine.workers.borrow();
-        for deaf in unsettled
-            .deaf_workers
-            .iter()
-            .filter(|_| self.stop.is_none())
-        {
-            let orders = self
-                .upkeep
-                .iter()
-                .filter(|order| parts_of(order).0 == *deaf);
-            let last = orders.max_by_key(|order| parts_of(order));
-            let worker = &workers[&self.machine.number(*deaf)];
-            assert!(
-                last.is_none_or(|order| !worker.done.contains(order)),
-                "worker {deaf} answers, and is not asked to listen again"
-            );
+        if self.stop.is_none() {
+            for deaf in &unsettled.deaf_workers {
+                assert!(
+                    workers[&self.machine.number(*deaf)].is_silent,
+                    "worker {deaf} answers, and is not asked to listen again"
+                );
+            }
+            self.check_given_sockets();
         }
         if !unsettled.unanswered.is_empty() {
             let swallowed = |order| workers.values().any(|worker| worker.has_swallowed(order));
@@ -1731,7 +1741,6 @@ impl World {
             return;
         }
         assert_eq!(*unsettled, Unsettled::default(), "it sleeps for ever");
-        self.check_given_sockets();
         self.check_followed();
         for (id, client) in &self.clients {
             let is_served = matches!(client.waiting, None | Some(Waiting::Events(_)));

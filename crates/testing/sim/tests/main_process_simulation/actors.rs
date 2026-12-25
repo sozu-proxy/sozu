@@ -250,6 +250,11 @@ impl World {
             // It keeps what the main process undoes.
             self.excused.entry(number).or_default().extend(touched);
         }
+        if task == Task::Upkeep {
+            let is_refused = matches!(request, RequestType::Status(_)) && outcome.is_err();
+            worker.is_silent =
+                is_refused || matches!(fault, Some(Fault::KeepsQuiet | Fault::Forgets));
+        }
         match fault {
             Some(Fault::KeepsQuiet | Fault::Forgets) => {
                 worker.swallowed.insert(order.id);

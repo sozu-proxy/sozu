@@ -25,9 +25,9 @@
 //! 7. A worker is replaced on order: the new one listens, then the old one leaves. This
 //!    fails for a reason only. The old one then listens again before a client is told so.
 //!    One that says nothing does as soon as it answers. The main process keeps none of
-//!    the listening sockets for itself. When they take several messages, one worker at a
-//!    time accepts connections on them, and no order changes a listener before the new
-//!    one does.
+//!    the listening sockets for itself, and leaves none unread. When they take several
+//!    messages, one worker at a time accepts connections on them, and no order changes a
+//!    listener before the new one does.
 //! 8. A new main process knows all that the old one had to see through. If it does
 //!    not take over, the old one goes on.
 //! 9. The main process stops once its workers have ended, and stays, and says so, when

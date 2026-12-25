@@ -753,10 +753,14 @@ validates its snapshot and pauses ingress while keeping the original sockets.
 A batch failure before commit drops the received copies while the old worker
 keeps listening.
 If a batch may have left bytes on the worker's SCM endpoint, the supervisor
-marks that endpoint for reconciliation. Before retrying, it sends a correlated
+marks that endpoint for reconciliation. As soon as the worker answers anything,
+or before a retry, it sends a correlated
 `Status` on the same ordered command channel. Acknowledgment proves that the
 previous send completed. The supervisor drains all pending bytes and closes
-the received duplicates before selecting the next handoff mode, including when
+the received duplicates. It does not wait for a retry to do so
+(`recover_listeners`, `crates/bin/src/command/upgrade.rs`): an unread duplicate
+keeps the port of a listener open after the worker has closed its own, and nobody
+accepts the connections. A retry then selects the next handoff mode, including when
 the active listener set now fits in one frame. An unanswered barrier ends the
 attempt at its deadline and leaves the endpoint marked. Main upgrade refuses to
 transfer a marked endpoint or an in-flight reversible transaction. The child

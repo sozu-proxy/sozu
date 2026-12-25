@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:late-listener-copies -->
+
+### Fixed
+
+- After `sozu upgrade --worker` failed because a worker with more than 200 listening sockets (or 4,096 bytes of listener names) did not hand them over in time, the main process closes the copies that this worker sends later. They stayed unread until someone asked for its upgrade again. If a listener was removed or deactivated in between, its port stayed open: new clients connected and waited, and nobody accepted them. `sozu upgrade` was also refused until then.
+
 <!-- changelog-slot:short-http2-frames -->
 
 ### Fixed
