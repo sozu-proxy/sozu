@@ -336,7 +336,15 @@ It will show global statistics about sozu, workers and clusters metrics.
 
 ```bash
 sozu --config /etc/sozu/config.toml metrics get
+
+# two metrics of one cluster, and of its backends
+sozu --config /etc/sozu/config.toml metrics get --clusters api --names bytes_in,bytes_out
+
+# one backend, without the others of its cluster
+sozu --config /etc/sozu/config.toml metrics get --backends api-0
 ```
+
+What each filter does is in [metrics.md](metrics.md#retrieving-metrics).
 
 ## Query certificates
 

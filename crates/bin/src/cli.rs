@@ -602,21 +602,22 @@ pub enum MetricsCmd {
         #[clap(
             short = 'n',
             long = "names",
-            help = "Filter by metric names. Coma-separated list.",
+            help = "show only the metrics of these names, separated by commas",
             use_value_delimiter = true
         )]
         names: Vec<String>,
         #[clap(
             short = 'k',
             long = "clusters",
-            help = "list of cluster ids (= application id)",
+            help = "show only these clusters: a list of cluster ids (= application id), separated by commas",
             use_value_delimiter = true
         )]
         clusters: Vec<String>,
         #[clap(
             short = 'b',
             long="backends",
-            help="coma-separated list of backends, 'one_backend_id,other_backend_id'",
+            help = "show only these backends: a list of backend ids, separated by commas. \
+                With --clusters, only in these clusters",
             use_value_delimiter = true
             // parse(try_from_str = split_slash)
         )]

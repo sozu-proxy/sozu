@@ -942,6 +942,15 @@ impl Aggregator {
         self.local.dump_proxy_metrics(&Vec::new())
     }
 
+    /// [`Self::dump_local_proxy_metrics`] for the metrics of these names only, as
+    /// [`Self::query`] filters those of a worker. No name asks for all of them.
+    pub fn dump_named_proxy_metrics(
+        &mut self,
+        metric_names: &[String],
+    ) -> BTreeMap<String, FilteredMetrics> {
+        self.local.dump_proxy_metrics(metric_names)
+    }
+
     pub fn query(&mut self, q: &QueryMetricsOptions) -> Result<ResponseContent, MetricError> {
         self.local.query(q)
     }

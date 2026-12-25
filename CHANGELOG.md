@@ -20,6 +20,13 @@
 
 - `sozu state load`, and the load of `saved_state` at startup, read a state that holds a large record to its end. A record of more than half of `max_command_buffer_size` (1 MB by default; 100 kB up to 2.2.1, whatever the setting) could stop the load, depending on its place in the file: every record after it was lost, with `Error consuming load state message` as the only sign. A CRL, a CA bundle or the answer pages of a cluster can be that large. So was a record whose JSON is longer than this setting, though its order is not.
 
+<!-- changelog-slot:metrics-get-filters -->
+
+### Fixed
+
+- `sozu metrics get` answers with what its filters name. `--backends` showed every backend of the cluster of the one it names, looked at the first cluster only when several have a backend of this id, and was ignored beside `--clusters`. A `--clusters` list with one cluster that a worker had no metric for made that worker answer nothing, about the others either. And `--names` did not hold for the metrics of the main process.
+- The answer to `sozu metrics get` says what it misses: the clusters and the backends that no worker has a metric for, and the workers that did not give theirs. It was a plain success in both cases.
+
 <!-- changelog-slot:columns-of-an-audit-line -->
 
 ### Security
