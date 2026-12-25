@@ -102,6 +102,8 @@ pub struct Stop {
     lost: BTreeSet<WorkerId>,
     /// The main process stayed, because a worker may still be there.
     pub is_given_up: bool,
+    /// The main process knew that its workers had ended. It only sends its last answers.
+    is_over: bool,
 }
 
 pub struct Client {
@@ -649,6 +651,7 @@ impl World {
                 orders: Vec::new(),
                 lost: BTreeSet::new(),
                 is_given_up: false,
+                is_over: false,
             },
         };
         let request = if is_hard {
@@ -675,9 +678,14 @@ impl World {
             orders.partition(is_gone);
         let kind_of = |order: &usize| self.history.orders[*order].kind.task();
         let new: Vec<_> = self.unsettled.tasks.range(self.next_task..).collect();
-        // Before it reads the orders of the turn, it looks at the stop under way.
-        let stops = accepted.iter().filter(|order| kind_of(order) == STOP_TASK);
-        let mut looks = new.iter().filter(|(_, kind)| **kind == STOP_TASK).count() - stops.count();
+        // Before it reads the orders of the turn, it looks at the stop under way and undoes
+        // changes. A new main process has an undo as a change that no client asked for.
+        let own = |kind: &str| {
+            let asked = accepted.iter().filter(|order| kind_of(order) == kind);
+            new.iter().filter(|(_, task)| **task == kind).count() - asked.count()
+        };
+        let change_task = Kind::Change.task();
+        let (mut looks, mut undos) = (own(STOP_TASK), own(change_task));
         let mut learnt = Vec::new();
         for (id, kind) in new {
             while self.next_task < *id {
@@ -688,10 +696,12 @@ impl World {
             self.next_task += 1;
             let is_look = *kind == STOP_TASK && looks > 0;
             looks -= usize::from(is_look);
-            let is_next = |order: &mut usize| !is_look && kind_of(order) == *kind;
+            let is_undo = *kind == UNDO_TASK || (*kind == change_task && undos > 0);
+            undos -= usize::from(is_undo && *kind == change_task);
+            let is_next = |order: &mut usize| !is_look && !is_undo && kind_of(order) == *kind;
             let task = match accepted.pop_front_if(is_next) {
                 Some(order) => Task::Order(order),
-                None if *kind == UNDO_TASK => Task::Undo,
+                None if is_undo => Task::Undo,
                 None => Task::Upkeep,
             };
             learnt.push((*id, task));
@@ -988,12 +998,15 @@ impl World {
     }
 
     /// The main process stops: its workers have.
-    fn check_end(&self) {
+    fn check_end(&mut self) {
         let stop = self.stop.as_ref().expect("nobody asked it to stop");
         assert!(!stop.is_given_up, "it said that it stayed");
         let tally = self.last_tally(stop);
         assert!(tally.is_some(), "it does not wait for its workers");
-        assert!(!self.has_unproven_exit(), "a worker may still be there");
+        // Behind that, it may still kill one that never said that it was ready.
+        let may_be_there = !stop.is_over && self.has_unproven_exit();
+        assert!(!may_be_there, "a worker may still be there");
+        self.stop.as_mut().expect("the stop").is_over = true;
         sometimes!(true, MAIN_STOPPED);
     }
 
