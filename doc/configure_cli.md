@@ -297,7 +297,8 @@ Each session closes the way a soft stop closes it, without waiting for the rest:
 
 - an HTTP/1.1 session with no request in flight, a TCP session and a WebSocket session close
   at once, even when their listener sets `drain_timeout_seconds`: that drain applies to a soft
-  stop only (see "Draining TCP and WebSocket sessions on soft stop" in `doc/configure.md`);
+  stop only (see "Draining TCP and WebSocket sessions on soft stop" in `doc/configure.md`). The
+  access log has a line for each of the last two, with the message `session close`;
 - an HTTP/1.1 session with a request in flight finishes it: the response carries
   `Connection: close` only if the backend response headers are not parsed yet (once parsed,
   they go out as received), and the connection closes once it is sent;

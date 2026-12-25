@@ -20,7 +20,8 @@
 //!    after.
 //! 6. **Accounts.** Buffers, tokens, connections, limits per address and gauges
 //!    follow the sessions after every step. A client that sent something where a
-//!    ClientHello is expected is counted once, as routed or as rejected.
+//!    ClientHello is expected is counted once, as routed or as rejected. A session that
+//!    may call a backend has one line in the access log, whoever ends it.
 //! 7. **A soft stop** leaves to a session, whatever it waits for, the time that its
 //!    listener gives and no more.
 //!
@@ -112,6 +113,13 @@ const VERDICTS: [&str; 12] = [
     sni_preread::REJECTED_PROXY_HEADER_INVALID,
     sni_preread::REJECTED_FRONT_CLOSED,
 ];
+
+/// How many ClientHellos the proxy counted so far, good and bad.
+fn count_verdicts() -> [i64; 2] {
+    let counts = event_loop::metrics(&VERDICTS);
+    let routed = counts.get(sni_preread::ROUTED).copied().unwrap_or(0);
+    [routed, counts.values().sum::<i64>() - routed]
+}
 
 /// How a cluster wants the PROXY protocol towards its backends.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -474,8 +482,8 @@ struct Session {
     dialed: Duration,
     /// Whether the proxy was told that the last of them accepted.
     up: bool,
-    /// How many times its ClientHello was said to be good or bad.
-    verdicts: usize,
+    /// How many times its ClientHello was said to be good, and bad.
+    verdicts: [i64; 2],
 }
 
 /// What the accounts of the proxy said before it served a session.
@@ -498,8 +506,10 @@ struct Worker {
     live: BTreeMap<usize, Session>,
     /// The peers of the sessions that closed in this turn.
     closed: Vec<usize>,
-    /// How many ClientHellos the proxy counted so far, good or bad.
-    verdicts: usize,
+    /// How many ClientHellos the proxy counted so far, good and bad.
+    verdicts: [i64; 2],
+    /// How many sessions its access log told of, when the last one closed.
+    logged: i64,
     /// How many connects to the backends of each service failed so far.
     failed: Vec<usize>,
     unplugged: BTreeSet<SocketAddr>,
@@ -634,7 +644,7 @@ impl Worker {
                 missed: 0,
                 dialed: self.now(),
                 up: false,
-                verdicts: 0,
+                verdicts: [0; 2],
             },
         );
         self.flush(cx);
@@ -735,9 +745,10 @@ impl Worker {
         }
         // A ClientHello is judged before the session forwards bytes.
         if service.hello && !before.up {
-            let verdicts = self.count_verdicts();
-            session.verdicts += verdicts - self.verdicts;
-            self.verdicts = verdicts;
+            let before = std::mem::replace(&mut self.verdicts, count_verdicts());
+            for (index, verdicts) in session.verdicts.iter_mut().enumerate() {
+                *verdicts += self.verdicts[index] - before[index];
+            }
         }
 
         // What the proxy learned of the backend that it was talking to.
@@ -973,13 +984,32 @@ impl Worker {
                 }
             },
         };
+        // Only a client that leaves may have a line in the access log before the session
+        // knows whom to call. A whole ClientHello may come too late, or with the reset of
+        // the client.
+        let knows_whom_to_call = match service.hello {
+            true => session.verdicts[0] > 0,
+            false => valid && front.read >= prelude,
+        };
+        let logged = event_loop::sum_of(names::access_logs::COUNT);
+        let lines = match knows_whom_to_call {
+            true => 1..=1,
+            false => 0..=i64::from(matches!(cause, Cause::Event(..)) && !service.hello),
+        };
+        assert!(
+            lines.contains(&(logged - self.logged)),
+            "client {client} has {} lines in the access log: {because}",
+            logged - self.logged
+        );
+        self.logged = logged;
         // A client that said something is counted once, whatever the end. One that
         // only knocked, as a health check does, is not.
         if service.hello && !matches!(cause, Cause::Kill | Cause::Stop(_)) {
             let front_is_late = matches!(cause, Cause::Timer(token) if token == session.token);
-            let expected = usize::from(peer.sent > 0 || front_is_late);
+            let expected = i64::from(peer.sent > 0 || front_is_late);
             assert_eq!(
-                session.verdicts, expected,
+                session.verdicts.iter().sum::<i64>(),
+                expected,
                 "verdicts on the ClientHello of client {client}, which sent {} bytes",
                 peer.sent
             );
@@ -1104,11 +1134,6 @@ impl Worker {
                 self.now()
             );
         }
-    }
-
-    /// How many ClientHellos the proxy counted, good or bad.
-    fn count_verdicts(&self) -> usize {
-        event_loop::metrics(&VERDICTS).values().sum::<i64>() as usize
     }
 
     fn check_gauges(&self) {
@@ -1391,7 +1416,8 @@ impl Model for Worker {
             pool,
             live: BTreeMap::new(),
             closed: Vec::new(),
-            verdicts: 0,
+            verdicts: [0; 2],
+            logged: 0,
             failed,
             unplugged: BTreeSet::new(),
             buffer,

@@ -194,6 +194,8 @@ pub struct Pipe<
     /// `close_notify`: a second alert would corrupt the TLS stream
     /// (`drain_tls_close_notify`, `crates/lib/src/protocol/mux/shared.rs`).
     close_notify_sent: bool,
+    /// Whether [`Self::log_request`] wrote the access log line: a session has one.
+    is_logged: bool,
     pub frontend_readiness: Readiness,
     frontend_status: ConnectionStatus,
     frontend_token: Token,
@@ -309,6 +311,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
             container_frontend_timeout,
             frontend_buffer,
             close_notify_sent: false,
+            is_logged: false,
             frontend_readiness: Readiness {
                 interest: Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR,
                 event: Ready::EMPTY,
@@ -639,7 +642,12 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         }
     }
 
-    pub fn log_request(&self, metrics: &SessionMetrics, error: bool, message: Option<&str>) {
+    /// Write the access log line of the session, which ends. A session has one: its close
+    /// comes last, and asks for a line that what ended the session often wrote already.
+    pub fn log_request(&mut self, metrics: &SessionMetrics, error: bool, message: Option<&str>) {
+        if std::mem::replace(&mut self.is_logged, true) {
+            return;
+        }
         let listener = self.listener.borrow();
         let context = self.log_context();
         let endpoint = self.log_endpoint();
@@ -682,11 +690,11 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         );
     }
 
-    pub fn log_request_success(&self, metrics: &SessionMetrics) {
+    pub fn log_request_success(&mut self, metrics: &SessionMetrics) {
         self.log_request(metrics, false, None);
     }
 
-    pub fn log_request_error(&self, metrics: &SessionMetrics, message: &str) {
+    pub fn log_request_error(&mut self, metrics: &SessionMetrics, message: &str) {
         incr!(names::pipe::ERRORS);
         error!(
             "{} Could not process request properly got: {}",
@@ -717,7 +725,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
     /// state dump — an idle pipe hitting its front/back_timeout is expected
     /// behaviour (e.g. a WebSocket with no keepalive) and should not pollute
     /// the error stream.
-    pub fn log_request_timeout(&self, metrics: &SessionMetrics, message: &str) {
+    pub fn log_request_timeout(&mut self, metrics: &SessionMetrics, message: &str) {
         debug!("{} pipe timeout: {}", log_context!(self), message);
         self.log_request(metrics, true, Some(message));
     }
@@ -2214,8 +2222,10 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::HttpStrea
     fn close(
         &mut self,
         proxy: Rc<RefCell<dyn L7Proxy<Back::Named>>>,
-        _metrics: &mut SessionMetrics,
+        metrics: &mut SessionMetrics,
     ) {
+        self.log_request(metrics, true, Some("session close"));
+
         // Only a WebSocket pipe holds a `Backend` (`Pipe::from_mux`); the TCP proxy
         // passes `None` and releases its own connection. The upgrade moved the
         // backend connection out of the mux's `router.backends`, where `Mux::close`
@@ -2295,7 +2305,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{pool::Pool, socket::FrontRustls};
+    use crate::{pool::Pool, socket::FrontRustls, transport::MemoryTransport};
 
     struct TestListener {
         address: SocketAddr,
@@ -4943,6 +4953,45 @@ mod tests {
             "a WebSocket session that ends on a frontend socket error must reach the access log \
              and the end-of-session metrics once"
         );
+    }
+
+    /// A WebSocket session that Sōzu ends itself has one access log line too, which says
+    /// why: a timer fired, or the worker stops. Its close comes last, and adds none to
+    /// what a timer wrote.
+    ///
+    /// To SEE THIS RED: delete the call to `log_request` in `Pipe::close`, or the test of
+    /// `is_logged` in `Pipe::log_request`.
+    #[test]
+    fn a_websocket_session_that_sozu_ends_is_access_logged_once() {
+        type End =
+            fn(&mut Pipe<MemoryTransport, TestListener, MemoryTransport>, &mut SessionMetrics);
+
+        let ends: [(&str, End); 3] = [
+            ("session close", |_, _| {}),
+            ("frontend socket timeout", |pipe, metrics| {
+                assert_eq!(pipe.timeout(Token(0), metrics), StateResult::CloseSession);
+            }),
+            ("backend socket timeout", |pipe, metrics| {
+                assert_eq!(pipe.timeout(Token(1), metrics), StateResult::CloseSession);
+            }),
+        ];
+        for (message, end) in ends {
+            let output = crate::capture_test_logs(move || {
+                let mut pool = Pool::with_capacity(2, 2, 4096);
+                let [front, back] = [(); 2].map(|()| MemoryTransport::default());
+                let mut pipe = pipe_between(&mut pool, Protocol::HTTP, front, back);
+                let mut metrics = SessionMetrics::new(Some(Duration::ZERO));
+                end(&mut pipe, &mut metrics);
+                SessionState::close(&mut pipe, unused_handles().1, &mut metrics);
+            });
+
+            let lines: Vec<&str> = output.lines().filter(|l| l.contains("ACCESS")).collect();
+            let end = format!(" | {message}");
+            assert!(
+                matches!(lines[..], [line] if line.contains("ERROR-ACCESS") && line.ends_with(&end)),
+                "{message:?} in {lines:?}"
+            );
+        }
     }
 
     /// Write to `stream` until its kernel send buffer refuses more, so the

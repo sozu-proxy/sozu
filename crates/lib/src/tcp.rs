@@ -160,6 +160,8 @@ pub struct TcpSession<N: Network = Registry> {
     frontend_buffer: Option<Checkout>,
     frontend_token: Token,
     has_been_closed: SessionIsToBeClosed,
+    /// Whether [`Self::log_request`] wrote the access log line. A pipe writes its own.
+    is_logged: bool,
     last_event: Instant,
     listener: Rc<RefCell<TcpListener>>,
     metrics: SessionMetrics,
@@ -183,7 +185,7 @@ pub struct TcpSession<N: Network = Registry> {
     /// admit ever ran.
     cluster_ip_tracked: bool,
     /// SNI-preread routing result (sozu-proxy/sozu#1279), captured once by
-    /// `upgrade_sni_preread` for every `proxy_protocol` case and consumed
+    /// `readable` when the route lands and consumed
     /// (`Option::take`) at the point the session actually reaches `Pipe`:
     /// immediately in `build_pipe_from_preread` for
     /// `Expect`/`Relay`/`None`, or one `ready()` cycle later in
@@ -198,7 +200,7 @@ pub struct TcpSession<N: Network = Registry> {
     /// preference), not a negotiated value.
     routed_alpn_label: Option<&'static str>,
     /// Canonical access-log tags key for the MATCHED SNI/ALPN frontend
-    /// (`sni_tags_key`), rebuilt in `upgrade_sni_preread` from the route
+    /// (`sni_tags_key`), rebuilt in `readable` from the route
     /// decision's `matched_sni_pattern` + `matched_alpn`. `None` for every
     /// non-SNI-routed session, whose tags stay keyed by the bare listener
     /// address exactly as before SNI routing existed. Unlike `routed_sni`
@@ -338,6 +340,7 @@ impl<N: Network> TcpSession<N> {
             frontend_buffer: frontend_buffer_session,
             frontend_token,
             has_been_closed: false,
+            is_logged: false,
             last_event: clock::now(),
             listener,
             metrics,
@@ -427,6 +430,7 @@ impl<N: Network> TcpSession<N> {
             frontend_buffer: None,
             frontend_token,
             has_been_closed: false,
+            is_logged: false,
             last_event: clock::now(),
             listener,
             metrics,
@@ -466,22 +470,31 @@ impl<N: Network> TcpSession<N> {
         .or(self.frontend_address)
     }
 
-    fn log_request(&self) {
+    /// Write the access log line of the session, which ends: its only one, as
+    /// [`Pipe::log_request`] says. `message` tells why, unless a peer just left.
+    fn log_request(&mut self, message: Option<&str>) {
+        if let TcpStateMachine::Pipe(pipe) = &mut self.state {
+            return pipe.log_request(&self.metrics, message.is_some(), message);
+        }
+        if std::mem::replace(&mut self.is_logged, true) {
+            return;
+        }
         let listener = self.listener.borrow();
         let context = self.log_context();
         self.metrics
             .register_end_of_session_for_incarnation(&context, self.cluster_metrics_incarnation);
         // SNI-routed sessions carry the matched front's own tags key
-        // (`sni_tags_key`, stashed by `upgrade_sni_preread`); everything
+        // (`sni_tags_key`, stashed by `readable`); everything
         // else keeps the historical bare-address key.
         let address_key = TcpFrontendTagsKey::Address(*listener.get_addr()).to_string();
         let tags_key = self.tags_key.as_deref().unwrap_or(&address_key);
-        info_access!(
+        log_access!(
+            message.is_some(),
             on_failure: { incr!(names::access_logs::UNSENT) },
-            message: None,
+            message,
             context,
-            session_address: self.frontend_address,
-            backend_address: None,
+            session_address: self.effective_session_address(),
+            backend_address: self.backend_address,
             protocol: "TCP",
             endpoint: EndpointRecord::Tcp,
             tags: listener.get_tags(tags_key),
@@ -491,14 +504,12 @@ impl<N: Network> TcpSession<N> {
             x_request_id: None,
             // Sōzu never terminates TLS on the TCP path (the frontend is the
             // accepted connection itself), so no negotiated version/cipher exists.
-            // A preread SNI/ALPN (SNI-routed listeners) is stamped on the
-            // `Pipe`'s own access log via `set_tls_metadata` at upgrade
-            // time; this pre-Pipe log site emits `None` for all four TLS
-            // fields and the parsed XFF chain.
+            // The SNI and the ALPN are what the ClientHello asked for, on a
+            // listener that routes by them.
             tls_version: None,
             tls_cipher: None,
-            tls_sni: None,
-            tls_alpn: None,
+            tls_sni: self.routed_sni.as_deref(),
+            tls_alpn: self.routed_alpn_label,
             xff_chain: None,
             service_time: self.metrics.service_time(),
             response_time: self.metrics.backend_response_time(),
@@ -510,24 +521,39 @@ impl<N: Network> TcpSession<N> {
         );
     }
 
+    /// [`Self::log_request`] for a session that Sōzu ends itself, once it may call a
+    /// backend. Before that, who refuses a client counts it (`proxy_protocol.errors`,
+    /// `tcp.sni_preread.rejected.*`), and one that says nothing leaves no trace, as a bare
+    /// health check.
+    fn log_end(&mut self, message: &str) {
+        let may_call_a_backend = match &self.state {
+            TcpStateMachine::Pipe(_) | TcpStateMachine::SendProxyProtocol(_) => true,
+            TcpStateMachine::RelayProxyProtocol(relay) => relay.header_size.is_some(),
+            TcpStateMachine::SniPreread(preread) => preread.is_routed(),
+            TcpStateMachine::ExpectProxyProtocol(_) | TcpStateMachine::FailedUpgrade(_) => false,
+        };
+        if may_call_a_backend {
+            self.log_request(Some(message));
+        }
+    }
+
     fn front_hup(&mut self) -> SessionResult {
-        let listener = self.listener.borrow();
         match &mut self.state {
-            TcpStateMachine::Pipe(pipe) => pipe.frontend_hup(&mut self.metrics),
-            // No access log here, mirroring `readable()`'s own error paths
-            // for the other pre-Pipe states (none of them call
-            // `log_request()` either): the shell itself decides silent vs.
-            // metered based on whether any bytes were ever received.
+            TcpStateMachine::Pipe(pipe) => return pipe.frontend_hup(&mut self.metrics),
+            // Before a route the shell itself decides silent vs. metered, based on
+            // whether any bytes were ever received, and no access log is written.
             TcpStateMachine::SniPreread(preread) => {
+                let listener = self.listener.borrow();
                 let cfg = listener.preread_config(preread.effective_max_bytes());
                 preread.on_front_closed(&cfg);
-                SessionResult::Close
+                if !preread.is_routed() {
+                    return SessionResult::Close;
+                }
             }
-            _ => {
-                self.log_request();
-                SessionResult::Close
-            }
+            _ => {}
         }
+        self.log_request(None);
+        SessionResult::Close
     }
 
     fn back_hup(&mut self) -> SessionResult {
@@ -539,7 +565,7 @@ impl<N: Network> TcpSession<N> {
         match &mut self.state {
             TcpStateMachine::Pipe(pipe) => pipe.backend_hup(&mut self.metrics),
             _ => {
-                self.log_request();
+                self.log_request(None);
                 SessionResult::Close
             }
         }
@@ -590,7 +616,8 @@ impl<N: Network> TcpSession<N> {
 
         // Sync `cluster_id` the moment SNI preread lands a route, so
         // `connect_to_backend`'s cluster source (`self.cluster_id.clone().or_else(...)`)
-        // sees it without waiting for a second dispatch.
+        // sees it without waiting for a second dispatch. The access log needs the rest,
+        // wherever the session ends.
         if let TcpStateMachine::SniPreread(preread) = &self.state
             && self.cluster_id.is_none()
             && let Some(outcome) = preread.outcome()
@@ -598,6 +625,20 @@ impl<N: Network> TcpSession<N> {
             self.cluster_id = Some(outcome.cluster.clone());
             self.cluster_metrics_incarnation =
                 crate::metrics::capture_cluster_metrics(outcome.cluster.as_ref());
+            self.routed_sni = Some(outcome.sni.clone());
+            self.routed_alpn_label = known_alpn_label(&outcome.alpn);
+            // The MATCHED front's tags key, from the route decision's
+            // identity (`matched_sni_pattern` is the trie key — the configured
+            // pattern, not the client's concrete SNI — and `matched_alpn` the
+            // winning matcher), so the access log emits the tags of the front
+            // that actually routed this session, not whichever front was added
+            // last. Must compose the same key `add_tcp_front` stored — see
+            // `sni_tags_key`'s canonical-form doc.
+            self.tags_key = Some(sni_tags_key(
+                self.listener.borrow().get_addr(),
+                &outcome.matched_sni_pattern,
+                &alpn_matcher_protocols(&outcome.matched_alpn),
+            ));
             // Restore the listener's configured `front_timeout` THE MOMENT
             // routing succeeds, not only once the backend connect completes
             // (previously done only in `upgrade_sni_preread`, which can run
@@ -646,7 +687,7 @@ impl<N: Network> TcpSession<N> {
     }
 
     fn back_writable(&mut self) -> SessionResult {
-        match &mut self.state {
+        let result = match &mut self.state {
             TcpStateMachine::Pipe(pipe) => pipe.backend_writable(&mut self.metrics),
             TcpStateMachine::RelayProxyProtocol(pp) => pp.back_writable(&mut self.metrics),
             TcpStateMachine::SendProxyProtocol(pp) => pp.back_writable(&mut self.metrics),
@@ -658,7 +699,11 @@ impl<N: Network> TcpSession<N> {
             TcpStateMachine::FailedUpgrade(_) => {
                 unreachable!()
             }
+        };
+        if result == SessionResult::Close {
+            self.log_end("back socket write error");
         }
+        result
     }
 
     fn back_socket_mut(&mut self) -> Option<&mut N::Stream> {
@@ -894,14 +939,13 @@ impl<N: Network> TcpSession<N> {
             (clock::now() - preread.started_at()).as_millis() as i64
         );
 
-        // `TcpSession::readable` normally captured this route (and its
-        // metrics incarnation) already; only capture when it did not, so the
-        // incarnation stays the one observed at routing time.
-        if self.cluster_id.as_ref() != Some(&outcome.cluster) {
-            self.cluster_id = Some(outcome.cluster.clone());
-            self.cluster_metrics_incarnation =
-                crate::metrics::capture_cluster_metrics(outcome.cluster.as_ref());
-        }
+        // `TcpSession::readable` captured the route when it landed: the cluster, its
+        // metrics incarnation, and what the access log says of it.
+        debug_assert_eq!(
+            self.cluster_id.as_ref(),
+            Some(&outcome.cluster),
+            "a session is routed before it is upgraded"
+        );
         // `container_frontend_timeout` is NOT restored here anymore: by the
         // time this runs, `TcpSession::readable`'s route-capture block has
         // already restored it to the listener's configured `front_timeout`
@@ -910,26 +954,6 @@ impl<N: Network> TcpSession<N> {
         // backend was still connecting) -- see that block's doc
         // (sozu-proxy/sozu#1290). Restoring it again here
         // would just re-arm the same duration a second time.
-        // Access-log tagging: stash the routed SNI/ALPN for
-        // whichever of the four `proxy_protocol` branches below eventually
-        // reaches `Pipe` -- immediately via `build_pipe_from_preread` for
-        // `Expect`/`Relay`/`None`, or one `ready()` cycle later via
-        // `upgrade_send` for `SendHeader` (see that method and the
-        // `routed_sni` field doc).
-        self.routed_sni = Some(outcome.sni.clone());
-        self.routed_alpn_label = known_alpn_label(&outcome.alpn);
-        // Rebuild the MATCHED front's tags key from the route decision's
-        // identity (`matched_sni_pattern` is the trie key — the configured
-        // pattern, not the client's concrete SNI — and `matched_alpn` the
-        // winning matcher), so the access log emits the tags of the front
-        // that actually routed this session, not whichever front was added
-        // last. Must compose the same key `add_tcp_front` stored — see
-        // `sni_tags_key`'s canonical-form doc.
-        self.tags_key = Some(sni_tags_key(
-            self.listener.borrow().get_addr(),
-            &outcome.matched_sni_pattern,
-            &alpn_matcher_protocols(&outcome.matched_alpn),
-        ));
 
         let proxy_protocol = self
             .proxy
@@ -1588,7 +1612,7 @@ impl<N: Network> TcpSession<N> {
         // EPOLLRDHUP`): its PROXY-v2 header and payload on an expect
         // listener, its ClientHello on an SNI-routed one, its header and
         // request on a relay one. `front_hup` closes every pre-`Pipe` state
-        // (`SniPreread` without an access log), so honouring HUP first would
+        // (an unrouted `SniPreread` without an access log), so honouring HUP first would
         // drop a complete, already-queued header (sozu-proxy/sozu#1823), and
         // would read an `SniPreread` session whose hello is still queued in
         // the kernel as "zero bytes ever arrived", the silent bare-TCP health
@@ -1762,6 +1786,7 @@ impl<N: Network> TcpSession<N> {
                 if let Some(r) = self.back_readiness() {
                     r.interest = Ready::EMPTY;
                 }
+                self.log_end("frontend socket error");
 
                 return SessionResult::Close;
             }
@@ -1806,6 +1831,7 @@ impl<N: Network> TcpSession<N> {
             );
 
             self.print_session();
+            self.log_end("session loop limit reached");
 
             return SessionResult::Close;
         }
@@ -1954,6 +1980,18 @@ impl<N: Network> TcpSession<N> {
                 err
             ),
             Ok(_) => {}
+        }
+        if let Err(err) = &connection_result {
+            self.log_end(match err {
+                BackendConnectionError::MaxConnectionRetries(_) => {
+                    "backend connection attempts exhausted"
+                }
+                BackendConnectionError::TooManyConnectionsPerIp { .. } => {
+                    "per-client connection limit reached"
+                }
+                BackendConnectionError::MaxSessionsMemory => "too many open sessions",
+                _ => "no backend available",
+            });
         }
         handle_connection_result(connection_result)
     }
@@ -2202,6 +2240,7 @@ impl<N: Network> ProxySession for TcpSession<N> {
         // TODO: the state should handle the timeouts
         trace!("{} Closing TCP session", log_context!(self));
         self.metrics.service_stop();
+        self.log_end("session close");
 
         // Drain the per-(cluster, source-IP) accounting before any
         // early-return path below. The fail / non-fail close branches
@@ -2338,6 +2377,7 @@ impl<N: Network> ProxySession for TcpSession<N> {
                     preread.on_timeout(&cfg);
                 }
             }
+            self.log_end("frontend socket timeout");
             return true;
         }
         if self.backend_token == Some(token) {
@@ -2361,6 +2401,9 @@ impl<N: Network> ProxySession for TcpSession<N> {
                     log_context!(self)
                 );
                 self.fail_backend_connection();
+                self.log_end("backend connect timeout");
+            } else {
+                self.log_end("backend socket timeout");
             }
             return true;
         }
@@ -4286,9 +4329,16 @@ mod tests {
 /// crate's listener struct).
 #[cfg(test)]
 mod sni_routing_tests {
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::{
+        net::{IpAddr, Ipv4Addr, UdpSocket},
+        thread,
+    };
 
-    use sozu_command::{config::ListenerBuilder, proto::command::SocketAddress};
+    use sozu_command::{
+        config::ListenerBuilder,
+        logging::{AccessLogFormat, Logger},
+        proto::command::SocketAddress,
+    };
 
     use super::*;
     use crate::{
@@ -4296,6 +4346,7 @@ mod sni_routing_tests {
         backends::max_connections_tests::cluster_count,
         protocol::proxy_protocol::header::{Command, HeaderV2},
         retry::RetryPolicy,
+        socket::tests::proxy_count,
         testing::{ServerParts, prebuild_server, provide_port},
         transport::{MemoryNetwork, MemoryTransport},
     };
@@ -7120,6 +7171,29 @@ mod sni_routing_tests {
             !session.ready(self.session.clone())
         }
 
+        /// The session reads what its client sent, and calls a backend.
+        fn dial(&self) {
+            assert!(self.event(self.front_token, Ready::READABLE | Ready::WRITABLE));
+        }
+
+        /// [`Self::dial`], and the backend accepts.
+        fn connect(&self) {
+            self.dial();
+            assert!(self.event(self.back_token(), Ready::WRITABLE));
+        }
+
+        /// The backend that was called refuses. The answer is that of [`Self::event`].
+        fn refuse(&self) -> bool {
+            self.with_backend(|backend| backend.error.set(Some(ErrorKind::ConnectionRefused)));
+            let refusal = Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR;
+            self.event(self.back_token(), refusal)
+        }
+
+        /// What the event loop does with a timer that fires, before it closes the session.
+        fn time_out(&self, token: Token) {
+            assert!(self.session.borrow_mut().timeout(token));
+        }
+
         fn back_token(&self) -> Token {
             let token = self.session.borrow().backend_token;
             token.expect("the session dialed")
@@ -7174,6 +7248,15 @@ mod sni_routing_tests {
         );
     }
 
+    /// The only access log line of what a test logged.
+    fn access_log_line(output: &str) -> &str {
+        let lines: Vec<&str> = output.lines().filter(|l| l.contains("ACCESS")).collect();
+        let [line] = lines[..] else {
+            panic!("one line is expected, not {lines:?}");
+        };
+        line
+    }
+
     /// The access log names the client and the backend of a session, whatever its cluster
     /// does with the PROXY protocol. A client that is named by a header is not the peer.
     ///
@@ -7208,11 +7291,11 @@ mod sni_routing_tests {
                 );
             });
 
-            let lines: Vec<&str> = output.lines().filter(|l| l.contains("ACCESS")).collect();
+            let line = access_log_line(&output);
             let expected = format!(" memory memory-1] {client} 192.0.2.1:5432 ");
             assert!(
-                matches!(lines[..], [line] if line.contains(&expected)),
-                "{proxy_protocol:?}: {expected:?} in {lines:?}"
+                line.contains(&expected),
+                "{proxy_protocol:?}: {expected:?} in {line:?}"
             );
         }
     }
@@ -7260,12 +7343,9 @@ mod sni_routing_tests {
                 assert!(!memory.event(memory.front_token, Ready::HUP));
             });
 
-            let lines: Vec<&str> = output.lines().filter(|l| l.contains("ACCESS")).collect();
+            let line = access_log_line(&output);
             let expected = format!(" memory memory-1] {source} 192.0.2.1:5432 ");
-            assert!(
-                matches!(lines[..], [line] if line.contains(&expected)),
-                "{expected:?} in {lines:?}"
-            );
+            assert!(line.contains(&expected), "{expected:?} in {line:?}");
         }
     }
 
@@ -7295,12 +7375,264 @@ mod sni_routing_tests {
             assert!(!memory.event(memory.front_token, everything));
         });
 
-        let lines: Vec<&str> = output.lines().filter(|l| l.contains("ACCESS")).collect();
+        let line = access_log_line(&output);
         let expected = " memory memory-1] 198.51.100.1:40000 192.0.2.1:5432 ";
+        assert!(line.contains(expected), "{expected:?} in {line:?}");
+    }
+
+    /// A client that the header of the proxy names, and that already sent `request`.
+    fn named_client(request: &[u8]) -> MemoryTransport {
+        let [_, called] = MemorySession::ENDS;
+        let header = HeaderV2::new(Command::Proxy, NAMED_CLIENT, called).into_bytes();
+        MemorySession::client(&[&header, request].concat())
+    }
+
+    const NAMED_CLIENT: SocketAddr =
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 51_234);
+
+    /// A session has one access log line, whoever ends it and whatever its cluster does
+    /// with the PROXY protocol. The line names the last backend that was called, and says
+    /// why Sōzu ended the session. When a peer ended it there is nothing to say.
+    ///
+    /// To SEE THIS RED: delete a call to `log_end`, in `TcpSession::timeout`,
+    /// `dial_backend` or `close`. The line then says "session close", or is not there.
+    #[test]
+    fn a_session_has_one_access_log_line_whoever_ends_it() {
+        use ProxyProtocolConfig::{ExpectHeader, RelayHeader, SendHeader};
+
+        type Open = fn(u8) -> MemorySession;
+        type End = fn(&MemorySession);
+
+        let [peer, _] = MemorySession::ENDS;
+        let sessions: [(SocketAddr, Open); 5] = [
+            (peer, |backends| MemorySession::new(b"ping", backends)),
+            (peer, |backends| {
+                MemorySession::behind(Some(SendHeader), MemorySession::client(b"ping"), backends)
+            }),
+            (NAMED_CLIENT, |backends| {
+                MemorySession::behind(Some(ExpectHeader), named_client(b"ping"), backends)
+            }),
+            (NAMED_CLIENT, |backends| {
+                MemorySession::behind(Some(RelayHeader), named_client(b"ping"), backends)
+            }),
+            (NAMED_CLIENT, |backends| {
+                let client = named_client(&minimal_client_hello_wire("example.com"));
+                MemorySession::routed_by_name(test_listener(), None, client, backends)
+            }),
+        ];
+        // The message, the last backend called, how many the cluster has, and the end.
+        let ends: [(Option<&str>, Option<u8>, u8, End); 15] = [
+            (None, Some(1), 1, |memory| {
+                memory.connect();
+                assert!(!memory.event(memory.front_token, Ready::HUP));
+            }),
+            (None, Some(1), 1, |memory| {
+                memory.connect();
+                memory.with_backend(|backend| backend.ended = true);
+                assert!(!memory.event(memory.back_token(), Ready::READABLE | Ready::HUP));
+            }),
+            (Some("frontend socket error"), Some(1), 1, |memory| {
+                memory.connect();
+                assert!(!memory.event(memory.front_token, Ready::ERROR));
+            }),
+            (Some("frontend socket timeout"), Some(1), 1, |memory| {
+                memory.connect();
+                memory.time_out(memory.front_token);
+            }),
+            (Some("frontend socket timeout"), Some(1), 1, |memory| {
+                memory.dial();
+                memory.time_out(memory.front_token);
+            }),
+            (Some("backend socket timeout"), Some(1), 1, |memory| {
+                memory.connect();
+                memory.time_out(memory.back_token());
+            }),
+            (Some("backend connect timeout"), Some(1), 1, |memory| {
+                memory.dial();
+                memory.time_out(memory.back_token());
+            }),
+            (Some("back socket write error"), Some(1), 1, |memory| {
+                memory.dial();
+                memory.with_backend(|backend| backend.error.set(Some(ErrorKind::TimedOut)));
+                assert!(!memory.event(memory.back_token(), Ready::WRITABLE));
+            }),
+            (Some("no backend available"), None, 0, |memory| {
+                assert!(!memory.event(memory.front_token, Ready::READABLE));
+            }),
+            (Some("no backend available"), Some(1), 1, |memory| {
+                memory.dial();
+                assert!(!memory.refuse());
+            }),
+            (
+                Some("backend connection attempts exhausted"),
+                Some(2),
+                2,
+                |memory| {
+                    memory.sessions.borrow_mut().max_connection_attempts = 2;
+                    memory.dial();
+                    assert!(memory.refuse());
+                    assert!(!memory.refuse());
+                },
+            ),
+            (
+                Some("per-client connection limit reached"),
+                None,
+                1,
+                |memory| {
+                    let mut sessions = memory.sessions.borrow_mut();
+                    sessions.max_connections_per_ip = 1;
+                    for (index, client) in [MemorySession::ENDS[0], NAMED_CLIENT].iter().enumerate()
+                    {
+                        let other = Token(1_000 + index);
+                        sessions.track_cluster_connection(
+                            other,
+                            "memory".into(),
+                            client.ip(),
+                            None,
+                        );
+                    }
+                    drop(sessions);
+                    assert!(!memory.event(memory.front_token, Ready::READABLE));
+                },
+            ),
+            (Some("too many open sessions"), None, 1, |memory| {
+                while !memory.sessions.borrow().at_capacity() {
+                    let mut sessions = memory.sessions.borrow_mut();
+                    sessions.slab.insert(memory.session.clone());
+                }
+                assert!(!memory.event(memory.front_token, Ready::READABLE));
+            }),
+            (Some("session close"), Some(1), 1, MemorySession::connect),
+            (Some("session close"), Some(1), 1, MemorySession::dial),
+        ];
+
+        for (client, open) in sessions {
+            for (message, backend, backends_count, end) in ends {
+                let output = crate::capture_test_logs(move || {
+                    let memory = open(backends_count);
+                    end(&memory);
+                    memory.session.borrow_mut().close();
+                });
+
+                let line = access_log_line(&output);
+                let named = match backend {
+                    Some(host) => format!(" memory memory-{host}] {client} 192.0.2.{host}:5432 "),
+                    None => format!(" memory -] {client} - "),
+                };
+                assert!(line.contains(&named), "{message:?}: {named:?} in {line:?}");
+                let (level, end) = match message {
+                    Some(message) => ("ERROR-ACCESS", format!(" TCP - | {message}")),
+                    None => ("INFO-ACCESS", " TCP -".to_owned()),
+                };
+                assert!(
+                    line.contains(level) && line.ends_with(&end),
+                    "{level} and {end:?} in {line:?}"
+                );
+            }
+        }
+    }
+
+    /// Who does not say yet who the client is, or which service it wants, has no access
+    /// log line: a header or a server name that never comes is counted when Sōzu refuses
+    /// it, and a health check says nothing at all.
+    ///
+    /// To SEE THIS RED: make `log_end` call `log_request` in every state.
+    #[test]
+    fn a_client_without_a_header_or_a_name_has_no_access_log_line() {
+        use ProxyProtocolConfig::{ExpectHeader, RelayHeader};
+
+        // A line that names a cluster is counted there only.
+        let count = || {
+            let count = names::access_logs::COUNT;
+            proxy_count(count) + cluster_count("memory", count)
+        };
+        for proxy_protocol in [Some(ExpectHeader), Some(RelayHeader), None] {
+            for sent in [&b""[..], b"\r\n\r\n\0\r\nQUIT\n"] {
+                for ends_in_a_timeout in [true, false] {
+                    let client = MemorySession::client(sent);
+                    let memory = match proxy_protocol {
+                        None => MemorySession::routed_by_name(test_listener(), None, client, 1),
+                        mode => MemorySession::behind(mode, client, 1),
+                    };
+                    let counted_before = count();
+                    assert!(memory.event(memory.front_token, Ready::READABLE | Ready::WRITABLE));
+                    if ends_in_a_timeout {
+                        memory.time_out(memory.front_token);
+                    }
+                    memory.session.borrow_mut().close();
+                    assert_eq!(count(), counted_before, "{proxy_protocol:?} {sent:?}");
+                }
+            }
+        }
+    }
+
+    /// A client that gives up while its backend is called is logged as any other: the line
+    /// names it, the backend and the frontend that matched its server name.
+    ///
+    /// To SEE THIS RED: make `front_hup` close every `SniPreread` without a line, or take
+    /// `tags_key` from `upgrade_sni_preread`, which waits for the backend.
+    #[test]
+    fn a_routed_client_that_gives_up_is_logged_with_its_frontend() {
+        let output = crate::capture_test_logs(|| {
+            let mut listener = test_listener();
+            let frontend = sni_tags_key(listener.get_addr(), "example.com", &[]);
+            let tags = BTreeMap::from([("owner".to_owned(), "payroll".to_owned())]);
+            listener.set_tags(frontend, Some(tags));
+            let client = named_client(&minimal_client_hello_wire("example.com"));
+            let memory = MemorySession::routed_by_name(listener, None, client, 1);
+            memory.dial();
+            assert!(!memory.event(memory.front_token, Ready::HUP));
+        });
+
+        let line = access_log_line(&output);
+        let expected = format!(" memory memory-1] {NAMED_CLIENT} 192.0.2.1:5432 ");
+        assert!(line.contains(&expected), "{expected:?} in {line:?}");
         assert!(
-            matches!(lines[..], [line] if line.contains(expected)),
-            "{expected:?} in {lines:?}"
+            line.contains("INFO-ACCESS") && line.contains("[owner=payroll]"),
+            "{line:?}"
         );
+        assert!(line.ends_with(" TCP -"), "{line:?}");
+    }
+
+    /// The protobuf access log holds the server name of a routed session, whether it ends
+    /// before its backend accepts or after. The text one leaves it out.
+    ///
+    /// To SEE THIS RED: give no `tls_sni` in `TcpSession::log_request`.
+    #[test]
+    fn an_access_log_record_holds_the_server_name() {
+        for step in [MemorySession::dial, MemorySession::connect] {
+            let receiver = UdpSocket::bind("127.0.0.1:0").expect("a free port");
+            let target = format!("udp://{}", receiver.local_addr().expect("a bound socket"));
+            let work = move || {
+                let format = Some(AccessLogFormat::Protobuf);
+                Logger::init(
+                    "tcp".to_owned(),
+                    "error",
+                    &target,
+                    false,
+                    None,
+                    format,
+                    None,
+                )
+                .expect("this thread has no logger yet");
+                let client = named_client(&minimal_client_hello_wire("example.com"));
+                let memory = MemorySession::routed_by_name(test_listener(), None, client, 1);
+                step(&memory);
+                memory.session.borrow_mut().close();
+            };
+            thread::spawn(work).join().expect("a session that closes");
+
+            receiver
+                .set_nonblocking(true)
+                .expect("a socket of this test");
+            let mut record = vec![0; 4096];
+            let size = receiver.recv(&mut record).expect("a record");
+            let record = String::from_utf8_lossy(&record[..size]);
+            assert!(
+                record.contains("session close") && record.contains("example.com"),
+                "{record:?}"
+            );
+        }
     }
 
     /// `drain_timeout_seconds` set on a running listener holds for the sessions that it has

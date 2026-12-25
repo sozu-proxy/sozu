@@ -500,6 +500,12 @@
 - The PROXY protocol header that Sōzu writes behind another proxy names the client. When a TCP listener has `expect_proxy = true` and routes on the server name, a cluster added with `sozu cluster add --send-proxy`, without `--expect-proxy`, sends a header of its own to the backends. It named the proxy in front of Sōzu as the client, and so did the access log. It now names the source of the header that Sōzu received, and its destination unless the listener has a `public_address`. The configuration file cannot describe such a cluster: with both keys, it relays the received header, which was right.
 - With `send_proxy`, a TCP client that resets its connection while Sōzu calls the backend has its line in the access log.
 
+<!-- changelog-slot:sessions-that-sozu-ends -->
+
+### Fixed
+
+- The access log has a line for each TCP session that Sōzu ends itself: one that reaches `front_timeout`, `back_timeout` or `connect_timeout`, that finds no backend, whose client is at its limit of connections, or that a soft stop or `sozu cluster close-sessions` closes. A WebSocket session that one of these last two closes has its line too. None of them left a trace there, nor in `access_logs.count`, `request_time` and `service_time`. The message of the line says what ended the session: see [`doc/configure.md`](doc/configure.md#access-log-message-field-on-timeout). A session whose client leaves while Sōzu calls the backend that its server name chose has a line as well.
+
 <!-- changelog-slot:late-listener-copies -->
 
 ### Fixed

@@ -6040,9 +6040,27 @@ Every other HTTP request has a message too, which says how it ended:
 | `session close`                 | The client connection closed, or was closed, before the end of the response |
 | `silent_close`                  | A `redirect = "silent_close"` frontend refused the request. The status is `444`, which never reaches the wire: the client gets a closed connection or an `RST_STREAM(CANCEL)` |
 
-A TCP or WebSocket session that ends normally has no message; one that ends on
-an error or a timeout has a text that describes it, such as
-`backend socket timeout`.
+A TCP session has one line, at its end, and so has the tunnel that follows a
+WebSocket upgrade. The line has no message when the client or the backend ended
+the session by closing its connection. Any other end has one, and is logged as an
+error:
+
+| Message                                             | Meaning |
+| --------------------------------------------------- | ------- |
+| `session close`                                     | Sōzu was told to end the session, by a soft stop or by `sozu cluster close-sessions` for example |
+| `frontend socket timeout`, `backend socket timeout` | Neither side sent a byte for `front_timeout`, or for `back_timeout`: the shorter one ends the session |
+| `frontend socket error`, `front socket read error`, `front socket write error` | The connection of the client broke, on a reset for example |
+| `back socket read error`, `back socket write error` | The connection of the backend broke |
+| `backend connect timeout`                           | TCP only. The backend did not accept the connection within `connect_timeout` |
+| `no backend available`                              | TCP only. No backend of the cluster can take a connection. The line names the last one that failed, if any |
+| `backend connection attempts exhausted`             | TCP only. `max_connection_attempts` connections to the backends failed |
+| `per-client connection limit reached`               | TCP only. The client is at `max_connections_per_ip` or `max_connections_per_subnet` |
+| `too many open sessions`                            | TCP only. The worker has no room for a connection to a backend |
+| `session loop limit reached`                        | The session kept the worker busy and moved nothing: a bug of Sōzu, whose log then holds the state of the session |
+
+A TCP client that Sōzu refuses before it may call a backend has no line:
+`proxy_protocol.errors` counts those with a wrong PROXY header, and
+`tcp.sni_preread.rejected.*` those with a wrong or late ClientHello.
 
 #### Backend health checks
 

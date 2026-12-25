@@ -75,6 +75,40 @@ pub fn metrics(names: &[&str]) -> BTreeMap<String, i64> {
     worker.proxy.into_iter().map(value).collect()
 }
 
+/// The metrics of this name, or all of them: those of the proxy, of its clusters and of
+/// their backends. A value that names a cluster or a backend is kept there only.
+pub fn all_metrics(name: Option<&str>) -> Vec<(String, Inner)> {
+    let options = QueryMetricsOptions {
+        metric_names: name.map(str::to_owned).into_iter().collect(),
+        ..Default::default()
+    };
+    let content = METRICS.with_borrow_mut(|metrics| metrics.query(&options));
+    let content = content.expect("a local metric").content_type;
+    let Some(ContentType::WorkerMetrics(worker)) = content else {
+        panic!("a worker answers with its metrics");
+    };
+    let of_clusters = worker.clusters.into_values().flat_map(|cluster| {
+        let backends = cluster.backends.into_iter();
+        let of_backends = backends.flat_map(|backend| backend.metrics);
+        cluster.cluster.into_iter().chain(of_backends)
+    });
+    let all = worker.proxy.into_iter().chain(of_clusters);
+    all.filter_map(|(name, metric)| Some((name, metric.inner?)))
+        .collect()
+}
+
+/// A counter or a gauge, over the proxy, its clusters and their backends.
+pub fn sum_of(name: &str) -> i64 {
+    let values = all_metrics(Some(name)).into_iter();
+    let value = |(of, value): (String, Inner)| match value {
+        _ if of != name => 0,
+        Inner::Count(count) => count,
+        Inner::Gauge(value) => value as i64,
+        other => panic!("{name} is {other:?}"),
+    };
+    values.map(value).sum()
+}
+
 /// What a counter says of a cluster.
 pub fn count_of(cluster: &str, counter: &str) -> i64 {
     let options = QueryMetricsOptions {
