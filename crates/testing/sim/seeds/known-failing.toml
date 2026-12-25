@@ -15,3 +15,21 @@
 # commit = "0123abc"            # a commit where it fails
 # issue = "https://github.com/sozu-proxy/sozu/issues/1"
 # note = "what it found, in one line"
+
+[[seed]]
+harness = "session_start_walk"
+seed = "4100028279"
+steps = 300
+moonpool = "0.9.0"
+commit = "1ca8658a3"
+issue = "https://github.com/sozu-proxy/sozu/pull/2150"
+note = "an HTTP/2 client that ended its stream with its TLS handshake: that end was never read"
+
+[[seed]]
+harness = "session_start_walk"
+seed = "5102002829"
+steps = 300
+moonpool = "0.9.0"
+commit = "290444be7"
+issue = "https://github.com/sozu-proxy/sozu/pull/2150"
+note = "an HTTP/2 client that reset its connection behind the last GOAWAY: its close turned for nothing"

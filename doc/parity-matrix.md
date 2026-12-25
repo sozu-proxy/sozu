@@ -43,7 +43,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/1, trailers](#http1-trailers) | 12 | 13 | 13 |  |  |
 | [HTTP/1, connection fields](#http1-connection-fields) | 15 | 15 | 11 |  |  |
 | [HTTP/1, upgrades](#http1-upgrades) | 35 | 18 | 37 |  |  |
-| [HTTP/1, writing messages](#http1-writing-messages) | 20 | 31 | 9 |  |  |
+| [HTTP/1, writing messages](#http1-writing-messages) | 21 | 31 | 9 |  | 1 |
 | [HTTP/1, reused connections](#http1-reused-connections) | 30 | 31 | 24 |  | 1 |
 | [HTTP/1, timeouts and closing](#http1-timeouts-and-closing) | 65 | 58 | 40 |  | 1 |
 | [HTTP/2, frames and preface](#http2-frames-and-preface) | 36 | 60 | 20 | 5 | 1 |
@@ -72,10 +72,10 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, frontend policies](#http-frontend-policies) | 42 | 40 | 21 |  | 3 |
 | [HTTP, forwarded and correlation headers](#http-forwarded-and-correlation-headers) | 37 | 43 | 15 | 1 | 2 |
 | [HTTP, answers from Sōzu](#http-answers-from-sōzu) | 37 | 34 | 12 |  | 3 |
-| [HTTP, logs and metrics](#http-logs-and-metrics) | 53 | 45 | 75 |  | 15 |
+| [HTTP, logs and metrics](#http-logs-and-metrics) | 54 | 45 | 75 |  | 16 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1331 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1333 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -683,6 +683,7 @@ The bytes sent, and the copies and system calls they cost.
 | A 256 MiB Content-Length upload reaches the backend whole, cleartext or TLS<br><sub>`sozu_e2e::tests::large_response_tests::test_large_upload_plain`</sub><br><sub>`sozu_e2e::tests::large_response_tests::test_large_upload_tls_h2_alpn`</sub> |  | 2 |  |  |
 | A client that reads a large response in bursts with pauses receives it whole<br><sub>`sozu_e2e::tests::large_response_tests::test_large_download_bursty_client_plain`</sub><br><sub>`sozu_e2e::tests::large_response_tests::test_large_download_bursty_client_tls_h2_alpn`</sub> |  | 2 |  |  |
 | A response the backend follows with an immediate close is flushed whole to the client, small or larger than a buffer<br><sub>`sozu_e2e::tests::mux_tests::test_h1_close_delimited_response_fully_delivered`</sub> |  | 1 |  |  |
+| A client that has sent its next request already gets the end of the responses before it when a backend cuts one<br><sub>**Gap:** The initial state closed on that request, and the reset could destroy what the client had yet to read. `a_close_lingers_when_another_request_waits_behind_a_cut_response` came with the fix.</sub> |  |  |  |  |
 | An HTTP/1.1 client over TLS that stops reading a large response does not make the event loop spin, and gets the whole body once it reads again<br><sub>`sozu_e2e::tests::h2_tests::test_tls_h1_stalled_reader_does_not_exhaust_loop_budget`</sub> |  | 1 |  |  |
 | A TLS flush the socket refuses waits for the socket to become writable instead of retrying in a loop<br><sub>`sozu_lib::protocol::mux::h1::tests::a_tls_flush_that_did_not_continue_leaves_writable_to_the_kernel`</sub> | 1 |  |  |  |
 | An HTTP/1.1 write pass allocates once on a new connection and nothing afterwards<br><sub>`sozu_lib::protocol::mux::h1::tests::a_cold_h1_write_pass_sizes_its_descriptor_vector_once`</sub><br><sub>`sozu_lib::protocol::mux::h1::tests::a_warm_h1_request_write_pass_allocates_nothing`</sub><br><sub>`sozu_lib::protocol::mux::h1::tests::a_warm_h1_response_write_pass_allocates_nothing`</sub> | 3 |  |  |  |
@@ -1755,6 +1756,7 @@ Access logs, error logs and counters.
 |---|--:|--:|--:|--:|
 | Each request writes exactly one access-log line, refused ones included<br><sub>`sozu_e2e::tests::access_log_tests::test_access_log_client_values_stay_in_their_column`</sub> |  | 1 |  |  |
 | A request is logged and counted once, even if its close waits for a TLS flush or its backend is gone<br><sub>`sozu_lib::protocol::mux::h1::tests::a_deferred_tls_close_after_an_interim_response_logs_the_request_once`</sub><br><sub>`sozu_lib::protocol::mux::h1::tests::a_deferred_tls_close_completes_the_response_once`</sub><br><sub>`sozu_lib::protocol::mux::h1::tests::an_interim_response_whose_backend_is_gone_is_logged_once`</sub> | 3 |  |  |  |
+| A request is logged and counted once, even if its client goes on sending behind the response<br><sub>**Gap:** The initial state logged it a second time when the connection ended. `a_request_is_logged_once_when_its_session_lingers` came with the fix.</sub> |  |  |  |  |
 | Client-controlled values (host, method, path, user agent) stay escaped inside their own access-log column over HTTP/1.1 and HTTP/2<br><sub>`sozu_e2e::tests::access_log_tests::test_access_log_client_values_stay_in_their_column`</sub><br><sub>`sozu_e2e::tests::access_log_tests::the_trace_column_is_compared_as_none`</sub> |  | 2 |  |  |
 | A request rejected for its headers is logged with its method and path, and never with a Host that was not validated<br><sub>`sozu_lib::protocol::mux::h1::tests::a_cl_te_rejection_keeps_the_whole_request_line_in_the_access_log`</sub><br><sub>`sozu_lib::protocol::mux::h1::tests::a_header_parse_error_keeps_the_method_and_path_in_the_access_log`</sub><br><sub>`sozu_lib::protocol::mux::h1::tests::a_header_parse_error_logs_the_authority_an_absolute_form_carries`</sub> | 3 |  |  |  |
 | A request is logged with the tags of the frontend that served it, wildcard frontends included<br><sub>`sozu_lib::protocol::mux::router::tests::a_wildcard_frontends_tags_reach_the_access_log_of_a_concrete_authority`</sub> | 1 |  |  |  |

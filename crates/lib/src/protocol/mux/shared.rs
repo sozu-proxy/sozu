@@ -78,9 +78,9 @@ pub(super) const LINGER_READ_CHUNK: usize = 16 * 1024;
 
 /// Lingering close of a frontend that closes while its client may still be
 /// sending: an H1 connection whose request was not received whole when its
-/// response ended, or was followed by another one (RFC 9112 §9.6), or an H2
-/// connection after its final GOAWAY (RFC 9113 §6.8 leaves the peer free to
-/// send until it reads it) — under [`ERROR_GOAWAY_LINGER_TIMEOUT`] and
+/// response ended or was cut, or was followed by another one (RFC 9112 §9.6),
+/// or an H2 connection after its final GOAWAY (RFC 9113 §6.8 leaves the peer
+/// free to send until it reads it) — under [`ERROR_GOAWAY_LINGER_TIMEOUT`] and
 /// [`ERROR_GOAWAY_LINGER_MAX_BYTES`] when that GOAWAY carries an error code.
 ///
 /// Closing a socket whose receive queue still holds data, or that receives

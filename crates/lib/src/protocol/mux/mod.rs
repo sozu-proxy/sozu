@@ -3825,8 +3825,11 @@ impl<
         // Start service timers on all active streams after the HUP check.
         // This mirrors session-level service_start/service_stop in Http(s)Session::ready()
         // to measure only CPU processing time, excluding epoll wait between cycles.
+        // A request that is logged already has no start any more. Its stream can
+        // stay open, behind a linger, a `close_notify` or a reset that waits for
+        // room, and a new start would have it logged again at the close.
         for stream in &mut self.context.streams {
-            if stream.state.is_open() {
+            if stream.state.is_open() && stream.metrics.start.is_some() {
                 stream.metrics.service_start();
             }
         }
@@ -10277,6 +10280,79 @@ mod tests {
         );
     }
 
+    /// A TLS connection that broke carries nothing more (RFC 8446 §6.2): a record of the
+    /// client does not open, and Sōzu tells it with an alert, or the client could not open
+    /// one and sent such an alert itself. The session ends in the pass that reads it. It
+    /// used to sleep until its timeout, and over HTTP/1.1 the alert of Sōzu never left.
+    ///
+    /// TO SEE THIS RED: drop the check on `SocketResult::Error` from
+    /// `ConnectionH1::handle_read`, or from `ConnectionH2::handle_read`.
+    #[test]
+    fn a_session_whose_tls_connection_broke_ends_at_once() {
+        use std::io::Write;
+
+        use rustls::{AlertDescription, Error};
+
+        /// No record begins like this.
+        const NOISE: [u8; 64] = [b'G'; 64];
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        for is_h2 in [false, true] {
+            for client_complains in [false, true] {
+                let case = format!("HTTP/2: {is_h2}, the client complains: {client_complains}");
+                let (socket, mut wire, mut client) = h2::tests::handshaken_front_rustls();
+                let mut mux = if is_h2 {
+                    h2_mux_past_its_preface_over(&pool, socket)
+                } else {
+                    let mut frontend =
+                        Connection::new_h1_server(Ulid::generate(), socket, STAGED_FRONT_TIMEOUT);
+                    let Connection::H1(h1) = &mut frontend else {
+                        unreachable!("new_h1_server builds an H1 connection")
+                    };
+                    h1.stream = Some(0);
+                    let mut mux = mux_over(&pool, frontend);
+                    mux.context
+                        .create_stream(Ulid::generate(), 1 << 16)
+                        .expect("test context must create a stream");
+                    mux
+                };
+
+                if client_complains {
+                    client.read_tls(&mut &NOISE[..]).expect("room for it");
+                    client
+                        .process_new_packets()
+                        .expect_err("the client takes noise for a record");
+                    client.write_tls(&mut wire).expect("the alert must leave");
+                } else {
+                    wire.write_all(&NOISE).expect("the noise must leave");
+                }
+                test_support::wait_for_input(mux.frontend.socket());
+                assert_eq!(
+                    pass(&mut mux, Token(0), Ready::READABLE | Ready::WRITABLE),
+                    SessionResult::Close,
+                    "{case}"
+                );
+                mux.close(
+                    Rc::new(RefCell::new(RemoveOnlyProxy)),
+                    &mut SessionMetrics::new(None),
+                );
+
+                if client_complains {
+                    continue;
+                }
+                wire.set_nonblocking(false)
+                    .and_then(|()| wire.set_read_timeout(Some(Duration::from_secs(5))))
+                    .expect("the client waits for its alert, and not for ever");
+                client.read_tls(&mut wire).expect("the client must read");
+                assert_eq!(
+                    client.process_new_packets().map(|_| ()),
+                    Err(Error::AlertReceived(AlertDescription::DecodeError)),
+                    "{case}"
+                );
+            }
+        }
+    }
+
     /// What a client sends right behind its settings waits until those of Sōzu are out.
     /// Its READABLE edge has to wait as well, because no other one comes: a pass that
     /// had nothing to read yet used to spend it, and the session slept until its
@@ -10709,6 +10785,140 @@ mod tests {
                 "the client must have its response whole: {received:?}"
             );
         }
+    }
+
+    /// A response that its backend cuts ends the connection of an HTTP/1.1
+    /// client, which may have sent its next request, and may have yet to receive
+    /// the end of the whole response before this one. Sōzu reads what the client
+    /// sent before it closes, as it does behind a whole response. It does not
+    /// wait for that to log the request.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::handle_write`
+    /// (`crates/lib/src/protocol/mux/h1.rs`), take out one of the two calls of
+    /// `linger_behind` that come before `H1::Complete`: the session closes. Leave
+    /// the log of the first one to `Mux::close`: it comes with the linger.
+    #[test]
+    fn a_close_lingers_when_another_request_waits_behind_a_cut_response() {
+        // The interim head is still queued when its backend leaves.
+        for (response, first_room, message) in [
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\ncut",
+                usize::MAX,
+                "session close",
+            ),
+            ("HTTP/1.1 103 Early Hints\r\n\r\n", 0, "H1::Interim"),
+        ] {
+            let output = crate::capture_test_logs(move || {
+                let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+                let (mut mux, _) = memory_exchange(&pool, false, false);
+                mux.frontend.socket_handler_mut().arrived = b"GET /next HTTP/1.1\r\n".to_vec();
+                let backend = memory_backend(&mut mux).socket_handler_mut();
+                backend.arrived = response.into();
+                backend.ended = true;
+                mux.update_readiness(MEMORY_BACKEND, Ready::HUP);
+                memory_pass(&mut mux, first_room);
+                memory_pass(&mut mux, usize::MAX);
+
+                let client = mux.frontend.socket_handler_mut();
+                assert!(client.sent.starts_with(b"HTTP/1.1"), "premise: it began");
+                assert!(client.arrived.is_empty(), "what the client sent is read");
+                assert!(mux.frontend.is_lingering(), "{:?}", mux.frontend);
+                assert!(
+                    mux.context.streams[0].metrics.start.is_none(),
+                    "the request is logged when its exchange ends"
+                );
+                let proxy = Rc::new(RefCell::new(RemoveOnlyProxy));
+                mux.close(proxy, &mut SessionMetrics::new(None));
+            });
+            assert_eq!(output.matches(message).count(), 1, "one log: {output}");
+        }
+    }
+
+    /// A session that lingers behind a response has logged its request. What the
+    /// client sends meanwhile is dropped, and is no request to log.
+    ///
+    /// Each pass started the service time of the open streams, and gave this one
+    /// a request to log: the close logged the same response a second time, and
+    /// counted its status twice.
+    ///
+    /// TO SEE THIS RED: in `Mux::ready_inner`, start the service time of each
+    /// open stream, whether its metrics have a start or not.
+    #[test]
+    fn a_request_is_logged_once_when_its_session_lingers() {
+        let output = crate::capture_test_logs(|| {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, slot) = memory_exchange(&pool, false, false);
+            mux.context.streams[slot].context.keep_alive_frontend = false;
+            let backend = memory_backend(&mut mux).socket_handler_mut();
+            backend.arrived = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
+            for next in ["GET /next HTTP/1.1\r\n", "Host: example.com\r\n"] {
+                mux.frontend.socket_handler_mut().arrived = next.into();
+                memory_pass(&mut mux, usize::MAX);
+                assert!(mux.frontend.is_lingering(), "{:?}", mux.frontend);
+            }
+            let proxy = Rc::new(RefCell::new(RemoveOnlyProxy));
+            mux.close(proxy, &mut SessionMetrics::new(None));
+        });
+        assert_eq!(output.matches("H1::Complete").count(), 1, "{output}");
+        assert!(!output.contains("session close"), "{output}");
+    }
+
+    /// The first request of a connection may be refused without an answer. The
+    /// client has nothing to receive then, whatever it sent behind that request,
+    /// and Sōzu keeps nothing for it.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::linger_behind`
+    /// (`crates/lib/src/protocol/mux/h1.rs`), let `answered` be `true`.
+    #[test]
+    fn a_refusal_without_an_answer_closes_at_once() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, slot) = memory_exchange(&pool, false, false);
+        let stream = &mut mux.context.streams[slot];
+        let readiness = mux.frontend.readiness_mut();
+        readiness.event.insert(Ready::READABLE);
+        let listener = mux.context.listener.clone();
+        let _ = answers::silent_close_answer(stream, readiness, listener, None);
+        let endpoint = EndpointClient(&mut mux.router);
+        let result = mux.frontend.writable(&mut mux.context, endpoint);
+        assert!(matches!(result, MuxResult::CloseSession), "{result:?}");
+    }
+
+    /// The reset of a client can come between the last write to it and the shutdown that
+    /// begins a linger, which then fails. The session closes at once. What a stream still
+    /// held behind the window of that client kept the close waiting: the pass ran to
+    /// `MAX_LOOP_ITERATIONS`, and wrote nothing.
+    ///
+    /// TO SEE THIS RED: remove the `Ready::ERROR` that `H2Shell::linger_instead_of_closing`
+    /// (`crates/lib/src/protocol/mux/h2.rs`) raises.
+    #[test]
+    fn a_client_that_resets_behind_the_last_goaway_is_not_waited_for() {
+        const BODY: usize = 100_000;
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, slot) = memory_exchange(&pool, true, false);
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {BODY}\r\n\r\n");
+        let backend = memory_backend(&mut mux).socket_handler_mut();
+        backend.arrived = [head.into_bytes(), vec![b'x'; BODY]].concat();
+        memory_pass(&mut mux, usize::MAX);
+        let held = &mux.context.streams[slot].back;
+        assert!(!held.blocks.is_empty(), "premise: the window is full");
+
+        // DATA belongs to a stream (RFC 9113, section 6.1): the connection ends.
+        let client = mux.frontend.socket_handler_mut();
+        client.arrived = vec![0; 9];
+        client.left = true;
+        mux.update_readiness(Token(0), Ready::READABLE | Ready::WRITABLE);
+        LOOP_LIMIT_HITS.with(|hits| hits.set(0));
+        let result = mux.ready(
+            Rc::new(RefCell::new(NoDialSession)),
+            Rc::new(RefCell::new(RemoveOnlyProxy)),
+            &mut SessionMetrics::new(None),
+        );
+        assert_eq!(LOOP_LIMIT_HITS.with(|hits| hits.get()), 0);
+        assert_eq!(result, SessionResult::Close);
+        let sent = &mux.frontend.socket_handler_mut().sent;
+        let goaway = [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1];
+        assert!(sent.ends_with(&goaway), "the client is told first");
     }
 
     /// `request_timeout` of the frontends of the next three tests.

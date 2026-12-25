@@ -248,6 +248,24 @@
 
 - The requests of an HTTP/2 client that is slow to read are served while it still has a response to take. Sōzu could stop reading this client after a single `PING`, or a few, when the client had taken only the first bytes of the frame under way: its next requests then waited until it read again.
 
+<!-- changelog-slot:reset-behind-the-last-goaway -->
+
+### Fixed
+
+- An HTTP/2 client that resets its connection at the very moment when Sōzu closes it no longer makes the worker turn 10,000 times for nothing. It took a response still waiting for the window of that client, and a reset between the last write and the shutdown of the socket. Each time counted one `http.infinite_loop.error`, and logged a warning.
+
+<!-- changelog-slot:broken-tls-connection -->
+
+### Fixed
+
+- A session whose TLS connection broke behind the handshake closes at once, and the client is told why. When a record of the client did not open, or when the client sent a fatal alert, Sōzu read nothing more but kept the session until its timeout: `front_timeout`, 60 s by default, or twice that with HTTP/2. The alert that says why left with that timeout, and never with HTTP/1.1. A WebSocket tunnel already closed at once.
+
+<!-- changelog-slot:end-of-stream-with-the-handshake -->
+
+### Fixed
+
+- An HTTP/2 client that ends its stream in the last flight of its TLS 1.3 handshake, together with its request, has its connection closed at once too when the response waits for a flow-control window. Sōzu read the request of that flight, and not the end of the stream behind it. It then waited for a window that no `WINDOW_UPDATE` could open any more, and kept the connection for 5 seconds, until it gave up on the acknowledgement of its settings. The simulation of the beginning of a session found it.
+
 <!-- changelog-slot:websocket-late-drain -->
 
 ### Fixed
@@ -643,6 +661,18 @@
 ### Fixed
 
 - An HTTP/2 client keeps its connection when it is still sending a request `back_timeout` (30 seconds by default) after it got the whole response, such as an upload that its backend refused. Sōzu closed the connection then, with the other requests on it.
+
+<!-- changelog-slot:next-request-behind-a-cut-response -->
+
+### Fixed
+
+- An HTTP/1.1 client that sends its requests one behind the other gets everything that Sōzu has for it when a backend cuts one of the responses. With another request waiting behind that one, the end of the connection was a reset, and the client could lose the end of the responses that it had yet to read.
+
+<!-- changelog-slot:request-logged-twice -->
+
+### Fixed
+
+- A request whose client goes on sending behind the response, such as the rest of a refused upload, is logged once. It was logged a second time as `session close` when the connection ended, and its status counted twice in the `http.status.*` metrics.
 
 <!-- changelog-slot:passive-detection -->
 

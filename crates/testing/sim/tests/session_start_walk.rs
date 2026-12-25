@@ -16,13 +16,15 @@
 //!    told the addresses that the PROXY header gives.
 //! 3. **A wrong beginning** closes the session, at the first byte that shows it, and never
 //!    reaches the backend. The client is told why where its protocol has a word for it: an
-//!    alert of TLS, or a page of HTTP/1.1.
+//!    alert of TLS, or a page of HTTP/1.1. A TLS connection that breaks later, on a damaged
+//!    record or on an alert of the client, closes the session as well, whatever was under
+//!    way.
 //! 4. **Time.** A client without a request has `request_timeout`. That time runs from the
 //!    accept, or from the end of the handshake, whatever comes before the request. The
 //!    session stays longer only for its last word: a page that its client takes slowly, or
 //!    what the client still sends behind that page.
 //! 5. **A session closes for a reason**: a client that left, that was wrong or that was
-//!    late, a pool without buffers, or a worker that stops.
+//!    late, a connection that broke, a pool without buffers, or a worker that stops.
 //! 6. **Accounts.** Buffers, tokens, connections and gauges follow the sessions after
 //!    every call, and each counter tells what happened, once.
 //! 7. **No work for nothing.** A session with nothing to do sleeps, and none turns without
@@ -33,6 +35,10 @@
 //! A PROXY header that names nobody (`LOCAL`, or no address) closes an HTTP or HTTPS
 //! session. A client that is told of its mistake by an alert is told once: Sōzu does not
 //! wait for room. An idle client of HTTP/2 is closed at its time without a `GOAWAY`.
+//!
+//! With HTTP/1.1, Sōzu opens nothing that comes behind a request before it has answered it,
+//! so it learns only then that the connection broke. A session that has ended its side
+//! drops what its client still sends, whatever it is.
 //!
 //! The tickets of TLS 1.3 that a socket has no room for leave with the next thing that
 //! Sōzu says. When that is the end of an idle client of HTTP/2, this one stays for as long
@@ -218,6 +224,10 @@ enum Fault {
     OnlyHttp2,
     /// Anything but the version of HTTP that both sides agreed on.
     NotHttp,
+    /// A record that is damaged on its way, behind the handshake.
+    Damage,
+    /// An alert behind the handshake: it heard something that was damaged.
+    Alarm,
 }
 
 /// What a client hears before its session closes.
@@ -233,6 +243,8 @@ enum Told {
     /// Anything but an answer. HTTP/2 lets a proxy close without a word on a client that
     /// does not begin as it should (RFC 9113, section 3.4).
     NoAnswer,
+    /// Whatever it is, the client does not listen any more.
+    Anything,
 }
 
 impl Fault {
@@ -240,9 +252,15 @@ impl Fault {
     fn stage(self) -> Stage {
         match self {
             Fault::Header | Fault::Nobody => Stage::Header,
-            Fault::NotHttp => Stage::Http,
+            Fault::NotHttp | Fault::Damage | Fault::Alarm => Stage::Http,
             _ => Stage::Handshake,
         }
+    }
+
+    /// Whether it ends the connection at once, whatever was under way (RFC 8446,
+    /// section 6.2).
+    fn breaks(self) -> bool {
+        matches!(self, Fault::Damage | Fault::Alarm)
     }
 
     fn told(self, http2: bool) -> Told {
@@ -250,7 +268,8 @@ impl Fault {
             Fault::Header | Fault::Nobody | Fault::Distrust | Fault::OnlyHttp2 => Told::Nothing,
             Fault::NotTls => Told::Alert(AlertDescription::DecodeError),
             Fault::Offer(alert) => Told::Alert(alert),
-            Fault::Finished => Told::Alert(AlertDescription::BadRecordMac),
+            Fault::Finished | Fault::Damage => Told::Alert(AlertDescription::BadRecordMac),
+            Fault::Alarm => Told::Anything,
             Fault::NotHttp if http2 => Told::NoAnswer,
             Fault::NotHttp => Told::Page(400),
         }
@@ -267,8 +286,8 @@ impl Fault {
                 &["tls.handshake.failed.no_alpn"]
             }
             Fault::Offer(_) => &["tls.handshake.failed.peer_incompatible"],
-            Fault::Finished => &["tls.handshake.failed.decrypt_error"],
-            Fault::Distrust => &["tls.handshake.failed.alert_received"],
+            Fault::Finished | Fault::Damage => &["tls.handshake.failed.decrypt_error"],
+            Fault::Distrust | Fault::Alarm => &["tls.handshake.failed.alert_received"],
             Fault::OnlyHttp2 => &[
                 names::https::ALPN_REJECTED_HTTP11_DISABLED,
                 names::https::UPGRADE_HANDSHAKE_FAILED,
@@ -286,6 +305,10 @@ enum Word {
     /// Something that the listener cannot take for the start of HTTP.
     Nonsense(Vec<u8>),
     Request,
+    /// Its next word, whose end is damaged on its way.
+    Damaged,
+    /// The alert of a client that heard something damaged. It hears nothing any more.
+    Alarm,
 }
 
 /// The backend, as the proxy called it for one client. It accepts, reads the request and
@@ -481,6 +504,14 @@ impl Client {
         if service.sniffs && matches!(client.words[0], Word::Nonsense(_)) {
             client.http2 = false;
         }
+        if client.tls.is_some() && rng.chance(1, 8) {
+            let place = rng.below(client.words.len() as u64 + 1) as usize;
+            let word = match rng.chance(2, 3) {
+                true => Word::Damaged,
+                false => Word::Alarm,
+            };
+            client.words.insert(place, word);
+        }
         client.speak_early(rng);
         client
     }
@@ -613,9 +644,11 @@ impl Client {
         })
     }
 
-    /// It does something wrong, unless it did before.
+    /// It does something wrong, unless it did before, and breaks TLS no more.
     fn fail(&mut self, fault: Fault, shown: RangeInclusive<usize>) {
         self.fault.get_or_insert((fault, shown));
+        let breaks = |word: &Word| matches!(word, Word::Damaged | Word::Alarm);
+        self.words.retain(|word| !breaks(word));
     }
 
     /// How many bytes it sent, or has ready to send.
@@ -645,7 +678,7 @@ impl Client {
             && match self.words.front() {
                 None => false,
                 Some(Word::Request) => !waits,
-                Some(Word::Greeting | Word::Nonsense(_)) => true,
+                Some(_) => true,
             }
     }
 
@@ -681,6 +714,27 @@ impl Client {
                     self.say(&body);
                 }
                 self.request = Some(self.end());
+            }
+            Word::Damaged => {
+                let is_last = self.words.is_empty();
+                if !is_last {
+                    self.speak(rng);
+                }
+                // Something else ends its connection otherwise.
+                if self.fault.is_none() {
+                    let tls = self.tls.as_mut().expect("it has one");
+                    if is_last {
+                        tls.damage()
+                    } else {
+                        tls.spoil()
+                    }
+                    self.fail(Fault::Damage, self.end()..=self.end());
+                }
+            }
+            Word::Alarm => {
+                let tls = self.tls.as_mut().expect("it has one");
+                self.refusal = Some(tls.sound_the_alarm());
+                self.fail(Fault::Alarm, self.end()..=self.end());
             }
         }
     }
@@ -814,7 +868,14 @@ impl Client {
             Some(tls) => {
                 let before = tls.outgoing().len();
                 match tls.hear(&wire) {
-                    Ok(bytes) => self.heard.extend(bytes),
+                    Ok(bytes) => {
+                        self.heard.extend(bytes);
+                        // It opens nothing behind the `close_notify` of the proxy, and has
+                        // nothing to complain about.
+                        if tls.is_told_the_end() {
+                            self.words.retain(|word| !matches!(word, Word::Alarm));
+                        }
+                    }
                     Err(error) => {
                         if !matches!(error, Error::AlertReceived(_)) {
                             assert!(!self.trusts, "client {} hears {error}", self.who);
@@ -905,6 +966,7 @@ impl Client {
                 let response = self.heard().response;
                 response.is_none_or(|(status, ..)| status != 200)
             }
+            (Told::Anything, ..) => true,
         }
     }
 
@@ -1378,12 +1440,16 @@ const JOINED: &str = "the bytes behind a PROXY header came with it";
 const EARLY: &str = "a request came with the end of the handshake";
 const ASKED_AGAIN: &str = "a proxy asked for a second ClientHello";
 const PIECES: &str = "a session waits for the rest of an HTTP/2 preface";
+const HURRIED: &str = "a client ended its stream with the end of its handshake";
 const LEFT: &str = "a client that ended its stream got its answer";
 const GONE: &str = "a client left before its request was whole";
 const LATE: &str = "a client had no time left for its request";
 const BEHIND: &str = "a client was late, and went on with something wrong";
 const WRONG: &str = "a client was wrong";
 const UNTOLD: &str = "a client that was wrong heard only a part of why";
+const BROKEN: &str = "the connection of a client broke";
+const DAMAGED: &str = "a record was damaged, and the backend had the head of the request";
+const ALARMED: &str = "a client sent an alert, and the backend had the head of its request";
 const CROWDED: &str = "there was no buffer left for a client";
 const REFUSED: &str = "the kernel refused to watch a client";
 const STOPPED: &str = "the worker stops, and a client had not asked for anything";
@@ -1642,6 +1708,8 @@ impl Worker {
         sometimes!(came_with(Stage::Header, client.header), JOINED);
         let handshake = client.handshake.unwrap_or(usize::MAX);
         sometimes!(came_with(Stage::Handshake, handshake), EARLY);
+        let ends_its_handshake = before.stage == Stage::Handshake && reached > Stage::Handshake;
+        sometimes!(ends_its_handshake && client.ended, HURRIED);
         let mut expected: Vec<&str> = Vec::new();
         let enters_http = before.stage < Stage::Http && reached == Stage::Http;
         if enters_http {
@@ -1715,9 +1783,21 @@ impl Worker {
         }
         session.owes_tickets &= enters_http || view.written == before.written;
 
-        let needed = if client.http2 { 1 } else { 2 };
-        let is_crowded = enters_http && before.free < needed && !is_told_to;
         let fault = client.hinted(arrived);
+        let is_broken = fault.is_some_and(Fault::breaks);
+        // What comes with the end of the handshake is read with it, and may count as a part
+        // of it.
+        let of_handshake = fault.filter(|_| enters_http && is_broken && stage.is_none());
+        let of_handshake = of_handshake.map(|fault| fault.counters(session.secure));
+        let of_handshake = of_handshake.filter(|expected| counters == *expected);
+        if let Some(counters) = of_handshake {
+            expected = counters.to_vec();
+        }
+        let needed = if client.http2 { 1 } else { 2 };
+        let is_crowded =
+            enters_http && before.free < needed && !is_told_to && of_handshake.is_none();
+        // An alert is written once. It is cut only when the room that there was is full.
+        let is_filled = view.written - before.written >= before.room;
         let has_a_page = before.waits && matches!(session.excuse, Some((LATE, Some(_))));
         let went_on = view.read > before.read && client.hinted(view.read).is_some();
         sometimes!(has_a_page && went_on, BEHIND);
@@ -1733,9 +1813,19 @@ impl Worker {
         };
 
         if stage.is_some() {
+            // In clear text, a head is refused as soon as it is wrong, before the rest of it
+            // comes. Before it calls a backend, such a session writes nothing but this page.
+            let is_page = !client.http2
+                && !session.secure
+                && session.called.is_none()
+                && view.written > before.written;
+            let wrong = match is_page {
+                true => client.hinted(view.read),
+                false => client.shown(view.read),
+            };
             let excuse = if is_late {
                 Some((LATE, late))
-            } else if let Some(fault @ Fault::NotHttp) = client.shown(view.read) {
+            } else if let Some(fault @ Fault::NotHttp) = wrong {
                 Some((WRONG, Some(fault.told(client.http2))))
             } else if session.called.is_none() && is_stopping && client.http2 {
                 Some((STOPPED, None))
@@ -1763,7 +1853,8 @@ impl Worker {
             (CROWDED, Some(Told::Nothing))
         } else if let Some((because, told)) = session.excuse {
             // A client that takes nothing of what it is told is not waited for.
-            (because, told.filter(|_| !is_timer || !before.waits))
+            let is_heard = !is_broken && (!is_timer || !before.waits);
+            (because, told.filter(|_| is_heard))
         } else if is_timer {
             sometimes!(session.stage < Stage::Http, LATE);
             let has_room = before.room >= 400 || session.stage < Stage::Http;
@@ -1772,16 +1863,20 @@ impl Worker {
             // What a client asked for before, it gets.
             let stop = self.event_loop.stops_since().unwrap_or(now);
             let is_slow = client.http2 && now >= stop + DRAIN_TIMEOUT;
-            let told = session.called.filter(|_| !is_slow).map(|_| Told::Answer);
+            let is_answered = session.called.is_some() && !is_slow && !is_broken;
             sometimes!(session.called.is_none(), STOPPED);
-            (STOPPED, told)
+            (STOPPED, is_answered.then_some(Told::Answer))
+        } else if let (Some(fault), true) = (fault, is_broken) {
+            let is_answering = session.called.is_some();
+            sometimes!(is_answering && fault == Fault::Damage, DAMAGED);
+            sometimes!(is_answering && fault == Fault::Alarm, ALARMED);
+            (BROKEN, (!is_filled).then(|| fault.told(client.http2)))
         } else if let Some(fault) = fault.filter(|_| !is_unsure) {
             expected.extend(fault.counters(session.secure));
             let told = fault.told(client.http2);
             sometimes!(true, WRONG);
-            // An alert is written once, and waits for no room.
-            let has_room = before.room >= 400 || !matches!(told, Told::Alert(_));
-            (WRONG, has_room.then_some(told))
+            let is_cut = is_filled && matches!(told, Told::Alert(_));
+            (WRONG, (!is_cut).then_some(told))
         } else if client.reset {
             ("the client reset the connection", None)
         } else if client.ended && (!is_whole || is_unsure) {
@@ -1837,9 +1932,12 @@ impl Worker {
                 client.received,
                 view.written
             );
+            // It opens nothing more behind its own alert.
+            let is_deaf = matches!(client.fault, Some((Fault::Alarm, _)));
             if let Some(told) = told
                 && !is_cut
                 && !client.reset
+                && !is_deaf
             {
                 assert!(
                     client.is_told(told),
@@ -1867,14 +1965,20 @@ impl Worker {
             assert_eq!(session.stage, due, "{sleeps}");
             let is_excused = session.excuse.is_some() || client.hinted(arrived).is_some();
             // The sniff looks at the bytes, and leaves them where they are. A flight of the
-            // handshake, the settings of HTTP/2 or a page leave before anything else is read.
-            let has_to_say = due == Stage::Handshake || client.http2 || is_excused;
+            // handshake, the settings of HTTP/2, a page or an answer leave before anything else
+            // is read.
+            let is_answering = session.called.is_some();
+            let has_to_say = due == Stage::Handshake || client.http2 || is_answering || is_excused;
             let may_wait = due == Stage::Sniff || (has_to_say && view.waits_for_room);
             assert!(view.unread == 0 || may_wait, "{sleeps}");
             assert!(!client.reset, "{sleeps}, and it is gone");
             let shown = client.shown(arrived);
+            // A session does not open what comes behind its own end, nor, with HTTP/1.1, what
+            // comes behind a request before it answered.
+            let is_busy = !client.http2 && is_answering && view.waits_for_room;
+            let is_closed_to = |fault: Fault| fault.breaks() && (view.send_ended || is_busy);
             assert!(
-                shown.is_none_or(|fault| fault == Fault::NotHttp),
+                shown.is_none_or(|fault| fault == Fault::NotHttp || is_closed_to(fault)),
                 "{sleeps}, and it is wrong"
             );
             let is_whole = client.request.is_some_and(|end| arrived >= end);
@@ -2233,12 +2337,15 @@ impl Model for Worker {
             EARLY,
             ASKED_AGAIN,
             PIECES,
+            HURRIED,
             LEFT,
             GONE,
             LATE,
             BEHIND,
             WRONG,
             UNTOLD,
+            DAMAGED,
+            ALARMED,
             CROWDED,
             REFUSED,
             STOPPED,

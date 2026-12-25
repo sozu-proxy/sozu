@@ -2987,6 +2987,12 @@ impl ConnectionH2 {
                 self.metric_events.push(event);
                 self.bytes.zero_bytes_read += size;
                 self.input_ended |= matches!(status, SocketResult::Closed | SocketResult::Error);
+                // The connection to the client broke: see the same check in
+                // `ConnectionH1::handle_read`.
+                if status == SocketResult::Error && self.position.is_server() {
+                    self.readiness.event.insert(Ready::ERROR);
+                    return MuxResult::CloseSession;
+                }
                 // The rest of a frame that is dropped never comes once the peer
                 // has ended the connection, and the streams wait for its end to
                 // write. The last octets can come with that end: a TLS
@@ -3004,7 +3010,7 @@ impl ConnectionH2 {
                     }
                     if matches!(self.position, Position::Server)
                         && self.drain.draining()
-                        && matches!(status, SocketResult::Closed | SocketResult::Error)
+                        && status == SocketResult::Closed
                     {
                         // During graceful drain, a frontend EOF/HUP means no
                         // further frame headers or payload bytes can arrive.
@@ -10125,6 +10131,10 @@ impl<Front: transport::Transport> H2Shell<Front> {
                 log_context!(self.core),
                 e
             );
+            // The client reset the connection since the last write (`ENOTCONN`), and only
+            // its next event would say so. `Mux::delay_close_for_frontend_flush` would wait
+            // until then for what a stream still holds, which nobody reads any more.
+            self.core.readiness.event.insert(Ready::ERROR);
             return MuxResult::CloseSession;
         }
         debug!(

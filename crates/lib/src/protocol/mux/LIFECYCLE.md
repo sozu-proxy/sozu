@@ -429,7 +429,16 @@ from `Mux::ready`. Termination may be triggered by:
   client that fails closes the session too, on H1 (`ConnectionH1::client_write_failed`)
   and on H2 (`H2Shell::writable`), and the connection then reports nothing
   left to flush, so the session closes at once
-  ([#1792](https://github.com/sozu-proxy/sozu/issues/1792)). Output already
+  ([#1792](https://github.com/sozu-proxy/sozu/issues/1792)). So does a read from
+  the client that fails (`SocketResult::Error` in `ConnectionH1::handle_read` and
+  `ConnectionH2::handle_read`): its socket broke, or its TLS did, on a record that
+  does not open or on a fatal alert, and nothing more can pass in either direction
+  (RFC 8446 §6.2). That read records ERROR, and the alert that rustls owes leaves
+  with the last flush of the close (`drain_tls_close_notify`, `shared.rs`). Without
+  it, the session slept until its timeout, and over HTTP/1.1 the alert never left.
+  Pinned by `a_session_whose_tls_connection_broke_ends_at_once` (`mod.rs`) and
+  `test_a_broken_tls_connection_ends_its_session`
+  (`crates/testing/e2e/src/tests/session_end_tests.rs`). Output already
   pending is flushed as a delayed close would, without `close_notify`. A lingering
   frontend counts as unread input from `H1Shell::start_linger`, which
   raises READABLE, until its drain reads the EOF. The request reader keeps
@@ -2306,7 +2315,12 @@ session drops, at the latest at the short deadline. With that, lingering after
 an error costs a session slot, two stream buffers per recycled slot and a
 socket for at most 1 s and 256 KiB of reads. The write side is shut by then, so
 what a recycled slot still holds does not delay the close that the client's EOF
-decides (`Mux::delay_close_for_frontend_flush`). Pinned by
+decides (`Mux::delay_close_for_frontend_flush`). A client can reset its
+connection between the last write and `shutdown_write`, which then fails:
+nothing lingers, and `H2Shell::linger_instead_of_closing` raises the `ERROR`
+that the next event would bring, so the session closes at once, whatever its
+streams hold. Pinned by
+`a_client_that_resets_behind_the_last_goaway_is_not_waited_for`,
 `a_lingering_session_closes_at_the_clients_eof_whatever_its_streams_hold`,
 `an_error_goaway_lingers_under_the_short_budget_and_a_graceful_one_keeps_its_own`,
 `an_error_goaway_linger_releases_its_streams_and_backends_when_it_starts`
@@ -2953,10 +2967,16 @@ next one are read already or wait in the socket: a client is not read while its
 request is in flight, but the READABLE event stays. Closed on those bytes, a
 client that pipelined behind a `Connection: close` lost the end of a large
 response. The next request may also come after the close, and then the reset
-still cuts what the client has not read. A
+still cuts what the client has not read. The two closes behind a response that
+its backend did not end, `incomplete-response` and `interim`, linger on the same
+terms (`ConnectionH1::linger_behind`): the client may have yet to receive the
+end of the response before that one. The request of a cut response is then
+logged at once, since the time of a linger is not its own. A
 request of which no byte arrived (the 408 `client_timeout` to a silent client,
 whose `stream.front` is still at `StatusLine` with empty storage) has nothing
-in flight to drain and closes at once, as before. The branch ends the linked
+in flight to drain and closes at once, as before. So does the first request of a
+connection when it is refused without a byte (`RedirectPolicy::SilentClose`,
+§7.1): its client has nothing to receive. The branch ends the linked
 backend stream through `endpoint.end_stream` whether it lingers or not — the
 backend is done with the stream either way, and the call is what records the
 stream's `StreamsEnded` (invariant 14). `ConnectionH1::end_stream` then
@@ -2998,14 +3018,23 @@ then, and lingers when its request is incomplete. Taken for it, the exit closed
 at once, and the reset destroyed what an uploading client had not read of its
 response; it also left the request to `Mux::close`, which logged it as a
 `session close`. The 101 of a drained stream does not take it either: its tunnel
-begins (§7.7). Each close for an
+begins (§7.7).
+The stream of a logged request can stay open while its session lingers or waits
+for its `close_notify`. Its metrics have no start any more, which is what
+`Mux::close` goes by, and `Mux::ready_inner` starts the service time of the
+streams that have one only. It did so for every open stream: each pass gave the
+logged request a start again, and the close logged it a second time as a
+`session close`, and counted its status twice. Pinned by
+`a_request_is_logged_once_when_its_session_lingers` (`mod.rs`). Each close for an
 incomplete request increments `http.close.request_incomplete`. Pinned by the
 e2e `test_h1_early_response_mid_content_length_upload`,
 `test_h1_early_response_mid_chunked_upload`,
 `test_h1_early_response_survives_the_rest_of_the_upload`,
 `test_h1_early_response_survives_the_rest_of_the_upload_during_a_soft_stop` and
 `test_a_request_behind_the_last_one_does_not_cut_its_response`, and the units
-`a_close_lingers_when_another_request_waits_behind_the_answered_one` (`mod.rs`),
+`a_close_lingers_when_another_request_waits_behind_the_answered_one`,
+`a_close_lingers_when_another_request_waits_behind_a_cut_response` and
+`a_refusal_without_an_answer_closes_at_once` (`mod.rs`),
 `a_backend_that_answered_before_the_whole_request_is_not_pooled`,
 `a_deferred_tls_close_completes_the_response_once`,
 `a_drained_response_is_completed_once`,

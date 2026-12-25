@@ -1039,6 +1039,97 @@ fn test_h2_half_close_behind_a_closed_window_closes_at_once() {
     );
 }
 
+/// The client of the test above, in more of a hurry: the last flight of its TLS
+/// handshake, its request and its FIN leave together. One event announces them
+/// all, and no other will announce the end of the stream. Sozu reads it all the
+/// same, and ends the connection behind the head of the response.
+#[cfg(target_os = "linux")]
+fn try_h2_half_close_with_the_handshake() -> State {
+    use nix::sys::socket::{setsockopt, sockopt::TcpCork};
+
+    use crate::mock::retry_interrupted;
+
+    let (worker, backends, front_port) = setup_h2_test("H2-COR-HALF-CLOSE-HANDSHAKE", 1);
+    let front_address = SocketAddr::from(([127, 0, 0, 1], front_port));
+    let mut tls = raw_h2_connection(front_address);
+    tls.sock
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set the read timeout");
+    // The handshake, up to the last flight of the client.
+    while tls.conn.is_handshaking() {
+        if tls.conn.wants_write() {
+            retry_interrupted(|| tls.conn.write_tls(&mut tls.sock)).expect("send a flight");
+        } else {
+            let read = retry_interrupted(|| tls.conn.read_tls(&mut tls.sock));
+            assert!(matches!(read, Ok(1..)), "the flight of sozu: {read:?}");
+            tls.conn.process_new_packets().expect("a valid flight");
+        }
+    }
+    // GET https://localhost/, and no window for the response.
+    let mut request = vec![0x82, 0x84, 0x87, 0x41, 0x09];
+    request.extend_from_slice(b"localhost");
+    let mut opening = H2_CLIENT_PREFACE.to_vec();
+    opening.extend(H2Frame::settings(&[(SETTINGS_INITIAL_WINDOW_SIZE, 0)]).encode());
+    opening.extend(H2Frame::headers(1, request, true, true).encode());
+    tls.conn
+        .writer()
+        .write_all(&opening)
+        .expect("queue the request");
+    let mut flight = Vec::new();
+    while tls.conn.wants_write() {
+        tls.conn.write_tls(&mut flight).expect("seal the flight");
+    }
+    // Under the cork, the segment stays until the FIN, which it then carries.
+    setsockopt(&tls.sock, TcpCork, &true).expect("cork the socket");
+    tls.sock.write_all(&flight).expect("send the last flight");
+    tls.sock
+        .shutdown(Shutdown::Write)
+        .expect("the client must be able to half-close");
+    let half_closed_at = Instant::now();
+
+    let mut received = Vec::new();
+    let mut buffer = [0u8; 16384];
+    let ending = loop {
+        match retry_interrupted(|| tls.read(&mut buffer)) {
+            Ok(0) => break "closed".to_owned(),
+            Ok(size) => received.extend_from_slice(&buffer[..size]),
+            Err(e) => break format!("error: {e}"),
+        }
+    };
+    let kept_for = half_closed_at.elapsed();
+    let frames = parse_h2_frames(&received);
+    let has_the_head = contains_headers_response(&frames) && !contains_data_frame(&frames);
+
+    let infra_ok = teardown(tls, front_port, worker, backends);
+    println!(
+        "Half-close with the handshake: has_the_head={has_the_head} ending={ending} \
+         kept_for={kept_for:?} infra_ok={infra_ok}"
+    );
+    if has_the_head && ending == "closed" && kept_for < Duration::from_secs(3) && infra_ok {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+/// TO SEE THIS RED: do not put READABLE back beside the HUP in
+/// `HttpsSession::upgrade_handshake` (`crates/lib/src/https.rs`), and make
+/// `RecvMemory::after_handshake` (`crates/lib/src/socket.rs`) say that no HUP was
+/// seen. The connection then stays open for five seconds, until the SETTINGS that
+/// sozu sent time out.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_h2_half_close_with_the_handshake_closes_at_once() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "H2 correctness: a half-close in the last flight of the handshake ends the connection",
+            try_h2_half_close_with_the_handshake
+        ),
+        State::Success
+    );
+}
+
 /// M4 (bidirectional reap): window-stall reaping is direction-agnostic, so a
 /// request UPLOAD stalled against a slow H2 backend (`Position::Client`) is
 /// reaped too. A real H2 backend (`cluster.http2 = true`) advertises

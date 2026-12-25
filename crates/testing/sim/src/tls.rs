@@ -298,6 +298,22 @@ impl TlsClient {
         self.push(Brings::Alert);
     }
 
+    /// Hear something that was damaged on its way, and [`Self::give_up`]. The answer is what
+    /// is wrong with it.
+    pub fn sound_the_alarm(&mut self) -> Error {
+        // Longer than any record, one that is half there included.
+        let mut noise = &[0; 1 << 15][..];
+        let error = loop {
+            let size = self.session.read_tls(&mut noise).expect("room for it");
+            assert!(size > 0, "the client takes noise for a record");
+            if let Err(error) = self.session.process_new_packets() {
+                break error;
+            }
+        };
+        self.give_up();
+        error
+    }
+
     /// The bytes that it has to send.
     pub fn outgoing(&self) -> &[u8] {
         &self.outgoing

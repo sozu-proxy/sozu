@@ -98,7 +98,8 @@ not `recv` again for an `EAGAIN`. `HttpsSession::update_readiness`
 frontend token, in every session state: a byte that arrived after the proof
 raised an edge that is either pending in epoll, and re-arms READABLE when the
 next `epoll_wait` delivers it, or already delivered, which cleared the memory.
-HUP or ERROR turns the memory off for good.
+HUP or ERROR turns the memory off for good, a HUP that the handshake saw
+included (`RecvMemory::after_handshake`).
 
 The stop has a price, and it is HAProxy's (`src/raw_sock.c`: stop when
 `ret < try`, let the poller report the EOF). When a backend's FIN lands after
@@ -511,6 +512,10 @@ handshake saw survives the upgrade, with WRITE_CLOSED when it was a hang-up. Wit
 request and its half-close FIN can arrive together, so `TlsHandshake::ready`
 closes on a HUP only when no read is due, and the mux serves that request
 before it closes ([#1779](https://github.com/sozu-proxy/sozu/issues/1779)).
+The EOF behind them is left to the mux too, and no edge will announce it, so
+`HttpsSession::upgrade_handshake` arms READABLE beside such a HUP: a mux that
+does not know that its client ended its stream waits for a WINDOW_UPDATE that
+cannot come.
 A HUP still set after a read that left the handshake incomplete closes it
 (`TlsHandshake::readable`): that client can never send its `Finished`. The
 handshake loop counts only READABLE, WRITABLE and ERROR as work, so a HUP
@@ -570,6 +575,11 @@ says why, then the end of the stream. `TlsHandshake::refuse`
 a client that reads nothing does not keep its session. With `crypto-openssl`, a
 record that does not decrypt gets no alert, because rustls has none for the error
 that this provider reports.
+
+A connection that breaks behind the handshake ends the same way, at once: a record
+that rustls cannot read, or a fatal alert of the client. The read fails with
+`SocketResult::Error` (`FrontRustls::socket_read`, `crates/lib/src/socket.rs`), on
+which the mux and `Pipe` close the session, and the close writes the alert.
 
 ### 4.4 Handshake telemetry
 
@@ -939,7 +949,9 @@ well, on H1 (`ConnectionH1::client_write_failed`) and on H2 (`H2Shell::writable`
 the connection then reports nothing left to flush, so the delayed close does
 not wait for a flush that cannot happen
 ([#1779](https://github.com/sozu-proxy/sozu/issues/1779),
-[#1792](https://github.com/sozu-proxy/sozu/issues/1792)).
+[#1792](https://github.com/sozu-proxy/sozu/issues/1792)). A read from the client
+that fails closes it too, and records ERROR, on H1 (`ConnectionH1::handle_read`) and on
+H2 (`ConnectionH2::handle_read`).
 
 ## 9. TCP (pipe) session lifecycle
 
