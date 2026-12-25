@@ -3476,6 +3476,80 @@ mod tests {
         );
     }
 
+    /// What a client gets of `answer`, which its backend sent at once with the end of
+    /// its stream, and whether its session is over.
+    fn received_of(answer: &[u8]) -> (String, bool) {
+        let SessionInMemory {
+            session,
+            sessions: _sessions,
+            token,
+            header: mut arrived,
+        } = session_in_memory();
+        arrived.extend_from_slice(b"GET / HTTP/1.1\r\nHost: memory.test\r\n\r\n");
+        session.borrow_mut().state.front_socket().arrived = arrived;
+        let over = |token: Token, events: Ready| {
+            let shared = session.clone();
+            let mut session = session.borrow_mut();
+            session.update_readiness(token, events);
+            session.ready(shared)
+        };
+        let both = Ready::READABLE | Ready::WRITABLE;
+        assert!(!over(token, both), "the request is on its way");
+        let backend_token = {
+            let mut session = session.borrow_mut();
+            let HttpStateMachine::Mux(mux) = &mut session.state else {
+                panic!("a session whose request is on its way has a mux");
+            };
+            let backend = mux.router.backends.iter_mut().next();
+            let (token, connection) = backend.expect("the session dialed");
+            let backend = connection.socket_handler_mut();
+            backend.arrived = answer.to_vec();
+            backend.ended = true;
+            *token
+        };
+        let over = over(backend_token, both | Ready::HUP);
+        let received = session.borrow_mut().state.front_socket().sent.clone();
+        (String::from_utf8_lossy(&received).into_owned(), over)
+    }
+
+    /// A backend that sends an interim response, the beginning of the final one and
+    /// the end of its stream at once has its client told as much as without the interim
+    /// response: the final head, what came of its body, then a close that cuts it.
+    ///
+    /// What follows an interim head waits in the buffer until that head has left. The
+    /// read that then parses it has nothing new to read but the end, and acting on it
+    /// before the client is offered the final head loses that head.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::handle_read`
+    /// (`crates/lib/src/protocol/mux/h1.rs`), set `end_waits` to `false`. A client gets
+    /// the interim heads alone, unless the backend said that it would close.
+    #[test]
+    fn a_response_cut_behind_an_interim_one_reaches_its_client() {
+        const HINTS: &str = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n";
+        for (framing, body) in [
+            ("Content-Length: 5\r\n", "abc"),
+            ("Content-Length: 5\r\nConnection: close\r\n", "abc"),
+            ("Transfer-Encoding: chunked\r\n", "3\r\nabc\r\n"),
+            ("Transfer-Encoding: chunked\r\n", ""),
+            ("Connection: close\r\n", "abc"),
+        ] {
+            let response = format!("HTTP/1.1 200 OK\r\n{framing}\r\n{body}");
+            for interims in [0, 1, 2] {
+                let hints = HINTS.repeat(interims);
+                let (received, over) = received_of(format!("{hints}{response}").as_bytes());
+                let case = format!("{framing:?}, {interims} interim responses: {received:?}");
+                assert_eq!(
+                    received.matches(" 103 Early Hints").count(),
+                    interims,
+                    "{case}"
+                );
+                assert!(received.contains("HTTP/1.1 200 OK\r\n"), "{case}");
+                assert!(received.ends_with(&format!("\r\n\r\n{body}")), "{case}");
+                assert!(over, "{case}: the end of the response is the close");
+            }
+        }
+    }
+
     /// The time given to the first request runs since its client connected, whatever a
     /// PROXY protocol header and the look for an HTTP/2 preface took of it.
     ///

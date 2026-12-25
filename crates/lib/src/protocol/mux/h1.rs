@@ -860,7 +860,20 @@ impl ConnectionH1 {
         let was_main_phase = kawa.is_main_phase();
         let was_terminated = kawa.is_terminated();
         let blocks_before_parse = kawa.blocks.len();
+        let unparsed = kawa.storage.unparsed_data().len();
         kawa::h1::parse(kawa, parts.context);
+        // This read met the end alone, and the parse got something out of the
+        // bytes that waited for an interim head to leave: the client has yet to
+        // be offered it. The dead-backend sweep of `Mux::ready_inner` comes
+        // before the write to the client and would cut the response there, its
+        // head included. The end is left to the next pass, which reads it again,
+        // as it is behind a short read (`update_readiness_after_read`,
+        // `crates/lib/src/protocol/mux/mod.rs`). Each such pass parses some of
+        // these bytes, so they cannot spin.
+        let end_waits = buffered_response
+            && size == 0
+            && status == SocketResult::Closed
+            && kawa.storage.unparsed_data().len() < unparsed;
         // kawa has no trailer callback: drop spoofed forwarding fields and
         // the fields RFC 9110 §6.5.1 keeps out of trailers from a chunked
         // request's trailer section here, and reject one with too many fields
@@ -970,6 +983,9 @@ impl ConnectionH1 {
                 }
             }
             return H1StepTarget::Done(MuxResult::Continue);
+        }
+        if end_waits {
+            self.readiness.event.insert(Ready::READABLE);
         }
         // Capture borrow-sensitive values after parsing but before the 1xx block
         // accesses stream.state (which ends the split borrow from `parts`).
@@ -1162,6 +1178,7 @@ impl ConnectionH1 {
         // After parsing the data above, terminate the kawa now so the H2
         // converter emits END_STREAM on the last DATA frame.
         if status == SocketResult::Closed
+            && !end_waits
             && self.position.is_client()
             && is_body_phase_after_parse
             && !is_keep_alive_backend
