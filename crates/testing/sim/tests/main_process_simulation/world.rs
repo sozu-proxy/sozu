@@ -1031,8 +1031,13 @@ impl World {
             sometimes!(new.has_taken_over(), GIVEN_IN_PARTS);
             return;
         }
+        // Since then, the main process can have given up on listeners that it had asked this
+        // worker to open, and that the worker opens all the same.
+        let mut old_ones = workers.values().filter(|w| w.id == upgrade.worker);
+        let is_unsound = old_ones.any(|worker| !worker.is_sound);
         assert!(
             upgrade.may_fail
+                || is_unsound
                 || self.machine.troubles.get() > upgrade.troubles
                 || self.machine.clock.get() > upgrade.deadline,
             "an upgrade fails, and nothing went wrong"
