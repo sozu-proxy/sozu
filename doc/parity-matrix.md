@@ -60,7 +60,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/2, GOAWAY and shutdown](#http2-goaway-and-shutdown) | 45 | 50 | 24 |  | 3 |
 | [HTTP/2, timeouts](#http2-timeouts) | 27 | 21 | 15 | 1 | 3 |
 | [HTTP/2, flood protection](#http2-flood-protection) | 65 | 81 | 19 |  | 4 |
-| [HTTP/2, backend connections](#http2-backend-connections) | 35 | 28 | 21 |  | 6 |
+| [HTTP/2, backend connections](#http2-backend-connections) | 36 | 28 | 21 |  | 7 |
 | [HTTP/2, errors and default answers](#http2-errors-and-default-answers) | 15 | 12 | 10 |  |  |
 | [HTTP/2, authority and routing](#http2-authority-and-routing) | 15 | 21 | 13 |  |  |
 | [HTTP/2, negotiation](#http2-negotiation) | 14 | 8 | 8 |  | 2 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1359 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1360 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -1400,6 +1400,7 @@ Connections Sōzu opens in HTTP/2, and shares.
 | An HTTP/2 backend connection at its stream limit gets no further stream, even while it is being opened<br><sub>`sozu_lib::protocol::mux::router::backend_selection_order_tests::a_full_pooled_h2_connection_is_not_reused_connected_or_connecting`</sub> | 1 |  |  |  |
 | A request takes the least loaded of several open HTTP/2 connections to its cluster<br><sub>**Gap:** The router tests only stage connections with equal stream counts, or a single full one.</sub> |  |  |  |  |
 | An HTTP/2 backend connection that runs out of stream ids is drained and gets no further request<br><sub>**Gap:** The test hook that sets the last stream id has no caller, and the e2e test named for it only sends one request.</sub> |  |  |  |  |
+| A connection to an HTTP/2 backend that sent GOAWAY closes behind its last response, without waiting for the backend to close it<br><sub>**Gap:** The initial state left it open until the backend closed it or the client left. `a_drained_connection_to_a_backend_closes_behind_its_last_request` came with the fix.</sub> |  |  |  |  |
 | A request whose HTTP/2 backend connection cannot be created fails without reaching the backend, and the worker still stops cleanly<br><sub>`sozu_e2e::tests::h2_security_session::e2e_session_router_connect_failure_no_leak`</sub> |  | 1 |  |  |
 | Requests sent one after another on a client connection are all answered by the same HTTP/1.1 backend<br><sub>`sozu_e2e::tests::h2_tests::test_h2_backend_connection_reuse_multiple`</sub> |  | 1 |  |  |
 | A request sent after the backend closed its connection behind the previous response is served on a new one<br><sub>`sozu_e2e::tests::h2_tests::test_h2_backend_goaway_reconnect`</sub> |  | 1 |  |  |

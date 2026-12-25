@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:drained-backend-connection -->
+
+### Fixed
+
+- A connection to an HTTP/2 backend that sent `GOAWAY` closes once its last response has come. When the backend waited for Sōzu to close it, the connection stayed open, without any use, for as long as its client.
+- An HTTP/2 connection that has used its 2^30 stream ids does the same, and its last requests leave the count of requests in flight of its backend. They stayed in it for ever, so a load balancing that reads this count gave that backend less than its share.
+
 <!-- changelog-slot:log-filters -->
 
 ### Fixed

@@ -4465,7 +4465,8 @@ impl ConnectionH2 {
     ///
     /// When the stream owns the DATA payload being read, the rest of that
     /// payload is skipped instead of left unread — see
-    /// [`Self::skip_orphaned_data_payload`].
+    /// [`Self::skip_orphaned_data_payload`]. A drained connection to a backend
+    /// closes behind the last one.
     fn remove_dead_stream(&mut self, stream_id: StreamId, global_stream_id: GlobalStreamId) {
         // Read before `H2StreamTable::remove` nulls `expect_write`: the
         // parked DATA dies with its stream (sozu-proxy/sozu#1641).
@@ -4501,6 +4502,15 @@ impl ConnectionH2 {
         self.scheduler.remove_stream(&stream_id);
         if let Some((remaining, payload_len)) = orphaned {
             self.skip_orphaned_data_payload(remaining, payload_len);
+        }
+        // A drained connection to a backend has nothing left to do behind its last
+        // request. No event would bring the write pass that closes it
+        // (`Self::finalize_write`): the client was the one to write to.
+        if self.position.is_client()
+            && self.drain.draining()
+            && self.stream_table.streams().is_empty()
+        {
+            self.readiness.arm_writable();
         }
     }
 
@@ -9265,39 +9275,22 @@ impl ConnectionH2 {
             return false;
         }
         let Some(stream_id) = self.new_stream_id() else {
-            // Pass 4 Medium #5: the client-initiated stream-ID space
-            // (31 bits, odd only) is exhausted. The backend is now useless
-            // for new requests — gracefully drain it. Without this
-            // transition, the Connection lingers in `Connected` state and
-            // every subsequent request returns 503 because `start_stream`
-            // keeps returning false.
-            //
-            // The session envelope is hoisted to a local because the
-            // `match &mut self.position` below holds a mutable borrow on
-            // `self.position`, and `log_context!(self)` reads that field
-            // for its `position={...}` slot — calling the macro inside the
-            // match arms would conflict with the active borrow. The
-            // bidirectional regression guard in `crates/lib/tests/log_layout.rs`
-            // (and the matching scanner in `crates/lib/build.rs`) recognises this
-            // shape by scanning backward as well as forward from each log
-            // call.
-            let context = log_context!(self);
-            match &mut self.position {
-                Position::Client(cluster_id, backend, status) => {
-                    let backend_addr = backend.address;
-                    let cluster = cluster_id.clone();
-                    info!(
-                        "{} H2 backend stream IDs exhausted (cluster={}, backend={:?}) — draining",
-                        context, cluster, backend_addr
-                    );
-                    *status = BackendStatus::Disconnecting;
-                }
-                Position::Server => {
-                    error!(
-                        "{} H2 server stream IDs exhausted — sending graceful GOAWAY",
-                        context
-                    );
-                }
+            // A connection never uses a stream id again (RFC 9113 §5.1.1), and a client has
+            // 2^30 of them. Without one left, a connection to a backend drains: the requests
+            // that follow go to another one (`Router::plan_connect`), and it closes behind
+            // the last that it has. Until then it stays `Connected`, the status in which
+            // the end of a request is counted on the backend.
+            match &self.position {
+                Position::Client(cluster, backend, _) => info!(
+                    "{} H2 backend stream IDs exhausted (cluster={}, backend={:?}) — draining",
+                    log_context!(self),
+                    cluster,
+                    backend.address
+                ),
+                Position::Server => error!(
+                    "{} H2 server stream IDs exhausted — sending graceful GOAWAY",
+                    log_context!(self)
+                ),
             }
             self.graceful_goaway(self.now);
             return false;

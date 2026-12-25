@@ -2265,7 +2265,12 @@ Two GOAWAY frames in `ConnectionH2::graceful_goaway` (`h2.rs`):
 2. **Final GOAWAY** — on the second invocation (draining already true), call
    `goaway(NoError)` (`ConnectionH2::goaway`, `h2.rs`) with the actual `highest_peer_stream_id`,
    remove `READABLE` interest (same function), transition to `H2State::GoAway`.
-   Caller is `finalize_write` when all streams drain (`h2.rs`). When the
+   Caller is `finalize_write` when all streams drain (`h2.rs`). On a connection
+   to a backend that brings no write of its own: the last answer goes to the
+   client. `ConnectionH2::remove_dead_stream` arms `WRITABLE` there, or a drained
+   connection stays open until its backend closes it. Pinned by
+   `a_drained_connection_to_a_backend_closes_behind_its_last_request`
+   (`crates/lib/src/http.rs`). When the
    forced-close budget elapses first (§8.3), `Mux::shutting_down_inner` sends
    it through `ConnectionH2::goaway_before_forced_close` instead, which
    reports a stream whose opening block never completed as unprocessed

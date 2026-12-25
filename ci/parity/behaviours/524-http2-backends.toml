@@ -48,6 +48,11 @@ tests = []
 gap = "The test hook that sets the last stream id has no caller, and the e2e test named for it only sends one request."
 
 [[behaviour]]
+name = "A connection to an HTTP/2 backend that sent GOAWAY closes behind its last response, without waiting for the backend to close it"
+tests = []
+gap = "The initial state left it open until the backend closed it or the client left. `a_drained_connection_to_a_backend_closes_behind_its_last_request` came with the fix."
+
+[[behaviour]]
 name = "A request whose HTTP/2 backend connection cannot be created fails without reaching the backend, and the worker still stops cleanly"
 tests = ["sozu_e2e::tests::h2_security_session::e2e_session_router_connect_failure_no_leak"]
 
