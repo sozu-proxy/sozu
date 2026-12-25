@@ -14232,6 +14232,7 @@ pub(super) mod tests {
     ) {
         let pool = make_pool_for_invariant_16();
         let (socket, peer) = connected_socket();
+        let mut context = test_context(&pool);
         let mut connection = H2Shell::new(
             Ulid::generate(),
             PacedSocket {
@@ -14249,11 +14250,11 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, 9)),
             Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR,
-            Instant::now(),
+            // The clock of the session, so that both begin at one instant.
+            context.now,
         )
         .expect("pool");
         connection.core.state = H2State::Header;
-        let mut context = test_context(&pool);
         let mut router = Router::new(Duration::from_secs(30), Duration::from_secs(30));
         let mut peer_encoder = crate::protocol::mux::hpack::Encoder::new();
         for stream_id in [1u32, 3] {
