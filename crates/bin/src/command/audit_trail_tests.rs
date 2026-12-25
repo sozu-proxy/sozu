@@ -22,12 +22,12 @@ use sozu_command_lib::{
     channel::Channel,
     config::Config,
     proto::command::{
-        AddBackend, CloseSessions, Cluster, Event, EventKind, HealthCheckConfig, MetricDetail,
-        MetricDetailTransition, QueryClustersHashes, QueryHealthChecks, QueryMaxConnectionsPerIp,
-        QueryMaxConnectionsPerSubnet, RemoveBackend, RequestHttpFrontend, ResponseStatus, RunState,
-        SetHealthCheck, SetMetricDetail, SocketAddress, Status, UpdateHttpListenerConfig,
-        WorkerRequest, WorkerResponse, filtered_metrics, request::RequestType,
-        response_content::ContentType,
+        AddBackend, CloseSessions, Cluster, Event, EventKind, HardStop, HealthCheckConfig,
+        MetricDetail, MetricDetailTransition, QueryClustersHashes, QueryHealthChecks,
+        QueryMaxConnectionsPerIp, QueryMaxConnectionsPerSubnet, RemoveBackend, RequestHttpFrontend,
+        ResponseStatus, RunState, SetHealthCheck, SetMetricDetail, SocketAddress, SoftStop, Status,
+        UpdateHttpListenerConfig, WorkerRequest, WorkerResponse, filtered_metrics,
+        request::RequestType, response_content::ContentType,
     },
     ready::Ready,
     scm_socket::ScmSocket,
@@ -561,6 +561,91 @@ fn an_order_without_an_event_is_on_the_trail() {
     }
 }
 
+/// A change that goes no further than the main process leaves one line, which says why,
+/// how long it took and which order it was: the main process refused it, or what it
+/// removes had left with its cluster. The same order has the same fingerprint when it
+/// goes to the workers.
+///
+/// TO SEE THIS RED: in `worker_request` (`crates/bin/src/command/requests.rs`), write
+/// one of these two lines without its reason, its duration or its fingerprint.
+#[test]
+fn a_change_that_the_workers_never_see_says_why() {
+    let first = backend(0, None);
+    let orders = [
+        RequestType::RemoveBackend(RemoveBackend {
+            cluster_id: first.cluster_id,
+            backend_id: first.backend_id,
+            address: first.address,
+        }),
+        RequestType::RemoveCluster(SERVED.to_owned()),
+    ];
+    let mut rig = Rig::new();
+    let client = rig.connect();
+    for order in &orders {
+        rig.send(&client, order.to_owned());
+        rig.answer(ResponseStatus::Ok);
+        rig.end();
+    }
+    // Nothing is left to remove.
+    for order in &orders {
+        rig.send(&client, order.to_owned());
+        assert_eq!(rig.hub.live_task_count(), 0, "nothing sent to the worker");
+    }
+
+    let lines = rig.lines();
+    assert_eq!(
+        outcomes(&lines),
+        [
+            "backend_removed ok",
+            "backend_removed ok",
+            "cluster_removed ok",
+            "cluster_removed ok",
+            "backend_removed ok Did not find Backend with address or id_bytes=8",
+            "cluster_removed err dispatch_error Did not find Cluster with address or id_bytes=6",
+        ]
+    );
+    for (line, accepted) in [(&lines[4], &lines[0]), (&lines[5], &lines[2])] {
+        let fingerprint = &accepted["extras"]["request_sha256"];
+        assert!(fingerprint.is_string(), "{accepted}");
+        assert_eq!(&line["extras"]["request_sha256"], fingerprint);
+        assert!(line["extras"]["elapsed_ms"].is_u64(), "{line}");
+    }
+}
+
+/// The line of a stop, or of a lease of metric detail, says which of its two forms it is.
+///
+/// TO SEE THIS RED: in `stop` or in `set_metric_detail_request`
+/// (`crates/bin/src/command/requests.rs`), swap the two targets.
+#[test]
+fn the_line_of_a_stop_or_of_a_lease_says_which_one_it_is() {
+    let lease = SetMetricDetail {
+        client_id: "top:1:cafe".to_owned(),
+        detail: Some(MetricDetail::DetailBackend.into()),
+        ..SetMetricDetail::default()
+    };
+    let release = SetMetricDetail {
+        clear: Some(true),
+        ..lease.to_owned()
+    };
+    for (order, target) in [
+        (RequestType::SoftStop(SoftStop {}), "stop:soft"),
+        (RequestType::HardStop(HardStop {}), "stop:hard"),
+        (
+            RequestType::SetMetricDetail(lease),
+            "metric_detail:DetailBackend",
+        ),
+        (RequestType::SetMetricDetail(release), "metric_detail:clear"),
+    ] {
+        let mut rig = Rig::new();
+        let client = rig.connect();
+        rig.send(&client, order);
+        let [line] = &rig.lines()[..] else {
+            panic!("one line for {target}: {:?}", rig.lines());
+        };
+        assert_eq!(line["target"], target);
+    }
+}
+
 /// Reading leaves nothing on the trail.
 #[test]
 fn a_read_leaves_no_line() {
@@ -1026,6 +1111,147 @@ fn an_order_cannot_forge_a_column() {
             7,
             "the JSON keeps the name"
         );
+    }
+}
+
+/// What the JSON `record` of an order holds for a `column` of its text line.
+fn recorded(record: &Value, column: &str) -> String {
+    let extras = &record["extras"];
+    let value = match column {
+        "fanout" => &extras["fanout"]["status"],
+        "workers" => {
+            let counts = ["workers_ok", "workers_err", "workers_expected"];
+            let [ok, err, expected] = counts.map(|count| &extras["fanout"][count]);
+            return format!("{ok}/{err}/{expected}");
+        }
+        _ => match column.strip_prefix("actor_") {
+            Some(name) => &record["actor"][name],
+            None => record.get(column).unwrap_or(&extras[column]),
+        },
+    };
+    match value {
+        Value::Null => "unknown".to_owned(),
+        Value::String(text) => text.to_owned(),
+        number => number.to_string(),
+    }
+}
+
+/// The text and the JSON say the same of an order: a site can keep only one of them.
+///
+/// TO SEE THIS RED: leave a field out of `audit_log_context!` or of
+/// `audit_record_to_json` (`crates/bin/src/command/requests.rs`).
+#[test]
+fn the_text_and_the_json_say_the_same_of_an_order() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let text = dir.path().join("trail.log");
+    let target = text.display().to_string();
+    let mut rig = Rig::with(|config| config.audit_logs_target = Some(target));
+    // The id of the first client is 0, as good as none.
+    let first = rig.connect();
+    rig.hub.forget_client(&first);
+    let client = rig.connect();
+    for answer in [ResponseStatus::Ok, ResponseStatus::Failure] {
+        let without_event = orders_without_event().map(|(order, _)| order);
+        let named = orders_with_a_name("x", dir.path());
+        for order in named.into_iter().chain(without_event) {
+            rig.send(&client, order);
+            rig.answer(answer);
+            rig.end();
+        }
+    }
+
+    let text = fs::read_to_string(text).expect("the text of the trail");
+    let records = rig.lines();
+    assert_eq!(text.lines().count(), records.len(), "{text}");
+    let mut written = BTreeSet::new();
+    for (line, record) in text.lines().zip(&records) {
+        let ids = ["session_ulid", "request_ulid", "cluster_id", "backend_id"];
+        let ids = ids.map(|id| record[id].as_str().unwrap_or("-"));
+        assert!(
+            line.starts_with(&format!("[{}]\t", ids.join(" "))),
+            "{line}"
+        );
+        let columns = columns(line);
+        for (column, value) in &columns {
+            // Each of the two reads the clock.
+            if *column != "ts" {
+                assert_eq!(*value, recorded(record, column), "{column} of {line}");
+            }
+        }
+        let names: BTreeSet<_> = columns.into_iter().map(|(name, _)| name).collect();
+        let extras = record["extras"].as_object().expect("the extras");
+        for key in extras.keys() {
+            assert!(names.contains(key.as_str()), "{key} is not in {line}");
+        }
+        written.extend(names);
+    }
+    // The line of a worker has these two, and a shape of its own.
+    let of_a_worker = ["worker_id", "transition_kind"];
+    let of_an_order = AUDIT_COLUMNS.into_iter();
+    let of_an_order = of_an_order.filter(|column| !of_a_worker.contains(column));
+    assert_eq!(written, of_an_order.collect());
+}
+
+/// A text line holds at most 256 characters of a reason: a longer one is cut there, and
+/// ends with `…`. One of exactly 256 characters is whole, and so is the longest lease id
+/// that is accepted. The JSON record cuts the reason of a lease only, without a mark.
+///
+/// TO SEE THIS RED: in `audit_log_context!` or `audit_record_to_json`
+/// (`crates/bin/src/command/requests.rs`), take one character more, or one less.
+#[test]
+fn a_long_reason_is_cut_in_the_text() {
+    const REFUSAL: &str = "Invalid log level: sozu=";
+    let of_length = |length: usize| "x".repeat(length);
+
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let text = dir.path().join("trail.log");
+    let target = text.display().to_string();
+    let mut rig = Rig::with(|config| config.audit_logs_target = Some(target));
+    let client = rig.connect();
+    for length in [256, 257] {
+        let filter = of_length(length - REFUSAL.len());
+        rig.send(&client, RequestType::Logging(format!("sozu={filter}")));
+        let lease = SetMetricDetail {
+            client_id: of_length(64),
+            detail: Some(MetricDetail::DetailBackend.into()),
+            reason: Some(of_length(length)),
+            ..SetMetricDetail::default()
+        };
+        rig.send(&client, RequestType::SetMetricDetail(lease));
+    }
+
+    let text = fs::read_to_string(text).expect("the text of the trail");
+    let written = |line: &str, column: &str| {
+        let (_, value) = columns(line)
+            .into_iter()
+            .find(|(name, _)| *name == column)
+            .unwrap_or_else(|| panic!("no {column} in {line}"));
+        value.to_owned()
+    };
+    let lines: Vec<_> = text.lines().zip(rig.lines()).collect();
+    let [refused, lease, refused_longer, lease_longer] = &lines[..] else {
+        panic!("a line for each order: {text}");
+    };
+    for (cut, (refused, record), (lease, lease_record)) in
+        [("", refused, lease), ("…", refused_longer, lease_longer)]
+    {
+        let whole = record["extras"]["reason"].as_str().expect("a reason");
+        assert_eq!(whole.len(), 256 + usize::from(!cut.is_empty()));
+        assert!(whole.starts_with(REFUSAL), "{whole}");
+        assert_eq!(
+            written(refused, "reason"),
+            format!("{}{cut}", &whole[..256])
+        );
+
+        let [reason, id] = [of_length(256), of_length(64)];
+        assert_eq!(
+            written(lease, "metric_detail_reason"),
+            format!("{reason}{cut}")
+        );
+        assert_eq!(written(lease, "lease_id"), id);
+        let extras = &lease_record["extras"];
+        assert_eq!(extras["metric_detail_reason"], reason);
+        assert_eq!(extras["lease_id"], id);
     }
 }
 

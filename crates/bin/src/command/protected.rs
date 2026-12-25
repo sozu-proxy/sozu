@@ -5822,6 +5822,53 @@ mod tests {
         }
     }
 
+    /// The orders of a client follow the rule of a replay: the values stay for the exact
+    /// headers that they were issued for, and leave with any other change. They do not
+    /// come back with a cluster that names these headers again: the client has to give
+    /// them.
+    ///
+    /// TO SEE THIS RED: drop the call to `align_protected_journal` in `worker_request`
+    /// (`crates/bin/src/command/requests.rs`).
+    #[test]
+    fn a_live_order_that_rewrites_the_health_check_drops_the_held_values() {
+        let set = |config: HealthCheckConfig| {
+            RequestType::SetHealthCheck(SetHealthCheck {
+                cluster_id: CLUSTER.to_owned(),
+                config,
+            })
+        };
+        let mut rig = a_rig();
+        let health = rig.main_health().expect("a confirmed health check");
+        let cluster = RequestType::AddCluster(Cluster {
+            cluster_id: CLUSTER.to_owned(),
+            health_check: Some(health.to_owned()),
+            ..Default::default()
+        });
+        for same in [set(health), cluster.to_owned()] {
+            send(&mut rig, same);
+            rig.pump();
+            assert_eq!(rig.final_status(), Some(ResponseStatus::Ok));
+            assert!(holds_a(&rig));
+        }
+
+        for order in [
+            RequestType::RemoveCluster(CLUSTER.to_owned()),
+            RequestType::RemoveHealthCheck(CLUSTER.to_owned()),
+            set(foreign_health()),
+        ] {
+            let mut rig = a_rig();
+            for (what, order) in [("changed", order), ("back", cluster.to_owned())] {
+                send(&mut rig, order);
+                rig.pump();
+                assert_eq!(rig.final_status(), Some(ResponseStatus::Ok), "{what}");
+                assert!(
+                    rig.hub.server.protected.held_values(CLUSTER).is_none(),
+                    "{what}: the journal still holds a value"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_replayed_backend_or_frontend_leaves_the_held_values_alone() {
         let mut rig = a_rig();

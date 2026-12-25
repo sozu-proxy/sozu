@@ -3656,6 +3656,20 @@ pub(super) mod tests {
         assert!(line.contains("comm=a?FAKE root ok)"), "{line:?}");
     }
 
+    /// The trail names the account that sent an order. The names are kept, and that of one
+    /// account is never given to another.
+    ///
+    /// TO SEE THIS RED: in `peer_user`, take the first name that is kept.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_uid_never_gets_the_name_of_another_one() {
+        const NO_ACCOUNT: u32 = 3_999_999_999;
+        for _ in 0..2 {
+            assert_eq!(peer_user(0).as_deref(), Some("root"));
+            assert_eq!(peer_user(NO_ACCOUNT), None);
+        }
+    }
+
     /// The line of the report: a peer refused on the events socket whose
     /// `comm` holds a newline wrote a second line in the main process's log,
     /// `FAKE root ok), not in events_socket_allowed_uids/gids`.
@@ -11395,6 +11409,78 @@ pub(super) mod tests {
             "{responses:?}"
         );
         assert_eq!(hub.server.run_state, ServerState::Stopping);
+    }
+
+    /// `sozu shutdown` prints the last of these messages: whether every worker stopped as
+    /// it was told to. A client that asks once it is over is told that it is.
+    ///
+    /// TO SEE THIS RED: in `StopTask::on_finish` (`crates/bin/src/command/requests.rs`),
+    /// swap two of the three messages.
+    #[test]
+    fn a_stop_says_which_one_it_is_and_how_it_ended() {
+        use sozu_command_lib::proto::command::HardStop;
+
+        const CLOSED: &str =
+            "Successfully closed 1 workers, 0 errors, stopping the main process...";
+        let soft = || RequestType::SoftStop(SoftStop {});
+        let hard = || RequestType::HardStop(HardStop {});
+        let cases = [
+            (
+                soft(),
+                Some(ResponseStatus::Ok),
+                "Performing soft stop...",
+                (ResponseStatus::Ok, CLOSED),
+            ),
+            (
+                hard(),
+                Some(ResponseStatus::Ok),
+                "Performing hard stop...",
+                (ResponseStatus::Ok, CLOSED),
+            ),
+            (
+                soft(),
+                Some(ResponseStatus::Failure),
+                "Performing soft stop...",
+                (
+                    ResponseStatus::Failure,
+                    "Worker stops: 0 acknowledged, 1 failed. The main is stopping.",
+                ),
+            ),
+            (
+                hard(),
+                None,
+                "Performing hard stop...",
+                (
+                    ResponseStatus::Failure,
+                    "Hard stop timed out (0 acknowledged, 0 failed). The main is stopping.",
+                ),
+            ),
+        ];
+        for (order, answer, progress, end) in cases {
+            let mut hub = create_test_hub();
+            hub.server.config.worker_timeout = 1;
+            let (mut worker, _scm) = register_ready_test_worker(&mut hub.server, 7, 4096, 65536);
+            let (token, mut peer) = register_observable_client(&mut hub);
+            let (server, client) = hub.get_client_mut(&token).expect("client");
+            server.handle_client_request(client, order.into());
+            if let Some(status) = answer {
+                let stop = next_listener_handoff_order(&mut hub, &mut worker);
+                hub.handle_worker_response(7, status_answer(&stop.id, status));
+            }
+            hub.finish_ready_tasks(Instant::now() + Duration::from_secs(1));
+            assert_eq!(hub.server.run_state, ServerState::Stopping);
+            let (server, client) = hub.get_client_mut(&token).expect("client");
+            server.handle_client_request(client, soft().into());
+
+            flush_client_responses(&mut hub, token, &mut peer);
+            let replies = crate::command::sessions::extract_messages(&mut peer);
+            let replies: Vec<_> = replies
+                .iter()
+                .map(|reply| (reply.status(), reply.message.as_str()))
+                .collect();
+            let late = (ResponseStatus::Ok, "The main process is already stopping");
+            assert_eq!(replies, [(ResponseStatus::Processing, progress), end, late]);
+        }
     }
 
     #[test]
