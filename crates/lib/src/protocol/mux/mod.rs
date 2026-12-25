@@ -3825,8 +3825,11 @@ impl<
         // Start service timers on all active streams after the HUP check.
         // This mirrors session-level service_start/service_stop in Http(s)Session::ready()
         // to measure only CPU processing time, excluding epoll wait between cycles.
+        // A request that is logged already has no start any more. Its stream can
+        // stay open, behind a linger, a `close_notify` or a reset that waits for
+        // room, and a new start would have it logged again at the close.
         for stream in &mut self.context.streams {
-            if stream.state.is_open() {
+            if stream.state.is_open() && stream.metrics.start.is_some() {
                 stream.metrics.service_start();
             }
         }
@@ -10709,6 +10712,35 @@ mod tests {
                 "the client must have its response whole: {received:?}"
             );
         }
+    }
+
+    /// A session that lingers behind a response has logged its request. What the
+    /// client sends meanwhile is dropped, and is no request to log.
+    ///
+    /// Each pass started the service time of the open streams, and gave this one
+    /// a request to log: the close logged the same response a second time, and
+    /// counted its status twice.
+    ///
+    /// TO SEE THIS RED: in `Mux::ready_inner`, start the service time of each
+    /// open stream, whether its metrics have a start or not.
+    #[test]
+    fn a_request_is_logged_once_when_its_session_lingers() {
+        let output = crate::capture_test_logs(|| {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, slot) = memory_exchange(&pool, false, false);
+            mux.context.streams[slot].context.keep_alive_frontend = false;
+            let backend = memory_backend(&mut mux).socket_handler_mut();
+            backend.arrived = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
+            for next in ["GET /next HTTP/1.1\r\n", "Host: example.com\r\n"] {
+                mux.frontend.socket_handler_mut().arrived = next.into();
+                memory_pass(&mut mux, usize::MAX);
+                assert!(mux.frontend.is_lingering(), "{:?}", mux.frontend);
+            }
+            let proxy = Rc::new(RefCell::new(RemoveOnlyProxy));
+            mux.close(proxy, &mut SessionMetrics::new(None));
+        });
+        assert_eq!(output.matches("H1::Complete").count(), 1, "{output}");
+        assert!(!output.contains("session close"), "{output}");
     }
 
     /// `request_timeout` of the frontends of the next three tests.

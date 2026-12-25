@@ -644,6 +644,12 @@
 
 - An HTTP/2 client keeps its connection when it is still sending a request `back_timeout` (30 seconds by default) after it got the whole response, such as an upload that its backend refused. Sōzu closed the connection then, with the other requests on it.
 
+<!-- changelog-slot:request-logged-twice -->
+
+### Fixed
+
+- A request whose client goes on sending behind the response, such as the rest of a refused upload, is logged once. It was logged a second time as `session close` when the connection ended, and its status counted twice in the `http.status.*` metrics.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added

@@ -72,10 +72,10 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, frontend policies](#http-frontend-policies) | 42 | 40 | 21 |  | 3 |
 | [HTTP, forwarded and correlation headers](#http-forwarded-and-correlation-headers) | 37 | 43 | 15 | 1 | 2 |
 | [HTTP, answers from Sōzu](#http-answers-from-sōzu) | 37 | 34 | 12 |  | 3 |
-| [HTTP, logs and metrics](#http-logs-and-metrics) | 53 | 45 | 75 |  | 15 |
+| [HTTP, logs and metrics](#http-logs-and-metrics) | 54 | 45 | 75 |  | 16 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1331 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1332 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -1755,6 +1755,7 @@ Access logs, error logs and counters.
 |---|--:|--:|--:|--:|
 | Each request writes exactly one access-log line, refused ones included<br><sub>`sozu_e2e::tests::access_log_tests::test_access_log_client_values_stay_in_their_column`</sub> |  | 1 |  |  |
 | A request is logged and counted once, even if its close waits for a TLS flush or its backend is gone<br><sub>`sozu_lib::protocol::mux::h1::tests::a_deferred_tls_close_after_an_interim_response_logs_the_request_once`</sub><br><sub>`sozu_lib::protocol::mux::h1::tests::a_deferred_tls_close_completes_the_response_once`</sub><br><sub>`sozu_lib::protocol::mux::h1::tests::an_interim_response_whose_backend_is_gone_is_logged_once`</sub> | 3 |  |  |  |
+| A request is logged and counted once, even if its client goes on sending behind the response<br><sub>**Gap:** The initial state logged it a second time when the connection ended. `a_request_is_logged_once_when_its_session_lingers` came with the fix.</sub> |  |  |  |  |
 | Client-controlled values (host, method, path, user agent) stay escaped inside their own access-log column over HTTP/1.1 and HTTP/2<br><sub>`sozu_e2e::tests::access_log_tests::test_access_log_client_values_stay_in_their_column`</sub><br><sub>`sozu_e2e::tests::access_log_tests::the_trace_column_is_compared_as_none`</sub> |  | 2 |  |  |
 | A request rejected for its headers is logged with its method and path, and never with a Host that was not validated<br><sub>`sozu_lib::protocol::mux::h1::tests::a_cl_te_rejection_keeps_the_whole_request_line_in_the_access_log`</sub><br><sub>`sozu_lib::protocol::mux::h1::tests::a_header_parse_error_keeps_the_method_and_path_in_the_access_log`</sub><br><sub>`sozu_lib::protocol::mux::h1::tests::a_header_parse_error_logs_the_authority_an_absolute_form_carries`</sub> | 3 |  |  |  |
 | A request is logged with the tags of the frontend that served it, wildcard frontends included<br><sub>`sozu_lib::protocol::mux::router::tests::a_wildcard_frontends_tags_reach_the_access_log_of_a_concrete_authority`</sub> | 1 |  |  |  |

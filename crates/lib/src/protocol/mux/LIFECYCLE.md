@@ -2998,7 +2998,14 @@ then, and lingers when its request is incomplete. Taken for it, the exit closed
 at once, and the reset destroyed what an uploading client had not read of its
 response; it also left the request to `Mux::close`, which logged it as a
 `session close`. The 101 of a drained stream does not take it either: its tunnel
-begins (§7.7). Each close for an
+begins (§7.7).
+The stream of a logged request can stay open while its session lingers or waits
+for its `close_notify`. Its metrics have no start any more, which is what
+`Mux::close` goes by, and `Mux::ready_inner` starts the service time of the
+streams that have one only. It did so for every open stream: each pass gave the
+logged request a start again, and the close logged it a second time as a
+`session close`, and counted its status twice. Pinned by
+`a_request_is_logged_once_when_its_session_lingers` (`mod.rs`). Each close for an
 incomplete request increments `http.close.request_incomplete`. Pinned by the
 e2e `test_h1_early_response_mid_content_length_upload`,
 `test_h1_early_response_mid_chunked_upload`,

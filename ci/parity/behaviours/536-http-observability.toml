@@ -14,6 +14,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "A request is logged and counted once, even if its client goes on sending behind the response"
+tests = []
+gap = "The initial state logged it a second time when the connection ended. `a_request_is_logged_once_when_its_session_lingers` came with the fix."
+
+[[behaviour]]
 name = "Client-controlled values (host, method, path, user agent) stay escaped inside their own access-log column over HTTP/1.1 and HTTP/2"
 tests = [
   "sozu_e2e::tests::access_log_tests::test_access_log_client_values_stay_in_their_column",
