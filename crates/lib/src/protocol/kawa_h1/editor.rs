@@ -147,6 +147,42 @@ fn names_chunked_coding(response: &GenericHttpStream) -> bool {
     })
 }
 
+/// Whether some clients take a response of this status for an empty one,
+/// whatever its head says. RFC 9110 §15.3.6 forbids content in a 205, but a
+/// backend can write some, and RFC 9112 §6.3 frames it like any other, as Sōzu
+/// does. Chromium, Apache HttpClient 4 and Ruby's `Net::HTTP` end a 205 at its
+/// head, and `Net::HTTP` ends a 305 there too, a status that RFC 9110 §15.4.6
+/// deprecates.
+fn is_read_as_empty(status: u16) -> bool {
+    matches!(status, 205 | 305)
+}
+
+/// How many bytes of content the `Content-Range` `value` names, or `None` when
+/// it names none: a range that the backend could not satisfy (`bytes */1234`),
+/// another unit, or a value that is not valid (RFC 9110 §14.4).
+///
+/// No rule of RFC 9112 §6.3 ends a message there, but wget and aria2 take this
+/// length rather than the one of `Content-Length`, and Ruby's `Net::HTTP` takes
+/// it when the response states no other.
+fn content_range_length(value: &[u8]) -> Option<usize> {
+    // `usize::from_str` alone would also accept a leading `+`.
+    let number = |digits: &str| {
+        let is_decimal = digits.bytes().all(|byte| byte.is_ascii_digit());
+        digits.parse::<usize>().ok().filter(|_| is_decimal)
+    };
+    let (unit, range) = from_utf8(value).ok()?.split_once(' ')?;
+    let (positions, complete) = range.split_once('/')?;
+    let (first, last) = positions.split_once('-')?;
+    let (first, last) = (number(first)?, number(last)?);
+    let is_valid = unit.eq_ignore_ascii_case("bytes")
+        && first <= last
+        && (complete == "*" || number(complete)? > last);
+    if !is_valid {
+        return None;
+    }
+    (last - first).checked_add(1)
+}
+
 /// Whether `option`, one element of a `Connection` list, is one Sōzu acts on
 /// itself and so forwards as its own: `close` (RFC 9112 §9.6), `keep-alive`
 /// (RFC 9112 §9.3, Appendix C.2.2) and `upgrade` (RFC 9110 §7.8), matched
@@ -602,7 +638,8 @@ pub struct HttpContext {
     pub keep_alive_backend: bool,
     /// set to false if Kawa finds a "Connection" header with a "close" value in the request, or
     /// both framings (`request_has_two_framings`), or if the connection of an HTTP/1.0 client is
-    /// not to be kept (`client_is_http10`)
+    /// not to be kept (`client_is_http10`), or if a client may end the response before Sōzu does
+    /// (`is_read_as_empty`, `content_range_length`)
     pub keep_alive_frontend: bool,
     /// The request came with both `Content-Length` and `Transfer-Encoding`:
     /// the client connection closes behind its response, which says so
@@ -2214,10 +2251,14 @@ impl HttpContext {
         //   shutting down or not
         // - note a "close" and a "keep-alive" option, and Transfer-Encoding
         //   (HTTP/1.0)
+        // - note Content-Encoding, and a Content-Range that does not name the
+        //   length of the response
         // - flag a line `strip_connection_nominated_fields` must rewrite
         let mut announces_close = false;
         let mut asks_keep_alive = false;
         let mut has_transfer_encoding = false;
+        let mut has_content_encoding = false;
+        let mut range_differs = false;
         let mut rewrites_connection_line = false;
         for block in &mut response.blocks {
             match block {
@@ -2232,6 +2273,13 @@ impl HttpContext {
                         rewrites_connection_line |= !keeps_connection_line(val);
                     } else if compare_no_case(key, b"transfer-encoding") {
                         has_transfer_encoding = true;
+                    } else if compare_no_case(key, b"content-encoding") {
+                        has_content_encoding = true;
+                    } else if compare_no_case(key, b"content-range") {
+                        range_differs |=
+                            content_range_length(header.val.data(buf)).is_none_or(|length| {
+                                response.body_size != kawa::BodySize::Length(length)
+                            });
                     }
                 }
                 _ => {}
@@ -2291,17 +2339,49 @@ impl HttpContext {
         if close_delimited {
             self.keep_alive_backend = false;
         }
-        // Some clients end such a body before the close, on one of two signs:
-        // a `keep-alive` option, which Varnish takes for an empty body, and a
-        // `Transfer-Encoding` that names `chunked` without ending with it
-        // (`names_chunked_coding`). They then send their next request on the
-        // connection, where Sōzu still forwards whatever this backend sends:
-        // the backend would answer a request meant for another cluster and,
-        // behind a proxy that carries several users over one connection, the
-        // request of another user. The announced close holds every client to
-        // this one response (RFC 9112 §9.6), wherever it ends the body.
-        let may_end_too_early = close_delimited
-            && (asks_keep_alive || (has_transfer_encoding && names_chunked_coding(response)));
+        // Some clients end a response before Sōzu does. They then send their
+        // next request on the connection, where Sōzu still forwards whatever
+        // this backend sends: the backend would answer a request meant for
+        // another cluster and, behind a proxy that carries several users over
+        // one connection, the request of another user. The announced close
+        // holds every client to this one response (RFC 9112 §9.6), wherever
+        // it ends it.
+        //
+        // Whatever the framing, a 205 is taken for an empty response
+        // (`is_read_as_empty`), and the content is ended at the length that
+        // a `Content-Range` names (`content_range_length`). They agree with
+        // Sōzu only on a length of zero, since an empty chunked body still has
+        // a last chunk, and on a range as long as the `Content-Length`.
+        // Nothing else would close the connection behind such a response.
+        //
+        // A 205 read over HTTP/2 that states no length announces the close
+        // even when nothing follows its head, which this callback cannot see.
+        let may_have_content = !response.is_terminated()
+            && response.body_size != kawa::BodySize::Length(0)
+            && !self.status.is_some_and(status_has_no_content);
+        let has_another_end =
+            may_have_content && (range_differs || self.status.is_some_and(is_read_as_empty));
+        if has_another_end {
+            self.keep_alive_frontend = false;
+        }
+        // A response that the close ends is ended sooner by wget, at its head
+        // unless its status is a 2xx, by aria2, with the compressed stream of
+        // a `Content-Encoding`, by Varnish, which takes a `keep-alive` option
+        // for an empty body, and by the clients that look for a last chunk
+        // once a `Transfer-Encoding` names `chunked`, even without ending with
+        // it (`names_chunked_coding`).
+        let is_successful = self.status.is_some_and(|code| (200..300).contains(&code));
+        let may_end_before_close = close_delimited
+            && (!is_successful
+                || asks_keep_alive
+                || has_content_encoding
+                || (has_transfer_encoding && names_chunked_coding(response)));
+        let may_end_too_early = has_another_end || may_end_before_close;
+        // Post: Sōzu makes the close it is about to announce.
+        debug_assert!(
+            !may_end_too_early || !(self.keep_alive_frontend && self.keep_alive_backend),
+            "a client connection is kept behind a response that a client may end too early"
+        );
 
         // RFC 9110 §6.2: Sōzu answers in its own version, HTTP/1.1, whatever
         // the backend spoke. kawa serialises `Version::V10` as `HTTP/1.0` for
@@ -5891,6 +5971,240 @@ mod tests {
                 "{fields:?}: the body is forwarded, got {wire:?}"
             );
         }
+    }
+
+    /// Some clients end a response before Sōzu does: a 205 at its head, any
+    /// other one at the length that its `Content-Range` names, and one that the
+    /// close ends at its head too, or with its compressed content. They would
+    /// read the rest as the answer to their next request, so the response says
+    /// that the client's connection closes behind it, and it does. The response
+    /// is otherwise forwarded as the backend framed it, and the backend's own
+    /// connection is judged as before.
+    ///
+    /// TO SEE THIS RED, drop `has_another_end` or `may_end_before_close` from
+    /// `may_end_too_early` in `HttpContext::on_response_headers`, or one of
+    /// their conditions, or leave `keep_alive_frontend` alone there.
+    #[test]
+    fn a_response_that_a_client_may_end_early_announces_the_close() {
+        // (response head, content, keeps the backend connection)
+        let closes = [
+            // A 205 is taken for an empty response, and so is a 305 by Ruby.
+            (
+                "HTTP/1.1 205 Reset Content\r\nContent-Length: 5\r\n",
+                "hello",
+                true,
+            ),
+            (
+                "HTTP/1.1 205 OK\r\nConnection: keep-alive\r\nContent-Length: 5\r\n",
+                "hello",
+                true,
+            ),
+            (
+                "HTTP/1.1 205 OK\r\nTransfer-Encoding: chunked\r\n",
+                "5\r\nhello\r\n0\r\n\r\n",
+                true,
+            ),
+            (
+                "HTTP/1.0 205 OK\r\nConnection: keep-alive\r\nContent-Length: 5\r\n",
+                "hello",
+                true,
+            ),
+            ("HTTP/1.1 205 OK\r\n", "hello", false),
+            (
+                "HTTP/1.1 305 Use Proxy\r\nContent-Length: 5\r\n",
+                "hello",
+                true,
+            ),
+            // The last chunk of an empty body is left on the connection.
+            (
+                "HTTP/1.1 205 OK\r\nTransfer-Encoding: chunked\r\n",
+                "0\r\n\r\n",
+                true,
+            ),
+            // The content is ended at the length that `Content-Range` names,
+            // or at the complete length behind its `/`.
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Range: bytes 0-0/1\r\n",
+                "hello",
+                true,
+            ),
+            (
+                "HTTP/1.1 206 OK\r\nContent-Range: bytes 0-5/*\r\nContent-Length: 5\r\n",
+                "hello",
+                true,
+            ),
+            (
+                "HTTP/1.1 416 OK\r\nContent-Length: 5\r\ncontent-range: bytes */1\r\n",
+                "hello",
+                true,
+            ),
+            (
+                "HTTP/1.1 206 OK\r\nContent-Length: 5\r\nContent-Range: bytes 0-4/5\r\nContent-Range: bytes 0-0/1\r\n",
+                "hello",
+                true,
+            ),
+            (
+                "HTTP/1.1 206 OK\r\nTransfer-Encoding: chunked\r\nContent-Range: bytes 0-4/5\r\n",
+                "5\r\nhello\r\n0\r\n\r\n",
+                true,
+            ),
+            (
+                "HTTP/1.1 206 OK\r\nContent-Range: bytes 0-4/5\r\n",
+                "hello",
+                false,
+            ),
+            // The close is not waited for.
+            ("HTTP/1.1 302 Found\r\nLocation: /\r\n", "hello", false),
+            ("HTTP/1.1 404 Not Found\r\n", "hello", false),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n",
+                "hello",
+                false,
+            ),
+        ];
+        // Every client reads these as Sōzu does.
+        // (request method, response head, content)
+        let kept = [
+            (
+                Method::Get,
+                "HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n",
+                "",
+            ),
+            (
+                Method::Get,
+                "HTTP/1.1 205 OK\r\nConnection: keep-alive\r\nContent-Length: 0\r\n",
+                "",
+            ),
+            (Method::Head, "HTTP/1.1 205 OK\r\nContent-Length: 5\r\n", ""),
+            (
+                Method::Get,
+                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Encoding: gzip\r\n",
+                "hello",
+            ),
+            (
+                Method::Get,
+                "HTTP/1.1 206 OK\r\nContent-Length: 5\r\nContent-Range: bytes 0-4/5\r\n",
+                "hello",
+            ),
+            (
+                Method::Get,
+                "HTTP/1.1 206 OK\r\nContent-Range: bytes 5-9/*\r\nContent-Length: 5\r\n",
+                "hello",
+            ),
+            (
+                Method::Get,
+                "HTTP/1.1 206 OK\r\nTransfer-Encoding: chunked\r\n",
+                "0\r\n\r\n",
+            ),
+            (
+                Method::Head,
+                "HTTP/1.1 206 OK\r\nContent-Length: 5\r\nContent-Range: bytes 0-0/1\r\n",
+                "",
+            ),
+            (
+                Method::Get,
+                "HTTP/1.1 304 Not Modified\r\nContent-Range: bytes 0-0/1\r\n",
+                "",
+            ),
+            (
+                Method::Get,
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 5\r\n",
+                "hello",
+            ),
+            (
+                Method::Get,
+                "HTTP/1.1 416 OK\r\nContent-Length: 0\r\nContent-Range: bytes */5\r\n",
+                "",
+            ),
+        ];
+        let closes =
+            closes.map(|(head, content, backend)| (Method::Get, head, content, false, backend));
+        let kept = kept.map(|(method, head, content)| (method, head, content, true, true));
+        for (method, head, content, keeps_client, keeps_backend) in closes.into_iter().chain(kept) {
+            let sent = format!("{head}\r\n{content}");
+            let label = format!("{sent:?} to {method:?}");
+            let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+            let mut ctx = make_context();
+            ctx.method = Some(method);
+            let (mut kawa, ctx) = parse_response_on(&mut pool, ctx, sent.as_bytes());
+            assert_eq!(
+                ctx.keep_alive_backend, keeps_backend,
+                "{label}: the backend"
+            );
+            assert_eq!(
+                ctx.keep_alive_frontend && ctx.keep_alive_backend,
+                keeps_client,
+                "{label}: the client"
+            );
+            let wire = serialized_request(&mut kawa);
+            let connection = if keeps_client {
+                connection_lines(&sent)
+            } else {
+                vec!["Connection: close"]
+            };
+            assert_eq!(
+                connection_lines(&wire),
+                connection,
+                "{label}: the close is announced when a client can end the response before it, got {wire:?}"
+            );
+            // The framing and the content go through as the backend sent them.
+            for line in head.split_inclusive("\r\n").skip(1) {
+                assert!(
+                    line.starts_with("Connection") || wire.contains(line),
+                    "{label}: {line:?} is forwarded, got {wire:?}"
+                );
+            }
+            assert!(
+                wire.ends_with(&format!("\r\n\r\n{content}")),
+                "{label}: the content is forwarded, got {wire:?}"
+            );
+        }
+    }
+
+    /// The length of a `Content-Range` is compared with the length of the
+    /// response, so a value that a client could read in another way than
+    /// RFC 9110 §14.4 names none.
+    #[test]
+    fn a_content_range_names_the_length_of_a_valid_range_of_bytes() {
+        for (value, length) in [
+            ("bytes 0-0/1", 1),
+            ("bytes 0-4/5", 5),
+            ("bytes 5-9/100", 5),
+            ("bytes 5-9/*", 5),
+            ("Bytes 0-1023/1024", 1024),
+        ] {
+            assert_eq!(
+                content_range_length(value.as_bytes()),
+                Some(length),
+                "{value:?}"
+            );
+        }
+        for value in [
+            "",
+            "bytes",
+            "bytes ",
+            "bytes */5",
+            "bytes 0-4",
+            "bytes 0-4/",
+            "bytes -4/5",
+            "bytes 0-/5",
+            "bytes 4-0/5",
+            "bytes 0-4/4",
+            "bytes +0-4/5",
+            "bytes 0-4/+5",
+            "bytes  0-4/5",
+            "bytes: 0-4/5",
+            "bytes=0-4/5",
+            "items 0-4/5",
+            "0-4/5",
+            "bytes 0-4/5, bytes 0-0/1",
+            "bytes 0-340282366920938463463374607431768211456/*",
+        ] {
+            assert_eq!(content_range_length(value.as_bytes()), None, "{value:?}");
+        }
+        let whole = format!("bytes 0-{}/*", usize::MAX);
+        assert_eq!(content_range_length(whole.as_bytes()), None, "{whole:?}");
+        assert_eq!(content_range_length(b"bytes 0-4/\xff"), None);
     }
 
     /// Behind a final `chunked`, the empty elements of a `Transfer-Encoding`

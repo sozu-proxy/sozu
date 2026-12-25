@@ -4632,6 +4632,141 @@ fn test_h1_two_framings_end_the_connection() {
 }
 
 // =========================================================================
+// Test: a client that may end a response before Sōzu does is told of the close
+//
+// Some clients do not end a response where RFC 9112 §6.3 does. RFC 9110
+// §15.3.6 forbids content in a 205, so Chromium, Apache HttpClient 4 and Ruby's
+// `Net::HTTP` end one at its head, whatever a backend wrote behind it. wget,
+// aria2 and `Net::HTTP` end the content at the length that `Content-Range`
+// names, and wget does not wait for the close that ends an error page. They
+// sent their next request on the connection, whichever cluster it was for, and
+// read the rest of the response as its answer: a backend could write the
+// answer of another one (CWE-444).
+// =========================================================================
+
+/// Answer `/a/first`, and keep the backend connection open unless its close
+/// ends the content. When a client may end that answer early, it announces the
+/// close, its content goes through, and the client connection ends behind it.
+/// Otherwise the connection serves the next request, for another cluster.
+fn try_h1_a_response_that_a_client_may_end_early_ends_the_connection() -> State {
+    const FORGED: &str = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nforged";
+    let length = format!("Content-Length: {}\r\n", FORGED.len());
+    let chunks = format!("{:x}\r\n{FORGED}\r\n0\r\n\r\n", FORGED.len());
+    let another_range = format!("{length}Content-Range: bytes 0-0/1\r\n");
+    let own_range = format!("{length}Content-Range: bytes 0-{}/*\r\n", FORGED.len() - 1);
+    // (label, status, fields, content, keeps the client connection)
+    for (label, status, fields, content, is_kept) in [
+        (
+            "H1-205-LENGTH",
+            "205 Reset Content",
+            length.as_str(),
+            FORGED,
+            false,
+        ),
+        (
+            "H1-205-CHUNKED",
+            "205 Reset Content",
+            "Transfer-Encoding: chunked\r\n",
+            chunks.as_str(),
+            false,
+        ),
+        (
+            "H1-205-EMPTY",
+            "205 Reset Content",
+            "Content-Length: 0\r\n",
+            "",
+            true,
+        ),
+        (
+            "H1-RANGE-OTHER",
+            "200 OK",
+            another_range.as_str(),
+            FORGED,
+            false,
+        ),
+        (
+            "H1-RANGE-SAME",
+            "206 Partial Content",
+            own_range.as_str(),
+            FORGED,
+            true,
+        ),
+        ("H1-ERROR-UNFRAMED", "404 Not Found", "", FORGED, false),
+    ] {
+        let front_address = create_local_address();
+        let back_addresses = [(); 3].map(|()| create_local_address());
+        let mut worker =
+            spawn_unframed_worker(label, UnframedFront::Clear, front_address, back_addresses);
+        let [mut first, mut second, _] = back_addresses.map(|address| {
+            let mut backend = SyncBackend::new(label, address, http_ok_response("pong"));
+            backend.connect();
+            backend
+        });
+        first.set_response(format!("HTTP/1.1 {status}\r\n{fields}\r\n{content}"));
+
+        let request = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let mut client = Client::new(label, front_address, request("/a/first"));
+        client.connect();
+        client.send();
+        let is_served = backend_accepts_within(&mut first, 0, Duration::from_secs(5));
+        first.receive(0);
+        first.send(0);
+        if fields.is_empty() {
+            first.close(0);
+        }
+        let (answer, is_next_served) = if is_kept {
+            let answer = client.receive_response(Duration::from_secs(5));
+            client.set_request(request("/b/second"));
+            client.send();
+            let is_routed = backend_accepts_within(&mut second, 0, Duration::from_secs(5));
+            second.receive(0);
+            second.send(0);
+            let next = client.receive_response(Duration::from_secs(5));
+            let is_answered = next.is_some_and(|next| next.ends_with("\r\n\r\npong"));
+            (answer, is_routed && is_answered)
+        } else {
+            (client.receive_until_eof(Duration::from_secs(5)), false)
+        };
+        let answer = answer.unwrap_or_default();
+        let is_closed = !client.is_connected();
+        worker.soft_stop();
+        let is_stopped = worker.wait_for_server_stop();
+
+        let is_forwarded = answer.starts_with(&format!("HTTP/1.1 {status}\r\n"))
+            && answer.contains(&format!("\r\n{fields}"))
+            && answer.ends_with(&format!("\r\n\r\n{content}"));
+        let announces_close = answer.contains("\r\nConnection: close\r\n");
+        if !(is_served
+            && is_forwarded
+            && announces_close != is_kept
+            && is_closed != is_kept
+            && is_next_served == is_kept
+            && is_stopped)
+        {
+            println!(
+                "{label}: served={is_served} closed={is_closed} next={is_next_served} \
+                 stopped={is_stopped} answer={answer:?}"
+            );
+            return State::Fail;
+        }
+    }
+    State::Success
+}
+
+#[test]
+fn test_h1_a_response_that_a_client_may_end_early_ends_the_connection() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H1: a response that a client may end before Sōzu does announces the \
+             close of its connection, and any other one keeps it",
+            try_h1_a_response_that_a_client_may_end_early_ends_the_connection
+        ),
+        State::Success
+    );
+}
+
+// =========================================================================
 // Test: a request-target carrying `#` is refused before routing
 //
 // RFC 9112 §3.2: a request-target has no fragment, so it never holds a `#`.

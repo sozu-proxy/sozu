@@ -1209,6 +1209,18 @@
 
   A client or a backend that sends both fields therefore uses a new connection for each message. One of the two is enough, and keeps the connection. `kawa` tells the programs that use it of such a message: `ParserCallbacks::on_content_length_overridden`, which does nothing by default.
 
+<!-- changelog-slot:h1-responses-ended-early -->
+
+### Security
+
+- A backend could answer requests meant for another cluster, with a response that some clients end before Sōzu does. They kept the connection, sent their next request on it, and read the rest of the first response as its answer. A hostile or compromised backend could write that answer, for a request that Sōzu sends to another cluster, and to another user behind a gateway built on one of these clients. Such a response now carries `Connection: close`, and Sōzu closes the client connection behind it. The response is otherwise unchanged, and HTTP/2 clients are not affected. These are the responses, and the clients that end them early:
+
+  - A `205 Reset Content` that has content, which RFC 9110 §15.3.6 forbids: Chrome and the browsers built on Chromium, Apache HttpClient 4 and Ruby's `Net::HTTP` take every 205 for an empty response. `Net::HTTP` does the same with `305 Use Proxy`, a deprecated status.
+  - A response with a `Content-Range` that does not name its `Content-Length`: wget, aria2 and `Net::HTTP` end the content at the length of the range.
+  - A response without a length whose status is not a 2xx, or that has a `Content-Encoding`: wget does not wait for the end of the first, and aria2 ends the second with the compressed stream.
+
+  An honest backend may see its clients open a new connection behind a 205 with `Transfer-Encoding: chunked`, even an empty one (Node.js writes it for `res.writeHead(205); res.end()`), behind a `206` sent in chunks, and behind an error page with `Content-Range: bytes */1234`. A 205 with `Content-Length: 0`, and a range as long as the `Content-Length`, keep the connection.
+
 <!-- changelog-slot:h1-ascii-field-names -->
 
 ### Security
