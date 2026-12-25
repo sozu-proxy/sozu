@@ -5880,6 +5880,56 @@ mod backend_selection_order_tests {
         stream_id
     }
 
+    /// Among the open HTTP/2 connections to its cluster, a request takes the one with
+    /// the fewest requests, whatever the order in which they were opened.
+    ///
+    /// TO SEE THIS RED: in the H2 `Connected` arm of `Router::decide_after_gate`, drop
+    /// `stream_count < best_h2_stream_count`: the last connection takes every request. Or
+    /// turn it round: the busiest one does.
+    #[test]
+    fn a_request_takes_the_least_loaded_h2_connection() {
+        let staged = Staged::ConnectedH2;
+        let fixture = routing_fixture();
+        let mut context = Context::new(
+            Ulid::generate(),
+            Rc::downgrade(&fixture.pool),
+            fixture.listener.clone(),
+            None,
+            "127.0.0.1:80"
+                .parse()
+                .expect("test public address must parse"),
+        );
+        let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
+        let mut backend_registry = BackendRegistry::default();
+        let mut peers = Vec::new();
+        for (token, requests) in [(7, 3), (13, 2), (23, 0), (41, 1)] {
+            let (mut connection, peer) =
+                staged_backend(&fixture.pool, &staged, &mut backend_registry);
+            for _ in 0..requests {
+                let stream_id = linkable_stream(&mut context, &staged);
+                assert!(connection.start_stream(stream_id, &mut context));
+                context.link_stream(stream_id, Token(token));
+            }
+            peers.push(peer);
+            router.backends.insert(Token(token), connection);
+        }
+
+        let proxy_ref = fixture.proxy.borrow();
+        let view = RoutingView::new(proxy_ref.clusters(), proxy_ref.kind());
+        let taken = [(); 7].map(|()| {
+            let stream_id = linkable_stream(&mut context, &staged);
+            let plan = router.plan_connect(stream_id, &mut context, &view);
+            let plan = plan.map(decided).expect("every connection has room");
+            assert!(matches!(plan, ConnectPlan::Attached), "got {plan:?}");
+            match context.streams[stream_id].state {
+                StreamState::Linked(token) => token.0,
+                state => panic!("an attached request is linked, not {state:?}"),
+            }
+        });
+        // 3, 2, 0 and 1 requests at first. The lowest token comes first among equals.
+        assert_eq!(taken, [23, 23, 41, 13, 23, 41, 7]);
+    }
+
     /// A pooled H2 backend connection that already carries as many streams as
     /// the peer is assumed to allow is not reused, whether the connection is
     /// `Connected` or still `Connecting`.
