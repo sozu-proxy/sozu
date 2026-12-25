@@ -5,11 +5,19 @@
 //! it: a message framed by its length has no trailers, and a response without
 //! content ends with its head (RFC 9112 §6.3). [`drop_length_framed_trailers`]
 //! and [`drop_bodiless_response_framing`] take out the blocks that
-//! [`crate::h1::BlockConverter`] would write all the same: call them just before
-//! [`Kawa::prepare`]. The other way around, [`end_at_close`] tells whether the
-//! close of a connection ends the message that was read from it.
+//! [`crate::h1::BlockConverter`] would write all the same, and
+//! [`drop_bodiless_transfer_encoding`] the field that announces them: call the
+//! three just before [`Kawa::prepare`]. [`drop_chunked_framing`] does it for a
+//! client that speaks HTTP/1.0, which knows of no chunk. The other way around,
+//! [`end_at_close`] tells whether the close of a connection ends the message that
+//! was read from it.
 
-use crate::{AsBuffer, Block, BodySize, Flags, Kawa, ParsingErrorKind, ParsingPhase};
+use crate::{
+    field::{compare_no_case, list_elements},
+    response::status_has_no_content,
+    AsBuffer, Block, BodySize, Flags, Kawa, Pair, ParsingErrorKind, ParsingPhase, StatusLine,
+    Store,
+};
 
 /// Drop the trailer block of a message framed by `Content-Length`, before it is
 /// written over HTTP/1.1, and return whether one was dropped.
@@ -125,6 +133,72 @@ pub fn drop_bodiless_response_framing<T: AsBuffer>(kawa: &mut Kawa<T>) -> bool {
     dropped_trailers
 }
 
+/// Take the `Transfer-Encoding` out of the head of a response whose status says
+/// that it has no content ([`status_has_no_content`]), before it is written over
+/// HTTP/1.1.
+///
+/// Such a response ends with its head whatever the field says (RFC 9112 §6.3
+/// rule 1), and nothing is written behind it. Yet some clients that read
+/// `chunked` there wait for a last chunk until they give up. A server MUST NOT
+/// send the field in a 1xx or a 204 (§6.1). A 304 may have it, to say how a 200
+/// would have come, and whoever forwards the response may take it out.
+///
+/// A response to HEAD keeps it, as §6.1 allows, unless its status is one of
+/// these: the field says what a GET would get.
+pub fn drop_bodiless_transfer_encoding<T: AsBuffer>(kawa: &mut Kawa<T>) {
+    if let StatusLine::Response { code, .. } = kawa.detached.status_line {
+        if status_has_no_content(code) {
+            for_each_transfer_encoding(kawa, |field, _| field.elide());
+        }
+    }
+}
+
+/// Take the chunked coding out of a response, before it is written to a client
+/// that speaks HTTP/1.0.
+///
+/// Such a client takes the size of a chunk for content, and a server MUST NOT send
+/// it a `Transfer-Encoding` (RFC 9112 §6.1). What is left is the content alone,
+/// which ends where the connection does (§6.3 rule 8): the caller closes it behind
+/// the response, and says so in its head.
+///
+/// Behind the head, the sizes and the ends of the chunks go, and so does the
+/// trailer section, which §7.1.2 lets whoever takes the coding out discard. In a
+/// head that is still queued, `chunked` leaves the `Transfer-Encoding`, and the
+/// field goes with it unless it names another coding, which the content still has.
+/// To call before each [`Kawa::prepare`], for as long as the response is written. A
+/// response that is not chunked is left alone.
+pub fn drop_chunked_framing<T: AsBuffer>(kawa: &mut Kawa<T>) {
+    if kawa.body_size != BodySize::Chunked {
+        return;
+    }
+    drop_bodiless_response_framing(kawa);
+    kawa.blocks
+        .retain(|block| !matches!(block, Block::ChunkHeader(_)));
+    for_each_transfer_encoding(kawa, |field, buf| {
+        let others: Vec<&[u8]> = list_elements(field.val.data(buf))
+            .filter(|coding| !compare_no_case(coding, b"chunked"))
+            .collect();
+        if others.is_empty() {
+            field.elide();
+        } else {
+            field.val = Store::from_vec(others.join(&b", "[..]));
+        }
+    });
+}
+
+/// Call `edit` with each `Transfer-Encoding` that is still queued, and with the
+/// storage it names.
+fn for_each_transfer_encoding<T: AsBuffer>(kawa: &mut Kawa<T>, edit: impl Fn(&mut Pair, &[u8])) {
+    let buf = kawa.storage.buffer();
+    for block in &mut kawa.blocks {
+        if let Block::Header(field) = block {
+            if !field.is_elided() && compare_no_case(field.key.data(buf), b"transfer-encoding") {
+                edit(field, buf);
+            }
+        }
+    }
+}
+
 /// End the message in `kawa` where its peer ended the connection, and return
 /// whether that is where it ends.
 ///
@@ -170,7 +244,7 @@ pub fn cut<T: AsBuffer>(kawa: &mut Kawa<T>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{h1, Buffer, Chunk, Kind, Pair, SliceBuffer, Store};
+    use crate::{h1, repr::Slice, Buffer, Chunk, Kind, Pair, SliceBuffer};
 
     type Message<'a> = Kawa<SliceBuffer<'a>>;
 
@@ -327,6 +401,37 @@ mod tests {
         }
     }
 
+    /// The status decides: the field stays with a response that may have
+    /// content, whether or not this one has, and with a request.
+    #[test]
+    fn a_response_without_content_says_no_transfer_encoding() {
+        for (start_line, is_dropped) in [
+            ("HTTP/1.1 100 Continue", true),
+            ("HTTP/1.1 101 Switching Protocols", true),
+            ("HTTP/1.1 199 ", true),
+            ("HTTP/1.1 200 OK", false),
+            ("HTTP/1.1 204 No Content", true),
+            ("HTTP/1.1 205 Reset Content", false),
+            ("HTTP/1.1 304 Not Modified", true),
+            ("PUT / HTTP/1.1", false),
+        ] {
+            let head = |codings: &str| {
+                format!("{start_line}\r\nX-A: 1\r\n{codings}Transfer-Encodings: 2\r\n\r\n")
+            };
+            let wire = head("Transfer-Encoding: gzip\r\ntransfer-ENCODING: chunked\r\n");
+            let kind = match is_dropped || start_line.starts_with("HTTP") {
+                true => Kind::Response,
+                false => Kind::Request,
+            };
+            let mut buf = [0; 256];
+            let mut kawa = make_kawa(kind, &mut buf);
+            parse_into(&mut kawa, &wire);
+            drop_bodiless_transfer_encoding(&mut kawa);
+            let expected = if is_dropped { head("") } else { wire };
+            assert_eq!(written(&mut kawa), expected);
+        }
+    }
+
     /// A head received in part is not cut.
     #[test]
     fn an_unfinished_head_is_left_alone() {
@@ -336,6 +441,87 @@ mod tests {
         let queued = kawa.blocks.len();
         assert!(!drop_bodiless_response_framing(&mut kawa));
         assert_eq!(kawa.blocks.len(), queued);
+    }
+
+    /// Wherever the response is cut in two reads, and so in two writes, the client
+    /// is sent the head without `chunked` and the content without its chunks. One
+    /// that lists `chunked` twice was only cut in chunks once: nothing says so any
+    /// more either.
+    #[test]
+    fn a_chunked_response_is_written_without_its_chunks() {
+        const BODY: &str = "5\r\nhello\r\n6\r\n world\r\n0\r\nX-Sum: 1\r\n\r\n";
+        for (codings, left) in [
+            ("Transfer-Encoding: chunked\r\n", ""),
+            ("transfer-encoding: CHUNKED , \r\n", ""),
+            (
+                "Transfer-Encoding: x;a=b , gzip, chunked\r\n",
+                "Transfer-Encoding: x;a=b, gzip\r\n",
+            ),
+            (
+                "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n",
+                "Transfer-Encoding: gzip\r\n",
+            ),
+            (
+                "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+                "",
+            ),
+        ] {
+            let wire = format!("HTTP/1.1 200 OK\r\nX-A: 1\r\n{codings}X-B: 2\r\n\r\n{BODY}");
+            let expected = format!("HTTP/1.1 200 OK\r\nX-A: 1\r\n{left}X-B: 2\r\n\r\nhello world");
+            for cut in 0..=wire.len() {
+                let mut buf = [0; 256];
+                let mut kawa = make_kawa(Kind::Response, &mut buf);
+                let mut sent = String::new();
+                for part in [&wire[..cut], &wire[cut..]] {
+                    parse_into(&mut kawa, part);
+                    // Nothing is written of a head that is not whole.
+                    if kawa.is_main_phase() {
+                        drop_chunked_framing(&mut kawa);
+                        let piece = written(&mut kawa);
+                        kawa.consume(piece.len());
+                        assert!(kawa.is_completed(), "{wire:?} cut at {cut}");
+                        sent += &piece;
+                    }
+                }
+                assert!(kawa.is_terminated());
+                assert_eq!(sent, expected, "{wire:?} cut at {cut}");
+            }
+        }
+    }
+
+    /// The same for one read over HTTP/2, whose chunks `kawa` makes up. A response
+    /// that ends another way is not touched.
+    #[test]
+    fn only_the_chunks_of_a_response_are_dropped() {
+        const HEAD: &str = "HTTP/1.1 200 OK\r\n";
+        for (framing, body_size, expected) in [
+            (
+                "Transfer-Encoding: chunked\r\n",
+                BodySize::Chunked,
+                "\r\nhello",
+            ),
+            (
+                "Content-Length: 5\r\n",
+                BodySize::Length(5),
+                "Content-Length: 5\r\n\r\nhello",
+            ),
+            ("", BodySize::Empty, "\r\nhello"),
+        ] {
+            let mut buf = [0; 128];
+            let mut kawa = make_kawa(Kind::Response, &mut buf);
+            parse_into(&mut kawa, &format!("{HEAD}{framing}\r\n"));
+            assert_eq!(kawa.body_size, body_size);
+            kawa.storage.space()[..5].copy_from_slice(b"hello");
+            kawa.storage.fill(5);
+            let content = Slice { start: 0, len: 5 };
+            crate::h2::body::push_data(&mut kawa, content, 5);
+            crate::h2::body::end_body(&mut kawa);
+            let queued = kawa.blocks.len();
+            drop_chunked_framing(&mut kawa);
+            let is_chunked = body_size == BodySize::Chunked;
+            assert_eq!(kawa.blocks.len(), queued - usize::from(is_chunked));
+            assert_eq!(written(&mut kawa), format!("{HEAD}{expected}"));
+        }
     }
 
     /// Only a body without framing ends with the connection. What was read of

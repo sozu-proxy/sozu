@@ -2864,7 +2864,7 @@ impl ConnectionH2 {
         // HAProxy's demux stops on a full `mbuf` (`H2_CF_DEM_MROOM`). The event
         // is kept for the later read, and `Self::consume_output` restores the
         // interest. A forced READABLE (the shutdown drive) is stopped as well.
-        if self.output.len() >= self.output_read_cap() {
+        if self.output_is_full() {
             self.reads_wait_for_output = true;
             self.readiness.interest.remove(Ready::READABLE);
             return H2ReadTarget::Done(MuxResult::Continue);
@@ -8170,6 +8170,13 @@ impl ConnectionH2 {
         self.zero.storage.capacity()
     }
 
+    /// Whether [`Self::output_read_cap`] is reached. The rest of a stream frame
+    /// that a partial write cut does not count: it can take a whole buffer, and
+    /// nothing that the peer sent made it.
+    fn output_is_full(&self) -> bool {
+        self.output.len_behind_cut_frame() >= self.output_read_cap()
+    }
+
     /// Drop everything queued in [`Self::output`], and restore reading if the
     /// read cap had withdrawn it: the only thing reads waited for is gone.
     /// Every site that empties the queue goes through here or through
@@ -8190,7 +8197,7 @@ impl ConnectionH2 {
         self.metric_events
             .push(self.position.bytes_out_event(overhead));
         self.bytes.overhead_bout += overhead;
-        if self.reads_wait_for_output && self.output.len() < self.output_read_cap() {
+        if self.reads_wait_for_output && !self.output_is_full() {
             self.reads_wait_for_output = false;
             self.readiness.interest.insert(Ready::READABLE);
         }
@@ -11208,6 +11215,7 @@ pub(super) mod tests {
             keep_alive_frontend: true,
             request_has_two_framings: false,
             response_has_two_framings: false,
+            client_is_http10: false,
             sticky_session_found: None,
             method: None,
             authority: None,
@@ -22290,8 +22298,8 @@ pub(super) mod tests {
     /// resumes once the queue drains below that.
     ///
     /// TO SEE THIS RED: in [`ConnectionH2::poll_read_target`], delete the
-    /// `self.output.len() >= self.output_read_cap()` early return. The test
-    /// fails with `a full output queue must stop reading`.
+    /// `self.output_is_full()` early return. The test fails with `a full output
+    /// queue must stop reading`.
     #[test]
     fn a_full_output_queue_stops_reading_until_it_drains() {
         let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 20, 16_384)));
@@ -22322,6 +22330,52 @@ pub(super) mod tests {
         assert!(
             connection.core.readiness.interest.is_readable(),
             "draining below the cap must restore reading"
+        );
+    }
+
+    /// The rest of a stream frame that a partial write cut does not count: with
+    /// it, a DATA frame cut near its start and the answer to one PING stopped
+    /// reading, and the requests that a client sent next waited until it read
+    /// again.
+    ///
+    /// TO SEE THIS RED: in [`ConnectionH2::output_is_full`], compare
+    /// `self.output.len()` with the cap. The test fails with `a cut frame must
+    /// not stop reading`.
+    #[test]
+    fn the_rest_of_a_cut_frame_does_not_stop_reading() {
+        const HEADER: &[u8] = &[0, 0x40, 0, 0, 0, 0, 0, 0, 1];
+        const PAYLOAD: &[u8] = &[b'd'; 16_384];
+        let (_pool, mut connection, mut context, mut router, _) =
+            park_cut_frames(&[HEADER, PAYLOAD], HEADER.len() + 10);
+        assert!(
+            connection.core.output.len() + HALF_WRITTEN_PING.len()
+                >= connection.core.output_read_cap(),
+            "premise: the rest of the frame and one answer take a whole buffer"
+        );
+
+        for ping in [HALF_WRITTEN_PING, SECOND_PING] {
+            connection.socket.inbound.extend(ping);
+        }
+        for _ in 0..8 {
+            connection.core.readiness.event.insert(Ready::READABLE);
+            if connection.core.readiness.filter_interest().is_readable() {
+                connection.readable(&mut context, EndpointClient(&mut router));
+            }
+        }
+
+        assert!(
+            connection.socket.inbound.is_empty()
+                && connection.core.readiness.interest.is_readable(),
+            "a cut frame must not stop reading"
+        );
+        drive_unthrottled(&mut connection, &mut context, &mut router);
+        assert_eq!(
+            peer_frame_kinds(&connection.socket.wire),
+            Ok(vec![
+                (0, 0, REGISTERED_STREAM_ID),
+                (6, parser::FLAG_ACK, 0),
+                (6, parser::FLAG_ACK, 0),
+            ])
         );
     }
 

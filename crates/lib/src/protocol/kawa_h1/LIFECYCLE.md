@@ -302,9 +302,10 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   client connection after the response, cleanly ended or not:
   `ConnectionH1::handle_write` keeps the connection only while both
   `keep_alive_frontend` and `keep_alive_backend` hold (RFC 9112 §9.6,
-  sozu-proxy/sozu#1642). The callback never clears `keep_alive_frontend`
-  itself: `HttpContext` also serves H2 frontends, where that flag sends a
-  GOAWAY (`ConnectionH2::write_streams`, `crates/lib/src/protocol/mux/h2.rs`).
+  sozu-proxy/sozu#1642). The callback clears `keep_alive_frontend` itself for
+  an HTTP/1.0 client only (below): `HttpContext` also serves H2 frontends,
+  where that flag sends a GOAWAY (`ConnectionH2::write_streams`,
+  `crates/lib/src/protocol/mux/h2.rs`).
 
   The status line carries Sōzu's own version, not the backend's (RFC 9110
   §6.2, sozu-proxy/sozu#16). kawa's H1 converter writes `HTTP/1.1` for
@@ -347,6 +348,30 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   `editor.rs`), the `test_h1_http10_*` rows of
   `crates/testing/e2e/src/tests/mux_tests.rs` and the `test_h2_http10_*` rows of
   `crates/testing/e2e/src/tests/h2_correctness_tests.rs`.
+
+  A client that speaks HTTP/1.0 (`HttpContext::client_is_http10`) waits for its
+  connection to close behind the response, unless it asked for `keep-alive`
+  (RFC 9112 §9.3): without that option, `on_request_headers` clears
+  `keep_alive_frontend`. With it, `on_response_headers` clears the flag when the
+  backend closes, and when the client cannot tell where the response ends: it
+  is sent no chunk, so nothing but the close ends a response that states no
+  length and may have content. The response then says what is done, `close` or
+  `keep-alive`, which the backend had no reason to say when it speaks another
+  version. A page of Sōzu keeps the connection when it lists `keep-alive`
+  itself (`set_default_answer_with_retry_after`,
+  `crates/lib/src/protocol/mux/answers.rs`). What the version does not have is
+  taken out as the response is written, by `ConnectionH1::fit_http10_client`
+  (`crates/lib/src/protocol/mux/h1.rs`): the head of an interim response, which a
+  server MUST NOT send to such a client (RFC 9110 §15.2), and the chunked
+  coding (RFC 9112 §6.1). A backend that speaks HTTP/1.1 reads the version of
+  the client in the request, and most settle all of this themselves; one that
+  speaks HTTP/2 cannot, and the client waited for the frontend timeout. Pinned
+  by `an_http10_client_keeps_its_connection_only_when_it_asks` (`editor.rs`),
+  `an_http10_client_is_sent_neither_an_interim_head_nor_chunks`
+  (`crates/lib/src/protocol/mux/h1.rs`),
+  `an_answer_without_keep_alive_closes_the_connection_of_an_http10_client`
+  (`crates/lib/src/protocol/mux/answers.rs`) and
+  `crates/testing/e2e/src/tests/http10_client_tests.rs`.
 
 `HttpContext::extract_route` (`editor.rs`) hands the mux router the
 authority, path and method it needs, and `HttpContext::log_context`

@@ -92,6 +92,12 @@
 
 - A backend that answers `101` between two chunks of a request body gets the rest of that body as the client sent it. Sōzu wrote the `\r\n` that ends a chunk as soon as it had the data, before the one of the client came. The rest of the request then went through the tunnel as it was, so the backend got this `\r\n` twice, and a reader of chunks stops at an empty line where it expects a size. Sōzu now writes the end of a chunk once it came, and leaves a chunk open when its sender wrote something else behind the data. Covered by `test_upgrade_agreed_between_two_chunks_of_the_request_body`.
 
+<!-- changelog-slot:no-content-transfer-encoding -->
+
+### Fixed
+
+- A client no longer waits behind a `204`, a `304` or an interim response in which an HTTP/1.1 backend wrote `Transfer-Encoding: chunked`. Such a response ends with its headers (RFC 9112 §6.3), and Sōzu forwarded the field but not the last chunk, so a client that takes the field at its word waited for it until its own timeout: Python's `requests` and `urllib3`, or OkHttp, which many Android applications use. The HTTP client of the JDK refused a `204` that has the field. Sōzu now leaves the field out of these responses. A server MUST NOT send it in a `204` or an interim response (RFC 9112 §6.1), and nginx, HAProxy and Apache take it out of a `204` too. Covered by `test_h1_a_response_without_content_says_no_transfer_encoding`.
+
 <!-- changelog-slot:pulsar-connector-deadline -->
 
 ### Fixed
@@ -228,6 +234,12 @@
 ### Fixed
 
 - A request that an HTTP/2 client sends right behind its settings is served also when the client has no room yet for those of Sōzu. The session did not see it, and closed at its timeout.
+
+<!-- changelog-slot:h2-reads-behind-a-cut-frame -->
+
+### Fixed
+
+- The requests of an HTTP/2 client that is slow to read are served while it still has a response to take. Sōzu could stop reading this client after a single `PING`, or a few, when the client had taken only the first bytes of the frame under way: its next requests then waited until it read again.
 
 <!-- changelog-slot:websocket-late-drain -->
 
@@ -1269,6 +1281,13 @@
 
 - A client that keeps its HTTP/1.1 connection to requests that Sōzu answers itself is no longer answered `408` once it has sent `buffer_size` bytes of them (16 393 by default). It took an answer page without `Connection: close`, which the default pages carry: Sōzu kept the requests it had answered in the buffer of the connection until no other fitted. Covered by `test_answers_go_on_past_the_size_of_the_buffer`.
 - A request sent behind two others at least, on the same HTTP/1.1 connection and before their answers, is answered whatever the size of its head, up to `buffer_size`. When the three filled the buffer, Sōzu stopped reading the connection, and answered `408` after `front_timeout`. Covered by `test_h1_large_head_behind_pipelined_requests_is_answered`.
+
+<!-- changelog-slot:http10-clients -->
+
+### Fixed
+
+- A client that speaks HTTP/1.0 no longer waits for `front_timeout` (60 seconds by default) behind a response. Such a client waits for the connection to close unless it sends `Connection: keep-alive`: `ab` without `-k` is one. Sōzu closed it only when the backend closed its own connection, so never with an HTTP/2 backend, nor with an HTTP/1.1 one that does not look at the version of the request, and the client then read a `408` page behind the response. Sōzu now closes the connection behind the response, which says so. A client that asked for `keep-alive` keeps it when the response has a length or no content, and the response says that too.
+- Such a client is no longer sent what HTTP/1.0 does not have: interim responses, `103 Early Hints` for one, which it took for the response, and the chunks that Sōzu makes of an HTTP/2 response without a length, whose sizes it took for content.
 
 <!-- changelog-slot:kawa-status-code-digits -->
 

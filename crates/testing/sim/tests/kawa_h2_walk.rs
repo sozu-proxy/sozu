@@ -25,6 +25,8 @@
 //! 7. The heads of a message are what the edits of an operator make of them,
 //!    whatever came of its body and its trailers. A trailer of a name that an
 //!    edit removes goes with the fields or stays, by the moment it came.
+//! 8. A client that speaks HTTP/1.0 gets the final head and the content, and
+//!    nothing that is not in that version: no interim head and no chunk.
 //!
 //! # How it is driven
 //!
@@ -51,7 +53,10 @@ use kawa::{
     h1::{
         self, ParserCallbacks,
         connection::{keeps_connection_line, lists_field, strip_connection_nominated_fields},
-        framing::{drop_bodiless_response_framing, drop_length_framed_trailers, end_at_close},
+        framing::{
+            drop_bodiless_response_framing, drop_bodiless_transfer_encoding, drop_chunked_framing,
+            drop_length_framed_trailers, end_at_close,
+        },
         trailers::filter_new_trailers,
     },
     h2::{
@@ -126,6 +131,8 @@ const CLOSED_BEHIND: &str = "a server closes while an interim head hides its res
 const EMPTY_LENGTH: &str = "kawa says that a message has no body";
 const CHUNKED: &str = "kawa frames a body in chunks";
 const LOST_TRAILERS: &str = "HTTP/1.1 has no place for trailers";
+const LOST_CHUNKS: &str = "HTTP/1.0 has no place for chunks";
+const LOST_INTERIM: &str = "HTTP/1.0 has no place for an interim head";
 const DISCARDED: &str = "a response to HEAD has a body, which is discarded";
 const NO_LENGTH: &str = "a Content-Length is removed from a head that has none";
 const HOST_ALONE: &str = "a Host says where a request goes";
@@ -197,6 +204,8 @@ enum Event {
         source: &'static str,
         sink: &'static str,
         capacities: Vec<usize>,
+        /// Which clients speak HTTP/1.0.
+        http10: Vec<bool>,
     },
     /// What an HTTP/1.1 connection will carry.
     Sends(u32, Text),
@@ -484,8 +493,10 @@ struct Stream {
     empty_frames: usize,
     /// How many octets of body the receiver takes.
     window: i32,
-    /// What left on its own HTTP/1.1 connection.
+    /// What left on its own HTTP/1.1 connection, and whether the client there
+    /// speaks HTTP/1.0.
     written: Vec<u8>,
+    is_http10: bool,
     /// Whether nothing more leaves of it.
     is_over: bool,
     /// Whether the receiver gave it up.
@@ -520,6 +531,7 @@ impl Stream {
             empty_frames: 0,
             window,
             written: Vec::new(),
+            is_http10: false,
             is_over: false,
             is_cancelled: false,
             failure: None,
@@ -1189,12 +1201,16 @@ impl Proxy {
             Sink::Http1
         };
 
+        let mut is_http10 = |_| kind == Kind::Response && !to_http2 && rng.chance(1, 3);
+        let http10: Vec<_> = (0..count).map(&mut is_http10).collect();
+
         let name = |is_http2| if is_http2 { "HTTP/2" } else { "HTTP/1.1" };
         cx.record(Event::Connected {
             kind,
             source: name(from_http2),
             sink: name(to_http2),
             capacities: capacities.clone(),
+            http10: http10.clone(),
         });
         if from_http2 {
             cx.record(Event::Frames(frames));
@@ -1205,6 +1221,7 @@ impl Proxy {
                 cx.record(Event::Sends(stream_id(at), (&wire).into()));
             }
             let mut stream = Stream::new(draft, at, empty(kind, capacities[at]), wire, window);
+            stream.is_http10 = http10[at];
             stream.edits = draw_edits(kind, cx.rng());
             let edits = stream.edits.iter();
             let edits = edits.map(|edit| (edit.mode, (&edit.key).into(), (&edit.val).into()));
@@ -1543,8 +1560,9 @@ impl Proxy {
         }
     }
 
-    /// Write some of a message, as `ConnectionH1::handle_write` does
-    /// (`crates/lib/src/protocol/mux/h1.rs`). Returns whether something left.
+    /// Write some of a message, as `ConnectionH1::poll_write_target` and
+    /// `ConnectionH1::handle_write` do (`crates/lib/src/protocol/mux/h1.rs`).
+    /// Returns whether something left, or was dropped in place of leaving.
     fn write_http1(&mut self, at: usize, limit: usize, cx: &mut Cx<'_, Self>) -> bool {
         let stream = &mut self.streams[at];
         if stream.is_over || !stream.kawa.is_main_phase() {
@@ -1554,12 +1572,24 @@ impl Proxy {
         let has_no_body = stream.has_no_body();
         stream.edit();
         let kawa = &mut stream.kawa;
+        drop_bodiless_transfer_encoding(kawa);
         let mut lost = drop_length_framed_trailers(kawa);
         if has_no_body {
             lost |= drop_bodiless_response_framing(kawa);
         }
         sometimes!(lost, LOST_TRAILERS);
         stream.lost_trailers += usize::from(lost);
+        let is_dropped = stream.is_http10 && response::holds_interim_head(kawa);
+        sometimes!(is_dropped, LOST_INTERIM);
+        if is_dropped {
+            assert!(kawa.out.is_empty(), "some of it left");
+            kawa.blocks.clear();
+            kawa.detached.status_line.pop();
+        } else if stream.is_http10 {
+            let is_chunk = |block: &Block| matches!(block, Block::ChunkHeader(_));
+            sometimes!(kawa.blocks.iter().any(is_chunk), LOST_CHUNKS);
+            drop_chunked_framing(kawa);
+        }
         kawa.prepare(&mut h1::BlockConverter);
         let mut slices = Vec::new();
         // SAFETY: the message does not change before `confirm` empties `slices`.
@@ -1573,7 +1603,7 @@ impl Proxy {
         if stream.is_broken() {
             self.give_up(at, H2Error::InternalError, cx);
         }
-        size > 0
+        is_dropped || size > 0
     }
 
     /// One pass over the messages, as `H2Shell::write_streams` does
@@ -1774,6 +1804,10 @@ impl Proxy {
             let trailers = &mut message.trailers;
             trailers.retain(|(name, _)| !is_trailer_forbidden_field(name));
         }
+        if stream.is_http10 {
+            message.heads.retain(|head| !head.is_interim());
+            message.trailers.clear();
+        }
         if let Sink::Http2(_) = self.sink {
             // RFC 9113 §8.2.2, and what else has no use behind the proxy.
             let is_kept = |(name, value): &Field| match &name[..] {
@@ -1810,6 +1844,15 @@ impl Proxy {
         }
         let wire = &stream.written;
         let (mut message, end) = Message::of_http1(self.kind, wire, stream.answers_head, true);
+        if stream.is_http10 {
+            let has_coding = String::from_utf8_lossy(&wire.to_ascii_lowercase())
+                .contains("\r\ntransfer-encoding:");
+            assert!(
+                !has_coding,
+                "HTTP/1.0 has no chunks: {:?}",
+                Text::from(wire)
+            );
+        }
         match end {
             http1::End::At(end) => assert_eq!(end, wire.len(), "what is behind a message"),
             http1::End::Later { .. } => {}
@@ -1910,7 +1953,8 @@ impl Proxy {
                 if let Source::Http2(inbound) = &self.source {
                     let has_some = !inbound.reader.streams[&id].message.trailers.is_empty();
                     if self.takes_trailers(stream, expected.heads.last()) {
-                        sometimes!(has_some && has_no_trailer, NO_TRAILER);
+                        let is_filtered = has_some && has_no_trailer && !stream.is_http10;
+                        sometimes!(is_filtered, NO_TRAILER);
                     } else {
                         // Their section may be empty.
                         lost = usize::from(has_some)..=1;
@@ -2208,6 +2252,8 @@ impl Model for Proxy {
                 EMPTY_LENGTH,
                 CHUNKED,
                 LOST_TRAILERS,
+                LOST_CHUNKS,
+                LOST_INTERIM,
                 DISCARDED,
                 NO_LENGTH,
                 HOST_ALONE,

@@ -13,7 +13,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kawa::{edit::edit_response_head, h1::framing, response::holds_whole_response};
+use kawa::{
+    edit::edit_response_head,
+    h1::framing,
+    response::{holds_interim_head, holds_whole_response},
+};
 use rusty_ulid::Ulid;
 use sozu_command::{logging::ansi_palette, ready::Ready};
 
@@ -535,6 +539,32 @@ impl ConnectionH1 {
             incr!(names::h2::TRAILERS_DROPPED_NO_BODY);
         }
         dropped_trailers
+    }
+
+    /// Take out of a response what a client that speaks HTTP/1.0 does not know,
+    /// before it is written: the head of an interim response, which a server
+    /// MUST NOT send it (RFC 9110 §15.2), and the chunked coding, which
+    /// `kawa::h1::framing::drop_chunked_framing` takes out and says why.
+    ///
+    /// The pass goes on as if the interim head had left, so
+    /// [`Self::handle_write`] asks the backend for what follows it. Behind a
+    /// response that loses its chunks the connection closes:
+    /// `HttpContext::on_response_headers`
+    /// (`crates/lib/src/protocol/kawa_h1/editor.rs`) keeps it only when the
+    /// client can tell where the response ends.
+    fn fit_http10_client(kawa: &mut super::GenericHttpStream) {
+        if holds_interim_head(kawa) {
+            debug_assert!(
+                kawa.out.is_empty(),
+                "no interim head is ever prepared for an HTTP/1.0 client"
+            );
+            kawa.blocks.clear();
+            // Its status stays, as behind a head that is written, and nothing
+            // of it holds the storage any more.
+            kawa.detached.status_line.pop();
+        } else {
+            framing::drop_chunked_framing(kawa);
+        }
     }
 
     /// End a response body at the backend's EOF.
@@ -1235,10 +1265,14 @@ impl ConnectionH1 {
         // `H2BlockConverter::finalize` "out buffer not empty" leak.
         if matches!(self.position, Position::Server) {
             edit_response_head(kawa, &mut parts.context.headers_response);
+            framing::drop_bodiless_transfer_encoding(kawa);
         }
         Self::drop_length_framed_trailers(kawa);
         if matches!(self.position, Position::Server) && Self::response_has_no_body(parts.context) {
             Self::drop_bodiless_response_framing(kawa);
+        }
+        if matches!(self.position, Position::Server) && parts.context.client_is_http10 {
+            Self::fit_http10_client(kawa);
         }
         kawa.prepare(&mut kawa::h1::BlockConverter);
         // A response in the Error phase ends here too: the backend truncated
@@ -3285,6 +3319,7 @@ mod tests {
             keep_alive_frontend: true,
             request_has_two_framings: false,
             response_has_two_framings: false,
+            client_is_http10: false,
             sticky_session_found: None,
             method: None,
             authority: None,
@@ -6465,6 +6500,90 @@ mod tests {
         kawa.prepare(&mut kawa::h1::BlockConverter);
         assert!(kawa.out.is_empty(), "nothing is written after the head");
         assert!(!ConnectionH1::drop_bodiless_response_framing(&mut kawa));
+    }
+
+    /// A client that speaks HTTP/1.0 is sent neither the head of an interim
+    /// response nor the chunks of the final one, which come behind each other
+    /// from the backend. The head that is dropped leaves its place in the
+    /// buffer to what follows.
+    ///
+    /// TO SEE THIS RED, make `ConnectionH1::fit_http10_client` do nothing.
+    #[test]
+    fn an_http10_client_is_sent_neither_an_interim_head_nor_chunks() {
+        const INTERIM: &str = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n";
+        const RESPONSE: &str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                                2\r\nok\r\n0\r\nX-Sum: 1\r\n\r\n";
+        let mut pool = Pool::with_capacity(1, 1, 4096);
+        let checkout = pool
+            .checkout()
+            .expect("the test pool must hand out a buffer");
+        let mut kawa: super::super::GenericHttpStream =
+            kawa::Kawa::new(kawa::Kind::Response, kawa::Buffer::new(checkout));
+        let wire = format!("{INTERIM}{INTERIM}{RESPONSE}");
+        kawa.storage.space()[..wire.len()].copy_from_slice(wire.as_bytes());
+        kawa.storage.fill(wire.len());
+
+        for left in [&wire[INTERIM.len()..], RESPONSE] {
+            kawa::h1::parse(&mut kawa, &mut kawa::h1::NoCallbacks);
+            assert!(holds_interim_head(&kawa), "premise: one head at a time");
+            ConnectionH1::fit_http10_client(&mut kawa);
+            kawa.prepare(&mut kawa::h1::BlockConverter);
+            assert!(kawa.is_completed(), "nothing of an interim head is written");
+            assert!(holds_interim_head(&kawa), "what it was can still be told");
+            // The end of the pass, for `ConnectionH1::handle_write`.
+            kawa.consume(0);
+            assert_eq!(kawa.storage.data(), left.as_bytes());
+            kawa.clear();
+        }
+
+        kawa::h1::parse(&mut kawa, &mut kawa::h1::NoCallbacks);
+        assert!(kawa.is_terminated(), "premise: the response is whole");
+        ConnectionH1::fit_http10_client(&mut kawa);
+        kawa.prepare(&mut kawa::h1::BlockConverter);
+        let sent: Vec<u8> = kawa
+            .as_io_slice()
+            .iter()
+            .flat_map(|slice| slice.to_vec())
+            .collect();
+        assert_eq!(String::from_utf8_lossy(&sent), "HTTP/1.1 200 OK\r\n\r\nok");
+    }
+
+    /// An HTTP/2 backend sends the head of a `204` or a `304` before it ends the
+    /// stream, and its status is what tells that nothing follows: an HTTP/1.0
+    /// client that asked for `keep-alive` keeps its connection. Nothing tells
+    /// where a `200` without a length ends.
+    ///
+    /// TO SEE THIS RED, leave `status_has_no_content` out of
+    /// `HttpContext::on_response_headers`
+    /// (`crates/lib/src/protocol/kawa_h1/editor.rs`).
+    #[test]
+    fn an_http10_client_keeps_its_connection_behind_a_bodiless_h2_response() {
+        for (status, is_kept) in [("204", true), ("304", true), ("200", false)] {
+            let mut pool = Pool::with_capacity(1, 1, 4096);
+            let checkout = pool
+                .checkout()
+                .expect("the test pool must hand out a buffer");
+            let mut kawa: super::super::GenericHttpStream =
+                kawa::Kawa::new(kawa::Kind::Response, kawa::Buffer::new(checkout));
+            let mut context = test_http_context(Ulid::generate());
+            context.client_is_http10 = true;
+            let mut head = Vec::new();
+            super::super::hpack::Encoder::new()
+                .encode_header_into((b":status", status.as_bytes()), &mut head);
+            let (_, result) = kawa::h2::headers::decode_head(
+                &mut super::super::hpack::Decoder::new(),
+                &mut kawa,
+                &head,
+                false,
+                kawa::h2::headers::FieldBlockLimits {
+                    max_list_size: 4096,
+                    max_fields: 1,
+                },
+                &mut context,
+            );
+            assert_eq!(result, Ok(()), "{status}");
+            assert_eq!(context.keep_alive_frontend, is_kept, "{status}");
+        }
     }
 
     /// What kawa's H1 serializer writes to an H1 client for the header

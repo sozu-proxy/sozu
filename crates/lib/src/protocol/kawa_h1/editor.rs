@@ -35,6 +35,7 @@ use kawa::{
         requests_upgrade, strip_h2c_upgrade, switches_only_to_offered_protocols,
     },
     h1::trailers::filter_new_trailers,
+    response::status_has_no_content,
 };
 use rusty_ulid::Ulid;
 use sozu_command_lib::{
@@ -600,7 +601,8 @@ pub struct HttpContext {
     /// or if the response is a non-persistent HTTP/1.0 one (RFC 9112 §9.3)
     pub keep_alive_backend: bool,
     /// set to false if Kawa finds a "Connection" header with a "close" value in the request, or
-    /// both framings (`request_has_two_framings`)
+    /// both framings (`request_has_two_framings`), or if the connection of an HTTP/1.0 client is
+    /// not to be kept (`client_is_http10`)
     pub keep_alive_frontend: bool,
     /// The request came with both `Content-Length` and `Transfer-Encoding`:
     /// the client connection closes behind its response, which says so
@@ -610,6 +612,11 @@ pub struct HttpContext {
     /// request (`ConnectionH1::end_stream`, `crates/lib/src/protocol/mux/h1.rs`).
     /// Set by `on_content_length_overridden`.
     pub(crate) response_has_two_framings: bool,
+    /// The client speaks HTTP/1.0. Its connection closes behind the response
+    /// unless it asked for `keep-alive` and can tell where the response ends
+    /// (RFC 9112 §9.3), and it is sent neither an interim response nor chunks
+    /// (`ConnectionH1::poll_write_target`, `crates/lib/src/protocol/mux/h1.rs`).
+    pub(crate) client_is_http10: bool,
     /// the value of the sticky session cookie in the request
     pub sticky_session_found: Option<String>,
     // ---------- Status Line
@@ -1141,6 +1148,7 @@ impl HttpContext {
             keep_alive_frontend: true,
             request_has_two_framings: false,
             response_has_two_framings: false,
+            client_is_http10: false,
             protocol,
             public_address,
             session_address,
@@ -1354,6 +1362,7 @@ impl HttpContext {
                 ..
             }
         );
+        self.client_is_http10 = is_http10;
         if te_count > 1
             || (te_count == 1
                 && (is_http10
@@ -1580,6 +1589,7 @@ impl HttpContext {
         // - set keep_alive_frontend to false if Connection lists "close"
         //   (RFC 9110 §7.6.1, RFC 9112 §9.6), as on the response side,
         //   shutting down or not
+        // - note a "keep-alive" option (HTTP/1.0)
         // - update value of X-Forwarded-Proto
         // - update value of X-Forwarded-Port
         // - store X-Forwarded-For
@@ -1594,6 +1604,7 @@ impl HttpContext {
             !(strips_x_forwarded && emits_x_forwarded),
             "a mode that strips X-Forwarded-* must not emit it"
         );
+        let mut asks_keep_alive = false;
         let mut x_for = None;
         let mut forwarded = None;
         let mut has_x_port = false;
@@ -1610,6 +1621,7 @@ impl HttpContext {
                     if compare_no_case(key, b"connection") {
                         let val = header.val.data(buf);
                         self.keep_alive_frontend &= !has_list_element(val, b"close");
+                        asks_keep_alive |= has_list_element(val, b"keep-alive");
                     } else if self.elide_client_forwarding_headers
                         && is_client_forwarding_header(key, &self.sozu_id_header)
                     {
@@ -1780,6 +1792,13 @@ impl HttpContext {
                 _ => {}
             }
         }
+
+        // RFC 9112 §9.3: an HTTP/1.0 connection persists only when its client
+        // asks for it. Without the option the client waits for the close, and
+        // may take it for the end of the response. A backend that speaks
+        // HTTP/1.1 sees the version of the request and closes too; one that
+        // speaks HTTP/2, or keeps its connection all the same, does not.
+        self.keep_alive_frontend &= !is_http10 || asks_keep_alive;
 
         #[cfg(feature = "opentelemetry")]
         let (otel, has_traceparent) = {
@@ -2321,9 +2340,25 @@ impl HttpContext {
         if is_http10 && !is_interim && (!asks_keep_alive || has_transfer_encoding) {
             self.keep_alive_backend = false;
         }
+        // The connection of an HTTP/1.0 client that asked for it is kept when
+        // the client can tell where the response ends: by its length, or
+        // because it has no content. It is sent no chunk
+        // (`ConnectionH1::poll_write_target`, `crates/lib/src/protocol/mux/h1.rs`),
+        // so the close ends any other. A response read over HTTP/2 that states
+        // no length is one of these, even when nothing follows its head, which
+        // this callback cannot see.
+        let has_own_end = response.is_terminated()
+            || matches!(response.body_size, kawa::BodySize::Length(_))
+            || self.status.is_some_and(status_has_no_content);
+        if self.client_is_http10 {
+            self.keep_alive_frontend &= self.keep_alive_backend && has_own_end;
+        }
         // The same goes for the close behind a request that carries both
         // `Content-Length` and `Transfer-Encoding`, whose backend knows of one
-        // (`on_content_length_overridden`).
+        // (`on_content_length_overridden`), and for the client that speaks
+        // HTTP/1.0. A connection kept for that client says `keep-alive`, which
+        // it waits for (RFC 9112 §9.3), and which a backend that speaks
+        // another version has no reason to say.
         debug_assert!(
             !(self.request_has_two_framings && self.keep_alive_frontend),
             "a client connection is kept behind a request with two framings"
@@ -2332,10 +2367,16 @@ impl HttpContext {
             && (self.closing
                 || self.request_has_two_framings
                 || may_end_too_early
-                || (is_http10 && !self.keep_alive_backend))
+                || (is_http10 && !self.keep_alive_backend)
+                || (self.client_is_http10 && !self.keep_alive_frontend))
         {
             merge_connection_options_into_close(response, false);
             announces_close = true;
+        } else if self.client_is_http10 && !is_interim && !asks_keep_alive {
+            response.push_block(kawa::Block::Header(kawa::Pair {
+                key: kawa::Store::Static(b"Connection"),
+                val: kawa::Store::Static(b"keep-alive"),
+            }));
         }
         if is_http10 {
             if let kawa::StatusLine::Response { version, .. } = &mut response.detached.status_line {
@@ -2590,6 +2631,7 @@ impl HttpContext {
         self.keep_alive_frontend = true;
         self.request_has_two_framings = false;
         self.response_has_two_framings = false;
+        self.client_is_http10 = false;
         self.sticky_session_found = None;
         // The sticky-session answer is request-scoped (#1822):
         // `backend_from_request` writes it only when the request's frontend
@@ -2668,6 +2710,7 @@ impl HttpContext {
                 && !self.backends_unavailable
                 && !self.request_has_two_framings
                 && !self.response_has_two_framings
+                && !self.client_is_http10
                 && !self.upgrade_requested
                 && self.upgrade_offer.is_empty(),
             "reset() must clear all request-scoped state"
@@ -5980,6 +6023,107 @@ mod tests {
             assert!(connection_lines(&wire).is_empty(), "{fields:?}: {wire:?}");
             ctx.reset(Ulid::generate());
             assert!(!ctx.response_has_two_framings, "{fields:?}: the next one");
+        }
+    }
+
+    /// The connection of an HTTP/1.0 client closes behind the response unless
+    /// the client asked for `keep-alive` (RFC 9112 §9.3), and it can be kept
+    /// only behind a response whose end shows without the close: by its length,
+    /// or because it has no content. The response tells which of the two is
+    /// done, and an interim one tells nothing. For an HTTP/1.1 client, the
+    /// response says what its backend says.
+    ///
+    /// TO SEE THIS RED, leave `HttpContext::client_is_http10` `false`: every
+    /// HTTP/1.0 client that lists no `close` is kept.
+    #[test]
+    fn an_http10_client_keeps_its_connection_only_when_it_asks() {
+        // (the options of the client, whether they keep an HTTP/1.0 connection)
+        let options = [
+            ("", false),
+            ("Connection: keep-alive\r\n", true),
+            ("Connection: TE\r\nConnection: Keep-Alive\r\n", true),
+            ("Connection: keep-alive, close\r\n", false),
+            ("Connection: x-keep-alive\r\n", false),
+        ];
+        // (the method, the response, whether its end shows without the close)
+        let responses = [
+            (
+                "GET",
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+                true,
+            ),
+            (
+                "GET",
+                "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok",
+                true,
+            ),
+            ("GET", "HTTP/1.1 204 No Content\r\n\r\n", true),
+            ("GET", "HTTP/1.1 304 Not Modified\r\n\r\n", true),
+            (
+                "HEAD",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+                true,
+            ),
+            // The backend closes: no client is kept behind that.
+            (
+                "GET",
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+                false,
+            ),
+            (
+                "GET",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+                false,
+            ),
+            ("GET", "HTTP/1.1 200 OK\r\n\r\nok", false),
+        ];
+        const INTERIM: &str = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n";
+        for (option, asks) in options {
+            for (method, response, ends_by_itself) in responses {
+                for (version, is_http10) in [("HTTP/1.0", true), ("HTTP/1.1", false)] {
+                    let case = format!("{version}, {option:?}, {method}, {response:?}");
+                    let mut pool = crate::pool::Pool::with_capacity(3, 3, 4096);
+                    let request = format!("{method} / {version}\r\nHost: a\r\n{option}\r\n");
+                    let (_, ctx) = parse_request(&mut pool, request.as_bytes());
+                    let asked = ctx.keep_alive_frontend;
+                    assert_eq!(
+                        asked,
+                        if is_http10 {
+                            asks
+                        } else {
+                            !option.contains("close")
+                        },
+                        "{case}: what the client asks"
+                    );
+
+                    let (mut interim, ctx) = parse_response_on(&mut pool, ctx, INTERIM.as_bytes());
+                    assert!(connection_lines(&serialized_request(&mut interim)).is_empty());
+                    assert_eq!(ctx.keep_alive_frontend, asked, "{case}: behind an interim");
+
+                    let (mut kawa, mut ctx) =
+                        parse_response_on(&mut pool, ctx, response.as_bytes());
+                    let wire = serialized_request(&mut kawa);
+                    if is_http10 {
+                        let is_kept = asks && ends_by_itself;
+                        let said = ["Connection: close", "Connection: keep-alive"];
+                        assert_eq!(ctx.keep_alive_frontend, is_kept, "{case}: the client");
+                        assert_eq!(
+                            connection_lines(&wire),
+                            [said[usize::from(is_kept)]],
+                            "{case}: got {wire:?}"
+                        );
+                    } else {
+                        assert_eq!(ctx.keep_alive_frontend, asked, "{case}: the client");
+                        assert_eq!(
+                            connection_lines(&wire),
+                            connection_lines(response),
+                            "{case}: got {wire:?}"
+                        );
+                    }
+                    ctx.reset(Ulid::generate());
+                    assert!(!ctx.client_is_http10, "{case}: the next request");
+                }
+            }
         }
     }
 
