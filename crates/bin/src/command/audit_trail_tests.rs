@@ -22,10 +22,10 @@ use sozu_command_lib::{
     config::Config,
     proto::command::{
         AddBackend, CloseSessions, Cluster, Event, EventKind, HealthCheckConfig, MetricDetail,
-        QueryClustersHashes, QueryHealthChecks, QueryMaxConnectionsPerIp,
+        MetricDetailTransition, QueryClustersHashes, QueryHealthChecks, QueryMaxConnectionsPerIp,
         QueryMaxConnectionsPerSubnet, RemoveBackend, RequestHttpFrontend, ResponseStatus, RunState,
         SetHealthCheck, SetMetricDetail, SocketAddress, Status, WorkerRequest, WorkerResponse,
-        filtered_metrics, request::RequestType,
+        filtered_metrics, request::RequestType, response_content::ContentType,
     },
     ready::Ready,
     scm_socket::ScmSocket,
@@ -384,6 +384,74 @@ fn trail_of(
     let own = ["ts", "connect_ts", "session_ulid", "request_ulid"];
     let lines = lines.into_iter().map(|line| without(line, &own)).collect();
     (lines, rig.hub.server.pending_audit_events.into())
+}
+
+/// The keys of `record`, those of its `actor` included.
+fn keys_of(record: &Value) -> Vec<String> {
+    let keys = |value: &Value| -> Vec<String> {
+        let object = value.as_object().expect("a JSON object");
+        object.keys().map(ToOwned::to_owned).collect()
+    };
+    let actor = keys(&record["actor"]);
+    let actor = actor.into_iter().map(|key| format!("actor.{key}"));
+    let mut keys: Vec<_> = keys(record).into_iter().chain(actor).collect();
+    keys.sort();
+    keys
+}
+
+/// The two records that `doc/observability.md` prints have the keys of those
+/// that the main process writes. An order that names no cluster and no backend
+/// has these keys all the same, without a value, and its `extras` hold only
+/// what there is to say.
+///
+/// TO SEE THIS RED: have `audit_record_to_json`
+/// (`crates/bin/src/command/requests.rs`) leave out a `cluster_id` that is
+/// `None`, or take a key out of the page.
+#[test]
+fn the_documented_records_have_the_keys_of_the_trail() {
+    let page = include_str!("../../../../doc/observability.md");
+    let section = page
+        .split_once("### JSON sink: `audit_logs_json_target`")
+        .and_then(|(_, rest)| rest.split_once("### Retention policy"))
+        .map(|(section, _)| section)
+        .expect("the section of the JSON sink");
+    let documented: Vec<Value> = section
+        .split("```json")
+        .skip(1)
+        .map(|block| block.split("```").next().expect("the end of the block"))
+        .map(|block| serde_json::from_str(block).expect("a JSON record"))
+        .collect();
+
+    let mut rig = Rig::new();
+    let client = rig.connect();
+    rig.send(&client, RequestType::SetMaxConnectionsPerIp(10));
+    let transition = MetricDetailTransition {
+        previous_effective: MetricDetail::DetailBackend.into(),
+        effective: MetricDetail::DetailCluster.into(),
+        transition_kind: "lease_clear".to_owned(),
+        client_id: Some("top:1:cafe".to_owned()),
+    };
+    let event = Event {
+        kind: EventKind::MetricDetailChanged.into(),
+        metric_detail: Some(transition),
+        ..Event::default()
+    };
+    let response = WorkerResponse::ok_with_content("", ContentType::Event(event).into());
+    rig.hub.handle_worker_response(0, response);
+
+    let written = rig.lines();
+    let [order, change] = &written[..] else {
+        panic!("one line for the order and one for the change, got {written:?}");
+    };
+    assert_eq!(
+        written.iter().map(keys_of).collect::<Vec<_>>(),
+        documented.iter().map(keys_of).collect::<Vec<_>>()
+    );
+    assert_eq!(change["verb"], documented[1]["verb"]);
+    assert_eq!(order["cluster_id"], Value::Null);
+    assert_eq!(order["backend_id"], Value::Null);
+    let extras = order["extras"].as_object().expect("the extras");
+    assert_eq!(extras.keys().collect::<Vec<_>>(), ["request_sha256"]);
 }
 
 /// An order goes on when its author leaves, so the trail says how it ended

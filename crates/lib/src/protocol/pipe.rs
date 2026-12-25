@@ -669,10 +669,10 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
             bytes_out: metrics.bout,
             user_agent: None,
             x_request_id: None,
-            // Pipe is post-upgrade; the TLS metadata was captured once at
-            // handshake in `https.rs::upgrade_handshake` and plumbed through
-            // via `set_tls_metadata`. Plaintext paths leave these fields as
-            // `None` — matching the TCP log shape.
+            // The TLS metadata was captured before this pipe existed, by the
+            // handshake of an HTTPS listener or by the SNI preread of a TCP
+            // one: see `Pipe::set_tls_metadata`. The other sessions leave
+            // these fields as `None`.
             tls_version: self.tls_version,
             tls_cipher: self.tls_cipher,
             tls_sni: self.tls_sni.as_deref(),

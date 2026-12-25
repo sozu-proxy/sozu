@@ -23,7 +23,7 @@ log_level = "info"
 # to a TCP address:
 # log_target     = "tcp://127.0.0.1:9876"
 # to a unix socket
-# log_target = "unix:///var/sozu/logs
+# log_target = "unix:///var/sozu/logs"
 # to a file
 # log_target = "file:///var/log/sozu.log"
 # to_stdout

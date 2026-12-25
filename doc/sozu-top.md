@@ -109,7 +109,8 @@ The TUI auto-applies a `Backend`-level lease on startup so the
 BACKENDS / per-backend rows on CLUSTERS and OVERVIEW carry real
 data. The lease appears as an `EventKind::METRIC_DETAIL_CHANGED` event
 in the EVENTS pane. Override with `--detail process|frontend|cluster|
-backend` or `--lease-ttl-seconds N`. Workers that pre-date the verb
+backend` or `--lease-ttl-seconds N`; `frontend` gives the metrics of
+`process` today. Workers that pre-date the verb
 (e.g. inherited from a prior master across an `UpgradeMain`) reply
 with the standard `unknown request type` error; the remaining workers
 still apply the lease normally, and the status bar says what the others

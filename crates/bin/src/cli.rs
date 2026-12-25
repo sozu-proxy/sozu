@@ -357,7 +357,7 @@ pub enum SubCmd {
 pub enum TopDetail {
     /// Proxy-only counters (smallest keyspace).
     Process,
-    /// Adds per-listener (frontend) breakdown.
+    /// Same as `process` today; reserved for per-listener (frontend) counters.
     Frontend,
     /// Adds per-cluster aggregation (current Sōzu default).
     Cluster,

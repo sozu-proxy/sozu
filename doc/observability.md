@@ -815,7 +815,7 @@ surfaces:
    **Mandatory fields** (always present):
 
    - `verb` — stable static identifier for the audited operation (e.g.
-     `cluster_added`, `state_loaded`, `listener_updated`). One `config.<verb>`
+     `cluster_added`, `state_loaded`, `http_listener_updated`). One `config.<verb>`
      statsd counter per verb.
    - `actor_uid` / `actor_gid` / `actor_pid` — peer credentials from
      `SO_PEERCRED` on the unix command socket. `unknown` on read failure
@@ -880,8 +880,9 @@ surfaces:
 
    For SIEM pipelines that prefer not to parse the human-readable line,
    `audit_logs_json_target` writes a structured JSON object per line to a
-   dedicated file. Same `O_APPEND | O_CREAT | 0o640` semantics. Schema is
-   stable; every key is always present, missing values are JSON `null`:
+   dedicated file. Same `O_APPEND | O_CREAT | 0o640` semantics. The line of
+   an order has every key below, `null` when it has no value, except in
+   `extras`, where a key is present only when it has a value:
 
    ```json
    {
@@ -908,6 +909,29 @@ surfaces:
        "fanout": {"status": "ok", "workers_ok": 2, "workers_err": 0, "workers_expected": 2},
        "request_sha256": "0123456789abcdef"
      }
+   }
+   ```
+
+   `metric_detail_changed_worker_local` is a change of metric detail that a
+   worker reports, for example when a lease expires. No client is behind that
+   line, so its shape differs. `lease_id` names the lease that was applied or
+   cleared, and is absent when leases expired:
+
+   ```json
+   {
+     "ts": "2026-04-23T13:15:15.123456Z",
+     "boot_generation": 0,
+     "verb": "metric_detail_changed_worker_local",
+     "worker_id": "0",
+     "actor": {"role": "worker", "comm": "sozu-worker"},
+     "target": "metric_detail:DetailBackend->DetailCluster",
+     "result": "ok",
+     "transition_kind": "lease_clear",
+     "previous_effective": "DetailBackend",
+     "effective": "DetailCluster",
+     "lease_id": "top:4242:9f3c",
+     "sozu_version": "1.1.1",
+     "build_git_sha": "9a1b2c3d4e5f"
    }
    ```
 

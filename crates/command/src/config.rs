@@ -2557,7 +2557,7 @@ pub fn load_answers(
 /// the keyspace stays bounded. Each level is a SUPERSET of the previous one:
 ///
 /// - `process` — proxy-only counters (no listener, cluster, or backend label).
-/// - `frontend` — adds per-listener (frontend) breakdown.
+/// - `frontend` — reserved for per-listener counters; same as `process` today.
 /// - `cluster` — adds per-cluster aggregation. **Default** (preserves the
 ///   pre-knob behaviour).
 /// - `backend` — adds per-backend aggregation (cluster + backend, highest

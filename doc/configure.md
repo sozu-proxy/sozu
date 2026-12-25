@@ -65,9 +65,9 @@ by the main process and workers (like the log level):
 | `saved_state`                 | path from which sozu tries to load its state at startup. A relative path starts from the directory of the configuration file. Sōzu creates the file, empty and readable by its owner only, if it is missing when it starts or when `sozu reload` reads the configuration file; the other `sozu` commands do not                                                                                                                                                                                                                                                                                                                                                                                                                            |                                           |
 | `automatic_state_save`        | if `true`, writes the state to the file of `saved_state` each time a client changes it, so that the next start has the change: see [Saving the state after each change](#saving-the-state-after-each-change). Refused at config-load without `saved_state`. Defaults to `false`                                                                                                                                                                                                                                                                                                                                                                                                                                                            | `true`, `false`                           |
 | `log_level`                   | possible values are                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | `debug`, `trace`, `error`, `warn`, `info` |
-| `log_target`                  | possible values are                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | `stdout, tcp or udp address`              |
-| `log_colored`                 | emit ANSI colour codes on the main log stream. Only honoured when `log_target` is `stdout` (tcp / udp / file sinks ignore this flag). Defaults to `false`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | `true`, `false`                           |
-| `access_logs_target`          | possible values are (if activated, sends access logs to a separate target)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | `stdout`, `tcp` or `udp address`          |
+| `log_target`                  | possible values are                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | `stdout`, `udp://<ip>:<port>`, `tcp://<host>:<port>`, `unix://<path>`, `file://<path>` |
+| `log_colored`                 | emit ANSI colour codes on the main log stream. Only honoured when `log_target` is `stdout` (tcp / udp / unix / file sinks ignore this flag). Defaults to `false`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | `true`, `false`                           |
+| `access_logs_target`          | possible values are (if activated, sends access logs to a separate target)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | `stdout`, `udp://<ip>:<port>`, `tcp://<host>:<port>`, `unix://<path>`, `file://<path>` |
 | `access_logs_format`          | wire format of access logs. Defaults to `ascii`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | `ascii`, `protobuf`                       |
 | `access_logs_colored`         | emit ANSI colour codes on access logs. Only honoured when the access-log target is `stdout`. If unset, inherits `log_colored`. Defaults to `false`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | `true`, `false`                           |
 | `command_socket`              | path to the unix socket command                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |                                           |
@@ -221,6 +221,7 @@ Retention of the live log stream depends on the sink:
 - `tcp://` / `udp://`: forwarded to the remote collector; retention becomes the
   collector's responsibility. Confirm DPA coverage before routing logs to a
   third party.
+- `unix://`: the process that reads the socket retains them.
 - `file://`: Sōzu appends to the file and keeps it open. Rotating and
   retaining it are the operator's to arrange.
 
@@ -5932,18 +5933,24 @@ keeps `Sozu-Id` until it closes.
 
 ### Observability
 
-Two worker metrics track update outcomes:
-
-| Metric                   | Description                                                 |
-| ------------------------ | ----------------------------------------------------------- |
-| `listener.updated`       | Incremented each time a worker successfully applies a patch |
-| `listener.update_failed` | Incremented when the worker-side apply returns an error     |
-
-The control-plane command server also emits a `LISTENER_UPDATED` event on the
-`SubscribeEvents` bus (carrying the listener address and type) and writes a
-structured audit log line at `info!` level in the MUX `Session(...)` layout. See
+The main process writes what became of an update in its audit log, at `info!`
+level and in the `Command(...)` layout. An update it accepts has two lines, one
+when it is sent to the workers and one when they have answered; an update it
+refuses has one. A failure is a line with `result=err`, whose `error_code` and
+`fanout` tell where it failed: no metric counts the failures alone. See
 [`observability.md`](observability.md#control-plane-audit-trail) for the full
 format.
+
+Each of these lines also publishes a `LISTENER_UPDATED` event on the
+`SubscribeEvents` bus, which carries the address of the listener, and counts once
+in a metric of the main process:
+
+| Metric                          | Incremented for each audit line of |
+| ------------------------------- | ---------------------------------- |
+| `config.http_listener_updated`  | `sozu listener http update`        |
+| `config.https_listener_updated` | `sozu listener https update`       |
+| `config.tcp_listener_updated`   | `sozu listener tcp update`         |
+| `config.udp_listener_updated`   | `sozu listener udp update`         |
 
 The same bus carries `EventKind::ClusterRecovered` (proto tag 29) on the
 `AllDown → Available` transition for any cluster that previously emitted
@@ -6525,7 +6532,7 @@ once.
 | `http.active_requests` | gauge   | proxy                   | Currently in-flight requests                                                                                                                                                                                                   |
 | `http.e2e.http11`      | counter | proxy                   | Completed HTTP/1.1 request/response cycles                                                                                                                                                                                     |
 | `http.e2e.h2`          | counter | proxy                   | Completed HTTP/2 request/response cycles                                                                                                                                                                                       |
-| `http.errors`          | counter | proxy, cluster, backend | General HTTP processing errors. Labels are filtered centrally per `metrics.detail`: `process` / `frontend` collapse to a proxy-wide counter, `cluster` (default) attributes per cluster, `backend` keeps the per-backend split |
+| `http.errors`          | counter | proxy, cluster, backend | Requests that got no complete answer: an HTTP/2 stream reset by the client or by Sōzu, or an HTTP/1.1 connection closed after a parse error or behind a response that its backend cut. The answers Sōzu makes itself count in `http.<status>.errors` instead. Labels are filtered centrally per `metrics.detail`: `process` / `frontend` collapse to a proxy-wide counter, `cluster` (default) attributes per cluster, `backend` keeps the per-backend split |
 | `tcp.requests`         | counter | proxy                   | TCP proxy connection requests                                                                                                                                                                                                  |
 
 #### Byte counters
@@ -6554,7 +6561,9 @@ p90, p99, p99.9, p99.99, p99.999, p100) and sent as `|ms` values over StatsD.
 
 #### Response status classes
 
-Incremented per backend response (scope: cluster + backend for `1xx`–`5xx`).
+Incremented for each response, whether a backend sent it or Sōzu answered itself.
+It counts under the cluster and the backend of the request, and for the whole
+proxy when the request has none, such as the 404 of an unknown host.
 Buckets are emitted for every response with a status; per-code counters below
 are emitted in addition to the bucket for the eighteen short-listed codes Sōzu
 either generates as a default answer or that operators routinely chart. Status
@@ -6577,15 +6586,19 @@ stays bounded.
 
 #### Default answer / error responses
 
-Incremented when Sōzu generates a default error response instead of proxying:
+Incremented when Sōzu generates a default error response instead of proxying. An
+answer given while the request has no cluster counts for the whole proxy: no
+frontend matches, or the frontend itself refuses or redirects. Once the request
+has a cluster, and then a backend, the answer counts under them instead, as far
+as [`metrics.detail`](#cardinality-knob-metricsdetail) keeps them.
 
 | Metric                                 | Type    | Scope | Description                                                                                                              |
 | -------------------------------------- | ------- | ----- | ------------------------------------------------------------------------------------------------------------------------ |
-| `http.301.redirection`                 | counter | proxy | 301 Moved Permanently (HTTP→HTTPS redirect, `RedirectPolicy::Permanent`)                                                 |
+| `http.301.redirection`                 | counter | proxy, cluster | 301 Moved Permanently: `https_redirect` of a cluster, counted under it, or `RedirectPolicy::Permanent` of a frontend, counted for the proxy |
 | `http.302.redirection`                 | counter | proxy | 302 Found (`RedirectPolicy::Found` — UA may rewrite POST → GET)                                                          |
 | `http.308.redirection`                 | counter | proxy | 308 Permanent Redirect (`RedirectPolicy::PermanentRedirect` — method MUST be preserved)                                  |
 | `http.redirect_template.compile_error` | counter | proxy | Operator-supplied per-frontend `redirect_template` failed to compile at request time; the listener default fired instead |
-| `http.400.errors`                      | counter | proxy | 400 Bad Request (cannot parse hostname)                                                                                  |
+| `http.400.errors`                      | counter | proxy, cluster, backend | 400 Bad Request (cannot parse hostname)                                                                                  |
 | `http.rewritten_path_refused`          | counter | proxy | Request answered 400 because the path its frontend's `rewrite_path` produced does not start with `/` once an empty path or a query alone is given its `/`, carries a segment named `.` or `..` (`%2e`-encoded included, the name ending at `;`, `%3b` or `#`) before its first `?`, or holds a CR, LF, NUL or SP byte; see "Frontend redirect, URL rewrite, and custom headers". Also counted in `http.400.errors` |
 | `http.rewritten_host_refused`          | counter | proxy | Request answered 400 because the host its frontend's `rewrite_host` produced is not `host[:port]`: a name of ASCII letter, digit, `-` and `_` labels (at most 253 bytes) or a bracketed IPv6 literal, then an optional port 1..=65535; see "Frontend redirect, URL rewrite, and custom headers". Also counted in `http.400.errors` |
 | `http.401.errors`                      | counter | proxy | 401 Unauthorized                                                                                                         |
@@ -6593,11 +6606,12 @@ Incremented when Sōzu generates a default error response instead of proxying:
 | `http.404.errors`                      | counter | proxy | 404 Not Found (no matching cluster)                                                                                      |
 | `http.408.errors`                      | counter | proxy | 408 Request Timeout                                                                                                      |
 | `http.413.errors`                      | counter | proxy | 413 Payload Too Large (the head of an HTTP/1.1 request does not fit in `buffer_size`)                                    |
+| `http.421.errors`                      | counter | proxy | 421 Misdirected Request (the request names a host that the certificate of its connection does not cover, see `strict_sni_binding`) |
 | `http.500.errors`                      | counter | proxy | 500 Internal Server Error (a `redirect = "answer"` frontend with `answer_status = 500`)                                  |
-| `http.502.errors`                      | counter | proxy | 502 Bad Gateway                                                                                                          |
-| `http.503.errors`                      | counter | proxy | 503 Service Unavailable (no backend available, or `max_connection_attempts` spent on failed connections)                 |
-| `http.504.errors`                      | counter | proxy | 504 Gateway Timeout                                                                                                      |
-| `http.507.errors`                      | counter | proxy | 507 Insufficient Storage (the head of a response of an HTTP/1.1 backend does not fit in `buffer_size`)                   |
+| `http.502.errors`                      | counter | proxy, cluster, backend | 502 Bad Gateway                                                                                                          |
+| `http.503.errors`                      | counter | proxy, cluster, backend | 503 Service Unavailable (no backend available, or `max_connection_attempts` spent on failed connections)                 |
+| `http.504.errors`                      | counter | proxy, cluster, backend | 504 Gateway Timeout                                                                                                      |
+| `http.507.errors`                      | counter | proxy, cluster, backend | 507 Insufficient Storage (the head of a response of an HTTP/1.1 backend does not fit in `buffer_size`)                   |
 | `http.other.errors`                    | counter | proxy | Non-standard error response code (mux path only)                                                                         |
 
 #### Parse errors
@@ -7122,20 +7136,27 @@ The `x_request_id` access-log field (wire tag `ProtobufAccessLog.x_request_id`
 
 Five additional access-log fields surface the negotiated TLS metadata and the
 upstream-attested forwarded chain. They are wire-compatible appends to
-`ProtobufAccessLog` (tags 25–29) and are populated end-to-end on H1 and H2 mux
-paths, plus the WSS post-upgrade pipe. Pure plaintext paths (HTTP, WS, TCP) emit
-`None` for all five.
+`ProtobufAccessLog` (tags 25–29). Which of them are filled depends on the session:
+
+- an HTTP request, over HTTP/1.1 or HTTP/2, has the five on an HTTPS listener,
+  and only `xff_chain` on an HTTP listener;
+- a WebSocket has no `xff_chain` on the line written when it ends, and has the
+  four others if it runs over TLS;
+- a TCP session routed by its SNI has the `tls_sni` it was routed on and, in
+  `tls_alpn`, the first protocol the client offered. Sōzu does not terminate that
+  TLS session, so `tls_version` and `tls_cipher` stay empty;
+- any other TCP session has none.
 
 | Field         | Wire tag                            | Source                                                                  | Notes                                                                                                                                                                                                                               |
 | ------------- | ----------------------------------- | ----------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `tls_version` | `ProtobufAccessLog.tls_version` #25 | `rustls_version_label(handshake.session.protocol_version())`            | Short form (e.g. `TLSv1.3`). Captured once at handshake completion in `crates/lib/src/https.rs::upgrade_handshake`. `None` when rustls reports an unknown variant.                                                                         |
 | `tls_cipher`  | `ProtobufAccessLog.tls_cipher` #26  | `rustls_ciphersuite_label(handshake.session.negotiated_cipher_suite())` | Short form (e.g. `TLS_AES_128_GCM_SHA256`). `None` when rustls reports an unsupported cipher.                                                                                                                                       |
-| `tls_sni`     | `ProtobufAccessLog.tls_sni` #27     | `handshake.session.server_name()`                                       | Pre-lowercased, no port. Same value the routing layer uses to enforce the SNI ↔ `:authority` binding. `None` when the client omitted SNI.                                                                                           |
-| `tls_alpn`    | `ProtobufAccessLog.tls_alpn` #28    | ALPN negotiation in `upgrade_handshake`                                 | `h2`, `http/1.1`, or `None` when no ALPN was negotiated.                                                                                                                                                                            |
+| `tls_sni`     | `ProtobufAccessLog.tls_sni` #27     | `handshake.session.server_name()`                                       | Pre-lowercased, no port. Same value the routing layer uses to enforce the SNI ↔ `:authority` binding. `None` when the client omitted SNI. On an SNI-routed TCP session, the name read in the ClientHello.                           |
+| `tls_alpn`    | `ProtobufAccessLog.tls_alpn` #28    | ALPN negotiation in `upgrade_handshake`                                 | `h2`, `http/1.1`, or `None` when no ALPN was negotiated. On an SNI-routed TCP session, the first protocol the client offered, when it is one of these two.                                                                          |
 | `xff_chain`   | `ProtobufAccessLog.xff_chain` #29   | Verbatim `X-Forwarded-For` header value                                 | Snapshotted in `editor.rs::on_request_headers` _before_ Sōzu appends its own peer hop, so the log records the upstream-attested chain (e.g. `203.0.113.5, 198.51.100.10`). `None` when the request has no `X-Forwarded-For` header. |
 
-TLS fields are connection-scoped: they are stamped once on the mux `Context` at
-handshake time and propagated to every per-stream `HttpContext` via
+On an HTTPS listener the TLS fields are connection-scoped: they are stamped once
+on the mux `Context` at handshake time and propagated to every per-stream `HttpContext` via
 `Context::create_stream`, so an H2 connection multiplexing N streams pays the
 cost once. The labels are `&'static str` borrows into rustls's static label
 tables — no per-request allocation.
@@ -7356,7 +7377,7 @@ guaranteed not to underflow on close / timeout / shed / error paths.
 | `http.mux.loop_budget_yield`   | counter | proxy            | HTTP session paused at its loop iteration budget while moving bytes; the event loop resumes it after the next poll (not an error) |
 | `http.failed_backend_matching` | counter | proxy            | Frontend matched but no backend could be selected            |
 | `http.path_divergence`         | counter | proxy            | Request answered 400 because a reading of its path (a canonical form or a partial normalization, after one of the decodings of its escapes, of the path as sent or as a WHATWG URL parser leaves it) selects another frontend than the path as received, which selected one (a path that selects no frontend is answered 404 and not checked), or because its path does not start with `/` (other than an empty path, a bare query and `OPTIONS *`) (see "Non-canonical request paths"); not counted in `http.failed_backend_matching`. Increment site: `crates/lib/src/protocol/mux/router.rs` |
-| `http.early_response_close`    | counter | proxy            | Client closed before response was fully sent                 |
+| `http.early_response_close`    | counter | proxy            | Never emitted since 2.0.0: `http.close.request_incomplete` counts a response that ends before its request |
 | `http.close.request_incomplete` | counter | proxy          | H1 client connection closed because the response completed before the request was received whole (the rest of the body is never read as a request; it is drained and dropped for up to `request_timeout` and 4 MiB before the close) |
 | `http.forwarded_malformed_elided` | counter | proxy          | Client `Forwarded` line removed as not RFC 7239 §4, once per line (`both` and `rfc7239` only) |
 | `http.client_forwarding_header_elided` | counter | proxy     | Client forwarding header removed because the listener sets `elide_client_forwarding_headers`, once per field |
@@ -7396,7 +7417,7 @@ Or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-sozu-lib = { path = "lib", features = ["opentelemetry"] }
+sozu-lib = { path = "crates/lib", features = ["opentelemetry"] }
 ```
 
 ### How it works

@@ -3826,9 +3826,11 @@ pub fn audit_worker_metric_detail_transition(
     }
 }
 
-/// Build a single-line JSON record mirroring the audit line. Schema is
-/// stable: every key always present, missing values rendered as JSON
-/// `null`. Used by the dedicated JSON sink (`audit_logs_json_target`).
+/// Build a single-line JSON record mirroring the audit line. Every top-level
+/// key is always present, `null` when it has no value; a key of `extras` is
+/// present only when it has one. Used by the dedicated JSON sink
+/// (`audit_logs_json_target`). [`audit_worker_metric_detail_transition`] writes
+/// a record of another shape there.
 ///
 /// Schema sketch:
 /// ```json
@@ -3846,6 +3848,8 @@ pub fn audit_worker_metric_detail_transition(
 ///   "result": "ok|err",
 ///   "cluster_id": "..." or null,
 ///   "backend_id": "..." or null,
+///   "sozu_version": "...",
+///   "build_git_sha": "...",
 ///   "extras": {...}
 /// }
 /// ```

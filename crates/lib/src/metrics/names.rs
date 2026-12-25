@@ -404,8 +404,9 @@ pub mod http {
     pub const ERR_503: &str = "http.503.errors";
     pub const ERR_504: &str = "http.504.errors";
     pub const ERR_507: &str = "http.507.errors";
-    /// Catch-all for the default answers that have no dedicated `ERR_*`
-    /// bucket; incremented alongside the per-code counter where one exists.
+    /// A request that got no complete answer (`Stream::generate_access_log`
+    /// called with `error`). The answers that Sōzu makes itself count in the
+    /// `ERR_*` counters instead.
     pub const ERRORS: &str = "http.errors";
     pub const REDIRECTION_301: &str = "http.301.redirection";
     pub const REDIRECTION_302: &str = "http.302.redirection";
@@ -416,6 +417,8 @@ pub mod http {
     pub const BACKEND_PARSE_ERRORS: &str = "http.backend_parse_errors";
     pub const E2E_H2: &str = "http.e2e.h2";
     pub const E2E_HTTP11: &str = "http.e2e.http11";
+    /// Never emitted since 2.0.0. [`CLOSE_REQUEST_INCOMPLETE`] counts a response
+    /// that ends before its request.
     pub const EARLY_RESPONSE_CLOSE: &str = "http.early_response_close";
     /// Cleartext connections an `h2c_prior_knowledge` HTTP listener served as
     /// HTTP/2 because their first bytes were the connection preface — the

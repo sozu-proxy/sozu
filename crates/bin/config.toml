@@ -25,14 +25,14 @@ log_level = "info"
 # to a TCP address:
 # log_target     = "tcp://127.0.0.1:9876"
 # to a unix socket
-# log_target = "unix:///var/sozu/logs
+# log_target = "unix:///var/sozu/logs"
 # to a file
 # log_target = "file:///var/log/sozu.log"
 # to_stdout
 log_target = "stdout"
 
 # enable ANSI colour codes on the main log stream. Only honoured when
-# log_target is "stdout"; TCP / UDP / file sinks ignore this flag.
+# log_target is "stdout"; TCP / UDP / unix / file sinks ignore this flag.
 # Defaults to false.
 # log_colored = true
 
@@ -56,9 +56,9 @@ log_target = "stdout"
 # optional JSON mirror of the audit log — one JSON object per line so SIEM
 # pipelines (Wazuh, Elastic, Loki, Splunk HEC) ingest without bespoke parser
 # code. Same `O_APPEND | O_CREAT | 0o640` semantics as audit_logs_target.
-# Schema is stable: every key always present, missing values rendered as
-# JSON `null`. Independent of the human-readable sink — set both for
-# operator-friendly tail + machine-parseable archive.
+# doc/observability.md describes the keys: those that may be absent, and those
+# that are `null` when they have no value. Independent of the human-readable
+# sink — set both for operator-friendly tail + machine-parseable archive.
 # audit_logs_json_target = "/var/log/sozu/audit.jsonl"
 
 # format of the access logs. Defaults to ascii.

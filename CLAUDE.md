@@ -68,7 +68,7 @@ CI does gate clippy and fmt — the `lint` job runs `cargo +nightly fmt --all --
 | `tolerant-http1-parser` | lib, bin | Relaxes H1 parsing via `kawa/tolerant-parsing` |
 | `simd` | lib, bin | Enables `kawa/simd` |
 | `splice` | lib | Linux `splice(2)` fast path |
-| `opentelemetry` | lib, bin | OTel export |
+| `opentelemetry` | lib, bin | W3C `traceparent` passthrough and trace ids in the access log; exports nothing |
 | `exporter-pulsar` | `bin` | `sozu exporter pulsar`: read the events socket (`events_socket`) and publish each backend state change to a Pulsar topic. Off by default. Links `sozu-pulsar-connector` and, through it, tokio — a default build links neither |
 | `connector-pulsar` | `bin` | `sozu connector pulsar`: run the companion connector (consume a topic, reconfigure Sōzu) from this binary instead of a second artifact. Off by default, same tokio note |
 

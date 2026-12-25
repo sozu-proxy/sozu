@@ -5,7 +5,7 @@ Sōzu exposes the following metrics for monitoring:
 | Metric | Type | Description |
 |--------|------|-------------|
 | `sozu.http.requests` | counter | Total HTTP request count |
-| `sozu.http.errors` | counter | Failed requests (parse errors + 4xx/5xx) |
+| `sozu.http.errors` | counter | Requests that got no complete answer, such as a reset HTTP/2 stream. The answers Sōzu makes itself count in `sozu.http.<status>.errors`, and every response in `sozu.http.status.<n>xx` |
 | `sozu.client.connections` | gauge | Active frontend connections |
 | `sozu.backend.connections` | gauge | Active backend connections |
 | `sozu.buffer.in_use` | gauge | Buffers in use from the buffer pool |
