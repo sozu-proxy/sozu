@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:length-of-a-204-over-h2 -->
+
+### Fixed
+
+- An HTTP/2 client gets the response of an HTTP/1.1 backend that puts a `Content-Length` in an interim response (`100`, `103`), or one other than 0 in a `204`. A server must not send the field there (RFC 9110 §8.6). Sōzu forwarded it, and curl, like any client built on nghttp2, then refused the whole response: `Invalid HTTP header field was received`. Sōzu now leaves it out over HTTP/2. Over HTTP/1.1 it is still forwarded.
+
 <!-- changelog-slot:listed-private-keys -->
 
 ### Security

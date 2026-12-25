@@ -3191,6 +3191,15 @@ of any other status keeps it, as the same section allows. Pinned by
 `test_h1_a_response_without_content_says_no_transfer_encoding`
 (`crates/testing/e2e/src/tests/h1_security_tests.rs`).
 
+An H2 client gets no `content-length` in a 1xx or a 204, whichever protocol the
+backend speaks. A server MUST NOT send one there (RFC 9110 §8.6), but some
+HTTP/1.1 backends do, and a client built on nghttp2, such as curl, refuses the
+whole response for it. `drop_content_length`
+(`crates/kawa/src/protocol/h2/converter.rs`) takes it out as the head is written.
+An H1 client gets it as the backend sent it: it ends these responses at their
+head whatever the field says. Pinned by
+`a_1xx_and_a_204_are_written_without_a_length` (same file).
+
 A client that speaks HTTP/1.0 knows neither interim responses nor chunks.
 `ConnectionH1::fit_http10_client`, the last call before `kawa.prepare`, takes both
 out of what it is sent, the chunks with

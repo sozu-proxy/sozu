@@ -12,7 +12,7 @@
 //! logs nothing and counts nothing: a [`ConverterEvent`] tells what it wrote,
 //! refused or left behind.
 
-use std::cmp::min;
+use std::{cmp::min, collections::VecDeque};
 
 use super::{
     hpack::Encoder,
@@ -277,6 +277,30 @@ fn header_block_closing<T: AsBuffer>(kawa: &Kawa<T>) -> Option<bool> {
     })
 }
 
+/// Take the `Content-Length` out of the field block at the front of `blocks`,
+/// that of a 1xx or a 204 whose status line was just taken.
+///
+/// A server MUST NOT send the field in these (RFC 9110 §8.6), but some HTTP/1.1
+/// backends do. Over HTTP/1.1 no client needs it to end the response, and it is
+/// forwarded. Over HTTP/2 a client may refuse the whole response for it: nghttp2,
+/// which curl reads HTTP/2 with, refuses any length in a 1xx, and any but 0 in a
+/// 204.
+fn drop_content_length(blocks: &mut VecDeque<Block>, buffer: &[u8]) {
+    for block in blocks {
+        match block {
+            Block::Header(field)
+                if !field.is_elided()
+                    && compare_no_case(field.key.data(buffer), b"content-length") =>
+            {
+                field.elide();
+            }
+            // The head ends here.
+            Block::Flags(_) => return,
+            _ => {}
+        }
+    }
+}
+
 /// Everything an [`H2BlockConverter`] must carry from one message's
 /// [`Kawa::prepare`] to the next message's, while a connection writes its
 /// streams one after the other.
@@ -538,7 +562,10 @@ impl<T: AsBuffer> BlockConverter<T> for H2BlockConverter<'_> {
                         return false;
                     }
                 }
-                StatusLine::Response { status, .. } => {
+                StatusLine::Response { code, status, .. } => {
+                    if matches!(code, 100..=199 | 204) {
+                        drop_content_length(&mut kawa.blocks, buffer);
+                    }
                     self.encoder
                         .encode_header_into((b":status", status.data(buffer)), &mut self.out);
                     if !self.check_header_capacity() {
@@ -2716,6 +2743,59 @@ mod tests {
             })
             .expect("the block decodes");
         assert_eq!(fields, [(b"x-a".to_vec(), Vec::new())]);
+    }
+
+    /// The length that an HTTP/1.1 backend puts in a 1xx or a 204 is not written
+    /// (RFC 9110 §8.6). A 304 keeps its own, which is that of a 200 (§15.4.5).
+    ///
+    /// curl refused the whole response for the length of a 1xx before it:
+    /// `Invalid HTTP header field was received: [...] name: [content-length]`.
+    ///
+    /// TO SEE THIS RED: in `H2BlockConverter::call`, delete the call to
+    /// `drop_content_length`, or make it for a 304 too.
+    #[test]
+    fn a_1xx_and_a_204_are_written_without_a_length() {
+        let mut encoder = Encoder::new();
+        let mut decoder = Decoder::new();
+        for (status, keeps_length) in [
+            ("100", false),
+            ("103", false),
+            ("199", false),
+            ("200", true),
+            ("204", false),
+            ("205", true),
+            ("304", true),
+        ] {
+            let head =
+                format!("HTTP/1.1 {status} X\r\nX-A: 1\r\nCONTENT-length: 0\r\nX-B: 2\r\n\r\n");
+            let mut buf = vec![0u8; 256];
+            let mut kawa = make_kawa(&mut buf, Kind::Response);
+            kawa.storage.space()[..head.len()].copy_from_slice(head.as_bytes());
+            kawa.storage.fill(head.len());
+            h1::parse(&mut kawa, &mut h1::NoCallbacks);
+            assert!(kawa.is_terminated(), "{head}");
+            events_of(&mut new_pass(16384), &mut encoder, &mut kawa, 65535);
+
+            let mut read = Vec::new();
+            decoder
+                .decode_with_cb(&take_out_frames(&mut kawa)[0].2, |name, value| {
+                    read.push((name.to_vec(), value.to_vec()));
+                })
+                .expect("the block decodes");
+            let mut fields = vec![
+                (":status", status),
+                ("x-a", "1"),
+                ("content-length", "0"),
+                ("x-b", "2"),
+            ];
+            fields.retain(|(name, _)| keeps_length || *name != "content-length");
+            let bytes = |text: &str| text.as_bytes().to_vec();
+            let expected: Vec<_> = fields
+                .iter()
+                .map(|(name, value)| (bytes(name), bytes(value)))
+                .collect();
+            assert_eq!(read, expected, "{status}");
+        }
     }
 
     /// A frame size no peer may announce must not reach the converter. If one

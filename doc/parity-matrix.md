@@ -53,7 +53,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/2, bodies](#http2-bodies) | 22 | 16 | 32 |  | 1 |
 | [HTTP/2, trailers](#http2-trailers) | 20 | 17 | 8 |  | 2 |
 | [HTTP/2, interim responses and responses without content](#http2-interim-responses-and-responses-without-content) | 15 | 4 | 15 |  |  |
-| [HTTP/2, writing messages](#http2-writing-messages) | 40 | 93 | 1 |  | 3 |
+| [HTTP/2, writing messages](#http2-writing-messages) | 41 | 93 | 1 |  | 4 |
 | [HTTP/2, flow control](#http2-flow-control) | 35 | 42 | 14 | 3 | 1 |
 | [HTTP/2, scheduling and priorities](#http2-scheduling-and-priorities) | 38 | 65 | 17 |  | 2 |
 | [HTTP/2, streams](#http2-streams) | 38 | 41 | 26 | 3 | 1 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1348 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1349 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -1051,6 +1051,7 @@ A message turned into HEADERS, CONTINUATION and DATA.
 | The Host field is not forwarded as a regular field over HTTP/2<br><sub>`sozu_lib::protocol::mux::converter::tests::test_converter_filters_host_header`</sub> | 1 |  |  |  |
 | The Trailer field is not forwarded over HTTP/2<br><sub>`sozu_lib::protocol::mux::converter::tests::test_converter_filters_trailer_header`</sub> | 1 |  |  |  |
 | A TE field is forwarded over HTTP/2 with the value trailers, and removed with another value<br><sub>`sozu_lib::protocol::mux::converter::tests::test_converter_filters_te_non_trailers`</sub><br><sub>`sozu_lib::protocol::mux::converter::tests::test_converter_keeps_te_trailers`</sub> | 2 |  |  |  |
+| The Content-Length that an HTTP/1.1 backend puts in a 1xx or a 204 is not sent over HTTP/2<br><sub>**Gap:** The initial state forwarded it, and curl refused the whole response. `a_1xx_and_a_204_are_written_without_a_length` came with the fix.</sub> |  |  |  |  |
 | A field removed from a message is not sent over HTTP/2<br><sub>`sozu_lib::protocol::mux::converter::tests::test_converter_skips_elided_header`</sub> | 1 |  |  |  |
 | A field whose name holds a control or a non-ASCII byte is not sent over HTTP/2, and the message goes on without it<br><sub>`sozu_lib::protocol::mux::converter::tests::test_converter_skips_header_with_control_chars`</sub><br><sub>`sozu_lib::protocol::mux::converter::tests::test_converter_skips_header_with_high_bytes`</sub> | 2 |  |  |  |
 | A field whose value holds a CR, an LF, a NUL or another control character is not sent over HTTP/2, and the message goes on without it<br><sub>**Gap:** The tests of fields left out for a bad byte only put it in the name.</sub> |  |  |  |  |
