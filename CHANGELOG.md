@@ -211,6 +211,24 @@
 
 - A client has `request_timeout` for its first request since it connected, as the documentation says, behind a PROXY protocol header (`expect_proxy`) and on an HTTP listener that looks for HTTP/2 (`h2c_prior_knowledge`) too. There, that time began again once the header was read, or once the first bytes told HTTP/1.1 from HTTP/2, so a slow client could take up to twice what the listener gives.
 
+<!-- changelog-slot:idle-h2-over-tls -->
+
+### Fixed
+
+- An idle HTTP/2 client over TLS leaves when its time is over. Sōzu heard the deadline, `request_timeout` before the first request and `front_timeout` behind it, but wrote its `close_notify` one timeout later and closed the connection one more timeout later. Each idle client kept its connection, and its place in `max_connections`, for three times what the listener gives: three minutes with the default `front_timeout`. HTTP/2 without TLS and HTTP/1.1 are not concerned.
+
+<!-- changelog-slot:page-cut-by-its-client -->
+
+### Fixed
+
+- A client that Sōzu answers itself, with a `400` or a `408`, gets the whole page. When the page did not fit at once in the socket of the client, it was cut if the client ended its stream while it read, or if it went on with something that is not HTTP.
+
+<!-- changelog-slot:h2-behind-the-settings -->
+
+### Fixed
+
+- A request that an HTTP/2 client sends right behind its settings is served also when the client has no room yet for those of Sōzu. The session did not see it, and closed at its timeout.
+
 <!-- changelog-slot:websocket-late-drain -->
 
 ### Fixed
@@ -564,6 +582,12 @@
 ### Fixed
 
 - An HTTP/2 client that downloads while its worker stops, an upgrade included, gets the whole response. When the client took it more slowly than the backend gave it, the download could stand still in the middle, although client and backend were both ready to go on, until the worker cut it after `h2_graceful_shutdown_deadline_seconds`, 5 s by default. HTTP/1.1 clients are not concerned.
+
+<!-- changelog-slot:response-of-an-h2-backend-that-left -->
+
+### Fixed
+
+- A client that is slow to read gets the whole response of an HTTP/2 backend that closes its connection right behind it. Sōzu closed its side at once, with the rest of the response still to read there, and the client got `RST_STREAM` or a cut connection in place of that rest. The response of an HTTP/1.1 backend was already kept.
 
 <!-- changelog-slot:passive-detection -->
 

@@ -1175,7 +1175,12 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
                     if other_cluster_id == cluster_id && view.is_retired(backend) => {}
 
                 (true, Position::Client(other_cluster_id, _, BackendStatus::Connected)) => {
-                    if other_cluster_id == cluster_id && !backend.is_draining() {
+                    // One whose backend has closed its side stays only to deliver
+                    // what it had sent (`Connection::has_buffer_pressure`).
+                    if other_cluster_id == cluster_id
+                        && !backend.is_draining()
+                        && !backend.peer_closed()
+                    {
                         // Pick the non-draining H2 connection with the fewest active streams
                         let Connection::H2(h2c) = backend else {
                             continue;
@@ -5616,6 +5621,30 @@ mod backend_selection_order_tests {
             "an H2 connection with READABLE recorded is still reused, got {plan:?}"
         );
         assert_eq!(state, StreamState::Linked(Token(LOWEST_TOKEN)));
+    }
+
+    /// An HTTP/2 backend that closed its side takes no new request. Its
+    /// connection may stay for a while to deliver what it had sent
+    /// (`Connection::has_buffer_pressure`), and nothing is written to it any more.
+    ///
+    /// TO SEE THIS RED: drop `&& !backend.peer_closed()` from the H2 `Connected`
+    /// arm of `Router::decide_after_gate`.
+    #[test]
+    fn a_connection_whose_h2_backend_closed_is_never_reused() {
+        let fixture = routing_fixture();
+        let (plan, state) =
+            plan_against_one_prepared(&fixture, &Staged::ConnectedH2, false, |connection| {
+                connection
+                    .readiness_mut()
+                    .event
+                    .insert(sozu_command::ready::Ready::HUP);
+            });
+        assert!(
+            matches!(&plan, ConnectPlan::Dial { cluster_id, .. }
+                if &**cluster_id == Staged::ConnectedH2.cluster()),
+            "a request needs a backend that still reads, got {plan:?}"
+        );
+        assert_eq!(state, StreamState::Link);
     }
 
     /// `Mux::ready_inner` closes a retired connection only once it is idle:

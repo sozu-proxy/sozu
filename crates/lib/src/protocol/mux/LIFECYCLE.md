@@ -254,6 +254,14 @@ Declared in `h2.rs` (`pub enum H2State`):
   used at an earlier revision — a collision the drift rule cannot tell from
   staleness, because it keys on the citation and not on where it sits. Do not
   convert it back.
+- A frontend reads nothing in `ServerSettings`. The client may send its requests
+  right behind its SETTINGS, and this state has no frame to expect yet, so the
+  arm that enters it withdraws READABLE. The `ServerSettings` arm of
+  `ConnectionH2::dispatch_writable_state`, which runs once the settings of Sōzu
+  are out, turns it on again. Left on, a read pass spent the READABLE edge of
+  those requests for nothing when the client had no room yet for the settings,
+  and the session slept until its timeout. Pinned by
+  `the_bytes_behind_the_settings_are_read_once_those_of_sozu_are_out` (`mod.rs`).
 - `Discard` (stream refused, a frame dropped for a stream reset by a stream
   error or earlier by us — RFC 9113 §5.1 —, or an orphaned DATA remainder
   skipped — see §5.4) is set in `refuse_stream_and_discard`,
@@ -382,11 +390,16 @@ from `Mux::ready`. Termination may be triggered by:
   HUP also stands for a client's half-close (`EPOLLRDHUP`, which
   `Ready::from(&Event)` in `crates/command/src/ready.rs` maps to HUP): while
   `Mux::frontend_exchange_in_flight` (`mod.rs`) holds — input is still
-  unread (`Connection::has_unread_input`), or a stream whose request was
-  received whole is open — the session serves the exchange and closes once
+  unread (`Connection::has_unread_input`), a stream whose request was
+  received whole is open, or a page that Sōzu wrote itself has not all left —
+  the session serves the exchange and closes once
   the response is complete
   ([#1779](https://github.com/sozu-proxy/sozu/issues/1779)). A request left
-  incomplete at the client's EOF holds nothing. Nor does a response whose next
+  incomplete at the client's EOF holds nothing, but the page that answers it
+  already, a 400 or a 408, goes out whole. Pinned by
+  `a_page_leaves_whole_whatever_its_client_does_meanwhile` (`mod.rs`), which also
+  has the client go on with bytes that no request can hold
+  (`ConnectionH1::handle_read`). Nor does a response whose next
   octets wait for a flow-control window (`ConnectionH2::waits_for_window`,
   `h2.rs`): no WINDOW_UPDATE follows the EOF, so those octets can never leave,
   and the close does not wait for them either
@@ -427,7 +440,13 @@ from `Mux::ready`. Termination may be triggered by:
   open stream's response buffer, `Mux::wait_for_client_at_loop_limit` keeps
   the session and waits for its next writable event
   ([#1819](https://github.com/sozu-proxy/sozu/issues/1819)).
-- Timeout (`Mux::timeout`, `mod.rs`).
+- Timeout (`Mux::timeout`, `mod.rs`). What is still owed to the client then goes
+  first: over TLS, a `close_notify` at least. No event of a socket asks for that
+  write, so the deadline leaves a mark (`MuxTimeouts::is_over`), on which
+  `Mux::needs_ready_pass` asks for a pass, and that pass closes the session once
+  nothing is left. Without it, an idle HTTP/2 client over TLS heard the
+  `close_notify` one timeout late, and the end of the connection two. Pinned by
+  `an_idle_h2_client_over_tls_leaves_when_its_time_is_over` (`mod.rs`).
 - Graceful shutdown initiated by the server (`Mux::shutting_down`,
   `mod.rs`).
 
@@ -1367,9 +1386,19 @@ take these brings that pass, but the pass has nothing left to write, and the
 backend slept behind it: a slow HTTP/2 download stood still in the middle of a
 soft stop, until the forced close cut it.
 
-Pinned by `a_backend_reads_on_behind_what_a_drain_wrote` (`mod.rs`), and end to
+A backend that closes behind its response while it waits for room is kept, since
+the rest of the response is in its socket (`Connection::has_buffer_pressure`),
+and gets no other request (`Router::decide_after_gate`). One that Sōzu drops
+(`ConnectionH2::force_disconnect`) is not kept.
+
+Pinned by `a_backend_reads_on_behind_what_a_drain_wrote`,
+`an_h2_backend_that_closed_is_kept_for_the_frames_that_wait_for_room` and
+`an_h2_backend_that_sozu_drops_does_not_wait_for_room` (`mod.rs`), by
+`a_connection_whose_h2_backend_closed_is_never_reused` (`router.rs`), and end to
 end by `test_a_download_goes_on_while_its_worker_stops`
-(`crates/testing/e2e/src/tests/h2_drain_tests.rs`).
+(`crates/testing/e2e/src/tests/h2_drain_tests.rs`) and
+`test_a_late_client_gets_the_response_of_an_h2_backend_that_left`
+(`crates/testing/e2e/src/tests/session_end_tests.rs`).
 
 ---
 

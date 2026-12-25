@@ -87,8 +87,7 @@ struct RawResponse {
     /// Whether the HEADERS frame of the final response is left out.
     no_head: bool,
     /// How long the connection stays open behind a response, its frames read,
-    /// before the usual 100 ms: closing it earlier would lose what sozu has
-    /// not read yet for want of a client that does.
+    /// before the usual 100 ms.
     hold: Duration,
 }
 
@@ -115,6 +114,8 @@ pub struct RawH2ResponseBackend {
     stop: Arc<AtomicBool>,
     #[allow(dead_code)]
     connections_received: Arc<AtomicUsize>,
+    /// Connections closed behind their response.
+    connections_closed: Arc<AtomicUsize>,
     /// GOAWAY frames read from sozu in [`RawResponse::serve_second_stream`]
     /// mode.
     goaways_received: Arc<AtomicUsize>,
@@ -132,12 +133,14 @@ impl RawH2ResponseBackend {
     pub fn new(address: SocketAddr) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let connections_received = Arc::new(AtomicUsize::new(0));
+        let connections_closed = Arc::new(AtomicUsize::new(0));
         let goaways_received = Arc::new(AtomicUsize::new(0));
         let resets_received = Arc::new(AtomicUsize::new(0));
         let response = Arc::new(Mutex::new(RawResponse::default()));
 
         let stop_thread = stop.clone();
         let conn_thread = connections_received.clone();
+        let closed_thread = connections_closed.clone();
         let goaways_thread = goaways_received.clone();
         let resets_thread = resets_received.clone();
         let response_thread = response.clone();
@@ -353,6 +356,7 @@ impl RawH2ResponseBackend {
                     // Give sozu time to consume the response before we FIN.
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     drop(stream);
+                    closed_thread.fetch_add(1, Ordering::Relaxed);
                 }
             });
         });
@@ -360,6 +364,7 @@ impl RawH2ResponseBackend {
         Self {
             stop,
             connections_received,
+            connections_closed,
             goaways_received,
             resets_received,
             response,
@@ -468,6 +473,11 @@ impl RawH2ResponseBackend {
     #[allow(dead_code)]
     pub fn connections_received(&self) -> usize {
         self.connections_received.load(Ordering::Relaxed)
+    }
+
+    /// Connections that the backend has closed behind their response.
+    pub fn connections_closed(&self) -> usize {
+        self.connections_closed.load(Ordering::Relaxed)
     }
 
     fn stop(&mut self) {

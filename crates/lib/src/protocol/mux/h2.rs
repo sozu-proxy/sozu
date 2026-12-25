@@ -3147,6 +3147,11 @@ impl ConnectionH2 {
 
                 self.state = H2State::ServerSettings;
                 self.readiness.signal_pending_write();
+                // Nothing is read before the settings are out. A read pass
+                // without a frame to expect would spend the READABLE edge of
+                // what the client sent behind its own: the write that ends
+                // this state turns the interest back on.
+                self.readiness.interest.remove(Ready::READABLE);
                 return self.handle_frame(settings, 0, context, endpoint);
             }
             (H2State::ServerSettings, Position::Client(..)) => {
@@ -5129,6 +5134,7 @@ impl ConnectionH2 {
                 // arm serialises both into `zero`, which the preamble above
                 // drained in one write.
                 self.expect_header();
+                self.readiness.interest.insert(Ready::READABLE);
                 H2WritableStateTarget::Done(MuxResult::Continue)
             }
             // Proxying states — writing application data (request/response).
@@ -5489,17 +5495,23 @@ impl ConnectionH2 {
         false
     }
 
-    /// The request a frontend has stopped reading for: the next frame does not
-    /// fit in what is left of its buffer. The whole connection waits with it,
-    /// because its frames can only be read in the order they came.
-    pub(super) fn request_without_room(&self, streams: &[Stream]) -> Option<GlobalStreamId> {
-        if self.readiness.interest.is_readable() || !self.position.is_server() {
+    /// The stream this connection has stopped reading for: its next frame does
+    /// not fit in what is left of the buffer it goes to, a request on the side
+    /// of the client and a response on the side of a backend. The whole
+    /// connection waits with it, because its frames can only be read in the
+    /// order they came.
+    pub(super) fn stream_without_room(&self, streams: &[Stream]) -> Option<GlobalStreamId> {
+        if self.readiness.interest.is_readable() {
             return None;
         }
         let (H2StreamId::Other { gid, .. }, amount) = self.stream_table.expect_read()? else {
             return None;
         };
-        (streams[gid].front.storage.available_space() < amount).then_some(gid)
+        let kawa = match self.position {
+            Position::Client(..) => &streams[gid].back,
+            Position::Server => &streams[gid].front,
+        };
+        (kawa.storage.available_space() < amount).then_some(gid)
     }
 
     /// Mark a stream's position-appropriate end-of-stream flag.

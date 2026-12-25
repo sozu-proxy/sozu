@@ -347,8 +347,9 @@ impl<Front: transport::Transport> Connection<Front> {
     }
 
     /// Returns true if this connection could not read because its stream's
-    /// kawa buffer was full, or could not parse what it read because an
-    /// interim head waits for the client in front of it
+    /// kawa buffer was full, or, over HTTP/2, had no room for the next frame
+    /// ([`h2::ConnectionH2::stream_without_room`]), or could not parse what it
+    /// read because an interim head waits for the client in front of it
     /// (`kawa::response::holds_bytes_behind_interim_head`), or stopped reading
     /// behind the `101` that the client has yet to take
     /// (`kawa::response::holds_protocol_switch`). Used to prevent the
@@ -373,8 +374,13 @@ impl<Front: transport::Transport> Connection<Front> {
                         && (kawa::response::holds_bytes_behind_interim_head(kawa)
                             || kawa::response::holds_protocol_switch(kawa)))
             }
-            // H2 connections manage their own flow control via expect_read
-            Connection::H2(_) => false,
+            // An H2 connection parks with its READABLE event kept, and
+            // `ConnectionH2::force_disconnect` clears it: a connection that
+            // sozu drops reads nothing more, whatever room it gets.
+            Connection::H2(c) => {
+                c.core.readiness.event.is_readable()
+                    && c.core.stream_without_room(&context.streams).is_some()
+            }
         }
     }
 
