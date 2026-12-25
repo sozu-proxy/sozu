@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:head-that-fits-without-its-version -->
+
+### Fixed
+
+- A response that follows an interim one (`100`, `103`) of an HTTP/1.1 backend reaches its client when its head is longer than a buffer by up to nine octets. Sōzu does not keep the `HTTP/1.1 ` in front of a head, so such a head fits, and it did without an interim response. Behind one, the client got a 502, or a 504 once `back_timeout` had passed.
+
 <!-- changelog-slot:drained-backend-connection -->
 
 ### Fixed

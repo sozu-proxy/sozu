@@ -9749,6 +9749,60 @@ mod tests {
         }
     }
 
+    /// The parser keeps nothing of the `HTTP/1.1 ` in front of a head: one that is longer
+    /// than a buffer by these nine bytes fits. When it waits behind an interim head, it
+    /// fills the buffer before it is parsed, and its end stays in the socket. That end is
+    /// read once the parser has made room.
+    ///
+    /// No write makes that room, so nothing resumed the read. The client got a 502 from a
+    /// backend that had closed behind its response, and a 504 from another one, once its
+    /// timeout had passed.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::handle_read` (`crates/lib/src/protocol/mux/h1.rs`),
+    /// drop the `signal_pending_read` of a pass that found no room to read.
+    #[test]
+    fn a_head_that_fits_without_its_version_is_delivered_behind_an_interim_head() {
+        const BUFFER: usize = 16384;
+        let hint = "a".repeat(10_000);
+        let interim = format!("HTTP/1.1 103 Early Hints\r\nLink: {hint}\r\n\r\n");
+        let head = |filler: &str| {
+            format!("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Long: {filler}\r\n\r\n")
+        };
+
+        for (http2, closes) in [(true, false), (true, true), (false, false), (false, true)] {
+            for (length, fits) in [(0, true), (1, true), (9, true), (10, false)] {
+                let filler = "b".repeat(BUFFER + length - head("").len());
+                let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, BUFFER)));
+                let (mut mux, slot) = memory_exchange(&pool, http2, false);
+                let backend = memory_backend(&mut mux);
+                let response = [&interim, &head(&filler), "hello"].concat();
+                backend.socket_handler_mut().arrived = response.into_bytes();
+                if closes {
+                    backend.socket_handler_mut().ended = true;
+                    backend.readiness_mut().event.insert(Ready::HUP);
+                }
+                // As above, the interim head leaves in three times.
+                memory_pass(&mut mux, 100);
+                let rest = mux.context.streams[slot].back.as_io_slice();
+                let rest: usize = rest.iter().map(|slice| slice.len()).sum();
+                memory_pass(&mut mux, rest.saturating_sub(2));
+                memory_pass(&mut mux, usize::MAX);
+
+                let sent = &mux.frontend.socket_handler_mut().sent;
+                let whole = if http2 {
+                    h2_stream_ended(sent, 1) && h2_stream_data(sent, 1) == b"hello"
+                } else {
+                    let filled = sent.iter().filter(|byte| **byte == b'b').count();
+                    filled >= filler.len() && sent.ends_with(b"\r\n\r\nhello")
+                };
+                let case = format!("{length} more, http2: {http2}, closes: {closes}");
+                assert_eq!(whole, fits, "{case}");
+                let page = sent.windows(5).any(|bytes| bytes == b" 507 ");
+                assert_eq!(page, !fits && !http2, "{case}");
+            }
+        }
+    }
+
     /// A backend may send its response without reading what sozu tells it
     /// meanwhile, a WINDOW_UPDATE for each DATA frame. Past one buffer of those,
     /// sozu reads no more until some have left. None ever does once the backend
