@@ -65,3 +65,8 @@ gap = "The initial state left the cell out when a worker had nothing, so the nex
 name = "`sozu --json metrics get` writes one JSON document and nothing else, and `--refresh` clears nothing but a terminal"
 tests = []
 gap = "The initial state wrote an escape sequence before each answer, wherever it went. `the_metrics_in_json_are_nothing_but_json`, `refreshed_metrics_hold_no_escape_sequence_outside_a_terminal` and `refreshed_metrics_take_the_place_of_the_last_ones_on_a_terminal` came with the fix."
+
+[[behaviour]]
+name = "`sozu connection-limit show` and `sozu subnet-connection-limit show` tell the limit that each worker applies"
+tests = []
+gap = "The initial state answered that the order was applied, without the limit. `what_the_workers_answer_to_a_question_reaches_the_client` and `the_connection_limits_of_each_worker_are_shown` came with the fix."

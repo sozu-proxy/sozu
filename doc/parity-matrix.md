@@ -21,7 +21,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [Protected health-check headers](#protected-health-check-headers) | 10 | 180 | 3 |  | 1 |
 | [Main process](#main-process) | 36 | 232 | 32 |  | 16 |
 | [Hot upgrade](#hot-upgrade) | 10 | 106 | 40 |  | 3 |
-| [Command line](#command-line) | 11 | 49 | 13 |  | 2 |
+| [Command line](#command-line) | 12 | 49 | 13 |  | 3 |
 | [`sozu top`](#sozu-top) | 9 | 52 | 2 |  |  |
 | [`sozu-client`](#sozu-client) | 11 | 16 |  |  | 6 |
 | [Connectors](#connectors) | 8 | 45 |  |  | 1 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1352 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1353 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -244,6 +244,7 @@ The arguments of `sozu`, and the requests they build. Every argument is also fol
 | The main process accepts the arguments an older or newer one starts it with<br><sub>`sozu::cli::tests::main_upgrade_accepts_*`</sub> | 1 |  |  |  |
 | `sozu cluster list` shows under each worker what it has, and marks a cluster that one of them lacks<br><sub>**Gap:** The initial state left the cell out when a worker had nothing, so the next ones moved to the left, and it compared only the workers that had the cluster. `a_worker_without_a_cluster_keeps_its_column_and_marks_the_row` and `a_frontend_is_marked_under_the_workers_that_have_it` came with the fix.</sub> |  |  |  |  |
 | `sozu --json metrics get` writes one JSON document and nothing else, and `--refresh` clears nothing but a terminal<br><sub>**Gap:** The initial state wrote an escape sequence before each answer, wherever it went. `the_metrics_in_json_are_nothing_but_json`, `refreshed_metrics_hold_no_escape_sequence_outside_a_terminal` and `refreshed_metrics_take_the_place_of_the_last_ones_on_a_terminal` came with the fix.</sub> |  |  |  |  |
+| `sozu connection-limit show` and `sozu subnet-connection-limit show` tell the limit that each worker applies<br><sub>**Gap:** The initial state answered that the order was applied, without the limit. `what_the_workers_answer_to_a_question_reaches_the_client` and `the_connection_limits_of_each_worker_are_shown` came with the fix.</sub> |  |  |  |  |
 
 ## `sozu top`
 

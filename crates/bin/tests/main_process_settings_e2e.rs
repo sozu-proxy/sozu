@@ -601,3 +601,48 @@ fn what_a_client_changed_is_there_at_the_next_start() {
     let line = lines.find(|line| line.contains("commands to file"));
     assert_eq!(line, None, "each save writes a line");
 }
+
+/// `sozu connection-limit show` and its twin for the subnets tell the limit that
+/// each worker applies: the one of the configuration file, then the last one that
+/// `set` gave.
+///
+/// TO SEE THIS RED: in `WorkerTask::on_finish`
+/// (`crates/bin/src/command/requests.rs`), answer `finish_ok` whatever the
+/// workers said. Measured: `No content` in place of the worker and its limit.
+#[test]
+#[ignore = "spawns the sozu binary with a worker"]
+fn the_connection_limits_of_each_worker_are_shown() {
+    let sozu = Sozu::start(
+        r#"
+max_connections_per_ip = 7
+max_connections_per_subnet = 70
+subnet_ipv4_prefix = 20
+subnet_ipv6_prefix = 56
+"#,
+    );
+    let shown = |command: &str| {
+        let answer = sozu.cli_ok(&[command, "show"]);
+        let (_, limits) = answer
+            .split_once("to all workers\n")
+            .expect("the line of a success, then the limits");
+        limits.to_owned()
+    };
+
+    for (set, limit, subnet_limit) in [(false, "7", "70"), (true, "12", "120")] {
+        if set {
+            sozu.cli_ok(&["connection-limit", "set", limit]);
+            sozu.cli_ok(&["subnet-connection-limit", "set", subnet_limit]);
+        }
+        assert_eq!(
+            shown("connection-limit"),
+            format!("Worker 0\nMax connections per (cluster, source-IP): {limit}\n")
+        );
+        assert_eq!(
+            shown("subnet-connection-limit"),
+            format!(
+                "Worker 0\nMax connections per (cluster, source-subnet): {subnet_limit}\n\
+                 Subnet prefixes: IPv4 /20, IPv6 /56\n"
+            )
+        );
+    }
+}

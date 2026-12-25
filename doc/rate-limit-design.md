@@ -445,9 +445,14 @@ Three mirrored verbs on `sozu subnet-connection-limit`:
 | `show`   | `QueryMaxConnectionsPerSubnet` (61)  | `MaxConnectionsPerSubnetLimit` (18) |
 | `remove` | `SetMaxConnectionsPerSubnet(0)` (60) | —                                   |
 
-`show` reports the two prefix lengths alongside the limit. They are
-boot-time only, so this reply is the only runtime surface that can tell
-an operator what the live cap is a cap *on*; a bare number would not.
+`show` reports the limit that each worker applies, because they can
+differ: a worker started after a `set` takes the limit of the file. The
+main process gives the replies of the workers to its client as they are,
+by worker id, in a `WorkerResponses`.
+
+The subnet twin reports the two prefix lengths alongside the limit. They
+are boot-time only, so this reply is the only runtime surface that can
+tell an operator what the live cap is a cap *on*; a bare number would not.
 
 The setter is **non-sticky** — it patches the worker's runtime value
 but does not write through to TOML. Operators must mirror the change

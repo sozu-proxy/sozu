@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:connection-limit-show -->
+
+### Fixed
+
+- `sozu connection-limit show` and `sozu subnet-connection-limit show` show the limit that each worker applies, and the prefixes of the subnets with the second one. They said that the order was applied, then `No content`: the main process asked the workers, and dropped their answers.
+
 <!-- changelog-slot:metrics-get-json -->
 
 ### Fixed
