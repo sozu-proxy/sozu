@@ -2710,6 +2710,9 @@ impl Server {
     }
 }
 
+/// The rights that an audit log file can have.
+const AUDIT_FILE_MODE: u32 = 0o640;
+
 /// Open the dedicated audit log file with `O_APPEND | O_CREAT` semantics
 /// and owner/group-only mode `0o640`. Group-readable lets an `audit` group
 /// tail the file via ACL without granting full write access. The file is
@@ -2719,9 +2722,10 @@ impl Server {
 /// PCI-DSS 10.5 hardening notes:
 /// 1. `OpenOptions::mode(0o640)` is honoured by Linux only when the file is
 ///    *created* by this open. Pre-existing files keep their previous mode.
-///    We therefore call `set_permissions(0o640)` after open so an existing
-///    `chmod 0644` from a sloppy install or a non-mode-preserving logrotate
-///    is corrected at boot.
+///    We therefore take the rights beyond `0o640` away after open so an
+///    existing `chmod 0644` from a sloppy install or a non-mode-preserving
+///    logrotate is corrected at boot. No right is ever added: an operator
+///    who created the file `0o600` keeps its group out.
 /// 2. `create_dir_all` runs under the inherited worker umask (default
 ///    `0o022` → directory `0o755`), which leaves the audit directory
 ///    world-traversable. `DirBuilderExt::mode(0o750)` is applied so newly
@@ -2730,6 +2734,8 @@ impl Server {
 /// 3. When the existing file's mode is wider than `0o640`, a `warn!` is
 ///    emitted alongside the corrective `chmod` so SOC tooling sees the
 ///    transition rather than discovering it via a file-system audit.
+/// 4. Only a regular file is corrected. The mode of a device such as
+///    `/dev/null` belongs to the whole machine.
 fn open_audit_log_file(path: &str) -> Result<File, IoError> {
     let path = Path::new(path);
     if let Some(parent) = path.parent() {
@@ -2737,37 +2743,26 @@ fn open_audit_log_file(path: &str) -> Result<File, IoError> {
         // Only newly created parents get 0o750; existing dirs are untouched.
         let _ = DirBuilder::new().recursive(true).mode(0o750).create(parent);
     }
-    let pre_existing = path.exists();
-    let pre_existing_mode = if pre_existing {
-        std::fs::metadata(path)
-            .ok()
-            .map(|m| m.permissions().mode() & 0o777)
-    } else {
-        None
-    };
     let file = OpenOptions::new()
         .append(true)
         .create(true)
-        .mode(0o640)
+        .mode(AUDIT_FILE_MODE)
         .open(path)?;
-    // Force-narrow the mode on pre-existing files. `mode(0o640)` above is a
-    // no-op when the file already exists, so without this `set_permissions`
-    // a pre-created `audit.log` with `0o644` (or wider) would silently
-    // bypass the PCI-DSS 10.5 control.
-    if let Some(prev) = pre_existing_mode
-        && prev != 0o640
-    {
-        if prev & !0o640 != 0 {
+    let metadata = file.metadata()?;
+    let mode = metadata.permissions().mode() & 0o777;
+    let narrowed = mode & AUDIT_FILE_MODE;
+    if metadata.is_file() && narrowed != mode {
+        warn!(
+            "audit log file {} pre-existed with mode 0o{:o} — narrowing to 0o{:o}",
+            path.display(),
+            mode,
+            narrowed
+        );
+        if let Err(e) = file.set_permissions(Permissions::from_mode(narrowed)) {
             warn!(
-                "audit log file {} pre-existed with mode 0o{:o} — narrowing to 0o640",
+                "could not narrow audit log file {} permissions to 0o{:o}: {:?}",
                 path.display(),
-                prev
-            );
-        }
-        if let Err(e) = file.set_permissions(Permissions::from_mode(0o640)) {
-            warn!(
-                "could not narrow audit log file {} permissions to 0o640: {:?}",
-                path.display(),
+                narrowed,
                 e
             );
         }
@@ -3576,6 +3571,63 @@ pub(super) mod tests {
     use sozu_lib::metrics::METRICS;
 
     use sozu_command_lib::proto::command::{PathRule, RulePosition, filtered_metrics};
+
+    /// An audit log file loses at the start the rights that are none of its
+    /// readers', and gains none: one that the operator created `0600` keeps its
+    /// group out. What it held stays.
+    ///
+    /// TO SEE THIS RED: in `open_audit_log_file`, narrow the mode to
+    /// `AUDIT_FILE_MODE` itself. Measured: `a file created 600 is now 640`.
+    #[test]
+    fn an_audit_log_file_never_gains_a_right() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        for (created, expected) in [
+            (0o600, 0o600),
+            (0o604, 0o600),
+            (0o640, 0o640),
+            (0o644, 0o640),
+            (0o660, 0o640),
+            (0o666, 0o640),
+        ] {
+            let path = directory.path().join(format!("{created:o}.log"));
+            std::fs::write(&path, "before\n").expect("create the file");
+            std::fs::set_permissions(&path, Permissions::from_mode(created)).expect("set its mode");
+
+            let target = path.to_str().expect("a UTF-8 path");
+            let mut file = open_audit_log_file(target).expect("open the file");
+            writeln!(file, "after").expect("write a line");
+
+            let mode = file.metadata().expect("its mode").permissions().mode() & 0o777;
+            assert_eq!(mode, expected, "a file created {created:o} is now {mode:o}");
+            let content = std::fs::read_to_string(&path).expect("read the file");
+            assert_eq!(content, "before\nafter\n");
+        }
+    }
+
+    /// The mode of a device or of a pipe is not one that Sōzu sets: as root, it
+    /// would close `/dev/null` to every other account of the machine.
+    ///
+    /// TO SEE THIS RED: in `open_audit_log_file`, narrow the mode without asking
+    /// `is_file`. Measured: `left: 416`, which is `0o640`.
+    #[test]
+    fn an_audit_target_that_is_no_regular_file_keeps_its_mode() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let path = directory.path().join("pipe");
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).expect("create a pipe");
+        std::fs::set_permissions(&path, Permissions::from_mode(0o666)).expect("set its mode");
+        // A pipe opens for a writer once it has a reader.
+        let _reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .expect("read the pipe");
+
+        let target = path.to_str().expect("a UTF-8 path");
+        let file = open_audit_log_file(target).expect("open the pipe");
+
+        let mode = file.metadata().expect("its mode").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o666);
+    }
 
     /// A process chooses its `comm`, newline included, and `peer_comm` hands
     /// it over as it is: only a caller that sanitises it may print it.

@@ -116,6 +116,11 @@ tests = []
 gap = "The initial state left out `answers`, `elide_x_real_ip`, `send_x_real_ip` and `hsts`. `the_audit_diff_names_the_answers_the_real_ip_flags_and_hsts` came with the fix."
 
 [[behaviour]]
+name = "The file of the audit trail loses the rights beyond `0640` at a start, gains none, and a target that is no regular file keeps its mode"
+tests = []
+gap = "The initial state set every existing target to `0640`, which opened a `0600` file to its group. `an_audit_log_file_never_gains_a_right` and `an_audit_target_that_is_no_regular_file_keeps_its_mode` came with the fix."
+
+[[behaviour]]
 name = "The audit trail says how an order ended when the main process stops before its workers answer"
 tests = []
 gap = "The initial state wrote no last line for such an order, and a state load or a protected health check has no other. `the_trail_of_an_order_has_its_end_when_the_main_process_stops_before` and a case of `a_protected_change_is_on_the_audit_trail_without_its_values` came with the fix, and the simulation `main_process_simulation` after it."
