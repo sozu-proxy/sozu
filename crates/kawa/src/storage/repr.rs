@@ -930,3 +930,76 @@ pub enum Version {
     V11,
     V20,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OCTETS: &[u8] = b"0123456789";
+
+    /// `234567`, held by each kind of store that can hold it.
+    fn stores() -> Vec<Store> {
+        let held = &OCTETS[2..8];
+        vec![
+            Store::new_slice(OCTETS, held),
+            Store::new_detached(OCTETS, held),
+            Store::Static(held),
+            Store::Alloc(OCTETS[..8].into(), 2),
+            #[cfg(feature = "rc-alloc")]
+            Store::Shared(OCTETS[..8].into(), 2),
+        ]
+    }
+
+    #[test]
+    fn every_kind_of_store_reads_and_cuts_its_octets_alike() {
+        assert_eq!(Store::Empty.len(), 0);
+        for store in stores() {
+            assert_eq!(store.len(), 6);
+            assert_eq!(store.data(OCTETS), b"234567");
+            assert_eq!(store.data_opt(OCTETS), Some(&b"234567"[..]));
+            assert_eq!(
+                store.clone().capture(OCTETS).data(b""),
+                b"234567",
+                "a captured store needs no buffer"
+            );
+            for at in 0..=6 {
+                let (before, after) = store.clone().split(at);
+                assert_eq!(before.data(OCTETS), &OCTETS[2..2 + at]);
+                assert_eq!(after.data(OCTETS), &OCTETS[2 + at..8]);
+                assert_eq!((before.len(), after.len()), (at, 6 - at));
+            }
+            for amount in 0..=8 {
+                let (left, rest) = store.clone().consume(amount);
+                assert_eq!(left, amount.saturating_sub(6));
+                assert_eq!(rest.is_none(), amount >= 6);
+                if let Some(rest) = rest {
+                    assert_eq!(rest.data(OCTETS), &OCTETS[2 + amount..8]);
+                }
+            }
+        }
+    }
+
+    /// A new value takes the place of the old one in the buffer when it fits there, and never
+    /// touches what is around it.
+    #[test]
+    fn every_kind_of_store_takes_a_new_value() {
+        for mut store in stores() {
+            for value in [&b"ABCDEF"[..], b"abc", b"longer than that"] {
+                let mut buffer = OCTETS.to_vec();
+                store.modify(&mut buffer, value);
+                assert_eq!(store.data(&buffer), value);
+                assert_eq!((&buffer[..2], &buffer[8..]), (&b"01"[..], &b"89"[..]));
+            }
+        }
+    }
+
+    /// A slice reads nothing from a buffer that does not hold it whole.
+    #[test]
+    fn a_slice_past_the_end_of_a_buffer_reads_nothing() {
+        let slice = Slice::new(OCTETS, &OCTETS[2..8]);
+        assert_eq!(slice.data_opt(&OCTETS[..8]), Some(&b"234567"[..]));
+        for end in 0..8 {
+            assert_eq!(slice.data_opt(&OCTETS[..end]), None);
+        }
+    }
+}

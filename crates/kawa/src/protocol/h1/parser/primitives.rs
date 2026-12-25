@@ -635,6 +635,21 @@ mod tests {
         }
     }
 
+    /// Two things that [`super::super::parse`] never asks for, but another caller
+    /// may: it refuses an empty target before it reads it, and it reads the line
+    /// end of a chunk apart from the size of the next one.
+    #[test]
+    fn an_empty_target_and_a_chunk_behind_another() {
+        for method in ["GET", "OPTIONS", "CONNECT"] {
+            test_url(method, "", ("", "/"));
+        }
+        let read = (&b"rest"[..], (&b"1a"[..], 26));
+        assert_eq!(parse_chunk_header(true, b"1a\r\nrest"), Ok(read));
+        assert_eq!(parse_chunk_header(false, b"\r\n1a\r\nrest"), Ok(read));
+        assert!(parse_chunk_header(true, b"\r\n1a\r\nrest").is_err());
+        assert!(parse_chunk_header(false, b"1a\r\nrest").is_err());
+    }
+
     #[test]
     fn test_asterisk_form() {
         // server-wide:

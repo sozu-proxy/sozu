@@ -775,6 +775,48 @@ fn a_smallest_size_equal_to_the_last_is_signalled_once() {
     assert!(entries(decoder.table()).is_empty());
 }
 
+/// A smallest size that does not fit in the 5 bits of its prefix takes several
+/// octets, as the last size does. The peer reads both, and the caller is told
+/// that there are two.
+#[test]
+fn a_smallest_size_of_any_length_is_signalled() {
+    for smallest in [0, 15, 30, 31, 100, 158, 159, 2048] {
+        let mut encoder = Encoder::new();
+        encoder.change_max_table_size(smallest);
+        encoder.change_max_table_size(4096);
+        let mut block = Vec::new();
+        assert_eq!(encoder.encode_size_updates_into(4096, &mut block), 2);
+        let mut sizes = Vec::new();
+        let mut position = 0;
+        while position < block.len() {
+            assert_eq!(block[position] & 0xe0, 0x20, "a size update: {block:02x?}");
+            let (size, octets) = decode_integer(&block[position..], 5).expect("a size");
+            sizes.push(size);
+            position += octets;
+        }
+        assert_eq!(sizes, [smallest, 4096], "{block:02x?}");
+    }
+}
+
+/// RFC 7541 §5.1: an integer ends with the first octet whose high bit is clear,
+/// and one that could hold the end of the number is that octet.
+#[test]
+fn an_integer_takes_no_octet_for_nothing() {
+    for (value, encoded) in [
+        (30, &[0x1e][..]),
+        (31, &[0x1f, 0x00]),
+        (31 + 127, &[0x1f, 0x7f]),
+        (31 + 128, &[0x1f, 0x80, 0x01]),
+        (31 + (1 << 14) - 1, &[0x1f, 0xff, 0x7f]),
+        (31 + (1 << 14), &[0x1f, 0x80, 0x80, 0x01]),
+    ] {
+        let mut out = Vec::new();
+        encode_integer(value, 5, 0, &mut out);
+        assert_eq!(out, encoded, "{value}");
+        assert_eq!(decode_integer(encoded, 5), Ok((value, encoded.len())));
+    }
+}
+
 /// The default policy keeps the bytes `loona-hpack` sent: a field found whole
 /// is indexed, a name found is a literal without indexing, and only a field
 /// with a new name enters the dynamic table.
@@ -933,6 +975,32 @@ fn a_steady_state_block_allocates_nothing() {
     out.clear();
     encoder.encode_into(headers.iter().copied(), &mut out);
     assert_eq!(allocations() - before, 0);
+}
+
+/// Criterion: the scratch buffer of a decoder is at most twice the longest string that it read, and
+/// is given back when it is larger than what its owner keeps.
+#[test]
+fn a_scratch_buffer_grown_past_the_limit_is_given_back() {
+    const LENGTH: usize = 10_000;
+    let mut block = Vec::new();
+    let value = [b'a'; LENGTH];
+    Encoder::new().encode_field(
+        b"x-long",
+        &value,
+        Representation::WithoutIndexing,
+        true,
+        &mut block,
+    );
+    let mut decoder = Decoder::new();
+    let mut allocations_of_a_block = |retain| {
+        decoder.shrink_scratch(retain);
+        let before = allocations();
+        decoder.decode_with_cb(&block, |_, _| {}).expect("decodes");
+        allocations() - before
+    };
+    assert!(allocations_of_a_block(0) > 0, "the string grows the buffer");
+    assert_eq!(allocations_of_a_block(2 * LENGTH), 0, "it is kept");
+    assert!(allocations_of_a_block(LENGTH / 2) > 0, "it was given back");
 }
 
 /// A seeded, deterministic simulation: one sozu encoder and one sozu decoder

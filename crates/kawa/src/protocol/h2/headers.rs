@@ -3357,6 +3357,24 @@ mod tests {
         assert!(!host_matches_authority(b"[2001:db8::2]:8443", address));
     }
 
+    /// RFC 3986 §3.2.3: a port is made of digits. One is enough, and with
+    /// anything else among them, what follows the colon is no port.
+    #[test]
+    fn a_port_is_one_digit_or_more_and_nothing_else() {
+        for host in ["example.com", "[::1]"] {
+            for port in [":8", ":80", ":8443"] {
+                let value = format!("{host}{port}");
+                assert_eq!(strip_port(value.as_bytes()), host.as_bytes(), "{value}");
+            }
+            for no_port in [":", ":x", ":x8", ":8x", ":80x80"] {
+                let value = format!("{host}{no_port}");
+                assert_eq!(strip_port(value.as_bytes()), value.as_bytes(), "{value}");
+            }
+        }
+        // The port of an address in brackets comes right behind them.
+        assert_eq!(strip_port(b"[::1]x:80"), b"[::1]x:80");
+    }
+
     #[test]
     fn test_handle_header_host_matches_authority_is_deduplicated() {
         let kawa = decode_request_headers(
@@ -4116,6 +4134,213 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A path that holds a space or a fragment is refused, and it is not kept for
+    /// the access log.
+    #[test]
+    fn a_path_with_a_space_or_a_fragment_is_told() {
+        for path in [&b"/a b"[..], b"/a ", b"/a#b"] {
+            let fields = request_line_with(b":path", path);
+            assert_eq!(
+                head_error(Kind::Request, &fields, true, NO_FIELD_LIMIT),
+                (vec![RejectReason::InvalidPath], FieldBlockError::Malformed)
+            );
+            let (_, _, kawa) = decode_block(Kind::Request, &fields, true);
+            assert!(matches!(
+                kawa.detached.status_line,
+                StatusLine::Request {
+                    path: Store::Empty,
+                    ..
+                }
+            ));
+        }
+    }
+
+    /// A request without a method is no CONNECT, and no OPTIONS that could ask
+    /// for `*`.
+    #[test]
+    fn a_request_without_a_method_is_malformed() {
+        for (path, error) in [
+            (&b"/"[..], FieldBlockError::Malformed),
+            (b"*", FieldBlockError::InvalidPathForm),
+        ] {
+            let mut fields = request_line_with(b":path", path);
+            fields.retain(|(name, _)| *name != b":method");
+            assert_eq!(
+                head_error(Kind::Request, &fields, true, NO_FIELD_LIMIT),
+                (vec![], error)
+            );
+        }
+    }
+
+    /// No pseudo-header follows a field (RFC 9113 §8.3), `cookie` and `host`
+    /// included, which are not stored with the others.
+    #[test]
+    fn no_pseudo_header_follows_a_field() {
+        let refused = (
+            vec![RejectReason::PseudoAfterRegular],
+            FieldBlockError::Malformed,
+        );
+        for field in [
+            (&b"cookie"[..], &b"a=1"[..]),
+            (b"host", b"example.com"),
+            (b"x-a", b"1"),
+        ] {
+            let mut fields = REQUEST.to_vec();
+            fields.insert(3, field);
+            let error = head_error(Kind::Request, &fields, true, NO_FIELD_LIMIT);
+            assert_eq!(error, refused, "{field:?}");
+        }
+        let fields = [(&b"x-a"[..], &b"1"[..]), (b":status", b"200")];
+        let error = head_error(Kind::Response, &fields, true, NO_FIELD_LIMIT);
+        assert_eq!(error, refused);
+    }
+
+    /// A status is three digits (RFC 9110 §15), and nothing a parser of numbers
+    /// would take as well.
+    #[test]
+    fn a_status_that_is_not_three_digits_is_told() {
+        for status in [&b"20"[..], b"2000", b"0200", b"+20", b"2 0", b"20x"] {
+            assert_eq!(
+                head_error(
+                    Kind::Response,
+                    &[(b":status", status)],
+                    true,
+                    NO_FIELD_LIMIT
+                ),
+                (
+                    vec![RejectReason::InvalidStatus],
+                    FieldBlockError::Malformed
+                ),
+                "{status:?}"
+            );
+        }
+    }
+
+    /// The field that passes the limit is only counted: what it holds is no
+    /// reason of its own.
+    #[test]
+    fn a_field_past_the_limit_is_not_looked_at() {
+        let mut fields = REQUEST.to_vec();
+        fields.push((b"x-a", b"\r\n"));
+        let limits = FieldBlockLimits {
+            max_fields: 4,
+            ..NO_FIELD_LIMIT
+        };
+        assert_eq!(
+            head_error(Kind::Request, &fields, true, limits),
+            (
+                vec![RejectReason::TooManyHeaderFields],
+                FieldBlockError::TooManyFields { count: 5, max: 4 }
+            )
+        );
+    }
+
+    /// The crumb of a cookie that passes the limit is not stored, and those
+    /// behind it are not read.
+    #[test]
+    fn the_crumbs_past_the_limit_are_not_stored() {
+        let mut fields = REQUEST.to_vec();
+        fields.push((b"cookie", b"a=1; b=2; c=3; d=4; e=5"));
+        let limits = FieldBlockLimits {
+            max_fields: 6,
+            ..NO_FIELD_LIMIT
+        };
+        assert_eq!(
+            head_error(Kind::Request, &fields, true, limits),
+            (
+                vec![RejectReason::TooManyHeaderFields],
+                FieldBlockError::TooManyFields { count: 7, max: 6 }
+            )
+        );
+        let (_, _, kawa) = decode_block_within(Kind::Request, &fields, true, limits);
+        assert_eq!(kawa.detached.jar.len(), 2);
+    }
+
+    /// Only 100 to 199 are interim (RFC 9110 §15.2). Such a response is whole with
+    /// its head, but does not end its stream, and it has no length. Those next to
+    /// them are ordinary: 099, which has no meaning, is read as it is.
+    #[test]
+    fn a_response_is_interim_from_100_to_199() {
+        for (status, interim) in [
+            (&b"099"[..], false),
+            (b"100", true),
+            (b"199", true),
+            (b"200", false),
+        ] {
+            let fields = [(&b":status"[..], status), (b"content-length", b"5")];
+            let (report, result, kawa) = decode_block(Kind::Response, &fields, false);
+            assert_eq!(result, Ok(()), "{status:?}");
+            assert_eq!(report.content_length_elided, interim, "{status:?}");
+            assert_eq!(kawa.is_terminated(), interim, "{status:?}");
+            let body = if interim {
+                BodySize::Empty
+            } else {
+                BodySize::Length(5)
+            };
+            assert_eq!(kawa.body_size, body, "{status:?}");
+
+            let (_, result, _) = decode_block(Kind::Response, &fields[..1], true);
+            let expected = if interim {
+                Err((H2Error::ProtocolError, false))
+            } else {
+                Ok(())
+            };
+            assert_eq!(result, expected, "{status:?}");
+        }
+    }
+
+    /// The callback knows that a request was a HEAD, and marks its response as whole.
+    /// The stream still goes on until the backend ends it, except behind an interim
+    /// response, which is whole with its head.
+    #[test]
+    fn a_response_to_head_waits_for_the_end_of_its_stream() {
+        struct ToHead;
+        impl ParserCallbacks<Storage> for ToHead {
+            fn on_headers(&mut self, kawa: &mut Message) {
+                kawa.parsing_phase = ParsingPhase::Terminated;
+            }
+        }
+        for (status, phase) in [
+            (&b"099"[..], ParsingPhase::Body),
+            (b"100", ParsingPhase::Terminated),
+            (b"199", ParsingPhase::Terminated),
+            (b"200", ParsingPhase::Body),
+        ] {
+            let mut kawa = make_kawa(Kind::Response);
+            let (_, result) = decode_head(
+                &mut Decoder::new(),
+                &mut kawa,
+                &encode([(&b":status"[..], status)]),
+                false,
+                NO_FIELD_LIMIT,
+                &mut ToHead,
+            );
+            assert_eq!((result, kawa.parsing_phase), (Ok(()), phase), "{status:?}");
+        }
+    }
+
+    /// A message whose head ends its stream has a body of length 0, unless it can
+    /// have none. HTTP/2 carries no reason phrase (RFC 9113 §8.3.2), so a response
+    /// gets one for HTTP/1.1.
+    #[test]
+    fn a_head_that_ends_its_stream_has_a_length_of_zero() {
+        let (_, result, kawa) = decode_block(Kind::Request, &REQUEST, true);
+        assert_eq!((result, kawa.body_size), (Ok(()), BodySize::Length(0)));
+        for (status, body, head) in [
+            (
+                &b"200"[..],
+                BodySize::Length(0),
+                "HTTP/1.1 200 FromH2\r\nContent-Length: 0\r\n\r\n",
+            ),
+            (b"204", BodySize::Empty, "HTTP/1.1 204 FromH2\r\n\r\n"),
+            (b"304", BodySize::Empty, "HTTP/1.1 304 FromH2\r\n\r\n"),
+        ] {
+            let (_, result, mut kawa) = decode_block(Kind::Response, &[(b":status", status)], true);
+            assert_eq!((result, kawa.body_size), (Ok(()), body), "{status:?}");
+            assert_eq!(h1_head(&mut kawa), head);
         }
     }
 

@@ -651,4 +651,74 @@ mod tests {
         let last_stream_id = u32::from_be_bytes([buf[9], buf[10], buf[11], buf[12]]);
         assert_eq!(last_stream_id, 0x7FFF_FFFF);
     }
+
+    /// What `generate` writes in a large enough buffer.
+    fn written(
+        generate: impl FnOnce(&mut [u8]) -> Result<(&mut [u8], usize), GenError>,
+    ) -> Vec<u8> {
+        let mut buf = [0xff; 64];
+        let (rest, size) = generate(&mut buf).expect("the buffer is large enough");
+        assert_eq!(
+            rest.len(),
+            64 - size,
+            "the rest of the buffer is given back"
+        );
+        buf[..size].to_vec()
+    }
+
+    /// Every octet of the control frames, as RFC 9113 §6 lays them out. The reserved bit of a
+    /// window increment and of a last stream is not written.
+    #[test]
+    fn control_frames_follow_the_layout_of_the_rfc() {
+        assert_eq!(
+            written(|buf| gen_ping_acknowledgement(buf, b"12345678")),
+            [0, 0, 8, 6, 1, 0, 0, 0, 0, b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8']
+        );
+        assert_eq!(
+            written(|buf| gen_rst_stream(buf, 5, H2Error::Cancel)),
+            [0, 0, 4, 3, 0, 0, 0, 0, 5, 0, 0, 0, 8]
+        );
+        assert_eq!(
+            written(|buf| gen_window_update(buf, 5, 0x8001_0203)),
+            [0, 0, 4, 8, 0, 0, 0, 0, 5, 0, 1, 2, 3]
+        );
+        assert_eq!(
+            written(|buf| gen_goaway(buf, 0x8000_0007, H2Error::EnhanceYourCalm)),
+            [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 11]
+        );
+    }
+
+    /// Each setting goes out under its own identifier (RFC 9113 §6.5.2, RFC 8441 §3, RFC 9218 §2.1).
+    #[test]
+    fn a_settings_frame_names_each_setting() {
+        let settings = H2Settings {
+            settings_header_table_size: 0x01_02_03_04,
+            settings_enable_push: false,
+            settings_max_concurrent_streams: 300,
+            settings_initial_window_size: 400_000,
+            settings_max_frame_size: 500_000,
+            settings_max_header_list_size: 600_000,
+            settings_enable_connect_protocol: true,
+            settings_no_rfc7540_priorities: true,
+        };
+        let entries: [(u16, u32); 8] = [
+            (1, 0x01_02_03_04),
+            (2, 0),
+            (3, 300),
+            (4, 400_000),
+            (5, 500_000),
+            (6, 600_000),
+            (8, 1),
+            (9, 1),
+        ];
+        let mut expected = vec![0, 0, 48, 4, 0, 0, 0, 0, 0];
+        for (identifier, value) in entries {
+            expected.extend_from_slice(&identifier.to_be_bytes());
+            expected.extend_from_slice(&value.to_be_bytes());
+        }
+        let mut buf = [0xff; 57];
+        let (rest, size) = gen_settings(&mut buf, &settings).expect("the buffer is large enough");
+        assert_eq!((rest.len(), size), (0, 57));
+        assert_eq!(buf[..], expected);
+    }
 }

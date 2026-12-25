@@ -524,6 +524,20 @@ mod tests {
         }
     }
 
+    /// A response whose last coding is another one ends where the connection does
+    /// (RFC 9112 §6.3 rule 4), and its content is still cut in the chunks that
+    /// `Transfer-Encoding` names first: neither goes.
+    #[test]
+    fn chunks_under_another_coding_are_left_alone() {
+        const WIRE: &str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, x\r\n\r\n0\r\n\r\n";
+        let mut buf = [0; 128];
+        let mut kawa = make_kawa(Kind::Response, &mut buf);
+        parse_into(&mut kawa, WIRE);
+        assert_eq!(kawa.body_size, BodySize::Empty);
+        drop_chunked_framing(&mut kawa);
+        assert_eq!(written(&mut kawa), WIRE);
+    }
+
     /// Only a body without framing ends with the connection. What was read of
     /// another stays queued, for a caller that wants to forward it.
     #[test]
