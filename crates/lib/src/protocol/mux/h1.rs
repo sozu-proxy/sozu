@@ -233,6 +233,10 @@ enum H1ReadTarget {
     /// Read once into [`ConnectionH1::read_space`], which is never empty, and
     /// hand what came to [`ConnectionH1::handle_read`].
     Fill { stream_id: GlobalStreamId },
+    /// The buffer is full of a response that nothing has parsed. Do not read,
+    /// and tell [`ConnectionH1::handle_read`] that nothing came: it parses what
+    /// is there.
+    Parse { stream_id: GlobalStreamId },
 }
 
 /// What [`ConnectionH1::poll_write_target`] wants its caller to do.
@@ -689,6 +693,14 @@ impl ConnectionH1 {
                 self.parked_on_buffer_pressure && !self.readiness.event.is_readable(),
                 "parking on buffer pressure must clear the READABLE event"
             );
+            // What a backend sends behind an interim head waits in the buffer
+            // for that head to leave, and is read into the room of what left of
+            // it. It may fill the buffer from its very start then: no write
+            // makes room until it is parsed, and no read is left to have it
+            // parsed.
+            if self.position.is_client() && kawa.is_initial() {
+                return H1ReadTarget::Parse { stream_id };
+            }
             return H1ReadTarget::Done(MuxResult::Continue);
         }
 
@@ -2488,18 +2500,19 @@ impl<Front: transport::Transport> H1Shell<Front> {
             // Before `arm_timeout`: the linger deadline is never pushed out.
             return self.drain_linger(context.now);
         }
-        match self.core.poll_read_target(context) {
-            H1ReadTarget::Done(result) => result,
+        let (stream_id, size, status, reset) = match self.core.poll_read_target(context) {
+            H1ReadTarget::Done(result) => return result,
             H1ReadTarget::Fill { stream_id } => {
                 let space = self.core.read_space(context, stream_id);
                 let (size, status) = self.socket.socket_read(space);
-                let reset = self.socket.was_reset();
-                let step = self
-                    .core
-                    .handle_read(context, endpoint, stream_id, size, status, reset);
-                self.settled(step)
+                (stream_id, size, status, self.socket.was_reset())
             }
-        }
+            H1ReadTarget::Parse { stream_id } => (stream_id, 0, SocketResult::WouldBlock, false),
+        };
+        let step = self
+            .core
+            .handle_read(context, endpoint, stream_id, size, status, reset);
+        self.settled(step)
     }
 
     /// Drive one write pass: at most one write, between
@@ -7169,6 +7182,10 @@ mod tests {
 
         fn local_rtt(&self) -> Option<Duration> {
             None
+        }
+
+        fn is_http2(&self, _: mio::Token) -> bool {
+            false
         }
 
         fn end_stream<L: ListenerHandler + L7ListenerHandler>(

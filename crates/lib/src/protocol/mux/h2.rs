@@ -2190,6 +2190,27 @@ impl ConnectionH2 {
             .set_expect_read(Some((H2StreamId::Zero, 9)));
     }
 
+    /// The frame that was dropped as it came is over, or never comes whole.
+    ///
+    /// The writable arm of `Discard` withdraws WRITABLE (see
+    /// `Self::dispatch_writable_state`), and it also swallows what armed it
+    /// while the payload was being read: a response a backend queued on another
+    /// stream, a parked write, a frame queued behind the RST_STREAM. Those
+    /// wake-ups are edges that do not come back, so raise one for the write pass
+    /// `Header` runs. It settles in that pass: `finalize_write` withdraws the
+    /// interest again once nothing is left.
+    fn end_discard(&mut self) {
+        debug_assert!(
+            matches!(self.state, H2State::Discard) && self.discarded_field_block.is_none(),
+            "only a frame that is dropped ends this way, its field block decoded or given up"
+        );
+        self.attribute_bytes_to_overhead();
+        self.expect_header();
+        if !self.readiness.interest.is_writable() {
+            self.readiness.arm_writable();
+        }
+    }
+
     /// Process the `H2State::Header` state: parse a 9-byte frame header from
     /// `self.zero`, validate the stream, create new streams if needed, and
     /// transition to `H2State::Frame` for the payload.
@@ -2966,7 +2987,21 @@ impl ConnectionH2 {
                 self.metric_events.push(event);
                 self.bytes.zero_bytes_read += size;
                 self.input_ended |= matches!(status, SocketResult::Closed | SocketResult::Error);
-                if update_readiness_after_read(size, status, &mut self.readiness) {
+                // The rest of a frame that is dropped never comes once the peer
+                // has ended the connection, and the streams wait for its end to
+                // write. The last octets can come with that end: a TLS
+                // connection answers both at once (`FrontRustls::socket_read`).
+                let missing = self.stream_table.expect_read().map_or(0, |(_, left)| left);
+                let cut_short =
+                    self.input_ended && matches!(self.state, H2State::Discard) && size < missing;
+                let nothing_came = update_readiness_after_read(size, status, &mut self.readiness);
+                if nothing_came || cut_short {
+                    if cut_short {
+                        if self.discarded_field_block.take().is_some() {
+                            kawa.storage.clear();
+                        }
+                        self.end_discard();
+                    }
                     if matches!(self.position, Position::Server)
                         && self.drain.draining()
                         && matches!(status, SocketResult::Closed | SocketResult::Error)
@@ -3054,19 +3089,7 @@ impl ConnectionH2 {
                     }
                     kawa.storage.clear();
                 }
-                self.attribute_bytes_to_overhead();
-                self.expect_header();
-                // The writable arm of `Discard` withdraws WRITABLE (see
-                // `Self::dispatch_writable_state`), and it also swallows what
-                // armed it while the payload was being read: a response a
-                // backend queued on another stream, a parked write, a frame
-                // queued behind the RST_STREAM. Those wake-ups are edges
-                // that do not come back, so raise one for the write pass
-                // `Header` runs. It settles in that pass: `finalize_write`
-                // withdraws the interest again once nothing is left.
-                if !self.readiness.interest.is_writable() {
-                    self.readiness.arm_writable();
-                }
+                self.end_discard();
             }
             (H2State::ClientPreface, Position::Server) => {
                 let i = kawa.storage.data();
@@ -5569,8 +5592,9 @@ impl ConnectionH2 {
     /// Per-stream idle deadlines guarantee each stream terminates if it stops making
     /// forward progress, regardless of connection-level liveness.
     ///
-    /// Timed-out streams receive RST_STREAM(CANCEL) and are immediately removed
-    /// from the streams map so they no longer count against MAX_CONCURRENT_STREAMS.
+    /// Timed-out streams receive RST_STREAM(CANCEL), or NO_ERROR behind a
+    /// complete response, and are immediately removed from the streams map so
+    /// they no longer count against MAX_CONCURRENT_STREAMS.
     /// Backend endpoints are notified and metrics are finalized.
     pub fn cancel_timed_out_streams<E, L>(&mut self, context: &mut Context<L>, endpoint: &mut E)
     where
@@ -5651,7 +5675,7 @@ impl ConnectionH2 {
             // `interest.insert(WRITABLE) + signal_pending_write` pair skipped
             // invariant 15.
             //
-            // The CANCEL is Sōzu's own decision (`RstOrigin::Local`), so it is
+            // The reset is Sōzu's own decision (`RstOrigin::Local`), so it is
             // not charged to the peer's MadeYouReset count: an idle stream is
             // also what a slow backend, a long poll or a paused download looks
             // like, and an idle stream pins one MAX_CONCURRENT_STREAMS slot for
@@ -5668,18 +5692,29 @@ impl ConnectionH2 {
             // connection error that takes down every stream of the shared
             // connection (sozu-proxy/sozu#1631, see the `Position::Client` arm
             // of `ConnectionH2::end_stream`).
+            let stream = self.stream_table.get(sid).map(|gid| &context.streams[gid]);
             let never_opened = matches!(self.position, Position::Client(..))
-                && self
-                    .stream_table
-                    .get(sid)
-                    .is_some_and(|gid| !context.streams[gid].front.consumed);
+                && stream.is_some_and(|stream| !stream.front.consumed);
+            // A client that was sent its whole response and does not end its
+            // request is told to keep the rest, without error (RFC 9113 §8.1).
+            let answered = self.position.is_server() && stream.is_some_and(is_answered);
+            // Once it ended it too, the stream is closed: the response only
+            // waits for the socket, and no frame may follow it (RFC 9113 §5.1).
+            let closed =
+                answered && stream.is_some_and(|stream| stream.front_received_end_of_stream);
+            let error = if answered {
+                H2Error::NoError
+            } else {
+                H2Error::Cancel
+            };
             let queued_before = self.control_tx.lifetime_queued();
-            if !never_opened {
-                let _ = self.enqueue_rst(sid, H2Error::Cancel, RstOrigin::Local);
+            let silent = never_opened || closed;
+            if !silent {
+                let _ = self.enqueue_rst(sid, error, RstOrigin::Local);
             }
             debug_assert!(
-                !never_opened || self.control_tx.lifetime_queued() == queued_before,
-                "a backend stream reaped before its HEADERS left must not be reset"
+                !silent || self.control_tx.lifetime_queued() == queued_before,
+                "a stream that the peer has not seen, or that is closed, must not be reset"
             );
 
             // Remove from streams map and recycle the context stream so the slot
@@ -8182,7 +8217,7 @@ impl ConnectionH2 {
     /// Every site that empties the queue goes through here or through
     /// [`Self::consume_output`], so `reads_wait_for_output` never outlives
     /// the output it waited on.
-    fn clear_output(&mut self) {
+    pub(super) fn clear_output(&mut self) {
         self.output.clear();
         if self.reads_wait_for_output {
             self.reads_wait_for_output = false;
@@ -8319,11 +8354,6 @@ impl ConnectionH2 {
                 self.relink_stream(*stream_id, *global_stream_id, context);
                 continue;
             }
-            // Remove from reverse index before transitioning away from Linked.
-            if let StreamState::Linked(token) = context.streams[*global_stream_id].state {
-                remove_backend_stream(&mut context.backend_streams, token, *global_stream_id);
-            }
-            let stream = &mut context.streams[*global_stream_id];
             // A stream above `last_stream_id` was not processed (RFC 9113
             // §6.8), but it is only replayable if its request can be sent
             // again. Once this connection encoded it, `front.out` holds
@@ -8331,56 +8361,51 @@ impl ConnectionH2 {
             // and its header blocks are gone: re-linked, those frames would
             // reach another backend connection of this session, possibly one
             // this frontend connection's other streams share (sozu#1632).
-            if stream.front.consumed {
-                // Request was already sent to this backend — we can't
-                // replay it. Use the linked token's readiness (via
-                // endpoint) so the RST_STREAM reaches the client.
+            let StreamState::Linked(token) = stream.state else {
+                warn!(
+                    "{} GOAWAY: stream {} not Linked, cannot notify frontend",
+                    log_context!(self),
+                    stream_id
+                );
+                self.retire_backend_stream(*stream_id, *global_stream_id, context);
+                continue;
+            };
+            // Remove from reverse index before transitioning away from Linked.
+            remove_backend_stream(&mut context.backend_streams, token, *global_stream_id);
+            let stream = &mut context.streams[*global_stream_id];
+            if stream.front.consumed && (endpoint.is_http2(token) || stream.back.consumed) {
+                // The request was sent to this backend. An HTTP/2 client hears
+                // that nobody looked at it, and may send it again (RFC 9113
+                // §8.7). A response of which a part has left can only be cut.
                 debug!(
                     "{} GOAWAY: stream {} already consumed, cannot retry",
                     log_context!(self),
                     stream_id
                 );
-                if let StreamState::Linked(token) = stream.state {
-                    let front_readiness = endpoint.readiness_mut(token);
-                    forcefully_terminate_answer(stream, front_readiness, H2Error::RefusedStream);
-                } else {
-                    warn!(
-                        "{} GOAWAY: stream {} consumed but not Linked, cannot notify frontend",
-                        log_context!(self),
-                        stream_id
-                    );
-                }
+                let front_readiness = endpoint.readiness_mut(token);
+                forcefully_terminate_answer(stream, front_readiness, H2Error::RefusedStream);
             } else {
-                // Encoded for this backend, not sent, not processed: answered
-                // with a whole 503 response rather than an error-terminated
-                // one. `forcefully_terminate_answer` leaves an empty response
-                // kawa in `Error`, which an H2 frontend turns into a
-                // RST_STREAM but an H1 frontend cannot write at all, so its
-                // client would wait for its timeout; this core cannot tell
-                // which frontend it serves. 503, not 502: the backend refused
-                // the request explicitly and did not process it (RFC 9110
-                // §15.6.4), which is what a draining GOAWAY means.
+                // Encoded for this backend and not sent, or sent for an
+                // HTTP/1.1 client: answered with a whole 503 response rather
+                // than an error-terminated one. `forcefully_terminate_answer`
+                // leaves an empty response kawa in `Error`, which an H2
+                // frontend turns into a RST_STREAM, but on which an H1 frontend
+                // closes the connection without a word. 503, not 502: the
+                // backend refused the request explicitly and did not process it
+                // (RFC 9110 §15.6.4), which is what a draining GOAWAY means.
                 debug!(
-                    "{} GOAWAY: stream {} encoded for this backend and unsent, answering 503",
+                    "{} GOAWAY: stream {} refused by this backend, answering 503",
                     log_context!(self),
                     stream_id
                 );
-                if let StreamState::Linked(token) = stream.state {
-                    let answers_rc = stream.answers.clone();
-                    let answers = answers_rc.borrow();
-                    let front_readiness = endpoint.readiness_mut(token);
-                    set_default_answer(stream, front_readiness, 503, &answers);
-                    debug_assert!(
-                        stream.state == StreamState::Unlinked && !stream.back.is_error(),
-                        "a refused, unsent request gets a whole answer, never a silent error"
-                    );
-                } else {
-                    warn!(
-                        "{} GOAWAY: stream {} encoded but not Linked, cannot notify frontend",
-                        log_context!(self),
-                        stream_id
-                    );
-                }
+                let answers_rc = stream.answers.clone();
+                let answers = answers_rc.borrow();
+                let front_readiness = endpoint.readiness_mut(token);
+                set_default_answer(stream, front_readiness, 503, &answers);
+                debug_assert!(
+                    stream.state == StreamState::Unlinked && !stream.back.is_error(),
+                    "a refused request gets a whole answer, never a silent error"
+                );
             }
             self.retire_backend_stream(*stream_id, *global_stream_id, context);
         }
@@ -15768,6 +15793,63 @@ pub(super) mod tests {
             .filter(|&&(_, _, id, _)| id == stream_id)
             .map(|&(kind, flags, ..)| (kind, flags & parser::FLAG_END_STREAM != 0))
             .collect()
+    }
+
+    /// The last frame of a response can wait for a client that stopped reading,
+    /// with its stream still on the table. Both sides have ended that stream: no
+    /// frame but PRIORITY may follow on it (RFC 9113 §5.1), so the reaper of
+    /// idle streams forgets it without a word. Any other one is reset, and the
+    /// client never reads both ends.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::cancel_timed_out_streams`, let
+    /// `closed` be `false`. RST_STREAM(NO_ERROR) then comes behind the response.
+    #[test]
+    fn an_idle_stream_that_both_sides_ended_is_not_reset() {
+        const BODY: &[u8] = &[b'b'; 100];
+        let mut ended_by_both = 0;
+        // Wherever the client stopped reading.
+        for taken in 0..200 {
+            let (_pool, mut connection, mut context, mut router, _peer) = two_requests_read(taken);
+            let first = connection.core.stream_table.get(1).expect("it is open");
+            queue_response_with_body(&mut connection, &mut context, first, BODY);
+            drive_both_ways(&mut connection, &mut context, &mut router);
+            if connection.core.stream_table.get(1).is_some() {
+                assert!(context.streams[first].front_received_end_of_stream);
+                ended_by_both += u32::from(is_answered(&context.streams[first]));
+            }
+
+            context.now += Duration::from_secs(31);
+            connection.cancel_timed_out_streams(&mut context, &mut EndpointClient(&mut router));
+            assert!(
+                connection.core.stream_table.is_empty(),
+                "premise: both streams were idle for too long"
+            );
+            connection.socket.budget = usize::MAX;
+            drive_both_ways(&mut connection, &mut context, &mut router);
+
+            let wire = &connection.socket.wire;
+            let frames = frames_of_stream(wire, 1);
+            let ends = |&(kind, end_stream): &(u8, bool)| kind == 3 || end_stream;
+            assert_eq!(
+                frames.iter().position(ends),
+                Some(frames.len() - 1),
+                "{taken} octets taken: the stream has one end, behind which nothing comes: \
+                 {frames:?}"
+            );
+            assert!(
+                frames.ends_with(&[(3, false)]) || data_on_wire(wire, 1) == BODY.len(),
+                "{taken} octets taken: a response that ends is whole: {frames:?}"
+            );
+            assert_eq!(
+                frames_of_stream(wire, 3),
+                [(3, false)],
+                "nobody answered this one"
+            );
+        }
+        assert!(
+            ended_by_both > 0,
+            "premise: the client stopped in the last frame"
+        );
     }
 
     /// The same block dropped while its stream stays parked:
@@ -24883,7 +24965,8 @@ pub(super) mod tests {
     /// because dropping either would close the connection under the handler
     /// being tested, and because together they are the only oracle for "the
     /// bytes actually arrived".
-    fn handshaken_front_rustls() -> (FrontRustls, std::net::TcpStream, rustls::ClientConnection) {
+    pub(in crate::protocol::mux) fn handshaken_front_rustls()
+    -> (FrontRustls, std::net::TcpStream, rustls::ClientConnection) {
         let provider = std::sync::Arc::new(crate::crypto::default_provider());
 
         let resolver = std::sync::Arc::new(crate::tls::MutexCertificateResolver::default());

@@ -38,7 +38,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [Metrics](#metrics) | 7 | 69 | 15 | 5 |  |
 | [Logs](#logs) | 5 | 43 | 3 |  |  |
 | [HTTP/1, reading requests](#http1-reading-requests) | 31 | 31 | 16 |  | 4 |
-| [HTTP/1, reading responses](#http1-reading-responses) | 15 | 7 | 18 |  |  |
+| [HTTP/1, reading responses](#http1-reading-responses) | 16 | 7 | 18 |  | 1 |
 | [HTTP/1, message framing](#http1-message-framing) | 26 | 19 | 21 |  | 3 |
 | [HTTP/1, trailers](#http1-trailers) | 12 | 13 | 13 |  |  |
 | [HTTP/1, connection fields](#http1-connection-fields) | 15 | 15 | 11 |  |  |
@@ -56,11 +56,11 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/2, writing messages](#http2-writing-messages) | 40 | 93 | 1 |  | 3 |
 | [HTTP/2, flow control](#http2-flow-control) | 35 | 42 | 14 | 3 | 1 |
 | [HTTP/2, scheduling and priorities](#http2-scheduling-and-priorities) | 38 | 65 | 17 |  | 2 |
-| [HTTP/2, streams](#http2-streams) | 37 | 41 | 26 | 3 |  |
+| [HTTP/2, streams](#http2-streams) | 38 | 41 | 26 | 3 | 1 |
 | [HTTP/2, GOAWAY and shutdown](#http2-goaway-and-shutdown) | 44 | 50 | 24 |  | 2 |
-| [HTTP/2, timeouts](#http2-timeouts) | 26 | 21 | 15 | 1 | 2 |
+| [HTTP/2, timeouts](#http2-timeouts) | 27 | 21 | 15 | 1 | 3 |
 | [HTTP/2, flood protection](#http2-flood-protection) | 65 | 81 | 19 |  | 4 |
-| [HTTP/2, backend connections](#http2-backend-connections) | 33 | 28 | 21 |  | 4 |
+| [HTTP/2, backend connections](#http2-backend-connections) | 35 | 28 | 21 |  | 6 |
 | [HTTP/2, errors and default answers](#http2-errors-and-default-answers) | 15 | 12 | 10 |  |  |
 | [HTTP/2, authority and routing](#http2-authority-and-routing) | 15 | 21 | 13 |  |  |
 | [HTTP/2, negotiation](#http2-negotiation) | 14 | 8 | 8 |  | 2 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 53 | 45 | 75 |  | 15 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1326 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1331 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -545,6 +545,7 @@ What a backend may answer, interim responses included.
 | An HTTP/1.0 backend response reaches an HTTP/1.1 client as HTTP/1.1<br><sub>`sozu_e2e::tests::mux_tests::test_h1_http10_close_delimited_response_is_forwarded_as_http11`</sub><br><sub>`sozu_e2e::tests::mux_tests::test_h1_http10_close_delimited_response_read_with_the_eof_is_forwarded_as_http11`</sub><br><sub>`sozu_e2e::tests::mux_tests::test_h1_http10_content_length_response_is_forwarded_as_http11`</sub><br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::an_http10_keep_alive_response_is_forwarded_as_http11`</sub><br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::an_http10_response_without_keep_alive_is_forwarded_as_http11_with_close`</sub> | 2 | 3 |  |  |
 | An interim response with another status than 100, 101 and 103, even an unassigned one such as 150, reaches an HTTP/1.1 client before the final response<br><sub>`sozu_e2e::tests::tests::test_h1_interim_102_and_final_in_one_write`</sub><br><sub>`sozu_e2e::tests::tests::test_h1_interim_102_before_final`</sub><br><sub>`sozu_e2e::tests::tests::test_h1_interim_150_before_final`</sub><br><sub>`sozu_e2e::tests::tests::test_h1_several_interims_and_final_in_one_write`</sub> |  | 4 |  |  |
 | Interim responses that a backend writes together with the final one are each forwarded to an HTTP/1.1 client, in order, before the final response<br><sub>`sozu_e2e::tests::tests::test_h1_interim_102_and_final_in_one_write`</sub><br><sub>`sozu_e2e::tests::tests::test_h1_interim_103_and_final_in_one_write`</sub><br><sub>`sozu_e2e::tests::tests::test_h1_several_interims_and_final_in_one_write`</sub> |  | 3 |  |  |
+| A large response that a backend writes together with an interim one reaches a client that is slow to take the interim one<br><sub>**Gap:** The initial state answered 504 once the backend timeout had passed. `a_response_that_fills_the_buffer_behind_an_interim_head_is_delivered` came with the fix.</sub> |  |  |  |  |
 | A request with Expect: 100-continue gets the final response of a backend that sends no 100 Continue first<br><sub>`sozu_e2e::tests::tests::test_http_behaviors`</sub> |  | 1 |  |  |
 | A response to HEAD that carries a Content-Length ends after its headers, and the next request on the connection is answered too<br><sub>`sozu_e2e::tests::tests::test_head`</sub> |  | 1 |  |  |
 
@@ -1202,6 +1203,7 @@ How a stream opens, ends and gives its slot back.
 | A configuration reload applies to the next request of an open connection, not to the one in progress<br><sub>`sozu_lib::protocol::mux::tests::a_listener_reload_between_two_streams_moves_only_the_second`</sub> | 1 |  |  |  |
 | A client that disconnects in the middle of an upload leaves the worker able to serve new connections<br><sub>`sozu_e2e::tests::h2_tests::test_h2_client_disconnect_mid_upload`</sub> |  | 1 |  |  |
 | A client that hangs up once its response is complete does not make the event loop spin<br><sub>`sozu_e2e::tests::h2_tests::test_h2_frontend_hangup_does_not_spin`</sub> |  | 1 |  |  |
+| A client that ends its side of the connection inside a frame that Sōzu ignores gets its other responses, and its session ends with them<br><sub>**Gap:** The initial state waited for the rest of that frame until a timeout. `a_client_that_ends_inside_a_dropped_frame_has_its_other_answers` came with the fix, and `a_dropped_frame_ends_with_the_last_octets_of_a_tls_client` for a client behind TLS.</sub> |  |  |  |  |
 | However its frames are split and interleaved, a connection never has more open streams than configured, and those past the limit are refused with REFUSED_STREAM<br><sub>`h2_simulation::h2_concurrent_stream_ceiling_holds_under_adversarial_interleaving`</sub><br><sub>`h2_simulation::h2_simulation_replays_known_seed`</sub><br><sub>`h2_simulation::h2_simulation_seed_sweep`</sub> |  |  | 3 |  |
 
 ## HTTP/2, GOAWAY and shutdown
@@ -1261,7 +1263,7 @@ Deadlines of a stream and of its connection.
 
 | Behaviour | Unit | E2E | Simulation | Fuzz |
 |---|--:|--:|--:|--:|
-| A stream idle past the stream idle timeout is reset with RST_STREAM(CANCEL), and not before, even if the client keeps pinging<br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_idle_stream_no_data_cancelled`</sub><br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_idle_stream_timeout_frees_slot`</sub><br><sub>`sozu_e2e::tests::h2_security_tests::e2e_h2_flow_per_stream_idle_timeout`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::per_stream_liveness_reaping_is_evaluated_against_the_connection_snapshot`</sub><br><sub>`sozu_lib::protocol::mux::h2_stream_table::tests::collect_timed_out_empty_when_all_fresh`</sub><br><sub>`sozu_lib::protocol::mux::h2_stream_table::tests::collect_timed_out_idle_takes_precedence_on_a_tie`</sub><br><sub>`sozu_lib::protocol::mux::h2_stream_table::tests::collect_timed_out_skips_untracked_and_already_rst_streams`</sub> | 4 | 3 |  |  |
+| A stream idle past the stream idle timeout is reset, and not before, even if the client keeps pinging: with CANCEL, or with NO_ERROR behind a whole response<br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_idle_stream_no_data_cancelled`</sub><br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_idle_stream_timeout_frees_slot`</sub><br><sub>`sozu_e2e::tests::h2_security_tests::e2e_h2_flow_per_stream_idle_timeout`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::per_stream_liveness_reaping_is_evaluated_against_the_connection_snapshot`</sub><br><sub>`sozu_lib::protocol::mux::h2_stream_table::tests::collect_timed_out_empty_when_all_fresh`</sub><br><sub>`sozu_lib::protocol::mux::h2_stream_table::tests::collect_timed_out_idle_takes_precedence_on_a_tie`</sub><br><sub>`sozu_lib::protocol::mux::h2_stream_table::tests::collect_timed_out_skips_untracked_and_already_rst_streams`</sub> | 4 | 3 |  |  |
 | A connection keeps serving new streams after one timed out<br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_idle_stream_timeout_frees_slot`</sub> |  | 1 |  |  |
 | A slow upload that keeps sending DATA outlives the stream idle timeout<br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_active_upload_survives_idle_timeout`</sub> |  | 1 |  |  |
 | A slow response that keeps sending DATA outlives the stream idle timeout<br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_slow_backend_idle_timeout_cancels`</sub> |  | 1 |  |  |
@@ -1275,6 +1277,7 @@ Deadlines of a stream and of its connection.
 | A window-blocked response is reset in time even if the client grants window credit one byte at a time<br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_window_stall_wu_drip_reaped`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::test_fc_stall_budget_wu_drip_ages_until_floor`</sub> | 1 | 1 |  |  |
 | A stream is no longer timed out as window-blocked once its window opens or a full frame goes out<br><sub>`sozu_lib::protocol::mux::h2::tests::test_fc_stall_budget_floor_clears`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::test_fc_stall_budget_open_window_always_clears`</sub> | 2 |  |  |  |
 | An upload blocked by the flow-control window of an HTTP/2 backend past the stream idle timeout ends the client stream instead of hanging<br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_backend_upload_window_stall_reaped`</sub> |  | 1 |  |  |
+| A client that is still sending a request when the timer of its backend fires keeps its connection if it has the whole response<br><sub>**Gap:** The initial state closed the connection, with the other requests on it. `a_backend_timeout_behind_a_whole_response_leaves_the_other_streams_alone` came with the fix.</sub> |  |  |  |  |
 | A connection paused because a stream's buffer is full reads again once that stream times out<br><sub>`sozu_lib::protocol::mux::h2::tests::reaping_a_stream_parked_on_buffer_pressure_resumes_reading`</sub> | 1 |  |  |  |
 | A client that keeps sending frames but never acknowledges Sōzu's SETTINGS gets GOAWAY(SETTINGS_TIMEOUT) after five seconds, and not before<br><sub>`sozu_e2e::tests::h2_clock_tests::test_h2_settings_ack_timeout_goaways_the_frontend`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::settings_ack_deadline_is_evaluated_against_the_connection_snapshot`</sub> | 1 | 1 |  |  |
 | A client that goes silent without acknowledging Sōzu's SETTINGS gets GOAWAY(SETTINGS_TIMEOUT) at five seconds, without waiting for the idle timeout<br><sub>`sozu_e2e::tests::h2_clock_tests::test_h2_settings_ack_timeout_goaways_a_silent_frontend`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::a_frontend_publishes_its_settings_ack_deadline_to_the_timer`</sub> | 1 | 1 |  |  |
@@ -1380,6 +1383,7 @@ Connections Sōzu opens in HTTP/2, and shares.
 | A request not yet encoded for an HTTP/2 backend that refuses it with GOAWAY is sent on another connection<br><sub>**Gap:** The unit tests cover requests already encoded, and the e2e test runs over HTTP/1.1 and accepts any outcome.</sub> |  |  |  |  |
 | A request already encoded for a backend that refuses it with GOAWAY is answered 503, not retried<br><sub>`sozu_lib::protocol::mux::h2::tests::a_request_encoded_for_a_backend_is_refused_on_goaway_not_relinked`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::an_h1_client_behind_a_goaway_refusing_its_encoded_request_gets_a_response`</sub> | 2 |  |  |  |
 | A request already sent to an HTTP/2 backend that refuses it with GOAWAY is reset with REFUSED_STREAM, not sent again<br><sub>**Gap:** No test makes a backend send GOAWAY below a request it has already received whole or in part.</sub> |  |  |  |  |
+| An HTTP/1.1 client whose request was already sent to an HTTP/2 backend that refuses it with GOAWAY gets a 503<br><sub>**Gap:** The initial state closed its connection without a word. `a_sent_request_that_a_goaway_refuses_is_refused_to_its_client` came with the fix.</sub> |  |  |  |  |
 | A request already encoded for a backend whose connection is lost is answered 502, never sent to another<br><sub>`sozu_lib::protocol::mux::h2::tests::a_request_encoded_for_a_lost_backend_is_answered_not_relinked`</sub><br><sub>`sozu_lib::protocol::mux::stream::tests::a_request_encoded_for_an_h2_backend_is_not_reconnected`</sub> | 2 |  |  |  |
 | The frames encoded for one backend connection are never sent on another<br><sub>`sozu_lib::protocol::mux::h2::tests::a_request_encoded_for_one_backend_never_reaches_another`</sub> | 1 |  |  |  |
 | A stream the backend never saw is forgotten without an RST_STREAM<br><sub>`sozu_lib::protocol::mux::h2::tests::a_backend_stream_ended_before_its_headers_left_is_not_reset`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::a_backend_stream_ended_before_the_preface_leaves_the_preface_first`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::a_backend_stream_ended_with_its_headers_parked_is_not_reset`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::a_backend_stream_reaped_before_its_headers_left_is_not_reset`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::a_backend_stream_whose_request_failed_before_its_headers_left_is_not_reset`</sub> | 5 |  |  |  |
@@ -1393,6 +1397,7 @@ Connections Sōzu opens in HTTP/2, and shares.
 | A backend request counts as in flight from the start of its stream until its end, however the stream ends<br><sub>`sozu_lib::protocol::mux::h2::tests::invariant_14_a_backend_provoked_stream_reset_releases_its_charge`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::invariant_14_a_timed_out_stream_releases_its_charge`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::invariant_14_an_inbound_goaway_releases_every_retired_charge`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::invariant_14_an_inbound_rst_stream_releases_its_charge`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::invariant_14_start_and_end_stream_balance`</sub> | 5 |  |  |  |
 | A stream refused by a full backend connection never counts as in flight<br><sub>`sozu_lib::protocol::mux::h2::tests::invariant_14_a_refused_start_stream_charges_nothing`</sub> | 1 |  |  |  |
 | The client's request ends within seconds, without hanging, when the backend disconnects in the middle of its response, however many times in a row<br><sub>`sozu_e2e::tests::h2_tests::test_h2_backend_disconnect_clean_error`</sub><br><sub>`sozu_e2e::tests::h2_tests::test_h2_backend_disconnect_no_linked_leak`</sub> |  | 2 |  |  |
+| A response sent in many small frames by an HTTP/2 backend that reads nothing, then closes, reaches the client whole<br><sub>**Gap:** The initial state cut it once too many WINDOW_UPDATE frames waited for that backend. `a_response_whose_h2_backend_left_without_reading_is_delivered` came with the fix.</sub> |  |  |  |  |
 | A backend that closes short of the content-length it announced leaves the worker able to serve<br><sub>`sozu_e2e::tests::h2_tests::test_h2_content_length_mismatch`</sub><br><sub>`sozu_e2e::tests::h2_tests::test_h2_rst_stream_on_backend_disconnect`</sub> |  | 2 |  |  |
 | A backend that answers and closes before reading a whole upload leaves the worker able to serve<br><sub>`sozu_e2e::tests::h2_tests::test_h2_backend_early_response`</sub> |  | 1 |  |  |
 | A backend that closes with many requests in flight leaves the worker able to serve<br><sub>`sozu_e2e::tests::h2_tests::test_h2_upstream_close_with_many_streams`</sub> |  | 1 |  |  |

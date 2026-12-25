@@ -8,14 +8,16 @@
 //!   streams on multiple backends — abrupt client disconnect produces clean
 //!   shutdown (no panic, no hang) and the worker can soft-stop.
 //! * [`test_h2_idle_stream_timeout_frees_slot`]: A stream held idle past the
-//!   per-stream deadline gets RST_STREAM(CANCEL) and frees its
+//!   per-stream deadline gets a RST_STREAM and frees its
 //!   MAX_CONCURRENT_STREAMS slot, allowing a new stream to open.
 //! * [`test_h2_active_upload_survives_idle_timeout`]: A POST stream that
 //!   trickles non-empty DATA frames past the idle timeout is NOT cancelled —
 //!   each DATA frame resets the per-stream idle timer.
 //! * [`test_h2_idle_stream_no_data_cancelled`]: A POST stream that sends no
-//!   DATA (only connection-level PINGs) is RST_STREAM(CANCEL)'d after the idle
-//!   timeout, proving the Slowloris guard remains effective.
+//!   DATA (only connection-level PINGs) is reset after the idle timeout,
+//!   proving the Slowloris guard remains effective. The code is NO_ERROR when
+//!   the backend has answered, and CANCEL when it has not
+//!   ([`test_h2_idle_unanswered_stream_is_cancelled`]).
 //! * [`test_h2_stranded_expect_write_survives_cancellation`]: When a stream is
 //!   cancelled by the per-stream idle timer while the write path is parked on
 //!   that stream's [`expect_write`], opening a new stream recycles the slot and
@@ -56,8 +58,8 @@ use crate::{
         h2_security_session::set_linger_zero,
         h2_utils::*,
         interim_response_tests::{
-            BUDGET, GET, RawFrame, accept, body_of, finish, frames_until, receive, request, send,
-            setup,
+            BUDGET, GET, H2_ERROR_CANCEL, POST, RawFrame, accept, body_of, finish, frames_until,
+            receive, request, send, setup,
         },
         provide_port, repeat_until_error_or,
         tests::create_local_address,
@@ -291,7 +293,8 @@ fn test_h2_session_teardown_clean_with_active_backends() {
 
 /// With h2_stream_idle_timeout_seconds=2, open a stream without sending
 /// END_STREAM, wait for the timeout to fire, then verify that:
-/// (a) the timed-out stream receives RST_STREAM(CANCEL)
+/// (a) the timed-out stream receives RST_STREAM(NO_ERROR): its backend answered
+///     the request before its end, so the client keeps that response
 /// (b) a new stream can be opened (slot was freed)
 fn try_h2_idle_stream_timeout_frees_slot() -> State {
     let front_port = provide_port();
@@ -375,7 +378,7 @@ fn try_h2_idle_stream_timeout_frees_slot() -> State {
     let _ = tls.flush();
     thread::sleep(Duration::from_millis(500));
 
-    // Read any pending frames — should contain RST_STREAM(CANCEL) for stream 1
+    // Read any pending frames — should contain RST_STREAM(NO_ERROR) for stream 1
     let data = read_all_available(&mut tls, Duration::from_millis(1000));
     let mut all_frames = parse_h2_frames(&data);
     log_frames("Idle timeout", &all_frames);
@@ -397,11 +400,11 @@ fn try_h2_idle_stream_timeout_frees_slot() -> State {
     // Merge all frames for checking
     all_frames.extend(frames_new.iter().cloned());
 
-    let cancel_code: u32 = 0x8; // CANCEL
-    let rst_cancel = extract_rst_streams(&all_frames)
+    let no_error_code: u32 = 0x0; // NO_ERROR
+    let rst_no_error = extract_rst_streams(&all_frames)
         .iter()
-        .any(|(sid, ec)| *sid == 1 && *ec == cancel_code);
-    println!("Stream 1 got RST_STREAM(CANCEL): {rst_cancel}");
+        .any(|(sid, ec)| *sid == 1 && *ec == no_error_code);
+    println!("Stream 1 got RST_STREAM(NO_ERROR): {rst_no_error}");
 
     // Expect a response on stream 3 (HEADERS frame)
     let got_response = all_frames
@@ -410,7 +413,7 @@ fn try_h2_idle_stream_timeout_frees_slot() -> State {
     println!("New stream 3 got response: {got_response}");
 
     let infra_ok = teardown(tls, front_port, worker, vec![backend]);
-    if infra_ok && rst_cancel && got_response {
+    if infra_ok && rst_no_error && got_response {
         State::Success
     } else {
         State::Fail
@@ -1329,8 +1332,9 @@ fn test_h2_active_upload_survives_idle_timeout() {
 
 /// With h2_stream_idle_timeout_seconds=2, open a POST stream without sending
 /// any DATA frames and only keep the connection alive with PINGs. The stream
-/// must receive RST_STREAM(CANCEL) — proving the Slowloris guard still works
-/// even after the idle-timeout-reset-on-DATA fix.
+/// must receive RST_STREAM — proving the Slowloris guard still works even after
+/// the idle-timeout-reset-on-DATA fix. Its code is NO_ERROR, because the
+/// backend answered the request before its end: the client keeps that response.
 fn try_h2_idle_stream_no_data_cancelled() -> State {
     let front_port = provide_port();
     let front_address = SocketAddress::new_v4(127, 0, 0, 1, front_port);
@@ -1413,19 +1417,19 @@ fn try_h2_idle_stream_no_data_cancelled() -> State {
         let _ = tls.flush();
     }
 
-    // Read all frames — should contain RST_STREAM(CANCEL) for stream 1
+    // Read all frames — should contain RST_STREAM(NO_ERROR) for stream 1
     let frames = collect_response_frames(&mut tls, 200, 5, 500);
     log_frames("Idle no-data stream", &frames);
 
-    let cancel_code: u32 = 0x8; // CANCEL
-    let got_rst_cancel = extract_rst_streams(&frames)
+    let no_error_code: u32 = 0x0; // NO_ERROR
+    let got_rst_no_error = extract_rst_streams(&frames)
         .iter()
-        .any(|(sid, ec)| *sid == 1 && *ec == cancel_code);
-    println!("Stream 1 got RST_STREAM(CANCEL): {got_rst_cancel}");
+        .any(|(sid, ec)| *sid == 1 && *ec == no_error_code);
+    println!("Stream 1 got RST_STREAM(NO_ERROR): {got_rst_no_error}");
 
     let infra_ok = teardown(tls, front_port, worker, vec![backend]);
 
-    if infra_ok && got_rst_cancel {
+    if infra_ok && got_rst_no_error {
         State::Success
     } else {
         State::Fail
@@ -1439,6 +1443,61 @@ fn test_h2_idle_stream_no_data_cancelled() {
             3,
             "H2 correctness: idle stream with no DATA is cancelled after timeout",
             try_h2_idle_stream_no_data_cancelled
+        ),
+        State::Success
+    );
+}
+
+/// The same upload with a backend that waits for its body before it answers.
+/// The client gets nothing for its request, so the code of the reset is CANCEL.
+///
+/// TO SEE THIS RED: in `ConnectionH2::cancel_timed_out_streams`
+/// (`crates/lib/src/protocol/mux/h2.rs`), send NO_ERROR whatever the backend
+/// has answered.
+fn try_h2_idle_unanswered_stream_is_cancelled() -> State {
+    let name = "H2-COR-IDLE-UNANSWERED";
+    let (worker, front_port, back_address) = setup_single_h1_backend_listener(name, Some(1));
+    let mut backend = SyncBackend::new(name, back_address, "");
+    backend.connect();
+    let mut tls = raw_h2_connection(([127, 0, 0, 1], front_port).into());
+    h2_handshake(&mut tls);
+    let post = H2Frame::headers(1, request(POST, "/upload"), true, false);
+    tls.write_all(&post.encode()).unwrap();
+    tls.flush().unwrap();
+    let asked = accept(&mut backend, 0) && receive(&mut backend, 0, "/upload", BUDGET);
+    // Sōzu looks at the age of its streams when the client sends something. A
+    // PING is no activity of the stream.
+    let deadline = Instant::now() + BUDGET;
+    let mut frames = Vec::new();
+    while !contains_rst_stream(&frames) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(200));
+        tls.write_all(&H2Frame::ping([0; 8]).encode()).unwrap();
+        tls.flush().unwrap();
+        frames.extend(frames_until(&mut tls, &|frames| !frames.is_empty()));
+    }
+    log_frames(name, &frames);
+    drop(tls);
+    finish(
+        worker,
+        name,
+        &[
+            ("the backend got the request", asked),
+            ("no response came", !contains_headers_response(&frames)),
+            (
+                "the stream is cancelled",
+                contains_rst_stream_with_error(&frames, 1, H2_ERROR_CANCEL),
+            ),
+        ],
+    )
+}
+
+#[test]
+fn test_h2_idle_unanswered_stream_is_cancelled() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "H2 correctness: an idle upload that nobody answered is cancelled",
+            try_h2_idle_unanswered_stream_is_cancelled
         ),
         State::Success
     );

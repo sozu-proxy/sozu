@@ -295,11 +295,18 @@ Declared in `h2.rs` (`pub enum H2State`):
   the discard ends with the interest down, on a frontend and on a backend
   connection alike. The write pass it earns settles through
   `FinalizeAction::Quiesce` when nothing is queued. A discard that ends in
-  `ConnectionH2::goaway` arms WRITABLE itself. Pinned by
+  `ConnectionH2::goaway` arms WRITABLE itself. A peer that ends its stream, or
+  resets it, inside the dropped frame ends the discard as well
+  (`ConnectionH2::end_discard`), also when its last octets come in the same
+  read, as they do over TLS: the rest of the frame never comes, and the other
+  streams of a client that only ended its side have their answers to receive.
+  Pinned by
   `a_discarded_field_block_still_in_flight_does_not_spin_the_loop_to_its_limit`,
   `a_discard_with_nothing_to_flush_withdraws_the_write_interest`,
-  `a_discard_with_tls_records_pending_keeps_the_write_interest` and
-  `the_end_of_a_discard_raises_the_write_interest_its_pass_withdrew`.
+  `a_discard_with_tls_records_pending_keeps_the_write_interest`,
+  `the_end_of_a_discard_raises_the_write_interest_its_pass_withdrew`,
+  `a_client_that_ends_inside_a_dropped_frame_has_its_other_answers` and
+  `a_dropped_frame_ends_with_the_last_octets_of_a_tls_client`.
 - **Discard does not skip HPACK.** HPACK field-compression state is scoped to
   the *connection* (RFC 9113 §4.3), not the stream, so the bytes `Discard`
   drops on a refused stream are still a field block the peer's encoder has
@@ -1662,7 +1669,12 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
   vector is closed). The progress accumulator is kept in lockstep with
   `stream_fc_stalled_since` at every arm/clear/evict site.
 
-- Action (both): queue `RST_STREAM(CANCEL)` via `enqueue_rst`, remove the wire-id
+- Action (both): queue `RST_STREAM(CANCEL)` via `enqueue_rst`. Behind a complete
+  response the code is NO_ERROR, on a frontend stream: its client only never
+  ended its request (RFC 9113 §8.1). Once the client ended it too, nothing is
+  queued: the stream is closed, and the end of the response waits for the socket
+  (§5.1). Pinned by `an_idle_answered_request_is_reset_without_error` and
+  `an_idle_stream_that_both_sides_ended_is_not_reset` (`h2.rs`). Then remove the wire-id
   mapping, mark the stream `Recycle` (on `Position::Server`; the `Position::Client`
   reap is finalized through the linked frontend's `end_stream`), notify the linked
   endpoint. The access-log reason discriminates them — `"H2::IdleTimeout"` vs
@@ -1671,7 +1683,7 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
   `MuxState::timeout`, so a fully-silent peer — which never triggers a read
   event — still has its window-stalled stream reaped; the timeout path consults
   `ConnectionH2::has_pending_control_write` and sets `should_write` so the queued
-  `RST_STREAM(CANCEL)` is flushed to the peer before close (`has_pending_write`
+  RST_STREAM is flushed to the peer before close (`has_pending_write`
   intentionally ignores `pending_rst_streams` because it gates connection close).
 - **Does** go through `enqueue_rst` (dedupe, pending-queue bound, `WRITABLE`
   arming — security review LISA-001; see §8.2) and feeds
@@ -1724,6 +1736,11 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
   timeout is re-armed there if the session stays alive to avoid the "immortal zombie"
   state. A backend that waits for its client is not late: a response already
   received, or the tunnel behind a 101 (§7.7), is left to the frontend timeout.
+  A client that has every one of these responses whole, and was still sending
+  the requests, gets nothing: an HTTP/1.1 session closes, and an HTTP/2 one goes
+  on with its other streams, which its own timer bounds. Pinned by
+  `a_backend_timeout_behind_a_whole_response_leaves_the_other_streams_alone`
+  (`mod.rs`).
 - Access-log discriminator: the "response not started" arm sets
   `stream.context.access_log_message = Some("backend_timeout")`; the "response
   in progress" `forcefully_terminate_answer(InternalError)` arm sets it to
@@ -2847,6 +2864,13 @@ it: `make_room` does. `Kawa::consume`
 calls `make_room` too, because `Connection::try_resume_reading`
 (`connection.rs`) resumes a parked read only if the write left room.
 
+An interim head that leaves in several writes makes that room little by little,
+and a backend that has already sent its response fills it as fast. Once the head
+has left, the response then fills the buffer from its very start: there is
+nothing to shift, and no room for the read that would have it parsed.
+`ConnectionH1::poll_read_target` asks for the parse alone
+(`H1ReadTarget::Parse`).
+
 The backend may have hung up behind those bytes. The read that parses them then
 finds nothing new but the end, and the sweep of the dead backend, which comes
 before the write to the client, would cut the response there: the client of a
@@ -2855,6 +2879,7 @@ that beginning, head included. `ConnectionH1::handle_read` leaves the end to the
 next pass, which reads it again once the client was offered what was parsed.
 
 Pinned by `an_interim_head_is_not_a_whole_response`,
+`a_response_that_fills_the_buffer_behind_an_interim_head_is_delivered` (`mod.rs`),
 `a_response_goes_behind_an_encoded_interim_head_and_replaces_any_other`,
 `a_continue_outlives_the_interim_heads_behind_it`,
 `bytes_behind_an_interim_head_are_held_until_it_leaves`
@@ -3232,11 +3257,15 @@ kawa where a slot takes a new request (`Context::create_stream`'s reuse,
 `ConnectionH1`'s keep-alive reset). `ConnectionH2::handle_goaway_frame` reads
 it too: a stream above `last_stream_id` was not processed (RFC 9113 §6.8), but
 a bound one is answered a whole `503` (the backend refused it unprocessed,
-RFC 9110 §15.6.4) instead of re-linked. Not REFUSED_STREAM: its answer,
-`forcefully_terminate_answer`, is an empty response kawa in `Error`, which an H2
-frontend turns into a RST_STREAM but an H1 frontend cannot write at all, and
-the backend core cannot tell which frontend it serves
-(`an_h1_client_behind_a_goaway_refusing_its_encoded_request_gets_a_response`). As defense in depth,
+RFC 9110 §15.6.4) instead of re-linked
+(`an_h1_client_behind_a_goaway_refusing_its_encoded_request_gets_a_response`).
+So is one that was sent (`front.consumed`), for an HTTP/1.1 client
+(`a_sent_request_that_a_goaway_refuses_is_refused_to_its_client`). For an
+HTTP/2 client that one gets REFUSED_STREAM, which tells the client that it may
+send the request again. REFUSED_STREAM cannot serve both
+(`Endpoint::is_http2`): its answer, `forcefully_terminate_answer`, is an empty
+response kawa in `Error`, which an H2 frontend turns into a RST_STREAM, but on
+which an H1 frontend closes the connection without a word. As defense in depth,
 `ConnectionH2::start_stream` refuses a request whose `front.out` already holds
 output, before allocating an id. An H1 backend never sets the flag: its output
 is protocol bytes a fresh H1 connection sends as they are, so its untouched
@@ -3951,7 +3980,9 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     not re-armed on that return. Pinned by
     `an_idle_h2_backend_deadline_does_not_close_a_session_with_a_live_stream`
     and `an_idle_h2_backend_timeout_leaves_the_streams_of_other_backends_alone`,
-    the second also pinning the reuse leg.
+    the second also pinning the reuse leg. The branch returns it after the loop
+    too, on an H2 frontend, when none of these streams has anything more to
+    write (§7.3).
     The rest of this invariant concerns the backends that do have linked
     streams. The backend-token branch of `Mux::timeout` re-arms the backend
     container only when `!should_close`, yet the shared tail below it can still return
@@ -4593,6 +4624,10 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     The rest of a cut stream frame does not count
     (`ConnectionH2::output_is_full`): it can take a whole buffer, and nothing
     that the peer sent made it.
+    Nothing more is written to a backend that hangs up, so its queue would
+    never drain: `Connection::drop_output` drops it, and what that backend had
+    sent is read to the end (pinned by
+    `a_response_whose_h2_backend_left_without_reading_is_delivered`, `mod.rs`).
     Before #1604, `zero` was both the frame-header input buffer and the
     control-frame output buffer, stream frames were serialised against it
     only through `expect_write`, and a stream removed while parked mid-frame

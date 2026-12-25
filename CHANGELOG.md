@@ -608,6 +608,42 @@
 
 - A client that is slow to read gets the whole response of an HTTP/2 backend that closes its connection right behind it. Sōzu closed its side at once, with the rest of the response still to read there, and the client got `RST_STREAM` or a cut connection in place of that rest. The response of an HTTP/1.1 backend was already kept.
 
+<!-- changelog-slot:last-words-inside-a-dropped-frame -->
+
+### Fixed
+
+- An HTTP/2 client gets its other answers when it ends its side of the connection in the middle of a frame that Sōzu drops. Sōzu drops what still comes for a request that it has reset, such as the rest of an upload whose response was cut, and sends nothing until that frame is over. It waited for the rest of the frame, which never came, and kept the connection for a minute with the default timeouts, also when the client had left.
+
+<!-- changelog-slot:refused-by-a-backend-that-leaves -->
+
+### Fixed
+
+- An HTTP/1.1 client gets a 503 when an HTTP/2 backend that is about to leave refuses the request that Sōzu had just sent it (`GOAWAY`, RFC 9113 §6.8). The connection of that client was closed without a word. An HTTP/2 client was already told so (`RST_STREAM`, `REFUSED_STREAM`).
+
+<!-- changelog-slot:large-response-behind-an-interim-head -->
+
+### Fixed
+
+- A large response that an HTTP/1.1 backend sends right behind a `103 Early Hints` reaches a client that is slow to take that first head. The response could fill the buffer of Sōzu while it waited, and nothing read it any more: after `back_timeout` (30 seconds by default) the client got a 504.
+
+<!-- changelog-slot:response-of-a-backend-that-does-not-read -->
+
+### Fixed
+
+- A response that an HTTP/2 backend sends in many small frames is no longer cut when that backend reads nothing meanwhile, then closes the connection. Sōzu acknowledges each frame. Once too many of these messages waited for the backend, it stopped reading as well, and the end of the connection made it drop what it had yet to read. The client got `RST_STREAM(INTERNAL_ERROR)` over HTTP/2, or a closed connection over HTTP/1.1.
+
+<!-- changelog-slot:idle-stream-behind-its-response -->
+
+### Fixed
+
+- An HTTP/2 client that has the whole response, and never ends its request, gets `RST_STREAM(NO_ERROR)` once `h2_stream_idle_timeout_seconds` is over (RFC 9113 §8.1). It got `CANCEL`, for which a client may report a failure. A client that ended its request too gets no reset any more, since its stream is closed.
+
+<!-- changelog-slot:backend-timeout-behind-a-whole-response -->
+
+### Fixed
+
+- An HTTP/2 client keeps its connection when it is still sending a request `back_timeout` (30 seconds by default) after it got the whole response, such as an upload that its backend refused. Sōzu closed the connection then, with the other requests on it.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added

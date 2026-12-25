@@ -688,6 +688,13 @@ impl Endpoint for SimEndpoint<'_> {
         None
     }
 
+    fn is_http2(&self, _token: Token) -> bool {
+        // What the real endpoint of a frontend answers for a token without a
+        // backend, and this harness has none. Only a backend connection asks,
+        // when it receives a GOAWAY.
+        false
+    }
+
     fn end_stream<L: ListenerHandler + L7ListenerHandler>(
         &mut self,
         _token: Token,

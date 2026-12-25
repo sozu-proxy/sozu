@@ -384,6 +384,17 @@ impl<Front: transport::Transport> Connection<Front> {
         }
     }
 
+    /// Drop the frames that wait to be sent on this connection to a backend that
+    /// hung up: nothing is written to it any more. Too many of them keep an
+    /// HTTP/2 connection from being read (`ConnectionH2::poll_read_target`), and
+    /// the rest of a response would stay in its socket.
+    pub(super) fn drop_output(&mut self) {
+        match self {
+            Connection::H1(_) => {}
+            Connection::H2(c) => c.core.clear_output(),
+        }
+    }
+
     /// Whether this backend connection is work for the inner loop of
     /// `Mux::ready_inner`: an event it asked for that a `readable` or
     /// `writable` pass can act on, or a HUP or ERROR the dead-backend check
@@ -858,6 +869,9 @@ impl<Front: transport::Transport + Debug> Endpoint for EndpointServer<'_, Front>
     fn local_rtt(&self) -> Option<Duration> {
         None
     }
+    fn is_http2(&self, _token: Token) -> bool {
+        matches!(self.0, Connection::H2(_))
+    }
 
     fn end_stream<L>(&mut self, _token: Token, stream: GlobalStreamId, context: &mut Context<L>)
     where
@@ -915,6 +929,9 @@ impl<Back: transport::Transport + Debug> Endpoint for EndpointClient<'_, Back> {
     }
     fn local_rtt(&self) -> Option<Duration> {
         None
+    }
+    fn is_http2(&self, token: Token) -> bool {
+        matches!(self.0.backends.get(&token), Some(Connection::H2(_)))
     }
 
     fn end_stream<L>(&mut self, token: Token, stream: GlobalStreamId, context: &mut Context<L>)

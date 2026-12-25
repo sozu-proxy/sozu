@@ -14,3 +14,31 @@ text = "assert_eq!(ctx.backend_id.as_deref(), Some(\"backend-1\"))"
 now = "assert_eq!(ctx.backend_id, None)"
 reason = "likewise, for the backend"
 agreed = "Florentin Dubois, who chose to fix this defect and to change its tests (2026-12-24)"
+
+[[verdict]]
+was = "564af06a99"
+text = "fails unless infra_ok&&rst_cancel&&got_response"
+now = "fails unless infra_ok&&rst_no_error&&got_response"
+reason = "a client that was sent its whole response must not be told that it was cancelled (RFC 9113 §8.1)"
+agreed = "Florentin Dubois, who chose to fix this defect and to change its tests (2026-12-24)"
+
+[[verdict]]
+was = "ce56ea3931"
+text = "rst_cancel = extract_rst_streams(&all_frames).iter().any(|(sid,ec)|*sid==1&&*ec==cancel_code)"
+now = "rst_no_error = extract_rst_streams(&all_frames).iter().any(|(sid,ec)|*sid==1&&*ec==no_error_code)"
+reason = "likewise"
+agreed = "Florentin Dubois, who chose to fix this defect and to change its tests (2026-12-24)"
+
+[[verdict]]
+was = "dddc0d65bf"
+text = "fails unless infra_ok&&got_rst_cancel"
+now = "fails unless infra_ok&&got_rst_no_error"
+reason = "likewise"
+agreed = "Florentin Dubois, who chose to fix this defect and to change its tests (2026-12-24)"
+
+[[verdict]]
+was = "c055e1a4cc"
+text = "got_rst_cancel = extract_rst_streams(&frames).iter().any(|(sid,ec)|*sid==1&&*ec==cancel_code)"
+now = "got_rst_no_error = extract_rst_streams(&frames).iter().any(|(sid,ec)|*sid==1&&*ec==no_error_code)"
+reason = "likewise"
+agreed = "Florentin Dubois, who chose to fix this defect and to change its tests (2026-12-24)"

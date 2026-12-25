@@ -744,7 +744,7 @@ the free function directly rather than through the `&mut self` wrapper — a
 spelling choice, not a constraint, since the wrapper would credit the same
 shares at this site:
 
-```rust crates/lib/src/protocol/mux/h2.rs:5296-5309
+```rust crates/lib/src/protocol/mux/h2.rs:5319-5332
 let stream_bytes = (
     stream.metrics.bin + stream.metrics.backend_bin,
     stream.metrics.bout + stream.metrics.backend_bout,
@@ -770,7 +770,7 @@ This one keeps a line rather than a symbol: `generate_access_log` has four call
 sites in `h2.rs` and the paragraph below is about this call's arguments, not the
 method.
 
-```rust crates/lib/src/protocol/mux/h2.rs:5347-5353
+```rust crates/lib/src/protocol/mux/h2.rs:5370-5376
 let events = stream.generate_access_log(
     false,
     Some("H2::Complete"),
@@ -810,7 +810,7 @@ taken at the top of `H2WritePhase::Flush`'s post-flush tail
 (`ConnectionH2::poll_write_target`, `crates/lib/src/protocol/mux/h2.rs`) and passes `stream.linked_token()` straight
 out of it:
 
-```rust crates/lib/src/protocol/mux/h2.rs:3903-3904
+```rust crates/lib/src/protocol/mux/h2.rs:3926-3927
                         let (client_rtt, server_rtt) =
                             self.snapshot_rtts(endpoint, stream.linked_token());
 ```
@@ -1184,7 +1184,7 @@ frontend reads go away.
 
 ### readable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:10049-10053
+```rust crates/lib/src/protocol/mux/h2.rs:10074-10078
 pub fn readable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1373,7 +1373,7 @@ each CONTINUATION frame's payload has actually been read, not derived from a
 
 ### writable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:10231-10235
+```rust crates/lib/src/protocol/mux/h2.rs:10256-10260
 pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1585,6 +1585,8 @@ what it asked for, so `poll_read_target` withdraws READABLE until
 `consume_output` drains the queue below the cap — HAProxy's
 `H2_CF_DEM_MROOM`. The rest of a cut stream frame does not count
 (`output_is_full`): it can take a whole buffer, and the peer sent nothing for it.
+Nothing more is written to a backend that hangs up: `Connection::drop_output`
+drops its queue, so that the rest of a response it had sent is still read.
 
 ### write_streams(), poll_write_target() and handle_write()
 
@@ -1880,7 +1882,7 @@ invariant 26 for why the trailing urgency buckets are the ones that suffer.
 
 ### flush_output_to_socket()
 
-```rust crates/lib/src/protocol/mux/h2.rs:9539
+```rust crates/lib/src/protocol/mux/h2.rs:9564
 fn flush_output_to_socket(&mut self) -> bool {
 ```
 
@@ -2131,7 +2133,7 @@ SETTINGS are acknowledged:
 
 On receiving a SETTINGS ACK from the peer:
 
-```rust crates/lib/src/protocol/mux/h2.rs:7970-7972
+```rust crates/lib/src/protocol/mux/h2.rs:8005-8007
 self.hpack.set_decoder_max_allowed_table_size(
     self.local_settings.settings_header_table_size as usize,
 );
@@ -2139,7 +2141,7 @@ self.hpack.set_decoder_max_allowed_table_size(
 
 On receiving the peer's own SETTINGS, in the `SETTINGS_HEADER_TABLE_SIZE` arm:
 
-```rust crates/lib/src/protocol/mux/h2.rs:7984-7990
+```rust crates/lib/src/protocol/mux/h2.rs:8019-8025
 parser::SETTINGS_HEADER_TABLE_SIZE => {
 // Cap to the configured maximum — a malicious peer can
 // advertise up to 4 GB to inflate HPACK encoder memory.
@@ -2290,8 +2292,8 @@ encoded it (one store in the `Position::Client` prepare, no allocation), and
 the three places that could send it elsewhere check it:
 `end_stream_decision` answers `SendDefault(502)` instead of `Reconnect`;
 `ConnectionH2::handle_goaway_frame` answers a whole `503` (refused and not
-processed, RFC 9110 §15.6.4) instead of re-linking — not REFUSED_STREAM, whose
-empty error answer an H1 frontend cannot write;
+processed, RFC 9110 §15.6.4) instead of re-linking — not REFUSED_STREAM, on whose
+empty error answer an H1 frontend closes its connection;
 and `ConnectionH2::start_stream` refuses any request whose `front.out` already
 holds output, before it allocates an id. Encoding it again for the new
 connection would need the blocks `kawa.prepare` popped, so every request would
