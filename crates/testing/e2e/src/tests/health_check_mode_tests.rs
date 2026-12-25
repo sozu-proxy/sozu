@@ -740,14 +740,22 @@ probe_timeout_seconds = 1
         ),
     );
 
-    // Send four new flows at a time, until their replies are the `wanted` ones.
-    let reaches = |wanted: fn(&[String]) -> bool| {
+    // Send four new flows at a time, until their replies are the `wanted` ones. A flow
+    // that B did not answer stays with B: its client keeps its port, or a later one could
+    // be given it and reach B before the probes say that it is back.
+    let mut unanswered = Vec::new();
+    let mut reaches = |wanted: fn(&[String]) -> bool| {
         let deadline = Instant::now() + VERDICT_BUDGET;
         while Instant::now() < deadline {
             let clients = [(); 4].map(|()| UdpClient::new("UDP-PROBE", front));
             clients.iter().for_each(|client| client.send(b"echo"));
             let reply = |client: &UdpClient| client.recv_string(Duration::from_millis(500));
             let replies = clients.each_ref().map(reply);
+            for (client, reply) in clients.into_iter().zip(&replies) {
+                if reply.is_none() {
+                    unanswered.push(client);
+                }
+            }
             if wanted(&replies.map(Option::unwrap_or_default)) {
                 return true;
             }
