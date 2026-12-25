@@ -250,7 +250,7 @@ fn error_of(error: nom::Err<parser::ParserError<'_>>) -> Error {
     };
     match kind {
         ParserErrorKind::H2(H2Error::ProtocolError) => Error::Protocol,
-        ParserErrorKind::H2(H2Error::FrameSizeError) | ParserErrorKind::Nom(_) => Error::FrameSize,
+        ParserErrorKind::H2(H2Error::FrameSizeError) => Error::FrameSize,
         kind => panic!("a frame is refused with {kind:?}"),
     }
 }

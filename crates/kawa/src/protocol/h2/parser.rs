@@ -290,8 +290,8 @@ pub fn classify_preface(peeked: &[u8]) -> PrefaceVerdict {
     verdict
 }
 
-/// `if !$cond { return FrameSizeError; }` wrapping macro for the seven
-/// fixed-size H2 frame validators in `frame_body`. Pure dispatch — the
+/// `if !$cond { return FrameSizeError; }` wrapping macro for the validators
+/// of the size of a frame. Pure dispatch — the
 /// nom Err / ParserError construction stays here so callers read like
 /// the spec citation instead of a four-line ceremony.
 ///
@@ -544,7 +544,8 @@ pub struct Data {
 /// If `FLAG_PADDED` is set in `flags`, reads the 1-byte pad length and validates
 /// it does not exceed the remaining data. Returns the content slice (after the
 /// pad-length byte) and the number of padding bytes to trim from the end.
-/// Returns `ProtocolError` when the pad length exceeds available data.
+/// Returns `ProtocolError` when the pad length exceeds available data, and
+/// `FrameSizeError` when the frame has no pad length (RFC 9113 §4.2).
 ///
 /// RFC 9113 §6.1: "The Pad Length field MUST be less than the length of the
 /// frame payload". With a frame payload of length `N`, the valid pad_length
@@ -559,8 +560,8 @@ fn strip_padding<'a>(
 ) -> IResult<&'a [u8], u8, ParserError<'a>> {
     let in_len = i.len();
     let (i, pad_length) = if flags & FLAG_PADDED != 0 {
-        let (i, pad_length) = be_u8(i)?;
-        (i, pad_length)
+        ensure_frame_size!(error_input, !i.is_empty());
+        be_u8(i)?
     } else {
         (i, 0)
     };
@@ -689,6 +690,7 @@ pub fn headers_frame<'a>(
     let (i, pad_length) = strip_padding(i, header.flags, input)?;
 
     let (i, priority) = if header.flags & FLAG_PRIORITY != 0 {
+        ensure_frame_size!(input, i.len() >= PRIORITY_PAYLOAD_SIZE as usize);
         let (i, stream_dependency) = stream_dependency(i)?;
         let (i, weight) = be_u8(i)?;
         (
@@ -2509,6 +2511,55 @@ mod tests {
             ),
             "pad_length > remaining body must yield PROTOCOL_ERROR, got {result:?}"
         );
+    }
+
+    /// A frame that ends before the fields its flags announce is a
+    /// FRAME_SIZE_ERROR (RFC 9113 §4.2): a pad length of one octet, then the five
+    /// octets of a priority. Padding that takes what is left of them, or more, is
+    /// a PROTOCOL_ERROR (§6.1).
+    ///
+    /// TO SEE THIS RED: drop the check of the size in `strip_padding`, or the one
+    /// in `headers_frame`.
+    #[test]
+    fn a_frame_too_short_for_its_fields_is_a_frame_size_error() {
+        const DATA: u8 = 0x0;
+        const HEADERS: u8 = 0x1;
+        const BOTH: u8 = FLAG_PADDED | FLAG_PRIORITY;
+        for (frame_type, flags, payload, error) in [
+            (DATA, FLAG_PADDED, &b""[..], H2Error::FrameSizeError),
+            (DATA, FLAG_PADDED, b"\x01", H2Error::ProtocolError),
+            (HEADERS, FLAG_PADDED, b"", H2Error::FrameSizeError),
+            (HEADERS, FLAG_PADDED, b"\x01", H2Error::ProtocolError),
+            (HEADERS, FLAG_PRIORITY, b"", H2Error::FrameSizeError),
+            (HEADERS, FLAG_PRIORITY, &[0; 4], H2Error::FrameSizeError),
+            (HEADERS, BOTH, b"", H2Error::FrameSizeError),
+            (HEADERS, BOTH, &[0; 5], H2Error::FrameSizeError),
+            (HEADERS, BOTH, b"\x01\0\0\0\0\0", H2Error::ProtocolError),
+        ] {
+            let raw = build_raw_frame(payload.len() as u32, frame_type, flags, 1, payload);
+            let (body, header) =
+                frame_header(&raw, DEFAULT_MAX_FRAME_SIZE).expect("the header is valid");
+            let Err(Err::Failure(refused)) = frame_body(body, &header) else {
+                panic!("{header:?} with {payload:?} must be refused");
+            };
+            assert_eq!(
+                refused.kind,
+                ParserErrorKind::H2(error),
+                "{header:?} with {payload:?}"
+            );
+        }
+        // One octet more for each, and there is a frame.
+        for (frame_type, flags, payload) in [
+            (DATA, FLAG_PADDED, &[0; 1][..]),
+            (HEADERS, FLAG_PADDED, &[0; 1]),
+            (HEADERS, FLAG_PRIORITY, &[0; 5]),
+            (HEADERS, BOTH, &[0; 6]),
+        ] {
+            let raw = build_raw_frame(payload.len() as u32, frame_type, flags, 1, payload);
+            let (body, header) =
+                frame_header(&raw, DEFAULT_MAX_FRAME_SIZE).expect("the header is valid");
+            assert!(frame_body(body, &header).is_ok(), "{header:?}");
+        }
     }
 
     // ---- GOAWAY payload-length validation ----

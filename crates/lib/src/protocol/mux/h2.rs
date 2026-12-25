@@ -14671,6 +14671,38 @@ pub(super) mod tests {
         assert_eq!(codes, vec![0x3], "GOAWAY(FLOW_CONTROL_ERROR)");
     }
 
+    /// RFC 9113 §4.2: a frame "too small to contain mandatory frame data" is a
+    /// FRAME_SIZE_ERROR, here a DATA frame without its pad length and HEADERS
+    /// frames without their pad length or their whole priority.
+    ///
+    /// TO SEE THIS RED: in kawa, drop the check of the size in `strip_padding` or
+    /// the one in `headers_frame` (`crates/kawa/src/protocol/h2/parser.rs`): the
+    /// connection ends with PROTOCOL_ERROR.
+    #[test]
+    fn a_frame_too_short_for_its_fields_ends_the_connection_with_a_frame_size_error() {
+        const PADDED: u8 = 0x8;
+        const PRIORITY: u8 = 0x20;
+        // The head of a `POST /` whose body is to come, on stream 5.
+        let head = [&[0x83, 0x84, 0x87, 0x01, 0x09], &b"localhost"[..]].concat();
+        let head = orphan_frame(1, parser::FLAG_END_HEADERS, 5, head.len() as u32, &head);
+        for (kind, flags, payload, before) in [
+            (0, PADDED, &b""[..], &head[..]),
+            (1, PADDED | parser::FLAG_END_HEADERS, b"", b""),
+            (1, PRIORITY | parser::FLAG_END_HEADERS, &[0; 4], b""),
+        ] {
+            let (_pool, mut connection, mut context, mut router, _peer) =
+                two_requests_read(usize::MAX);
+            let frame = orphan_frame(kind, flags, 5, payload.len() as u32, payload);
+            let codes = goaway_codes_after(
+                &mut connection,
+                &mut context,
+                &mut router,
+                &[before, &frame].concat(),
+            );
+            assert_eq!(codes, vec![0x6], "GOAWAY(FRAME_SIZE_ERROR) for type {kind}");
+        }
+    }
+
     /// RFC 9113 §6.9.2: a SETTINGS change that pushes a stream window past
     /// 2^31-1 is a connection error of type FLOW_CONTROL_ERROR. Stream 3's
     /// window already stands at 2^31-1; raising the initial window by one

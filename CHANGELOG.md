@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:short-http2-frames -->
+
+### Fixed
+
+- An HTTP/2 DATA or HEADERS frame that is too short for the pad length or the priority that its flags announce ends the connection with `FRAME_SIZE_ERROR`, as RFC 9113 §4.2 wants. Sōzu closed it with `PROTOCOL_ERROR`, in its GOAWAY frame and in `h2.goaway.sent.<code>`.
+
 <!-- changelog-slot:head-that-fits-without-its-version -->
 
 ### Fixed

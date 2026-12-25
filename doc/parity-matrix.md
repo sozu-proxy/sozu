@@ -46,7 +46,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/1, writing messages](#http1-writing-messages) | 21 | 31 | 9 |  | 1 |
 | [HTTP/1, reused connections](#http1-reused-connections) | 30 | 31 | 24 |  | 1 |
 | [HTTP/1, timeouts and closing](#http1-timeouts-and-closing) | 66 | 58 | 40 |  | 2 |
-| [HTTP/2, frames and preface](#http2-frames-and-preface) | 36 | 60 | 20 | 5 | 1 |
+| [HTTP/2, frames and preface](#http2-frames-and-preface) | 37 | 60 | 20 | 5 | 2 |
 | [HTTP/2, settings](#http2-settings) | 10 | 11 | 4 |  | 3 |
 | [HPACK](#hpack) | 25 | 47 | 8 | 1 |  |
 | [HTTP/2, reading headers](#http2-reading-headers) | 50 | 74 | 31 | 1 | 5 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1361 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1362 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -849,6 +849,7 @@ Frames read and written as RFC 9113 lays them out.
 | The padding of a DATA frame is stripped from the body, and a DATA frame made of padding alone is an empty one<br><sub>`sozu_e2e::tests::h2_security_parser::e2e_h2_parser_accept_all_padding_data`</sub><br><sub>`sozu_e2e::tests::h2_security_tests::test_h2_padded_data_body_and_credit`</sub><br><sub>`sozu_lib::protocol::mux::parser::tests::test_parse_data_frame_with_padding`</sub><br><sub>`sozu_lib::protocol::mux::parser::tests::test_strip_padding_all_padding_accepted`</sub> | 2 | 2 |  |  |
 | A DATA frame that announces more padding than it holds is refused with PROTOCOL_ERROR<br><sub>`sozu_e2e::tests::h2_security_parser::e2e_h2_parser_reject_overflowing_padding`</sub><br><sub>`sozu_lib::protocol::mux::parser::tests::test_parse_data_frame_padding_exceeds_payload`</sub><br><sub>`sozu_lib::protocol::mux::parser::tests::test_strip_padding_pad_length_equals_payload_len_rejected`</sub> | 2 | 1 |  |  |
 | A HEADERS frame too short for the padding and priority fields it declares is refused, without a panic<br><sub>`sozu_e2e::tests::h2_security_parser::e2e_h2_parser_reject_padded_priority_underflow`</sub><br><sub>`sozu_lib::protocol::mux::parser::tests::test_headers_padded_priority_underflow_rejected`</sub><br><sub>fuzz `fuzz_frame_parser`</sub> | 1 | 1 |  | 1 |
+| A DATA or HEADERS frame too short for the padding or the priority that its flags announce ends the connection with GOAWAY(FRAME_SIZE_ERROR)<br><sub>**Gap:** The initial state ended it with GOAWAY(PROTOCOL_ERROR). `a_frame_too_short_for_its_fields_ends_the_connection_with_a_frame_size_error` came with the fix.</sub> |  |  |  |  |
 | A HEADERS frame is read with its END_STREAM and END_HEADERS flags<br><sub>`sozu_lib::protocol::mux::parser::tests::test_parse_headers_frame_basic`</sub><br><sub>`sozu_lib::protocol::mux::parser::tests::test_parse_headers_frame_end_stream_and_headers`</sub> | 2 |  |  |  |
 | An RST_STREAM frame is read with its stream and its error code<br><sub>`sozu_lib::protocol::mux::parser::tests::test_parse_rst_stream`</sub> | 1 |  |  |  |
 | A PING is answered with a PING ACK that carries the same eight octets<br><sub>`sozu_e2e::tests::h2_clock_tests::test_h2_flood_window_decays_between_bursts`</sub><br><sub>`sozu_e2e::tests::h2_security_tests::test_h2_ping_pong_correctness`</sub><br><sub>`sozu_lib::protocol::mux::parser::tests::test_parse_ping_ack_preserves_payload`</sub><br><sub>`sozu_lib::protocol::mux::parser::tests::test_parse_ping_frame`</sub> | 2 | 2 |  |  |
