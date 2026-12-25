@@ -131,6 +131,11 @@ tests = []
 gap = "The initial state wrote no last line once the client had left. `the_trail_of_an_order_is_the_same_whether_its_author_waits_or_leaves` and `a_new_main_process_signs_the_end_of_an_order_with_its_author` came with the fix, and the simulation `main_process_simulation` after it."
 
 [[behaviour]]
+name = "A client whose answer is longer than a channel can carry reads a failure that names the limit, and stays connected"
+tests = []
+gap = "The initial state closed the connection, and only the log of the main process told why. `an_answer_too_long_for_the_channel_is_replaced_by_a_failure` came with the fix."
+
+[[behaviour]]
 name = "A client session survives a malformed or partial frame, and closes on an oversized one"
 tests = [
   "sozu::command::sessions::tests::client_session_*",

@@ -2117,6 +2117,87 @@ mod query_clusters_completion_tests {
 }
 
 #[cfg(test)]
+mod worker_task_answer_tests {
+    //! What the client hears once every worker carried out what it asked for:
+    //! [`WorkerTask::on_finish`].
+    use sozu_command_lib::proto::command::{MaxConnectionsPerIpLimit, Response};
+
+    use super::{
+        load_state_rollback_tests::{create_test_hub, queued_responses, test_client},
+        *,
+    };
+
+    /// The answer of the client once the workers gave `contents`, one each.
+    fn answer(contents: Vec<Option<ResponseContent>>) -> Response {
+        let (mut hub, _dir) = create_test_hub();
+        let (mut client, _peer) = test_client();
+        let mut gatherer = DefaultGatherer::default();
+        gatherer.inc_expected_responses(contents.len());
+        for (worker_id, content) in (0..).zip(contents) {
+            let response = WorkerResponse {
+                id: "test".to_owned(),
+                status: ResponseStatus::Ok.into(),
+                message: String::new(),
+                content,
+            };
+            gatherer.on_message(&mut hub.server, &mut None, worker_id, response);
+        }
+        let task = Box::new(WorkerTask {
+            client_token: client.token,
+            author: None,
+            gatherer,
+            started_at: Instant::now(),
+            audit: None,
+            inline_audit: None,
+            metric_detail_audit: None,
+            clear_master_metrics_on_finish: false,
+            rollback: None,
+            rollback_ticket: None,
+            runtime_only: true,
+        });
+        task.on_finish(&mut hub.server, &mut Some(&mut client), false);
+        let mut responses = queued_responses(&client);
+        assert_eq!(responses.len(), 1, "one answer: {responses:?}");
+        responses.remove(0)
+    }
+
+    /// `sozu connection-limit show` asks each worker, and their limits differ
+    /// after a restart of one of them: the order `set` is not replayed to it.
+    ///
+    /// TO SEE THIS RED: in [`WorkerTask::on_finish`], answer `finish_ok`
+    /// whatever [`worker_contents`] found. Measured: `left: None`.
+    #[test]
+    fn what_the_workers_answer_to_a_question_reaches_the_client() {
+        let limit = |limit| -> ResponseContent {
+            ContentType::MaxConnectionsPerIpLimit(MaxConnectionsPerIpLimit { limit }).into()
+        };
+
+        let response = answer(vec![Some(limit(7)), Some(limit(12))]);
+
+        assert_eq!(response.status(), ResponseStatus::Ok);
+        assert_eq!(
+            response.content,
+            Some(
+                ContentType::WorkerResponses(WorkerResponses {
+                    map: BTreeMap::from([("0".to_owned(), limit(7)), ("1".to_owned(), limit(12)),]),
+                })
+                .into()
+            )
+        );
+    }
+
+    /// TO SEE THIS RED: have [`worker_contents`] answer an empty map. Measured:
+    /// `left: Some(ResponseContent { .. WorkerResponses { map: {} } .. })`.
+    #[test]
+    fn an_order_that_the_workers_carried_out_is_answered_without_content() {
+        let response = answer(vec![None, None]);
+
+        assert_eq!(response.status(), ResponseStatus::Ok);
+        assert_eq!(response.content, None);
+    }
+}
+
+#[cfg(test)]
 mod close_sessions_outcome_tests {
     use sozu_command_lib::proto::command::ClosedSessions;
 
@@ -5179,11 +5260,26 @@ impl GatheringTask for WorkerTask {
         if errors > 0 || timed_out {
             client.finish_failure(failure_of(messages, &self.gatherer, timed_out));
         } else {
-            client.finish_ok("Successfully applied request to all workers");
+            let message = "Successfully applied request to all workers";
+            match worker_contents(self.gatherer.responses) {
+                Some(content) => client.finish_ok_with_content(content, message),
+                None => client.finish_ok(message),
+            }
         }
 
         server.update_counts();
     }
+}
+
+/// What the workers have to tell the client, by worker: their answers to a
+/// question, such as the connection limit in force. `None` when they had an order
+/// to carry out, and nothing to say.
+fn worker_contents(responses: Vec<(WorkerId, WorkerResponse)>) -> Option<ResponseContent> {
+    let map: BTreeMap<String, ResponseContent> = responses
+        .into_iter()
+        .filter_map(|(worker_id, response)| Some((worker_id.to_string(), response.content?)))
+        .collect();
+    (!map.is_empty()).then(|| ContentType::WorkerResponses(WorkerResponses { map }).into())
 }
 
 /// What each worker answered, as a line of the audit trail can hold it.
@@ -5810,9 +5906,12 @@ impl GatheringTask for QueryMetricsTask {
         }
 
         let expected_workers = self.gatherer.expected_responses;
-        let workers_metrics: BTreeMap<String, WorkerMetrics> = self
+        let (refusals, answers): (Vec<_>, Vec<_>) = self
             .gatherer
             .responses
+            .into_iter()
+            .partition(|(_, response)| response.status() == ResponseStatus::Failure);
+        let workers_metrics: BTreeMap<String, WorkerMetrics> = answers
             .into_iter()
             .filter_map(
                 |(worker_id, worker_response)| match worker_response.content {
@@ -5823,7 +5922,12 @@ impl GatheringTask for QueryMetricsTask {
                 },
             )
             .collect();
-        let message = aggregated_metrics_message(&self.options, &workers_metrics, expected_workers);
+        let message = aggregated_metrics_message(
+            &self.options,
+            &workers_metrics,
+            expected_workers,
+            &worker_answers(&refusals),
+        );
 
         let mut aggregated_metrics = AggregatedMetrics {
             main: main_metrics,
@@ -5856,7 +5960,8 @@ fn main_process_metrics(options: &QueryMetricsOptions) -> BTreeMap<String, Filte
     })
 }
 
-/// What a client is told beside the metrics it gets: what is missing from them.
+/// What a client is told beside the metrics it gets: what is missing from them, and why
+/// when a worker said it (`refusals`).
 ///
 /// It stays a success, because what the other workers measured is worth having: a scrape
 /// must not lose every worker for a slow one, and a cluster without a metric may only be
@@ -5865,6 +5970,7 @@ fn aggregated_metrics_message(
     options: &QueryMetricsOptions,
     workers: &BTreeMap<String, WorkerMetrics>,
     expected_workers: usize,
+    refusals: &[String],
 ) -> String {
     let mut message = if workers.len() < expected_workers {
         format!(
@@ -5874,6 +5980,9 @@ fn aggregated_metrics_message(
     } else {
         "Successfully aggregated all metrics".to_owned()
     };
+    for refusal in refusals {
+        message.push_str(&format!(". Worker {refusal}"));
+    }
 
     let clusters = || workers.values().flat_map(|worker| &worker.clusters);
     let unknown_clusters = options
@@ -6007,9 +6116,10 @@ mod query_metrics_completion_tests {
         );
     }
 
-    /// The sums of the workers that answered were given as those of all of them.
+    /// The sums of the workers that answered were given as those of all of them. A worker
+    /// says why it gives no metrics, for example when they are too long for the channel.
     ///
-    /// TO SEE THIS RED: give `workers.len()` for `expected_workers`.
+    /// TO SEE THIS RED: give `workers.len()` for `expected_workers`, or no `refusals`.
     #[test]
     fn a_worker_without_an_answer_is_counted_in_the_message() {
         let replies = vec![
@@ -6019,7 +6129,8 @@ mod query_metrics_completion_tests {
         let response = finish(QueryMetricsOptions::default(), replies);
         assert_eq!(
             response.message,
-            "Aggregated the metrics of 1 out of 2 workers, the others did not give theirs"
+            "Aggregated the metrics of 1 out of 2 workers, the others did not give theirs. \
+             Worker 1: no"
         );
         let content = response.content.and_then(|content| content.content_type);
         let Some(ContentType::Metrics(metrics)) = content else {

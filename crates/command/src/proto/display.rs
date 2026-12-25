@@ -21,9 +21,9 @@ use crate::{
             HttpStatusRange, HttpsListenerConfig, ListOfCertificatesByAddress, ListedFrontends,
             ListenersList, MetricDetailStatus, ProtobufEndpoint, QueryCertificatesFilters,
             RequestCounts, RequestHttpFrontend, Response, ResponseContent, ResponseStatus,
-            RunState, SocketAddress, TlsVersion, WorkerInfos, WorkerMetrics, WorkerResponses,
-            filtered_metrics, protobuf_endpoint, request::RequestType,
-            response_content::ContentType,
+            RulePosition, RunState, SocketAddress, TcpListenerConfig, TlsVersion,
+            UdpListenerConfig, WorkerInfos, WorkerMetrics, WorkerResponses, filtered_metrics,
+            protobuf_endpoint, request::RequestType, response_content::ContentType,
         },
     },
 };
@@ -621,9 +621,9 @@ fn http_frontends_table(title: &str, frontends: &[RequestHttpFrontend]) -> Table
             frontend.cluster_id.clone().unwrap_or("Deny".to_owned()),
             frontend.address.to_string(),
             frontend.hostname.to_string(),
-            format!("{:?}", frontend.path),
-            format!("{:?}", frontend.method),
-            format!("{:?}", frontend.position),
+            frontend.path,
+            frontend.method.as_deref().unwrap_or("-"),
+            RulePosition::try_from(frontend.position).map_or("-", |p| p.as_str_name()),
             frontend.header_predicates.len(),
             format_tags_to_string(&frontend.tags)
         ));
@@ -718,71 +718,79 @@ pub fn print_listeners(listeners_list: &ListenersList) -> Result<(), DisplayErro
     println!("\nTCP LISTENERS\n================");
 
     if !listeners_list.tcp_listeners.is_empty() {
-        let mut table = Table::new();
-        table.set_format(*prettytable::format::consts::FORMAT_BOX_CHARS);
-        table.add_row(row!["TCP frontends"]);
-        table.add_row(row![
-            "socket address",
-            "interface",
-            "public address",
-            "expect proxy",
-            "proxy protocol trusted sources",
-            "front timeout",
-            "back timeout",
-            "connect timeout",
-            "drain timeout",
-            "activated"
-        ]);
-        for tcp_listener in listeners_list.tcp_listeners.values() {
-            table.add_row(row![
-                format!("{:?}", tcp_listener.address),
-                tcp_listener.interface.as_deref().unwrap_or("-"),
-                format!("{:?}", tcp_listener.public_address),
-                tcp_listener.expect_proxy,
-                trusted_sources_cell(&tcp_listener.proxy_protocol_trusted_sources),
-                tcp_listener.front_timeout,
-                tcp_listener.back_timeout,
-                tcp_listener.connect_timeout,
-                tcp_listener.drain_timeout_seconds.unwrap_or(0),
-                tcp_listener.active,
-            ]);
-        }
-        table.printstd();
+        tcp_listeners_table(listeners_list.tcp_listeners.values()).printstd();
     }
 
     println!("\nUDP LISTENERS\n================");
 
     if !listeners_list.udp_listeners.is_empty() {
-        let mut table = Table::new();
-        table.set_format(*prettytable::format::consts::FORMAT_BOX_CHARS);
-        table.add_row(row!["UDP listeners"]);
-        // UDP has no expect_proxy / connect_timeout (no connect handshake);
-        // it carries datagram-specific knobs instead.
-        table.add_row(row![
-            "socket address",
-            "interface",
-            "public address",
-            "front timeout",
-            "back timeout",
-            "max rx datagram size",
-            "max flows",
-            "activated"
-        ]);
-        for udp_listener in listeners_list.udp_listeners.values() {
-            table.add_row(row![
-                format!("{:?}", udp_listener.address),
-                udp_listener.interface.as_deref().unwrap_or("-"),
-                format!("{:?}", udp_listener.public_address),
-                udp_listener.front_timeout,
-                udp_listener.back_timeout,
-                udp_listener.max_rx_datagram_size,
-                udp_listener.max_flows,
-                udp_listener.active,
-            ]);
-        }
-        table.printstd();
+        udp_listeners_table(listeners_list.udp_listeners.values()).printstd();
     }
     Ok(())
+}
+
+fn tcp_listeners_table<'a>(listeners: impl Iterator<Item = &'a TcpListenerConfig>) -> Table {
+    let mut table = Table::new();
+    table.set_format(*prettytable::format::consts::FORMAT_BOX_CHARS);
+    table.add_row(row!["TCP listeners"]);
+    table.add_row(row![
+        "socket address",
+        "interface",
+        "public address",
+        "expect proxy",
+        "proxy protocol trusted sources",
+        "front timeout",
+        "back timeout",
+        "connect timeout",
+        "drain timeout",
+        "activated"
+    ]);
+    for listener in listeners {
+        table.add_row(row![
+            listener.address,
+            listener.interface.as_deref().unwrap_or("-"),
+            public_address_cell(listener.public_address),
+            listener.expect_proxy,
+            trusted_sources_cell(&listener.proxy_protocol_trusted_sources),
+            listener.front_timeout,
+            listener.back_timeout,
+            listener.connect_timeout,
+            listener.drain_timeout_seconds.unwrap_or(0),
+            listener.active,
+        ]);
+    }
+    table
+}
+
+fn udp_listeners_table<'a>(listeners: impl Iterator<Item = &'a UdpListenerConfig>) -> Table {
+    let mut table = Table::new();
+    table.set_format(*prettytable::format::consts::FORMAT_BOX_CHARS);
+    table.add_row(row!["UDP listeners"]);
+    // UDP has no expect_proxy / connect_timeout (no connect handshake);
+    // it carries datagram-specific knobs instead.
+    table.add_row(row![
+        "socket address",
+        "interface",
+        "public address",
+        "front timeout",
+        "back timeout",
+        "max rx datagram size",
+        "max flows",
+        "activated"
+    ]);
+    for listener in listeners {
+        table.add_row(row![
+            listener.address,
+            listener.interface.as_deref().unwrap_or("-"),
+            public_address_cell(listener.public_address),
+            listener.front_timeout,
+            listener.back_timeout,
+            listener.max_rx_datagram_size,
+            listener.max_flows,
+            listener.active,
+        ]);
+    }
+    table
 }
 
 /// What a cluster keys `HRW`/`MAGLEV` selection on, for the cluster table:
@@ -981,11 +989,11 @@ fn print_cluster_infos(worker_responses: &WorkerResponses) -> Result<(), Display
 
     cluster_table.printstd();
 
-    println!("\nHTTP frontends configuration for:\n");
+    println!("\nHTTP frontends configuration:\n");
 
     cluster_http_frontends_table(&http_frontends, worker_responses).printstd();
 
-    println!("\nHTTPS frontends configuration for:\n");
+    println!("\nHTTPS frontends configuration:\n");
 
     cluster_http_frontends_table(&https_frontends, worker_responses).printstd();
 
@@ -1094,9 +1102,9 @@ pub fn print_certificates_with_validity(
     let mut table = Table::new();
     table.set_format(*prettytable::format::consts::FORMAT_CLEAN);
     table.add_row(row![
-        "fingeprint",
+        "fingerprint",
         "valid not before",
-        "valide not after",
+        "valid not after",
         "domain names",
     ]);
 
@@ -1323,6 +1331,26 @@ fn add_client_auth_rows(
     table.add_row(row!["client CA CRLs", client_ca_crls.len()]);
 }
 
+/// A TLS version, in the words of `tls_versions` in the configuration file, or its
+/// number when this `sozu` does not know it.
+fn tls_version_label(version: i32) -> String {
+    let label = match TlsVersion::try_from(version) {
+        Ok(TlsVersion::SslV2) => "SSL_V2",
+        Ok(TlsVersion::SslV3) => "SSL_V3",
+        Ok(TlsVersion::TlsV10) => "TLS_V10",
+        Ok(TlsVersion::TlsV11) => "TLS_V11",
+        Ok(TlsVersion::TlsV12) => "TLS_V12",
+        Ok(TlsVersion::TlsV13) => "TLS_V13",
+        Err(_) => return version.to_string(),
+    };
+    label.to_owned()
+}
+
+/// The address that a listener announces for itself, or `-` when it has none.
+fn public_address_cell(address: Option<SocketAddress>) -> String {
+    address.map_or_else(|| "-".to_owned(), |address| address.to_string())
+}
+
 /// The `proxy_protocol_trusted_sources` of a listener, one entry per line.
 /// An empty list reads `any`: it is the absence of a restriction, which a
 /// blank cell would not say.
@@ -1420,9 +1448,12 @@ impl Display for HttpListenerConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let mut table = Table::new();
         table.set_format(*prettytable::format::consts::FORMAT_BOX_CHARS);
-        table.add_row(row!["socket address", format!("{:?}", self.address)]);
+        table.add_row(row!["socket address", self.address]);
         table.add_row(row!["interface", self.interface.as_deref().unwrap_or("-")]);
-        table.add_row(row!["public address", format!("{:?}", self.public_address),]);
+        table.add_row(row![
+            "public address",
+            public_address_cell(self.public_address)
+        ]);
         for http_answer_row in CustomHttpAnswers::to_rows(&self.http_answers) {
             table.add_row(http_answer_row);
         }
@@ -1495,18 +1526,21 @@ impl Display for HttpsListenerConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let mut table = Table::new();
         table.set_format(*prettytable::format::consts::FORMAT_BOX_CHARS);
-        let mut tls_versions = String::new();
-        for tls_version in self.versions.iter() {
-            tls_versions.push_str(&format!("{tls_version:?}\n"));
-        }
-
-        table.add_row(row!["socket address", format!("{:?}", self.address)]);
+        table.add_row(row!["socket address", self.address]);
         table.add_row(row!["interface", self.interface.as_deref().unwrap_or("-")]);
-        table.add_row(row!["public address", format!("{:?}", self.public_address)]);
+        table.add_row(row![
+            "public address",
+            public_address_cell(self.public_address)
+        ]);
         for http_answer_row in CustomHttpAnswers::to_rows(&self.http_answers) {
             table.add_row(http_answer_row);
         }
-        table.add_row(row!["versions", tls_versions]);
+        let versions: Vec<String> = self
+            .versions
+            .iter()
+            .map(|v| tls_version_label(*v))
+            .collect();
+        table.add_row(row!["versions", versions.join("\n")]);
         table.add_row(row!["cipher list", list_string_vec(&self.cipher_list),]);
         table.add_row(row![
             "cipher suites (unused)",
@@ -1872,20 +1906,21 @@ fn event_kind_name(kind: EventKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, net::SocketAddr};
 
     use prettytable::Table;
 
     use crate::proto::command::{
         CertificateAndKey, ClientAuthMode, ClusterHashes, ClusterMetrics, Event, EventKind,
-        FilteredMetrics, HeaderMatchKind, HeaderPredicate, HttpsListenerConfig, MetricDetail,
-        MetricDetailTransition, PathRule, RequestHttpFrontend, ResponseContent, SocketAddress,
+        FilteredMetrics, HeaderMatchKind, HeaderPredicate, HttpListenerConfig, HttpsListenerConfig,
+        MetricDetail, MetricDetailTransition, PathRule, RequestHttpFrontend, ResponseContent,
+        RulePosition, SocketAddress, TcpListenerConfig, TlsVersion, UdpListenerConfig,
         WorkerMetrics, WorkerResponses, filtered_metrics::Inner, response_content::ContentType,
     };
 
     use super::{
         cluster_hashes_table, cluster_http_frontends_table, event_line, http_frontends_table,
-        worker_has_metrics,
+        tcp_listeners_table, tls_version_label, udp_listeners_table, worker_has_metrics,
     };
 
     /// What a command prints ends up in terminals, in tickets and in logs.
@@ -1908,6 +1943,86 @@ mod tests {
         }
         listener.key = None;
         assert!(!listener.to_string().contains("[redacted]"), "it has none");
+    }
+
+    /// A list is for a person to read: an address, a method, a position or a TLS version
+    /// is in the words that the configuration file takes, and `-` stands for nothing.
+    ///
+    /// TO SEE THIS RED: write one of these cells with `format!("{:?}", …)`.
+    #[test]
+    fn a_list_is_written_in_the_words_of_the_configuration() {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8443);
+        let public: SocketAddr = "[2001:db8::1]:443".parse().expect("an address");
+        let public_address = Some(SocketAddress::from(public));
+        // Whether one row of a printed table has these two cells side by side.
+        let has_row = |printed: &str, name: &str, value: &str| {
+            printed.lines().any(|line| {
+                let cells: Vec<&str> = line.split('│').map(str::trim).collect();
+                cells.windows(2).any(|pair| pair == [name, value])
+            })
+        };
+
+        let https = HttpsListenerConfig {
+            address,
+            public_address,
+            versions: vec![TlsVersion::TlsV12 as i32, TlsVersion::TlsV13 as i32],
+            ..Default::default()
+        }
+        .to_string();
+        assert!(has_row(&https, "socket address", "127.0.0.1:8443"));
+        assert!(has_row(&https, "public address", "[2001:db8::1]:443"));
+        assert!(has_row(&https, "versions", "TLS_V12"));
+        assert!(has_row(&https, "", "TLS_V13"), "{https}");
+        let http = HttpListenerConfig {
+            address,
+            ..Default::default()
+        }
+        .to_string();
+        assert!(has_row(&http, "socket address", "127.0.0.1:8443"));
+        assert!(has_row(&http, "public address", "-"));
+
+        let tcp = TcpListenerConfig {
+            address,
+            public_address,
+            ..Default::default()
+        };
+        let table = cells(&tcp_listeners_table([&tcp].into_iter()));
+        assert_eq!(table[1][..3], ["127.0.0.1:8443", "-", "[2001:db8::1]:443"]);
+        let udp = UdpListenerConfig {
+            address,
+            ..Default::default()
+        };
+        let table = cells(&udp_listeners_table([&udp].into_iter()));
+        assert_eq!(table[1][..3], ["127.0.0.1:8443", "-", "-"]);
+
+        let one = RequestHttpFrontend {
+            address,
+            hostname: "example.com".to_owned(),
+            path: PathRule::prefix("/api"),
+            method: Some("GET".to_owned()),
+            position: RulePosition::Pre as i32,
+            ..Default::default()
+        };
+        let any_method = RequestHttpFrontend {
+            method: None,
+            position: RulePosition::Tree as i32,
+            ..one.to_owned()
+        };
+        let table = cells(&http_frontends_table("HTTP frontends", &[one, any_method]));
+        assert_eq!(table[1][3..6], ["prefix '/api'", "GET", "PRE"]);
+        assert_eq!(table[2][3..6], ["prefix '/api'", "-", "TREE"]);
+    }
+
+    /// TO SEE THIS RED: in `tls_version_label`, write a version with `as_str_name`.
+    /// Measured: `TLS_V1_2`, which the configuration file refuses.
+    #[test]
+    fn a_tls_version_is_written_as_the_configuration_file_takes_it() {
+        for version in 0..=5 {
+            let label = tls_version_label(version);
+            let read: TlsVersion = serde_json::from_value(label.into()).expect("a known one");
+            assert_eq!(read as i32, version);
+        }
+        assert_eq!(tls_version_label(6), "6");
     }
 
     /// Only an event about a worker names one, and the line of any other is what it

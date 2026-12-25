@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:readable-lists -->
+
+### Fixed
+
+- `sozu listener list` and `sozu frontend list` write their cells as the configuration file does: `127.0.0.1:8443`, `TLS_V12`, `prefix '/api'`, `GET`, `PRE`, and `-` for what is not set. They wrote the inside of the program: `SocketAddress { ip: IpAddress { inner: Some(V4(2130706433)) }, port: 8443 }` for an address, `4` for TLS 1.2, `Some("GET")` for a method. The list of the TCP listeners is no longer titled `TCP frontends`. The answers of `--json` do not change.
+
+<!-- changelog-slot:response-too-long -->
+
+### Fixed
+
+- A `sozu` command whose answer is longer than `max_command_buffer_size` (2 MB by default) says so. The main process closed the connection, and the command said `could not read message on a blocking channel: no byte left to read on the channel`: only the log of the main process told why. A large configuration meets it with `sozu frontend list`. `sozu metrics get` tells why a worker is missing from its totals: the same limit, for example.
+
+<!-- changelog-slot:connection-limit-show -->
+
+### Fixed
+
+- `sozu connection-limit show` and `sozu subnet-connection-limit show` show the limit that each worker applies, and the prefixes of the subnets with the second one. They said that the order was applied, then `No content`: the main process asked the workers, and dropped their answers.
+
+<!-- changelog-slot:metrics-get-json -->
+
+### Fixed
+
+- `sozu --json metrics get` writes a JSON document that a program can read. Every form of `sozu metrics get` wrote an escape sequence of the terminal first, in a file and in a pipe too, and a JSON parser refuses it. With `--refresh`, a terminal shows each answer on a clean screen, and no longer over parts of the one before. A query that the main process refuses ends the command with an error, like any other order, and no longer with the exit code 0.
+
 <!-- changelog-slot:long-response-behind-an-interim-head -->
 
 ### Fixed

@@ -76,6 +76,8 @@ tui-scrollview       = { workspace = true, optional = true }
 tui-tree-widget      = { workspace = true, optional = true }
 
 [dev-dependencies]
+# `term` opens the terminal that a test gives to a command.
+nix = { workspace = true, features = ["term"] }
 regex = { workspace = true }
 tempfile = { workspace = true }
 # `insta` is gated to `cfg(feature = "tui")` snapshot tests under `crates/bin/src/ctl/top/`.

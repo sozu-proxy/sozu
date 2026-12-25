@@ -379,6 +379,14 @@ dropped as well with an error log, and the supervisor gets no answer to that
 request from this worker. Either way the fix is the one above: raise
 `max_command_buffer_size` on both ends, or narrow the query.
 
+The main process does the same towards the client of its command socket, with
+the answer that it composes itself: the answers of every worker put together, or
+the listeners, the frontends and the certificates of its own state.
+`ClientSession::queue_response` (`crates/bin/src/command/sessions.rs`) sends a
+`Failure` that gives the size of the frame and names `max_command_buffer_size`,
+and the connection stays open. It closes the connection only when that `Failure`
+does not fit either.
+
 ### 5.3 Drop-on-register-fail for the unix command socket
 
 Commit: `b8c8fc61`. Reference:
