@@ -16,7 +16,7 @@ use std::{
 
 use kawa::{
     edit::edit_response_head,
-    h1::framing,
+    h1::{framing, trailers::holds_trailers},
     response::{holds_interim_head, holds_whole_response},
 };
 use rusty_ulid::Ulid;
@@ -1316,6 +1316,9 @@ impl ConnectionH1 {
             framing::drop_bodiless_transfer_encoding(kawa);
         }
         Self::drop_length_framed_trailers(kawa);
+        if self.position.is_client() && holds_trailers(kawa) {
+            parts.context.request_has_trailers = true;
+        }
         if matches!(self.position, Position::Server) && Self::response_has_no_body(parts.context) {
             Self::drop_bodiless_response_framing(kawa);
         }
@@ -2229,13 +2232,17 @@ impl ConnectionH1 {
                 //   asks the kernel what is behind it.
                 //
                 // They may also come later, once the next request is written:
-                // a proxy between Sōzu and the backend may read a response
-                // that carries both `Content-Length` and `Transfer-Encoding`
-                // as longer than Sōzu did, and still have the rest of it to
-                // relay (`HttpContext::on_content_length_overridden`,
-                // `crates/lib/src/protocol/kawa_h1/editor.rs`).
+                //
+                // - a proxy between Sōzu and the backend may read a response
+                //   that carries both `Content-Length` and `Transfer-Encoding`
+                //   as longer than Sōzu did, and still have the rest of it to
+                //   relay (`HttpContext::on_content_length_overridden`,
+                //   `crates/lib/src/protocol/kawa_h1/editor.rs`);
+                // - a backend that does not read the trailers of a request
+                //   takes them for the next one, and answers them.
                 let exchange_complete = stream_context.keep_alive_backend
                     && !stream_context.response_has_two_framings
+                    && !stream_context.request_has_trailers
                     && holds_whole_response(&stream.back)
                     && stream.front.is_terminated()
                     && stream.front.is_completed();
@@ -3388,6 +3395,7 @@ mod tests {
             keep_alive_backend: true,
             keep_alive_frontend: true,
             request_has_two_framings: false,
+            request_has_trailers: false,
             response_has_two_framings: false,
             client_is_http10: false,
             sticky_session_found: None,
@@ -4795,6 +4803,107 @@ mod tests {
              must not log the previous request's tags: {}",
             lines[1]
         );
+    }
+
+    /// A backend connection that carried the trailers of a request gets no other
+    /// request: a backend that does not read them takes them for the next one,
+    /// and its answer would pass for the one of the request pooled here. The
+    /// trailers that Sōzu leaves out do not count.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::end_stream`, drop
+    /// `&& !stream_context.request_has_trailers`.
+    #[test]
+    fn a_backend_that_was_sent_trailers_is_not_pooled() {
+        const HEAD: &str = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
+        // (what comes behind the head, pass by pass, pooled?)
+        for (passes, expect_pooled) in [
+            (&["5\r\nhello\r\n0\r\n\r\n"][..], true),
+            (&["5\r\nhello\r\n0\r\nX-Sum: 1\r\n\r\n"], false),
+            (&["5\r\nhello\r\n0\r\nHost: b\r\n\r\n"], true),
+            (&["0\r\nHost: b\r\nX-Sum: 1\r\nHost: b\r\n", "\r\n"], false),
+            (&["0\r\nHost: b\r\n", "X-Sum: 1\r\n", "\r\n"], false),
+        ] {
+            let mut fixture = linked_backend_connection();
+            let BackendReadFixture {
+                context,
+                frontend,
+                client,
+                ..
+            } = &mut fixture;
+            for bytes in [HEAD].iter().chain(passes) {
+                let stream = &mut context.streams[0];
+                stream
+                    .front
+                    .storage
+                    .write_all(bytes.as_bytes())
+                    .expect("the request must fit in its buffer");
+                let blocks_before_parse = stream.front.blocks.len();
+                kawa::h1::parse(&mut stream.front, &mut stream.context);
+                stream
+                    .context
+                    .filter_request_trailers(&mut stream.front, blocks_before_parse);
+                client.readiness.event.insert(Ready::WRITABLE);
+                client.writable(context, EndpointServer(frontend));
+            }
+            let stream = &mut context.streams[0];
+            assert!(
+                stream.front.is_terminated() && stream.front.is_completed(),
+                "premise: the whole request {passes:?} was written"
+            );
+            stream.back.parsing_phase = kawa::ParsingPhase::Terminated;
+
+            client.end_stream(0, context);
+
+            assert_eq!(
+                matches!(
+                    client.position,
+                    Position::Client(_, _, BackendStatus::KeepAlive)
+                ),
+                expect_pooled,
+                "{passes:?} must {}pool the backend connection",
+                if expect_pooled { "" } else { "not " }
+            );
+            // The next request of the client starts anew.
+            let next = &mut context.streams[0].context;
+            next.reset(Ulid::generate());
+            assert!(!next.request_has_trailers);
+        }
+    }
+
+    /// The trailers of a response go to the client: they say nothing of the
+    /// backend connection, which is pooled as behind any other response.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::poll_write_target`, drop
+    /// `self.position.is_client() &&`.
+    #[test]
+    fn the_trailers_of_a_response_do_not_count_for_its_backend() {
+        let mut fixture = linked_backend_connection();
+        let BackendReadFixture {
+            context, frontend, ..
+        } = &mut fixture;
+        let Connection::H1(server) = frontend else {
+            unreachable!("new_h1_server builds an H1 connection");
+        };
+        server.stream = Some(0);
+        let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
+        let stream = &mut context.streams[0];
+        stream
+            .back
+            .storage
+            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Sum: 1\r\n")
+            .expect("the response must fit in its buffer");
+        kawa::h1::parse(&mut stream.back, &mut stream.context);
+        assert!(
+            holds_trailers(&stream.back),
+            "premise: the response has a trailer to write"
+        );
+
+        server.readiness.event.insert(Ready::WRITABLE);
+        server.writable(context, EndpointClient(&mut router));
+
+        let stream = &context.streams[0];
+        assert!(!holds_trailers(&stream.back), "premise: it was written");
+        assert!(!stream.context.request_has_trailers);
     }
 
     /// A backend connection that answered before the whole request was

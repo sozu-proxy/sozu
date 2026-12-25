@@ -44,10 +44,11 @@
 //! Request Timeout` a server sends on a connection it times out, just
 //! before it closes it.
 //!
-//! No rule sees such bytes in time when they come behind the next request. A
-//! response with both `Content-Length` and `Transfer-Encoding` announces them:
-//! a proxy between Sōzu and the backend may read it as longer than Sōzu does.
-//! It is the last one of its connection.
+//! No rule sees such bytes in time when they come behind the next request. Two
+//! messages announce them, and are the last ones of their connection: a response
+//! with both `Content-Length` and `Transfer-Encoding`, which a proxy between Sōzu
+//! and the backend may read as longer than Sōzu does, and a request with
+//! trailers, which a backend that does not read them takes for the next request.
 //!
 //! ## Test list
 //! 1. [`test_h1_bytes_a_backend_sends_while_idle_never_answer_the_next_request`]
@@ -56,6 +57,8 @@
 //! 4. [`test_h1_timeout_notice_on_an_idle_connection_is_closed_and_not_counted`]
 //! 5. [`test_h1_a_response_with_two_framings_is_the_last_of_its_backend_connection`]
 //! 6. [`test_h2_a_response_with_two_framings_is_the_last_of_its_backend_connection`]
+//! 7. [`test_h1_a_request_with_trailers_is_the_last_of_its_backend_connection`]
+//! 8. [`test_h2_a_request_with_trailers_is_the_last_of_its_backend_connection`]
 
 use std::{
     io::{ErrorKind, Read, Write},
@@ -74,7 +77,13 @@ use sozu_command_lib::proto::command::{
     request::RequestType, response_content::ContentType,
 };
 
-use super::{h2_utils::setup_h2_listener_only, tests::create_local_address};
+use super::{
+    h2_utils::{
+        H2_FLAG_END_STREAM, H2_FRAME_DATA, H2Frame, advance_one_frame, h2_handshake,
+        raw_h2_connection, read_all_available, setup_h2_listener_only,
+    },
+    tests::create_local_address,
+};
 use crate::{
     mock::{
         EVENT_BUDGET,
@@ -117,6 +126,14 @@ const TIMEOUT_NOTICE_LATER: &str = "/timeout-notice-later";
 /// that comes in front of the answer to the next request of the connection.
 const TWO_FRAMINGS: &str = "/two-framings";
 
+/// The path whose request has a body and trailers. The backend takes these for a
+/// request, which it is slow to answer: [`STRAY`] comes in front of the answer
+/// to the next request of the connection.
+const TRAILERS: &str = "/trailers";
+
+/// What [`TRAILERS`] is sent behind its head, over HTTP/1.1.
+const BODY_AND_TRAILERS: &str = "5\r\nhello\r\n0\r\nX-Sum: 1\r\n\r\n";
+
 /// The counter of connections closed for bytes their backend sent out of
 /// turn.
 const UNSOLICITED_DATA: &str = "backend.unsolicited_data";
@@ -128,8 +145,9 @@ struct Seen {
     connections: AtomicUsize,
     /// Connections the worker closed: the backend read their EOF or reset.
     closed_by_worker: AtomicUsize,
-    /// Out-of-turn writes: [`STRAY`] responses and [`TIMEOUT_NOTICE`]s. A
-    /// [`TWO_FRAMINGS`] response is one, whose [`STRAY`] is still owed.
+    /// Out-of-turn writes: [`STRAY`] responses and [`TIMEOUT_NOTICE`]s. The
+    /// responses to [`TWO_FRAMINGS`] and [`TRAILERS`] count for one each, whose
+    /// [`STRAY`] is still owed.
     strays: AtomicUsize,
     /// `(connection index, request path)`, in arrival order.
     requests: Mutex<Vec<(usize, String)>>,
@@ -138,9 +156,9 @@ struct Seen {
 /// An HTTP/1.1 keep-alive backend that answers `seen:<path>` to every
 /// request, and writes out of turn: [`STRAY`] after [`STRAY_LATER`] and
 /// [`STRAY_NOW`], [`TIMEOUT_NOTICE`] after [`TIMEOUT_NOTICE_LATER`], and
-/// [`STRAY`] behind the request that follows [`TWO_FRAMINGS`]. One thread per
-/// connection: the worker dials a second connection while the first is still
-/// open.
+/// [`STRAY`] behind the request that follows [`TWO_FRAMINGS`] or [`TRAILERS`].
+/// One thread per connection: the worker dials a second connection while the
+/// first is still open.
 struct OutOfTurnBackend {
     stop: Arc<AtomicBool>,
     seen: Arc<Seen>,
@@ -248,15 +266,25 @@ fn serve_connection(mut stream: TcpStream, index: usize, stop: &AtomicBool, seen
                 return;
             }
         }
-        // Every request of these tests is a bodiless GET.
+        // Every request of these tests is a bodiless GET, but for `TRAILERS`.
         while let Some(end) = pending.windows(4).position(|window| window == b"\r\n\r\n") {
             let head = String::from_utf8_lossy(&pending[..end]).into_owned();
-            pending.drain(..end + 4);
             let path = head
                 .split_whitespace()
                 .nth(1)
                 .unwrap_or_default()
                 .to_owned();
+            let mut end = end + 4;
+            if path == TRAILERS {
+                // Its body holds no empty line: the next one closes its trailers.
+                let behind = &pending[end..];
+                let Some(closing) = behind.windows(4).position(|window| window == b"\r\n\r\n")
+                else {
+                    break;
+                };
+                end += closing + 4;
+            }
+            pending.drain(..end);
             seen.requests
                 .lock()
                 .expect("the request log is never poisoned")
@@ -264,8 +292,10 @@ fn serve_connection(mut stream: TcpStream, index: usize, stop: &AtomicBool, seen
 
             let body = format!("seen:{path}");
             let mut answer = std::mem::take(&mut owed).to_vec();
-            if path == TWO_FRAMINGS {
+            if path == TWO_FRAMINGS || path == TRAILERS {
                 owed = STRAY;
+            }
+            if path == TWO_FRAMINGS {
                 let chunks = format!("{:x}\r\n{body}\r\n0\r\n\r\n", body.len());
                 let length = chunks.len() + owed.len();
                 let head = format!(
@@ -284,7 +314,7 @@ fn serve_connection(mut stream: TcpStream, index: usize, stop: &AtomicBool, seen
             if stream.write_all(&answer).is_err() {
                 return;
             }
-            if path == STRAY_NOW || path == TWO_FRAMINGS {
+            if [STRAY_NOW, TWO_FRAMINGS, TRAILERS].contains(&path.as_str()) {
                 seen.strays.fetch_add(1, Ordering::SeqCst);
             }
             let out_of_turn = match path.as_str() {
@@ -387,13 +417,21 @@ fn unsolicited_data_count(worker: &mut Worker) -> i64 {
         .sum()
 }
 
-/// Send one keep-alive `GET path` on `client` and read its whole response:
-/// the head, then exactly the `Content-Length` it announces, or the one chunk
-/// of a [`TWO_FRAMINGS`] response. Returns the body, or what was read when the
-/// response never completed.
+/// Send one keep-alive `GET path` on `client`, a `POST` for [`TRAILERS`], and
+/// read its whole response: the head, then exactly the `Content-Length` it
+/// announces, or the one chunk of a [`TWO_FRAMINGS`] response. Returns the body,
+/// or what was read when the response never completed.
 fn get(client: &mut TcpStream, path: &str) -> Result<String, String> {
+    let request = if path == TRAILERS {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n\
+             {BODY_AND_TRAILERS}"
+        )
+    } else {
+        format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    };
     client
-        .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+        .write_all(request.as_bytes())
         .map_err(|e| format!("the request for {path} could not be written: {e}"))?;
     let deadline = Instant::now() + ARRIVAL;
     let mut received = Vec::new();
@@ -662,6 +700,107 @@ fn test_h2_a_response_with_two_framings_is_the_last_of_its_backend_connection() 
     let outcome = run_h2(label, TWO_FRAMINGS);
     outcome.assert_closed_and_redialled(label);
     assert_eq!(outcome.counted, 0, "{label}: got {outcome:#?}");
+}
+
+/// A backend that does not read the trailers of a request takes them for the
+/// next one, and answers them. That answer would pass for the one of the request
+/// written behind: the backend connection is closed rather than used again.
+///
+/// TO SEE THIS RED: in the `BackendStatus::Connected` arm of
+/// `ConnectionH1::end_stream` (`crates/lib/src/protocol/mux/h1.rs`), drop
+/// `&& !stream_context.request_has_trailers`. `/second` is then answered
+/// `POISON`.
+#[test]
+fn test_h1_a_request_with_trailers_is_the_last_of_its_backend_connection() {
+    let label = "H1-TRAILERS";
+    let outcome = run_h1(label, TRAILERS);
+    outcome.assert_closed_and_redialled(label);
+    assert_eq!(outcome.counted, 0, "{label}: got {outcome:#?}");
+}
+
+/// The same backend behind an HTTP/2 frontend, whose streams share the pool.
+///
+/// TO SEE THIS RED: the removal of
+/// [`test_h1_a_request_with_trailers_is_the_last_of_its_backend_connection`].
+#[test]
+fn test_h2_a_request_with_trailers_is_the_last_of_its_backend_connection() {
+    let label = "H2-TRAILERS";
+    let back = create_local_address();
+    let backend = OutOfTurnBackend::start(back);
+    let (mut worker, front_port, _front_address) = setup_h2_listener_only(label);
+    worker.send_proxy_request_type(RequestType::AddBackend(Worker::default_backend(
+        "cluster_0",
+        "cluster_0-0",
+        back,
+        None,
+    )));
+    worker.read_to_last();
+
+    let mut client = raw_h2_connection(SocketAddr::from(([127, 0, 0, 1], front_port)));
+    h2_handshake(&mut client);
+    let bodies = [
+        raw_h2_body(&mut client, 1, TRAILERS),
+        raw_h2_body(&mut client, 3, "/second"),
+    ];
+    drop(client);
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+    let second_on = backend.connection_of("/second");
+    backend.stop();
+
+    assert_eq!(bodies, ["seen:/trailers", "seen:/second"], "{label}");
+    assert_eq!(
+        second_on,
+        Some(1),
+        "{label}: `/second` must be dialled a connection of its own"
+    );
+    assert!(stopped, "{label}: the worker did not stop cleanly");
+}
+
+/// The body of the answer to `path`, asked as the stream `stream_id` of
+/// `client`, with a body and trailers for [`TRAILERS`]. The frames are written
+/// by hand: the client of [`run_h2`] sends no trailers.
+fn raw_h2_body(client: &mut (impl Read + Write), stream_id: u32, path: &str) -> String {
+    let with_trailers = path == TRAILERS;
+    // `:method` and `:scheme` are fields of the static table (RFC 7541
+    // Appendix A). `:path` and `:authority` take their names from it.
+    let mut head = vec![if with_trailers { 0x83 } else { 0x82 }, 0x87];
+    for (name, value) in [(0x04, path), (0x01, "localhost")] {
+        head.extend([name, value.len() as u8]);
+        head.extend(value.bytes());
+    }
+    let mut frames = H2Frame::headers(stream_id, head, true, !with_trailers).encode();
+    if with_trailers {
+        let trailers = [&[0x00, 5][..], b"x-sum", &[1], b"1"].concat();
+        frames.extend(H2Frame::data(stream_id, b"hello".to_vec(), false).encode());
+        frames.extend(H2Frame::headers(stream_id, trailers, true, true).encode());
+    }
+    client
+        .write_all(&frames)
+        .and_then(|()| client.flush())
+        .expect("the client must write its request");
+
+    let deadline = Instant::now() + ARRIVAL;
+    let mut received = Vec::new();
+    let mut body = Vec::new();
+    while Instant::now() < deadline {
+        received.extend(read_all_available(client, Duration::from_millis(20)));
+        while let Some((kind, flags, stream, payload)) = advance_one_frame(&mut received) {
+            if stream != stream_id {
+                continue;
+            }
+            if kind == H2_FRAME_DATA {
+                body.extend(payload);
+            }
+            if flags & H2_FLAG_END_STREAM != 0 {
+                return String::from_utf8_lossy(&body).into_owned();
+            }
+        }
+    }
+    format!(
+        "no whole answer to {path}, only {:?}",
+        String::from_utf8_lossy(&body)
+    )
 }
 
 /// [`run_h1`], with the requests as streams of one HTTP/2 client connection.

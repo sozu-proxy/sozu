@@ -27,6 +27,8 @@
 //!    edit removes goes with the fields or stays, by the moment it came.
 //! 8. A client that speaks HTTP/1.0 gets the final head and the content, and
 //!    nothing that is not in that version: no interim head and no chunk.
+//! 9. No trailer that goes to a server makes a request line, for one that does
+//!    not read trailers takes them for its next request. The others arrive.
 //!
 //! # How it is driven
 //!
@@ -57,7 +59,7 @@ use kawa::{
             drop_bodiless_response_framing, drop_bodiless_transfer_encoding, drop_chunked_framing,
             drop_length_framed_trailers, end_at_close,
         },
-        trailers::filter_new_trailers,
+        trailers::{filter_new_trailers, reads_as_request_line},
     },
     h2::{
         body::{broken_content_length, discard_data, end_body, push_data},
@@ -123,6 +125,7 @@ const TOO_LATE: &str = "a message is given up once its end left";
 const TRAILERS_WAIT: &str = "the trailers of HTTP/1.1 wait for their end";
 const FULL: &str = "trailers come behind a full buffer";
 const NO_TRAILER: &str = "a message ends with trailers of which none is left";
+const HIDDEN_REQUEST: &str = "a trailer that makes a request line is taken out";
 const MANY_TRAILERS: &str = "trailers go over a limit";
 const REPLACED: &str = "an interim head takes the place of another";
 const BEHIND: &str = "a response comes behind an interim head that is leaving";
@@ -477,6 +480,13 @@ impl ParserCallbacks<Memory> for OnHead {
     }
 }
 
+/// Whether the proxy takes this trailer out of a request, as
+/// `HttpContext::filter_request_trailers` does
+/// (`crates/lib/src/protocol/kawa_h1/editor.rs`).
+fn is_kept_out(name: &[u8], value: &[u8]) -> bool {
+    is_trailer_forbidden_field(name) || reads_as_request_line(value)
+}
+
 /// One message, on its way through the proxy.
 struct Stream {
     id: u32,
@@ -571,7 +581,7 @@ impl Stream {
         let answers_head = self.answers_head;
         h1::parse(kawa, &mut OnHead { answers_head });
         if kawa.kind == kawa::Kind::Request {
-            filter_new_trailers(kawa, blocks, is_trailer_forbidden_field);
+            filter_new_trailers(kawa, blocks, is_kept_out);
         }
         if response::holds_interim_head(kawa) {
             for block in &mut kawa.blocks {
@@ -607,8 +617,9 @@ impl Stream {
             decode_head(decoder, kawa, block, ends, limits, &mut on_head)
         } else {
             sometimes!(room == 0, FULL);
-            let elide =
-                |kind, name: &[u8]| kind == kawa::Kind::Request && is_trailer_forbidden_field(name);
+            let elide = |kind, name: &[u8], value: &[u8]| {
+                kind == kawa::Kind::Request && is_kept_out(name, value)
+            };
             decode_trailers(decoder, kawa, block, ends, limits, elide)
         };
         let mut code = status.as_ref().err().map(FieldBlockError::code);
@@ -1803,6 +1814,9 @@ impl Proxy {
         if self.kind == Kind::Request {
             let trailers = &mut message.trailers;
             trailers.retain(|(name, _)| !is_trailer_forbidden_field(name));
+            let before = trailers.len();
+            trailers.retain(|trailer| !makes_a_request_line(trailer));
+            sometimes!(trailers.len() < before, HIDDEN_REQUEST);
         }
         if stream.is_http10 {
             message.heads.retain(|head| !head.is_interim());
@@ -2048,6 +2062,18 @@ fn check_head(
     sometimes!(has(b"transfer-encoding", b"chunked"), CHUNKED);
 }
 
+/// Whether a server that takes this line of a trailer section for the start of
+/// a request finds one there: a method, a target and a version (RFC 9112 §3),
+/// which it tells apart by whatever is not a visible character.
+fn makes_a_request_line((name, value): &Field) -> bool {
+    let line = [&name[..], &value[..]]
+        .join(&b": "[..])
+        .to_ascii_uppercase();
+    let words = line.split(|octet| !(b'!'..=b'~').contains(octet));
+    let mut words = words.filter(|word| !word.is_empty());
+    words.nth(1).is_some() && words.any(|word| word.starts_with(b"HTTP/"))
+}
+
 /// Whether what `kawa` converted opens with a field block, and this one with two
 /// size updates (RFC 7541 §6.3).
 fn opens_with_two_updates(kawa: &Kawa<Memory>) -> bool {
@@ -2244,6 +2270,7 @@ impl Model for Proxy {
                 TRAILERS_WAIT,
                 FULL,
                 NO_TRAILER,
+                HIDDEN_REQUEST,
                 MANY_TRAILERS,
                 REPLACED,
                 BEHIND,

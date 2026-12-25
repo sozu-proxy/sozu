@@ -1537,12 +1537,12 @@ fn store_or_own<T: AsBuffer>(storage: &mut Buffer<T>, bytes: &[u8]) -> Store {
 
 /// Read the field block that follows the body of `kawa` as its trailers.
 ///
-/// `elide` is asked for each valid field, by its name in lower case, whether to
-/// leave it out of the message: a trailer must not carry a field that routes,
-/// authenticates or frames the message (RFC 9110 §6.5.1), and which ones the
-/// caller handles in a head is its business. A field left out still counts
-/// against `limits`, and the fields HTTP/2 forbids (RFC 9113 §8.2.2) are
-/// refused before `elide` is asked.
+/// `elide` is asked for each valid field, by its name in lower case and by its
+/// value as it would be kept, whether to leave it out of the message: a trailer
+/// must not carry a field that routes, authenticates or frames the message (RFC
+/// 9110 §6.5.1), and which ones the caller handles in a head is its business. A
+/// field left out still counts against `limits`, and the fields HTTP/2 forbids
+/// (RFC 9113 §8.2.2) are refused before `elide` is asked.
 ///
 /// The fields are kept for a message framed by `Content-Length` too. HTTP/1.1
 /// carries trailers only with the chunked coding (RFC 9112 §7.1), so the caller
@@ -1558,7 +1558,7 @@ pub fn decode_trailers<T, F>(
 ) -> (FieldBlockReport, Result<(), FieldBlockError>)
 where
     T: AsBuffer,
-    F: FnMut(Kind, &[u8]) -> bool,
+    F: FnMut(Kind, &[u8], &[u8]) -> bool,
 {
     let mut report = FieldBlockReport::default();
     let status = read_trailers(
@@ -1588,7 +1588,7 @@ fn read_trailers<T, F>(
 ) -> Result<(), FieldBlockError>
 where
     T: AsBuffer,
-    F: FnMut(Kind, &[u8]) -> bool,
+    F: FnMut(Kind, &[u8], &[u8]) -> bool,
 {
     let FieldBlockLimits {
         max_list_size: max_decoded,
@@ -1651,11 +1651,6 @@ where
             invalid_trailers = true;
             return;
         }
-        // The names are in lower case here: `classify_invalid_h2_header` refuses
-        // any other. Asked after the count, so that a field left out counts.
-        if elide(kawa.kind, &k) {
-            return;
-        }
         // Stored without its leading and trailing SP / HTAB, as
         // `write_regular_header` stores a header value and kawa's HTTP/1.1
         // parser stores a chunked trailer value (RFC 9113 §8.2.1).
@@ -1664,6 +1659,11 @@ where
             value.len() <= v.len() && trim_ows(value).len() == value.len(),
             "a stored trailer value is the received one without surrounding SP / HTAB"
         );
+        // The names are in lower case here: `classify_invalid_h2_header` refuses
+        // any other. Asked after the count, so that a field left out counts.
+        if elide(kawa.kind, &k, value) {
+            return;
+        }
         // The body may fill the buffer while the peer it goes to does not read:
         // a trailer has to be kept all the same, for its frame is consumed.
         let key = store_or_own(&mut kawa.storage, &k);
@@ -1898,7 +1898,7 @@ mod tests {
             let callbacks = &mut h1::NoCallbacks;
             decode_head(decoder, kawa, block, end_stream, limits, callbacks)
         } else {
-            decode_trailers(decoder, kawa, block, end_stream, limits, |_, _| false)
+            decode_trailers(decoder, kawa, block, end_stream, limits, |_, _, _| false)
         };
         verdict(status)
     }
@@ -1922,7 +1922,7 @@ mod tests {
             &encode(fields.iter().copied()),
             true,
             NO_FIELD_LIMIT,
-            |_, _| false,
+            |_, _, _| false,
         );
         let kept = stored_fields(kawa).into_iter().map(|(name, _)| name);
         (verdict(status), report, kept.collect())
@@ -3287,7 +3287,7 @@ mod tests {
             &encoded,
             true,
             NO_FIELD_LIMIT,
-            |_, _| false,
+            |_, _, _| false,
         );
         assert!(err.is_err(), "LF in trailer value must be rejected");
     }
@@ -3920,7 +3920,7 @@ mod tests {
                 &encode(vec![field; count]),
                 true,
                 limits,
-                |_, _| false,
+                |_, _, _| false,
             );
             (report.rejected, status)
         };
@@ -3966,7 +3966,7 @@ mod tests {
                     max_list_size,
                     max_fields,
                 },
-                |_, _| false,
+                |_, _, _| false,
             );
             assert_eq!(status, Err(expected));
             assert_eq!(report.rejected.len(), 1);
@@ -3993,7 +3993,7 @@ mod tests {
             block,
             true,
             NO_FIELD_LIMIT,
-            |_, _| false,
+            |_, _, _| false,
         );
         for status in [head, trailers] {
             assert!(
@@ -4099,7 +4099,8 @@ mod tests {
     }
 
     /// `elide` leaves a trailer field out of the message. It is asked for the
-    /// valid fields only, by their name, with the side of the message.
+    /// valid fields only, by their name and their value, with the side of the
+    /// message.
     #[test]
     fn a_trailer_field_is_left_out_when_the_caller_says_so() {
         let mut asked = Vec::new();
@@ -4115,9 +4116,9 @@ mod tests {
                 &encode(fields.iter().copied()),
                 true,
                 limits,
-                |kind, name| {
-                    asked.push((kind, name.to_vec()));
-                    name == b"host"
+                |kind, name, value| {
+                    asked.push((kind, name.to_vec(), value.to_vec()));
+                    name == b"host" || value == b"out"
                 },
             );
             assert_eq!(report.priority, None);
@@ -4128,6 +4129,13 @@ mod tests {
             Ok(())
         );
         assert_eq!(stored_fields(&kawa), [(b"x-sum".to_vec(), b"1".to_vec())]);
+        // The value is the one that would be kept, without the space around it.
+        let mut kawa = kawa_past_headers(Kind::Request);
+        assert_eq!(
+            decode(&[(b"x-sum", b" out\t"), (b"x-sum", b" in ")], &mut kawa),
+            Ok(())
+        );
+        assert_eq!(stored_fields(&kawa), [(b"x-sum".to_vec(), b"in".to_vec())]);
         // A field left out still counts.
         assert_eq!(
             decode(
@@ -4144,14 +4152,21 @@ mod tests {
             ),
             Err(FieldBlockError::Malformed)
         );
+        let expected = [
+            ("host", "a"),
+            ("x-sum", "1"),
+            ("x-sum", "out"),
+            ("x-sum", "in"),
+            ("host", "a"),
+            ("host", "b"),
+        ];
         assert_eq!(
             asked,
-            [
-                (Kind::Request, b"host".to_vec()),
-                (Kind::Request, b"x-sum".to_vec()),
-                (Kind::Request, b"host".to_vec()),
-                (Kind::Request, b"host".to_vec()),
-            ]
+            expected.map(|(name, value)| (
+                Kind::Request,
+                name.as_bytes().to_vec(),
+                value.as_bytes().to_vec()
+            ))
         );
     }
 
