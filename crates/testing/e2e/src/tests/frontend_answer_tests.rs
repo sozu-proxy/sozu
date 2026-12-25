@@ -27,6 +27,10 @@
 //! 7. [`test_answers_go_on_past_the_size_of_the_buffer`] — HTTP/1.1, with a
 //!    template that keeps the connection open: a connection carries more
 //!    requests than the buffer holds, one at a time or all at once.
+//! 8. [`test_answer_without_a_length_ends_with_the_connection`] — HTTP/1.1,
+//!    with a template that states neither a length nor `close`: a GET is
+//!    answered with the page as it is written and then the close, a HEAD with
+//!    the head alone on a connection that stays open.
 
 use std::{
     collections::BTreeMap,
@@ -887,6 +891,96 @@ fn test_answers_go_on_past_the_size_of_the_buffer() {
             2,
             "answer frontend: a connection carries more requests than its buffer holds",
             try_answers_go_on_past_the_size_of_the_buffer
+        ),
+        State::Success
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════
+// 8. A page that states no length — its end is the close
+// ═════════════════════════════════════════════════════════════════════
+
+/// An HTTP/1.1 client reads an answer without a length until the connection
+/// closes (RFC 9112 §6.3 rule 8). Sozu used to keep the connection open behind
+/// such a page: the client waited for the frontend timeout, 60 seconds by
+/// default, and read the answer to a request sent behind as more of the page.
+///
+/// TO SEE THIS RED, replace `states_its_length(&rendered)` with `true` in
+/// `set_default_answer_with_retry_after`
+/// (`crates/lib/src/protocol/mux/answers.rs`).
+fn try_answer_without_a_length_ends_with_the_connection() -> State {
+    const HEAD: &str = "HTTP/1.1 500 Internal Server Error\r\nX-Page: unframed\r\n\r\n";
+    let page = format!("{HEAD}{LISTENER_500_TAG}");
+    let (worker, backend, front_address) = setup_http(
+        "ANSWER-UNFRAMED",
+        false,
+        BTreeMap::from([("500".to_owned(), page.to_owned())]),
+        BTreeMap::new(),
+    );
+    let connect = || {
+        let stream = TcpStream::connect(front_address).expect("connect to the HTTP frontend");
+        stream
+            .set_read_timeout(Some(EXCHANGE_DEADLINE))
+            .expect("set read timeout");
+        stream
+    };
+    let get = h1_request("GET", "/broken", "", "");
+    let mut failures = Vec::new();
+
+    // Alone, then with another request behind it, which a new connection has
+    // to carry again (RFC 9112 §9.3.2).
+    for at_once in [1, 2] {
+        let mut stream = connect();
+        stream
+            .write_all(&get.repeat(at_once))
+            .expect("send the requests");
+        let mut received = Vec::new();
+        let read = stream.read_to_end(&mut received);
+        if read.is_err() || received != page.as_bytes() {
+            failures.push(format!(
+                "GET, {at_once} at once: {read:?}, {:?}",
+                String::from_utf8_lossy(&received)
+            ));
+        }
+    }
+
+    // The end of its head is the end of the answer to a HEAD (rule 1).
+    let mut stream = connect();
+    for sent in 0..2 {
+        stream
+            .write_all(&h1_request("HEAD", "/broken", "", ""))
+            .expect("send the request");
+        let mut received = vec![0; HEAD.len()];
+        let read = stream.read_exact(&mut received);
+        if read.is_err() || received != HEAD.as_bytes() {
+            failures.push(format!(
+                "HEAD, after {sent} of them: {read:?}, {:?}",
+                String::from_utf8_lossy(&received)
+            ));
+            break;
+        }
+    }
+    drop(stream);
+
+    let (requests_received, stopped) = teardown(worker, backend);
+    if failures.is_empty() && requests_received == 0 && stopped {
+        State::Success
+    } else {
+        eprintln!(
+            "requests_received={requests_received} stopped={stopped}\n{}",
+            failures.join("\n")
+        );
+        State::Fail
+    }
+}
+
+#[test]
+fn test_answer_without_a_length_ends_with_the_connection() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "answer frontend: a page without a length ends with the connection",
+            try_answer_without_a_length_ends_with_the_connection
         ),
         State::Success
     );

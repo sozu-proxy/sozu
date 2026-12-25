@@ -2743,7 +2743,8 @@ body. This is an H1-frontend decision only: `keep_alive_frontend` is not
 cleared, because an H2 client neither sees `Connection` (RFC 9113 §8.2.2) nor
 needs the close to end the body, which carries END_STREAM. The H2 write pass
 does not read `keep_alive_frontend` at all: a default answer whose template
-carries `Connection: close` clears it, and on an H2 frontend that answer ends
+carries `Connection: close` clears it, as does one that states no length to a
+request other than HEAD, and on an H2 frontend that answer ends
 its own stream and nothing else — no GOAWAY, the other streams continue
 (sozu-proxy/sozu#1740). Pinned by the e2e
 `test_h2_default_answer_terminates_stream` and

@@ -195,7 +195,7 @@ frontend connection**, so the slot comes back with it:
   HTTP/1.1 option (RFC 9113 §8.2.2), so the connection stays open and
   serves its other streams (sozu-proxy/sozu#1740). The slot is held
   until the client closes the connection or it times out, as with a
-  custom template that omits `Connection: close` (below).
+  custom template that keeps the connection open (below).
 - **Raw TCP** — never reaches an answer. Any error out of
   `TcpSession::connect_to_backend` (`crates/lib/src/tcp.rs`) becomes a session
   close in the same event-loop pass.
@@ -214,8 +214,8 @@ per attempt — is held for at most `max_connection_attempts` attempts
 (5 by default), each bounded by `connect_timeout`.
 
 The slot is held for the connection's whole lifetime on an HTTP/2
-frontend, and on HTTP/1.1 with a custom answer template that omits
-`Connection: close` — the same keep-alive opt-in §3.4 records for the
+frontend, and on HTTP/1.1 with a custom answer template that keeps the
+connection open — the same keep-alive opt-in §3.4 records for the
 429 template. Each such connection holds its one slot until the client
 goes away; size `max_connections_per_ip` for that. Pinned by the e2e
 `test_h2_failed_dial_keeps_connection_and_one_slot`.
@@ -260,7 +260,8 @@ listener counts flows rather than connections.
 The `Answer429` template supports `%RETRY_AFTER` substitution. The
 listener default emits a one-line response with `Connection: close`;
 custom templates can opt into keep-alive by omitting the
-`Connection: close` header.
+`Connection: close` header and carrying a `Content-Length`: without a
+length, only the close ends the answer for an HTTP/1.1 client.
 
 ### 3.5 Reject behaviour (TCP)
 

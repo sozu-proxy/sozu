@@ -1207,7 +1207,14 @@ template-rendered Kawa streams. The relevant pieces:
   only while none of it has left: `end_stream_decision`
   (`crates/lib/src/protocol/mux/shared.rs`) no longer picks it for a failed response
   whose kawa is `consumed`, which would put the answer behind bytes the client
-  already has. The mux fills the
+  already has. It clears `keep_alive_frontend` when the template asks for the
+  close, and when the rendered answer states no `Content-Length`
+  (`states_its_length`, `crates/lib/src/protocol/mux/answers.rs`): the close is then
+  the only end an HTTP/1.1 client can see (RFC 9112 §6.3 rule 8). The answer to a
+  HEAD request ends with its head (rule 1), so it needs no length. Pinned by
+  `an_answer_without_a_length_closes_the_connection` (same file) and
+  `test_answer_without_a_length_ends_with_the_connection`
+  (`crates/testing/e2e/src/tests/frontend_answer_tests.rs`). The mux fills the
   parse-detail fields (`message`, `phase`, `successfully_parsed`, …) with
   neutral placeholders (`default_answer_for_code`, `mux/answers.rs`): it
   has no H1 parse state to report, which is why the `kawa_h1::diagnostics`
