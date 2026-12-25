@@ -62,6 +62,14 @@ Entry point: `begin_main_process` (`crates/bin/src/command/mod.rs`), called from
    count of workers to spawn is zero, so `poll` is not given a zero timeout,
    and it blocks for at most the time left. A launch that succeeds ends the
    delay.
+
+   A worker that ends, or is fenced, before it was ready holds the next launch
+   back too (`Server::pace_failed_start`), because what ended it most likely ends
+   the next one: one second the first time, then twice as long each time, up to
+   `SPAWN_RETRY_MAX_INTERVAL` (thirty seconds). The workers that were launched
+   together make one pause. The first worker that is ready ends it
+   (`Server::mark_worker_ready`), and the count starts again. A worker that ends
+   after it was ready is replaced at once.
 5. Enters the master event loop via `CommandHub::run`
    (`crates/bin/src/command/server.rs`).
 
@@ -238,9 +246,12 @@ forced exit when it has no failed worker request in the new attempt.
 `CommandHub::finish_stop` schedules one terminal reply per accepted request
 before moving the main to `Stopping`. The active stop holds one request count
 per waiting connection and forgets it when that client disconnects. The main
-reads no worker once it is `Stopping`, so the clients of the orders that are
-still in flight get a failure at once (`CommandHub::answer_orders_in_flight`). A
-stop received during the final flush answers that the main is already stopping.
+reads no worker once it is `Stopping`, so each sweep of the tasks ends the
+orders that are still in flight (`CommandHub::end_orders_in_flight`): their
+clients get a failure, once, and the audit trail their last line. What the main
+asked the workers for of its own accord, such as a first `Status`, stays in the
+table. A stop received during the final flush answers that the main is already
+stopping.
 `ClientSession::queue_response` (`crates/bin/src/command/sessions.rs`) queues all
 replies in order, including progress for a retry after an earlier failed
 stop. Writes free space and trigger retries. The deferred queue charges
@@ -486,10 +497,16 @@ carries the tags the identity needs.
 Upsert verbs (`AddCluster`, `AddBackend`) stay deliberately uncovered: they keep
 the best-effort behaviour rather than risk a wrong revert. A file that Sōzu did not
 save can also remove a frontend. That entry is reverted as a live removal is:
-`apply_saved_entry` takes its inverse from `ConfigState::rollback_for`
+`apply_saved_entry` takes its inverse from `ConfigState::undo_for`
 (`crates/command/src/state.rs`) while the state still holds the frontend. A listener
 that no worker could open stays active in the state, so the workers that start later
 try again.
+
+The place of an HTTP or HTTPS frontend among the others decides which rule answers a
+request, and an add puts it last. The inverse of a removal therefore comes with the
+place that the frontend had (`Undo`, `crates/command/src/state.rs`), and
+`ConfigState::undo` gives it back. A worker does the same with its own state when it
+refuses the removal (`Server::finish_proxy_order`, `crates/lib/src/server.rs`).
 
 An inverse is the exact undo of its order only while that order is the newest
 change to its object: it is captured against the state as it stood when the
@@ -525,7 +542,8 @@ in flight also reaches workers that nobody sent the order to: one that starts fr
 it, and one that is made to listen on every active listener
 (`Server::have_worker_listen`). The ledger names them (`Unwind::carriers`), and the
 revert goes to them as an order that no client waits for (`undo_on_carriers`,
-`requests.rs`). A replay that
+`requests.rs`). It is the inverse alone: such a worker has a frontend that comes back
+behind the others, until it is replaced. A replay that
 `load_state` cancels gives its claims back with `Server::cancel_task`. A main
 upgrade hands the ledger over (`UpgradeSnapshot::rollbacks`, `upgrade.rs`), and each
 task its claims, so the next main process undoes what is in flight as this one would
@@ -814,6 +832,16 @@ before reading the SCM endpoint. If the barrier itself fails, the endpoint
 stays marked and an explicit worker upgrade retry can reconcile it. The
 supervisor does not issue another `ReturnListenSockets` while the previous
 return is unresolved.
+
+A worker that answered neither in time still runs, and gives its listening
+sockets away when it comes to the order (`WorkerSession::may_be_deaf`). The
+client is told that this worker may accept no new connection. As soon as the
+worker answers anything, `recover_listeners`
+(`crates/bin/src/command/upgrade.rs`) sends the barrier again, then closes what
+the SCM endpoint holds and has the worker listen again, as after any other failed
+upgrade. This recovery has no client: its outcome goes to the log. It counts as
+an upgrade of the worker, so another one is refused until it is over. A
+supervisor that is told to stop leaves such a worker as it is.
 
 After a successful legacy acknowledgment or ordered `Status` reply, the
 supervisor receives exactly one legacy frame and requires the complete protocol

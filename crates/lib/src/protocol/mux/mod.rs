@@ -26,7 +26,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kawa::response::{holds_bytes_behind_interim_head, holds_whole_response};
+use kawa::response::{
+    holds_bytes_behind_interim_head, holds_protocol_switch, holds_whole_response,
+};
 use mio::{Interest, Token, net::TcpStream};
 use rand::{SeedableRng, rngs::StdRng};
 use rusty_ulid::Ulid;
@@ -174,7 +176,7 @@ use crate::{
     pool::{Checkout, Pool},
     protocol::{SessionState, http::editor::HttpContext},
     retry::RetryPolicy,
-    socket::{FrontRustls, SessionTcpStream, SocketHandler, SocketResult},
+    socket::{SessionTcpStream, SocketHandler, SocketResult},
     timer::TimeoutContainer,
     transport,
 };
@@ -212,9 +214,9 @@ pub use kawa::h2::{hpack, transmit as h2_transmit};
 
 /// Maximum inner-loop iterations of one `Mux::ready_inner` call, a bound
 /// that keeps one session from holding the single-threaded worker. A call
-/// that forwarded stream bytes yields there, counted in
+/// that moved stream bytes yields there, counted in
 /// `http.mux.loop_budget_yield`, and the event loop resumes it on its next
-/// turn (sozu-proxy/sozu#1906). Reaching it without forwarding a byte is a
+/// turn (sozu-proxy/sozu#1906). Reaching it without moving a byte is a
 /// bug: it increments `http.infinite_loop.error` and logs a warning. A
 /// session with output still queued for the client then waits for its next
 /// writable event; any other session is closed.
@@ -251,13 +253,13 @@ fn response_waits_on_client(stream: &Stream, front_pending_write: bool) -> bool 
 /// Whether a `Mux::ready_inner` call that reached `MAX_LOOP_ITERATIONS`
 /// moved enough stream bytes to be a transfer whose peers keep up, which
 /// yields to the event loop, rather than a spin, which the loop budget
-/// exists to catch (sozu-proxy/sozu#1906). A real transfer forwards up to a
+/// exists to catch (sozu-proxy/sozu#1906). A real transfer moves up to a
 /// buffer per iteration; at least one byte per budgeted iteration on average
 /// is required, so a spin that trickles a few bytes still reaches
 /// `Mux::wait_for_client_at_loop_limit` instead of yielding forever.
-/// `Context::stream_bytes_out` wraps, hence the wrapping difference.
-fn progressed_through_loop_budget(bytes_out_at_entry: usize, bytes_out_now: usize) -> bool {
-    let moved = bytes_out_now.wrapping_sub(bytes_out_at_entry);
+/// `Context::stream_bytes_moved` wraps, hence the wrapping difference.
+fn progressed_through_loop_budget(bytes_at_entry: usize, bytes_now: usize) -> bool {
+    let moved = bytes_now.wrapping_sub(bytes_at_entry);
     let progressed = moved >= MAX_LOOP_ITERATIONS as usize;
     debug_assert!(
         !progressed || moved > 0,
@@ -331,8 +333,10 @@ fn debug_assert_h1_owns_stream<Front: transport::Transport>(
 type GenericHttpStream = kawa::Kawa<Checkout>;
 type StreamId = u32;
 type GlobalStreamId = usize;
-pub type MuxClear = Mux<SessionTcpStream, HttpListener>;
-pub type MuxTls = Mux<FrontRustls, HttpsListener>;
+pub type MuxClear<S = TcpStream> =
+    Mux<<S as transport::HttpStream>::Named, HttpListener, <S as transport::HttpStream>::Named>;
+pub type MuxTls<S = TcpStream> =
+    Mux<<S as transport::HttpsStream>::Secured, HttpsListener, <S as transport::HttpStream>::Named>;
 
 /// An opaque, session-scoped name for one entry of the worker's backend
 /// registry.
@@ -1334,13 +1338,14 @@ pub struct Context<L: ListenerHandler + L7ListenerHandler> {
     /// a backend's, over the whole session. Only ever grows (wrapping).
     /// `ConnectionH1::handle_write` and `H2Shell::write_streams` add every stream
     /// byte a write accepted, whatever the connection's position; H2 control
-    /// frames are not stream bytes and do not count. When the inner loop of
-    /// `Mux::ready_inner` reaches `MAX_LOOP_ITERATIONS` and this moved by at
-    /// least one byte per budgeted iteration during the call
-    /// (`progressed_through_loop_budget`), the session is progressing, not
-    /// spinning: it yields to the event loop instead of closing
-    /// (sozu-proxy/sozu#1906).
+    /// frames are not stream bytes and do not count.
     pub(super) stream_bytes_out: usize,
+    /// Bytes of the HTTP/2 DATA frames this session has read from any peer,
+    /// the client or a backend, header and payload, over the whole session.
+    /// Only ever grows (wrapping). [`Self::count_data_frame_read`] adds a frame
+    /// when its header is read, whatever then becomes of its payload: that of
+    /// a stream already answered is read and dropped, and moves nothing out.
+    pub(super) data_bytes_in: usize,
     /// Set when the last `Mux::ready_inner` call yielded at
     /// `MAX_LOOP_ITERATIONS` with its readiness left as it was. The session
     /// reports it through `ProxySession::yielded`, which takes it, and
@@ -1387,6 +1392,7 @@ impl<L: ListenerHandler + L7ListenerHandler> Context<L> {
             client_bytes_out: 0,
             loop_limit_bytes_out: None,
             stream_bytes_out: 0,
+            data_bytes_in: 0,
             loop_budget_yielded: false,
         }
     }
@@ -1420,6 +1426,26 @@ impl<L: ListenerHandler + L7ListenerHandler> Context<L> {
     /// reaching it requires a host clock set eight millennia ahead.
     pub fn next_request_id(&mut self) -> Ulid {
         Ulid::from_timestamp_with_rng(self.now_wall_ms, &mut self.request_id_rng)
+    }
+
+    /// Count an HTTP/2 DATA frame whose header was just read
+    /// ([`Self::data_bytes_in`]).
+    pub(super) fn count_data_frame_read(&mut self, payload_len: u32) {
+        let frame = parser::FRAME_HEADER_SIZE + payload_len as usize;
+        self.data_bytes_in = self.data_bytes_in.wrapping_add(frame);
+    }
+
+    /// How far this session has moved stream bytes, out
+    /// ([`Self::stream_bytes_out`]) and in ([`Self::data_bytes_in`]). Only the
+    /// difference between two readings means something: both counts wrap.
+    ///
+    /// When the inner loop of `Mux::ready_inner` reaches `MAX_LOOP_ITERATIONS`
+    /// and this moved by at least one byte per budgeted iteration during the
+    /// call (`progressed_through_loop_budget`), the session is progressing,
+    /// not spinning: it yields to the event loop instead of closing
+    /// (sozu-proxy/sozu#1906).
+    pub(super) fn stream_bytes_moved(&self) -> usize {
+        self.stream_bytes_out.wrapping_add(self.data_bytes_in)
     }
 
     pub fn active_len(&self) -> usize {
@@ -1890,6 +1916,9 @@ pub struct MuxTimeouts {
     /// whether the client took anything while it ran
     /// (`Mux::client_stopped_reading`).
     frontend_mark: (Option<Instant>, Option<usize>),
+    /// A deadline closed the session, which stays open only until its last bytes
+    /// are out (`Mux::delay_close_for_frontend_flush`).
+    is_over: bool,
 }
 
 impl MuxTimeouts {
@@ -1898,6 +1927,7 @@ impl MuxTimeouts {
             frontend,
             backends: InlineTokenMap::new(),
             frontend_mark: (None, None),
+            is_over: false,
         }
     }
 }
@@ -2107,8 +2137,9 @@ pub struct MuxSetup<L: ListenerHandler + L7ListenerHandler> {
     pub frontend_token: Token,
     /// Without any stream yet. It names the session and holds its listener.
     pub context: Context<L>,
-    /// Armed when the client connected, and carried into the session rather than
-    /// armed again: the time given to the first request runs from there.
+    /// Armed when the client connected, or ended its TLS handshake, and carried into
+    /// the session rather than armed again: the time given to the first request runs
+    /// from there.
     pub timeout: TimeoutContainer,
     /// The backends of the worker. `HttpProxy` and `HttpsProxy` never replace
     /// theirs, so this is the one that every dial of the session would find.
@@ -2160,11 +2191,13 @@ impl<L: ListenerHandler + L7ListenerHandler> MuxSetup<L> {
         Some(self.build(frontend))
     }
 
-    fn build<Front, Back>(self, frontend: Connection<Front>) -> Mux<Front, L, Back>
+    fn build<Front, Back>(self, mut frontend: Connection<Front>) -> Mux<Front, L, Back>
     where
         Front: transport::Transport,
         Back: transport::Transport + std::fmt::Debug,
     {
+        // What the stages before this one left of that time, and not all of it again.
+        frontend.set_deadline(self.timeout.deadline());
         Mux {
             configured_frontend_timeout: self.configured_frontend_timeout,
             frontend_token: self.frontend_token,
@@ -2266,15 +2299,72 @@ impl<
 
     /// Whether a backend connection carries a HUP or ERROR event that no
     /// socket readiness will deliver again: the flag `Mux::timeout_inner`
-    /// sets on a dial whose connect timed out. The session answers
-    /// `ProxySession::needs_ready_pass` with this, so `Server::timeout` runs
-    /// the `ready` pass that counts the failure and fails the request over
-    /// (sozu-proxy/sozu#1800).
+    /// sets on a dial whose connect timed out. A `ready` pass counts the failure
+    /// and fails the request over (sozu-proxy/sozu#1800).
     pub fn has_pending_backend_failure(&self) -> bool {
         self.router.backends.iter().any(|(_, backend)| {
             let event = backend.readiness().event;
             event.is_error() || event.is_hup()
         })
+    }
+
+    /// The request that keeps the frontend from reading
+    /// ([`h2::ConnectionH2::stream_without_room`]) when no backend will take what
+    /// it holds, so that nothing else can make room in it: it was answered
+    /// without its backend or its backend is gone, or that backend has closed
+    /// its side behind the beginning of its answer, and `Mux::ready_inner`
+    /// writes nothing more to it.
+    fn abandoned_request(&self) -> Option<GlobalStreamId> {
+        let Connection::H2(h2) = &self.frontend else {
+            return None;
+        };
+        let stream_id = h2.core.stream_without_room(&self.context.streams)?;
+        let stream = &self.context.streams[stream_id];
+        let abandoned = match stream.state {
+            StreamState::Unlinked => true,
+            StreamState::Linked(token) => {
+                let backend = self.router.backends.get(&token);
+                !stream.back.is_initial()
+                    && backend.is_some_and(|backend| backend.readiness().event.is_hup())
+            }
+            _ => false,
+        };
+        abandoned.then_some(stream_id)
+    }
+
+    /// Drop what an abandoned request holds, so that the frontend reads on: the
+    /// rest of that request, which goes the same way, and what the client sent
+    /// behind it. That may be the WINDOW_UPDATE its own answer waits for.
+    fn make_room_in_abandoned_request(&mut self) {
+        let Some(stream_id) = self.abandoned_request() else {
+            return;
+        };
+        let request = &mut self.context.streams[stream_id].front;
+        request.blocks.clear();
+        request.out.clear();
+        request.storage.clear();
+        self.frontend.try_resume_reading(&self.context);
+    }
+
+    /// Wake the backends whose reads wait for room in the buffer of a response
+    /// ([`Connection::try_resume_reading`]). The answer is whether one of them
+    /// has work for the inner loop of `Mux::ready_inner`.
+    ///
+    /// No event announces that room: it comes when the client takes what the
+    /// buffer held. `Mux::ready_inner` asks after each of its own writes, and
+    /// at the start of each pass for the writes made outside of one, by a
+    /// timeout (`Mux::timeout_inner`) or by a drain
+    /// (`Mux::drive_frontend_shutdown_io`). The event that let the client's
+    /// socket take those brings that pass, but the pass has nothing left to
+    /// write: the backend slept until its timeout, or was closed with the rest
+    /// of its response unread if it had closed behind it.
+    fn resume_backends(&mut self) -> bool {
+        let context = &self.context;
+        let mut has_work = false;
+        for backend in self.router.backends.values_mut() {
+            has_work |= backend.try_resume_reading(context) || backend.has_loop_work(context);
+        }
+        has_work
     }
 
     /// Whether the client has closed its side of the frontend connection, the
@@ -2308,21 +2398,6 @@ impl<
     Back: transport::Transport + std::fmt::Debug,
 > Mux<Front, L, Back>
 {
-    fn sync_upgrade_buffers(&mut self) {
-        for stream in &mut self.context.streams {
-            stream
-                .front
-                .storage
-                .buffer
-                .sync(stream.front.storage.end, stream.front.storage.head);
-            stream
-                .back
-                .storage
-                .buffer
-                .sync(stream.back.storage.end, stream.back.storage.head);
-        }
-    }
-
     /// Consume the wheel entry that delivered a timeout and say whether it was
     /// really due.
     ///
@@ -2531,11 +2606,15 @@ impl<
     ///
     /// - input not read yet may hold a request, or the rest of one: the FIN
     ///   can arrive with the request itself (`Connection::has_unread_input`);
-    /// - a stream whose request was received whole is answered.
+    /// - a stream whose request was received whole is answered, as far as the
+    ///   client left it a window to send in;
+    /// - a page that Sōzu wrote for a request that it refused, or that was late,
+    ///   is on its way.
     ///
     /// Nothing else is: once the client's EOF is read, a request it left
-    /// incomplete can never complete, and the session closes as on a hang-up
-    /// instead of waiting for its backend.
+    /// incomplete can never complete, no WINDOW_UPDATE can open a window it
+    /// left closed, and the session closes as on a hang-up instead of waiting
+    /// for its backend or for its deadline.
     ///
     /// A full hang-up is never in flight ([`Self::client_is_gone`]).
     fn frontend_exchange_in_flight(&self) -> bool {
@@ -2543,11 +2622,25 @@ impl<
             return false;
         }
         self.frontend.has_unread_input()
-            || self
-                .context
-                .streams
-                .iter()
-                .any(|stream| stream.state.is_open() && stream.front.is_terminated())
+            || self.context.streams.iter().any(|stream| {
+                let is_told = stream.state == StreamState::Unlinked && !stream.back.is_completed();
+                stream.state.is_open()
+                    && (stream.front.is_terminated() || is_told)
+                    && !self.frontend.waits_for_window(stream)
+            })
+    }
+
+    /// Whether the last `Mux::timeout` left work that only `Mux::ready` can do and
+    /// that no socket event will announce: a dial that failed, a request the
+    /// timeout answered, whose frames still hold the frontend back, or a session
+    /// to close, whose time is over or whose client ended its stream and waits for
+    /// nothing more. The session answers `ProxySession::needs_ready_pass` with
+    /// this, and `Server::timeout` then runs the pass.
+    pub fn needs_ready_pass(&self) -> bool {
+        self.has_pending_backend_failure()
+            || self.abandoned_request().is_some()
+            || self.timeouts.is_over
+            || (self.frontend.readiness().event.is_hup() && !self.frontend_exchange_in_flight())
     }
 
     /// Whether the close waits until what is left for the client is written.
@@ -2557,8 +2650,12 @@ impl<
     /// back is not written, and nothing opens that window any more. The inner
     /// loop of `Mux::ready_inner` then found the same bytes pending until it
     /// reached `MAX_LOOP_ITERATIONS`.
+    ///
+    /// Never for a frontend that lingers either: its write side is shut, so
+    /// what a stream still holds behind an error GOAWAY stays there. The drain
+    /// decides alone when the session closes.
     fn delay_close_for_frontend_flush(&mut self, reason: &'static str) -> bool {
-        if self.client_is_gone() {
+        if self.client_is_gone() || self.frontend.is_lingering() {
             return false;
         }
         let _ = self.frontend.initiate_close_notify();
@@ -2713,9 +2810,17 @@ impl<
     /// on `WouldBlock`. An idle draining session therefore never cleared it,
     /// and every `shut_down_sessions()` tick spun `MAX_LOOP_ITERATIONS` empty
     /// `writable()` calls per draining H2 session.
+    ///
+    /// The `101` of an upgrade is left alone. Its last byte begins a tunnel, which
+    /// `Mux::ready` and a timer can hand over, and this pass cannot. The kernel
+    /// refused that head to a client without room, so it announces the room.
     fn drive_frontend_shutdown_io(&mut self) -> SessionIsToBeClosed {
         let force_h2_read = matches!(self.frontend, Connection::H2(_));
         let force_h2_write = matches!(self.frontend, Connection::H2(_));
+        let mut streams = self.context.streams.iter();
+        if !force_h2_write && streams.any(|stream| holds_protocol_switch(&stream.back)) {
+            return false;
+        }
         let readiness = self.frontend.readiness().clone();
         if !force_h2_read
             && !force_h2_write
@@ -3673,10 +3778,10 @@ impl<
         _metrics: &mut SessionMetrics,
     ) -> SessionResult {
         let mut counter = 0;
-        // How far this call forwarded stream bytes, read at the loop budget:
+        // How far this call moved stream bytes, read at the loop budget:
         // a session that reaches `MAX_LOOP_ITERATIONS` while progressing
         // yields to the event loop instead of closing (sozu-proxy/sozu#1906).
-        let bytes_out_at_entry = self.context.stream_bytes_out;
+        let bytes_moved_at_entry = self.context.stream_bytes_moved();
         self.context.loop_budget_yielded = false;
 
         // A linger decided outside this function (a timeout, a soft stop)
@@ -3707,6 +3812,10 @@ impl<
             );
             return SessionResult::Close;
         }
+
+        // What a timeout or a drain wrote to the client since the last pass left
+        // room to a backend that waits for it.
+        self.resume_backends();
 
         // Start service timers on all active streams after the HUP check.
         // This mirrors session-level service_start/service_stop in Http(s)Session::ready()
@@ -3778,10 +3887,7 @@ impl<
                                 return SessionResult::Close;
                             }
                         }
-                        MuxResult::Upgrade => {
-                            self.sync_upgrade_buffers();
-                            return SessionResult::Upgrade;
-                        }
+                        MuxResult::Upgrade => return SessionResult::Upgrade,
                     }
                 }
 
@@ -4229,10 +4335,7 @@ impl<
                                 return SessionResult::Close;
                             }
                         }
-                        MuxResult::Upgrade => {
-                            self.sync_upgrade_buffers();
-                            return SessionResult::Upgrade;
-                        }
+                        MuxResult::Upgrade => return SessionResult::Upgrade,
                     }
                     // The pass that decides an error-GOAWAY linger, pending
                     // on `close_notify` or already draining, releases its
@@ -4250,11 +4353,8 @@ impl<
                     // backend's readiness now: a stale `true` would exit the
                     // loop with a backend armed and no socket event left to
                     // bring it back.
-                    let context = &mut self.context;
-                    for backend in self.router.backends.values_mut() {
-                        if backend.try_resume_reading(context) || backend.has_loop_work(context) {
-                            all_backends_readiness_are_empty = false;
-                        }
+                    if self.resume_backends() {
+                        all_backends_readiness_are_empty = false;
                     }
                 }
 
@@ -4303,21 +4403,32 @@ impl<
                 // after every client hang-up. A HUP that comes from a
                 // half-close leaves the exchange in flight to be served
                 // (`Mux::frontend_exchange_in_flight`): the session closes
-                // here once its response is complete.
-                if self.frontend.readiness().event.is_hup()
+                // here once its response is complete. One that a deadline
+                // closed ends here too, behind its last bytes.
+                let end = if self.timeouts.is_over {
+                    Some("timeout")
+                } else if self.frontend.readiness().event.is_hup()
+                    && !self.frontend_exchange_in_flight()
+                {
+                    Some("frontend HUP")
+                } else {
+                    None
+                };
+                if let Some(reason) = end
                     && !self
                         .frontend
                         .has_pending_write_including_streams(&self.context)
-                    && !self.frontend_exchange_in_flight()
-                    && !self.delay_close_for_frontend_flush("frontend HUP")
+                    && !self.delay_close_for_frontend_flush(reason)
                 {
                     debug!(
-                        "{} Mux closing on frontend HUP: {:?}",
+                        "{} Mux closing on {}: {:?}",
                         log_context!(self),
+                        reason,
                         self.frontend
                     );
                     return SessionResult::Close;
                 }
+                self.make_room_in_abandoned_request();
                 let frontend_work = self.frontend.readiness().filter_interest();
                 if !frontend_work.is_readable()
                     && !frontend_work.is_writable()
@@ -4332,7 +4443,7 @@ impl<
                     if budget_spent {
                         break;
                     }
-                    // A call that forwarded at least a byte per budgeted
+                    // A call that moved at least a byte per budgeted
                     // iteration is a transfer whose peers
                     // keep up, not a spin. Closing it cut a fast download or
                     // upload at a random offset with a clean close
@@ -4343,12 +4454,12 @@ impl<
                     // after the next poll, which serves the other sessions
                     // first.
                     if progressed_through_loop_budget(
-                        bytes_out_at_entry,
-                        self.context.stream_bytes_out,
+                        bytes_moved_at_entry,
+                        self.context.stream_bytes_moved(),
                     ) {
                         incr!(names::http::MUX_LOOP_BUDGET_YIELD);
                         debug!(
-                            "{} Mux loop reached {} iterations while forwarding, yielding: frontend={:?}",
+                            "{} Mux loop reached {} iterations while progressing, yielding: frontend={:?}",
                             log_context!(self),
                             MAX_LOOP_ITERATIONS,
                             self.frontend.readiness()
@@ -4887,8 +4998,11 @@ impl<
                     StreamState::Linked(back_token) => {
                         // The frontend timed out while a stream is linked to a backend.
                         // The backend timeout should handle this, but in case the backend
-                        // is also stalled, send a 504 and terminate the stream.
-                        if !self.context.streams[stream_id].back.consumed {
+                        // is also stalled, send a 504 and terminate the stream. Not in the
+                        // place of a whole response: that one waits for the client, which
+                        // may still be taking the response before it.
+                        let response = &self.context.streams[stream_id].back;
+                        if !response.consumed && !holds_whole_response(response) {
                             // The backend still holds the request: end its
                             // stream before the answer replaces the response,
                             // as the backend-timeout branch below does for the
@@ -4992,6 +5106,8 @@ impl<
             }
             // Second pass: end streams that were linked to backends.
             // This is done separately to avoid borrow conflicts on context.streams.
+            // The backend of a `101` stays: it is the other end of the tunnel that
+            // starts once the client has that head.
             let linked_streams: Vec<(GlobalStreamId, Token)> = self
                 .context
                 .streams
@@ -5000,6 +5116,7 @@ impl<
                 .filter_map(|(id, stream)| {
                     if let StreamState::Linked(back_token) = stream.state
                         && !waiting_on_backend.contains(&id)
+                        && !holds_protocol_switch(&stream.back)
                     {
                         Some((id, back_token))
                     } else {
@@ -5036,10 +5153,9 @@ impl<
             // choosing the dead backend (sozu-proxy/sozu#1800).
             //
             // The pass that does this runs right after this timeout:
-            // `Mux::has_pending_backend_failure` reports the flag and
-            // `Server::timeout` calls `ready` on it (`ProxySession::
-            // needs_ready_pass`). Nothing is re-armed for this backend: that
-            // pass removes it.
+            // `Mux::needs_ready_pass` reports the flag and `Server::timeout`
+            // calls `ready` on it (`ProxySession::needs_ready_pass`). Nothing
+            // is re-armed for this backend: that pass removes it.
             if matches!(
                 backend.position(),
                 Position::Client(_, _, BackendStatus::Connecting(_))
@@ -5106,16 +5222,16 @@ impl<
                 let settled = holds_whole_response(&self.context.streams[stream_id].back)
                     || self.context.streams[stream_id].back.is_error();
                 let stream = &self.context.streams[stream_id];
-                if !settled
-                    && (holds_bytes_behind_interim_head(&stream.back)
-                        || (stream.back.consumed
-                            && response_waits_on_client(stream, front_pending_write)))
-                {
+                let waits_on_client = holds_bytes_behind_interim_head(&stream.back)
+                    || (stream.back.consumed
+                        && response_waits_on_client(stream, front_pending_write));
+                if holds_protocol_switch(&stream.back) || (!settled && waits_on_client) {
                     // Sōzu holds response bytes the client has not taken, so
                     // it stopped reading this backend itself: the backend is
                     // not inactive, the client is slow. The frontend timeout
                     // bounds that; cutting here truncated a large download to
-                    // a client that paused longer than `back_timeout`.
+                    // a client that paused longer than `back_timeout`, and
+                    // left nobody behind the `101` of an upgrade.
                     trace!(
                         "{} backend timeout while stream {} waits on the client, deferring to front_timeout",
                         log_module_context!(),
@@ -5328,6 +5444,7 @@ impl<
                     token,
                     self.frontend
                 );
+                self.timeouts.is_over = true;
                 self.frontend.arm_timeout(self.context.now);
                 return StateResult::Continue;
             }
@@ -5445,47 +5562,32 @@ impl<
             // GOAWAY, and the lingering passes keep the connection's clock
             // fresh so it can elapse. A drain the client's own GOAWAY started
             // never armed it, so such a linger runs to its own deadline.
-            return false;
+            //
+            // An HTTP/1.1 client whose request came whole has nothing more to
+            // send but requests that nobody will serve. Those that came are
+            // read by now, and a drain waits for no other.
+            let mut streams = self.context.streams.iter();
+            return matches!(self.frontend, Connection::H1(_))
+                && streams.all(|stream| stream.front.is_terminated());
         }
         // The write pass keeps a stream whose response is complete until the
-        // client ends its request. A drain does not wait for the rest of an
-        // upload the backend took and answered, but it does for the one a
-        // response still depends on: marked before that response is complete,
-        // the stream refused the client's next DATA as STREAM_CLOSED.
-        if matches!(self.frontend, Connection::H2(_)) && self.frontend.is_draining() {
-            for stream in &mut self.context.streams {
-                if stream.front_received_end_of_stream {
-                    continue;
-                }
-                if !matches!(stream.state, StreamState::Linked(_) | StreamState::Unlinked) {
-                    continue;
-                }
-                let answered = stream.back.is_completed()
-                    && (holds_whole_response(&stream.back) || stream.back.is_error());
-                if answered
-                    && stream.front.consumed
-                    && stream.front.storage.is_empty()
-                    && stream.front.is_completed()
-                {
-                    stream.front_received_end_of_stream = true;
-                    self.frontend
-                        .readiness_mut()
-                        .interest
-                        .insert(Ready::WRITABLE);
-                    self.frontend.readiness_mut().signal_pending_write();
-                }
-            }
+        // client ends its request. A drain does not wait for that.
+        if self.frontend.is_draining() {
+            self.frontend
+                .refuse_the_rest_of_answered_requests(&self.context.streams);
         }
         // An H2 request that has not reached a backend yet still holds the
         // session, bounded by the forced-close deadline above: a field block
-        // still being reassembled (its stream is `StreamState::Idle`), and a
+        // still arriving (its stream is `StreamState::Idle`), and a
         // complete one awaiting `Mux::ready`'s link pass (`StreamState::Link`),
         // which is where a CONTINUATION read by `drive_frontend_shutdown_io`
         // leaves it. Closing on either loses a request the advisory GOAWAY
         // invited, and skips the final GOAWAY `ConnectionH2::finalize_write`
-        // sends once the stream is done (sozu-proxy/sozu#1647).
+        // sends once the stream is done (sozu-proxy/sozu#1647). So does closing
+        // in the middle of a frame that is dropped: that GOAWAY comes behind it.
         let front_is_h2 = matches!(self.frontend, Connection::H2(_));
-        let mut can_stop = !self.frontend.peer_header_block_in_progress();
+        let mut can_stop =
+            !self.frontend.peer_header_block_in_progress() && !self.frontend.is_discarding();
         for stream in &mut self.context.streams {
             match stream.state {
                 StreamState::Linked(_) => {
@@ -5512,7 +5614,7 @@ impl<
                 _ => {}
             }
         }
-        if self.frontend.has_pending_write() {
+        if self.frontend.has_pending_write() || self.frontend.has_pending_control_write() {
             return false;
         }
         if can_stop {
@@ -5738,6 +5840,44 @@ pub(crate) mod test_support {
         fn get_answers(&self) -> &Rc<RefCell<HttpAnswers>> {
             &self.answers
         }
+    }
+
+    /// A backend agrees to an upgrade, and says `hello` at once.
+    pub(crate) const SWITCH: &[u8] =
+        b"HTTP/1.1 101 OK\r\nUpgrade: echo\r\nConnection: Upgrade\r\n\r\nhello";
+
+    /// Give the only stream of `mux` a backend that sent [`SWITCH`], whose head
+    /// the client began to take. The peer of that backend must outlive the
+    /// session.
+    pub(crate) fn hold_a_switch<Front, L>(mux: &mut Mux<Front, L>) -> std::net::TcpStream
+    where
+        Front: SocketHandler,
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        let back_timeout = Duration::from_secs(30);
+        let (mut backend, peer) = super::tests::test_backend_connection(mux, back_timeout);
+        let Connection::H1(h1) = &mut backend else {
+            unreachable!("new_h1_client builds an H1 connection")
+        };
+        h1.stream = Some(0);
+        super::tests::mark_connected(h1);
+        mux.router.backends.insert(Token(1), backend);
+        mux.context.link_stream(0, Token(1));
+
+        let stream = &mut mux.context.streams[0];
+        stream.context.upgrade_requested = true;
+        stream.front.parsing_phase = kawa::ParsingPhase::Terminated;
+        stream.back.clear();
+        stream.back.storage.space()[..SWITCH.len()].copy_from_slice(SWITCH);
+        stream.back.storage.fill(SWITCH.len());
+        kawa::h1::parse(&mut stream.back, &mut kawa::h1::NoCallbacks);
+        stream.back.consumed = true;
+        assert!(holds_protocol_switch(&stream.back));
+        mux.frontend
+            .readiness_mut()
+            .interest
+            .insert(Ready::WRITABLE);
+        peer
     }
 
     /// Whether the epoll instance behind `epoll` watches descriptor `fd`,
@@ -6273,6 +6413,75 @@ mod tests {
         );
     }
 
+    /// A backend agrees to an upgrade before it took the whole request:
+    /// `Pipe::from_mux` (`crates/lib/src/protocol/pipe.rs`) hands the rest over.
+    /// When no buffer holds that rest, here because of a field that Sōzu adds to a
+    /// head which has not left, the session gets no pipe. Nobody else is left to
+    /// give the reservation of the backend back.
+    ///
+    /// TO SEE THIS RED: in `Pipe::from_mux`, ask for `inherited_bytes` once the
+    /// connections that it does not keep are released.
+    #[test]
+    fn a_tunnel_takes_the_rest_of_its_request_or_gives_its_backend_back() {
+        use std::io::{Read, Write};
+
+        use crate::protocol::pipe::{Pipe, UpgradeError};
+
+        for fits in [true, false] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 4096)));
+            let (mut mux, _client) = h1_mux_with_idle_stream(&pool, Duration::from_secs(60));
+            let (mut connection, mut peer) =
+                test_backend_connection(&mut mux, Duration::from_secs(30));
+            let Connection::H1(h1) = &mut connection else {
+                unreachable!("new_h1_client builds an H1 connection")
+            };
+            h1.stream = Some(0);
+            mark_connected(h1);
+            let Position::Client(_, backend_id, _) = connection.position() else {
+                unreachable!("new_h1_client builds a client connection")
+            };
+            let backend = mux.backend_registry.handle(backend_id).cloned();
+            let backend = backend.expect("test_backend_connection mints its id");
+            assert_eq!(backend.borrow_mut().inc_connections(), Some(1));
+            mux.router.backends.insert(Token(1), connection);
+            mux.context.link_stream(0, Token(1));
+
+            let mut sent = b"POST / HTTP/1.1\r\nHost: localhost\r\nUpgrade: echo\r\n\
+                             Connection: Upgrade\r\nContent-Length: 10000\r\n\r\n"
+                .to_vec();
+            let request = &mut mux.context.streams[0].front;
+            sent.resize(request.storage.capacity(), b'x');
+            request.storage.write_all(&sent).expect("room for it");
+            kawa::h1::parse(request, &mut kawa::h1::NoCallbacks);
+            if !fits {
+                request.push_block(kawa::Block::Header(kawa::Pair {
+                    key: kawa::Store::Static(b"X-Added"),
+                    val: kawa::Store::Static(b"by Sozu"),
+                }));
+            }
+
+            let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+            let mut metrics = SessionMetrics::new(None);
+            match Pipe::<_, _, mio::net::TcpStream>::from_mux(mux, Protocol::HTTP, &proxy) {
+                Ok(mut pipe) => {
+                    assert!(fits, "a request that does not fit was cut");
+                    let session = Rc::new(RefCell::new(NoDialSession));
+                    let result = pipe.ready(session, proxy.clone(), &mut metrics);
+                    assert_eq!(result, SessionResult::Continue);
+                    let mut got = vec![0; sent.len() + 1];
+                    let size = peer.read(&mut got).expect("the backend gets the request");
+                    assert!(got[..size] == sent, "the backend gets each byte of it");
+                    assert_eq!(backend.borrow().active_connections, 1);
+                    pipe.close(proxy, &mut metrics);
+                }
+                Err(error) => {
+                    assert!(!fits && matches!(error, UpgradeError::NoRoom(_)), "{error}");
+                }
+            }
+            assert_eq!(backend.borrow().active_connections, 0, "fits: {fits}");
+        }
+    }
+
     /// A TLS frontend whose final GOAWAY carries an error code and leaves a
     /// stream open sends that GOAWAY without `close_notify` behind it
     /// (`ConnectionH2::output_flush_closes_connection` wants an empty stream
@@ -6671,13 +6880,42 @@ mod tests {
     /// `Continue`.
     #[test]
     fn a_client_that_resets_behind_its_closed_window_closes_the_session_at_once() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, client, _backend) = response_behind_a_closed_window(&pool);
+
+        socket2::SockRef::from(&client)
+            .set_linger(Some(Duration::ZERO))
+            .expect("the client must be able to reset its connection");
+        drop(client);
+        // What epoll reports for a reset.
+        mux.update_readiness(
+            Token(0),
+            Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR | Ready::WRITE_CLOSED,
+        );
+
+        assert_eq!(
+            counted_ready_pass(&mut mux),
+            (SessionResult::Close, 0),
+            "the session of a client that is gone must close at once, not wait for a flush"
+        );
+    }
+
+    /// An H2 frontend whose client gave no window: the head of the response on
+    /// stream 1 is sent, its body waits for a WINDOW_UPDATE. Answers the
+    /// session, the client and the backend of that response.
+    fn response_behind_a_closed_window(
+        pool: &Rc<RefCell<Pool>>,
+    ) -> (
+        Mux<mio::net::TcpStream, test_support::TestListener>,
+        std::net::TcpStream,
+        std::net::TcpStream,
+    ) {
         /// SETTINGS_INITIAL_WINDOW_SIZE = 0.
         const NO_WINDOW: [u8; 15] = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0];
         const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody";
         const BACKEND: Token = Token(1);
 
-        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
-        let (mut mux, mut client) = h2_mux_past_preface(&pool);
+        let (mut mux, mut client) = h2_mux_past_preface(pool);
         let mut encoder = crate::protocol::mux::hpack::Encoder::new();
         let mut frames = NO_WINDOW.to_vec();
         frames.extend(h2_get_frame(&mut encoder, 1, b"/held"));
@@ -6702,28 +6940,155 @@ mod tests {
                 && h2_stream_data(&received, 1).is_empty(),
             "premise: the body waits for the window of the client"
         );
+        (mux, client, backend)
+    }
 
-        socket2::SockRef::from(&client)
-            .set_linger(Some(Duration::ZERO))
-            .expect("the client must be able to reset its connection");
-        drop(client);
-        // What epoll reports for a reset.
-        mux.update_readiness(
-            Token(0),
-            Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR | Ready::WRITE_CLOSED,
-        );
+    /// One `Mux::ready` pass, and how many times it reached
+    /// `MAX_LOOP_ITERATIONS`.
+    fn counted_ready_pass(
+        mux: &mut Mux<mio::net::TcpStream, test_support::TestListener>,
+    ) -> (SessionResult, u32) {
         let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
         let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
         let mut metrics = SessionMetrics::new(None);
         LOOP_LIMIT_HITS.with(|hits| hits.set(0));
         let result = mux.ready(session, proxy, &mut metrics);
-        let hits = LOOP_LIMIT_HITS.with(|hits| hits.get());
+        (result, LOOP_LIMIT_HITS.with(|hits| hits.get()))
+    }
+
+    /// Shut the write side of `client`, and raise on the frontend what epoll
+    /// reports for the FIN.
+    fn half_close(
+        mux: &mut Mux<mio::net::TcpStream, test_support::TestListener>,
+        client: &std::net::TcpStream,
+    ) {
+        client
+            .shutdown(std::net::Shutdown::Write)
+            .expect("the client must be able to half-close");
+        let Connection::H2(h2) = &mut mux.frontend else {
+            unreachable!("the frontend speaks HTTP/2")
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(h2.socket.peek(&mut [0u8; 1]), Ok(0)) {
+            assert!(
+                Instant::now() < deadline,
+                "premise: the FIN must reach the frontend socket"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        mux.update_readiness(Token(0), Ready::READABLE | Ready::HUP);
+    }
+
+    /// A client that stops sending while its window holds a response back has
+    /// all it will ever get: no WINDOW_UPDATE follows its FIN. The pass that
+    /// reads that FIN closes the session, which used to wait for the frontend
+    /// timeout with its buffers and its backend connection.
+    ///
+    /// TO SEE THIS RED: in `Mux::frontend_exchange_in_flight`, drop
+    /// `!self.frontend.waits_for_window(stream)`; the pass answers `Continue`.
+    /// Or, in `ConnectionH2::holds_stream_output`, drop the clause on
+    /// `input_ended`: the close then waits for a flush that cannot happen.
+    #[test]
+    fn a_client_that_half_closes_behind_its_closed_window_closes_the_session_at_once() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, client, _backend) = response_behind_a_closed_window(&pool);
+
+        half_close(&mut mux, &client);
 
         assert_eq!(
-            (result, hits),
+            counted_ready_pass(&mut mux),
             (SessionResult::Close, 0),
-            "the session of a client that is gone must close at once, not wait for a flush"
+            "nothing more can be sent to a client whose window can no longer open"
         );
+    }
+
+    /// An error GOAWAY gives up on the streams, whatever they still hold, and
+    /// the lingering close behind it has shut the write side. The client's EOF
+    /// ends the drain, and the pass that reads it closes the session, which
+    /// used to stay until the deadline of the linger for output that could not
+    /// leave any more.
+    ///
+    /// TO SEE THIS RED: in `Mux::delay_close_for_frontend_flush`, drop
+    /// `self.frontend.is_lingering()`; the pass answers `Continue`.
+    #[test]
+    fn a_lingering_session_closes_at_the_clients_eof_whatever_its_streams_hold() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, client, _backend) = response_behind_a_closed_window(&pool);
+        let Connection::H2(h2) = &mut mux.frontend else {
+            unreachable!("the frontend speaks HTTP/2")
+        };
+        let queued = h2.core.goaway(H2Error::EnhanceYourCalm);
+        assert!(
+            matches!(queued, MuxResult::Continue),
+            "premise: the GOAWAY is queued, got {queued:?}"
+        );
+        assert_eq!(
+            counted_ready_pass(&mut mux),
+            (SessionResult::Continue, 0),
+            "premise: the session waits for the end of what the client sends"
+        );
+        assert!(
+            mux.frontend.is_lingering()
+                && mux
+                    .frontend
+                    .has_pending_write_including_streams(&mux.context),
+            "premise: the frontend lingers, and a stream still holds its response"
+        );
+
+        half_close(&mut mux, &client);
+
+        assert_eq!(
+            counted_ready_pass(&mut mux),
+            (SessionResult::Close, 0),
+            "nothing is left to read, and nothing can be written"
+        );
+    }
+
+    /// A response held back by a closed window does not end the session of a
+    /// half-closed client that is still owed another one: that one is
+    /// delivered, then the session closes.
+    #[test]
+    fn a_half_closed_client_gets_the_responses_its_window_lets_through() {
+        const OTHER: Token = Token(2);
+        const NO_BODY: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(6, 12, 16384)));
+        let (mut mux, mut client, _backend) = response_behind_a_closed_window(&pool);
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let request = h2_get_frame(&mut encoder, 3, b"/other");
+        let slots = read_h2_requests(&mut mux, &mut client, &request, 1);
+        let mut other = link_to_new_h1_backend(&mut mux, slots[0], OTHER);
+        backend_reads_request(&mut mux, &mut other, "/other");
+
+        half_close(&mut mux, &client);
+        assert_eq!(
+            counted_ready_pass(&mut mux),
+            (SessionResult::Continue, 0),
+            "a request whose backend has not answered yet is in flight"
+        );
+
+        deliver_to_backend(&mut mux, OTHER, &mut other, NO_BODY);
+        mux.update_readiness(Token(0), Ready::WRITABLE);
+        assert_eq!(
+            counted_ready_pass(&mut mux),
+            (SessionResult::Close, 0),
+            "the session closes once the last response it could deliver is sent"
+        );
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ended = |received: &[u8]| {
+            h2_frames(received)
+                .iter()
+                .any(|&(kind, flags, id, _)| kind == 1 && id == 3 && flags & 1 == 1)
+        };
+        while !ended(&received) {
+            assert!(
+                Instant::now() < deadline,
+                "the client must receive the whole response on stream 3, got {:?}",
+                h2_frames(&received)
+            );
+            drain_into(&mut client, &mut received);
+        }
     }
 
     #[test]
@@ -7548,11 +7913,12 @@ mod tests {
         }
 
         fn socket_write(&mut self, buf: &[u8]) -> (usize, SocketResult) {
+            // What was buffered leaves with this write.
+            self.buffered = false;
             self.stream.socket_write(buf)
         }
 
         fn socket_write_vectored(&mut self, bufs: &[std::io::IoSlice]) -> (usize, SocketResult) {
-            // What was buffered leaves with this write.
             self.buffered = false;
             self.stream.socket_write_vectored(bufs)
         }
@@ -8677,7 +9043,7 @@ mod tests {
 
     /// Move a client connection built `Connecting` to `Connected`, as the
     /// WRITABLE edge of an established dial does in `Mux::ready_inner`.
-    fn mark_connected(h1: &mut H1Shell<SessionTcpStream>) {
+    pub(super) fn mark_connected(h1: &mut H1Shell<SessionTcpStream>) {
         let Position::Client(_, _, status) = &mut h1.position else {
             unreachable!("a backend connection is in client position")
         };
@@ -8744,10 +9110,14 @@ mod tests {
 
     /// An H1 backend connection on a live loopback socket, plus the peer the
     /// caller must keep alive.
-    fn test_backend_connection<Front: SocketHandler>(
-        mux: &mut Mux<Front, test_support::TestListener>,
+    pub(super) fn test_backend_connection<Front, L>(
+        mux: &mut Mux<Front, L>,
         duration: Duration,
-    ) -> (Connection<SessionTcpStream>, std::net::TcpStream) {
+    ) -> (Connection<SessionTcpStream>, std::net::TcpStream)
+    where
+        Front: SocketHandler,
+        L: ListenerHandler + L7ListenerHandler,
+    {
         let (backend_socket, backend_peer) = connected_socket();
         let backend_address = "127.0.0.1:2".parse().expect("backend address must parse");
         let backend = Rc::new(RefCell::new(Backend::new(
@@ -9137,10 +9507,10 @@ mod tests {
     }
 
     /// A session over `frontend`, with no stream and no backend.
-    fn mux_over(
+    fn mux_over<Front: transport::Transport>(
         pool: &Rc<RefCell<Pool>>,
-        frontend: Connection<MeteredSocket>,
-    ) -> Mux<MeteredSocket, test_support::TestListener> {
+        frontend: Connection<Front>,
+    ) -> Mux<Front, test_support::TestListener> {
         Mux {
             configured_frontend_timeout: STAGED_FRONT_TIMEOUT,
             frontend_token: Token(0),
@@ -9202,7 +9572,9 @@ mod tests {
 
     /// Make the frontend deadline of `mux` one that has just passed, armed
     /// with what the client has taken so far.
-    fn front_timeout_elapsed(mux: &mut Mux<MeteredSocket, test_support::TestListener>) {
+    fn front_timeout_elapsed<Front: transport::Transport + std::fmt::Debug>(
+        mux: &mut Mux<Front, test_support::TestListener>,
+    ) {
         let deadline = Some(Instant::now() - Duration::from_millis(1));
         match &mut mux.frontend {
             Connection::H1(h1) => h1.timeout_deadline = deadline,
@@ -9293,6 +9665,47 @@ mod tests {
                 !survives_its_front_timeout(&mut mux),
                 "kept a client that takes nothing any more, tls: {tls}"
             );
+        }
+    }
+
+    /// A client that pipelines gets its responses one behind the other, so one of
+    /// them can be whole here while the client still takes the one before.
+    /// `front_timeout` leaves it as it is, and the client gets it, for as long as it
+    /// keeps reading. A `504` used to take its place.
+    ///
+    /// TO SEE THIS RED: drop `holds_whole_response` from the first arm of
+    /// `StreamState::Linked` in the frontend branch of `Mux::timeout_inner`.
+    #[test]
+    fn a_whole_response_waits_for_a_client_that_takes_the_one_before() {
+        for tls in [false, true] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, _peer) = h1_mux_holding_a_page(&pool, tls, false);
+            let (mut backend, _backend_peer) =
+                test_backend_connection(&mut mux, STAGED_BACK_TIMEOUT);
+            let Connection::H1(h1) = &mut backend else {
+                unreachable!("new_h1_client builds an H1 connection")
+            };
+            h1.stream = Some(0);
+            mark_connected(h1);
+            mux.router.backends.insert(Token(1), backend);
+            mux.context.link_stream(0, Token(1));
+            mux.context.streams[0].back.consumed = false;
+            let interest = &mut mux.frontend.readiness_mut().interest;
+            interest.insert(Ready::WRITABLE);
+
+            front_timeout_elapsed(&mut mux);
+            // It took a byte of the response before since then.
+            mux.frontend.socket_handler_mut().sent += 1;
+            assert!(survives_its_front_timeout(&mut mux), "tls: {tls}");
+            let stream = &mux.context.streams[0];
+            assert_eq!(stream.context.access_log_message, None, "tls: {tls}");
+
+            let socket = mux.frontend.socket_handler_mut();
+            socket.room = 10_000;
+            let before = socket.sent;
+            pass(&mut mux, Token(0), Ready::WRITABLE);
+            let page = mux.frontend.socket_handler_mut().sent - before;
+            assert_eq!(page, 1000, "another response took its place, tls: {tls}");
         }
     }
 
@@ -9388,6 +9801,195 @@ mod tests {
         }
     }
 
+    /// An H1 session whose client has no room for the `101` it holds. That head
+    /// waits in the stream or, over TLS, behind the socket, which takes that much.
+    /// The peer sockets must outlive the session.
+    fn h1_mux_holding_a_switch(
+        pool: &Rc<RefCell<Pool>>,
+        tls: bool,
+    ) -> (
+        Mux<MeteredSocket, test_support::TestListener>,
+        [std::net::TcpStream; 2],
+    ) {
+        let (mut mux, client) = h1_mux_holding_a_page(pool, tls, false);
+        let backend = test_support::hold_a_switch(&mut mux);
+        let blocked = pass(&mut mux, Token(0), Ready::WRITABLE);
+        assert_eq!(blocked, SessionResult::Continue, "premise: it has no room");
+        assert_eq!(
+            mux.context.streams[0].back.is_completed(),
+            tls,
+            "premise: TLS takes the whole head, and the kernel does not"
+        );
+        (mux, [client, backend])
+    }
+
+    /// Give `mux` an event and let it run.
+    fn pass<Front: transport::Transport + std::fmt::Debug>(
+        mux: &mut Mux<Front, test_support::TestListener>,
+        token: Token,
+        event: Ready,
+    ) -> SessionResult {
+        mux.update_readiness(token, event);
+        mux.ready(
+            Rc::new(RefCell::new(NoDialSession)),
+            Rc::new(RefCell::new(RemoveOnlyProxy)),
+            &mut SessionMetrics::new(None),
+        )
+    }
+
+    /// The backend of a `101` is the other end of the tunnel that begins once
+    /// the client has that head. A client slow to make room for it does not lose
+    /// that backend, whether the backend left in the meantime or a timer
+    /// elapsed: let go, the client got its `101` with nobody behind it, and what
+    /// the backend had said was lost.
+    ///
+    /// TO SEE THIS RED: drop `holds_protocol_switch` from
+    /// `Connection::has_buffer_pressure`, from the backend branch of
+    /// `Mux::timeout_inner`, or from the second pass of its frontend branch.
+    /// Each fails the case of its own.
+    #[test]
+    fn the_backend_of_a_101_is_kept_until_the_client_has_it() {
+        for tls in [false, true] {
+            for meanwhile in [
+                "the backend leaves",
+                "its timer elapses",
+                "the client's does",
+            ] {
+                let case = format!("{meanwhile}, tls: {tls}");
+                let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+                let (mut mux, _peers) = h1_mux_holding_a_switch(&pool, tls);
+                match meanwhile {
+                    "the backend leaves" => assert_eq!(
+                        pass(&mut mux, Token(1), Ready::HUP),
+                        SessionResult::Continue,
+                        "{case}"
+                    ),
+                    "its timer elapses" => {
+                        let backend = mux.router.backends.get_mut(&Token(1));
+                        let backend = backend.expect("the backend is still there");
+                        park_backend_deadline(backend, Instant::now() - Duration::from_millis(1));
+                        mux.reschedule();
+                        let result = mux.timeout(Token(1), &mut SessionMetrics::new(None));
+                        assert_eq!(result, StateResult::Continue, "{case}");
+                    }
+                    _ => {
+                        front_timeout_elapsed(&mut mux);
+                        mux.frontend.socket_handler_mut().room = 1;
+                        assert!(survives_its_front_timeout(&mut mux), "{case}");
+                    }
+                }
+                assert_eq!(
+                    mux.context.streams[0].state,
+                    StreamState::Linked(Token(1)),
+                    "{case}"
+                );
+                assert!(mux.router.backends.contains_key(&Token(1)), "{case}");
+
+                mux.frontend.socket_handler_mut().room = 1_000;
+                assert_eq!(
+                    pass(&mut mux, Token(0), Ready::WRITABLE),
+                    SessionResult::Upgrade,
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// The kernel announces the room of a client once a third of its buffer is
+    /// free, so the last bytes of a `101` can leave with a timer. The tunnel
+    /// begins there as it does behind a WRITABLE event, with what the backend
+    /// already said.
+    ///
+    /// TO SEE THIS RED: answer `StateResult::CloseSession` for a
+    /// `MuxResult::Upgrade` in the write loop of `Mux::timeout_inner`.
+    #[test]
+    fn a_timer_that_ends_a_101_hands_over_what_came_behind_it() {
+        for tls in [false, true] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, _peers) = h1_mux_holding_a_switch(&pool, tls);
+            front_timeout_elapsed(&mut mux);
+            mux.frontend.socket_handler_mut().room = 1_000;
+
+            let result = mux.timeout(Token(0), &mut SessionMetrics::new(None));
+            assert_eq!(result, StateResult::Upgrade, "tls: {tls}");
+            let stream = &mux.context.streams[0];
+            assert_eq!(stream.state, StreamState::Linked(Token(1)), "tls: {tls}");
+            assert_eq!(stream.back.storage.unparsed_data(), b"hello", "tls: {tls}");
+        }
+    }
+
+    /// A session that is told to end keeps the upgrade under way: the tunnel drains
+    /// under its own rule (`SoftStopDrain::for_pipe`), and is counted from its first
+    /// pass on. The pass of the drain writes nothing of the `101`, since it could not
+    /// hand the tunnel over.
+    ///
+    /// TO SEE THIS RED: take the `closing-context` exit of
+    /// `ConnectionH1::handle_write` whenever the stream is closing, or drop
+    /// `holds_protocol_switch` from `Mux::drive_frontend_shutdown_io`.
+    #[test]
+    fn a_soft_stop_waits_for_the_tunnel_of_an_upgrade_under_way() {
+        for tls in [false, true] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, _peers) = h1_mux_holding_a_switch(&pool, tls);
+            assert!(!mux.shutting_down(), "the client has no room, tls: {tls}");
+            mux.frontend.socket_handler_mut().room = 1_000;
+            assert!(
+                !mux.shutting_down(),
+                "nobody announced its room, tls: {tls}"
+            );
+
+            assert_eq!(
+                pass(&mut mux, Token(0), Ready::WRITABLE),
+                SessionResult::Upgrade,
+                "tls: {tls}"
+            );
+        }
+    }
+
+    /// An H2 session past its preface, over TLS or not, whose client takes
+    /// nothing. The peer socket must outlive the session.
+    fn h2_mux_over_a_metered_socket(
+        pool: &Rc<RefCell<Pool>>,
+        tls: bool,
+    ) -> (
+        Mux<MeteredSocket, test_support::TestListener>,
+        std::net::TcpStream,
+    ) {
+        let (stream, peer) = connected_socket();
+        let socket = MeteredSocket {
+            stream,
+            room: 0,
+            sent: 0,
+            tls,
+            held: 0,
+        };
+        (h2_mux_past_its_preface_over(pool, socket), peer)
+    }
+
+    /// An H2 session past its preface, without any stream.
+    fn h2_mux_past_its_preface_over<Front: transport::Transport>(
+        pool: &Rc<RefCell<Pool>>,
+        socket: Front,
+    ) -> Mux<Front, test_support::TestListener> {
+        let mut h2 = h2::H2Shell::new(
+            Ulid::generate(),
+            socket,
+            Position::Server,
+            &mut PoolBufferSource::new(Rc::downgrade(pool)),
+            H2FloodConfig::default(),
+            H2ConnectionConfig::default(),
+            STAGED_BACK_TIMEOUT,
+            None,
+            STAGED_FRONT_TIMEOUT,
+            Some((h2::H2StreamId::Zero, 9)),
+            Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
+        )
+        .expect("a pool with free buffers must yield an H2 connection");
+        h2.core.state = H2State::Header;
+        mux_over(pool, Connection::H2(h2))
+    }
+
     /// The same bound on an HTTP/2 connection, for the records TLS holds and,
     /// in clear text, for the frames the connection has queued.
     ///
@@ -9397,31 +9999,7 @@ mod tests {
     fn an_h2_client_that_takes_nothing_is_closed_at_its_deadline() {
         for tls in [false, true] {
             let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
-            let (stream, _peer) = connected_socket();
-            let socket = MeteredSocket {
-                stream,
-                room: 0,
-                sent: 0,
-                tls,
-                held: 0,
-            };
-            let mut h2 = h2::H2Shell::new(
-                Ulid::generate(),
-                socket,
-                Position::Server,
-                &mut PoolBufferSource::new(Rc::downgrade(&pool)),
-                H2FloodConfig::default(),
-                H2ConnectionConfig::default(),
-                STAGED_BACK_TIMEOUT,
-                None,
-                STAGED_FRONT_TIMEOUT,
-                Some((h2::H2StreamId::Zero, 9)),
-                Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR,
-                Instant::now(),
-            )
-            .expect("a pool with free buffers must yield an H2 connection");
-            h2.core.state = H2State::Header;
-            let mut mux = mux_over(&pool, Connection::H2(h2));
+            let (mut mux, _peer) = h2_mux_over_a_metered_socket(&pool, tls);
             // Any frame does: this one needs no stream.
             assert!(matches!(
                 mux.frontend.graceful_goaway(Instant::now()),
@@ -9444,6 +10022,189 @@ mod tests {
                 !survives_its_front_timeout(&mut mux),
                 "kept a client that takes nothing any more, tls: {tls}"
             );
+        }
+    }
+
+    /// A session over TLS ends with a `close_notify`. An idle HTTP/2 client hears it
+    /// when its time is over, and the session closes behind it. No event of a socket
+    /// asks for that write, so the timeout asks for the pass that makes it: the session
+    /// used to stay for two more timeouts.
+    ///
+    /// TO SEE THIS RED: drop `self.timeouts.is_over` from `Mux::needs_ready_pass`, or
+    /// from the last check of the loop of `Mux::ready_inner`.
+    #[test]
+    fn an_idle_h2_client_over_tls_leaves_when_its_time_is_over() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (stream, _peer) = connected_socket();
+        let socket = BufferedTlsSocket {
+            stream,
+            buffered: false,
+        };
+        let mut mux = h2_mux_past_its_preface_over(&pool, socket);
+        front_timeout_elapsed(&mut mux);
+
+        let result = mux.timeout(Token(0), &mut SessionMetrics::new(None));
+        assert_eq!(result, StateResult::Continue, "a close_notify has to leave");
+        assert!(mux.needs_ready_pass(), "nothing else will wake the session");
+        assert_eq!(
+            pass(&mut mux, Token(0), Ready::EMPTY),
+            SessionResult::Close,
+            "nothing is left to say"
+        );
+        assert!(
+            !mux.frontend.socket_handler_mut().socket_wants_write(),
+            "the client has its close_notify"
+        );
+    }
+
+    /// What a client sends right behind its settings waits until those of Sōzu are out.
+    /// Its READABLE edge has to wait as well, because no other one comes: a pass that
+    /// had nothing to read yet used to spend it, and the session slept until its
+    /// timeout.
+    ///
+    /// TO SEE THIS RED: in the `H2State::ClientSettings` arm of
+    /// `ConnectionH2::handle_read`, leave the interest in READABLE as it is.
+    #[test]
+    fn the_bytes_behind_the_settings_are_read_once_those_of_sozu_are_out() {
+        use std::io::Write;
+
+        const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        const SETTINGS: [u8; 9] = [0, 0, 0, 4, 0, 0, 0, 0, 0];
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (stream, mut client) = connected_socket();
+        let socket = MeteredSocket {
+            stream,
+            room: 10,
+            sent: 0,
+            tls: false,
+            held: 0,
+        };
+        let h2 = h2::H2Shell::new(
+            Ulid::generate(),
+            socket,
+            Position::Server,
+            &mut PoolBufferSource::new(Rc::downgrade(&pool)),
+            H2FloodConfig::default(),
+            H2ConnectionConfig::default(),
+            STAGED_BACK_TIMEOUT,
+            None,
+            STAGED_FRONT_TIMEOUT,
+            Some((h2::H2StreamId::Zero, h2::CLIENT_PREFACE_SIZE)),
+            Ready::READABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
+        )
+        .expect("a pool with free buffers must yield an H2 connection");
+        let mut mux = mux_over(&pool, Connection::H2(h2));
+        let unread = |mux: &Mux<MeteredSocket, _>| {
+            mux.frontend
+                .socket()
+                .peek(&mut [0; 100])
+                .unwrap_or_default()
+        };
+
+        let wire = [PREFACE, &SETTINGS, &PING].concat();
+        client.write_all(&wire).expect("the client must send");
+        while unread(&mux) < wire.len() {
+            std::thread::yield_now();
+        }
+        let edge = Ready::READABLE | Ready::WRITABLE;
+        assert_eq!(pass(&mut mux, Token(0), edge), SessionResult::Continue);
+        assert!(
+            mux.frontend.has_pending_write() && unread(&mux) == PING.len(),
+            "premise: the settings of Sōzu wait for the client"
+        );
+
+        mux.frontend.socket_handler_mut().room = usize::MAX;
+        assert_eq!(
+            pass(&mut mux, Token(0), Ready::WRITABLE),
+            SessionResult::Continue
+        );
+        assert_eq!(unread(&mux), 0, "nothing else will announce the PING");
+    }
+
+    /// The page of a client that is late, or wrong, leaves whole however slow that
+    /// client is to take it. It may end its stream in the meantime, or go on with
+    /// something that no request can hold: either used to close the session in the
+    /// middle of the page.
+    ///
+    /// TO SEE THIS RED: drop `is_told` from `Mux::frontend_exchange_in_flight`, or the
+    /// arm on `answered` from the errors of `ConnectionH1::handle_read`.
+    #[test]
+    fn a_page_leaves_whole_whatever_its_client_does_meanwhile() {
+        use std::io::Write;
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let page = |is_late: bool, meanwhile: &str| {
+            let case = format!("late: {is_late}, then {meanwhile}");
+            let (stream, mut client) = connected_socket();
+            let socket = MeteredSocket {
+                stream,
+                room: 10,
+                sent: 0,
+                tls: false,
+                held: 0,
+            };
+            let mut frontend =
+                Connection::new_h1_server(Ulid::generate(), socket, STAGED_FRONT_TIMEOUT);
+            let Connection::H1(h1) = &mut frontend else {
+                unreachable!("new_h1_server builds an H1 connection")
+            };
+            h1.stream = Some(0);
+            let mut mux = mux_over(&pool, frontend);
+            mux.context
+                .create_stream(Ulid::generate(), 1 << 16)
+                .expect("test context must create a stream");
+            let send =
+                |mux: &mut Mux<MeteredSocket, _>, client: &mut std::net::TcpStream, bytes| {
+                    client.write_all(bytes).expect("the client must send");
+                    test_support::wait_for_input(mux.frontend.socket());
+                    pass(mux, Token(0), Ready::READABLE | Ready::WRITABLE)
+                };
+
+            // Its page, of which it takes ten bytes.
+            if is_late {
+                let result = send(&mut mux, &mut client, b"GET / HTT");
+                assert_eq!(result, SessionResult::Continue, "{case}");
+                front_timeout_elapsed(&mut mux);
+                assert!(survives_its_front_timeout(&mut mux), "{case}");
+            } else {
+                let result = send(&mut mux, &mut client, b"\0 / HTTP/1.1\r\n\r\n");
+                assert_eq!(result, SessionResult::Continue, "{case}");
+            }
+            assert_eq!(mux.frontend.socket_handler_mut().sent, 10, "{case}");
+
+            let mut end = Ready::EMPTY;
+            match meanwhile {
+                "it ends its stream" => {
+                    client
+                        .shutdown(std::net::Shutdown::Write)
+                        .expect("the client must be able to half-close");
+                    test_support::wait_for_input(mux.frontend.socket());
+                    end = Ready::READABLE | Ready::HUP;
+                    let result = pass(&mut mux, Token(0), end);
+                    assert_eq!(result, SessionResult::Continue, "{case}");
+                }
+                "it goes on" => {
+                    let result = send(&mut mux, &mut client, b"\0\r\n\r\n");
+                    assert_eq!(result, SessionResult::Continue, "{case}");
+                }
+                _ => {}
+            }
+            mux.frontend.socket_handler_mut().room = usize::MAX;
+            pass(&mut mux, Token(0), Ready::WRITABLE | end);
+            mux.frontend.socket_handler_mut().sent
+        };
+        for is_late in [false, true] {
+            let whole = page(is_late, "nothing");
+            assert!(whole > 10, "premise: the client took a part of its page");
+            for meanwhile in ["it ends its stream", "it goes on"] {
+                assert_eq!(
+                    page(is_late, meanwhile),
+                    whole,
+                    "late: {is_late}, {meanwhile}"
+                );
+            }
         }
     }
 
@@ -9609,6 +10370,124 @@ mod tests {
                     "byte {sent} moved the deadline of the backend, draining: {draining}"
                 );
             }
+        }
+    }
+
+    /// A drain ends an exchange as any other close does. When the backend
+    /// answered an upload before its end, the client is still sending: a
+    /// connection closed at once answers those bytes with a reset, which
+    /// destroys what the client has not read of its response.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::handle_write`
+    /// (`crates/lib/src/protocol/mux/h1.rs`), take the `closing-context` exit
+    /// whenever the stream is closing. The pass that writes the response
+    /// closes the session.
+    #[test]
+    fn a_drain_lingers_behind_an_early_response() {
+        use std::io::Read;
+
+        const ANSWER: &[u8] = b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 2\r\n\r\nno";
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut client) = h1_mux_with_idle_stream(&pool, Duration::from_secs(60));
+        let Connection::H1(h1) = &mut mux.frontend else {
+            unreachable!("the helper builds an H1 frontend")
+        };
+        h1.stream = Some(0);
+        let upload = b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\n";
+        let slots = read_h2_requests(&mut mux, &mut client, upload, 1);
+        let backend = Token(1);
+        let mut back_peer = link_to_new_h1_backend(&mut mux, slots[0], backend);
+        mux.update_readiness(Token(0), Ready::WRITABLE);
+        serve(&mut mux);
+
+        assert!(!mux.shutting_down(), "the response is still owed");
+        assert!(
+            mux.context.streams[0].context.closing,
+            "premise: the drain marks the stream"
+        );
+        deliver(&mut mux, backend, &mut back_peer, ANSWER);
+        serve(&mut mux);
+        assert!(
+            matches!(&mux.frontend, Connection::H1(h1) if h1.is_lingering()),
+            "the client has not sent its whole request: {:?}",
+            mux.frontend
+        );
+
+        // The client sends more of its body, then reads its response.
+        deliver(&mut mux, Token(0), &mut client, b"0123456789");
+        serve(&mut mux);
+        assert!(!mux.shutting_down(), "the client may still be sending");
+        let mut received = Vec::new();
+        client
+            .set_nonblocking(false)
+            .and_then(|()| client.set_read_timeout(Some(Duration::from_secs(5))))
+            .and_then(|()| client.read_to_end(&mut received))
+            .expect("the client must read its response to the end, not a reset");
+        let received = String::from_utf8_lossy(&received);
+        assert!(
+            received.starts_with("HTTP/1.1 413 ")
+                && received.contains("\r\nConnection: close\r\n")
+                && received.ends_with("\r\n\r\nno"),
+            "the client must have its response whole: {received:?}"
+        );
+    }
+
+    /// A client that sends its requests one behind the other has the response
+    /// to the first one whole, even when the connection closes behind it, here
+    /// for a drain. What the client sent after the request that it answers is
+    /// dropped, and it must be read for that: unread, it makes the kernel reset
+    /// the connection, and the end of a large response is lost with it (RFC 9112
+    /// §9.6). Once it is read, the drain waits for nothing more.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::handle_write`
+    /// (`crates/lib/src/protocol/mux/h1.rs`), let `pipelining` be `false`: the
+    /// pass that writes the response closes the session. Or leave each session
+    /// that lingers to its deadline in `Mux::shutting_down_inner`: the drain
+    /// waits for `request_timeout`.
+    #[test]
+    fn a_close_lingers_when_another_request_waits_behind_the_answered_one() {
+        use std::io::Read;
+
+        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        // The next request is read with the first one, or still in the socket.
+        for (first, second) in [(REQUEST.repeat(2), &b""[..]), (REQUEST.to_vec(), REQUEST)] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, mut client) = h1_mux_with_idle_stream(&pool, Duration::from_secs(60));
+            let Connection::H1(h1) = &mut mux.frontend else {
+                unreachable!("the helper builds an H1 frontend")
+            };
+            h1.stream = Some(0);
+            let slots = read_h2_requests(&mut mux, &mut client, &first, 1);
+            let backend = Token(1);
+            let mut back_peer = link_to_new_h1_backend(&mut mux, slots[0], backend);
+            mux.update_readiness(Token(0), Ready::WRITABLE);
+            serve(&mut mux);
+            assert!(!mux.shutting_down(), "the response is still owed");
+            if !second.is_empty() {
+                deliver(&mut mux, Token(0), &mut client, second);
+            }
+
+            deliver(&mut mux, backend, &mut back_peer, ANSWER);
+            serve(&mut mux);
+            assert!(
+                matches!(&mux.frontend, Connection::H1(h1) if h1.is_lingering()),
+                "the client may still be sending: {:?}",
+                mux.frontend
+            );
+            assert!(mux.shutting_down(), "nobody will serve another request");
+            drop(mux);
+            let mut received = Vec::new();
+            client
+                .set_nonblocking(false)
+                .and_then(|()| client.set_read_timeout(Some(Duration::from_secs(5))))
+                .and_then(|()| client.read_to_end(&mut received))
+                .expect("the client must read its response to the end, not a reset");
+            let received = String::from_utf8_lossy(&received);
+            assert!(
+                received.starts_with("HTTP/1.1 200 ") && received.ends_with("\r\n\r\nok"),
+                "the client must have its response whole: {received:?}"
+            );
         }
     }
 
@@ -9797,8 +10676,26 @@ mod tests {
         Mux<mio::net::TcpStream, test_support::TestListener>,
         std::net::TcpStream,
     ) {
+        let (mut mux, front_peer) = h2_mux_to_greet(pool, 9);
+        let Connection::H2(h2) = &mut mux.frontend else {
+            unreachable!("the frontend speaks HTTP/2")
+        };
+        h2.core.state = H2State::Header;
+        (mux, front_peer)
+    }
+
+    /// An H2 frontend on a live loopback socket whose client has sent nothing
+    /// yet, not even its preface, and the client end of that socket. Its first
+    /// read asks for `expected` octets.
+    fn h2_mux_to_greet(
+        pool: &Rc<RefCell<Pool>>,
+        expected: usize,
+    ) -> (
+        Mux<mio::net::TcpStream, test_support::TestListener>,
+        std::net::TcpStream,
+    ) {
         let (socket, front_peer) = connected_socket();
-        let mut h2 = h2::H2Shell::new(
+        let h2 = h2::H2Shell::new(
             Ulid::generate(),
             socket,
             Position::Server,
@@ -9808,12 +10705,11 @@ mod tests {
             STAGED_BACK_TIMEOUT,
             None,
             STAGED_FRONT_TIMEOUT,
-            Some((h2::H2StreamId::Zero, 9)),
+            Some((h2::H2StreamId::Zero, expected)),
             Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR,
             Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
-        h2.core.state = H2State::Header;
         let mux = Mux {
             configured_frontend_timeout: STAGED_FRONT_TIMEOUT,
             frontend_token: Token(0),
@@ -9992,6 +10888,26 @@ mod tests {
                 Err(e) => panic!("reading the peer failed: {e}"),
             }
         }
+    }
+
+    /// Run `Mux::ready` passes, with every event on the frontend, until `peer`, the
+    /// client or a backend server, has read what `done` waits for, or for a second.
+    /// Answers what it read.
+    fn serve_until(
+        mux: &mut Mux<mio::net::TcpStream, test_support::TestListener>,
+        peer: &mut std::net::TcpStream,
+        done: impl Fn(&[u8]) -> bool,
+    ) -> Vec<u8> {
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !done(&received) && Instant::now() < deadline {
+            let readiness = mux.frontend.readiness_mut();
+            readiness.event.insert(Ready::READABLE | Ready::WRITABLE);
+            ready_pass(mux);
+            std::thread::sleep(Duration::from_millis(1));
+            drain_into(peer, &mut received);
+        }
+        received
     }
 
     /// Run `Mux::ready` passes until the backend server behind `back_peer`
@@ -12819,6 +13735,251 @@ mod tests {
         assert_eq!(received, expected, "the client must receive the whole body");
     }
 
+    /// How many bytes of a response an HTTP/2 client that reads slowly gets, and
+    /// whether the response ended. Its HTTP/1.1 backend has sent all of it, and
+    /// closed behind it if `closed`. If `drained`, the session is asked to stop
+    /// before each pass, as at every turn of a worker that stops: that writes to
+    /// the client too.
+    fn slow_h2_client_of_an_h1_backend(closed: bool, drained: bool) -> (usize, bool) {
+        /// SETTINGS_INITIAL_WINDOW_SIZE = 1 MiB, then a WINDOW_UPDATE of 1 MiB for
+        /// the connection: only the socket holds this client back.
+        const WIDE_WINDOWS: [u8; 28] = [
+            0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 16, 0, 0, // SETTINGS
+            0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 16, 0, 0, // WINDOW_UPDATE
+        ];
+        const BACKEND: Token = Token(1);
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut client) = h2_mux_past_preface(&pool);
+        socket2::SockRef::from(&client)
+            .set_recv_buffer_size(16 * 1024)
+            .expect("the client receive buffer must be settable");
+        socket2::SockRef::from(mux.frontend.socket())
+            .set_send_buffer_size(4096)
+            .expect("the frontend send buffer must be settable");
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let request = h2_get_frame(&mut encoder, 1, b"/large");
+        let frames = [&WIDE_WINDOWS[..], &request[..]].concat();
+        let slots = read_h2_requests(&mut mux, &mut client, &frames, 1);
+
+        // Room in the kernel for the whole response, so the backend can write
+        // all of it and close before sozu reads it.
+        let mut backend = link_to_new_h1_backend(&mut mux, slots[0], BACKEND);
+        let connection = mux.router.backends.get(&BACKEND).expect("linked above");
+        socket2::SockRef::from(connection.socket())
+            .set_recv_buffer_size(1 << 20)
+            .expect("the backend receive buffer must be settable");
+        socket2::SockRef::from(&backend)
+            .set_send_buffer_size(1 << 20)
+            .expect("the backend peer send buffer must be settable");
+        backend_reads_request(&mut mux, &mut backend, "/large");
+        let mut response =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {SLOW_BODY}\r\n\r\n").into_bytes();
+        response.resize(response.len() + SLOW_BODY, b'r');
+        deliver_to_backend(&mut mux, BACKEND, &mut backend, &response);
+        if closed {
+            backend
+                .shutdown(std::net::Shutdown::Write)
+                .expect("the backend peer must send its FIN");
+            std::thread::sleep(Duration::from_millis(20));
+            let connection = mux.router.backends.get_mut(&BACKEND).expect("linked above");
+            connection.readiness_mut().event.insert(Ready::HUP);
+        }
+        ready_pass(&mut mux);
+        assert!(
+            matches!(mux.router.backends.get(&BACKEND), Some(Connection::H1(h1))
+                if h1.parked_on_buffer_pressure),
+            "premise: the backend waits for room in the buffer of the response"
+        );
+
+        let mut received = Vec::new();
+        let mut last_read = Instant::now();
+        while !h2_stream_ended(&received, 1) && last_read.elapsed() < Duration::from_secs(1) {
+            let before = received.len();
+            drain_into(&mut client, &mut received);
+            std::thread::sleep(Duration::from_millis(1));
+            if drained {
+                assert!(
+                    !mux.shutting_down(),
+                    "a response in flight keeps the session"
+                );
+            }
+            // The kernel announces the room that the client just made, whoever
+            // has filled it since.
+            mux.frontend.readiness_mut().event.insert(Ready::WRITABLE);
+            ready_pass(&mut mux);
+            drain_into(&mut client, &mut received);
+            if received.len() > before {
+                last_read = Instant::now();
+            }
+        }
+        (
+            h2_stream_data(&received, 1).len(),
+            h2_stream_ended(&received, 1),
+        )
+    }
+
+    /// The body that [`slow_h2_client_of_an_h1_backend`] waits for: ten times what
+    /// the buffer of a response holds.
+    const SLOW_BODY: usize = 160 * 1024;
+
+    /// A drain writes to the client between two passes, and leaves room to a
+    /// backend that waits for it. The backend must read on. The client got what
+    /// the buffer held then, and nothing more, or the end of the stream if the
+    /// backend had closed.
+    ///
+    /// TO SEE THIS RED: remove the `resume_backends` at the start of
+    /// `Mux::ready_inner`.
+    #[test]
+    fn a_backend_reads_on_behind_what_a_drain_wrote() {
+        for closed in [false, true] {
+            for drained in [false, true] {
+                assert_eq!(
+                    slow_h2_client_of_an_h1_backend(closed, drained),
+                    (SLOW_BODY, true),
+                    "closed={closed} drained={drained}"
+                );
+            }
+        }
+    }
+
+    /// An HTTP/2 backend that has sent a response in fourteen DATA frames to a
+    /// client whose window is closed: the first ones fill the buffer of the
+    /// response, and the next one waits in the socket. If `closed`, a GOAWAY and
+    /// the end of the connection come behind them.
+    fn h2_backend_parked_behind_a_closed_window(
+        pool: &Rc<RefCell<Pool>>,
+        closed: bool,
+    ) -> (
+        Mux<mio::net::TcpStream, test_support::TestListener>,
+        std::net::TcpStream,
+        std::net::TcpStream,
+    ) {
+        use std::io::Write;
+
+        /// SETTINGS_INITIAL_WINDOW_SIZE = 0.
+        const NO_WINDOW: [u8; 15] = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0];
+        /// GOAWAY, NO_ERROR, last stream 1.
+        const GOODBYE: [u8; 17] = [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+
+        let (mut mux, mut client) = h2_mux_past_preface(pool);
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let request = h2_get_frame(&mut encoder, 1, b"/large");
+        let frames = [&NO_WINDOW[..], &request[..]].concat();
+        let slots = read_h2_requests(&mut mux, &mut client, &frames, 1);
+        let mut backend = link_to_new_h2_backend(&mut mux, pool, slots[0], PARKED_BACKEND);
+        let asked = serve_until(&mut mux, &mut backend, |wire| {
+            h2_frames(wire).iter().any(|&(kind, ..)| kind == 1)
+        });
+        assert!(
+            h2_frames(&asked).iter().any(|&(kind, ..)| kind == 1),
+            "premise: the backend has the request"
+        );
+
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let block = encoder.encode([(&b":status"[..], &b"200"[..])]);
+        let mut response = (block.len() as u32).to_be_bytes()[1..].to_vec();
+        response.extend([1, parser::FLAG_END_HEADERS, 0, 0, 0, 1]);
+        response.extend_from_slice(&block);
+        for frame in 1..=PARKED_FRAMES {
+            let flags = if frame == PARKED_FRAMES {
+                parser::FLAG_END_STREAM
+            } else {
+                0
+            };
+            response.extend_from_slice(&(PARKED_FRAME as u32).to_be_bytes()[1..]);
+            response.extend([0, flags, 0, 0, 0, 1]);
+            response.resize(response.len() + PARKED_FRAME, b'r');
+        }
+        let mut event = Ready::READABLE;
+        if closed {
+            response.extend_from_slice(&GOODBYE);
+            event.insert(Ready::HUP);
+        }
+        backend
+            .write_all(&response)
+            .expect("the backend must be able to answer");
+        if closed {
+            backend
+                .shutdown(std::net::Shutdown::Write)
+                .expect("the backend peer must send its FIN");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let connection = mux.router.backends.get_mut(&PARKED_BACKEND);
+        let connection = connection.expect("linked above");
+        connection.readiness_mut().event.insert(event);
+        ready_pass(&mut mux);
+        (mux, client, backend)
+    }
+
+    const PARKED_BACKEND: Token = Token(1);
+    const PARKED_FRAME: usize = 4096;
+    const PARKED_FRAMES: usize = 14;
+
+    /// An HTTP/2 backend that closed is kept for the frames that wait for room in
+    /// the buffer of a response, as an HTTP/1.1 one is. The client got the head of
+    /// the response, then a reset, and none of its body.
+    ///
+    /// TO SEE THIS RED: answer `false` for an HTTP/2 connection in
+    /// `Connection::has_buffer_pressure`.
+    #[test]
+    fn an_h2_backend_that_closed_is_kept_for_the_frames_that_wait_for_room() {
+        use std::io::Write;
+
+        const BODY: usize = PARKED_FRAMES * PARKED_FRAME;
+
+        for closed in [false, true] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(8, 16, 16384)));
+            let (mut mux, mut client, _backend) =
+                h2_backend_parked_behind_a_closed_window(&pool, closed);
+            assert!(
+                mux.router.backends.contains_key(&PARKED_BACKEND),
+                "closed={closed}: the backend still owes most of its response"
+            );
+
+            let mut window = vec![0, 0, 4, 8, 0, 0, 0, 0, 1];
+            window.extend((BODY as u32).to_be_bytes());
+            client
+                .write_all(&window)
+                .expect("the client must be able to open its window");
+            let received = serve_until(&mut mux, &mut client, |wire| h2_stream_ended(wire, 1));
+            assert_eq!(
+                h2_stream_data(&received, 1).len(),
+                BODY,
+                "closed={closed}: the client must get the whole response"
+            );
+            assert!(
+                h2_reset_codes(&received, 1).is_empty(),
+                "closed={closed}: nothing is wrong with it"
+            );
+            assert_eq!(
+                mux.router.backends.contains_key(&PARKED_BACKEND),
+                !closed,
+                "closed={closed}: a backend that closed leaves once it is read"
+            );
+        }
+    }
+
+    /// Only what a connection can still read keeps it: one that sozu drops itself
+    /// is closed at once, whatever its peer had sent.
+    ///
+    /// TO SEE THIS RED: drop the check of the READABLE event for an HTTP/2
+    /// connection in `Connection::has_buffer_pressure`.
+    #[test]
+    fn an_h2_backend_that_sozu_drops_does_not_wait_for_room() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(8, 16, 16384)));
+        let (mut mux, _client, _backend) = h2_backend_parked_behind_a_closed_window(&pool, false);
+        let connection = mux.router.backends.get_mut(&PARKED_BACKEND);
+        connection.expect("still open").force_disconnect();
+
+        ready_pass(&mut mux);
+
+        assert!(
+            mux.router.backends.is_empty(),
+            "nothing is left to wait for on a connection that sozu dropped"
+        );
+    }
+
     /// The loop budget yields only on real progress: at least one stream byte
     /// per budgeted iteration. A spin that trickled a few bytes, which an
     /// unconditional "any byte moved" rule would let yield forever, is left
@@ -12996,6 +14157,937 @@ mod tests {
             mux.context.stream_bytes_out,
             received.len()
         );
+    }
+
+    /// The client opens stream 1 with an upload whose body does not come, and
+    /// receives the whole response of a backend that does not wait for it.
+    /// `backend_closes` tells whether that backend closes its connection
+    /// behind the response, which leaves the stream `Unlinked`, or keeps it.
+    /// Answers the HPACK encoder of the client and the backend's end of its
+    /// connection.
+    fn answered_upload(
+        mux: &mut Mux<mio::net::TcpStream, test_support::TestListener>,
+        client: &mut std::net::TcpStream,
+        backend_closes: bool,
+    ) -> (crate::protocol::mux::hpack::Encoder, std::net::TcpStream) {
+        const BACKEND: Token = Token(1);
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        const LAST_RESPONSE: &[u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+        // A request whose body is still to come: END_HEADERS alone.
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let mut upload = h2_get_frame(&mut encoder, 1, b"/upload");
+        upload[4] = parser::FLAG_END_HEADERS;
+        let slots = read_h2_requests(mux, client, &upload, 1);
+        let mut backend = link_to_new_h1_backend(mux, slots[0], BACKEND);
+        backend_reads_request(mux, &mut backend, "/upload");
+        let response = if backend_closes {
+            LAST_RESPONSE
+        } else {
+            RESPONSE
+        };
+        deliver_to_backend(mux, BACKEND, &mut backend, response);
+        if backend_closes {
+            backend
+                .shutdown(std::net::Shutdown::Both)
+                .expect("the backend must be able to close");
+        }
+        let mut received = Vec::new();
+        for _ in 0..2000 {
+            if let Some(connection) = mux.router.backends.get_mut(&BACKEND)
+                && backend_closes
+            {
+                connection
+                    .readiness_mut()
+                    .event
+                    .insert(Ready::READABLE | Ready::HUP);
+            }
+            mux.frontend.readiness_mut().event.insert(Ready::WRITABLE);
+            ready_pass(mux);
+            drain_into(client, &mut received);
+            if h2_stream_ended(&received, 1)
+                && mux.router.backends.contains_key(&BACKEND) != backend_closes
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            h2_stream_data(&received, 1),
+            b"ok",
+            "premise: the client has its whole response"
+        );
+        let state = mux.context.streams[slots[0]].state;
+        let expected = if backend_closes {
+            StreamState::Unlinked
+        } else {
+            StreamState::Linked(BACKEND)
+        };
+        assert_eq!(state, expected, "premise: the request is still open");
+        (encoder, backend)
+    }
+
+    /// The error codes of the RST_STREAM frames `wire` carries on `stream_id`.
+    fn h2_reset_codes(wire: &[u8], stream_id: u32) -> Vec<u32> {
+        h2_frames(wire)
+            .iter()
+            .filter(|&&(kind, _, id, _)| kind == 3 && id == stream_id)
+            .map(|&(_, _, _, code)| u32::from_be_bytes(code.try_into().expect("a code")))
+            .collect()
+    }
+
+    /// A drain does not wait for the rest of an upload that is answered. It
+    /// tells the client so with RST_STREAM(NO_ERROR), as RFC 9113 §8.1 has it
+    /// behind a complete response, then ends the connection as any other
+    /// drain. What the client had sent before it read that is ignored.
+    ///
+    /// Sōzu used to retire the stream without a word. The next DATA of the
+    /// client was refused with RST_STREAM(STREAM_CLOSED), which a client
+    /// reports as an error, for a request it has the response to; or the
+    /// session closed at once, under the upload, when nothing else held it.
+    ///
+    /// TO SEE THIS RED: in `Mux::shutting_down_inner`, set
+    /// `front_received_end_of_stream` on such a stream in place of the call of
+    /// `Connection::refuse_the_rest_of_answered_requests`, or drop the
+    /// `has_pending_control_write` clause.
+    #[test]
+    fn a_drain_refuses_the_rest_of_an_answered_upload_without_error() {
+        use std::io::Write;
+
+        const OTHER: Token = Token(2);
+        const NO_BODY: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
+
+        for (backend_closes, other_in_flight) in
+            [(false, true), (true, true), (false, false), (true, false)]
+        {
+            let case = format!("backend_closes={backend_closes} other={other_in_flight}");
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(6, 12, 16384)));
+            let (mut mux, mut client) = h2_mux_past_preface(&pool);
+            let (mut encoder, _backend) = answered_upload(&mut mux, &mut client, backend_closes);
+            let mut other = other_in_flight.then(|| {
+                let request = h2_get_frame(&mut encoder, 3, b"/other");
+                let slots = read_h2_requests(&mut mux, &mut client, &request, 1);
+                let mut other = link_to_new_h1_backend(&mut mux, slots[0], OTHER);
+                backend_reads_request(&mut mux, &mut other, "/other");
+                other
+            });
+
+            assert!(
+                !mux.shutting_down(),
+                "{case}: the client was told nothing yet"
+            );
+            let last_stream = if other_in_flight { 3u32 } else { 1 };
+            // The final GOAWAY names the last stream: the drain is over.
+            let ended = |received: &[u8]| {
+                h2_frames(received).iter().any(|&(kind, _, _, payload)| {
+                    kind == 7 && payload.starts_with(&last_stream.to_be_bytes())
+                })
+            };
+            let mut received = Vec::new();
+            let mut stopped = false;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !stopped && !ended(&received) {
+                assert!(
+                    Instant::now() < deadline,
+                    "{case}: the drain must end, got {:?}",
+                    h2_frames(&received)
+                );
+                // The client goes on with its upload.
+                let _ = client.write(&[0, 0, 1, 0, 0, 0, 0, 0, 1, b'u']);
+                std::thread::sleep(Duration::from_millis(1));
+                mux.frontend.readiness_mut().event.insert(Ready::READABLE);
+                let (result, _) = counted_ready_pass(&mut mux);
+                stopped = result == SessionResult::Close || mux.shutting_down();
+                drain_into(&mut client, &mut received);
+                if !h2_reset_codes(&received, 1).is_empty()
+                    && let Some(mut other) = other.take()
+                {
+                    deliver_to_backend(&mut mux, OTHER, &mut other, NO_BODY);
+                }
+            }
+            assert_eq!(
+                h2_reset_codes(&received, 1),
+                [H2Error::NoError as u32],
+                "{case}: the client keeps the rest of its request, without error: {:?}",
+                h2_frames(&received)
+            );
+            assert_eq!(
+                h2_stream_ended(&received, 3),
+                other_in_flight,
+                "{case}: the other request has its response: {:?}",
+                h2_frames(&received)
+            );
+            assert!(
+                ended(&received),
+                "{case}: the drain ends with the final GOAWAY: {:?}",
+                h2_frames(&received)
+            );
+        }
+    }
+
+    /// The last answer that a half-closed client waits for can come from a
+    /// timeout, outside of `Mux::ready`. The session has nothing more to do then,
+    /// and no event of a socket will say so: the timeout asks for the pass that
+    /// closes. The session used to keep its place until its frontend timeout.
+    /// The backend speaks HTTP/2 here: the connection of an HTTP/1.1 one ends
+    /// with the request, which asks for a pass as well.
+    ///
+    /// TO SEE THIS RED: in `Mux::needs_ready_pass`, drop the clause on
+    /// `frontend_exchange_in_flight`.
+    #[test]
+    fn a_timeout_that_answers_a_half_closed_client_asks_for_the_pass_that_closes() {
+        const BACKEND: Token = Token(1);
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut client) = h2_mux_past_preface(&pool);
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let request = h2_get_frame(&mut encoder, 1, b"/mute");
+        let slots = read_h2_requests(&mut mux, &mut client, &request, 1);
+        let _backend = link_to_new_h2_backend(&mut mux, &pool, slots[0], BACKEND);
+        half_close(&mut mux, &client);
+        assert_eq!(
+            counted_ready_pass(&mut mux),
+            (SessionResult::Continue, 0),
+            "premise: the backend may still answer"
+        );
+        assert!(!mux.needs_ready_pass(), "the backend will wake the session");
+
+        let Some(Connection::H2(h2)) = mux.router.backends.get_mut(&BACKEND) else {
+            unreachable!("the backend speaks HTTP/2")
+        };
+        h2.core.timeout_deadline = Some(Instant::now() - Duration::from_millis(1));
+        mux.reschedule();
+        let result = mux.timeout(BACKEND, &mut SessionMetrics::new(None));
+        assert_eq!(result, StateResult::Continue, "a 504 answers the request");
+        assert!(mux.needs_ready_pass(), "nothing else will wake the session");
+        assert_eq!(counted_ready_pass(&mut mux), (SessionResult::Close, 0));
+
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !h2_stream_ended(&received, 1) {
+            assert!(
+                Instant::now() < deadline,
+                "the client must have its answer, got {:?}",
+                h2_frames(&received)
+            );
+            drain_into(&mut client, &mut received);
+        }
+    }
+
+    /// epoll says READABLE with every edge of a socket whose peer ended its
+    /// stream, such as the room that a slow client makes when it reads. Nothing
+    /// is left to read behind that end, and nothing will open a window: the
+    /// session closes once the client took the last of what it can be sent, here
+    /// the answer to a PING. It used to stay until its frontend timeout.
+    ///
+    /// TO SEE THIS RED: in `Connection::has_unread_input` or in
+    /// `ConnectionH2::holds_stream_output`, go by the READABLE event alone in
+    /// place of `input_ended`.
+    #[test]
+    fn an_edge_behind_the_end_of_a_client_brings_no_input() {
+        use std::io::Write;
+
+        /// SETTINGS_INITIAL_WINDOW_SIZE = 0.
+        const NO_WINDOW: [u8; 15] = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0];
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut client) = h2_mux_over_a_metered_socket(&pool, false);
+        let pass = |mux: &mut Mux<MeteredSocket, test_support::TestListener>, event| {
+            mux.update_readiness(Token(0), event);
+            mux.ready(
+                Rc::new(RefCell::new(NoDialSession)),
+                Rc::new(RefCell::new(RemoveOnlyProxy)),
+                &mut SessionMetrics::new(None),
+            )
+        };
+        let wait = |premise: &str, reached: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !reached() {
+                assert!(Instant::now() < deadline, "premise: {premise}");
+                std::thread::yield_now();
+            }
+        };
+
+        // A page of Sōzu waits behind the closed window of the client.
+        let request = h2_get_frame(&mut crate::protocol::mux::hpack::Encoder::new(), 1, b"/");
+        client
+            .write_all(&[&NO_WINDOW[..], &request[..]].concat())
+            .expect("the client must send");
+        wait("sozu reads the request", &mut || {
+            mux.frontend.readiness_mut().event.insert(Ready::READABLE);
+            let router = EndpointClient(&mut mux.router);
+            mux.frontend.readable(&mut mux.context, router);
+            !mux.context.pending_links.is_empty()
+        });
+        let slot = mux.context.pending_links.pop_front().expect("just seen");
+        let stream = &mut mux.context.streams[slot];
+        let answers = stream.answers.clone();
+        set_default_answer(stream, mux.frontend.readiness_mut(), 503, &answers.borrow());
+        mux.frontend.socket_handler_mut().room = usize::MAX;
+        assert_eq!(pass(&mut mux, Ready::WRITABLE), SessionResult::Continue);
+
+        // The client stops reading, then ends its stream behind a PING.
+        mux.frontend.socket_handler_mut().room = 0;
+        client.write_all(&PING).expect("the client must send");
+        wait("sozu reads the PING", &mut || {
+            assert_eq!(pass(&mut mux, Ready::READABLE), SessionResult::Continue);
+            mux.frontend.has_pending_write()
+        });
+        client
+            .shutdown(std::net::Shutdown::Write)
+            .expect("the client must be able to half-close");
+        wait("the end of the client is there", &mut || {
+            matches!(mux.frontend.socket().peek(&mut [0; 1]), Ok(0))
+        });
+        assert_eq!(
+            pass(&mut mux, Ready::READABLE | Ready::HUP),
+            SessionResult::Continue,
+            "the answer to the PING waits for the client"
+        );
+
+        // A backend or a timer asks for a pass too: the close waits for the
+        // last write alone from there on, and sozu reads the client no more.
+        assert_eq!(pass(&mut mux, Ready::EMPTY), SessionResult::Continue);
+
+        let before = mux.frontend.socket_handler_mut().sent;
+        mux.frontend.socket_handler_mut().room = usize::MAX;
+        let edge = Ready::READABLE | Ready::WRITABLE | Ready::HUP;
+        assert_eq!(pass(&mut mux, edge), SessionResult::Close);
+        assert_eq!(
+            mux.frontend.socket_handler_mut().sent - before,
+            PING.len(),
+            "the client has the answer to its PING"
+        );
+    }
+
+    /// A PING, whose acknowledgement tells that sozu has read this far.
+    const PING: [u8; 17] = [0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+
+    /// Whether `wire` acknowledges a PING.
+    fn h2_ping_acknowledged(wire: &[u8]) -> bool {
+        h2_frames(wire)
+            .iter()
+            .any(|&(kind, flags, ..)| kind == 6 && flags & parser::FLAG_ACK != 0)
+    }
+
+    /// The client goes on with an upload on stream 1: two DATA frames, which do
+    /// not fit in its buffer together, and `behind` them what else it sends.
+    /// Passes run until the frontend has stopped reading, or has read all.
+    fn go_on_with_an_upload(
+        mux: &mut Mux<mio::net::TcpStream, test_support::TestListener>,
+        client: &mut std::net::TcpStream,
+        behind: &[u8],
+    ) {
+        use std::io::Write;
+
+        const SIZE: usize = 10_000;
+        let mut frame = (SIZE as u32).to_be_bytes()[1..].to_vec();
+        frame.extend([0, 0, 0, 0, 0, 1]);
+        frame.resize(9 + SIZE, b'u');
+        let mut sent = [&frame[..], &frame[..]].concat();
+        sent.extend_from_slice(behind);
+        client.write_all(&sent).expect("the client must send");
+
+        // Long enough for the kernel to hand it all over.
+        for _ in 0..50 {
+            mux.frontend.readiness_mut().event.insert(Ready::READABLE);
+            ready_pass(mux);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// An upload on stream 1 whose backend reads nothing more: the socket
+    /// between them is full, and so is the buffer of the stream. The PING behind
+    /// the upload waits. Answers the backend's end.
+    fn stalled_upload(
+        mux: &mut Mux<mio::net::TcpStream, test_support::TestListener>,
+        client: &mut std::net::TcpStream,
+        token: Token,
+        link: impl FnOnce(
+            &mut Mux<mio::net::TcpStream, test_support::TestListener>,
+            GlobalStreamId,
+        ) -> std::net::TcpStream,
+    ) -> std::net::TcpStream {
+        use std::io::Write;
+
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        // A request whose body is still to come: END_HEADERS alone.
+        let mut upload = h2_get_frame(&mut encoder, 1, b"/upload");
+        upload[4] = parser::FLAG_END_HEADERS;
+        let slots = read_h2_requests(mux, client, &upload, 1);
+        let backend = link(mux, slots[0]);
+        let socket = match mux.router.backends.get_mut(&token) {
+            Some(Connection::H1(h1)) => &mut h1.socket.stream,
+            Some(Connection::H2(h2)) => &mut h2.socket.stream,
+            None => unreachable!("the backend is linked"),
+        };
+        while socket.write(&[b'x'; 1 << 16]).is_ok() {}
+        go_on_with_an_upload(mux, client, &PING);
+        assert!(
+            !mux.frontend.readiness().interest.is_readable() && !mux.needs_ready_pass(),
+            "premise: the connection waits for the backend to take the upload"
+        );
+        backend
+    }
+
+    /// One buffer holds what an HTTP/2 client uploads until a backend takes it.
+    /// When it is full, sozu stops reading the connection, all of it, and waits
+    /// for the backend. It must not once that backend has answered and closed:
+    /// nobody will take those bytes, and every other stream of the connection
+    /// waits behind them.
+    ///
+    /// TO SEE THIS RED: in `Mux::abandoned_request`, answer `false` for
+    /// `StreamState::Unlinked`.
+    #[test]
+    fn a_frame_behind_an_answered_upload_is_read() {
+        const BACKEND: Token = Token(1);
+        const REFUSAL: &[u8] =
+            b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno";
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut client) = h2_mux_past_preface(&pool);
+        let mut backend = stalled_upload(&mut mux, &mut client, BACKEND, |mux, slot| {
+            let mut backend = link_to_new_h1_backend(mux, slot, BACKEND);
+            backend_reads_request(mux, &mut backend, "/upload");
+            backend
+        });
+        deliver_to_backend(&mut mux, BACKEND, &mut backend, REFUSAL);
+        backend
+            .shutdown(std::net::Shutdown::Write)
+            .expect("the backend must be able to close");
+
+        let mut received = Vec::new();
+        for _ in 0..200 {
+            if let Some(connection) = mux.router.backends.get_mut(&BACKEND) {
+                connection.readiness_mut().event = Ready::READABLE | Ready::HUP;
+            }
+            ready_pass(&mut mux);
+            drain_into(&mut client, &mut received);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            h2_stream_data(&received, 1),
+            b"no",
+            "premise: the client has its answer"
+        );
+        assert!(
+            h2_ping_acknowledged(&received),
+            "the PING must have its answer, got {:?}",
+            h2_frames(&received)
+        );
+    }
+
+    /// The same when a timeout answers the request, outside `Mux::ready`. The
+    /// frames behind the upload have been in the socket for long: no event will
+    /// announce them, so the timeout asks for a pass. Nothing else asks for one
+    /// when the backend speaks HTTP/2, whose connection stays open.
+    ///
+    /// TO SEE THIS RED: drop the `abandoned_request` clause of
+    /// `Mux::needs_ready_pass`.
+    #[test]
+    fn a_frame_behind_an_upload_that_timed_out_is_read() {
+        const BACKEND: Token = Token(1);
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut client) = h2_mux_past_preface(&pool);
+        let _backend = stalled_upload(&mut mux, &mut client, BACKEND, |mux, slot| {
+            link_to_new_h2_backend(mux, &pool, slot, BACKEND)
+        });
+
+        let Some(Connection::H2(h2)) = mux.router.backends.get_mut(&BACKEND) else {
+            unreachable!("the backend speaks HTTP/2")
+        };
+        h2.core.timeout_deadline = Some(Instant::now() - Duration::from_secs(1));
+        mux.reschedule();
+        let result = mux.timeout(BACKEND, &mut SessionMetrics::new(None));
+        assert_eq!(result, StateResult::Continue, "the session stays open");
+        assert!(
+            mux.needs_ready_pass(),
+            "no event will come for what the socket holds"
+        );
+        ready_pass(&mut mux);
+
+        let mut received = Vec::new();
+        drain_into(&mut client, &mut received);
+        assert!(
+            h2_stream_ended(&received, 1) && h2_ping_acknowledged(&received),
+            "the upload and the PING must have their answer, got {:?}",
+            h2_frames(&received)
+        );
+    }
+
+    /// A backend answers without waiting for the upload, with more than one
+    /// buffer holds, then closes. The answer waits for a WINDOW_UPDATE, which
+    /// the client sent behind the upload. Sozu writes nothing more to a backend
+    /// that has closed, so the upload must not hold that frame back until a
+    /// timeout cuts the answer.
+    ///
+    /// TO SEE THIS RED: in `Mux::abandoned_request`, answer `false` for
+    /// `StreamState::Linked`.
+    #[test]
+    fn a_window_update_behind_an_upload_is_read_when_its_backend_has_closed() {
+        /// SETTINGS_INITIAL_WINDOW_SIZE = 0.
+        const NO_WINDOW: [u8; 15] = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0];
+        const SIZE: usize = 30_000;
+        const BACKEND: Token = Token(1);
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut client) = h2_mux_past_preface(&pool);
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let mut upload = h2_get_frame(&mut encoder, 1, b"/upload");
+        upload[4] = parser::FLAG_END_HEADERS;
+        let frames = [&NO_WINDOW[..], &upload[..]].concat();
+        let slots = read_h2_requests(&mut mux, &mut client, &frames, 1);
+        let mut backend = link_to_new_h1_backend(&mut mux, slots[0], BACKEND);
+        backend_reads_request(&mut mux, &mut backend, "/upload");
+        let mut response =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\nConnection: close\r\n\r\n")
+                .into_bytes();
+        response.resize(response.len() + SIZE, b'r');
+        deliver_to_backend(&mut mux, BACKEND, &mut backend, &response);
+        backend
+            .shutdown(std::net::Shutdown::Both)
+            .expect("the backend must be able to close");
+        let connection = mux.router.backends.get_mut(&BACKEND).expect("linked above");
+        connection.readiness_mut().event = Ready::READABLE | Ready::HUP;
+
+        let mut more_window = vec![0, 0, 4, 8, 0, 0, 0, 0, 1];
+        more_window.extend((SIZE as u32).to_be_bytes());
+        go_on_with_an_upload(&mut mux, &mut client, &more_window);
+
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !h2_stream_ended(&received, 1) && Instant::now() < deadline {
+            ready_pass(&mut mux);
+            drain_into(&mut client, &mut received);
+        }
+        assert_eq!(
+            h2_stream_data(&received, 1).len(),
+            SIZE,
+            "the client must have the whole answer"
+        );
+    }
+
+    /// A drain that lands in the middle of a HEADERS frame waits for its rest,
+    /// as for a CONTINUATION (sozu-proxy/sozu#1647): the request it opens is
+    /// served, and the final GOAWAY names it. When the rest does not come in
+    /// time, the GOAWAY of the forced close leaves that request out, so that
+    /// the client may send it again (RFC 9113 §6.8).
+    ///
+    /// Sōzu used to close at once. The client got the advisory GOAWAY alone,
+    /// and the reset that its next bytes met could cost it the end of the
+    /// response before.
+    ///
+    /// TO SEE THIS RED: drop the `H2State::Frame` arm of
+    /// `ConnectionH2::stream_of_the_arriving_header_block`.
+    #[test]
+    fn a_drain_waits_for_the_rest_of_a_headers_frame() {
+        use std::io::Write;
+
+        const BACKEND: Token = Token(1);
+        const NO_BODY: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
+        const ADVISORY: u32 = 0x7FFF_FFFF;
+
+        for completes in [true, false] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, mut client) = h2_mux_past_preface(&pool);
+            let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+            let request = h2_get_frame(&mut encoder, 1, b"/late");
+            // The frame header, and three octets of the field block.
+            let (first, rest) = request.split_at(9 + 3);
+            client.write_all(first).expect("the client must send");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !matches!(&mux.frontend, Connection::H2(h2)
+                if matches!(h2.core.state, H2State::Frame(_)))
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "premise: sozu must read the frame header"
+                );
+                mux.frontend.readiness_mut().event.insert(Ready::READABLE);
+                ready_pass(&mut mux);
+            }
+
+            assert!(
+                !mux.shutting_down(),
+                "the request that is arriving holds the session"
+            );
+            let last_stream = if completes {
+                let slots = read_h2_requests(&mut mux, &mut client, rest, 1);
+                let mut backend = link_to_new_h1_backend(&mut mux, slots[0], BACKEND);
+                backend_reads_request(&mut mux, &mut backend, "/late");
+                deliver_to_backend(&mut mux, BACKEND, &mut backend, NO_BODY);
+                1
+            } else {
+                mux.frontend.goaway_before_forced_close(&mux.context);
+                0
+            };
+
+            let goaways = |received: &[u8]| -> Vec<u32> {
+                h2_frames(received)
+                    .iter()
+                    .filter(|&&(kind, ..)| kind == 7)
+                    .map(|&(_, _, _, payload)| {
+                        u32::from_be_bytes(payload[..4].try_into().expect("a stream id"))
+                    })
+                    .collect()
+            };
+            let mut received = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while goaways(&received).len() < 2 {
+                assert!(
+                    Instant::now() < deadline,
+                    "completes={completes}: the final GOAWAY must come, got {:?}",
+                    h2_frames(&received)
+                );
+                mux.frontend.readiness_mut().arm_writable();
+                counted_ready_pass(&mut mux);
+                drain_into(&mut client, &mut received);
+            }
+            assert_eq!(goaways(&received), [ADVISORY, last_stream]);
+            assert_eq!(
+                h2_stream_ended(&received, 1),
+                completes,
+                "a request that arrived whole is served"
+            );
+        }
+    }
+
+    /// Run the session of a worker that stops, its passes and its looks at the
+    /// drain, until `done` or until it closes. Answers whether it closed.
+    fn drain_until(
+        mux: &mut Mux<mio::net::TcpStream, test_support::TestListener>,
+        client: &mut std::net::TcpStream,
+        received: &mut Vec<u8>,
+        done: impl Fn(&[u8]) -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done(received) {
+            assert!(
+                Instant::now() < deadline,
+                "the drain must go on, the client has {:?}",
+                h2_frames(received)
+            );
+            let readiness = mux.frontend.readiness_mut();
+            readiness.event.insert(Ready::READABLE | Ready::WRITABLE);
+            let (result, _) = counted_ready_pass(mux);
+            let closed = result == SessionResult::Close || mux.shutting_down();
+            std::thread::sleep(Duration::from_millis(1));
+            drain_into(client, received);
+            if closed {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The last stream and the error code of each GOAWAY that `wire` carries.
+    fn h2_goaways(wire: &[u8]) -> Vec<(u32, u32)> {
+        let number = |bytes: &[u8]| u32::from_be_bytes(bytes.try_into().expect("four octets"));
+        h2_frames(wire)
+            .iter()
+            .filter(|&&(kind, ..)| kind == 7)
+            .map(|&(_, _, _, payload)| (number(&payload[..4]), number(&payload[4..8])))
+            .collect()
+    }
+
+    /// The GOAWAYs of a drain: the advisory one, then the one that names the
+    /// last stream that sozu looked at (RFC 9113 §6.8).
+    fn drained_after(last_stream: u32) -> [(u32, u32); 2] {
+        let no_error = H2Error::NoError as u32;
+        [(0x7FFF_FFFF, no_error), (last_stream, no_error)]
+    }
+
+    /// Whether `wire` ends as a drain does, behind stream 1.
+    fn is_drained(wire: &[u8]) -> bool {
+        h2_goaways(wire).len() == 2
+    }
+
+    /// Sōzu answers the request of `slot` itself, as it does when no backend
+    /// can take it.
+    fn answer_with_a_page(
+        mux: &mut Mux<mio::net::TcpStream, test_support::TestListener>,
+        slot: GlobalStreamId,
+    ) {
+        let stream = &mut mux.context.streams[slot];
+        let answers = stream.answers.clone();
+        set_default_answer(stream, mux.frontend.readiness_mut(), 503, &answers.borrow());
+        assert_eq!(
+            stream.state,
+            StreamState::Unlinked,
+            "premise: no backend has anything to do with it"
+        );
+    }
+
+    /// The SETTINGS of a server come before anything else that it sends (RFC
+    /// 9113 §3.4), and Sōzu sends its own once it has those of the client. A
+    /// drain that comes before says goodbye to a client that was not greeted:
+    /// it sends the SETTINGS too, then the final GOAWAY at once, since it read
+    /// no request.
+    ///
+    /// The client used to get the advisory GOAWAY as the first frame of the
+    /// connection, which is a connection error to it.
+    ///
+    /// TO SEE THIS RED: drop the arm on `awaits_client_settings` of
+    /// `ConnectionH2::graceful_goaway`.
+    #[test]
+    fn a_drain_greets_an_h2_client_before_it_says_goodbye() {
+        use std::io::Write;
+
+        // The preface, then the header of a SETTINGS frame without its payload.
+        let preface = [
+            &b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..],
+            &[0, 0, 6, 4, 0, 0, 0, 0, 0],
+        ]
+        .concat();
+        for said in [&[][..], &preface[..]] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, mut client) = h2_mux_to_greet(&pool, h2::CLIENT_PREFACE_SIZE);
+            client.write_all(said).expect("the client must send");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !said.is_empty()
+                && matches!(&mux.frontend, Connection::H2(h2)
+                    if matches!(h2.core.state, H2State::ClientPreface))
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "premise: sozu must read the preface"
+                );
+                mux.frontend.readiness_mut().event.insert(Ready::READABLE);
+                ready_pass(&mut mux);
+            }
+
+            let mut received = Vec::new();
+            assert!(!mux.shutting_down(), "the client was told nothing yet");
+            drain_until(&mut mux, &mut client, &mut received, |wire| {
+                !h2_goaways(wire).is_empty()
+            });
+            let kinds: Vec<(u8, u8)> = h2_frames(&received)
+                .iter()
+                .map(|&(kind, flags, ..)| (kind, flags))
+                .collect();
+            assert_eq!(kinds, [(4, 0), (7, 0)], "SETTINGS, then GOAWAY");
+            assert_eq!(h2_goaways(&received), [(0, H2Error::NoError as u32)]);
+        }
+    }
+
+    /// A page that Sōzu answers with has the same rights as the response of a
+    /// backend: a drain waits until the client took it all, here until it opens
+    /// its window. The session used to close under the page.
+    ///
+    /// TO SEE THIS RED: in `Stream::is_quiesced`, let a response that is
+    /// terminated be done, whatever is left of it to send.
+    #[test]
+    fn a_drain_waits_for_the_window_that_a_page_of_sozu_needs() {
+        use std::io::Write;
+
+        /// SETTINGS_INITIAL_WINDOW_SIZE = 0.
+        const NO_WINDOW: [u8; 15] = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0];
+        const BACKEND: Token = Token(1);
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut client) = h2_mux_past_preface(&pool);
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let request = h2_get_frame(&mut encoder, 1, b"/lost");
+        let frames = [&NO_WINDOW[..], &request[..]].concat();
+        let slots = read_h2_requests(&mut mux, &mut client, &frames, 1);
+        // The backend takes the request and leaves: Sōzu answers with a 502.
+        let mut backend = link_to_new_h1_backend(&mut mux, slots[0], BACKEND);
+        backend_reads_request(&mut mux, &mut backend, "/lost");
+        drop(backend);
+        std::thread::sleep(Duration::from_millis(1));
+        let connection = mux.router.backends.get_mut(&BACKEND).expect("linked above");
+        connection.readiness_mut().event = Ready::READABLE | Ready::HUP;
+
+        let mut received = Vec::new();
+        let has_head = |wire: &[u8]| h2_frames(wire).iter().any(|frame| frame.0 == 1);
+        assert!(!mux.shutting_down(), "the request holds the session");
+        let closed = drain_until(&mut mux, &mut client, &mut received, has_head);
+        assert!(!closed, "the client has the head of the page only");
+        let stream = &mux.context.streams[slots[0]];
+        assert!(
+            stream.state == StreamState::Unlinked
+                && stream.back.is_terminated()
+                && stream.front.storage.is_empty()
+                && !h2_stream_ended(&received, 1),
+            "premise: nothing but the closed window keeps the page from its client"
+        );
+        for _ in 0..5 {
+            assert!(!mux.shutting_down(), "the page still holds the session");
+        }
+
+        client
+            .write_all(&[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0x7F, 0xFF])
+            .expect("the client must open its window");
+        drain_until(&mut mux, &mut client, &mut received, is_drained);
+        assert!(
+            h2_stream_ended(&received, 1) && !h2_stream_data(&received, 1).is_empty(),
+            "the client has the whole page: {:?}",
+            h2_frames(&received)
+        );
+        assert_eq!(h2_goaways(&received), drained_after(1));
+    }
+
+    /// A drain does not wait for the rest of a request that Sōzu answered
+    /// itself, any more than for that of an upload its backend answered
+    /// ([`a_drain_refuses_the_rest_of_an_answered_upload_without_error`]). The
+    /// stream used to hold the session until its idle timeout, or until the
+    /// deadline of the drain.
+    ///
+    /// TO SEE THIS RED: in
+    /// `ConnectionH2::refuse_the_rest_of_answered_requests`, ask for the
+    /// request to be given to a backend whatever the state of the stream.
+    #[test]
+    fn a_drain_refuses_the_rest_of_a_request_that_sozu_answered() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut client) = h2_mux_past_preface(&pool);
+        // A request whose body is still to come: END_HEADERS alone.
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let mut upload = h2_get_frame(&mut encoder, 1, b"/nowhere");
+        upload[4] = parser::FLAG_END_HEADERS;
+        let slots = read_h2_requests(&mut mux, &mut client, &upload, 1);
+        answer_with_a_page(&mut mux, slots[0]);
+
+        let mut received = Vec::new();
+        assert!(!mux.shutting_down(), "the page holds the session");
+        drain_until(&mut mux, &mut client, &mut received, is_drained);
+        assert!(
+            h2_stream_ended(&received, 1) && !h2_stream_data(&received, 1).is_empty(),
+            "the client has the whole page: {:?}",
+            h2_frames(&received)
+        );
+        assert_eq!(h2_reset_codes(&received, 1), [H2Error::NoError as u32]);
+        assert_eq!(h2_goaways(&received), drained_after(1));
+    }
+
+    /// The final GOAWAY of a drain is sent between two frames of the client. A
+    /// frame that is dropped, here the DATA of a request that was already over,
+    /// is waited for like any other. The session used to close in the middle of
+    /// it: without that GOAWAY, and with a reset once the rest arrived.
+    ///
+    /// TO SEE THIS RED: in `Mux::shutting_down_inner`, drop
+    /// `!self.frontend.is_discarding()`.
+    #[test]
+    fn a_drain_waits_for_the_rest_of_a_frame_that_is_dropped() {
+        use std::io::Write;
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut client) = h2_mux_past_preface(&pool);
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let request = h2_get_frame(&mut encoder, 1, b"/over");
+        read_h2_requests(&mut mux, &mut client, &request, 1);
+        // DATA behind the end of the request (RFC 9113 §5.1): a hundred octets,
+        // of which ten arrive.
+        let mut late = vec![0, 0, 100, 0, 0, 0, 0, 0, 1];
+        late.resize(9 + 10, b'd');
+        client.write_all(&late).expect("the client must send");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !mux.frontend.is_discarding() {
+            assert!(
+                Instant::now() < deadline,
+                "premise: sozu must read the header of the frame"
+            );
+            mux.frontend.readiness_mut().event.insert(Ready::READABLE);
+            ready_pass(&mut mux);
+        }
+
+        let mut received = Vec::new();
+        for _ in 0..5 {
+            assert!(
+                !mux.shutting_down(),
+                "the client is in the middle of a frame"
+            );
+        }
+        client.write_all(&[b'd'; 90]).expect("the client must send");
+        drain_until(&mut mux, &mut client, &mut received, is_drained);
+        assert_eq!(h2_reset_codes(&received, 1), [H2Error::StreamClosed as u32]);
+        assert_eq!(h2_goaways(&received), drained_after(1));
+    }
+
+    /// The rest of an upload that is already answered is read and dropped: it
+    /// moves nothing out. A client that sends it in small frames, thousands of
+    /// which wait in its socket, gives a pass more to read than the loop budget
+    /// allows. That is the client's work, not a spin: the pass yields, and the
+    /// connection stays open for its other streams.
+    ///
+    /// A frame takes two iterations, its header then its payload, so 6,000
+    /// frames are more than one pass may read. One byte each, they fit the
+    /// buffer of their stream.
+    ///
+    /// TO SEE THIS RED: make `Context::stream_bytes_moved` answer
+    /// `self.stream_bytes_out`. The pass that reads the frames closes the
+    /// session and counts `http.infinite_loop.error`.
+    #[test]
+    fn an_answered_upload_in_small_frames_yields_at_the_loop_limit() {
+        use std::io::Write;
+
+        const FRAMES: usize = 6_000;
+        const BUFFER: usize = 16_384;
+        const {
+            assert!(2 * FRAMES > MAX_LOOP_ITERATIONS as usize);
+            assert!(FRAMES < BUFFER);
+        }
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, BUFFER)));
+        let (mut mux, mut front_peer) = h2_mux_past_preface(&pool);
+        // Room for the whole upload between the client and sozu.
+        socket2::SockRef::from(mux.frontend.socket())
+            .set_recv_buffer_size(4 << 20)
+            .expect("the frontend receive buffer must be settable");
+        socket2::SockRef::from(&front_peer)
+            .set_send_buffer_size(4 << 20)
+            .expect("the client send buffer must be settable");
+
+        let (mut encoder, _backend) = answered_upload(&mut mux, &mut front_peer, true);
+        let bytes_out = mux.context.stream_bytes_out;
+
+        // The client had sent all of its body before it read the response.
+        let frame = [0, 0, 1, 0, 0, 0, 0, 0, 1, b'u'];
+        let mut body: &[u8] = &frame.repeat(FRAMES);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !body.is_empty() {
+            match front_peer.write(body) {
+                Ok(size) => body = &body[size..],
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "premise: the kernel must hold the whole upload, {} bytes are left",
+                        body.len()
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("the client failed to write: {e}"),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+
+        LOOP_LIMIT_HITS.with(|hits| hits.set(0));
+        mux.frontend.readiness_mut().event.insert(Ready::READABLE);
+        ready_pass(&mut mux);
+        assert!(
+            mux.take_loop_budget_yield(),
+            "the frames must be more than one pass reads, or this test proves nothing"
+        );
+        // What `Server::resume_yielded_sessions` does: no new event.
+        ready_pass(&mut mux);
+        assert!(
+            !mux.take_loop_budget_yield(),
+            "the second pass must read the rest of the frames"
+        );
+        assert_eq!(
+            LOOP_LIMIT_HITS.with(|hits| hits.get()),
+            0,
+            "a pass that reads what the client sent is not an infinite loop"
+        );
+        assert_eq!(
+            mux.context.stream_bytes_out, bytes_out,
+            "premise: the body of an answered request goes nowhere"
+        );
+
+        // The connection still serves its client.
+        let next = h2_get_frame(&mut encoder, 3, b"/next");
+        read_h2_requests(&mut mux, &mut front_peer, &next, 1);
     }
 
     /// The same exchange from a client that shut its write side after its

@@ -1,5 +1,7 @@
-//! Regression guard: no package recipe installs a private key of the
-//! repository.
+//! Regression guards on the package recipes: none installs a private key of
+//! the repository, and none builds more than the `sozu` package.
+//!
+//! # Private keys
 //!
 //! Every private key the source tree holds is a test fixture, and public.
 //! Releases up to 2.3.8 packaged one of them all the same: the RPM spec
@@ -17,6 +19,14 @@
 //! - a line that names a fixture directory names one file in it: not the
 //!   directory itself and not a glob, either of which would carry the keys
 //!   along without naming them.
+//!
+//! # Test hooks
+//!
+//! Cargo unifies features over the packages that one command builds.
+//! `sozu-e2e` is a default member and turns on the `e2e-hooks` feature of
+//! `sozu-lib`, so a `cargo build` that names no package puts those hooks in
+//! the `sozu` it builds. The Docker image and the RPM shipped them up to
+//! 2.3.8.
 
 use std::{
     collections::BTreeSet,
@@ -228,4 +238,94 @@ fn no_package_recipe_installs_a_private_key_of_the_repository() {
         "a package recipe must not install a test key, whose private half is public:\n{}",
         refused.join("\n")
     );
+}
+
+/// The `cargo build` commands of a recipe, one list of arguments each:
+/// comments left out, continued lines joined, chained commands separated.
+fn cargo_builds(recipe: &str) -> Vec<Vec<String>> {
+    recipe
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("\\\n", " ")
+        .split(['\n', ';', '&', '|'])
+        .filter_map(|command| {
+            let mut words = command
+                .split_whitespace()
+                .map(ToOwned::to_owned)
+                .skip_while(|word| word != "cargo")
+                .skip(1)
+                // `cargo +1.98.0 build`, `cargo --locked build`.
+                .skip_while(|word| word.starts_with(['+', '-']));
+            (words.next()? == "build").then(|| words.collect())
+        })
+        .collect()
+}
+
+/// Whether a `cargo build` with these arguments builds the `sozu` package and
+/// no other.
+fn builds_sozu_alone(arguments: &[String]) -> bool {
+    let mut packages = Vec::new();
+    let mut words = arguments.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        match word {
+            "--workspace" | "--all" => return false,
+            "-p" | "--package" => packages.extend(words.next()),
+            _ => packages.extend(
+                word.strip_prefix("--package=")
+                    .or_else(|| word.strip_prefix("-p")),
+            ),
+        }
+    }
+    packages == ["sozu"]
+}
+
+/// Every `cargo build` of a recipe builds the `sozu` package and no other.
+///
+/// TO SEE THIS RED: take `-p sozu` out of the `Dockerfile`, as it was up to
+/// 2.3.8. Measured: `Dockerfile must build -p sozu alone`.
+#[test]
+fn every_package_recipe_builds_the_sozu_package_alone() {
+    for (recipe, alone) in [
+        // The `Dockerfile` and `os-build/linux-rpm/sozu.spec` up to 2.3.8.
+        (
+            "RUN cargo build --release --frozen --no-default-features --features jemallocator,${CRYPTO_PROVIDER}",
+            false,
+        ),
+        (
+            "cargo build --release --no-default-features --features jemallocator,crypto-ring",
+            false,
+        ),
+        ("cargo +1.98.0 build --release", false),
+        ("cargo --locked build --release", false),
+        ("cargo build -p sozu -p sozu-e2e", false),
+        ("cargo build -p sozu --package=sozu-e2e", false),
+        ("cargo build -p sozu --workspace", false),
+        ("cargo build -p sozu --all", false),
+        ("cargo build -p sozu \\\n  -psozu-e2e", false),
+        ("cargo build --release \\\n  -p sozu", true),
+        ("RUN mkdir -p .cargo && cargo build --package sozu", true),
+        ("cargo build -psozu; strip target/release/sozu", true),
+    ] {
+        let builds = cargo_builds(recipe);
+        assert_eq!(builds.len(), 1, "{recipe} is one build");
+        assert_eq!(builds_sozu_alone(&builds[0]), alone, "{recipe}");
+    }
+    assert!(cargo_builds("# cargo build\nRUN cargo vendor --locked").is_empty());
+
+    for recipe in RECIPES {
+        let text = fs::read_to_string(repository().join(recipe))
+            .unwrap_or_else(|error| panic!("read {recipe}: {error}"));
+        let builds = cargo_builds(&text);
+        assert!(!builds.is_empty(), "{recipe} must build Sōzu");
+        for arguments in builds {
+            assert!(
+                builds_sozu_alone(&arguments),
+                "{recipe} must build -p sozu alone, or the package ships the test hooks of \
+                 `sozu-lib`: cargo build {}",
+                arguments.join(" ")
+            );
+        }
+    }
 }

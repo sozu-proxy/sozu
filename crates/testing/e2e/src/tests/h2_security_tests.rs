@@ -3915,6 +3915,7 @@ fn try_h2_flow_per_stream_idle_timeout() -> State {
 
     let front_addr: SocketAddr = format!("127.0.0.1:{front_port}").parse().unwrap();
     let mut tls = raw_h2_connection(front_addr);
+    super::h2_utils::finish_tls_handshake(&mut tls).expect("the TLS handshake with sozu completes");
     // Use a modest read timeout for the handshake so `read_all_available`
     // inside `h2_handshake_with_initial_window` does not hang an entire 5 s
     // per `read()` syscall when sozu is silent (it would otherwise race the

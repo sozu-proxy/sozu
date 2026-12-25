@@ -59,11 +59,12 @@ use std::{
     rc::Rc,
 };
 
+use rusty_ulid::Ulid;
 use sozu_command_lib::ready::Ready;
 use sozu_lib::{
     Interest, Token,
     socket::{SocketResult, TransportProtocol},
-    transport::{self, Network, Transport},
+    transport::{self, HttpStream, Network, Transport},
 };
 
 #[cfg(all(test, target_os = "linux"))]
@@ -318,6 +319,11 @@ impl SimNetwork {
         events
     }
 
+    /// Whether nothing woke a connection since the last [`Self::epoll_wait`].
+    pub fn is_quiet(&self) -> bool {
+        self.kernel.borrow().woken.is_empty()
+    }
+
     /// Run `step` before every call of the proxy that can meet a change: all but the
     /// addresses and the close. The rest of the world does not stop while a session
     /// works, and `step` can do anything that a harness can: send bytes between two
@@ -459,6 +465,27 @@ impl Write for SimStream {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+impl AsRef<SimStream> for SimStream {
+    fn as_ref(&self) -> &SimStream {
+        self
+    }
+}
+
+impl AsMut<SimStream> for SimStream {
+    fn as_mut(&mut self) -> &mut SimStream {
+        self
+    }
+}
+
+/// It writes no log line, so it carries no name.
+impl HttpStream for SimStream {
+    type Named = SimStream;
+
+    fn named(self, _: Ulid, _: Option<SocketAddr>) -> SimStream {
+        self
     }
 }
 

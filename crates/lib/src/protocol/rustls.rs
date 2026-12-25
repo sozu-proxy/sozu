@@ -14,7 +14,6 @@ use std::{
     time::Instant,
 };
 
-use mio::{Token, net::TcpStream};
 use rustls::{Error as RustlsError, ServerConnection};
 use rusty_ulid::Ulid;
 use sozu_command::{
@@ -24,8 +23,9 @@ use sozu_command::{
 
 use crate::metrics::names;
 use crate::{
-    Readiness, Ready, SessionMetrics, SessionResult, StateResult, clock, protocol::SessionState,
-    socket::ShortReadProbe, timer::TimeoutContainer,
+    Readiness, Ready, SessionMetrics, SessionResult, StateResult, Token, clock,
+    protocol::SessionState, socket::ShortReadProbe, timer::TimeoutContainer,
+    transport::HttpsStream,
 };
 
 /// This macro is defined uniquely in this module to help the tracking of tls
@@ -179,8 +179,8 @@ fn handshake_read<R: Read>(
     Ok(())
 }
 
-/// One `write_tls` of [`TlsHandshake::writable`], generic over the transport
-/// so tests can interrupt it.
+/// One `write_tls` of the handshake, generic over the transport so tests can
+/// interrupt it.
 ///
 /// A write the kernel interrupted (`EINTR`) is retried at once, as
 /// `flush_tls` (`crates/lib/src/socket.rs`) does after the handshake: it says nothing
@@ -190,12 +190,21 @@ fn handshake_write<W: Write>(
     session: &mut ServerConnection,
     stream: &mut W,
 ) -> std::io::Result<usize> {
-    loop {
+    let written = loop {
         match session.write_tls(stream) {
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             written => break written,
         }
+    };
+    if let Err(e) = &written
+        && matches!(
+            e.kind(),
+            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+        )
+    {
+        incr!(names::rustls::WRITE_RESET);
     }
+    written
 }
 
 pub enum TlsState {
@@ -205,14 +214,15 @@ pub enum TlsState {
     Error,
 }
 
-pub struct TlsHandshake {
+/// The handshake of a client, on the connection `S` that carries its records.
+pub struct TlsHandshake<S> {
     pub container_frontend_timeout: TimeoutContainer,
     pub frontend_readiness: Readiness,
     frontend_token: Token,
     pub peer_address: Option<SocketAddr>,
     pub request_id: Ulid,
     pub session: ServerConnection,
-    pub stream: TcpStream,
+    pub stream: S,
     /// Wall-clock anchor for the `tls.handshake_ms` histogram. Captured the
     /// first time the handshake state actually does I/O (not at construction,
     /// because the session may sit in the accept queue or in expect-proxy for
@@ -220,7 +230,7 @@ pub struct TlsHandshake {
     handshake_started_at: Option<Instant>,
 }
 
-impl TlsHandshake {
+impl<S: Read + Write> TlsHandshake<S> {
     /// Instantiate a new TlsHandshake SessionState with:
     ///
     /// - frontend_interest: READABLE | HUP | ERROR
@@ -230,11 +240,11 @@ impl TlsHandshake {
     pub fn new(
         container_frontend_timeout: TimeoutContainer,
         session: ServerConnection,
-        stream: TcpStream,
+        stream: S,
         frontend_token: Token,
         request_id: Ulid,
         peer_address: Option<SocketAddr>,
-    ) -> TlsHandshake {
+    ) -> TlsHandshake<S> {
         TlsHandshake {
             container_frontend_timeout,
             frontend_readiness: Readiness {
@@ -326,10 +336,7 @@ impl TlsHandshake {
                 );
                 return SessionResult::Close;
             }
-            Err(HandshakeReadFault::ProcessPackets(e)) => {
-                self.log_handshake_error(&e);
-                return SessionResult::Close;
-            }
+            Err(HandshakeReadFault::ProcessPackets(e)) => return self.refuse(&e),
         }
 
         // Handshake completion is monotonic: a handshake that had already
@@ -423,12 +430,6 @@ impl TlsHandshake {
                             can_write = false
                         }
                         _ => {
-                            if matches!(
-                                e.kind(),
-                                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
-                            ) {
-                                incr!(names::rustls::WRITE_RESET);
-                            }
                             error!(
                                 "{} Could not perform handshake: {:?}",
                                 log_context!(self),
@@ -440,8 +441,7 @@ impl TlsHandshake {
                 }
 
                 if let Err(e) = self.session.process_new_packets() {
-                    self.log_handshake_error(&e);
-                    return SessionResult::Close;
+                    return self.refuse(&e);
                 }
             }
 
@@ -499,6 +499,24 @@ impl TlsHandshake {
         }
     }
 
+    /// Close a handshake that rustls refuses, and tell the client why.
+    ///
+    /// rustls queues a fatal alert with most of its errors. RFC 8446 §6.2 asks
+    /// for it, and RFC 7301 §3.2 requires the one that answers an ALPN offer
+    /// with no protocol in common. Nothing writes to the client after this, so
+    /// the alert goes out here, behind what is left of an earlier flight. It
+    /// gets one write, which waits for no room: a client that reads nothing
+    /// must not keep its session open.
+    fn refuse(&mut self, err: &RustlsError) -> SessionResult {
+        self.log_handshake_error(err);
+        if self.session.wants_write()
+            && let Err(e) = handshake_write(&mut self.session, &mut self.stream)
+        {
+            debug!("{} Could not send the alert: {:?}", log_context!(self), e);
+        }
+        SessionResult::Close
+    }
+
     pub fn log_context(&self) -> LogContext<'_> {
         LogContext {
             session_id: self.request_id,
@@ -506,10 +524,6 @@ impl TlsHandshake {
             cluster_id: None,
             backend_id: None,
         }
-    }
-
-    pub fn front_socket(&self) -> &TcpStream {
-        &self.stream
     }
 
     /// Tiered logging for TLS handshake errors surfaced by `process_new_packets`.
@@ -598,7 +612,7 @@ thread_local! {
     static HANDSHAKE_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-impl TlsHandshake {
+impl<S: HttpsStream> TlsHandshake<S> {
     /// One readiness event's worth of handshake work; `SessionState::ready`
     /// is this with arguments the handshake does not use.
     fn drive(&mut self) -> SessionResult {
@@ -670,11 +684,11 @@ impl TlsHandshake {
     }
 }
 
-impl SessionState for TlsHandshake {
+impl<S: HttpsStream> SessionState<S::Named> for TlsHandshake<S> {
     fn ready(
         &mut self,
         _session: Rc<RefCell<dyn crate::ProxySession>>,
-        _proxy: Rc<RefCell<dyn crate::L7Proxy>>,
+        _proxy: Rc<RefCell<dyn crate::L7Proxy<S::Named>>>,
         _metrics: &mut SessionMetrics,
     ) -> SessionResult {
         self.drive()
@@ -1058,6 +1072,74 @@ mod tests {
         );
     }
 
+    /// A client that rustls refuses is told why. It read the end of the stream
+    /// and nothing else, whatever it had done wrong. The alert waits for no
+    /// room: a client that reads nothing is closed at once all the same.
+    ///
+    /// TO SEE THIS RED: drop the `handshake_write` from `TlsHandshake::refuse`.
+    #[test]
+    fn a_refused_client_is_told_why() {
+        use crate::{socket::rustls_read_tests::fresh_pair, transport::MemoryTransport};
+
+        const ROOM: usize = 1 << 16;
+        // Which flight of the client is damaged, and how.
+        type Damage = fn(&mut Vec<u8>);
+        let not_a_record: Damage = |flight| flight[0] = b'G';
+        let wrong_tag: Damage = |finished| *finished.last_mut().expect("a record") ^= 1;
+        let mut cases = vec![
+            (0, not_a_record, AlertDescription::DecodeError),
+            (1, not_a_record, AlertDescription::DecodeError),
+        ];
+        // The OpenSSL provider reports a wrong tag as an error that rustls does
+        // not know, and rustls has no alert for those.
+        if crate::crypto::PROVIDER_FEATURE != "crypto-openssl" {
+            cases.push((1, wrong_tag, AlertDescription::BadRecordMac));
+        }
+
+        for (good_flights, damage, alert) in cases {
+            for room in [ROOM, 0] {
+                let (server, mut client) = fresh_pair(Vec::new());
+                let mut handshake = TlsHandshake::new(
+                    TimeoutContainer::new_empty(std::time::Duration::from_secs(10)),
+                    server,
+                    MemoryTransport {
+                        room: ROOM,
+                        ..Default::default()
+                    },
+                    Token(7),
+                    Ulid::generate(),
+                    None,
+                );
+                for _ in 0..good_flights {
+                    handshake.stream.arrived.extend(flight(&mut client));
+                    assert_eq!(handshake.readable(), SessionResult::Continue);
+                    assert_eq!(handshake.writable(), SessionResult::Continue);
+                    deliver(&mut client, &std::mem::take(&mut handshake.stream.sent));
+                }
+
+                let mut damaged = flight(&mut client);
+                damage(&mut damaged);
+                handshake.stream.arrived.extend(damaged);
+                handshake.stream.room = room;
+                assert_eq!(handshake.readable(), SessionResult::Close);
+
+                let mut sent = &handshake.stream.sent[..];
+                if room == 0 {
+                    assert!(sent.is_empty(), "there was no room for {alert:?}");
+                    continue;
+                }
+                client
+                    .read_tls(&mut sent)
+                    .expect("the client must read what was sent");
+                let told = client
+                    .process_new_packets()
+                    .expect_err("the client must learn that it is refused");
+                assert_eq!(told, RustlsError::AlertReceived(alert));
+                assert!(sent.is_empty(), "nothing comes behind the alert");
+            }
+        }
+    }
+
     /// A client sends `hello_len` bytes of its ClientHello, then its FIN, and
     /// the handshake gets one event carrying `event`. Returns what the pass
     /// decided and how many loop passes it took.
@@ -1144,7 +1226,7 @@ mod tests {
     }
 
     /// Drive a handshake the way `TlsHandshake::ready` does, for one event.
-    fn drive(handshake: &mut TlsHandshake) -> SessionResult {
+    fn drive(handshake: &mut TlsHandshake<TcpStream>) -> SessionResult {
         for _ in 0..16 {
             let interest = handshake.frontend_readiness.filter_interest();
             if interest.is_empty() {

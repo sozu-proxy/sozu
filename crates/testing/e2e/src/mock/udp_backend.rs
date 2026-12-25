@@ -30,6 +30,8 @@ use std::{
     time::Duration,
 };
 
+use crate::port_registry::bind_released_port;
+
 /// The PROXY-protocol-v2 12-byte signature (shared with the TCP serializer).
 const PP2_SIGNATURE: [u8; 12] = [
     0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
@@ -138,7 +140,7 @@ impl UdpBackend {
     /// many reply datagrams are sent back per received datagram (`0` = a silent
     /// sink, `1` = DNS-style one-shot, `n` = a chatty backend).
     pub fn bind<S: Into<String>>(name: S, address: SocketAddr, replies_per_request: usize) -> Self {
-        let socket = UdpSocket::bind(address)
+        let socket = bind_released_port(|| UdpSocket::bind(address))
             .unwrap_or_else(|e| panic!("udp backend: could not bind {address}: {e}"));
         socket
             .set_read_timeout(Some(Duration::from_millis(100)))

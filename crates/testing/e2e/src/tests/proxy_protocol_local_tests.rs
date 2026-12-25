@@ -112,7 +112,7 @@ fn read_answer(stream: &mut TcpStream) -> Vec<u8> {
 }
 
 /// Poll `backend.accept(client_id)` until it succeeds or `deadline` elapses.
-/// Each underlying `accept()` already blocks up to 100 ms on the listener's
+/// Each underlying `accept()` already blocks up to `EVENT_BUDGET` on the listener's
 /// `SO_RCVTIMEO`, so this is a deadline-bounded wait rather than a spin, and
 /// it returns as soon as a connection lands — the shape `doc/testing.md` §7
 /// asks for instead of a fixed `sleep`. Mirrors

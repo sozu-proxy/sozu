@@ -890,6 +890,14 @@ mod tests {
         (b"a/../b", None, None),
     ];
 
+    /// A caller keeps an entry for each of them, at its place.
+    #[test]
+    fn each_reading_has_a_place_of_its_own() {
+        assert_eq!(Reading::ALL.map(Reading::index), [0, 1, 2, 3, 4]);
+        assert_eq!(Decoding::ALL.map(Decoding::index), [0, 1, 2, 3]);
+        assert_eq!(Stage::ALL.map(Stage::index), [0, 1]);
+    }
+
     #[test]
     fn table_of_canonical_forms() {
         for &(target, after, before) in TABLE {
@@ -1252,7 +1260,7 @@ mod tests {
                     assert!(forms.iter().all(|form| *form == *alike), "{target:?}");
                     skipped[1] += 1;
                 } else {
-                    assert!(forms.iter().any(|form| *form != forms[0]) || !stable);
+                    assert!(forms.iter().any(|form| *form != forms[0]), "{target:?}");
                 }
                 before = forms;
             }
@@ -1280,6 +1288,24 @@ mod tests {
             skipped[3] += usize::from(stable);
         }
         assert!(skipped.iter().all(|&count| count > 100), "{skipped:?}");
+    }
+
+    /// `read_alike` and `stage_reads` spare their caller the lookups that would
+    /// say nothing new. To spare fewer of them is right too, only slower: here
+    /// are some that they must spare.
+    #[test]
+    fn a_target_is_not_looked_up_for_nothing() {
+        // Canonical, so borrowed, though a wider decoding reads it otherwise.
+        let target = b"/a%40b";
+        let alike = read_alike(target, Decoding::Unreserved);
+        assert!(matches!(alike, Some(Cow::Borrowed(_))));
+        let alike = read_alike(target, Decoding::Escapes).expect("one form");
+        assert_eq!(text(&alike), "/a@b");
+        // It takes a dot segment, and an escape of a separator.
+        for target in ["/a%2Fb", "/a/../b", "/a/%2e%2e/b%40"] {
+            assert!(!stage_reads(target.as_bytes(), Stage::UrlPath), "{target}");
+        }
+        assert!(stage_reads(b"/a%2Fb/..", Stage::UrlPath));
     }
 
     /// A target that no reading changes is only scanned, and one with a run of

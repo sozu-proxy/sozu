@@ -267,7 +267,7 @@ Notes:
   rest of the e2e suite still runs. CI skips it in the per-cell pipeline (`--skip
   tests::fuzz_tests::`) and runs real fuzzing in the dedicated `fuzz` job
   (nightly toolchain, 300 s per target in every full run, §3), which runs the
-  four targets two by two, including `fuzz_tcp_clienthello` (see §6). A fifth
+  four targets at the same time, `fuzz_tcp_clienthello` included (see §6). A fifth
   target, `fuzz_command_channel` (the command-channel IPC framing, see §6), is
   not yet wired into either the wrapper or the CI job -- that wiring is
   proposed, not added, alongside this target's introduction.
@@ -297,13 +297,13 @@ cargo test --workspace --exclude kawa --locked  # unit + simulation + regression
 The whole matrix costs about four hours of machines, so CI runs it once per change, on the tree that lands on
 `main`: a merge queue tests each pull request on top of `main` and merges it if the run passes. The
 `plan` job of `.github/workflows/ci.yml` chooses the size of a run, and `.github/scripts/ci_plan.sh` holds the rules.
-The other workflows run in full on a pull request and in the queue.
+`grpc-e2e.yml` and `protocol-services.yml` run in full on a pull request and in the queue, and the benchmarks in neither.
 
 | Event | Run | Left out |
 |---|---|---|
-| Pull request | `short`: the `msrv-full` cell (build, fmt, doc, clippy, tests), two of the nine `proc-observer` cells, the simulations, the in-tree crates, `cargo audit`, both `Parity` checks, the systemd unit | the eight other cells, seven `proc-observer` cells, `fuzz`, the release builds, the Docker image, the benchmarks |
-| Merge queue | `full` | the benchmarks |
-| Push to `main` that the queue tested | `none`: the benchmarks, the Docker image, and the jobs a pull request has beside its cell | the nine cells, seven `proc-observer` cells, `fuzz`, `Parity (tests)` |
+| Pull request | `short`: the `msrv-full` cell (build, tests), `lint` (fmt, clippy, doc), two of the nine `proc-observer` cells, the simulations, the in-tree crates, `cargo audit`, both `Parity` checks, the systemd unit | the eight other cells, seven `proc-observer` cells, `fuzz`, the release builds, the Docker image |
+| Merge queue | `full` | nothing; the Docker image is built without link-time optimisation |
+| Push to `main` that the queue tested | `none`: the Docker image, and the jobs a pull request has beside its cell and `lint` | the nine cells, `lint`, seven `proc-observer` cells, `fuzz`, the release builds, `Parity (tests)` |
 | Push to `main` that the queue did not test | `full` | nothing |
 | Tag | `full` | the Docker image, which `release.yml` builds |
 
@@ -311,8 +311,16 @@ A pull request can therefore be green and fail in the queue, on another crypto p
 example, or on a `Dockerfile` that does not build. The queue then takes it out, and the failed job is in the run of
 the `merge_group` event. To see such a failure before the queue does, run the cell locally with its flags, which are
 in the matrix of `pipeline-full`, or `docker build .`.
+The first link of the image with link-time optimisation is on the push to `main`. A failure there leaves that commit
+without an image on Docker Hub, and `docker build .` reproduces it.
 `Parity (tests)` holds a pull request to the jobs it has. They repeat all the tests of the initial state but sixteen,
 which need ring, OpenSSL or FIPS, so a move that is not declared shows on the pull request.
+
+The benchmarks (Criterion, bombardier, the logger) are in `.github/workflows/benchmarks.yml` and run on `main` after a
+merge, and on a tag. No number they print is compared with a threshold, and no merge waits for them. On `main` one run
+goes at a time and the next one measures the latest commit, so when several merges land within the 40 minutes of a run,
+the commits in between have no measure: their run is `cancelled`. A regression then shows on the first measured commit
+after it, together with the changes of the commits that were left out.
 
 ### Targeted runs
 
@@ -337,7 +345,7 @@ cargo test -p sozu-e2e --lib tests::udp_tests::test_udp_remove_readd_preserves_o
 # Deterministic simulations (§5): every harness, then one of them.
 cargo test -p sozu-sim
 cargo test -p sozu-sim --test udp_simulation
-cargo test -p sozu-sim --features tolerant-http1-parser --test kawa_h1_walk
+cargo test -p sozu-sim --features tolerant-http1-parser --test kawa_h1_walk --test kawa_h2_walk
 ```
 
 The focused lifecycle tests above deliberately separate three contracts:
@@ -497,13 +505,16 @@ Each harness is one file of `crates/testing/sim/tests/`, and one campaign:
 | `command_channel_walk` | `COMMAND_CHANNEL` | the command channel, `Channel`: the sessions of the main process with a worker, a client, the command line or a reader of events, through hot upgrades | 256 × 1500 |
 | `pool_walk` | `POOL` | the buffer pool, `poule::Pool`, and its bookkeeping alone, `poule::slots::Slots` | 256 × 400 |
 | `checkout_walk` | `CHECKOUT` | the buffers of a worker, `Checkout`, and the pool that lends them, `sozu_lib::pool::Pool` | 256 × 400 |
-| `kawa_h1_walk` | `KAWA_H1` | the HTTP/1.1 of `kawa`: its parser, its converter and the buffer they share, against a reader of whole messages | 1024 × 600 |
+| `kawa_h1_walk` | `KAWA_H1` | the HTTP/1.1 of `kawa`: its parser, its converter, the buffer they share and the fields of a connection, against a reader of whole messages | 1024 × 600 |
+| `kawa_hpack_walk` | `KAWA_HPACK` | the field blocks of HTTP/2 in `kawa`, `Encoder` and `Decoder`, against a codec written from RFC 7541: changes of the table size, blocks that are lost and blocks that are damaged | 1024 × 200 |
+| `kawa_h2_walk` | `KAWA_H2` | the HTTP/2 of `kawa`: its frames, and the messages that a proxy takes from HTTP/2 or HTTP/1.1 and gives to either, against a reader of whole connections | 1024 × 400 |
 | `certificate_walk` | `CERTIFICATE` | the certificates of an HTTPS listener, `CertificateResolver` and `ConfigState`: which one a client receives after any series of orders, and after a restart | 128 × 150 |
 | `router_walk` | `ROUTER` | the frontends of HTTP and HTTPS listeners, `Router` and `ConfigState`: which one a request gets, or a refusal, after any series of orders, and after a restart | 64 × 150 |
 | `health_check_walk` | `HEALTH_CHECK` | the two health checkers of a worker, `HealthChecker` and `UdpHealthChecker`, probing simulated backends while their configuration changes | 256 × 600 |
 | `tcp_session_walk` | `TCP_SESSION` | whole TCP sessions and the proxy that holds them, `TcpProxy`: the ClientHello preread, the PROXY protocol, the backends they call and `Pipe` | 1000 × 400 |
 | `admission_walk` | `ADMISSION` | which connections a worker serves, keeps waiting or refuses, and which sessions it closes for them, `Admission` and `SessionManager` | 256 × 600 |
 | `websocket_pipe_walk` | `WEBSOCKET_PIPE` | WebSocket sessions, in the clear and behind TLS: `Mux`, which lets an upgrade pass, `Pipe`, which takes its connections over, and `FrontRustls` | 1000 × 400 |
+| `main_process_simulation` | `MAIN_PROCESS` | the whole main process, `CommandHub`, between its clients and simulated workers: orders, saved states, upgrades, stops and restarts | 256 × 400 |
 
 What they share is the library of the crate, `crates/testing/sim/src/`: the
 variables of §3, the swarm draw, the registry of known seeds, the verdict, a pair
@@ -514,10 +525,13 @@ that the harness marks as one it must build.
 
 `mutable_commands_simulation` instantiates no worker, socket or TLS provider. It
 does not prove main-to-worker fan-out, mixed worker acknowledgements or an
-unknown transport outcome: those claims require the process-level e2e suites.
+unknown transport outcome: `main_process_simulation` does, with workers that hold a
+`ConfigState` and no traffic. What a real worker makes of an order requires the
+process-level e2e suites.
 
-`kawa_h1_walk` runs twice, in the PR job and every night, because the parser is
-chosen when `kawa` is compiled: once over the one that Sōzu ships, and once with
+`kawa_h1_walk` and `kawa_h2_walk`, whose messages may come on HTTP/1.1, run twice,
+in the PR job and every night, because the HTTP/1.1 parser is chosen when `kawa`
+is compiled: once over the one that Sōzu ships, and once with
 `--features tolerant-http1-parser`, which that feature of `sozu-sim` passes on.
 A seed that fails says which of the two it ran.
 
@@ -539,7 +553,9 @@ spent on that stream while frame headers straddle reads.
   rest (the seed, the swarm, the log, the replay) is the engine's. `timer_walk.rs`
   is the example. Code that reads and writes a stream it is given fits too:
   `command_channel_walk.rs` gives it a `Socket`, and plays the poller. So do the
-  sessions that run on the simulated network below.
+  sessions that run on the simulated network below. `main_process_simulation.rs`
+  lets the main process run its own event loop, which waits, reads the time and
+  launches processes through `System` (`crates/bin/src/command/system.rs`) only.
 - **`moonpool-sim`** as soon as the code under test needs a network, a clock
   that moves by itself or `async` code. The harness implements `Workload`.
   `udp_simulation.rs`, below, is the example.
@@ -581,6 +597,9 @@ something that only a peer can do?
 `websocket_pipe_walk.rs` asks the same behind TLS. `TlsClient`
 (`crates/testing/sim/src/tls.rs`) is the client of such a connection. It counts the
 bytes of each record, since the proxy can read none before the whole record is there.
+
+Both also tell the worker to stop (`EventLoop::stop`) in the middle of a header, a
+connect, an upgrade or a tunnel.
 
 ### Worked example: the UDP simulation
 
@@ -798,6 +817,15 @@ take the `Network` that does it as a parameter, and both connections of a sessio
 streams of that network. `TcpProxy::open_session` starts a session on a connection that
 the harness made. What listens and accepts stays with the kernel's sockets.
 
+**`HttpSession` and `HttpsSession`** (`crates/lib/src/http.rs`,
+`crates/lib/src/https.rs`), with their proxies, do the same from
+`HttpProxy::open_session` and `HttpsProxy::open_session` on: the PROXY protocol header,
+the preface of HTTP/2 or the TLS handshake, the multiplexer, then the tunnel of an
+upgrade. The network's streams answer two more questions, `HttpStream` and
+`HttpsStream` (`crates/lib/src/transport.rs`): what the multiplexer makes of a
+connection, which a worker names after its session for the log, and what carries the
+TLS of a client over one.
+
 **Backend selection and backoff** take their time and randomness from the
 caller too (#1684), so a simulator that reaches them drives them from its own
 clock and seed. Every selection entry point takes `now`:
@@ -881,7 +909,7 @@ cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_command_channel
 **CI.** The dedicated `fuzz` job (`.github/workflows/ci.yml`; nightly
 toolchain — cargo-fuzz requires it) installs `cargo-fuzz` and runs all four
 *originally-wired* targets — `fuzz_frame_parser`, `fuzz_hpack_decoder`,
-`fuzz_udp_flow`, and `fuzz_tcp_clienthello` — for 300 s each in every full run (§3),
+`fuzz_udp_flow`, and `fuzz_tcp_clienthello` — at the same time, for 300 s each, in every full run (§3),
 uploading any crash artefacts from `crates/testing/fuzz/artifacts/`. The per-cell pipeline
 skips the e2e `fuzz_tests` wrapper to avoid rebuilding the fuzz crate under
 every crypto-provider cache; the wrapper's 10 s smoke runs (§2),
@@ -1046,11 +1074,11 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   points before pricing the fix. Both sites are decoded now.
 - **`decode_status` returns `None` on a size-update-prefixed block, and whether
   that is fail-closed depends on the call site.** `H2BlockConverter::emit_pending_size_update_if_new_block`
-  (`crates/kawa/src/protocol/h2/converter.rs:143`, armed in
+  (`crates/kawa/src/protocol/h2/converter.rs`, armed in
   `ConnectionH2::handle_settings_frame`, `crates/lib/src/protocol/mux/h2.rs`) prepends a `001xxxxx` HPACK dynamic table
   size update when a peer changes `SETTINGS_HEADER_TABLE_SIZE`, and three e2e
   call sites send one: `h2_security_tests.rs:2451` (value 0) and
-  `h2_handshake_chromium_146` (`h2_utils.rs:730`, value 65 536) from
+  `h2_handshake_chromium_146` (`crates/testing/e2e/src/tests/h2_utils.rs`, value 65 536) from
   `try_h2_large_gzipped_chunked_drains_fully` and
   `try_h2_large_chunked_7mb_drains_fully`
   (`crates/testing/e2e/src/tests/h2_correctness_tests.rs`). No test that decodes a `:status`
@@ -1155,8 +1183,11 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   The mechanism and the mutation table live in
   `crates/testing/e2e/COVERAGE.md > Clock-driven behaviour: what the wire can falsify`.
 - **One e2e test exercises external conformance:** `test_h2spec_conformance`
-  (`crates/testing/e2e/src/tests/tests.rs`) runs ~145 RFC 9113 scenarios via the `h2spec`
-  binary; CI installs it. It skips cleanly when `h2spec` is absent from `PATH`.
+  (`crates/testing/e2e/src/tests/tests.rs`) runs 146 RFC 9113 scenarios via the `h2spec`
+  binary; CI installs it. It skips cleanly when `h2spec` is absent from `PATH`. One case,
+  `http2/6.3/2`, needs its stream to be still open, so it runs on a path whose backend never
+  answers (`H2SPEC_UNANSWERED`): behind a backend that answers at once, it depended on whether
+  h2spec or the response was faster.
 
 ---
 
@@ -1256,7 +1287,8 @@ recipes (`os-build/linux-rpm/sozu.spec`, `os-build/archlinux/PKGBUILD`,
 `Dockerfile`, `.github/workflows/release.yml`) and fails when one installs a
 private key of the fixture directories (`crates/lib/assets/`, `crates/command/assets/`,
 `crates/testing/e2e/assets/`), whether it names the file, globs it or takes its directory.
-Every one of those keys is public.
+Every one of those keys is public. It also fails when one builds anything but `-p sozu`, which
+would ship the test hooks of `sozu-lib`.
 
 ### Parity with the initial state
 

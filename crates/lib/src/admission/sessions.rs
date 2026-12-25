@@ -6,7 +6,7 @@ use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     rc::Rc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use slab::Slab;
@@ -32,6 +32,12 @@ pub const BUFFERS_PER_SESSION: usize = sozu_command::config::BUFFERS_PER_SESSION
 /// connection's own buffer, the two of its first stream, and the own one of an
 /// HTTP/2 backend connection.
 pub const BUFFERS_PER_REQUEST: usize = 4;
+
+/// How long the silence of a client that was just accepted tells nothing about
+/// it, for `SessionManager::sessions_to_evict`. A client sends its first bytes
+/// right behind the packet that opens its connection, so this leaves time for one
+/// that is slow to, or whose packet comes late.
+pub const TIME_TO_SPEAK: Duration = Duration::from_millis(100);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ListenToken(pub usize);
@@ -1529,20 +1535,25 @@ impl SessionManager {
         );
     }
 
+    /// The sessions the worker can hold: the lower of `max_connections` and the
+    /// sessions the buffer pool backs, which is the pool at the default ratio
+    /// (1000 buffers back 500 sessions against a cap of 10000).
+    fn most_sessions(&self, pool_capacity: usize) -> usize {
+        self.max_connections
+            .min(pool_capacity / BUFFERS_PER_SESSION)
+    }
+
     /// The sessions one eviction round closes at most: 1% of what the worker
-    /// can hold, and at least one. What it can hold is the lower of
-    /// `max_connections` and the sessions the buffer pool backs, which is the
-    /// pool at the default ratio (1000 buffers back 500 sessions against a
-    /// cap of 10000): a batch sized on the cap alone would evict a fifth of
-    /// those 500 at once.
+    /// can hold ([`Self::most_sessions`]), and at least one. A batch sized on
+    /// `max_connections` alone would evict a fifth of the 500 sessions of a
+    /// worker with the default limits at once.
     ///
     /// Conservative ratio: large enough to make meaningful progress clearing
     /// the accept queue, small enough to limit collateral damage to active
     /// sessions. Decoupled from `slab_entries_per_connection` (which only
     /// sizes the slab, not `max_connections`).
     pub(crate) fn eviction_batch(&self, pool_capacity: usize) -> usize {
-        let backed_by_pool = pool_capacity / BUFFERS_PER_SESSION;
-        let capacity = self.max_connections.min(backed_by_pool);
+        let capacity = self.most_sessions(pool_capacity);
         let batch = (capacity / 100).max(1);
         debug_assert!(
             batch >= 1,
@@ -1553,6 +1564,15 @@ impl SessionManager {
             "an eviction round of {batch} exceeds the {capacity} sessions the worker can hold"
         );
         batch
+    }
+
+    /// The most silent sessions that an active one is closed for, a tenth of
+    /// what the worker can hold ([`Self::most_sessions`]): see
+    /// [`Self::sessions_to_evict`]. A flood of silent connections therefore costs
+    /// the clients of a worker one place in ten at most, and none on a worker
+    /// that holds fewer than ten sessions.
+    pub(crate) fn newcomers_spared(&self, pool_capacity: usize) -> usize {
+        self.most_sessions(pool_capacity) / 10
     }
 
     /// Choose up to `count` sessions to close for a connection that finds
@@ -1566,8 +1586,17 @@ impl SessionManager {
     /// pass would otherwise evict one another before any of them was read. With
     /// `active_too`, the least recently active sessions that have
     /// spoken fill what is left of the round, and only when no silent session
-    /// is left at all, fresh ones included: while one is, the caller defers to
-    /// the next turn, when it can be taken instead.
+    /// is left but the `newcomers` below, fresh ones included: while one is, the
+    /// caller defers to the next turn, when it can be taken instead.
+    ///
+    /// Where closing sessions that have spoken is enough, up to `newcomers`
+    /// silent ones accepted in the last [`TIME_TO_SPEAK`] keep their place, the
+    /// youngest first. The last client a full worker accepted is often its only
+    /// silent one: every newcomer would close the one before it, which had the
+    /// time between two arrivals to speak, and a worker that may close its least
+    /// recently active sessions for them would turn most of its new clients
+    /// away. Their number is bounded, or connections that never speak would
+    /// push out, one by one, every session that has.
     ///
     /// Only sessions that hold what is missing count, the silent ones
     /// included. Every session holds a connection and a slab slot, but a dry
@@ -1585,6 +1614,7 @@ impl SessionManager {
         missing: Room,
         count: usize,
         active_too: bool,
+        newcomers: usize,
         spared: Option<Token>,
         cutoff: Instant,
     ) -> EvictionRound {
@@ -1596,6 +1626,9 @@ impl SessionManager {
 
         let mut silent: Vec<(Token, Instant)> = Vec::new();
         let mut active: Vec<(Token, Instant)> = Vec::new();
+        // Of the silent ones, those accepted in the last `TIME_TO_SPEAK`, and
+        // those that `silent` leaves out, accepted since `cutoff`.
+        let mut young_silent = 0;
         let mut fresh_silent = 0;
         // What closing all the sessions of each kind would give back.
         let mut held_by_silent = Room::default();
@@ -1642,18 +1675,30 @@ impl SessionManager {
                 held.buffers += buffers;
             }
             match silent_since {
-                Some(since) if since < cutoff => silent.push((token, since)),
+                Some(since) if since < cutoff => {
+                    silent.push((token, since));
+                    if cutoff.duration_since(since) < TIME_TO_SPEAK {
+                        young_silent += 1;
+                    }
+                }
                 Some(_) => fresh_silent += 1,
                 None => active.push((token, session.last_event())),
             }
         }
 
-        // A session that has spoken pays only once no silent session is
+        let newcomers = if active_too && held_by_active.covers(&missing) {
+            newcomers.min(young_silent + fresh_silent)
+        } else {
+            0
+        };
+        // The youngest are those of this turn, which `silent` does not hold.
+        let silent_to_take = silent.len() - newcomers.saturating_sub(fresh_silent);
+        // A session that has spoken pays only once no other silent session is
         // left, not even one accepted during this turn: that one is judged on
         // the next turn (`Verdict::Defer`), and closing an active session in
         // its stead would drop a request in flight to spare a client that has
         // asked for nothing.
-        let take_active = active_too && fresh_silent == 0;
+        let take_active = active_too && fresh_silent <= newcomers;
         let given_back = if take_active {
             held_by_silent + held_by_active
         } else {
@@ -1671,7 +1716,8 @@ impl SessionManager {
             };
         }
 
-        let silent_taken = oldest_candidates(&mut silent, count);
+        let silent_before = silent.len() + fresh_silent;
+        let silent_taken = oldest_candidates(&mut silent, count.min(silent_to_take));
         let active_room = if take_active {
             count - silent_taken.len()
         } else {
@@ -1699,9 +1745,11 @@ impl SessionManager {
             active_too || evictions.active == 0,
             "a session that has spoken was evicted without evict_on_queue_full"
         );
+        let silent_left = silent_before - evictions.silent;
         debug_assert!(
-            evictions.active == 0 || fresh_silent == 0,
-            "a session that has spoken was evicted while {fresh_silent} silent sessions were spared"
+            evictions.active == 0 || silent_left <= newcomers,
+            "a session that has spoken was evicted while {silent_left} silent sessions were left, \
+             {newcomers} of them newcomers"
         );
         EvictionRound::Close(tokens, evictions)
     }

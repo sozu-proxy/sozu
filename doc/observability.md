@@ -693,7 +693,8 @@ no allocation to the access-log path. HTTP/2 has its own subsection below.
 
 An HTTP/2 request whose field block is refused — a missing, repeated or empty
 pseudo-header, a connection-specific or uppercase field, a `host` field that
-disagrees with `:authority` — is reset with `RST_STREAM(PROTOCOL_ERROR)`. Its
+disagrees with `:authority` — is reset with `RST_STREAM(PROTOCOL_ERROR)`. Only
+`:authority` may be missing, when a `host` field takes its place. The
 access-log line keeps the pseudo-headers decoded before the refusal:
 
 | Refused request | Logged `authority method path` |
@@ -951,8 +952,8 @@ surfaces:
      state". Fires immediately after `state.dispatch` succeeds. No fanout /
      elapsed_ms.
    - **Completion-time**: emitted when every worker has responded (or the
-     scatter deadline fires), also when the client that sent the order has
-     disconnected by then. Carries `fanout=ok|partial|timeout`,
+     scatter deadline fires, or the main process stops), also when the client
+     that sent the order has disconnected by then. Carries `fanout=ok|partial|timeout`,
      `workers=<ok>/<err>/<expected>`, `elapsed_ms`, and — on `result=err`
      — `error_code` + `reason`.
 

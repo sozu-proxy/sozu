@@ -1570,6 +1570,90 @@ fn try_h2_graceful_drain_deadline_mid_header_block_sends_final_goaway() -> State
     }
 }
 
+/// The cut that sozu-proxy/sozu#1647 left out: a HEADERS frame of which half
+/// has arrived when the worker receives `soft_stop()`. A network that delivers
+/// a request in two segments does that, no CONTINUATION is needed. The request
+/// is served if the rest comes, and the final GOAWAY names it. If it does not
+/// come within `h2_graceful_shutdown_deadline_seconds`, the final GOAWAY leaves
+/// the request out, so that the client may send it again (RFC 9113 §6.8).
+///
+/// Sozu used to close at once, behind the advisory GOAWAY.
+///
+/// The ordering is causal, as in the two tests above. `bytes_in` stands for
+/// `h2.frames.rx.headers`, which only counts a frame once it is whole.
+fn try_h2_graceful_drain_mid_headers_frame(rest_comes: bool) -> State {
+    let test_name = format!("H2 drain mid HEADERS frame, rest_comes={rest_comes}");
+    let deadline = Duration::from_secs(if rest_comes { 60 } else { 1 });
+    let (mut worker, front_port, _request_seen, release_response, mut backend) =
+        start_h2_graceful_deadline_fixture("H2-DRAIN-MID-FRAME", deadline.as_secs() as u32);
+    release_response.store(true, Ordering::Relaxed);
+
+    let front_addr: SocketAddr = format!("127.0.0.1:{front_port}").parse().unwrap();
+    let mut tls = raw_h2_connection(front_addr);
+    h2_handshake(&mut tls);
+
+    let block = super::h2_utils::build_chrome146_get_headers("localhost", "/api/mid-frame", None);
+    let frame = H2Frame::headers(1, block, true, true).encode();
+    let (first, rest) = frame.split_at(9 + (frame.len() - 9) / 2);
+    let bytes_in = sozu_lib::metrics::names::backend::BYTES_IN;
+    let read_before = query_proxy_count(&mut worker, bytes_in);
+    let mut sent = tls.write_all(first).is_ok() && tls.flush().is_ok();
+    let wait_start = Instant::now();
+    while sent && query_proxy_count(&mut worker, bytes_in) < read_before + first.len() as i64 {
+        sent = wait_start.elapsed() < Duration::from_secs(5);
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let soft_stop_started = Instant::now();
+    worker.soft_stop();
+    if rest_comes {
+        // The drain has reached the connection, or closed it and ended the
+        // worker, once a command answer observes 0 (see the tests above).
+        while !worker.server_job.is_finished()
+            && query_proxy_gauge(&mut worker, sozu_lib::metrics::names::server::LIVE) != Some(0)
+            && soft_stop_started.elapsed() < Duration::from_secs(5)
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        sent &= tls.write_all(rest).is_ok() && tls.flush().is_ok();
+    }
+
+    // Sozu ends its side behind the final GOAWAY, then waits for the client's.
+    let data = read_all_available(&mut tls, Duration::from_secs(10));
+    drop(tls);
+    let stopped = worker.wait_for_server_stop();
+    let elapsed = soft_stop_started.elapsed();
+    let frames = parse_h2_frames(&data);
+    log_frames(&test_name, &frames);
+    let forwarded = backend
+        .stop_and_get_aggregator()
+        .map_or(0, |aggregator| aggregator.requests_received);
+
+    let served = headers_status_matches(&frames, b"200")
+        && frames
+            .iter()
+            .any(|(ft, flags, sid, _)| (*ft, *sid) == (0, 1) && flags & H2_FLAG_END_STREAM != 0);
+    let goaways = goaways(&frames);
+    let last_stream = if rest_comes { 1 } else { 0 };
+    let announced = goaways
+        == [
+            (0x7FFF_FFFF, H2_ERROR_NO_ERROR),
+            (last_stream, H2_ERROR_NO_ERROR),
+        ];
+
+    println!(
+        "{test_name} - sent={sent} served={served} forwarded={forwarded} goaways={goaways:?} \
+         stopped={stopped} elapsed={elapsed:?}"
+    );
+    let served_as_expected = served == rest_comes && (forwarded == 1) == rest_comes;
+    let in_time = !rest_comes || elapsed < deadline;
+    if sent && served_as_expected && announced && stopped && in_time {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
 /// The general half of the forced-close change in sozu-proxy/sozu#1647: when
 /// the `h2_graceful_shutdown_deadline_seconds` budget elapses while a stream
 /// is `StreamState::Linked` to a backend that has not answered, the forced
@@ -2102,6 +2186,34 @@ fn test_h2_graceful_drain_deadline_mid_header_block_sends_final_goaway() {
             "H2 edge: a forced close at the drain deadline while a header block \
              never completed must send a final GOAWAY excluding that stream",
             try_h2_graceful_drain_deadline_mid_header_block_sends_final_goaway
+        ),
+        State::Success
+    );
+}
+
+#[test]
+fn test_h2_graceful_drain_waits_for_the_rest_of_a_headers_frame() {
+    // One run settles it: every ordering is established by observation.
+    assert_eq!(
+        repeat_until_error_or(
+            1,
+            "H2 edge: a graceful drain landing in the middle of a HEADERS frame \
+             must serve that request, then send the final GOAWAY with its stream id",
+            || try_h2_graceful_drain_mid_headers_frame(true)
+        ),
+        State::Success
+    );
+}
+
+#[test]
+fn test_h2_graceful_drain_deadline_mid_headers_frame_sends_final_goaway() {
+    // One run settles it: the forced close is ordered by the deadline itself.
+    assert_eq!(
+        repeat_until_error_or(
+            1,
+            "H2 edge: a forced close at the drain deadline while the rest of a \
+             HEADERS frame never came must send a final GOAWAY excluding that stream",
+            || try_h2_graceful_drain_mid_headers_frame(false)
         ),
         State::Success
     );
@@ -8048,10 +8160,10 @@ fn try_h2_with_proxy_protocol_v2() -> State {
     let tcp = TcpStream::connect(front_addr).expect("could not connect");
     tcp.set_nodelay(true)
         .expect("set TCP_NODELAY on test socket");
-    // Use a short read timeout to prevent rustls StreamOwned::complete_io from
-    // blocking for seconds in read_tls after writes. The default 5s timeout
-    // causes the server's SETTINGS ACK timer to expire before the client's
-    // ACK actually reaches the server (complete_io writes then blocks in read).
+    // Use a short read timeout: `h2_handshake` acknowledges the server's
+    // SETTINGS once a read has timed out, so the ACK waits for that long, and
+    // the server closes the connection after 5 s without it. The TLS handshake
+    // has five seconds of its own, in `finish_tls_handshake`.
     tcp.set_read_timeout(Some(Duration::from_millis(500)))
         .expect("set read timeout on test socket");
     tcp.set_write_timeout(Some(Duration::from_secs(5)))
@@ -8073,6 +8185,7 @@ fn try_h2_with_proxy_protocol_v2() -> State {
     let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
     let conn = rustls::ClientConnection::new(Arc::new(tls_config), server_name.to_owned()).unwrap();
     let mut tls = rustls::StreamOwned::new(conn, tcp);
+    super::h2_utils::finish_tls_handshake(&mut tls).expect("the TLS handshake with sozu completes");
 
     // Perform H2 handshake
     h2_handshake(&mut tls);

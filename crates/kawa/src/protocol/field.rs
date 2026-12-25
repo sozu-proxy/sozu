@@ -85,8 +85,8 @@ pub fn is_token(value: &[u8]) -> bool {
 ///
 /// A quoted string is not special: a comma inside one splits it. Only a list
 /// of tokens, such as `Connection` or `Upgrade`, can be read this way. The
-/// parser is stricter with the codings of a `Transfer-Encoding`: it does not
-/// skip an empty last one, so `chunked,` is not chunked.
+/// parser is stricter with the codings of a `Transfer-Encoding`: it skips an
+/// empty last one in a response, and refuses a request that has one.
 pub fn list_elements(value: &[u8]) -> impl Iterator<Item = &[u8]> {
     value
         .split(|byte| *byte == b',')

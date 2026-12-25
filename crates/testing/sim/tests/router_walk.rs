@@ -19,7 +19,8 @@
 //! # How it is driven
 //!
 //! As in production: the main process records an order, then a worker records it
-//! and applies it. If that worker refuses a frontend, both forget it. One that is
+//! and applies it. If that worker refuses a frontend, both forget it. While a listener
+//! is away, the worker refuses to remove its frontends, and both keep them. One that is
 //! wrong by itself goes no further than the router on which the main process tries
 //! it first ([`Listeners::refuse`]). After each order, a few requests are routed,
 //! most of them aimed at a frontend in place. The world is small, and most seeds
@@ -925,6 +926,8 @@ impl Present {
 struct Worker {
     state: ConfigState,
     routers: [Router; PORTS.len()],
+    /// The listener that was removed, until it is added back.
+    away: Option<usize>,
 }
 
 impl Default for Worker {
@@ -932,6 +935,7 @@ impl Default for Worker {
         Worker {
             state: ConfigState::default(),
             routers: PORTS.map(|_| Router::new()),
+            away: None,
         }
     }
 }
@@ -944,7 +948,7 @@ impl Worker {
             RequestType::RemoveCluster(cluster) => self.state.cluster_removal_requests(cluster),
             _ => Vec::new(),
         };
-        let undo = self.state.rollback_for(order);
+        let undo = self.state.undo_for(order);
         let recorded = self.state.dispatch(request);
         recorded.expect("a worker records what the main process recorded");
         for removal in owned {
@@ -954,9 +958,7 @@ impl Worker {
         }
         let routed = self.route(order);
         if routed.is_err() {
-            let undone = self
-                .state
-                .dispatch(&undo.expect("an addition can be undone"));
+            let undone = self.state.undo(&undo.expect("it can be undone"));
             undone.expect("it was recorded");
         }
         routed
@@ -968,7 +970,12 @@ impl Worker {
             return Ok(());
         };
         let listener = (0..PORTS.len()).find(|listener| address(*listener) == front.address.into());
-        let router = &mut self.routers[listener.expect("a listener")];
+        let listener = listener.expect("a listener");
+        if self.away == Some(listener) {
+            // `HttpProxy::listeners_at` (`crates/lib/src/http.rs`) finds none.
+            return Err(RouterError::RemoveRoute(format!("{front:?}")));
+        }
+        let router = &mut self.routers[listener];
         if adds {
             router.add_http_front(&front)
         } else {
@@ -1086,13 +1093,11 @@ impl Listeners {
     /// tries a frontend first: [`Self::refuse`] does that.
     fn order(&mut self, mut order: RequestType) -> Result<(), Refusal> {
         self.main.align_frontend_removal(&mut order);
-        let undo = self.main.rollback_for(&order);
+        let undo = self.main.undo_for(&order);
         let request = Request::from(order);
         self.main.dispatch(&request).map_err(|_| Refusal::Main)?;
         if self.worker.apply(&request).is_err() {
-            let undone = self
-                .main
-                .dispatch(&undo.expect("an addition can be undone"));
+            let undone = self.main.undo(&undo.expect("it can be undone"));
             undone.expect("it was recorded");
             return Err(Refusal::Worker);
         }
@@ -1377,13 +1382,22 @@ impl Model for Listeners {
             Action::Restart => self.start(),
             Action::Relisten => {
                 let listener = cx.rng().index(PORTS.len()).expect("not empty");
+                self.worker.routers[listener] = Router::new();
+                self.worker.away = Some(listener);
+                let fronts = self.present.fronts.iter();
+                let its_own = fronts.filter(|front| front.listener == listener);
+                // If all of them came back last, their order would be the same.
+                let every_other_one: Vec<_> = its_own.step_by(2).cloned().collect();
+                for front in every_other_one {
+                    assert_eq!(self.order(front.remove()), Err(Refusal::Worker));
+                }
+                self.worker.away = None;
                 let state = &self.worker.state;
                 let at = Some(address(listener).into());
                 let held: Vec<_> = match listener {
                     HTTPS => state.https_fronts_in_replay_order(at).cloned().collect(),
                     _ => state.http_fronts_in_replay_order(at).cloned().collect(),
                 };
-                self.worker.routers[listener] = Router::new();
                 for front in held {
                     let added = self.worker.routers[listener].add_http_front(&front);
                     added.expect("it was in place");

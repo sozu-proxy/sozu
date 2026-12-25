@@ -78,10 +78,10 @@ pub(super) const LINGER_READ_CHUNK: usize = 16 * 1024;
 
 /// Lingering close of a frontend that closes while its client may still be
 /// sending: an H1 connection whose request was not received whole when its
-/// response ended (RFC 9112 §9.6), or an H2 connection after its final
-/// GOAWAY (RFC 9113 §6.8 leaves the peer free to send until it reads it) —
-/// under [`ERROR_GOAWAY_LINGER_TIMEOUT`] and [`ERROR_GOAWAY_LINGER_MAX_BYTES`]
-/// when that GOAWAY carries an error code.
+/// response ended, or was followed by another one (RFC 9112 §9.6), or an H2
+/// connection after its final GOAWAY (RFC 9113 §6.8 leaves the peer free to
+/// send until it reads it) — under [`ERROR_GOAWAY_LINGER_TIMEOUT`] and
+/// [`ERROR_GOAWAY_LINGER_MAX_BYTES`] when that GOAWAY carries an error code.
 ///
 /// Closing a socket whose receive queue still holds data, or that receives
 /// data after the close, makes the kernel send a reset, and a reset discards
@@ -155,9 +155,10 @@ pub(super) enum EndStreamAction {
     /// Backend already produced a fully terminated response — finish forwarding
     /// it and mark the stream `Unlinked`.
     ForwardTerminated,
-    /// Backend produced a partial response that the caller cannot finish (no
-    /// keep-alive AND no Content-Length); mark the response terminated so the
-    /// converter emits a final DATA frame with END_STREAM.
+    /// Backend produced a partial response, was to close behind it (no
+    /// keep-alive), and is gone without the EOF that would end it, which the
+    /// read of an H1 backend acts upon: what was read of it is forwarded, and
+    /// the response ends in error.
     CloseDelimited,
     /// Backend produced a partial response and went away mid-response: the
     /// connection is keep-alive (or otherwise expected to terminate cleanly),
@@ -169,7 +170,8 @@ pub(super) enum EndStreamAction {
     /// No response is available and the request was already partially consumed,
     /// so retrying is unsafe — send the given default status (502 Bad Gateway).
     /// Also chosen for a request an H2 backend encoded and did not send
-    /// ([`Stream::front_bound_to_backend`]): it cannot be sent elsewhere.
+    /// ([`Stream::front_bound_to_backend`]): it cannot be sent elsewhere. And
+    /// for one in error, which cannot be sent at all.
     SendDefault(u16),
     /// No response is available and the request is untouched, so the caller may
     /// link the stream to a fresh backend and retry.
@@ -236,6 +238,11 @@ pub(super) fn end_stream_decision(stream: &Stream) -> EndStreamAction {
             !stream.front.out.is_empty(),
             "a request bound to a backend holds that backend's unsent frames"
         );
+        EndStreamAction::SendDefault(502)
+    } else if stream.front.is_error() {
+        // Nothing reached the backend either, and nothing can reach another
+        // one: the request failed on its way out, and its blocks are gone
+        // (`ConnectionH2::fail_request`).
         EndStreamAction::SendDefault(502)
     } else {
         EndStreamAction::Reconnect

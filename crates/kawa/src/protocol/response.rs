@@ -39,6 +39,20 @@ pub fn holds_whole_response<T: AsBuffer>(kawa: &Kawa<T>) -> bool {
     kawa.is_terminated() && !holds_interim_head(kawa)
 }
 
+/// Whether `kawa` holds the whole head of a `101 Switching Protocols`.
+///
+/// The response is over there ([`holds_whole_response`]), and the exchange is not:
+/// what comes behind that head is the protocol the two peers agreed on, for who
+/// relays it once the client has the head. Until then the backend owes nothing:
+/// its close, or a timeout, must not discard what it sent.
+pub fn holds_protocol_switch<T: AsBuffer>(kawa: &Kawa<T>) -> bool {
+    kawa.is_terminated()
+        && matches!(
+            kawa.detached.status_line,
+            StatusLine::Response { code: 101, .. }
+        )
+}
+
 /// Whether the final head of the response `kawa` is for is still to come:
 /// nothing decoded yet, or an interim head only.
 pub fn awaits_final_head<T: AsBuffer>(kawa: &Kawa<T>) -> bool {
@@ -87,7 +101,9 @@ pub fn reopen_behind_interim_head<T: AsBuffer>(kawa: &mut Kawa<T>) -> bool {
     let out = std::mem::take(&mut kawa.out);
     let consumed = kawa.consumed;
     kawa.clear();
-    if out.is_empty() && !consumed {
+    if out.is_empty() {
+        // Nothing points into the storage any more, and the response may need
+        // all of it.
         kawa.storage.clear();
     }
     kawa.out = out;
@@ -262,6 +278,35 @@ mod tests {
         assert!(!reopen_behind_interim_head(&mut kawa), "a head in parts");
     }
 
+    /// An interim head that is dropped gives its room back, even behind one that
+    /// the client took: a backend may send many of them to a client that stalls,
+    /// and the response still has to fit.
+    ///
+    /// TO SEE THIS RED: empty the storage only if nothing was consumed either;
+    /// 40 octets of the 128 are left behind the first head.
+    #[test]
+    fn the_room_of_a_dropped_interim_head_is_free_again() {
+        for taken in [false, true] {
+            let mut buf = [0; 128];
+            let mut kawa = make_kawa(&mut buf);
+            parse_into(&mut kawa, EARLY_HINTS);
+            if taken {
+                assert_eq!(queued(&mut kawa), EARLY_HINTS);
+                assert!(reopen_behind_interim_head(&mut kawa));
+                parse_into(&mut kawa, EARLY_HINTS);
+                kawa.consume(EARLY_HINTS.len());
+            }
+            assert_eq!(kawa.consumed, taken);
+            for _ in 0..8 {
+                assert!(kawa.out.is_empty() && !kawa.blocks.is_empty());
+                assert!(reopen_behind_interim_head(&mut kawa));
+                assert_eq!(kawa.storage.available_space(), 128, "taken={taken}");
+                parse_into(&mut kawa, EARLY_HINTS);
+            }
+            assert_eq!(queued(&mut kawa), EARLY_HINTS);
+        }
+    }
+
     /// A client may wait for a 100 before it sends its body, and for no other
     /// interim head: one that is not encoded yet takes the place of the head
     /// that dropped it, behind what is already on its way.
@@ -323,5 +368,25 @@ mod tests {
         parse_into(&mut kawa, "HTTP/1.1 103 Early Hints\r\nLink: </a");
         assert!(holds_interim_head(&kawa) && !kawa.storage.unparsed_data().is_empty());
         assert!(!holds_bytes_behind_interim_head(&kawa));
+    }
+
+    /// What comes behind a 101 is not HTTP: it waits as it came, for who relays it.
+    #[test]
+    fn a_whole_101_switches_the_protocol_of_what_follows() {
+        let mut buf = [0; 256];
+        let mut kawa = make_kawa(&mut buf);
+        assert!(!holds_protocol_switch(&kawa));
+        parse_into(&mut kawa, "HTTP/1.1 101 Any\r\nUpgrade: echo\r\n");
+        assert!(!holds_protocol_switch(&kawa), "a head received in part");
+        parse_into(&mut kawa, "\r\nHTTP/1.1 is not spoken here");
+        assert!(holds_protocol_switch(&kawa) && holds_whole_response(&kawa));
+        assert_eq!(kawa.storage.unparsed_data(), b"HTTP/1.1 is not spoken here");
+
+        for other in [EARLY_HINTS, NO_CONTENT] {
+            let mut buf = [0; 256];
+            let mut kawa = make_kawa(&mut buf);
+            parse_into(&mut kawa, other);
+            assert!(kawa.is_terminated() && !holds_protocol_switch(&kawa));
+        }
     }
 }

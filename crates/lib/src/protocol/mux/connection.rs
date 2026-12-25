@@ -32,6 +32,7 @@ use super::{
     h1::{H1Shell, UnsolicitedInput},
     h2::{self, H2Shell, H2StreamId},
     h2_flood_detector, memoized_rtt,
+    stream::Stream,
 };
 use crate::metrics::names;
 use crate::{
@@ -297,6 +298,14 @@ impl<Front: transport::Transport> Connection<Front> {
         }
     }
 
+    /// Keep a deadline that was set before this connection was built.
+    pub(super) fn set_deadline(&mut self, deadline: Option<Instant>) {
+        match self {
+            Connection::H1(c) => c.core.timeout_deadline = deadline,
+            Connection::H2(c) => c.core.timeout_deadline = deadline,
+        }
+    }
+
     /// Ask for no timer at all. Replaces `timeout_container().cancel()`.
     pub fn clear_timeout(&mut self) {
         match self {
@@ -338,9 +347,12 @@ impl<Front: transport::Transport> Connection<Front> {
     }
 
     /// Returns true if this connection could not read because its stream's
-    /// kawa buffer was full, or could not parse what it read because an
-    /// interim head waits for the client in front of it
-    /// (`kawa::response::holds_bytes_behind_interim_head`). Used to prevent the
+    /// kawa buffer was full, or, over HTTP/2, had no room for the next frame
+    /// ([`h2::ConnectionH2::stream_without_room`]), or could not parse what it
+    /// read because an interim head waits for the client in front of it
+    /// (`kawa::response::holds_bytes_behind_interim_head`), or stopped reading
+    /// behind the `101` that the client has yet to take
+    /// (`kawa::response::holds_protocol_switch`). Used to prevent the
     /// dead-backend check from closing a backend that still has data in the
     /// OS socket buffer, or a response in the stream's.
     pub(super) fn has_buffer_pressure<L>(&self, context: &Context<L>) -> bool
@@ -359,10 +371,16 @@ impl<Front: transport::Transport> Connection<Front> {
                 };
                 kawa.storage.available_space() == 0
                     || (c.core.position.is_client()
-                        && kawa::response::holds_bytes_behind_interim_head(kawa))
+                        && (kawa::response::holds_bytes_behind_interim_head(kawa)
+                            || kawa::response::holds_protocol_switch(kawa)))
             }
-            // H2 connections manage their own flow control via expect_read
-            Connection::H2(_) => false,
+            // An H2 connection parks with its READABLE event kept, and
+            // `ConnectionH2::force_disconnect` clears it: a connection that
+            // sozu drops reads nothing more, whatever room it gets.
+            Connection::H2(c) => {
+                c.core.readiness.event.is_readable()
+                    && c.core.stream_without_room(&context.streams).is_some()
+            }
         }
     }
 
@@ -378,7 +396,8 @@ impl<Front: transport::Transport> Connection<Front> {
     /// ([`Self::has_buffer_pressure`]) is not work: it waits for the client
     /// to drain the stream buffer, which [`Self::try_resume_reading`]
     /// signals with READABLE, or to take the interim head, whose clearing
-    /// signals it too. `HUP` and `ERROR` are always in a backend's
+    /// signals it too, or to take the `101`, which hands both connections to
+    /// a `Pipe`. `HUP` and `ERROR` are always in a backend's
     /// interest, and counting them there spun the loop to
     /// `MAX_LOOP_ITERATIONS` with nothing to progress (sozu-proxy/sozu#1819).
     pub(super) fn has_loop_work<L>(&self, context: &Context<L>) -> bool
@@ -522,7 +541,7 @@ impl<Front: transport::Transport> Connection<Front> {
         }
     }
 
-    /// True while an H2 peer's HEADERS block is still being reassembled.
+    /// True while a field block of an H2 peer is still arriving.
     /// H1 has no such state. See
     /// [`h2::ConnectionH2::peer_header_block_in_progress`].
     pub(super) fn peer_header_block_in_progress(&self) -> bool {
@@ -532,10 +551,19 @@ impl<Front: transport::Transport> Connection<Front> {
         }
     }
 
+    /// True while an HTTP/2 connection drops the rest of a frame as it comes. Its
+    /// write pass sends no stream frame and no GOAWAY before the next one.
+    pub(super) fn is_discarding(&self) -> bool {
+        match self {
+            Connection::H1(_) => false,
+            Connection::H2(c) => matches!(c.core.state, h2::H2State::Discard),
+        }
+    }
+
     /// True while a frontend drains what its client still sends before it
     /// closes: an H1 connection after a response that completed before its
-    /// request, an H2 connection after its final GOAWAY. See
-    /// [`super::shared::Linger`].
+    /// request or ahead of another one, an H2 connection after its final GOAWAY.
+    /// See [`super::shared::Linger`].
     pub(super) fn is_lingering(&self) -> bool {
         match self {
             Connection::H1(c) => c.core.is_lingering(),
@@ -577,13 +605,39 @@ impl<Front: transport::Transport> Connection<Front> {
     /// a read is due, or the read stopped on buffer pressure with the rest
     /// still in the kernel. An H1 connection parks with its READABLE event
     /// cleared (`ConnectionH1::poll_read_target`), an H2 one with its READABLE
-    /// interest cleared and the event kept (`ConnectionH2::try_resume_reading`).
+    /// interest cleared and the event kept (`ConnectionH2::try_resume_reading`),
+    /// which says nothing any more once the end of the client's stream is read.
     pub(super) fn has_unread_input(&self) -> bool {
         match self {
             Connection::H1(c) => {
                 c.core.readiness.filter_interest().is_readable() || c.core.parked_on_buffer_pressure
             }
-            Connection::H2(_) => self.readiness().event.is_readable(),
+            Connection::H2(c) => c.core.readiness.event.is_readable() && !c.core.input_ended,
+        }
+    }
+
+    /// Whether an HTTP/2 connection still has RST_STREAM frames to send.
+    pub(super) fn has_pending_control_write(&self) -> bool {
+        match self {
+            Connection::H1(_) => false,
+            Connection::H2(c) => c.core.has_pending_control_write(),
+        }
+    }
+
+    /// [`h2::ConnectionH2::refuse_the_rest_of_answered_requests`]. An
+    /// HTTP/1.1 connection closes instead, with a linger.
+    pub(super) fn refuse_the_rest_of_answered_requests(&mut self, streams: &[Stream]) {
+        if let Connection::H2(c) = self {
+            c.core.refuse_the_rest_of_answered_requests(streams);
+        }
+    }
+
+    /// Whether the response of `stream` waits for the client to open an
+    /// HTTP/2 window ([`h2::ConnectionH2::waits_for_window`]).
+    pub(super) fn waits_for_window(&self, stream: &Stream) -> bool {
+        match self {
+            Connection::H1(_) => false,
+            Connection::H2(c) => c.core.waits_for_window(stream),
         }
     }
 

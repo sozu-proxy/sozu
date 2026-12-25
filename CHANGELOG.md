@@ -2,11 +2,11 @@
 
 ## [Unreleased]
 
-<!-- changelog-slot:answer-without-a-length -->
+<!-- changelog-slot:packages-without-test-hooks -->
 
 ### Fixed
 
-- An HTTP/1.1 client no longer waits behind a custom answer page that carries neither `Content-Length` nor `Connection: close`. Such a page ends for the client when the connection closes, and Sōzu kept the connection open: the client had the page but waited for `front_timeout`, 60 seconds by default, to know that it was whole, and a client that had sent another request behind read its answer as more of the page. Sōzu now closes the connection behind the page, which it still sends as it is written. A page that keeps the connection open has to carry a `Content-Length`, of any value: Sōzu writes the right one. The built-in pages, the answers to `HEAD` requests and HTTP/2 clients are not concerned. Covered by `an_answer_without_a_length_closes_the_connection` and `test_answer_without_a_length_ends_with_the_connection`.
+- The Docker image and the RPM no longer carry the test hooks of `sozu-lib` (its `e2e-hooks` feature). Both were built together with the end-to-end test crate, which turns that feature on. Nothing outside the process could reach the hooks; the one that ran read a flag that nothing sets, at each connection to an HTTP/2 backend. Built with `crypto-openssl`, they no longer compile AWS-LC beside OpenSSL either. The release archives and the Arch package were already built from the `sozu` package alone.
 
 <!-- changelog-slot:one-message-one-line -->
 
@@ -30,6 +30,13 @@
 ### Security
 
 - An HTTP/2 client could make a worker take a healthy backend for a dead one, and answer `503` to every client of that backend for at least a second. A worker names each of its sockets to `epoll` by a token, and gives the token of the socket it closed last to the next one it opens. One `epoll_wait` could return both a client that cancelled a request to send another one, and the end of the backend connection that carried it. The worker then closed that connection, connected to the backend again under the same token, and took the end of the old connection for the end of the new one. This counted as a refused connection, and the worker leaves a backend alone for one second after the first, and for up to 63 seconds as they add up. A client could cause this on purpose, without credentials, on a backend that closes its connections after its responses: with a single connection, it had half of the requests of another client refused. It could also happen by accident, when one backend refused a connection while the client was sending another request. Releases 2.0.0 to 2.3.8 are affected, for a listener that accepts HTTP/2: an HTTPS listener with `h2` in its `alpn_protocols`, which is the default, and from 2.3.4 an HTTP listener with `h2c_prior_knowledge = true`. No setting avoids the issue on an affected release, short of refusing HTTP/2. A worker now drops an event whose token was given after `epoll_wait` returned it. Covered by `the_end_of_a_closed_backend_connection_is_not_taken_for_a_failed_dial` and `an_event_of_a_closed_backend_is_not_delivered_to_the_next_backend_of_its_session`.
+
+<!-- changelog-slot:answer-without-a-length -->
+
+### Fixed
+
+- An HTTP/1.1 client no longer waits behind a custom answer page that carries neither `Content-Length` nor `Connection: close`. Such a page ends for the client when the connection closes, and Sōzu kept the connection open: the client had the page but waited for `front_timeout`, 60 seconds by default, to know that it was whole, and a client that had sent another request behind read its answer as more of the page. Sōzu now closes the connection behind the page, which it still sends as it is written. A page that keeps the connection open has to carry a `Content-Length`, of any value: Sōzu writes the right one. The built-in pages, the answers to `HEAD` requests and HTTP/2 clients are not concerned. Covered by `an_answer_without_a_length_closes_the_connection` and `test_answer_without_a_length_ends_with_the_connection`.
+
 <!-- changelog-slot:audit-trail-gaps -->
 
 ### Security
@@ -62,6 +69,36 @@
 
 - A response or a request whose HTTP/2 trailers came while its body still filled Sōzu's buffer was cut short. A peer that reads slowly, or an HTTP/2 one that keeps its window closed, leaves a body in that buffer; the trailers behind it had no room there, Sōzu took them for malformed ones and reset the stream (`PROTOCOL_ERROR`, `INVALID TRAILERS` in the logs). An HTTP/2 client got the start of the body and a reset, an HTTP/1.1 client a body without its end. A gRPC response to a slow client could meet it, since `grpc-status` is a trailer. Trailers are now kept apart when the buffer is full, within the 8 KiB they may take for a stream. Covered by `test_h2_response_trailers_behind_a_full_buffer_h2_client`, `test_h2_response_trailers_behind_a_full_buffer_h1_client` and `test_h2_request_trailers_behind_a_full_buffer`.
 
+<!-- changelog-slot:h2-trailers-without-a-field -->
+
+### Fixed
+
+- HTTP/2 trailers of which Sōzu leaves every field out no longer cost the whole connection. It leaves out what the head of a message must carry and what HTTP/2 has no use for, such as `trailer`, `connection` or a `te` that is not `trailers`. If the peer had changed its `SETTINGS_HEADER_TABLE_SIZE` since the last field block, what was left went out as a block that told the new size of the table and held no field. Some peers, another Sōzu among them, take that for a damaged block and close the connection with every request on it (`COMPRESSION_ERROR`). Such a message now ends with an empty `DATA` frame, as it did without that change, and the size goes out with the next field block. From 2.0.0 to 2.3.8.
+
+<!-- changelog-slot:h2-pseudo-header-capitals -->
+
+### Fixed
+
+- An HTTP/2 pseudo-header with capitals in its name, `:Method` for `:method`, is refused with `PROTOCOL_ERROR` like any other field with capitals (RFC 9113 §8.2.1). Sōzu took it for the one in lower case, from 2.0.0 to 2.3.8.
+
+<!-- changelog-slot:h2-host-without-authority -->
+
+### Fixed
+
+- An HTTP/2 request without `:authority` but with a `host` is accepted, and `host` says where it goes (RFC 9113 §8.3.1). Sōzu refused it with `PROTOCOL_ERROR`, from 2.0.0 to 2.3.8. HAProxy sends such a request over HTTP/2 for each one that it gets over HTTP/1.1, so behind it none of these reached a backend.
+
+<!-- changelog-slot:h2-request-too-large -->
+
+### Fixed
+
+- A request whose headers are too large for HTTP/2 no longer costs the other requests of its client. Sōzu writes at most 64 KiB of encoded headers for a message, its own included, and gives the message up beyond that. For a request it then sent `RST_STREAM` for a stream that the backend had never seen: a backend that follows RFC 9113 §5.1 closes the connection on that, and with it every request of the same client connection; with a more lenient one, the client waited for a timeout. The backend now hears nothing of such a request, and the client gets a 502 at once. Only a `buffer_size` of about 64 KiB or more lets a request that large in; the default is 16,393. From 2.0.0 to 2.3.8. Covered by `a_request_too_large_to_be_sent_is_answered_and_spares_its_connection`.
+
+<!-- changelog-slot:chunk-line-end -->
+
+### Fixed
+
+- A backend that answers `101` between two chunks of a request body gets the rest of that body as the client sent it. Sōzu wrote the `\r\n` that ends a chunk as soon as it had the data, before the one of the client came. The rest of the request then went through the tunnel as it was, so the backend got this `\r\n` twice, and a reader of chunks stops at an empty line where it expects a size. Sōzu now writes the end of a chunk once it came, and leaves a chunk open when its sender wrote something else behind the data. Covered by `test_upgrade_agreed_between_two_chunks_of_the_request_body`.
+
 <!-- changelog-slot:pulsar-connector-deadline -->
 
 ### Fixed
@@ -90,6 +127,12 @@
 ### Fixed
 
 - `sozu cluster list` no longer marks a cluster as desynchronized once its last backend, or its last TCP frontend, was removed and another worker started since. The two workers had the same configuration, but the older one kept an empty list where the newer one had none, and the comparison counted that list.
+
+<!-- changelog-slot:cluster-list-columns -->
+
+### Fixed
+
+- `sozu cluster list` shows what each worker has under this worker. When one of them did not have a cluster, the hashes of the next workers moved one column to the left, and the cluster was not marked as desynchronized if the other workers agreed. With `--id` or `--domain`, the marks of the frontends and of the backends moved the same way. The clusters are also sorted by their identifier.
 
 <!-- changelog-slot:closed-channel-loop -->
 
@@ -151,17 +194,95 @@
 
 - A `wss` session closes as soon as its backend leaves, also when the client had no room for the `101` at first and nobody spoke since. Sōzu went on waiting for room that the client already had, so the session, and the connection of the client, stayed open until they timed out. The simulation of a WebSocket session found it.
 
+<!-- changelog-slot:upgrade-before-the-end-of-the-body -->
+
+### Security
+
+- A client could keep a worker busy with upgrade requests (`Upgrade: websocket`) that have a body, and a part of that body was lost. A backend may answer its `101` before it has taken the whole request. Sōzu then gave the tunnel only the bytes that it had not parsed yet: those it had parsed, and that the sockets of the backend had no room for, were lost without a word. When they filled the buffer of the session, the tunnel had neither a byte to write nor room to read, so the session turned 100,000 times for nothing, about 11 ms of the worker's time, then closed with `session loop limit reached` in the access log. On 2.3.8, 100 such requests a second with a body of 0.55 MB were enough for another client to wait 0.8 s for a page, and up to 3.3 s. No credentials are needed, only a route to a backend that answers `101` without reading the body, which a WebSocket server that ignores a body does. Every release from 0.15.0 to 2.3.8 is affected, over HTTP and HTTPS. From 2.0.0, a frontend that needs no WebSocket avoids the issue with a `headers` entry that removes the `Upgrade` header from its requests. The end of the request now goes through the tunnel first, ahead of the new protocol, as RFC 9110 asks. Covered by `test_upgrade_agreed_before_the_end_of_the_request_body` and `test_upgrade_agreed_before_the_end_of_the_request_body_over_tls`.
+
+<!-- changelog-slot:websocket-late-101 -->
+
+### Fixed
+
+- A WebSocket (`ws` or `wss`) begins also when its client is slow to take the `101`. When the client had no room for all of it yet, Sōzu let the backend go if it left in the meantime, if its `back_timeout` elapsed, or if the `front_timeout` of the client did while it went on reading. The client then got a whole `101` with nobody behind it: its connection closed, and what the backend had said was lost. The simulation of a WebSocket session found it.
+
+<!-- changelog-slot:refused-handshake-alert -->
+
+### Fixed
+
+- A client whose TLS handshake Sōzu refuses reads why. Sōzu closed the connection without sending the alert that rustls had ready, so the client could only report an unexpected end of stream, whether it had offered an old version of TLS, no cipher, group or ALPN protocol that the listener takes, or a certificate that the listener does not trust. RFC 8446 asks for this alert, and RFC 7301 requires it for ALPN.
+
+<!-- changelog-slot:first-request-timeout -->
+
+### Fixed
+
+- A client has `request_timeout` for its first request since it connected, as the documentation says, behind a PROXY protocol header (`expect_proxy`) and on an HTTP listener that looks for HTTP/2 (`h2c_prior_knowledge`) too. There, that time began again once the header was read, or once the first bytes told HTTP/1.1 from HTTP/2, so a slow client could take up to twice what the listener gives.
+
+<!-- changelog-slot:idle-h2-over-tls -->
+
+### Fixed
+
+- An idle HTTP/2 client over TLS leaves when its time is over. Sōzu heard the deadline, `request_timeout` before the first request and `front_timeout` behind it, but wrote its `close_notify` one timeout later and closed the connection one more timeout later. Each idle client kept its connection, and its place in `max_connections`, for three times what the listener gives: three minutes with the default `front_timeout`. HTTP/2 without TLS and HTTP/1.1 are not concerned.
+
+<!-- changelog-slot:page-cut-by-its-client -->
+
+### Fixed
+
+- A client that Sōzu answers itself, with a `400` or a `408`, gets the whole page. When the page did not fit at once in the socket of the client, it was cut if the client ended its stream while it read, or if it went on with something that is not HTTP.
+
+<!-- changelog-slot:h2-behind-the-settings -->
+
+### Fixed
+
+- A request that an HTTP/2 client sends right behind its settings is served also when the client has no room yet for those of Sōzu. The session did not see it, and closed at its timeout.
+
+<!-- changelog-slot:websocket-late-drain -->
+
+### Fixed
+
+- `drain_timeout_seconds` also applies to a WebSocket session whose upgrade is under way when the soft stop comes, as `doc/configure.md` says. When the backend sent its `101` after the soft stop, or when the client had no room for it yet, the client got the `101` and its connection closed at once. No release has the key.
+
 <!-- changelog-slot:orders-of-a-stopping-main -->
 
 ### Fixed
 
 - A client whose order is still in progress when Sōzu stops gets an answer. The main process ends without the answers that its workers still owe: to an order that reached the last worker as it exited, at the end of `sozu shutdown` for example, or to one that a frozen worker holds. It closed the connection of the client without a word. It now says that the order failed, because the main process stops before every worker answered.
 
+<!-- changelog-slot:audit-line-of-a-stop -->
+
+### Security
+
+- The audit trail says how an order ended even when Sōzu stops before its workers answer it. The main process does not wait for the orders that are still in flight when it stops: a worker that hangs, or one that exits as the order reaches it, leaves them without an answer, and their last line, their `config.<verb>` counter and their event were never written. A `sozu state load` or a protected health check left no trace at all, since that line is their only one, although workers may have applied it. Such an order now ends with the main process: `result=err`, with `error_code=worker_timeout`, or `worker_failure` for a protected health check. Releases 2.0.0 to 2.3.8 are concerned.
+
 <!-- changelog-slot:removals-of-a-state-file -->
 
 ### Fixed
 
 - `sozu state load` undoes a removal that no worker accepted, as Sōzu does for a removal that a client sends. A file saved by Sōzu holds no removal, but one that another tool writes may. The frontend that such a file removed was missing from the configuration of the main process while the workers still served it. When older orders on the same frontend had got no answer either, their undo did not know of the removal: it could put the frontend back although the workers had dropped it, or leave it on a worker that had started in the meantime.
+
+<!-- changelog-slot:hash-of-udp-frontends -->
+
+### Fixed
+
+- `sozu cluster list` marks a cluster as desynchronized when a worker has other UDP frontends for it than the main process. The hashes that it compares left these frontends out, so a difference stayed hidden. A worker that still runs an older version leaves them out: until it is upgraded too, every cluster with a UDP frontend is marked.
+
+<!-- changelog-slot:refused-metric-detail -->
+
+### Fixed
+
+- `SetMetricDetail`, the request by which `sozu top` leases more detailed metrics from the workers, is answered by a failure when a worker refused it or did not answer in time. It was a success, whose message alone said `completed with worker errors`. The failure says what each worker answered, and still tells which ones took the lease. `sozu top` keeps the lease on these, as before, and its status bar now says what the others answered.
+
+<!-- changelog-slot:worker-that-cannot-start -->
+
+### Fixed
+
+- A worker that cannot start, because the memory for its buffers is missing for example, is launched again after a pause: one second, then twice as long each time, up to 30 seconds. The main process launched another one at once, tens of times per second: it kept a core busy and filled the log. The pause ends as soon as a worker is ready. A worker that ends after it was ready is still replaced at once.
+
+<!-- changelog-slot:worker-frozen-during-its-upgrade -->
+
+### Fixed
+
+- A worker that is frozen while `sozu upgrade --worker` waits for its listening sockets, for longer than two `worker_timeout`, serves again once it wakes up. It gave these sockets away when it came to the order, after the main process had given the upgrade up: it then stayed `RUNNING` and accepted no connection any more, until someone asked for its upgrade again. The main process now has it listen again as soon as it answers, and the failure of the upgrade says what to expect.
 
 <!-- changelog-slot:last-worker-responses -->
 
@@ -238,11 +359,7 @@
 ### Security
 
 - A `PRE` or `POST` frontend whose hostname has a label that is not ASCII beside a regex, such as `/[a-z]+/.bücher.example`, matched no request. A host always comes in ASCII (`shop.xn--bcher-kva.example`), but these two positions compared it with the label as it was written. A frontend that refuses such hosts, or asks them for credentials, therefore protected nothing. It answers now, as a `TREE` frontend and a hostname without a regex already did, and a label that IDNA cannot write in ASCII is refused as there. Affects 0.14.1 to 2.3.8, where writing the label in ASCII (`xn--bcher-kva`) avoids the issue. Before you upgrade, check what such a frontend does: at `PRE`, it now answers before the `TREE` frontends. Found by the simulation `router_walk`.
-<!-- changelog-slot:stranded-worker-response -->
 
-### Fixed
-
-- The main process reads all the answers of a worker that sends more than `max_command_buffer_size` bytes at once, after a large `sozu state load` for example. An answer cut in two by the end of the read buffer could stay in the socket until that worker sent something else, and the command that waited for it ended with its timeout.
 <!-- changelog-slot:tree-star-capture -->
 
 ### Fixed
@@ -346,6 +463,138 @@
 ### Fixed
 
 - An HTTP/2 client that never acknowledges Sōzu's SETTINGS frame is answered `GOAWAY(SETTINGS_TIMEOUT)` five seconds after that frame was sent, whether it sends anything else or not (RFC 9113 §6.5.3). The deadline was only checked when the connection read or wrote something, so a client that stayed silent after its own SETTINGS kept its connection until an idle timeout closed it. The frontend's timer now carries the deadline as well (`ConnectionH2::poll_timeout`), and `Mux::timeout_inner` sends the GOAWAY when it fires (`lib/src/protocol/mux/`). Backend connections are unchanged: their deadline is still checked on their reads and writes. New e2e test `test_h2_settings_ack_timeout_goaways_a_silent_frontend`.
+
+<!-- changelog-slot:replay-of-nothing -->
+
+### Fixed
+
+- A `GET`, or any other idempotent request, that two backends in a row failed to answer could wait for its response until a timeout. The first of them closed the connection that Sōzu had kept open and was about to send the request on, and the second one took the request on a new connection, then closed it without an answer. Sōzu keeps a copy of the request it sends on a kept connection, to send it again when that connection turns out to be closed; the copy of the first attempt, empty, was still there, and Sōzu sent it to a third backend: nothing at all. The client gets its `502` at once, as for any request lost on a new connection.
+
+<!-- changelog-slot:replay-next-backend -->
+
+### Fixed
+
+- An idempotent request that Sōzu sends again goes on to the next backend when the first one it tries refuses the connection or does not accept it in time. Sōzu sends a request again when the backend closes, without an answer, a connection that was kept open between two requests. If the backend chosen next could not be reached, the client got a `502` while the cluster had other backends to serve it, which is what happens when a cluster restarts one backend after the other. Such a request now has the attempts that `max_connection_attempts` gives to any other.
+
+<!-- changelog-slot:small-frames-of-an-answered-upload -->
+
+### Fixed
+
+- An HTTP/2 client that goes on sending the body of a request Sōzu has already answered keeps its connection, however small its frames are. Sōzu reads the rest of such a body and drops it. When about 5,000 of its frames were waiting to be read at once, Sōzu took the work for an infinite loop, counted it in `http.infinite_loop.error` and closed the connection, with the client's other requests on it. The DATA frames it reads now count as progress, as the bytes it forwards already did: the session pauses, which `http.mux.loop_budget_yield` counts, lets the others run, and goes on.
+
+<!-- changelog-slot:early-response-during-a-soft-stop -->
+
+### Fixed
+
+- An HTTP/1.1 client that is still sending its request when the backend answers it receives the whole response from a worker that is stopping too. After such a response Sōzu closes its side only, and reads what the client still sends for a while: closed at once, the connection answers those bytes with a reset, which destroys what the client has not read yet. During a soft stop, that of an upgrade included, Sōzu closed at once, and an upload refused early could lose most of the page that says why. The requests that end on an HTTP/1.1 connection during a soft stop are now logged as complete, and counted in `http.e2e.http11`, instead of as cut by the close of their session.
+
+<!-- changelog-slot:half-close-behind-a-closed-window -->
+
+### Fixed
+
+- An HTTP/2 client that stops sending while a response waits for one of its flow-control windows has its connection closed at once. No `WINDOW_UPDATE` can follow, so the rest of that response could never leave; Sōzu kept the connection, its buffers and its connection to the backend until a timeout. The client's other requests, if Sōzu received them whole, are still answered first.
+
+<!-- changelog-slot:no-error-behind-a-complete-response -->
+
+### Fixed
+
+- An HTTP/2 client that is still sending a request when it has the whole response keeps that response from a worker that is stopping too, that of an upgrade included. Sōzu does not wait for the rest of such a request. It now says so with `RST_STREAM(NO_ERROR)`, as RFC 9113 §8.1 has it. It used to say nothing, then to answer each frame the client went on sending with `RST_STREAM(STREAM_CLOSED)`: an error, for which a client may report a failure instead of the page that refused its upload. With no other request on the connection, and a backend that closed behind its response, Sōzu closed under the upload, which could cost the client the end of that response.
+
+<!-- changelog-slot:headers-frame-cut-by-a-soft-stop -->
+
+### Fixed
+
+- An HTTP/2 request that had arrived in part when a worker began to stop, an upgrade included, is served. Sōzu waited for the rest of it only when it came in a CONTINUATION frame ([#1647](https://github.com/sozu-proxy/sozu/issues/1647)). When the network had cut the HEADERS frame itself, the connection closed at once, without the final GOAWAY that tells the client which requests it may send again, and the client could lose the end of the response before it as well. The wait ends with `h2_graceful_shutdown_deadline_seconds`, as it did for a CONTINUATION.
+
+<!-- changelog-slot:upload-that-nobody-reads -->
+
+### Fixed
+
+- A backend that refuses a large upload no longer freezes the client's HTTP/2 connection. One buffer holds what Sōzu has read of a request body and no backend has taken, and Sōzu stops reading the connection while that buffer is full. When the backend had answered, with a 413 say, and closed, or when a timeout had answered in its place, nothing emptied the buffer any more: every other request of the connection waited behind the upload until `front_timeout` closed it, 60 s later by default. So did the answer itself when it needed a WINDOW_UPDATE to leave. Sōzu now drops what is left of such an upload and reads on.
+
+<!-- changelog-slot:empty-data-frame -->
+
+### Fixed
+
+- An HTTP/1.1 client that sends its next request right behind the response of an HTTP/2 backend has its answer. A server that streams a body often ends it with an empty DATA frame, a little after the content. The client has its `Content-Length` octets by then, and a request that reached Sōzu in between was never read: the client waited until `front_timeout` closed the connection.
+
+<!-- changelog-slot:settings-acknowledged-in-order -->
+
+### Fixed
+
+- Sōzu acknowledges the new settings of an HTTP/2 peer behind the frames it had made under the old ones. While the peer's socket was full, the acknowledgement overtook them. A peer that has just shrunk its windows or its header table holds what comes behind the acknowledgement to the new values (RFC 9113 §6.5.3), and could close the connection over a frame that was right when Sōzu made it.
+
+<!-- changelog-slot:greeting-of-a-soft-stop -->
+
+### Fixed
+
+- An HTTP/2 client whose connection has just begun when its worker stops, an upgrade included, is told that it can send its requests again. Sōzu sent a GOAWAY alone, in front of the SETTINGS frame that must come first (RFC 9113 §3.4), so the client reported a protocol error and could not know what had become of its requests. It now gets its SETTINGS, then a GOAWAY that says that Sōzu took none of them.
+
+<!-- changelog-slot:page-behind-a-closed-window -->
+
+### Fixed
+
+- An HTTP/2 client whose flow-control window is full gets the whole of a page that Sōzu writes itself, such as a 404 or a 502, from a worker that is stopping. The connection closed behind the head of that page, while its body waited for a WINDOW_UPDATE.
+
+<!-- changelog-slot:rest-of-an-upload-that-sozu-answered -->
+
+### Fixed
+
+- A worker that is stopping no longer waits for the rest of an HTTP/2 upload that Sōzu has answered itself, with a 503 for example. The client kept sending it until `h2_graceful_shutdown_deadline_seconds`, 5 s by default, then its connection was cut. It now gets `RST_STREAM(NO_ERROR)`, as it already did when a backend had answered.
+
+<!-- changelog-slot:dropped-frame-cut-by-a-soft-stop -->
+
+### Fixed
+
+- An HTTP/2 client that is in the middle of a DATA frame when its worker stops gets the final GOAWAY in every case. When Sōzu was dropping that frame, because the request was answered or cancelled, it closed the connection without waiting for the rest: the client did not learn which of its requests it could send again.
+
+<!-- changelog-slot:last-answer-of-a-half-closed-client -->
+
+### Fixed
+
+- The connection of a client that has ended its side closes behind the last answer it waits for. When that answer was the 504 of a backend that says nothing, or when an HTTP/2 client had been slow to take the end of it, Sōzu kept the connection and its buffers until `front_timeout`, 60 s by default.
+
+<!-- changelog-slot:request-behind-the-last-one -->
+
+### Fixed
+
+- An HTTP/1.1 client that sends one request more behind one that ends its connection, with `Connection: close` for example, gets the whole response to the latter. Sōzu closed the connection on the bytes of the request that it would not serve. The system then answers with a reset, which destroys what the client has not received yet: a large response could lose its end. Sōzu now closes its side only, and reads what is left for `request_timeout` at most.
+
+<!-- changelog-slot:stream-limit-of-a-backend -->
+
+### Fixed
+
+- The requests that an HTTP/2 backend has no room for go to another connection. A backend says how many requests it takes at once in its first frame (`SETTINGS_MAX_CONCURRENT_STREAMS`), and Sōzu had already given up to 100 of them to the new connection: the backend refused those past its limit, and the client got a 502 for each. So it was when a backend lowered its limit later.
+
+<!-- changelog-slot:whole-response-behind-a-slow-client -->
+
+### Fixed
+
+- A client that is slow to read keeps the responses that wait for it. When `front_timeout` passed while Sōzu held a whole response of which the client had taken nothing yet, a 504 took the place of that response. A client that sends several requests at once met it when it read the first responses slowly.
+
+<!-- changelog-slot:place-of-the-previous-request -->
+
+### Fixed
+
+- The answer that Sōzu gives to a request before it knows its cluster, such as the 404 of an unknown host, is no longer logged and counted under the cluster and the backend of the request before it on the same HTTP/1.1 connection. Their error counts included answers that they never gave.
+
+<!-- changelog-slot:body-cut-by-a-reset -->
+
+### Fixed
+
+- A response that its backend cut short with a reset no longer passes for a whole one. A body without `Content-Length` nor chunked encoding ends when the backend closes its connection, but not when that connection breaks (RFC 9112 §8), and Sōzu took the one for the other. An HTTP/2 client now gets `RST_STREAM(INTERNAL_ERROR)` in place of the end of the response, and `h1.backend_eof_before_message_complete` counts it. For an HTTP/1.1 client the connection closes, as it does behind a whole body of that kind: the protocol has no other word for it.
+
+<!-- changelog-slot:download-during-a-soft-stop -->
+
+### Fixed
+
+- An HTTP/2 client that downloads while its worker stops, an upgrade included, gets the whole response. When the client took it more slowly than the backend gave it, the download could stand still in the middle, although client and backend were both ready to go on, until the worker cut it after `h2_graceful_shutdown_deadline_seconds`, 5 s by default. HTTP/1.1 clients are not concerned.
+
+<!-- changelog-slot:response-of-an-h2-backend-that-left -->
+
+### Fixed
+
+- A client that is slow to read gets the whole response of an HTTP/2 backend that closes its connection right behind it. Sōzu closed its side at once, with the rest of the response still to read there, and the client got `RST_STREAM` or a cut connection in place of that rest. The response of an HTTP/1.1 backend was already kept.
 
 <!-- changelog-slot:passive-detection -->
 
@@ -598,6 +847,12 @@
 
 - Connections to a TCP listener that has no cluster could keep the new clients of every listener of the worker waiting, HTTP and HTTPS included. A worker closes such a connection, having nowhere to send it, but it then created no other session until the next turn of its event loop. New connections wait in a queue that is served newest first, so each one closed that way made those behind it wait for one more turn, which lasts up to a second on a worker without traffic. On a worker with traffic, 500 to 5,000 of them per second, depending on that traffic, were enough for no new client to be served as long as they kept coming; a client that had waited for more than `accept_queue_timeout` (60 seconds by default) was then dropped. Clients already connected were served as usual. The worker now closes the connection and goes on with the next one. Releases 0.9.0 to 2.3.8 are concerned, when they have an active TCP listener with no cluster. Until the upgrade, give that listener a cluster, or deactivate it.
 
+<!-- changelog-slot:time-to-speak -->
+
+### Fixed
+
+- With `evict_on_queue_full = true`, a full worker closed most of its new clients before they could send their request, although that setting has it close its least recently active sessions for them. The fix of [#1960](https://github.com/sozu-proxy/sozu/issues/1960), which no release before this one has, closes a session whose client has sent nothing before any other, and on a busy worker the client accepted last is often the only one: each new connection closed the one before it, which had the time between two arrivals to speak. Measured on one worker of 500 connections that 3,000 clients reach each second, each one sending its request a millisecond after it is connected and staying for a second: one client in four was served, against just over half in 2.3.8; all of them are now. A silent client accepted in the last 100 milliseconds now keeps its connection, and the least recently active session makes room instead. The worker does that for one connection in ten of what it can hold (the lower of `max_connections` and `max_buffers / 2`), and past that the oldest silent one is closed first again, so connections that never send a byte cannot push out the clients that do. Where more new clients than that are about to speak at the same time, they are still closed before they do: `evict_on_queue_full` softens an overload, and does not replace a larger `max_connections` or `max_buffers`. Nothing changes with `evict_on_queue_full = false`, the default. Covered by `the_knob_gives_a_new_client_the_time_to_speak`, `a_new_client_has_the_time_to_speak_while_active_sessions_can_make_room`, `new_clients_past_those_spared_are_judged_on_the_next_turn`, `a_new_client_goes_where_active_sessions_make_no_room`, `a_new_client_goes_first_without_the_knob`, `a_client_that_has_spoken_goes_before_a_new_one`, `a_new_client_of_this_turn_does_not_keep_the_gate_closed` and by the simulation of the admission, `admission_walk`.
+
 <!-- changelog-slot:h1-upgrade-101-protocol -->
 
 ### Security
@@ -732,7 +987,8 @@
   spelling (`bücher.test` or `xn--bcher-kva.test`), then the `POST` rules in that order, to a
   new worker, into a `sozu state save` file, and, from each worker's own state, into a listener
   added back. Removing a frontend and adding it again
-  numbers it last, as the running workers append it last. At start the clusters are sent sorted
+  numbers it last, as the running workers append it last. A frontend whose removal every worker
+  refuses, or none answers, keeps its number. At start the clusters are sent sorted
   by cluster id, each with its frontends in file order: when rules whose order matters route to
   different backends, name their clusters so that they sort in that order, for example `10-web`
   before `20-static`, since the ids sort bytewise (`10-x` before `9-x`).
@@ -770,23 +1026,21 @@
   Sōzu from its configuration file, or remove its rules and add them again in the intended
   order; a frontend added outside the configuration file has no other record of its order.
 
-  **Still open.** A frontend removal every worker refuses, which happens only when no worker's
-  router holds the rule, puts the frontend back last: with the last listener of an address
-  removed, removing a protected `PRE` rule added before an open catch-all brings it back after
-  the catch-all (read in the code, not run).
-
   Covered by `the_rules_of_one_hostname_are_replayed_in_the_order_they_were_added`,
   `the_spellings_of_one_hostname_are_replayed_in_the_order_they_were_added`,
   `the_pre_and_post_rules_of_an_address_are_replayed_in_the_order_they_were_added`,
   `between_hostnames_the_trie_rules_keep_the_key_order`,
   `removing_a_cluster_forgets_the_order_of_its_frontends`,
   `a_state_without_its_counter_numbers_after_its_highest_number`,
-  `the_arrival_numbers_stay_out_of_the_state_hash` and
-  `a_removal_leaves_no_arrival_number_behind` (`command/src/state.rs`),
+  `the_arrival_numbers_stay_out_of_the_state_hash`,
+  `a_removal_leaves_no_arrival_number_behind` and
+  `a_frontend_whose_removal_is_taken_back_keeps_its_place` (`command/src/state.rs`),
   `clusters_are_generated_in_cluster_id_order_and_frontends_in_file_order`
   (`command/src/config.rs`), `test_a_worker_built_from_the_state_keeps_protecting_admin`,
-  `test_an_http_listener_added_back_keeps_protecting_admin` and
-  `test_an_https_listener_added_back_keeps_protecting_admin`
+  `test_an_http_listener_added_back_keeps_protecting_admin`,
+  `test_an_https_listener_added_back_keeps_protecting_admin`,
+  `test_a_refused_http_removal_keeps_protecting_admin` and
+  `test_a_refused_https_removal_keeps_protecting_admin`
   (`e2e/src/tests/state_replay_rule_order_tests.rs`).
 <!-- changelog-slot:ephemeral-default-certificate -->
 
@@ -934,6 +1188,15 @@
 
   The client then kept the connection and sent its next request on it, while Sōzu was still forwarding whatever the backend sent: a hostile or compromised backend could write the answer. With nginx or Varnish in front of Sōzu it could be the answer to another user, for another host, and Varnish cached it. Both kinds now carry `Connection: close`, as a response from an HTTP/1.0 backend already does, and a client sends nothing more on the connection, which Sōzu closes after them as before. Their other fields and their body are unchanged. HTTP/2 clients are not affected.
 
+<!-- changelog-slot:h1-two-framings -->
+
+### Security
+
+- A client could send Sōzu a request that no proxy in front of it had seen, where that proxy reads a request with both `Content-Length` and `Transfer-Encoding` by the first and forwards the two. Sōzu reads such a request by its `Transfer-Encoding`, and forwards it with that field alone, but it kept the client connection: what follows the last chunk, which that proxy took for the rest of the body, was the next request. Sōzu routed it and answered it, and where that proxy carries several users over one connection, the answer could reach another one. The connection now closes behind the response, which says `Connection: close`, as RFC 9112 §6.1 requires.
+- In the same way, a backend connection carries no other request behind a response with both fields. A proxy between Sōzu and the backend that read the response by its `Content-Length` could still relay bytes of it, and Sōzu took them for the answer to the next request. The client connection is kept.
+
+  A client or a backend that sends both fields therefore uses a new connection for each message. One of the two is enough, and keeps the connection. `kawa` tells the programs that use it of such a message: `ParserCallbacks::on_content_length_overridden`, which does nothing by default.
+
 <!-- changelog-slot:h1-ascii-field-names -->
 
 ### Security
@@ -1005,7 +1268,7 @@
 
 ### Fixed
 
-- A chunked HTTP/1.1 message no longer stops at the end of its body when its trailers reach the end of the connection's buffer (`buffer_size`, 16 393 bytes by default) before their own. Toward HTTP/2, trailers leave in one header block, so Sōzu waits for the last of them, but it kept the body that had left in the buffer and had no room to read on. An HTTP/2 client got the whole body, then `RST_STREAM` after `back_timeout`; an HTTP/1.1 request with trailers to an HTTP/2 backend was answered `504`. Between two HTTP/1.1 peers, it took a trailer line longer than half of the buffer. Covered by `test_h2_trailers_cut_by_the_end_of_the_buffer_arrive` and `test_h1_long_trailer_behind_a_short_body_is_forwarded`.
+- A chunked HTTP/1.1 message no longer stops at the end of its body when its trailers reach the end of the connection's buffer (`buffer_size`, 16 393 bytes by default) before their own. Toward HTTP/2, trailers leave in one header block, so Sōzu waits for the last of them, but it kept the body that had left in the buffer and had no room to read on. An HTTP/2 client got the whole body, then `RST_STREAM` after `back_timeout`; an HTTP/1.1 request with trailers to an HTTP/2 backend was answered `504`. Between two HTTP/1.1 peers, it took a trailer line longer than half of the buffer. The trailers may now take the whole buffer: the body in front of them leaves it, and so does the size of the last chunk. Covered by `test_h2_trailers_cut_by_the_end_of_the_buffer_arrive`, `test_h1_long_trailer_behind_a_short_body_is_forwarded` and `trailers_get_the_room_of_the_last_chunk`.
 
 <!-- changelog-slot:h1-room-for-the-next-request -->
 

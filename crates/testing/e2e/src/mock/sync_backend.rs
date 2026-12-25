@@ -4,12 +4,12 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     os::fd::{FromRawFd, IntoRawFd},
     str::from_utf8,
-    time::Duration,
 };
 
 use libc::setsockopt;
 
 use crate::BUFFER_SIZE;
+use crate::mock::{EVENT_BUDGET, retry_interrupted};
 use crate::port_registry::bind_std_listener;
 
 /// A mock backend whose actions are all synchronous (accepting, receiving, responding...)
@@ -46,10 +46,9 @@ impl Backend {
     /// Binds itself to its address, stores the yielded TCP listener
     pub fn connect(&mut self) {
         let listener = bind_std_listener(self.address, "sync backend");
-        let timeout = Duration::from_millis(100);
         let timeout = libc::timeval {
-            tv_sec: 0,
-            tv_usec: timeout.subsec_micros().into(),
+            tv_sec: EVENT_BUDGET.as_secs() as libc::time_t,
+            tv_usec: EVENT_BUDGET.subsec_micros().into(),
         };
         let listener = unsafe {
             let fd = listener.into_raw_fd();
@@ -100,10 +99,10 @@ impl Backend {
                 Ok((stream, _)) => {
                     println!("{} accepted {}", self.name, client_id);
                     stream
-                        .set_read_timeout(Some(Duration::from_millis(100)))
+                        .set_read_timeout(Some(EVENT_BUDGET))
                         .expect("could not set read timeout");
                     stream
-                        .set_write_timeout(Some(Duration::from_millis(100)))
+                        .set_write_timeout(Some(EVENT_BUDGET))
                         .expect("could not set write timeout");
                     self.clients.insert(client_id, stream);
                     return true;
@@ -120,7 +119,7 @@ impl Backend {
     /// returns the number of bytes written
     pub fn send(&mut self, client_id: usize) -> Option<usize> {
         match self.clients.get_mut(&client_id) {
-            Some(stream) => match stream.write(self.response.as_bytes()) {
+            Some(stream) => match retry_interrupted(|| stream.write(self.response.as_bytes())) {
                 Ok(0) => {
                     println!("{} sent nothing", self.name);
                     return Some(0);
@@ -149,7 +148,7 @@ impl Backend {
         match self.clients.get_mut(&client_id) {
             Some(stream) => {
                 let mut buf = [0u8; BUFFER_SIZE];
-                match stream.read(&mut buf) {
+                match retry_interrupted(|| stream.read(&mut buf)) {
                     Ok(0) => {
                         println!("{} received nothing from {}", self.name, client_id);
                     }

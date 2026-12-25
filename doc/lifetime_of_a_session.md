@@ -443,7 +443,8 @@ it, lock a worker out
 ([#1960](https://github.com/sozu-proxy/sozu/issues/1960)). Only
 with `evict_on_queue_full` do the least recently active sessions that have
 spoken fill the rest of a round, and only once no silent session is left, not
-even one accepted during the current turn. A plain TCP pipe never counts as silent,
+even one accepted during the current turn, save the few new clients described
+below. A plain TCP pipe never counts as silent,
 since its backend may be the one that speaks first; a TCP session waiting for
 a PROXY header or for a ClientHello to preread does.
 
@@ -453,11 +454,25 @@ show its first bytes, and a burst of legitimate connections accepted in one
 pass would otherwise evict one another. When such sessions are left and no
 older silent one is, the connection goes back to the head of the queue
 (`Verdict::Defer`) and is decided on the next turn, still bounded by
-`accept_queue_timeout`; an active session is not evicted in their stead, even
-with `evict_on_queue_full`. The worker does not wait for that turn: after a
-deferral its next `epoll_wait` does not block
-(`Server::reset_loop_time_and_get_timeout`), since nothing else may wake it
-with its listeners parked behind the closed gate. A connection that eviction cannot make room for is
+`accept_queue_timeout`; an active session is not evicted in their stead, unless
+`evict_on_queue_full` is on and they are few enough to be spared, as below. The
+worker does not wait for that turn: after a deferral its next `epoll_wait` does
+not block (`Server::reset_loop_time_and_get_timeout`), since nothing else may
+wake it with its listeners parked behind the closed gate.
+
+With `evict_on_queue_full`, a client also has a moment to speak once its turn is
+over. On a worker full of busy sessions, the client accepted last is often the
+only silent one: every new connection closed the one before it, which had the
+time between two arrivals to send its request, and most new clients of an
+overloaded worker were turned away. A silent session accepted in the last 100 ms
+(`TIME_TO_SPEAK`, `crates/lib/src/admission/sessions.rs`) therefore keeps its
+place, and the least recently active session goes, wherever closing sessions
+that have spoken is enough to make the room. The worker does so for a tenth of
+the sessions it can hold (`SessionManager::newcomers_spared`). Past that, the
+oldest silent session goes first again: connections that never speak would
+otherwise push out, one by one, every session that has.
+
+A connection that eviction cannot make room for is
 dropped and counted once in `listener.connection_capped`. Once silent
 sessions made room, `SessionManager::reopen_accept_gate_after_eviction`
 reopens a gate the cap had closed, so the listeners keep being drained while
@@ -546,7 +561,17 @@ The configuration validator refuses `disable_http11 = true` beside an
 (`ConfigError::DisableHttp11WithHttp11Alpn`, returned by `ListenerBuilder::to_tls`,
 `crates/command/src/config.rs`).
 
-### 4.3 Handshake telemetry
+### 4.3 A refused handshake
+
+A client that rustls refuses (no version, group or ALPN protocol in common, a
+certificate it does not trust, a record it cannot read) gets the fatal alert that
+says why, then the end of the stream. `TlsHandshake::refuse`
+(`crates/lib/src/protocol/rustls.rs`) writes the alert once and waits for no room:
+a client that reads nothing does not keep its session. With `crypto-openssl`, a
+record that does not decrypt gets no alert, because rustls has none for the error
+that this provider reports.
+
+### 4.4 Handshake telemetry
 
 Successful handshakes report `tls.handshake_ms` as a histogram
 (`TlsHandshake::record_handshake_duration_ms`). Failures are tagged with one
@@ -702,7 +727,8 @@ the client in one `writev(2)` per pass, over the frontend connection's own
 `io_slices`. A backend that ends a response early is handled per framing:
 close-delimited bodies end cleanly at the EOF, anything else is truncated and
 the client connection is closed (`ConnectionH1::terminate_close_delimited`,
-`mux/LIFECYCLE.md` §8.4).
+`mux/LIFECYCLE.md` §8.4). A reset is no EOF, and truncates them all
+(`ConnectionH1::cut_response`).
 
 ### 6.5 Access log
 
@@ -877,27 +903,30 @@ the dead-backend sweep has yet to act on, such as the HUP sozu raises itself
 when it drops a backend that broke the protocol. A dead backend kept for the
 bytes it still has to deliver is not work: it waits for the client to drain
 them ([#1819](https://github.com/sozu-proxy/sozu/issues/1819)). A call that
-reaches the bound after forwarding at least one stream byte per budgeted
-iteration to either peer is a transfer
+reaches the bound after moving at least one stream byte per budgeted
+iteration, out to either peer or in from an HTTP/2 DATA frame, is a transfer
 whose client and backend both keep up: it yields with its readiness intact,
 counted in `http.mux.loop_budget_yield`, and the server runs `ready` again
 after its next poll, which it does not block, so the other sessions are served
 between two budgets and the transfer is not cut
 ([#1906](https://github.com/sozu-proxy/sozu/issues/1906)). Reaching the bound
-without forwarding is a bug, counted in `http.infinite_loop.error` and logged as a warning:
+without moving any is a bug, counted in `http.infinite_loop.error` and logged as a warning:
 the session waits for its next writable event while output is queued for the
 client, and is closed otherwise, or when the bound is reached again with no
 byte written to the client since. A frontend HUP is not work the loop can progress: each
 iteration closes the session on one once no output is left to flush, except on
 a lingering frontend, which drains the client's last bytes to the EOF first
 ([#1774](https://github.com/sozu-proxy/sozu/issues/1774)). The HUP is also how
-a client's half-close arrives (`EPOLLRDHUP`): while input is still unread or a
-stream whose request was received whole is open
+a client's half-close arrives (`EPOLLRDHUP`): while input is still unread, a
+stream whose request was received whole is open, or a page that Sōzu wrote
+itself is on its way
 (`Mux::frontend_exchange_in_flight`), neither the entry check nor the in-loop
 check closes the session or queues `close_notify`, and the session closes once
-the response is complete. A request left incomplete at the client's EOF closes
-the session at once, and a full hang-up closes it whatever is in flight or left
-to flush (`Mux::client_is_gone`). A
+the response is complete. A request left incomplete at the client's EOF, and not
+answered yet, closes the session at once. So does an HTTP/2 response that waits for a window when
+nothing else is in flight: no WINDOW_UPDATE follows the EOF
+(`ConnectionH2::waits_for_window`). A full hang-up closes it whatever is in
+flight or left to flush (`Mux::client_is_gone`). A
 hang-up is ERROR or WRITE_CLOSED: `Ready::from(&Event)` raises WRITE_CLOSED
 for mio's `is_write_closed` (`EPOLLHUP` or `EPOLLERR`), which a half-close
 (`EPOLLRDHUP` alone) never raises. ERROR alone is not enough, because a reset
@@ -918,7 +947,11 @@ an optional PROXY-protocol stage (expect, send or relay), then a `Pipe`
 (`crates/lib/src/protocol/pipe.rs`) that copies bytes both ways without parsing them.
 A WebSocket upgrade on an H1 connection ends in the same `Pipe`. `Pipe::from_mux`
 hands it the events that the mux was given and did not use, and the read that the
-mux put off because its buffer was full: the kernel gives none of them again.
+mux put off because its buffer was full: the kernel gives none of them again. It
+hands over the bytes too: for each side, what the mux had parsed and not written
+yet, then what it had not parsed. A backend may answer its `101` before it took the
+whole request, and the end of that request then leaves through the pipe, ahead of
+the new protocol.
 
 A TCP session has exactly one frontend deadline, a `TimeoutContainer` owned by
 `TcpSession` (`TcpSession::container_frontend_timeout`), and one wheel entry
@@ -1214,6 +1247,10 @@ but a draining TCP or WebSocket one (below), that is its `shutting_down` answer.
   that awaits its backend link (`StreamState::Link`,
   [#1647](https://github.com/sozu-proxy/sozu/issues/1647)); when they have
   drained, the final GOAWAY carries the real `last_stream_id` (RFC 9113 §6.8).
+  A request that is answered while its client is still sending it does not hold
+  the session: `ConnectionH2::refuse_the_rest_of_answered_requests` ends its
+  stream with `RST_STREAM(NO_ERROR)`, which leaves the client its response
+  (RFC 9113 §8.1).
   The `h2_graceful_shutdown_deadline_seconds` budget (5 s by default, `0` for
   no bound of its own) bounds the wait. When it elapses, the session is not
   closed silently: `ConnectionH2::goaway_before_forced_close` queues a final
@@ -1234,7 +1271,8 @@ but a draining TCP or WebSocket one (below), that is its `shutting_down` answer.
   announces `Connection: close` only while the backend response headers are
   not parsed yet (`HttpContext::on_response_headers`; once parsed they are
   forwarded as received), and `ConnectionH1::handle_write` closes the
-  frontend once that response is sent. A client that stops reading it does not
+  frontend once that response is sent, with a linger when the client is still
+  sending its request, as for any early response. A client that stops reading it does not
   hold the worker: `front_timeout` closes the session, and
   `Mux::drive_frontend_shutdown_io`, which offers the client its response again
   on every call, does not move that deadline when the client takes nothing.

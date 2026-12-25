@@ -14,6 +14,7 @@ use std::{
     io::{ErrorKind, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     os::fd::AsRawFd,
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -34,9 +35,13 @@ use crate::{
         aggregator::SimpleAggregator,
         async_backend::BackendHandle as AsyncBackend,
         h2_backend::H2Backend,
-        https_client::{build_h2_client, resolve_request_timeout},
+        https_client::{
+            build_h2_client, resolve_prepared_requests_in_sequence, resolve_request_timeout,
+        },
     },
-    port_registry::{attach_reserved_http_listener, attach_reserved_https_listener},
+    port_registry::{
+        attach_reserved_http_listener, attach_reserved_https_listener, bind_std_listener,
+    },
     sozu::worker::Worker,
     tests::{State, repeat_until_error_or},
 };
@@ -64,6 +69,9 @@ pub(crate) enum Behaviour {
     Blackholed,
     /// Nothing listens: the connection is refused.
     Refused,
+    /// Answers `200` over HTTP/1.1 to one request, then stops when it receives
+    /// the next one: closes the connection it kept open, and its port.
+    StopsAtSecondRequest,
 }
 
 /// A listener nobody accepts on, whose accept queue is full, so the kernel
@@ -121,11 +129,57 @@ impl Blackhole {
     }
 }
 
+/// Run [`Behaviour::StopsAtSecondRequest`]. The thread ends with the second
+/// request, or once nothing has come for [`RESPONSE_DEADLINE`], and returns the
+/// number of requests that its connection received.
+fn spawn_backend_that_stops_at_its_second_request(
+    address: SocketAddr,
+    body: String,
+) -> JoinHandle<usize> {
+    /// Read up to the end of a request that has no body, or give up.
+    fn read_request(stream: &mut TcpStream) -> bool {
+        let mut request = Vec::new();
+        let mut buffer = [0u8; BUFFER_SIZE];
+        while !request.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => return false,
+                Ok(size) => request.extend_from_slice(&buffer[..size]),
+            }
+        }
+        true
+    }
+
+    let listener = bind_std_listener(address, "backend that stops at its second request");
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("could not accept a connection");
+        stream
+            .set_read_timeout(Some(RESPONSE_DEADLINE))
+            .expect("could not set a read timeout");
+        if !read_request(&mut stream) {
+            return 0;
+        }
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream
+            .write_all(response.as_bytes())
+            .expect("could not answer the first request");
+        let requests = 1 + usize::from(read_request(&mut stream));
+        // The port goes before the connection: Sōzu must find it closed when it
+        // sees the connection close.
+        drop(listener);
+        requests
+    })
+}
+
 /// Everything a test cluster holds alive while the test runs.
 pub(crate) struct Backends {
     _healthy: Vec<AsyncBackend<SimpleAggregator>>,
     _healthy_h2: Vec<H2Backend>,
     _blackholes: Vec<Blackhole>,
+    /// The threads of the backends that stop at their second request.
+    stopping: Vec<JoinHandle<usize>>,
 }
 
 /// Stop the HTTP/1.1 backends with the cluster. Their thread polls a
@@ -251,6 +305,7 @@ pub(crate) fn add_cluster(
     let mut healthy = Vec::new();
     let mut healthy_h2 = Vec::new();
     let mut blackholes = Vec::new();
+    let mut stopping = Vec::new();
     for (index, behaviour) in behaviours.iter().enumerate() {
         let backend_id = format!("{cluster_id}-{index}");
         let address = match behaviour {
@@ -280,6 +335,14 @@ pub(crate) fn add_cluster(
                 address
             }
             Behaviour::Refused => create_unbound_local_address(),
+            Behaviour::StopsAtSecondRequest => {
+                let address = create_local_address();
+                stopping.push(spawn_backend_that_stops_at_its_second_request(
+                    address,
+                    format!("pong-{backend_id}"),
+                ));
+                address
+            }
         };
         worker.send_proxy_request_type(RequestType::AddBackend(Worker::default_backend(
             cluster_id.clone(),
@@ -293,6 +356,7 @@ pub(crate) fn add_cluster(
         _healthy: healthy,
         _healthy_h2: healthy_h2,
         _blackholes: blackholes,
+        stopping,
     }
 }
 
@@ -566,6 +630,149 @@ fn test_refused_backends_never_exhaust_attempts_h2() {
             2,
             "H2: refused backends interleaved with healthy ones never answer 503",
             || try_refused_backends_never_exhaust_attempts(Frontend::Http2),
+        ),
+        State::Success
+    );
+}
+
+// ── Replayed requests ───────────────────────────────────────────────────────
+
+/// Send two `GET` requests for `path`, one after the other on one client
+/// connection, and return their status codes, `0` for a request that got no
+/// answer.
+fn get_twice(frontend: Frontend, front_address: SocketAddr, path: &str) -> Vec<u16> {
+    /// The status of the next HTTP/1.1 response, its body read.
+    fn read_status(stream: &mut TcpStream) -> Option<u16> {
+        let started = Instant::now();
+        let mut data = Vec::new();
+        let mut buffer = [0u8; BUFFER_SIZE];
+        while started.elapsed() < RESPONSE_DEADLINE {
+            match stream.read(&mut buffer) {
+                Ok(0) => return None,
+                Ok(size) => data.extend_from_slice(&buffer[..size]),
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(_) => return None,
+            }
+            let response = String::from_utf8_lossy(&data);
+            let Some((head, body)) = response.split_once("\r\n\r\n") else {
+                continue;
+            };
+            let length = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse().ok())
+                .unwrap_or(0);
+            if body.len() >= length {
+                return head.strip_prefix("HTTP/1.1 ")?.get(..3)?.parse().ok();
+            }
+        }
+        None
+    }
+
+    match frontend {
+        Frontend::Http1 => {
+            let mut stream = TcpStream::connect(front_address).expect("could not connect to Sōzu");
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .expect("could not set a read timeout");
+            let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            (0..2)
+                .map(|_| {
+                    stream
+                        .write_all(request.as_bytes())
+                        .ok()
+                        .and_then(|()| read_status(&mut stream))
+                        .unwrap_or(0)
+                })
+                .collect()
+        }
+        Frontend::Http2 => {
+            let uri = format!("https://localhost:{}{path}", front_address.port());
+            let request = || {
+                hyper::Request::get(uri.as_str())
+                    .body(String::new())
+                    .expect("valid request")
+            };
+            resolve_prepared_requests_in_sequence(&build_h2_client(), vec![request(), request()])
+                .into_iter()
+                .map(|answer| answer.map_or(0, |(status, _)| status.as_u16()))
+                .collect()
+        }
+    }
+}
+
+/// The second request of a client goes to the backend connection that its
+/// first one left in the pool, which closes without an answer: Sōzu replays
+/// it. The next backend refuses the connection, and by then so does the first
+/// one. The replay must go on to the healthy one, as any request that no
+/// backend took, not be answered `502` at the first refusal.
+///
+/// Round robin picks the backends in their order: the first request goes to
+/// the first one, and the replay is dialled to the second.
+fn try_a_replayed_request_survives_refused_backends(frontend: Frontend) -> State {
+    let front_address = create_local_address();
+    let mut worker = start_worker(
+        "REPLAY-FAILOVER",
+        Worker::into_config(FileConfig::default()),
+        frontend,
+        front_address,
+    );
+    let mut backends = add_cluster(
+        &mut worker,
+        frontend,
+        front_address,
+        Worker::default_cluster("cluster_0"),
+        "/",
+        &[
+            Behaviour::StopsAtSecondRequest,
+            Behaviour::Refused,
+            Behaviour::Healthy,
+        ],
+    );
+
+    let statuses = get_twice(frontend, front_address, "/api");
+    println!("{frontend:?} statuses: {statuses:?}");
+    stop(worker);
+
+    if statuses.first() != Some(&200) {
+        println!("the first request was not served");
+        return State::Fail;
+    }
+    for backend in backends.stopping.drain(..) {
+        let requests = backend.join().expect("the first backend panicked");
+        if requests != 2 {
+            println!("the second request did not reuse the first connection: nothing is proven");
+            return State::Fail;
+        }
+    }
+    if statuses != [200, 200] {
+        println!("a replayed request was not failed over to the healthy backend");
+        return State::Fail;
+    }
+    State::Success
+}
+
+#[test]
+fn test_a_replayed_request_survives_refused_backends_h1() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "H1: a replayed request goes past the backends that refuse it",
+            || try_a_replayed_request_survives_refused_backends(Frontend::Http1),
+        ),
+        State::Success
+    );
+}
+
+#[test]
+fn test_a_replayed_request_survives_refused_backends_h2() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "H2: a replayed request goes past the backends that refuse it",
+            || try_a_replayed_request_survives_refused_backends(Frontend::Http2),
         ),
         State::Success
     );

@@ -72,10 +72,10 @@ struct RawResponse {
     /// `:status` values of interim (1xx) header sections sent before the
     /// final one, each in its own HEADERS frame without END_STREAM.
     interim: Vec<Vec<u8>>,
-    /// When `true` and neither [`Self::body`] nor [`Self::trailers`] is
-    /// set, HEADERS is sent without END_STREAM and an empty DATA frame
-    /// flagged END_STREAM ends the stream.
-    empty_data_end: bool,
+    /// When set, and [`Self::trailers`] is not, neither HEADERS nor the body
+    /// carries END_STREAM: an empty DATA frame flagged with it ends the
+    /// stream, that long after them.
+    empty_data_end: Option<Duration>,
     /// When `true`, the end of stream 1 (its DATA and trailer frames) is
     /// held back until sozu opens another stream on the same connection;
     /// that stream is then answered `200` with the body `pong`.
@@ -87,8 +87,7 @@ struct RawResponse {
     /// Whether the HEADERS frame of the final response is left out.
     no_head: bool,
     /// How long the connection stays open behind a response, its frames read,
-    /// before the usual 100 ms: closing it earlier would lose what sozu has
-    /// not read yet for want of a client that does.
+    /// before the usual 100 ms.
     hold: Duration,
 }
 
@@ -101,7 +100,7 @@ impl Default for RawResponse {
             body_delay: Duration::ZERO,
             trailers: None,
             interim: Vec::new(),
-            empty_data_end: false,
+            empty_data_end: None,
             serve_second_stream: false,
             single_write: false,
             no_head: false,
@@ -115,6 +114,8 @@ pub struct RawH2ResponseBackend {
     stop: Arc<AtomicBool>,
     #[allow(dead_code)]
     connections_received: Arc<AtomicUsize>,
+    /// Connections closed behind their response.
+    connections_closed: Arc<AtomicUsize>,
     /// GOAWAY frames read from sozu in [`RawResponse::serve_second_stream`]
     /// mode.
     goaways_received: Arc<AtomicUsize>,
@@ -132,12 +133,14 @@ impl RawH2ResponseBackend {
     pub fn new(address: SocketAddr) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let connections_received = Arc::new(AtomicUsize::new(0));
+        let connections_closed = Arc::new(AtomicUsize::new(0));
         let goaways_received = Arc::new(AtomicUsize::new(0));
         let resets_received = Arc::new(AtomicUsize::new(0));
         let response = Arc::new(Mutex::new(RawResponse::default()));
 
         let stop_thread = stop.clone();
         let conn_thread = connections_received.clone();
+        let closed_thread = connections_closed.clone();
         let goaways_thread = goaways_received.clone();
         let resets_thread = resets_received.clone();
         let response_thread = response.clone();
@@ -206,11 +209,10 @@ impl RawH2ResponseBackend {
                         "raw h2 response header block larger than 24-bit payload_len"
                     );
                     let has_trailers = response_snapshot.trailers.is_some();
-                    let empty_data_end = response_snapshot.empty_data_end
-                        && response_snapshot.body.is_none()
-                        && !has_trailers;
-                    let has_body =
-                        response_snapshot.body.is_some() || has_trailers || empty_data_end;
+                    let empty_data_end =
+                        response_snapshot.empty_data_end.filter(|_| !has_trailers);
+                    let ends_with_body = !has_trailers && empty_data_end.is_none();
+                    let has_body = response_snapshot.body.is_some() || !ends_with_body;
                     let headers_flags: u8 = if has_body { 0x04 } else { 0x04 | 0x01 };
                     if !response_snapshot.no_head {
                         out.push((len >> 16) as u8);
@@ -261,7 +263,7 @@ impl RawH2ResponseBackend {
                             frame.push((chunk_len >> 8) as u8);
                             frame.push(chunk_len as u8);
                             frame.push(0x00); // DATA
-                            frame.push(if is_last && !has_trailers { 0x01 } else { 0x00 });
+                            frame.push(if is_last && ends_with_body { 0x01 } else { 0x00 });
                             frame.extend_from_slice(&1u32.to_be_bytes());
                             frame.extend_from_slice(chunk);
                             if single_write {
@@ -316,7 +318,8 @@ impl RawH2ResponseBackend {
                         let _ = stream.flush().await;
                     }
 
-                    if empty_data_end {
+                    if let Some(delay) = empty_data_end {
+                        tokio::time::sleep(delay).await;
                         let mut frame = Vec::new();
                         push_frame(&mut frame, 0x00, 0x01, 1, &[]);
                         let _ = stream.write_all(&frame).await;
@@ -353,6 +356,7 @@ impl RawH2ResponseBackend {
                     // Give sozu time to consume the response before we FIN.
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     drop(stream);
+                    closed_thread.fetch_add(1, Ordering::Relaxed);
                 }
             });
         });
@@ -360,6 +364,7 @@ impl RawH2ResponseBackend {
         Self {
             stop,
             connections_received,
+            connections_closed,
             goaways_received,
             resets_received,
             response,
@@ -415,11 +420,17 @@ impl RawH2ResponseBackend {
         self.response.lock().unwrap().interim.push(status.into());
     }
 
-    /// End subsequent responses that set neither a body nor trailers with
-    /// an empty DATA frame flagged END_STREAM, after a HEADERS frame
-    /// without it, when `true`.
+    /// End subsequent responses that set no trailers with an empty DATA
+    /// frame flagged END_STREAM, when `true`.
     pub fn set_empty_data_end(&self, empty_data_end: bool) {
-        self.response.lock().unwrap().empty_data_end = empty_data_end;
+        self.response.lock().unwrap().empty_data_end = empty_data_end.then_some(Duration::ZERO);
+    }
+
+    /// As [`Self::set_empty_data_end`], the frame coming `delay` after the
+    /// rest: a server that streams a body often learns that late that it is
+    /// over.
+    pub fn set_late_end(&self, delay: Duration) {
+        self.response.lock().unwrap().empty_data_end = Some(delay);
     }
 
     /// Hold the end of stream 1 back until sozu opens a second stream on
@@ -462,6 +473,11 @@ impl RawH2ResponseBackend {
     #[allow(dead_code)]
     pub fn connections_received(&self) -> usize {
         self.connections_received.load(Ordering::Relaxed)
+    }
+
+    /// Connections that the backend has closed behind their response.
+    pub fn connections_closed(&self) -> usize {
+        self.connections_closed.load(Ordering::Relaxed)
     }
 
     fn stop(&mut self) {

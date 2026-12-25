@@ -73,7 +73,9 @@ fn trim_empty_elements(mut list: &[u8]) -> &[u8] {
     list
 }
 
-fn process_headers<T: AsBuffer>(kawa: &mut Kawa<T>) {
+/// Find the authority of the message and the framing of its body, and take out the fields that
+/// say it another way. Returns whether a `Transfer-Encoding` overrode a `Content-Length`.
+fn process_headers<T: AsBuffer>(kawa: &mut Kawa<T>) -> bool {
     let buf = kawa.storage.buffer();
 
     let (mut authority, path) = match &kawa.detached.status_line {
@@ -88,7 +90,7 @@ fn process_headers<T: AsBuffer>(kawa: &mut Kawa<T>) {
                 Some((authority, path)) => (authority, path),
                 _ => {
                     kawa.parsing_phase.error("Invalid URI".into());
-                    return;
+                    return false;
                 }
             }
         }
@@ -130,6 +132,7 @@ fn process_headers<T: AsBuffer>(kawa: &mut Kawa<T>) {
     }
 
     let mut host_seen = false;
+    let mut overrides_content_length = false;
     for block in &mut kawa.blocks {
         if let Block::Header(header) = block {
             let Store::Slice(key) = &header.key else {
@@ -148,7 +151,7 @@ fn process_headers<T: AsBuffer>(kawa: &mut Kawa<T>) {
                 if host_seen && kawa.kind == Kind::Request {
                     kawa.parsing_phase
                         .error("More than one Host header field".into());
-                    return;
+                    return false;
                 }
                 host_seen = true;
                 // request line has higher priority than Host header
@@ -168,6 +171,7 @@ fn process_headers<T: AsBuffer>(kawa: &mut Kawa<T>) {
                         "Found both a Transfer-Encoding and a Content-Length, ignoring the latter"
                     );
                     header.elide();
+                    overrides_content_length = true;
                     continue;
                 }
                 // RFC 9110 §8.6: Content-Length = 1*DIGIT. Check the bytes
@@ -180,7 +184,7 @@ fn process_headers<T: AsBuffer>(kawa: &mut Kawa<T>) {
                     _ => {
                         kawa.parsing_phase
                             .error("Invalid Content-Length field value".into());
-                        return;
+                        return false;
                     }
                 };
                 match kawa.body_size {
@@ -191,7 +195,7 @@ fn process_headers<T: AsBuffer>(kawa: &mut Kawa<T>) {
                         if previous_length != length {
                             kawa.parsing_phase
                                 .error("Inconsistent Content-Length information".into());
-                            return;
+                            return false;
                         } else {
                             header.elide();
                         }
@@ -229,7 +233,7 @@ fn process_headers<T: AsBuffer>(kawa: &mut Kawa<T>) {
             // reject rather than forward ambiguous framing.
             kawa.parsing_phase
                 .error("Transfer-Encoding present without chunked as the final coding".into());
-            return;
+            return false;
         }
         // else: a RESPONSE with a non-chunked-final Transfer-Encoding is
         // spec-valid and close-delimited (read until connection close). The
@@ -261,10 +265,28 @@ fn process_headers<T: AsBuffer>(kawa: &mut Kawa<T>) {
         }
         _ => {}
     };
+    overrides_content_length
 }
 
+/// What the reader of a head tells its caller: [`parse`] for HTTP/1.1, and
+/// [`crate::h2::headers::decode_head`] for HTTP/2.
 pub trait ParserCallbacks<T: AsBuffer> {
+    /// The head was read whole: it can be read and edited.
     fn on_headers(&mut self, _kawa: &mut Kawa<T>) {}
+
+    /// The head carries both `Transfer-Encoding` and `Content-Length`. Called just before
+    /// [`Self::on_headers`]. The `Transfer-Encoding` gives the body its end, and every
+    /// `Content-Length` was taken out (RFC 9112 §6.3 rule 3).
+    ///
+    /// **Close the connection behind the response to such a request**, and send no other request
+    /// on the connection that such a response came from. Another reader on the way may have ended
+    /// the message by its `Content-Length`: to that reader, the next bytes of the connection are
+    /// still this message, and here they would be a message that it never checked. That is request
+    /// smuggling (CWE-444), and §6.1 makes the close a MUST for a server. `kawa` reads messages: it
+    /// cannot do it for its caller.
+    ///
+    /// HTTP/2 never calls it, as it has no `Transfer-Encoding` (RFC 9113 §8.2.2).
+    fn on_content_length_overridden(&mut self, _kawa: &Kawa<T>) {}
 }
 
 pub struct NoCallbacks;
@@ -397,9 +419,29 @@ pub fn parse<T: AsBuffer, C: ParserCallbacks<T>>(kawa: &mut Kawa<T>, callbacks: 
                     unparsed_buf = &unparsed_buf[taken..];
                 }
                 ParsingPhase::Chunks { ref mut first } => {
-                    if kawa.expects == 0 {
-                        let (i, (size_hexa, size)) = match parse_chunk_header(*first, unparsed_buf)
-                        {
+                    if kawa.expects == 0 && !*first {
+                        // Its line end belongs to the chunk, not to the one behind it: it is
+                        // written once it came, and it leaves the buffer with the chunk.
+                        // Whoever forwards what follows without parsing it, as a tunnel does,
+                        // goes on from the right byte.
+                        match crlf(unparsed_buf) {
+                            Ok((i, _)) => {
+                                *first = true;
+                                unparsed_buf = i;
+                            }
+                            Err(error) => {
+                                kawa.parsing_phase = handle_error(kawa, error);
+                                break;
+                            }
+                        }
+                        kawa.blocks.push_back(Block::Flags(Flags {
+                            end_body: false,
+                            end_chunk: true,
+                            end_header: false,
+                            end_stream: false,
+                        }));
+                    } else if kawa.expects == 0 {
+                        let (i, (size_hexa, size)) = match parse_chunk_header(true, unparsed_buf) {
                             Ok(ok) => {
                                 *first = false;
                                 ok
@@ -431,14 +473,6 @@ pub fn parse<T: AsBuffer, C: ParserCallbacks<T>>(kawa: &mut Kawa<T>, callbacks: 
                         kawa.blocks.push_back(Block::Chunk(Chunk {
                             data: Store::new_slice(buf, &unparsed_buf[..taken]),
                         }));
-                        if kawa.expects == 0 {
-                            kawa.blocks.push_back(Block::Flags(Flags {
-                                end_body: false,
-                                end_chunk: true,
-                                end_header: false,
-                                end_stream: false,
-                            }));
-                        }
                         unparsed_buf = &unparsed_buf[taken..];
                     }
                 }
@@ -488,7 +522,7 @@ pub fn parse<T: AsBuffer, C: ParserCallbacks<T>>(kawa: &mut Kawa<T>, callbacks: 
         #[cfg(debug_assertions)]
         kawa.check_invariants();
         if need_processing {
-            process_headers(kawa);
+            let overrides_content_length = process_headers(kawa);
             if kawa.is_error() {
                 return;
             }
@@ -511,6 +545,9 @@ pub fn parse<T: AsBuffer, C: ParserCallbacks<T>>(kawa: &mut Kawa<T>, callbacks: 
                     ParsingPhase::Body
                 }
             };
+            if overrides_content_length {
+                callbacks.on_content_length_overridden(kawa);
+            }
             callbacks.on_headers(kawa);
             kawa.blocks.push_back(Block::Flags(Flags {
                 end_body: false,

@@ -60,7 +60,7 @@ use sozu_command_lib::{
 
 use crate::command::{
     requests::{AuditErrorCode, ReloadAudit, audit_protected_health_check},
-    server::{MessageClient, Server, UNCONFIRMED_WORKER_EXIT, WorkerId},
+    server::{MessageClient, Server, ServerState, UNCONFIRMED_WORKER_EXIT, WorkerId},
     sessions::{ClientIdentity, ClientSession, OptionalClient, sanitize_for_audit_kv},
     tasks::{
         DefaultGatherer, Gatherer, GatheringTask, TaskId, TaskSnapshot, TaskSnapshotError,
@@ -88,6 +88,8 @@ const UNSUPPORTED: &str = "not every worker supports protected health check head
 const FAILED: &str = "the protected health check change failed on a worker: every worker was rolled back and nothing changed";
 const INCOHERENT: &str = "the protected health check change failed and a worker could not confirm its rollback: it was stopped; nothing changed on the main process";
 const UNFENCED: &str = "the protected health check change failed and a worker could not confirm its rollback, and stopping it could not be confirmed either: nothing changed on the main process, but that worker may still hold the proposed values";
+const MAIN_STOPS: &str =
+    "the main process stops before every worker answered: nothing changed on the main process";
 
 /// The main process's protected state: never serialized, never cloned.
 #[derive(Default)]
@@ -664,6 +666,12 @@ impl GatheringTask for ProtectedHealthCheckTask {
         client: &mut OptionalClient,
         timed_out: bool,
     ) {
+        // The workers stop with the main process: no other order goes to them, and none
+        // of them has to be fenced.
+        if server.run_state == ServerState::Stopping {
+            conclude_err(server, client, self.origin, MAIN_STOPS);
+            return;
+        }
         if self.stage == Stage::Capability {
             let supported = !timed_out
                 && !self.capability_refused
@@ -1875,6 +1883,7 @@ mod tests {
 
     use super::*;
     use crate::command::{
+        requests::begin_stop,
         server::CommandHub,
         sessions::{WorkerResult, extract_messages},
     };
@@ -3486,11 +3495,12 @@ mod tests {
     /// checked against.
     ///
     /// TO SEE THIS RED: drop `OrderAudit::write` from `conclude_ok` or from
-    /// `conclude_err`.
+    /// `conclude_err`. Or have `ProtectedHealthCheckTask::on_finish` go on while the main
+    /// process stops: the change then waits for workers that nobody listens to.
     #[test]
     fn a_protected_change_is_on_the_audit_trail_without_its_values() {
         type Break = fn(&mut Rig, &mut SetProtectedHealthCheck);
-        let cases: [(Break, Option<&str>); 6] = [
+        let cases: [(Break, Option<&str>); 7] = [
             (|_, _| {}, None),
             (
                 |rig, _| {
@@ -3508,6 +3518,11 @@ mod tests {
             ),
             (
                 |rig, _| rig.workers[1].predates_protocol = true,
+                Some("worker_failure"),
+            ),
+            // The main process stops with its workers, before the change is over.
+            (
+                |rig, _| assert!(begin_stop(&mut rig.hub.server, None, true)),
                 Some("worker_failure"),
             ),
             (

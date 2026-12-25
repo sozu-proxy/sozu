@@ -194,7 +194,9 @@ pub(super) fn client_of(protocol: Protocol, socket: TcpStream) -> Box<dyn Connec
     };
     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
     let connection = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
-    Box::new(rustls::StreamOwned::new(connection, socket))
+    let mut tls = rustls::StreamOwned::new(connection, socket);
+    super::h2_utils::finish_tls_handshake(&mut tls).expect("the TLS handshake with sozu completes");
+    Box::new(tls)
 }
 
 /// Connect to `front`, ask for `page`, again and again over HTTP/1.1, and read

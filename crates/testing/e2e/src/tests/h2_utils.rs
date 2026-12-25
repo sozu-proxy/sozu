@@ -74,6 +74,8 @@ pub(crate) const H2_FLAG_PADDED: u8 = 0x8;
 pub(crate) const H2_ERROR_NO_ERROR: u32 = 0x0;
 /// PROTOCOL_ERROR (0x1)
 pub(crate) const H2_ERROR_PROTOCOL_ERROR: u32 = 0x1;
+/// INTERNAL_ERROR (0x2)
+pub(crate) const H2_ERROR_INTERNAL_ERROR: u32 = 0x2;
 /// FLOW_CONTROL_ERROR (0x3)
 pub(crate) const H2_ERROR_FLOW_CONTROL_ERROR: u32 = 0x3;
 /// FRAME_SIZE_ERROR (0x6)
@@ -534,6 +536,23 @@ pub(crate) fn raw_h2_connection_with_sni(
 ) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
     let tcp = TcpStream::connect(addr).expect("could not connect to sozu");
     raw_h2_connection_over(tcp, sni)
+}
+
+/// Completes the TLS handshake of `tls` within five seconds, whatever the read
+/// timeout of its socket, which it then puts back.
+///
+/// For a client whose reads time out quickly. Left to its first write, the
+/// handshake runs under that timeout too, and the write fails as soon as the
+/// thread of the worker waits that long for a CPU.
+pub(crate) fn finish_tls_handshake(
+    tls: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+) -> std::io::Result<()> {
+    let read_timeout = tls.sock.read_timeout()?;
+    tls.sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+    while tls.conn.is_handshaking() {
+        tls.conn.complete_io(&mut tls.sock)?;
+    }
+    tls.sock.set_read_timeout(read_timeout)
 }
 
 /// Create a raw TLS connection with H2 ALPN over `tcp`, for a client that has
@@ -1687,14 +1706,24 @@ pub(crate) fn connect_with_small_receive_buffer(addr: SocketAddr) -> std::net::T
 pub(crate) fn grow_receive_buffer(client: &std::net::TcpStream) {
     use std::os::fd::AsRawFd;
 
-    let size: libc::c_int = 1 << 20;
-    // SAFETY: `size` is a valid `c_int` for `SO_RCVBUF`, and `client` outlives
-    // the call.
+    set_socket_buffer(client.as_raw_fd(), libc::SO_RCVBUF, 1 << 20);
+}
+
+/// Set `option` of `socket`, `SO_RCVBUF` or `SO_SNDBUF`, to `size`: what it
+/// holds stays about that small, where the kernel would let it grow to
+/// megabytes. The sockets that a listener accepts inherit it.
+pub(crate) fn set_socket_buffer(
+    socket: std::os::fd::RawFd,
+    option: libc::c_int,
+    size: libc::c_int,
+) {
+    // SAFETY: `size` is a valid `c_int` for both options and outlives the
+    // call. A `socket` that is not open makes it fail, which is checked.
     let rc = unsafe {
         libc::setsockopt(
-            client.as_raw_fd(),
+            socket,
             libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
+            option,
             &size as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         )
@@ -1702,7 +1731,7 @@ pub(crate) fn grow_receive_buffer(client: &std::net::TcpStream) {
     assert_eq!(
         rc,
         0,
-        "could not grow SO_RCVBUF: {}",
+        "could not size a socket buffer: {}",
         std::io::Error::last_os_error()
     );
 }

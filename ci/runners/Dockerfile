@@ -14,7 +14,7 @@ RUN curl -fsSL "https://github.com/summerwind/h2spec/releases/download/v${H2SPEC
 # aws-lc-fips-sys (the `fips` feature) needs a Go toolchain at build time: its CMake build
 # invokes aws-lc/cmake/go.cmake, which shells out to `go` to build BoringSSL's FIPS module.
 # ubuntu-latest carries Go preinstalled; this image did not, so the `fips` cell (and anything
-# building with --all-features, e.g. msrv-full's `cargo doc`) failed with "Could not find Go".
+# building with --all-features, e.g. the `cargo doc` of the `lint` job) failed with "Could not find Go".
 # Exact version doesn't matter here (unlike Rust's MSRV pin) — any recent Go satisfies the CMake
 # check — so this floats loosely rather than being kept in lockstep with anything else.
 ARG GO_VERSION=1.27.3

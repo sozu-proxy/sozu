@@ -19,7 +19,8 @@
 //!   `test_h2_content_length_format_fuzzing` (FIX-5 — commit `c3f9e090`).
 //! * `host` vs `:authority` — mismatch → PROTOCOL_ERROR; case-insensitive
 //!   match → deduplicated to a single `Host:` line on the H1 wire
-//!   (FIX-6 — commit `4b8fbd3a`).
+//!   (FIX-6 — commit `4b8fbd3a`). A `host` alone takes the place of
+//!   `:authority`.
 //! * Request trailers — the fields of `editor::TRAILER_FORBIDDEN_FIELDS`
 //!   are elided from an H2 trailer block before an H1 or an H2 backend
 //!   receives it (sozu-proxy/sozu#1714).
@@ -54,10 +55,12 @@ use super::h2_utils::{
     rejected_with_goaway_or_rst, setup_h2_listener_only, setup_h2_test, stream_status_matches,
     teardown, verify_sozu_alive,
 };
-use super::interim_response_tests::shrink_send_buffer;
+use super::{
+    h1_unsolicited_upgrade_tests::accept_within, interim_response_tests::shrink_send_buffer,
+};
 use crate::{
     mock::{
-        aggregator::SimpleAggregator, async_backend::BackendHandle as AsyncBackend,
+        EVENT_BUDGET, aggregator::SimpleAggregator, async_backend::BackendHandle as AsyncBackend,
         h2_backend::H2Backend, raw_h2_response_backend::RawH2ResponseBackend,
         sync_backend::Backend as SyncBackend,
     },
@@ -65,6 +68,9 @@ use crate::{
     sozu::worker::Worker,
     tests::{State, repeat_until_error_or, tests::create_local_address},
 };
+
+/// How long a backend waits for the connection of a request it must receive.
+const BACKEND_ARRIVAL: Duration = Duration::from_secs(5);
 
 // ============================================================================
 // HPACK header-block helpers (local — mirrors the literal-without-indexing
@@ -313,7 +319,7 @@ fn try_h2_host_authority_match_deduplicated() -> State {
     tls.write_all(&frame.encode()).unwrap();
     tls.flush().unwrap();
 
-    // Poll backend.accept up to 2 s — sozu needs a few epoll ticks to
+    // Poll backend.accept, 200 times at most: sozu needs a few epoll ticks to
     // connect to the backend after decoding the HEADERS frame.
     let accepted = (0..200).any(|_| {
         if backend.accept(0) {
@@ -381,6 +387,69 @@ fn test_h2_host_authority_match_deduplicated() {
     );
 }
 
+/// Case C — `host localhost` and no `:authority`, as HAProxy forwards a request
+/// that came to it over HTTP/1.1. RFC 7540 §8.1.2.3 had intermediaries leave
+/// `:authority` out, and RFC 9113 §8.3.1 does not ask for it: `host` then says
+/// where the request goes.
+///
+/// TO SEE THIS RED: in `read_head` (`crates/kawa/src/protocol/h2/headers.rs`),
+/// ask for `:authority` as for the three other pseudo-headers. The stream is
+/// reset with PROTOCOL_ERROR.
+fn try_h2_host_without_authority_is_forwarded() -> State {
+    let (mut worker, mut backend, front_port) = setup_h2_with_sync_backend("H2-HOST-ALONE");
+    let mut tls = raw_h2_connection(SocketAddr::from(([127, 0, 0, 1], front_port)));
+    h2_handshake(&mut tls);
+
+    // The method, the path and the scheme.
+    let mut block = request_prefix_localhost()[..3].to_vec();
+    push_literal(&mut block, b"host", b"localhost");
+    let frame = H2Frame::headers(1, block, true, true);
+    tls.write_all(&frame.encode()).unwrap();
+    tls.flush().unwrap();
+
+    let accepted = (0..200).any(|_| {
+        backend.accept(0) || {
+            thread::sleep(Duration::from_millis(10));
+            false
+        }
+    });
+    let received = match accepted {
+        true => backend.receive(0).unwrap_or_default(),
+        false => String::new(),
+    };
+    backend.send(0);
+    let frames = collect_response_frames(&mut tls, 300, 2, 300);
+    log_frames("host without :authority", &frames);
+    println!("host alone — the backend read {received:?}");
+
+    let mut lines = received.lines();
+    let is_forwarded = lines.next() == Some("GET / HTTP/1.1")
+        && lines.next() == Some("Host: localhost")
+        && !lines.any(|line| line.to_ascii_lowercase().starts_with("host:"));
+    let is_answered = stream_status_matches(&frames, 1, 200);
+
+    backend.disconnect();
+    drop(tls);
+    worker.soft_stop();
+    if worker.wait_for_server_stop() && is_forwarded && is_answered {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_h2_host_without_authority_is_forwarded() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H2: a host says where a request without :authority goes",
+            try_h2_host_without_authority_is_forwarded
+        ),
+        State::Success
+    );
+}
+
 // ============================================================================
 // Request trailers towards an H1 backend — the last chunk precedes them
 // ============================================================================
@@ -409,14 +478,7 @@ fn h2_post_with_trailers_as_seen_by_h1_backend(name: &str, trailers: &[(&[u8], &
         .unwrap();
     tls.flush().unwrap();
 
-    let accepted = (0..200).any(|_| {
-        if backend.accept(0) {
-            true
-        } else {
-            thread::sleep(Duration::from_millis(10));
-            false
-        }
-    });
+    let accepted = accept_within(&mut backend, 0, BACKEND_ARRIVAL);
     // Read the whole window, not one segment: the request is complete only
     // once its trailer section is closed, which may arrive in a later read.
     let mut received = String::new();
@@ -903,7 +965,7 @@ fn test_h2_invalid_scheme_rejected() {
 
 /// Read what the backend receives on its connection `0` until a read
 /// returns nothing once something arrived. An empty read waits for the
-/// backend socket's 100 ms read timeout, so the loop does not spin.
+/// backend socket's read timeout, `EVENT_BUDGET`, so the loop does not spin.
 fn drain_backend(backend: &mut SyncBackend) -> String {
     let mut received = String::new();
     for _ in 0..5 {
@@ -948,14 +1010,7 @@ fn try_h2_length_framed_request_trailers_keep_h1_backend_framing() -> State {
         .unwrap();
     tls.flush().unwrap();
 
-    let accepted = (0..200).any(|_| {
-        if backend.accept(0) {
-            true
-        } else {
-            thread::sleep(Duration::from_millis(10));
-            false
-        }
-    });
+    let accepted = accept_within(&mut backend, 0, BACKEND_ARRIVAL);
     let first = if accepted {
         drain_backend(&mut backend)
     } else {
@@ -1030,9 +1085,9 @@ fn test_h2_length_framed_request_trailers_keep_h1_backend_framing() {
 /// refused CONNECT under.
 const CONNECT_COUNTER: &str = "h2.headers.rejected.connect_method";
 
-/// Whether nothing reaches `backend` for 300 ms: no new connection, and no
-/// byte on connection `0` when one is already open. Prints what a new
-/// connection carries.
+/// Whether nothing reaches `backend`: no new connection for three
+/// `EVENT_BUDGET`, and no byte for one more on connection `0` when one is
+/// already open. Prints what a new connection carries.
 fn backend_stays_silent(backend: &mut SyncBackend) -> bool {
     let mut silent = true;
     for _ in 0..3 {
@@ -1119,14 +1174,7 @@ fn try_h2_connect_refused() -> State {
     tls.write_all(&H2Frame::headers(stream_id, request_prefix_localhost(), true, true).encode())
         .unwrap();
     tls.flush().unwrap();
-    let accepted = (0..200).any(|_| {
-        if backend.accept(0) {
-            true
-        } else {
-            thread::sleep(Duration::from_millis(10));
-            false
-        }
-    });
+    let accepted = accept_within(&mut backend, 0, BACKEND_ARRIVAL);
     let forwarded = if accepted {
         drain_backend(&mut backend)
     } else {
@@ -1210,14 +1258,7 @@ fn try_h2_repeated_content_length_reaches_an_h1_backend_once() -> State {
     tls.write_all(&H2Frame::data(1, b"hello".to_vec(), true).encode())
         .unwrap();
     tls.flush().unwrap();
-    let accepted = (0..200).any(|_| {
-        if backend.accept(0) {
-            true
-        } else {
-            thread::sleep(Duration::from_millis(10));
-            false
-        }
-    });
+    let accepted = accept_within(&mut backend, 0, BACKEND_ARRIVAL);
     let forwarded = if accepted {
         drain_backend(&mut backend)
     } else {
@@ -1347,8 +1388,8 @@ fn try_h2_interim_response_keeps_the_request_content_length_check() -> State {
             tls.write_all(&H2Frame::headers(stream_id, post.clone(), true, false).encode())
                 .unwrap();
             tls.flush().unwrap();
-            let accepted = (0..50).any(|_| backend.accept(case));
-            let head = (0..50)
+            let accepted = accept_within(&mut backend, case, BACKEND_ARRIVAL);
+            let head = (0..5)
                 .find_map(|_| backend.receive(case))
                 .unwrap_or_default();
             backend.set_response(interim);
@@ -1375,7 +1416,7 @@ fn try_h2_interim_response_keeps_the_request_content_length_check() -> State {
                     received,
                 )
             } else {
-                let received = (0..50)
+                let received = (0..5)
                     .find_map(|_| backend.receive(case))
                     .unwrap_or_default();
                 backend.set_response(
@@ -1516,7 +1557,8 @@ fn setup_h1_front_with(
 }
 
 /// Read what the client connection holds until a read returns nothing once
-/// something arrived, within about one second.
+/// something arrived: ten reads at most, each within the read timeout that the
+/// caller gave the socket.
 fn drain_client(client: &mut TcpStream) -> String {
     let mut received = Vec::new();
     let mut buffer = [0u8; 4096];
@@ -1529,6 +1571,53 @@ fn drain_client(client: &mut TcpStream) -> String {
         }
     }
     String::from_utf8_lossy(&received).into_owned()
+}
+
+/// An H2 backend ends a response with an empty DATA frame, a little after the
+/// content. The client has its `content-length` octets by then, and has sent
+/// its next request: it is served too. Sōzu never read it, and closed the
+/// connection at `front_timeout`.
+fn try_a_request_sent_before_the_end_of_an_h2_response_is_served() -> State {
+    let (mut worker, backend, _other, front) = setup_h1_front_with_raw_h2_backend("H2-LATE-END");
+    backend.push_header("content-length", "4");
+    backend.set_body_with_delay("late", Duration::ZERO);
+    backend.set_late_end(Duration::from_millis(500));
+    // Its close must not be what wakes the session up.
+    backend.set_hold(Duration::from_secs(3));
+
+    let mut client = TcpStream::connect(front).expect("could not connect");
+    client
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let mut answers = Vec::new();
+    for host in ["localhost", "other"] {
+        client
+            .write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+            .unwrap();
+        answers.push(drain_client(&mut client));
+    }
+    drop(client);
+    worker.hard_stop();
+    worker.wait_for_server_stop();
+
+    if answers[0].ends_with("late") && answers[1].ends_with("pong") {
+        State::Success
+    } else {
+        println!("a late end: {answers:?}");
+        State::Fail
+    }
+}
+
+#[test]
+fn test_a_request_sent_before_the_end_of_an_h2_response_is_served() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "H1->H2: a request sent before the last, empty DATA frame of the response",
+            try_a_request_sent_before_the_end_of_an_h2_response_is_served
+        ),
+        State::Success
+    );
 }
 
 /// An H2 backend answers a `method` request with `:status` `status` and no
@@ -2090,9 +2179,9 @@ fn try_h2_backend_interim_response_reaches_the_client(h2_client: bool) -> State 
         backend.push_interim("103");
         backend.set_body_with_delay(b"hello".to_vec(), Duration::ZERO);
         let mut client = TcpStream::connect(front_addr).unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
+        // `drain_client` stops at the first silence, which must not be the time
+        // between the interim response and the final one.
+        client.set_read_timeout(Some(EVENT_BUDGET)).unwrap();
         client
             .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .unwrap();

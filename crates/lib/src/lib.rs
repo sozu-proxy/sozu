@@ -496,10 +496,14 @@ pub trait ProxySession {
     /// although no socket event will arrive to trigger one.
     ///
     /// Asked by `Server::timeout` after a timeout that left the session open.
-    /// A backend whose connect timed out is the case: the timer is the only
+    /// A backend whose connect timed out is one case: the timer is the only
     /// signal a blackholed dial ever produces, and failing it over to another
     /// backend (dialling, registering the new socket) needs the `ready` path
-    /// (sozu-proxy/sozu#1800).
+    /// (sozu-proxy/sozu#1800). Another is an upload the timeout answered
+    /// while its full buffer kept an HTTP/2 connection from being read: the
+    /// frames behind it have been in the socket for long. The last is a tunnel
+    /// that begins there, because the timer wrote the end of the `101` that its
+    /// client waited for: both peers may have spoken already.
     fn needs_ready_pass(&self) -> bool {
         false
     }
@@ -533,7 +537,8 @@ pub trait ProxySession {
     /// takes these sessions, oldest first, before any other to make room for a new
     /// connection: they hold a connection slot, and a plain HTTP or TCP one
     /// two pool buffers, without having asked for anything
-    /// (sozu-proxy/sozu#1960).
+    /// (sozu-proxy/sozu#1960). With `evict_on_queue_full`, a few that were just
+    /// accepted keep their place.
     fn silent_since(&self) -> Option<Instant> {
         None
     }
@@ -888,17 +893,13 @@ macro_rules! StateMachineBuilder {
 
         $crate::branch!{
             if $($trait)? == SessionState {
-                impl $state_name {
-                    _fn_impl!{front_socket(&, self) -> &mio::net::TcpStream}
-                }
-
-                impl SessionState for $state_name {
-                    _fn_impl!{ready(&mut, self, session: Rc<RefCell<dyn ProxySession>>, proxy: Rc<RefCell<dyn L7Proxy>>, metrics: &mut SessionMetrics) -> SessionResult}
+                impl $(<$stream: $bound>)? SessionState $(<$stream::Named>)? for $state_name $(<$stream>)? {
+                    _fn_impl!{ready(&mut, self, session: Rc<RefCell<dyn ProxySession>>, proxy: Rc<RefCell<dyn L7Proxy $(<$stream::Named>)?>>, metrics: &mut SessionMetrics) -> SessionResult}
                     _fn_impl!{update_readiness(&mut, self, token: Token, events: Ready)}
                     _fn_impl!{timeout(&mut, self, token: Token, metrics: &mut SessionMetrics) -> StateResult}
                     _fn_impl!{cancel_timeouts(&mut, self)}
                     _fn_impl!{print_state(&, self, context: &str) | marker => error!("{} Session(FailedUpgrade({:?}))", context, marker)}
-                    _fn_impl!{close(&mut, self, proxy: Rc<RefCell<dyn L7Proxy>>, metrics: &mut SessionMetrics) | _ => {}}
+                    _fn_impl!{close(&mut, self, proxy: Rc<RefCell<dyn L7Proxy $(<$stream::Named>)?>>, metrics: &mut SessionMetrics) | _ => {}}
                     _fn_impl!{shutting_down(&mut, self) -> SessionIsToBeClosed | _ => true}
                     _fn_impl!{targets(&, self, target: &$crate::SessionTarget) -> bool | _ => false}
                     _fn_impl!{pool_buffers(&, self) -> usize | _ => 0}

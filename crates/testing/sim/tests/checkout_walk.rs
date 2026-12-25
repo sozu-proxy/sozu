@@ -252,8 +252,8 @@ impl Loan {
         assert_eq!(answer, is_done.then_some(self.bytes.len()), "{editor:?}");
     }
 
-    /// What `Mux::sync_upgrade_buffers` (`crates/lib/src/protocol/mux/mod.rs`)
-    /// does, before a `Pipe` takes the buffer.
+    /// What `inherited_bytes` (`crates/lib/src/protocol/pipe.rs`) does when nothing
+    /// parsed is left to write, before a `Pipe` takes the buffer.
     fn upgrade(mut self) -> Self {
         let Held::Http(mut storage) = ManuallyDrop::into_inner(self.held) else {
             unreachable!("kawa does not hold this buffer");

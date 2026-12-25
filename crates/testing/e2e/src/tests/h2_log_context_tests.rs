@@ -222,9 +222,9 @@ fn try_h2_proxy_protocol_peer_is_the_advertised_client() -> State {
     let tcp = TcpStream::connect(front_addr).expect("could not connect to the frontend");
     tcp.set_nodelay(true).expect("set TCP_NODELAY");
     // Short read timeout, for the same reason as in
-    // `h2_tests::try_h2_with_proxy_protocol_v2`: rustls's `complete_io` blocks
-    // in `read_tls` after a write, and the default would let the server's
-    // SETTINGS-ACK watchdog expire before the client's ACK lands.
+    // `h2_tests::try_h2_with_proxy_protocol_v2`: `h2_handshake` sends the
+    // client's ACK once a read has timed out, and a long one would let the
+    // server's SETTINGS-ACK watchdog expire before.
     tcp.set_read_timeout(Some(Duration::from_millis(500)))
         .expect("set read timeout");
     tcp.set_write_timeout(Some(Duration::from_secs(5)))
@@ -261,6 +261,7 @@ fn try_h2_proxy_protocol_peer_is_the_advertised_client() -> State {
     let connection = rustls::ClientConnection::new(Arc::new(tls_config), server_name.to_owned())
         .expect("could not create the rustls client connection");
     let mut tls = rustls::StreamOwned::new(connection, tcp);
+    super::h2_utils::finish_tls_handshake(&mut tls).expect("the TLS handshake with sozu completes");
 
     super::h2_utils::h2_handshake(&mut tls);
 

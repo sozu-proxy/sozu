@@ -41,7 +41,7 @@ use sozu_command_lib::{
     },
     proto::display::{format_request_type, forwarded_headers_label},
     sd_notify,
-    state::ConfigState,
+    state::{ConfigState, Undo},
 };
 use sozu_lib::{
     ListenerError,
@@ -2536,6 +2536,7 @@ pub fn load_static_config(
         }
 
         let inverse = request.request_type.as_ref().and_then(compute_rollback);
+        let inverse = inverse.map(Undo::from);
         scatter_accepted_entry(server, request, inverse, task_id, request_index);
     }
 
@@ -4418,10 +4419,10 @@ fn revert_unacknowledged(
     for (entry, unwound) in gatherer.settle(&mut server.rollbacks, timed_out) {
         // Counts only, never request content: a `RequestHttpFrontend`
         // rendering carries the operator-supplied hostname.
-        match server.state.dispatch(&unwound.inverse) {
+        match server.state.undo(&unwound.inverse) {
             Ok(()) => {
                 reverted += usize::from(!unwound.deferred);
-                align_protected_journal(server, &unwound.inverse);
+                align_protected_journal(server, &unwound.inverse.request);
                 undone.push(unwound);
             }
             Err(revert_error) => error!(
@@ -4636,10 +4637,10 @@ pub fn worker_request(
     // Snapshot before dispatch: frontend removal requests are selectors and
     // do not carry all fields needed to restore the stored frontend if every
     // worker refuses the runtime mutation.
-    let rollback = request
+    let undo = request
         .request_type
         .as_ref()
-        .and_then(|request_type| server.state.rollback_for(request_type));
+        .and_then(|request_type| server.state.undo_for(request_type));
 
     // Snapshot the state hash so the error path can assert the rejected
     // dispatch was a true no-op on `ConfigState` — a partially-applied
@@ -4888,7 +4889,8 @@ pub fn worker_request(
 
     // The state accepted the order: from here its revert is owed in the order
     // the orders were applied, and not in the order their deadlines expire.
-    let rollback_ticket = server.claim_rollback(&request, rollback.clone());
+    let rollback = undo.as_ref().map(|undo| undo.request.clone());
+    let rollback_ticket = server.claim_rollback(&request, undo);
     server.scatter(
         request,
         Box::new(WorkerTask {
@@ -4968,7 +4970,7 @@ impl GatheringTask for WorkerTask {
             "responses log must hold at least one entry per accounted ok/err"
         );
 
-        let mut messages = worker_answers(&self.gatherer.responses);
+        let messages = worker_answers(&self.gatherer.responses);
 
         let errors = self.gatherer.errors;
         let ok = self.gatherer.ok;
@@ -5042,7 +5044,7 @@ impl GatheringTask for WorkerTask {
                 .settle_order(self.rollback_ticket, self.rollback.as_ref(), revert)
         {
             let note = unwound.note();
-            match server.state.dispatch(&unwound.inverse) {
+            match server.state.undo(&unwound.inverse) {
                 // Counts only, never request content: a `RequestHttpFrontend`
                 // rendering carries the operator-supplied hostname.
                 Ok(()) => {
@@ -5062,14 +5064,8 @@ impl GatheringTask for WorkerTask {
         }
         undo_on_carriers(server, undone);
 
-        if timed_out {
-            let silent = expected.saturating_sub(ok + errors);
-            messages.push(format!(
-                "{silent} of {expected} workers did not answer in time"
-            ));
-        }
         if errors > 0 || timed_out {
-            client.finish_failure(messages.join(", "));
+            client.finish_failure(failure_of(messages, &self.gatherer, timed_out));
         } else {
             client.finish_ok("Successfully applied request to all workers");
         }
@@ -5101,6 +5097,19 @@ fn worker_answers(responses: &[(WorkerId, WorkerResponse)]) -> Vec<String> {
         .collect()
 }
 
+/// What the client of an order is told when it is not a success: `answers`, and how
+/// many workers did not answer in time.
+fn failure_of(mut answers: Vec<String>, gatherer: &DefaultGatherer, timed_out: bool) -> String {
+    if timed_out {
+        let expected = gatherer.expected_responses;
+        let silent = expected.saturating_sub(gatherer.ok + gatherer.errors);
+        answers.push(format!(
+            "{silent} of {expected} workers did not answer in time"
+        ));
+    }
+    answers.join(", ")
+}
+
 /// The main process state no longer holds the orders of `undone`, which nobody
 /// acknowledged. Undo each one, in the same order, on the workers that got it from
 /// that state.
@@ -5114,7 +5123,7 @@ fn undo_on_carriers(server: &mut Server, undone: Vec<Unwind>) {
     };
     let task = server.new_task(Box::new(task), Timeout::Default);
     for (index, unwound) in undone.into_iter().enumerate() {
-        server.scatter_on_workers(unwound.inverse, task, index, &unwound.carriers);
+        server.scatter_on_workers(unwound.inverse.request, task, index, &unwound.carriers);
     }
 }
 
@@ -5262,7 +5271,7 @@ fn clone_entry(entry: &AuditEntry) -> AuditEntry {
 // request out to every worker via the standard scatter path. Workers
 // that pre-date this verb return `WorkerResponse::error("unknown
 // request type")` which folds into the standard fan-out error tally
-// (`extras.fanout.workers_err`); operators see "succeeded with errors"
+// (`extras.fanout.workers_err`); operators see a failure that names them
 // rather than a dedicated capability-skip list. Production keeps
 // master + workers in sync via `UpgradeMain`, so the mixed-version
 // state is transient.
@@ -5549,6 +5558,7 @@ impl GatheringTask for SetMetricDetailTask {
         // completion path; reuses `metric_detail_audit` for the
         // `lease_id` / `metric_detail_reason` columns and folds the
         // fan-out summary on top.
+        let messages = worker_answers(&self.gatherer.responses);
         let errors = self.gatherer.errors;
         let ok = self.gatherer.ok;
         // INVARIANT: the per-worker status map holds only successfully-ACK'd
@@ -5561,16 +5571,6 @@ impl GatheringTask for SetMetricDetailTask {
         );
         if let Some(author) = author_of(self.author, client) {
             let mut extras = self.metric_detail_audit.into_extras();
-            // Same column-boundary sanitisation as `worker_answers`.
-            // `SetMetricDetail` is itself the operator-controlled verb most
-            // likely to be probed for SIEM column smuggling, so this site is
-            // the higher-leverage of the two reason-join paths.
-            let messages: Vec<_> = self
-                .gatherer
-                .responses
-                .iter()
-                .map(|(id, response)| format!("{id}: {}", sanitize_for_audit_kv(&response.message)))
-                .collect();
             let elapsed_ms = elapsed_ms(server, self.started_at);
             let result = extras.complete(elapsed_ms, &self.gatherer, timed_out, &messages);
             audit_emit_inline(
@@ -5585,14 +5585,19 @@ impl GatheringTask for SetMetricDetailTask {
             );
         }
 
-        client.finish_ok_with_content(
-            ContentType::MetricDetailStatus(status).into(),
-            if errors > 0 || timed_out {
-                "SetMetricDetail completed with worker errors"
-            } else {
-                "Successfully applied SetMetricDetail to all workers"
-            },
-        );
+        // The client learns which workers have the detail in both cases: a lease
+        // that some of them refused still has to be renewed, or cleared, on the
+        // others.
+        let content = ContentType::MetricDetailStatus(status).into();
+        if errors > 0 || timed_out {
+            let message = failure_of(messages, &self.gatherer, timed_out);
+            client.finish_failure_with_content(content, message);
+        } else {
+            client.finish_ok_with_content(
+                content,
+                "Successfully applied SetMetricDetail to all workers",
+            );
+        }
     }
 }
 
@@ -6048,7 +6053,7 @@ fn apply_saved_entry(
         .request_type
         .as_ref()
         .filter(|request_type| !matches!(request_type, RequestType::ActivateListener(_)))
-        .and_then(|request_type| server.state.rollback_for(request_type));
+        .and_then(|request_type| server.state.undo_for(request_type));
     if let Err(error) = server.state.dispatch(&request) {
         // Say so, because at startup there is no client to carry the reason.
         warn!("load_state: skipping an entry the state refused: {}", error);
@@ -6090,7 +6095,7 @@ fn apply_saved_entry(
 fn scatter_accepted_entry(
     server: &mut Server,
     request: Request,
-    inverse: Option<Request>,
+    inverse: Option<Undo>,
     task_id: usize,
     request_id: usize,
 ) {

@@ -1,0 +1,16 @@
+# Defects of an HTTP session that tests of the initial state stated. Nothing else changes in
+# these tests.
+
+[[verdict]]
+was = "f1ac904ad8"
+text = "assert_eq!(ctx.cluster_id.as_deref(), Some(\"cluster-1\"))"
+now = "assert_eq!(ctx.cluster_id, None)"
+reason = "a request that Sōzu answers itself was counted on the cluster of the request before it on the same connection"
+agreed = "Florentin Dubois, who chose to fix this defect and to change its tests (2026-12-24)"
+
+[[verdict]]
+was = "bec05e39be"
+text = "assert_eq!(ctx.backend_id.as_deref(), Some(\"backend-1\"))"
+now = "assert_eq!(ctx.backend_id, None)"
+reason = "likewise, for the backend"
+agreed = "Florentin Dubois, who chose to fix this defect and to change its tests (2026-12-24)"

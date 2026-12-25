@@ -32,7 +32,7 @@ mod sessions;
 
 pub use sessions::{
     BUFFERS_PER_REQUEST, BUFFERS_PER_SESSION, Evictions, ListenToken, SessionManager, SessionToken,
-    subnet_key,
+    TIME_TO_SPEAK, subnet_key,
 };
 use sessions::{EvictionRound, Room};
 #[cfg(test)]
@@ -332,6 +332,7 @@ impl<S> Admission<S> {
             missing,
             1,
             self.evict_on_queue_full,
+            sessions.newcomers_spared(worker.pool_capacity),
             None,
             worker.turn_start,
         );
@@ -625,9 +626,10 @@ impl<S> Admission<S> {
     /// lock a worker out (sozu-proxy/sozu#1960). Sessions that have spoken are
     /// evicted only with `evict_on_queue_full`, least recently active first,
     /// and only once no silent one can make room, not even one accepted during
-    /// this turn. Nothing is evicted during a soft stop: it defeats the
-    /// shutting-down semantics and is wasted work on a worker that is winding
-    /// down.
+    /// this turn, save a few new clients that keep their session
+    /// ([`SessionManager::newcomers_spared`]). Nothing is evicted during a soft
+    /// stop: it defeats the shutting-down semantics and is wasted work on a
+    /// worker that is winding down.
     ///
     /// The eligibility cutoff is [`WorkerFacts::turn_start`]: a session
     /// accepted before it has had that poll to show its first bytes, one
@@ -664,6 +666,7 @@ impl<S> Admission<S> {
             missing,
             sessions.eviction_batch(worker.pool_capacity),
             self.evict_on_queue_full,
+            sessions.newcomers_spared(worker.pool_capacity),
             None,
             worker.turn_start,
         );
@@ -750,6 +753,8 @@ impl<S> Admission<S> {
             missing,
             sessions.eviction_batch(worker.pool_capacity),
             self.evicts_active_sessions_for(session),
+            // This client has spoken: it goes before any that has not.
+            0,
             Some(token),
             worker.turn_start,
         );
@@ -893,18 +898,19 @@ mod tests {
         }
 
         fn open_silent_session(&mut self) -> Token {
-            self.open_session(Some(self.now), 0)
+            self.open_session(Some(self.now), BUFFERS_PER_SESSION, 0)
         }
 
         /// A session whose client has sent something, and may need this many
         /// more buffers for it.
         fn open_active_session(&mut self, buffers_to_serve: usize) -> Token {
-            self.open_session(None, buffers_to_serve)
+            self.open_session(None, BUFFERS_PER_SESSION, buffers_to_serve)
         }
 
         fn open_session(
             &mut self,
             silent_since: Option<Instant>,
+            pool_buffers: usize,
             buffers_to_serve: usize,
         ) -> Token {
             let mut sessions = self.sessions.borrow_mut();
@@ -914,7 +920,7 @@ mod tests {
                 token,
                 silent_since,
                 last_event: self.now,
-                pool_buffers: BUFFERS_PER_SESSION,
+                pool_buffers,
                 buffers_to_serve,
             })));
             sessions.incr();
@@ -965,6 +971,24 @@ mod tests {
             self.admission
                 .poll_timeout(self.now, true, &self.sessions.borrow())
         }
+
+        /// A connection comes during this turn, and finds no room: the session
+        /// that is closed for it. The room stays free.
+        fn closed_for_a_connection(&mut self) -> Token {
+            self.queue(0);
+            self.admission.start_pass();
+            let tokens = match self.next_step() {
+                Some(Step::Evict(tokens)) => tokens,
+                step => panic!("a session must be closed, got {step:?}"),
+            };
+            self.close(&tokens);
+            assert!(
+                matches!(self.next_step(), Some(Step::Create(_))),
+                "one session is enough"
+            );
+            assert_eq!(tokens.len(), 1);
+            tokens.into_iter().next().expect("one session was closed")
+        }
     }
 
     /// The step that follows an eviction is about the connection the room was
@@ -992,6 +1016,134 @@ mod tests {
             step => panic!("there is room for the connection in hand, got {step:?}"),
         }
         assert_eq!(worker.admission.queued(), 1);
+    }
+
+    /// With `evict_on_queue_full`, a client accepted a moment ago keeps its
+    /// place, and the least recently active session goes. A worker of twenty
+    /// sessions does that for two clients: past that number, or past
+    /// [`TIME_TO_SPEAK`], the oldest silent session goes first.
+    #[test]
+    fn a_new_client_has_the_time_to_speak_while_active_sessions_can_make_room() {
+        let mut worker = Worker::new(20, true);
+        let least_active = worker.open_active_session(0);
+        worker.now += Duration::from_secs(1);
+        for _ in 0..17 {
+            worker.open_active_session(0);
+        }
+        let first = worker.open_silent_session();
+        worker.now += Duration::from_millis(1);
+        let second = worker.open_silent_session();
+
+        assert_eq!(worker.closed_for_a_connection(), least_active);
+        worker.now += Duration::from_millis(1);
+        worker.open_silent_session();
+        assert_eq!(
+            worker.closed_for_a_connection(),
+            first,
+            "the third new client is one too many"
+        );
+        worker.open_active_session(0);
+        worker.now += TIME_TO_SPEAK;
+        assert_eq!(
+            worker.closed_for_a_connection(),
+            second,
+            "a client that had the time to speak and did not goes first"
+        );
+    }
+
+    /// More new clients than the worker spares, all accepted during this turn:
+    /// one of them is closed on the next turn, not a session that has spoken on
+    /// this one.
+    #[test]
+    fn new_clients_past_those_spared_are_judged_on_the_next_turn() {
+        let mut worker = Worker::new(20, true);
+        for _ in 0..17 {
+            worker.open_active_session(0);
+        }
+        worker.next_turn();
+        let new: Vec<Token> = (0..3).map(|_| worker.open_silent_session()).collect();
+        worker.queue(1);
+
+        assert!(worker.next_step().is_none());
+        assert_eq!(worker.poll_timeout(), Some(Duration::ZERO));
+        assert_eq!(worker.sessions.borrow().nb_connections, 20);
+
+        worker.now += Duration::from_millis(1);
+        assert!(new.contains(&worker.closed_for_a_connection()));
+    }
+
+    /// A new client keeps its place only if the sessions that have spoken can
+    /// give back what is missing: those in their TLS handshake hold no buffer.
+    #[test]
+    fn a_new_client_goes_where_active_sessions_make_no_room() {
+        let mut worker = Worker::new(20, true);
+        for _ in 0..10 {
+            worker.open_session(None, 0, 0);
+        }
+        let new = worker.open_silent_session();
+        worker.free_buffers = 0;
+        worker.now += Duration::from_millis(1);
+
+        assert_eq!(worker.closed_for_a_connection(), new);
+    }
+
+    /// Without `evict_on_queue_full`, no session that has spoken makes room: the
+    /// new client does, from the turn after the one it came on.
+    #[test]
+    fn a_new_client_goes_first_without_the_knob() {
+        let mut worker = Worker::new(20, false);
+        for _ in 0..19 {
+            worker.open_active_session(0);
+        }
+        let new = worker.open_silent_session();
+        worker.now += Duration::from_millis(1);
+
+        assert_eq!(worker.closed_for_a_connection(), new);
+    }
+
+    /// The time to speak is only kept from the next connections. A client that
+    /// has spoken, and lacks buffers, takes those of one that has not.
+    #[test]
+    fn a_client_that_has_spoken_goes_before_a_new_one() {
+        let mut worker = Worker::new(20, true);
+        for _ in 0..18 {
+            worker.open_active_session(0);
+        }
+        let speaks = worker.open_session(None, 0, BUFFERS_PER_SESSION);
+        let new = worker.open_silent_session();
+        worker.free_buffers = 0;
+        worker.now += Duration::from_millis(1);
+
+        let session = worker.sessions.borrow().slab[speaks.0].clone();
+        let facts = worker.facts();
+        let (tokens, _) = worker
+            .admission
+            .evictions_to_serve(&*session.borrow(), facts, &worker.sessions.borrow())
+            .expect("other sessions hold the buffers it lacks");
+        assert_eq!(tokens, HashSet::from([new]));
+    }
+
+    /// The look behind the gate spares the new clients that the next eviction
+    /// spares: the gate opens on this turn, and does not wait for the next one
+    /// to judge a client that keeps its place anyway.
+    #[test]
+    fn a_new_client_of_this_turn_does_not_keep_the_gate_closed() {
+        let mut worker = Worker::new(20, true);
+        for _ in 0..19 {
+            worker.open_active_session(0);
+        }
+        worker.open_silent_session();
+        worker.sessions.borrow_mut().can_accept = false;
+        let accept_now = worker
+            .admission
+            .listener_ready(LISTENER, &worker.sessions.borrow());
+        assert!(!accept_now, "the gate is closed");
+
+        let facts = worker.facts();
+        worker
+            .admission
+            .look_behind_the_gate(worker.now, facts, &mut worker.sessions.borrow_mut());
+        assert!(worker.sessions.borrow().can_accept);
     }
 
     /// The slab can be further over its gate than one round of evictions

@@ -807,6 +807,15 @@ mod tests {
             assert_eq!(tail(&[&end], 9), 0);
         }
 
+        /// A peer may take frames longer than 64 KiB: each of the three octets
+        /// of the length counts.
+        #[test]
+        fn a_long_frame_is_measured_whole() {
+            let data = frame(0, 0, &[b'x'; 0x01_02_03]);
+            let rst = frame(3, 0, &8u32.to_be_bytes());
+            assert_eq!(tail(&[&data, &rst], 10), data.len() - 10);
+        }
+
         /// RFC 9113 §6.10: nothing may come between a HEADERS without
         /// END_HEADERS and its last CONTINUATION, so a cut anywhere in the
         /// block, a frame boundary inside it included, owes the whole rest.
@@ -861,6 +870,24 @@ mod tests {
             );
         }
 
+        /// A store may hold nothing. The walk goes past its slice as past any
+        /// other, once, wherever it stands.
+        #[test]
+        fn an_empty_slice_is_passed() {
+            let data = frame(0, 0, b"abcdef");
+            let rst = frame(3, 0, &8u32.to_be_bytes());
+            let (head, rest) = data.split_at(4);
+            let (header, payload) = rest.split_at(5);
+            let blocks: [&[u8]; 8] = [b"", head, b"", header, b"", payload, b"", &rst];
+            let total = data.len() + rst.len();
+            for written in 0..=total {
+                let expected = tail(&[&data, &rst], written);
+                assert_eq!(tail(&blocks, written), expected, "{written} octets left");
+            }
+            let slices: Vec<IoSlice> = blocks.iter().map(|block| IoSlice::new(block)).collect();
+            assert_eq!(frame_tail_walk(&slices, total - 1), (1, blocks.len()));
+        }
+
         #[test]
         fn an_end_headers_headers_frame_closes_its_block() {
             let headers = frame(1, 0x4 | 0x1, b"hpack");
@@ -868,6 +895,27 @@ mod tests {
             assert_eq!(tail(&[&headers, &rst], headers.len()), 0);
         }
     }
+
+    /// A peer may take frames longer than 64 KiB: each of the three octets of the
+    /// length counts.
+    #[test]
+    fn queued_data_payload_measures_a_long_frame() {
+        let mut frame = vec![1, 2, 3, 0, 0, 0, 0, 0, 1];
+        frame.resize(frame.len() + 0x01_02_03, b'x');
+        let mut buf = vec![0u8; frame.len()];
+        let kawa = kawa_with_out(&mut buf, &frame, &[]);
+        assert_eq!(queued_data_payload(&kawa), 0x01_02_03);
+    }
+
+    /// A HEADERS frame may hold no octet of its field block, all of it being in
+    /// the CONTINUATION frames behind.
+    #[test]
+    fn holds_header_frame_finds_an_empty_one() {
+        let mut buf = vec![0u8; 64];
+        let kawa = kawa_with_out(&mut buf, &[0, 0, 0, 1, 1, 0, 0, 0, 1], &[]);
+        assert!(holds_header_frame(&kawa));
+    }
+
     /// `holds_header_frame` finds a field block behind DATA frames, split
     /// across stores anywhere, and answers `false` for DATA and RST_STREAM
     /// alone (sozu-proxy/sozu#1627).

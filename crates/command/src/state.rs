@@ -176,6 +176,41 @@ fn listener_rollback_key(proxy: ListenerType, key: &ListenerKey) -> String {
     format!("listener:{proxy:?}:{key}")
 }
 
+/// What takes an order back: its inverse and, when the order removes an HTTP or HTTPS
+/// frontend, the place that this frontend had among the others.
+///
+/// [`ConfigState::undo_for`] makes one before the order, and [`ConfigState::undo`]
+/// applies it. The inverse alone adds the frontend again behind every other one, and the
+/// place of a frontend decides whether its rule answers a request
+/// ([`ConfigState::http_fronts_order`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Undo {
+    /// The inverse, which a worker takes like any other order.
+    #[serde(flatten)]
+    pub request: Request,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    place: Option<FrontendPlace>,
+}
+
+/// An order that has no place to give back.
+impl From<Request> for Undo {
+    fn from(request: Request) -> Self {
+        Self {
+            request,
+            place: None,
+        }
+    }
+}
+
+/// The numbers that placed a frontend in a [`ConfigState`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct FrontendPlace {
+    /// `None` in a state that an older release wrote, and that numbered nothing.
+    arrival: Option<u64>,
+    /// The number of each regex segment that its hostname crosses.
+    segments: BTreeMap<String, u64>,
+}
+
 /// Why a UDP cluster and a backend with a `unix_path` never meet in the state.
 const UDP_UNIX_BACKEND_REFUSED: &str = "a UDP cluster cannot use unix_path backends";
 
@@ -408,7 +443,8 @@ pub struct ConfigState {
     /// numbers, and [`Self::produce_initial_state`] and
     /// [`Self::write_requests_to_file`] follow it.
     ///
-    /// Mutations must go through [`Self::dispatch`]. A state written by an
+    /// Mutations must go through [`Self::dispatch`], or through [`Self::undo`],
+    /// which gives a removed frontend its number back. A state written by an
     /// older release numbers nothing: its frontends are replayed in key
     /// order, ahead of the frontends added since. The numbers are not
     /// configuration: [`Self::hash_state`] and `==` leave them out, and a state
@@ -981,6 +1017,119 @@ impl ConfigState {
         };
 
         inverse.map(Into::into)
+    }
+
+    /// What takes `request` back, once this state has accepted it: the inverse of
+    /// [`Self::rollback_for`], and the place of the frontend that it removes. Call it
+    /// before [`Self::dispatch`].
+    pub fn undo_for(&self, request: &RequestType) -> Option<Undo> {
+        let inverse = self.rollback_for(request)?;
+        let place = match request {
+            RequestType::RemoveHttpFrontend(front)
+            | RequestType::RemoveHttpFrontendWithHeaderPredicates(front) => {
+                self.place_of(front, ObjectKind::HttpFrontend)
+            }
+            RequestType::RemoveHttpsFrontend(front)
+            | RequestType::RemoveHttpsFrontendWithHeaderPredicates(front) => {
+                self.place_of(front, ObjectKind::HttpsFrontend)
+            }
+            _ => None,
+        };
+        Some(Undo {
+            request: inverse,
+            place,
+        })
+    }
+
+    /// The place of the frontend that this state holds under the route key of `front`.
+    fn place_of(&self, front: &RequestHttpFrontend, kind: ObjectKind) -> Option<FrontendPlace> {
+        let (fronts, order, segments, others) = if matches!(kind, ObjectKind::HttpsFrontend) {
+            (
+                &self.https_fronts,
+                &self.https_fronts_order,
+                &self.https_regex_segments_order,
+                [&self.http_fronts_order, &self.http_regex_segments_order],
+            )
+        } else {
+            (
+                &self.http_fronts,
+                &self.http_fronts_order,
+                &self.http_regex_segments_order,
+                [&self.https_fronts_order, &self.https_regex_segments_order],
+            )
+        };
+        let key = front.to_string();
+        let crossed = regex_segments(fronts.get(&key)?);
+        let mut segments = Cow::Borrowed(segments);
+        if segments.is_empty() && !crossed.is_empty() {
+            // The removal gives them these numbers first (`Self::remove_frontend_from`).
+            let mut next_order = self.next_front_order;
+            number_inherited_segments(fronts, order, segments.to_mut(), others, &mut next_order);
+        }
+        Some(FrontendPlace {
+            arrival: order.get(&key).copied(),
+            segments: crossed
+                .into_iter()
+                .filter_map(|segment| {
+                    let number = *segments.get(&segment)?;
+                    Some((segment, number))
+                })
+                .collect(),
+        })
+    }
+
+    /// Take back an order that this state accepted, with what [`Self::undo_for`] gave
+    /// before it. A frontend comes back to the place that it had: ahead of those that
+    /// were added behind it, the ones added since included.
+    ///
+    /// The regex segments of its hostname are back to their places too. One that a
+    /// frontend added since crosses as well is a single entry of the trie, and takes the
+    /// older of its two places. An addition taken back likewise leaves the segment that
+    /// it created where it is, once another frontend crosses it: so does the trie.
+    pub fn undo(&mut self, undo: &Undo) -> Result<(), StateError> {
+        self.dispatch(&undo.request)?;
+        let Some(place) = &undo.place else {
+            return Ok(());
+        };
+        let (front, order, segments) = match &undo.request.request_type {
+            Some(
+                RequestType::AddHttpFrontend(front)
+                | RequestType::AddHttpFrontendWithSilentClose(front)
+                | RequestType::AddHttpFrontendWithAnswer(front)
+                | RequestType::AddHttpFrontendWithHeaderPredicates(front),
+            ) => (
+                front,
+                &mut self.http_fronts_order,
+                &mut self.http_regex_segments_order,
+            ),
+            Some(
+                RequestType::AddHttpsFrontend(front)
+                | RequestType::AddHttpsFrontendWithSilentClose(front)
+                | RequestType::AddHttpsFrontendWithAnswer(front)
+                | RequestType::AddHttpsFrontendWithHeaderPredicates(front),
+            ) => (
+                front,
+                &mut self.https_fronts_order,
+                &mut self.https_regex_segments_order,
+            ),
+            _ => {
+                debug_assert!(false, "only an HTTP or HTTPS frontend has a place");
+                return Ok(());
+            }
+        };
+        let key = front.to_string();
+        match place.arrival {
+            Some(arrival) => order.insert(key, arrival),
+            None => order.remove(&key),
+        };
+        for (segment, number) in &place.segments {
+            if let Some(current) = segments.get_mut(segment) {
+                *current = (*current).min(*number);
+            }
+        }
+        #[cfg(debug_assertions)]
+        self.check_invariants();
+        Ok(())
     }
 
     /// Give an HTTP or HTTPS frontend removal the `position` of the frontend
@@ -4850,6 +4999,10 @@ impl ConfigState {
                 let tcp_fronts = self.tcp_fronts.get(cluster_id);
                 if let Some(tcp_fronts) = tcp_fronts.filter(|list| !list.is_empty()) {
                     tcp_fronts.iter().collect::<BTreeSet<_>>().hash(&mut hasher)
+                }
+                let udp_fronts = self.udp_fronts.get(cluster_id);
+                if let Some(udp_fronts) = udp_fronts.filter(|list| !list.is_empty()) {
+                    udp_fronts.iter().collect::<BTreeSet<_>>().hash(&mut hasher)
                 }
                 (cluster_id.to_owned(), hasher)
             })
@@ -9206,9 +9359,46 @@ mod tests {
         assert!(state.udp_fronts.is_empty());
     }
 
+    /// `sozu cluster list` compares the workers with the main process by these
+    /// hashes, and the order in which a cluster got its frontends is no difference.
+    ///
+    /// TO SEE THIS RED: leave the UDP frontends out of
+    /// [`ConfigState::hash_state`], or hash their list as it is.
+    #[test]
+    fn the_hash_of_a_cluster_covers_its_udp_frontends() {
+        let front = |port, owner: Option<&str>| RequestUdpFrontend {
+            cluster_id: "cluster_1".to_owned(),
+            address: SocketAddress::new_v4(127, 0, 0, 1, port),
+            tags: owner
+                .map(|owner| ("owner".to_owned(), owner.to_owned()))
+                .into_iter()
+                .collect(),
+        };
+        let hashes = |fronts: &[RequestUdpFrontend]| {
+            let mut state = ConfigState::new();
+            add_tcp_test_cluster(&mut state, "cluster_1");
+            for front in fronts {
+                let order = RequestType::AddUdpFrontend(front.to_owned());
+                state.dispatch(&order.into()).expect("a valid order");
+            }
+            state.hash_state()
+        };
+        let (dns, ntp) = (front(53, None), front(123, None));
+
+        assert_ne!(hashes(&[]), hashes(std::slice::from_ref(&dns)));
+        assert_ne!(
+            hashes(std::slice::from_ref(&dns)),
+            hashes(&[front(53, Some("infra"))])
+        );
+        assert_eq!(
+            hashes(&[dns.to_owned(), ntp.to_owned()]),
+            hashes(&[ntp, dns])
+        );
+    }
+
     /// Up to 2.3 the removals left an empty list, which a hot upgrade hands over.
     ///
-    /// TO SEE THIS RED: delete one of the two `filter` calls of
+    /// TO SEE THIS RED: delete one of the `filter` calls of
     /// [`ConfigState::hash_state`], or compare the lists of
     /// [`ConfigState::generate_requests`] without `non_empty`.
     #[test]
@@ -11081,6 +11271,215 @@ mod tests {
         assert!(
             counted > 0 && regex_removals > 0,
             "the sequences must remove regex rules and build the counts for this test to mean anything"
+        );
+    }
+
+    /// `undo` as the next main process reads it after an upgrade.
+    fn handed_over(undo: &Undo) -> Undo {
+        let json = serde_json::to_string(undo).expect("serialize the undo");
+        serde_json::from_str(&json).expect("deserialize the undo")
+    }
+
+    /// The removal of a rule that every worker refuses is taken back. Its place decides
+    /// what answers: the rule that is ahead of the open one stays there, in a `PRE` list,
+    /// in a `POST` list, among the path rules of a hostname and between two regex
+    /// hostnames, on both protocols, whatever was added since.
+    ///
+    /// To SEE THIS RED: in `ConfigState::undo`, return after the dispatch. The protected
+    /// rule comes back last.
+    #[test]
+    fn a_frontend_whose_removal_is_taken_back_keeps_its_place() {
+        let admin = PathRule::prefix("/admin");
+        let any = PathRule::regex("/.*");
+        for https in [false, true] {
+            for (position, ahead, behind) in [
+                (RulePosition::Pre, ("p.test", &admin), ("*.test", &any)),
+                (RulePosition::Post, ("p.test", &admin), ("*.test", &any)),
+                (RulePosition::Tree, ("p.test", &any), ("p.test", &admin)),
+                (
+                    RulePosition::Tree,
+                    (PROTECTED_REGEX_HOSTNAME, &admin),
+                    (OPEN_REGEX_HOSTNAME, &any),
+                ),
+            ] {
+                let front = |hostname: &str, path: &PathRule| RequestHttpFrontend {
+                    position: position.into(),
+                    ..regex_test_front(https, hostname, path.to_owned())
+                };
+                let ahead = front(ahead.0, ahead.1);
+                let behind = front(behind.0, behind.1);
+                let since = front(&behind.hostname, &PathRule::prefix("/since"));
+                let mut state = state_with_cluster();
+                dispatch_ok(&mut state, add_front(https, &ahead));
+                dispatch_ok(&mut state, add_front(https, &behind));
+                let removal = remove_front(https, &ahead);
+                let undo = state.undo_for(&removal).expect("a removal has an inverse");
+                dispatch_ok(&mut state, removal);
+                dispatch_ok(&mut state, add_front(https, &since));
+                state
+                    .undo(&handed_over(&undo))
+                    .expect("the frontend comes back");
+                let expected = [&ahead, &behind, &since].map(|front| replayed_route(https, front));
+                assert_eq!(replayed_routes(&state), expected, "{position:?} rules");
+            }
+        }
+    }
+
+    /// A regex segment leaves with its only frontend, and a second one creates it again
+    /// before it is removed too. Both removals are taken back, in either order: the
+    /// segment is where the first frontend had put it, ahead of the one created since.
+    ///
+    /// To SEE THIS RED: in `ConfigState::undo`, give a segment the number of the undo
+    /// whatever it has now. The undo of the second removal moves it to the end.
+    #[test]
+    fn a_regex_segment_takes_the_oldest_place_that_its_frontends_gave_it() {
+        let front = |hostname: &str| regex_test_front(false, hostname, PathRule::prefix("/"));
+        let [first, second, other] = ["/a+/.a.test", "x./a+/.a.test", "/b+/.a.test"].map(front);
+        for undone_in_order in [true, false] {
+            let mut state = state_with_cluster();
+            dispatch_ok(&mut state, add_front(false, &first));
+            dispatch_ok(&mut state, add_front(false, &other));
+            let mut undos = Vec::new();
+            for order in [
+                remove_front(false, &first),
+                add_front(false, &second),
+                remove_front(false, &second),
+            ] {
+                undos.extend(state.undo_for(&order));
+                dispatch_ok(&mut state, order);
+            }
+            // The addition stands.
+            undos.remove(1);
+            if !undone_in_order {
+                undos.reverse();
+            }
+            for undo in &undos {
+                state.undo(undo).expect("a removal is taken back");
+            }
+            let segments: Vec<&str> = state
+                .http_fronts_in_replay_order(None)
+                .map(|front| front.hostname.trim_start_matches("x."))
+                .collect();
+            assert_eq!(
+                segments,
+                ["/a+/.a.test", "/a+/.a.test", "/b+/.a.test"],
+                "undone in order: {undone_in_order}"
+            );
+        }
+    }
+
+    /// Without the place, which a main process that predates it leaves out, the undo is
+    /// its inverse alone.
+    #[test]
+    fn an_undo_without_a_place_is_its_inverse() {
+        let front = ordered_front("a.test", PathRule::prefix("/"), RulePosition::Pre);
+        let mut state = state_with_cluster();
+        dispatch_ok(&mut state, add_front(false, &front));
+        let undo = state
+            .undo_for(&remove_front(false, &front))
+            .expect("a removal has an inverse");
+        assert!(undo.place.is_some(), "a frontend has a place");
+        let inverse = serde_json::to_string(&undo.request).expect("serialize the inverse");
+        let read: Undo = serde_json::from_str(&inverse).expect("an undo without a place");
+        assert_eq!(read, Undo::from(undo.request));
+    }
+
+    /// Some orders are taken back once other ones were given, in any order: nothing is left
+    /// of them, and the state replays what the other ones alone make of it. Random rules,
+    /// most of them in the trie, on hostnames that share regex segments, on both protocols.
+    /// Now and then, the state is one that an older release wrote, and numbers nothing.
+    ///
+    /// Two orders on one object are taken back from the newest, which is up to the caller,
+    /// and [`ConfigState::undo`] says what an addition can leave of a regex segment: the
+    /// walk does neither.
+    ///
+    /// To SEE THIS RED: in `ConfigState::undo`, leave its new number to a frontend that had
+    /// none. In `ConfigState::place_of`, do not call `number_inherited_segments`.
+    #[test]
+    fn the_orders_taken_back_leave_no_trace_over_random_changes() {
+        const HOSTNAMES: [&str; 5] = [
+            "/a+/.example.com",
+            "x./a+/.example.com",
+            "/b+/.example.com",
+            "x./b+/.example.com",
+            "www.example.com",
+        ];
+        let numberless = |state: &ConfigState| ConfigState {
+            clusters: state.clusters.to_owned(),
+            http_fronts: state.http_fronts.to_owned(),
+            https_fronts: state.https_fronts.to_owned(),
+            ..ConfigState::new()
+        };
+
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut draw = |bound: usize| -> usize {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        let (mut taken_back, mut moved) = (0_usize, 0_usize);
+        // The state without the orders that are taken back.
+        let mut state = state_with_cluster();
+        for step in 0..800 {
+            if draw(4) == 0 {
+                state = numberless(&state);
+            }
+            let mut changed = state.to_owned();
+            let mut undos: Vec<(String, Undo)> = Vec::new();
+            for _ in 0..=draw(8) {
+                let https = draw(4) == 0;
+                let hostname = HOSTNAMES[draw(HOSTNAMES.len())];
+                let position = [RulePosition::Pre, RulePosition::Tree][draw(5).min(1)];
+                let front = RequestHttpFrontend {
+                    position: position.into(),
+                    ..regex_test_front(https, hostname, PathRule::prefix("/"))
+                };
+                let route = replayed_route(https, &front);
+                if undos.iter().any(|(other, _)| *other == route) {
+                    continue;
+                }
+                let is_addition = draw(2) == 0;
+                let order = if is_addition {
+                    add_front(https, &front)
+                } else {
+                    remove_front(https, &front)
+                };
+                let undo = changed.undo_for(&order);
+                let order = order.into();
+                let is_accepted = changed.dispatch(&order).is_ok();
+                let may_leave_a_segment = is_addition && hostname.contains('/');
+                if is_accepted && !may_leave_a_segment && draw(3) != 0 {
+                    undos.push((route, undo.expect("an inverse")));
+                } else {
+                    assert_eq!(
+                        state.dispatch(&order).is_ok(),
+                        is_accepted,
+                        "an order on another object does not depend on them"
+                    );
+                }
+            }
+            let mut without_places = changed.to_owned();
+            while !undos.is_empty() {
+                let (_, undo) = undos.swap_remove(draw(undos.len()));
+                changed.undo(&handed_over(&undo)).expect("it is taken back");
+                without_places
+                    .undo(&undo.request.into())
+                    .expect("it is taken back");
+                taken_back += 1;
+            }
+            assert_eq!(
+                replayed_routes(&changed),
+                replayed_routes(&state),
+                "at step {step}"
+            );
+            assert_eq!(configuration(&changed), configuration(&state));
+            moved += usize::from(replayed_routes(&without_places) != replayed_routes(&state));
+            state = changed;
+        }
+        assert!(
+            taken_back > 500 && moved > 50,
+            "{taken_back} orders were taken back, and the inverses alone moved a rule {moved} times"
         );
     }
 

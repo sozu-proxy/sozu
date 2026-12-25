@@ -94,7 +94,7 @@ fn raw_read_all(stream: &mut TcpStream) -> String {
 /// elapses. Returns `true` if no connection arrived (attack was rejected
 /// before reaching the backend), `false` if sozu forwarded the attack.
 ///
-/// Each underlying `accept()` call already blocks up to 100 ms via the
+/// Each underlying `accept()` call already blocks up to `EVENT_BUDGET` via the
 /// listener's `SO_RCVTIMEO`, so this loop replaces the legacy
 /// `thread::sleep(200 ms)` + single `accept(0)` pattern with a deadline-
 /// based wait (CLAUDE.md: "Prefer `repeat_until_error_or` / explicit
@@ -119,7 +119,8 @@ fn assert_attack_not_forwarded(label: &str, backend: &mut SyncBackend, deadline:
 /// The full window is always drained rather than stopping at the first
 /// complete head, because these assertions are about bytes that must NOT
 /// appear: stopping early would let a late segment carry them past the test.
-/// Each `receive` costs at most the accepted stream's 100 ms read timeout.
+/// Each `receive` costs at most the accepted stream's read timeout, `EVENT_BUDGET`,
+/// so the drain may last that much longer than `window`.
 fn backend_drain(backend: &mut SyncBackend, client_id: usize, window: Duration) -> String {
     let start = Instant::now();
     let mut received = String::new();
@@ -1872,50 +1873,14 @@ const LINGER_UPLOAD_REST: usize = 2 * 1024 * 1024;
 /// sozu's socket when sozu closes.
 const LINGER_RESPONSE_BODY: usize = 1024 * 1024;
 
-/// The client keeps sending the body while it reads an early, complete
-/// response. RFC 9112 §9.6: a server that closes while the client may still
-/// be sending must half-close and keep reading for a while, or the reset its
-/// close provokes can destroy the response before the client reads it.
-fn try_h1_early_response_survives_the_rest_of_the_upload() -> State {
-    let label = "EARLY-RESPONSE-LINGER";
-    let front_address = create_local_address();
-
-    let (config, listeners, state) = Worker::empty_config();
-    let (mut worker, mut backends) =
-        setup_sync_test(label, config, listeners, state, front_address, 1, false);
-    let mut backend = backends.pop().unwrap();
-    backend.connect();
-
-    let first_part = "0123456789";
-    let head = format!(
-        "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
-        first_part.len() + LINGER_UPLOAD_REST
-    );
-    let mut stream = raw_connect(front_address);
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    stream
-        .write_all(format!("{head}{first_part}").as_bytes())
-        .expect("write the request head and the start of its body");
-
-    if !backend_accepts_within(&mut backend, 0, Duration::from_secs(2)) {
-        println!("{label}: the upload never reached the backend");
-        worker.soft_stop();
-        worker.wait_for_server_stop();
-        return State::Fail;
-    }
-    let upload = backend_drain(&mut backend, 0, Duration::from_millis(300));
-    if !upload.contains("POST /upload HTTP/1.1") {
-        println!("{label}: the backend did not receive the upload head: {upload:?}");
-        worker.soft_stop();
-        worker.wait_for_server_stop();
-        return State::Fail;
-    }
-
+/// The backend of an upload that has begun answers it early; the client keeps
+/// sending the body while it reads the response, up to the end of its
+/// connection. Returns what it received, and how the connection ended.
+fn answer_early_and_go_on_with_the_upload(
+    label: &str,
+    backend: &mut SyncBackend,
+    mut stream: TcpStream,
+) -> (Vec<u8>, std::io::Result<()>) {
     // The early, complete, keep-alive response, written whole by its own
     // thread: sozu takes it only as fast as the client reads.
     let mut upstream = backend
@@ -1991,6 +1956,54 @@ fn try_h1_early_response_survives_the_rest_of_the_upload() -> State {
         "{label}: sent {sent} of {LINGER_UPLOAD_REST} body bytes (write error: {write_error:?}), backend response written: {response_written:?}, received {} bytes, end: {end:?}",
         received.len()
     );
+    (received, end)
+}
+
+/// The client keeps sending the body while it reads an early, complete
+/// response. RFC 9112 §9.6: a server that closes while the client may still
+/// be sending must half-close and keep reading for a while, or the reset its
+/// close provokes can destroy the response before the client reads it.
+fn try_h1_early_response_survives_the_rest_of_the_upload() -> State {
+    let label = "EARLY-RESPONSE-LINGER";
+    let front_address = create_local_address();
+
+    let (config, listeners, state) = Worker::empty_config();
+    let (mut worker, mut backends) =
+        setup_sync_test(label, config, listeners, state, front_address, 1, false);
+    let mut backend = backends.pop().unwrap();
+    backend.connect();
+
+    let first_part = "0123456789";
+    let head = format!(
+        "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+        first_part.len() + LINGER_UPLOAD_REST
+    );
+    let mut stream = raw_connect(front_address);
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .write_all(format!("{head}{first_part}").as_bytes())
+        .expect("write the request head and the start of its body");
+
+    if !backend_accepts_within(&mut backend, 0, Duration::from_secs(2)) {
+        println!("{label}: the upload never reached the backend");
+        worker.soft_stop();
+        worker.wait_for_server_stop();
+        return State::Fail;
+    }
+    let upload = backend_drain(&mut backend, 0, Duration::from_millis(300));
+    if !upload.contains("POST /upload HTTP/1.1") {
+        println!("{label}: the backend did not receive the upload head: {upload:?}");
+        worker.soft_stop();
+        worker.wait_for_server_stop();
+        return State::Fail;
+    }
+
+    let (received, end) = answer_early_and_go_on_with_the_upload(label, &mut backend, stream);
 
     worker.soft_stop();
     worker.wait_for_server_stop();
@@ -2026,6 +2039,66 @@ fn test_h1_early_response_survives_the_rest_of_the_upload() {
             3,
             "H1: an early response reaches a client that keeps sending its body",
             try_h1_early_response_survives_the_rest_of_the_upload,
+        ),
+        State::Success,
+    );
+}
+
+/// The same exchange with a worker that is asked to stop before the backend
+/// answers. The client was cut with a reset as soon as Sōzu had written the
+/// response, part of which it had not read yet.
+///
+/// TO SEE THIS RED: in `ConnectionH1::handle_write`
+/// (`crates/lib/src/protocol/mux/h1.rs`), take the `closing-context` exit
+/// whenever the stream is closing.
+fn try_h1_early_response_survives_the_rest_of_the_upload_during_a_soft_stop() -> State {
+    let label = "EARLY-RESPONSE-DRAIN";
+    let front_address = create_local_address();
+    let (config, listeners, state) = Worker::empty_config();
+    let (mut worker, mut backends) =
+        setup_sync_test(label, config, listeners, state, front_address, 1, false);
+    let mut backend = backends.pop().unwrap();
+    backend.connect();
+
+    let mut stream = raw_connect(front_address);
+    let timeout = Some(Duration::from_secs(5));
+    stream.set_write_timeout(timeout).unwrap();
+    stream.set_read_timeout(timeout).unwrap();
+    let start = format!(
+        "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\nstart",
+        "start".len() + LINGER_UPLOAD_REST
+    );
+    stream.write_all(start.as_bytes()).unwrap();
+    let begun = backend_accepts_within(&mut backend, 0, Duration::from_secs(2))
+        && backend_drain(&mut backend, 0, Duration::from_millis(300)).ends_with("start");
+    assert!(begun, "the backend must get the start of the upload");
+
+    worker.soft_stop();
+    // Two ticks of the drain: the session knows that it must close.
+    thread::sleep(Duration::from_millis(200));
+    let (received, end) = answer_early_and_go_on_with_the_upload(label, &mut backend, stream);
+    worker.wait_for_server_stop();
+
+    let text = String::from_utf8_lossy(&received);
+    let body = text.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+    if text.starts_with("HTTP/1.1 413") && body.len() == LINGER_RESPONSE_BODY && end.is_ok() {
+        State::Success
+    } else {
+        println!(
+            "{label}: {} of the {LINGER_RESPONSE_BODY} octets, end: {end:?}",
+            body.len()
+        );
+        State::Fail
+    }
+}
+
+#[test]
+fn test_h1_early_response_survives_the_rest_of_the_upload_during_a_soft_stop() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H1: an early response reaches a client that keeps sending its body to a worker that stops",
+            try_h1_early_response_survives_the_rest_of_the_upload_during_a_soft_stop,
         ),
         State::Success,
     );
@@ -4314,6 +4387,8 @@ fn try_h1_unframed_request_has_no_body(front: UnframedFront, target: UnframedTar
                     rustls::ClientConnection::new(std::sync::Arc::new(tls_config), server_name)
                         .expect("TLS client connection");
                 let mut tls = rustls::StreamOwned::new(conn, tcp);
+                super::h2_utils::finish_tls_handshake(&mut tls)
+                    .expect("the TLS handshake with sozu completes");
                 unframed_request_case(&label, method, target, &mut tls, &mut backends)
             }
         };
@@ -4400,6 +4475,98 @@ fn test_h1_unframed_request_then_auth_gated_cluster_tls() {
             || try_h1_unframed_request_has_no_body(UnframedFront::Tls, UnframedTarget::AuthGated),
         ),
         State::Success,
+    );
+}
+
+// =========================================================================
+// Test: a request with two framings is the last one of its connection
+//
+// A request may carry both `Content-Length` and `Transfer-Encoding`. RFC 9112
+// §6.1 lets a server refuse it, or read it by its `Transfer-Encoding` alone:
+// "Regardless, the server MUST close the connection after responding to such
+// a request to avoid the potential attacks."
+//
+// Sōzu does the latter, and forwards it without its `Content-Length`. The
+// attack needs a proxy in front of it that reads the request by its length:
+// that proxy forwards what follows the last chunk as the rest of the body. On
+// a connection that stayed open, Sōzu took it for a request, which it routed
+// and answered although no proxy had checked it (CWE-444).
+// =========================================================================
+
+/// Send a request with two framings, and in the same write a request that only
+/// a reader of the last chunk can see. The first is served, its response
+/// announces the close, and nothing comes of the second.
+fn try_h1_two_framings_end_the_connection() -> State {
+    const LAST_CHUNK: &str = "0\r\n\r\n";
+    const HIDDEN: &str = "GET /b/hidden HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let length = format!("Content-Length: {}\r\n", LAST_CHUNK.len() + HIDDEN.len());
+    let chunked = "Transfer-Encoding: chunked\r\n";
+    for (label, framing) in [
+        ("H1-LENGTH-THEN-CHUNKED", format!("{length}{chunked}")),
+        ("H1-CHUNKED-THEN-LENGTH", format!("{chunked}{length}")),
+    ] {
+        let front_address = create_local_address();
+        let back_addresses = [(); 3].map(|()| create_local_address());
+        let mut worker =
+            spawn_unframed_worker(label, UnframedFront::Clear, front_address, back_addresses);
+        let [mut first, mut hidden, _] = back_addresses.map(|address| {
+            let mut backend = SyncBackend::new(label, address, http_ok_response("pong"));
+            backend.connect();
+            backend
+        });
+
+        let request = format!(
+            "POST /a/first HTTP/1.1\r\nHost: localhost\r\n{framing}\r\n{LAST_CHUNK}{HIDDEN}"
+        );
+        let mut client = Client::new(label, front_address, request);
+        client.connect();
+        client.send();
+        let is_served = backend_accepts_within(&mut first, 0, Duration::from_secs(5));
+        let forwarded = backend_drain(&mut first, 0, Duration::from_millis(200));
+        first.send(0);
+        let answer = client
+            .receive_until_eof(Duration::from_secs(5))
+            .unwrap_or_default();
+        let is_closed = !client.is_connected();
+        let is_hidden_served = backend_accepts_within(&mut hidden, 0, Duration::from_millis(300));
+        worker.soft_stop();
+        let is_stopped = worker.wait_for_server_stop();
+
+        let lower = forwarded.to_ascii_lowercase();
+        let is_forwarded_once = request_lines(&forwarded) == ["POST /a/first HTTP/1.1"]
+            && lower.contains("\r\ntransfer-encoding: chunked\r\n")
+            && !lower.contains("\r\ncontent-length:")
+            && forwarded.ends_with(&format!("\r\n\r\n{LAST_CHUNK}"));
+        let is_answered_once = answer.starts_with("HTTP/1.1 200 OK\r\n")
+            && answer.matches("HTTP/1.1 ").count() == 1
+            && answer.contains("\r\nConnection: close\r\n");
+        if !(is_served
+            && is_forwarded_once
+            && is_answered_once
+            && is_closed
+            && !is_hidden_served
+            && is_stopped)
+        {
+            println!(
+                "{label}: served={is_served} closed={is_closed} hidden={is_hidden_served} \
+                 stopped={is_stopped} forwarded={forwarded:?} answer={answer:?}"
+            );
+            return State::Fail;
+        }
+    }
+    State::Success
+}
+
+#[test]
+fn test_h1_two_framings_end_the_connection() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H1: a request with both Content-Length and Transfer-Encoding is \
+             answered, then its connection closes",
+            try_h1_two_framings_end_the_connection
+        ),
+        State::Success
     );
 }
 

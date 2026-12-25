@@ -6,6 +6,7 @@ use std::{
 };
 
 use crate::BUFFER_SIZE;
+use crate::mock::{EVENT_BUDGET, retry_interrupted};
 
 /// HTTP/TCP mock client
 /// Wrapper over a TCP connection
@@ -41,10 +42,10 @@ impl Client {
     pub fn connect(&mut self) {
         let stream = TcpStream::connect(self.address).expect("could not connect");
         stream
-            .set_read_timeout(Some(Duration::from_millis(100)))
+            .set_read_timeout(Some(EVENT_BUDGET))
             .expect("could not set read timeout");
         stream
-            .set_write_timeout(Some(Duration::from_millis(100)))
+            .set_write_timeout(Some(EVENT_BUDGET))
             .expect("could not set write timeout");
         self.stream = Some(stream);
     }
@@ -102,7 +103,7 @@ impl Client {
     /// Write its own request on the TcpStream, returns the number of bytes written
     pub fn send(&mut self) -> Option<usize> {
         match &mut self.stream {
-            Some(stream) => match stream.write(self.request.as_bytes()) {
+            Some(stream) => match retry_interrupted(|| stream.write(self.request.as_bytes())) {
                 Ok(0) => {
                     println!("{} sent nothing", self.name);
                     return Some(0);
@@ -128,7 +129,7 @@ impl Client {
         match &mut self.stream {
             Some(stream) => {
                 let mut buf = [0u8; BUFFER_SIZE];
-                match stream.read(&mut buf) {
+                match retry_interrupted(|| stream.read(&mut buf)) {
                     Ok(0) => {
                         println!("{} received nothing", self.name);
                     }
@@ -165,7 +166,7 @@ impl Client {
         let mut acc: Vec<u8> = Vec::with_capacity(BUFFER_SIZE);
         loop {
             let mut buf = [0u8; BUFFER_SIZE];
-            match stream.read(&mut buf) {
+            match retry_interrupted(|| stream.read(&mut buf)) {
                 Ok(0) => break,
                 Ok(n) => acc.extend_from_slice(&buf[..n]),
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
@@ -191,10 +192,10 @@ impl Client {
     /// socket reads it takes, and count it only once it is whole.
     ///
     /// `receive` counts one response per `read()`, which holds only when the
-    /// whole response lands in a single segment within the 100 ms socket
-    /// timeout `connect` installs. Under load neither is guaranteed: a
-    /// response later than 100 ms is not counted at all, and one split across
-    /// two segments is counted twice. Returns `None`, and counts nothing, when
+    /// whole response lands in a single segment within `EVENT_BUDGET`, the
+    /// socket timeout `connect` installs. Under load neither is guaranteed: a
+    /// later response is not counted at all, and one split across two segments
+    /// is counted twice. Returns `None`, and counts nothing, when
     /// `deadline` elapses, the peer closes, or the bytes read are not exactly
     /// one response.
     pub fn receive_response(&mut self, deadline: Duration) -> Option<String> {
@@ -253,7 +254,7 @@ fn read_one_http_response(reader: &mut impl Read, deadline: Duration) -> Option<
             );
             return None;
         }
-        match reader.read(&mut buf) {
+        match retry_interrupted(|| reader.read(&mut buf)) {
             Ok(0) => {
                 println!(
                     "peer closed after {} bytes, before a complete response",

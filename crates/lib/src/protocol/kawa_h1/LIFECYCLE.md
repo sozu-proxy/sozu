@@ -209,20 +209,21 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   The shutdown refuses a protocol upgrade: the `upgrade` option is dropped
   with every `Upgrade` field it nominates, so the backend answers in
   HTTP/1.1, which it always may (RFC 9110 §7.8), and the client retries
-  the upgrade on a new connection. Keeping it would not upgrade either:
-  `ConnectionH1::handle_write` tests `closing` before it handles a 101, so the
-  client would be switched to a connection that closes at once. Covered by
+  the upgrade on a new connection. Keeping it would begin a tunnel in a
+  worker that stops, which closes it at once or after what is left of the
+  listener's `drain_timeout_seconds`. An upgrade that was forwarded before
+  Sōzu shuts down goes through, under that same rule
+  (`crates/lib/src/protocol/mux/LIFECYCLE.md` §7.7). Covered by
   `a_shutting_down_request_announces_only_the_close` and
   `a_shutting_down_request_does_not_upgrade` (unit, in `editor.rs`). The
-  request-side shutdown branch is unreachable today, and the response-side
-  one is not reached by any known sequence: `Mux::shutting_down_inner`
-  (`crates/lib/src/protocol/mux/mod.rs`) sets `closing` only on an `Unlinked`,
-  non-quiesced stream, whose request and response heads were both already
-  edited, and it closes an idle keep-alive session instead of marking it.
-  Both branches are defensive, for a future caller that sets `closing`
-  before a head is parsed, and only unit tests cover them: measured on
-  2026-09-29 with a probe in both branches, the whole `sozu-e2e` suite
-  never reached them;
+  request-side shutdown branch is unreachable today:
+  `Mux::shutting_down_inner` (`crates/lib/src/protocol/mux/mod.rs`) sets
+  `closing` on an `Unlinked`, non-quiesced stream and on the `Linked` one of
+  an HTTP/1.1 client, whose request heads were both already edited, and it
+  closes an idle keep-alive session instead of marking it. The branch is
+  defensive, for a future caller that sets `closing` before a request head is
+  parsed, and only unit tests cover it: measured on 2026-09-29 with a probe
+  there, the whole `sozu-e2e` suite never reached it;
 - `on_response_headers` (`editor.rs`) — captures `:status`, `:reason`,
   optionally rewrites `Set-Cookie` for sticky sessions. The reason is kept
   for the access log as the `'static` phrase RFC 9110 §15 registers for the
@@ -295,7 +296,8 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   `ConnectionH1::terminate_close_delimited` (`crates/lib/src/protocol/mux/h1.rs`),
   where only a body with neither `Content-Length` nor chunked coding ends
   cleanly: a body the close cut short ends in `ParsingPhase::Error`,
-  RST_STREAM to an H2 client and a closed connection to an H1 one
+  RST_STREAM to an H2 client and a closed connection to an H1 one. So does any
+  body when the backend resets its connection (`ConnectionH1::cut_response`)
   (`crates/lib/src/protocol/mux/LIFECYCLE.md` §8.4). It is also what closes an H1
   client connection after the response, cleanly ended or not:
   `ConnectionH1::handle_write` keeps the connection only while both
@@ -500,6 +502,43 @@ If the predicate holds, the guard increments
 `request.parsing_phase.error(...)` before returning early. It does **not**
 short-circuit anything else in kawa — the very next line back in
 `kawa::h1::parse`'s loop re-checks `parsing_phase`, sees `Error`, and returns.
+
+#### A message with both framings (`on_content_length_overridden`)
+
+A `Content-Length` beside a chunked `Transfer-Encoding` is not refused. kawa ends
+the body at its last chunk and takes every `Content-Length` out (RFC 9112 §6.3
+rule 3), so what Sōzu forwards has one framing and every reader behind it finds
+the same end. The peer that the message came from may have found another one: a
+proxy in front of Sōzu that reads such a request by its length relays the bytes
+behind the last chunk as the rest of the body, and Sōzu used to route and answer
+them as the next request of the connection, which that proxy never checked
+(CWE-444). RFC 9112 §6.1 therefore requires a server that accepts such a request
+to close the connection behind its response.
+
+Nothing in the message that Sōzu holds says that it had both, so kawa tells its
+caller: `ParserCallbacks::on_content_length_overridden`
+(`crates/kawa/src/protocol/h1/parser/mod.rs`), called just before `on_headers`.
+`HttpContext` answers it by the kind of the message:
+
+- a request clears `keep_alive_frontend`, as a client's `Connection: close`
+  does, so `ConnectionH1::handle_write` closes the connection behind the
+  response and reads no other request from it. `request_has_two_framings` has
+  `on_response_headers` announce that close (RFC 9112 §9.6), which the backend
+  does not know of. A 1xx is left alone, as above;
+- a response sets `response_has_two_framings`, and `ConnectionH1::end_stream`
+  (`crates/lib/src/protocol/mux/h1.rs`) closes the backend connection instead of
+  pooling it. The client connection is kept, over HTTP/1.1 as over HTTP/2, since
+  the client got one framing. `keep_alive_backend` is not cleared: a body cut
+  before its last chunk would then pass for a close-delimited one
+  (`shared::end_stream_decision`, `crates/lib/src/protocol/mux/shared.rs`).
+
+Covered by `an_overridden_content_length_is_told_to_the_caller`
+(`crates/kawa/tests/edge_cases.rs`), `a_request_with_two_framings_closes_the_client_behind_its_response`
+and `a_response_with_two_framings_is_the_last_of_its_backend_connection` (unit, in
+`editor.rs`), and end to end by `test_h1_two_framings_end_the_connection`
+(`crates/testing/e2e/src/tests/h1_security_tests.rs`), where the hidden request used
+to reach its backend, and by the two `two_framings` tests of
+`crates/testing/e2e/src/tests/h1_backend_unsolicited_data_tests.rs`.
 
 #### Content-Length value clause
 
@@ -1235,7 +1274,14 @@ a wedged session, or a security regression.
    previous request's tags. Pinned by
    `a_keep_alive_request_refused_before_routing_does_not_log_the_previous_requests_tags`
    (`crates/lib/src/protocol/mux/h1.rs`) and `test_reset_clears_request_response_state`
-   (`editor.rs`). So are `HttpContext::upgrade_requested` and
+   (`editor.rs`). So are the cluster and the backend (`HttpContext::cluster_id`,
+   `HttpContext::backend_id`, `HttpContext::backend_address`), which the router
+   writes as well: the 404 of an unknown host was logged and counted as an
+   answer of the backend that served the request before it. Pinned by
+   `reset_forgets_where_the_previous_request_went` (`editor.rs`) and
+   `test_access_log_of_a_404_names_no_backend`
+   (`crates/testing/e2e/src/tests/access_log_tests.rs`). So are
+   `HttpContext::upgrade_requested` and
    `HttpContext::upgrade_offer` (§2.4): a stale value would let the next
    request's backend switch the connection with a 101 that request never
    asked for, or to a protocol only the previous request offered. `reset`

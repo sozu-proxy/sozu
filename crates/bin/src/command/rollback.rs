@@ -66,7 +66,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 use sozu_command_lib::{
     proto::command::{Request, ResponseStatus, WorkerResponse, request::RequestType},
-    state::{rollback_key, rollback_request},
+    state::{Undo, rollback_key, rollback_request},
 };
 
 use crate::command::{
@@ -112,11 +112,11 @@ use crate::command::{
 /// on `ConfigState`. That no-op property is NOT the one `worker_request`'s
 /// `state_hash_before` check already asserted: `ConfigState::hash_state`
 /// folds only `self.clusters`, `self.backends`, `self.tcp_fronts`,
-/// `self.http_fronts` and `self.https_fronts` — never `self.certificates` —
-/// so that check could not see a certificate-map corruption before this fix
-/// and still cannot see one after it. Nothing in either debug or release
-/// builds covered `self.certificates` before this changeset; that is
-/// precisely why #1404 could ship and sit there undetected.
+/// `self.udp_fronts`, `self.http_fronts` and `self.https_fronts` — never
+/// `self.certificates` — so that check could not see a certificate-map
+/// corruption before this fix and still cannot see one after it. Nothing in
+/// either debug or release builds covered `self.certificates` before this
+/// changeset; that is precisely why #1404 could ship and sit there undetected.
 /// `ConfigState::check_invariants` (the OTHER debug-only postcondition,
 /// run inside `dispatch` itself) gained the missing coverage in the same
 /// changeset instead: every `self.certificates[address]` bucket must be
@@ -200,7 +200,7 @@ struct Owed {
     ticket: RollbackTicket,
     /// `None` when nothing undoes the order. It is there for the older ones on its
     /// object, which wait for its verdict.
-    inverse: Option<Request>,
+    inverse: Option<Undo>,
     verdict: Verdict,
     /// The workers that got the order from the state of the main process.
     carriers: Vec<WorkerId>,
@@ -210,7 +210,7 @@ struct Owed {
 /// main process state in the order returned.
 #[derive(Debug)]
 pub(crate) struct Unwind {
-    pub(crate) inverse: Request,
+    pub(crate) inverse: Undo,
     /// `true` when the inverse belongs to an older order than the one that
     /// settled, which had to wait for it
     pub(crate) deferred: bool,
@@ -279,15 +279,21 @@ impl RollbackLedger {
         })
     }
 
-    /// Register an order the main process state has just accepted, with the
-    /// inverse that restores the state as it was before the order.
+    /// Register an order the main process state has just accepted, with what
+    /// restores the state as it was before the order.
     ///
     /// Call this in the order the orders are applied to the state: the stack
     /// of an object is its history. `None` when the inverse names no object
     /// the ledger stacks; such an order reverts on its own.
+    pub(crate) fn owe_undo(&mut self, undo: Undo) -> Option<RollbackTicket> {
+        let key = rollback_key(&undo.request)?;
+        Some(self.stack(key, Some(undo)))
+    }
+
+    /// [`Self::owe_undo`], for an inverse that has no place to give back.
+    #[cfg(test)]
     pub(crate) fn owe(&mut self, inverse: Request) -> Option<RollbackTicket> {
-        let key = rollback_key(&inverse)?;
-        Some(self.stack(key, Some(inverse)))
+        self.owe_undo(inverse.into())
     }
 
     /// Register an order that the main process state has just accepted and that
@@ -297,7 +303,7 @@ impl RollbackLedger {
         self.stack(key, None)
     }
 
-    fn stack(&mut self, key: String, inverse: Option<Request>) -> RollbackTicket {
+    fn stack(&mut self, key: String, inverse: Option<Undo>) -> RollbackTicket {
         let ticket = RollbackTicket(self.next_ticket);
         self.next_ticket += 1;
         self.keys.insert(ticket, key.clone());
@@ -320,7 +326,7 @@ impl RollbackLedger {
     pub(crate) fn cluster_removed(&mut self, cluster_id: &str) {
         for owed in self.stacks.values_mut().flatten() {
             owed.inverse
-                .take_if(|inverse| adds_a_frontend_to(inverse, cluster_id));
+                .take_if(|inverse| adds_a_frontend_to(&inverse.request, cluster_id));
         }
     }
 
@@ -346,10 +352,8 @@ impl RollbackLedger {
     /// whose inverse satisfies `is_held`.
     fn carry(&mut self, worker_id: WorkerId, is_held: impl Fn(&Request) -> bool) {
         for owed in self.stacks.values_mut().flatten() {
-            if owed.verdict != Verdict::Keep
-                && owed.inverse.as_ref().is_some_and(&is_held)
-                && !owed.carriers.contains(&worker_id)
-            {
+            let is_held = (owed.inverse.as_ref()).is_some_and(|inverse| is_held(&inverse.request));
+            if owed.verdict != Verdict::Keep && is_held && !owed.carriers.contains(&worker_id) {
                 owed.carriers.push(worker_id);
             }
         }
@@ -373,7 +377,7 @@ impl RollbackLedger {
                 .filter(|_| revert)
                 .map(|inverse| {
                     vec![Unwind {
-                        inverse: inverse.clone(),
+                        inverse: inverse.clone().into(),
                         deferred: false,
                         carriers: Vec::new(),
                     }]
@@ -513,8 +517,7 @@ impl RollbackLedger {
         );
     }
 
-    /// The orders still holding a claim, for the tests.
-    #[cfg(test)]
+    /// How many orders still hold a claim.
     pub(crate) fn live_tickets(&self) -> usize {
         self.keys.len()
     }
@@ -815,7 +818,10 @@ mod tests {
     }
 
     fn released(unwind: &[Unwind]) -> Vec<&Request> {
-        unwind.iter().map(|unwound| &unwound.inverse).collect()
+        unwind
+            .iter()
+            .map(|unwound| &unwound.inverse.request)
+            .collect()
     }
 
     /// An order alone on its object is undone at once and leaves no claim
@@ -916,7 +922,7 @@ mod tests {
     /// and each ticket still settles its own entry.
     ///
     /// TO SEE THIS RED: delete `self.next_ticket += 1;` from
-    /// `RollbackLedger::owe`, so that every order gets the same ticket: the
+    /// `RollbackLedger::stack`, so that every order gets the same ticket: the
     /// debug assertion `every live ticket sits in exactly one stack` fires
     /// (`left: 1, right: 2`).
     #[test]
@@ -993,7 +999,7 @@ mod tests {
     #[test]
     fn the_log_says_which_inverse_had_to_wait() {
         let note = |deferred| {
-            let inverse = undo_add("a.example.com");
+            let inverse = undo_add("a.example.com").into();
             Unwind {
                 inverse,
                 deferred,
@@ -1081,8 +1087,8 @@ mod tests {
 
     /// Orders on different objects never hold each other back.
     ///
-    /// TO SEE THIS RED: key every order the same in `RollbackLedger::owe`
-    /// (`let key = rollback_key(&inverse).map(|_| String::new())?;`): the
+    /// TO SEE THIS RED: key every order the same in `RollbackLedger::owe_undo`
+    /// (`let key = rollback_key(&undo.request).map(|_| String::new())?;`): the
     /// revert of the first order waits for the second and `an order in flight
     /// on another object does not hold the revert back` fails.
     #[test]
@@ -1106,8 +1112,8 @@ mod tests {
     /// An inverse that names no object is not stacked: the order reverts on
     /// its own.
     ///
-    /// TO SEE THIS RED: replace the `?` of `let key = rollback_key(&inverse)?;`
-    /// in `RollbackLedger::owe` with `.unwrap_or_default()`: the inverse of a
+    /// TO SEE THIS RED: replace the `?` of `let key = rollback_key(&undo.request)?;`
+    /// in `RollbackLedger::owe_undo` with `.unwrap_or_default()`: the inverse of a
     /// `Logging` request gets a ticket and `ledger.owe(..).is_none()` fails.
     #[test]
     fn an_inverse_without_an_object_is_not_stacked() {
@@ -1177,10 +1183,11 @@ mod order_tests {
         config::Config,
         proto::command::{
             ActivateListener, Cluster, DeactivateListener, HeaderMatchKind, HeaderPredicate,
-            HttpListenerConfig, ListenerType, RedirectPolicy, RequestHttpFrontend,
-            RequestTcpFrontend, RequestUdpFrontend, Response, ResponseStatus, RunState,
-            SocketAddress, UpdateHttpListenerConfig, WorkerRequest, WorkerResponse,
-            request::RequestType,
+            HttpListenerConfig, ListenerType, MetricDetail, MetricDetailStatus, RedirectPolicy,
+            RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend, Response, ResponseContent,
+            ResponseStatus, RunState, SetMetricDetail, SocketAddress, UpdateHttpListenerConfig,
+            WorkerMetricDetailStatus, WorkerRequest, WorkerResponse, request::RequestType,
+            response_content::ContentType,
         },
         ready::Ready,
         state::ConfigState,
@@ -1189,7 +1196,9 @@ mod order_tests {
 
     use super::{tests::frontend, *};
     use crate::command::{
-        requests::{begin_stop, load_state, load_static_config, worker_request},
+        requests::{
+            begin_stop, load_state, load_static_config, set_metric_detail_request, worker_request,
+        },
         server::{CommandHub, PausedCommandHub, tests::read_gauge},
         sessions::extract_messages,
         system::{
@@ -1338,11 +1347,22 @@ mod order_tests {
         /// The worker launched in position `worker` gives `status` to every order
         /// it received since the last call.
         fn answer(&mut self, worker: usize, status: ResponseStatus) {
+            self.answer_with(worker, status, None);
+        }
+
+        /// The same, with `content` in each answer.
+        fn answer_with(
+            &mut self,
+            worker: usize,
+            status: ResponseStatus,
+            content: Option<ResponseContent>,
+        ) {
             let id = u32::try_from(worker).expect("workers are numbered from zero");
             for order in self.received(worker) {
                 let answer = WorkerResponse {
                     id: order.id,
                     status: status.into(),
+                    content: content.to_owned(),
                     ..WorkerResponse::default()
                 };
                 self.hub.handle_worker_response(id, answer);
@@ -1390,8 +1410,8 @@ mod order_tests {
             self.hub.finish_ready_tasks(self.system.now());
         }
 
-        /// The last answer the client got, which ends one of its orders.
-        fn last_answer(&mut self) -> Response {
+        /// Everything the client was told since the last call.
+        fn answers(&mut self) -> Vec<Response> {
             let (_, client) = self
                 .hub
                 .get_client_mut(&self.client)
@@ -1399,9 +1419,12 @@ mod order_tests {
             client.channel.handle_events(Ready::WRITABLE);
             client.channel.run().expect("the answers leave");
             self.peer.handle_events(Ready::READABLE);
-            let answer = extract_messages(&mut self.peer)
-                .pop()
-                .expect("the client was answered");
+            extract_messages(&mut self.peer)
+        }
+
+        /// The last answer the client got, which ends one of its orders.
+        fn last_answer(&mut self) -> Response {
+            let answer = self.answers().pop().expect("the client was answered");
             assert_ne!(answer.status, ResponseStatus::Processing as i32);
             answer
         }
@@ -1463,27 +1486,94 @@ mod order_tests {
         );
     }
 
+    /// Each worker holds its own lease on the detail of the metrics, and may refuse one
+    /// that the others take. The client is told so, and which ones hold it: it still
+    /// has to renew the lease there. The answer used to be a success.
+    ///
+    /// TO SEE THIS RED: call `finish_ok_with_content` whatever the workers answered in
+    /// `SetMetricDetailTask::on_finish` (`crates/bin/src/command/requests.rs`), or
+    /// `finish_failure`, which forgets the content.
+    #[test]
+    fn a_lease_that_a_worker_does_not_take_is_a_failure_that_names_the_holders() {
+        let taken = WorkerMetricDetailStatus {
+            configured: MetricDetail::DetailCluster.into(),
+            effective: MetricDetail::DetailBackend.into(),
+            previous_effective: MetricDetail::DetailCluster.into(),
+            active_lease_count: 1,
+        };
+        let outcome_of = |verdicts: &[Option<ResponseStatus>]| {
+            let mut main = Supervised::with_workers(verdicts.len());
+            let (server, client) = main
+                .hub
+                .get_client_mut(&main.client)
+                .expect("the client is connected");
+            let lease = SetMetricDetail {
+                client_id: "top:1:cafe".to_owned(),
+                detail: Some(MetricDetail::DetailBackend.into()),
+                ..SetMetricDetail::default()
+            };
+            set_metric_detail_request(server, client, lease);
+            for (worker, verdict) in verdicts.iter().enumerate() {
+                let content = ContentType::WorkerMetricDetailStatus(taken).into();
+                match verdict {
+                    Some(ResponseStatus::Ok) => {
+                        main.answer_with(worker, ResponseStatus::Ok, Some(content));
+                    }
+                    Some(status) => main.answer(worker, *status),
+                    None => main.wait(TIMEOUT + TICK),
+                }
+            }
+            let answer = main.last_answer();
+            let content = answer.content.to_owned();
+            let Some(ContentType::MetricDetailStatus(MetricDetailStatus { workers, .. })) =
+                content.and_then(|content| content.content_type)
+            else {
+                panic!("{answer:?} does not say who holds the lease");
+            };
+            assert!(workers.values().all(|holder| *holder == taken));
+            let holders: Vec<_> = workers.into_keys().collect();
+            (answer.status(), answer.message, holders.join(" "))
+        };
+        let (ok, failure) = (ResponseStatus::Ok, ResponseStatus::Failure);
+
+        let (status, _, holders) = outcome_of(&[Some(ok), Some(ok)]);
+        assert_eq!((status, holders.as_str()), (ok, "0 1"));
+
+        let (status, message, holders) = outcome_of(&[Some(ok), Some(failure), None]);
+        assert_eq!((status, holders.as_str()), (failure, "0"));
+        assert_eq!(message, "0: OK, 1: , 1 of 3 workers did not answer in time");
+    }
+
     /// A worker hangs. It answers neither the hard stop nor an order that a client sends
     /// after it, and the main process ends when the time of the stop is over, before that
-    /// of the order. The client is told so before its connection closes.
+    /// of the order. The client is told so before its connection closes, and told once:
+    /// the time of the order can end while the main process waits for its clients to
+    /// read. An order that comes meanwhile ends in the same way.
     ///
-    /// TO SEE THIS RED: delete the call of `CommandHub::answer_orders_in_flight` in
-    /// `CommandHub::finish_stop` (`crates/bin/src/command/server.rs`). The last thing the
-    /// client hears is then that its order is in progress.
+    /// TO SEE THIS RED: delete the call of `CommandHub::end_orders_in_flight` in
+    /// `CommandHub::finish_ready_tasks` (`crates/bin/src/command/server.rs`). The last
+    /// thing the client hears is then that its order is in progress. Or leave the orders
+    /// in the table there: the first one is answered twice.
     #[test]
     fn an_order_in_flight_is_answered_when_the_main_process_stops() {
         let mut main = Supervised::with_workers(1);
         begin_stop(&mut main.hub.server, None, true);
         main.wait(TIMEOUT / 2);
-        main.order(add("a.example.com"));
-        main.wait(TIMEOUT / 2 + TICK);
-
-        let answer = main.last_answer();
-        assert_eq!(answer.status, ResponseStatus::Failure as i32);
-        assert_eq!(
-            answer.message,
-            "The main process stops before every worker answered"
-        );
+        for (hostname, time_left) in [
+            ("a.example.com", TIMEOUT / 2 + TICK),
+            ("b.example.com", TICK),
+        ] {
+            main.order(add(hostname));
+            main.wait(time_left);
+            let answer = main.last_answer();
+            assert_eq!(answer.status, ResponseStatus::Failure as i32);
+            assert_eq!(
+                answer.message,
+                "The main process stops before every worker answered"
+            );
+            main.wait(TIMEOUT);
+            assert_eq!(main.answers(), [], "it was answered");
+        }
         assert!(!main.hub.run(), "the main process stops for good");
     }
 
@@ -1964,6 +2054,58 @@ mod order_tests {
                 assert_eq!(main.frontends(), 0, "the removal is in flight");
                 main.wait(TIMEOUT / 2);
                 assert_eq!(main.frontends(), 0);
+                assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+            }
+        }
+    }
+
+    /// The `PRE` rules of an address answer in the order in which they were added. The
+    /// removal of the first one is never answered, and the rule is back ahead of the
+    /// other one, for the next workers: whether a client or a file removed it, and when
+    /// the main process was replaced in the meantime.
+    ///
+    /// TO SEE THIS RED: in `WorkerTask::on_finish` or in `revert_unacknowledged`
+    /// (`crates/bin/src/command/requests.rs`), give the inverse alone to the state:
+    /// `server.state.dispatch(&unwound.inverse.request)`.
+    #[test]
+    fn a_frontend_whose_removal_is_undone_keeps_its_place() {
+        use sozu_command_lib::proto::command::RulePosition;
+
+        let rule = |hostname: &str| RequestHttpFrontend {
+            position: RulePosition::Pre.into(),
+            ..frontend(hostname)
+        };
+        let in_order = |main: &Supervised| -> Vec<String> {
+            let rules = main.hub.state.http_fronts_in_replay_order(None);
+            rules.map(|rule| rule.hostname.to_owned()).collect()
+        };
+        let ahead_and_behind = ["protected.example.com", "*.example.com"];
+        for replayed in [false, true] {
+            for upgraded in [false, true] {
+                let mut main = Supervised::with_workers(1);
+                for hostname in ahead_and_behind {
+                    main.order(RequestType::add_http_frontend(rule(hostname)));
+                    main.answer(0, ResponseStatus::Ok);
+                }
+                assert_eq!(in_order(&main), ahead_and_behind);
+
+                let removal = RequestType::remove_http_frontend(rule(ahead_and_behind[0]));
+                if replayed {
+                    main.replay_as_written(&[removal]);
+                } else {
+                    main.order(removal);
+                }
+                assert_eq!(asked(&mut main, 0).len(), 1, "it is never answered");
+                assert_eq!(in_order(&main), ahead_and_behind[1..]);
+                if upgraded {
+                    main = main.upgraded();
+                }
+                main.wait(TIMEOUT + PER_ENTRY + TICK);
+                assert_eq!(
+                    in_order(&main),
+                    ahead_and_behind,
+                    "replayed: {replayed}, upgraded: {upgraded}"
+                );
                 assert_eq!(main.hub.rollbacks.live_tickets(), 0);
             }
         }

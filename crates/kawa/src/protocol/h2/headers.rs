@@ -277,7 +277,8 @@ pub enum RejectReason {
     NulInValue,
     /// Pseudo-header value contains a CTL or DEL byte that would corrupt the
     /// H1 request line (RFC 9112 §3 — pseudo values are stricter than regular
-    /// field values: HTAB is also forbidden).
+    /// field values: HTAB is also forbidden). Or a `host` that takes the place
+    /// of `:authority` contains one, or has whitespace around it.
     OversizedPseudoValue,
     /// `:method` value contains a non-token byte (RFC 9110 §9 method = token).
     /// Distinct from name-byte rejection because the byte is in the *value*,
@@ -513,6 +514,18 @@ fn store_pseudo_header<T: AsBuffer>(
         start,
         len: value.len() as u32,
     }))
+}
+
+/// Store the `host` of a request without an `:authority`, whose place it takes.
+///
+/// It has to be what an `:authority` is (`store_pseudo_header`). Whitespace around
+/// it is refused (RFC 9113 §8.2.1), as `host_matches_authority` does beside an
+/// `:authority`, although it is removed from the value of any other field.
+fn store_lone_host<T: AsBuffer>(kawa: &mut Kawa<T>, host: &[u8]) -> Result<Store, RejectReason> {
+    if trim_ows(host).len() != host.len() {
+        return Err(RejectReason::OversizedPseudoValue);
+    }
+    store_pseudo_header(&Store::Empty, false, kawa, host)
 }
 
 /// Whether a `content-length` field is stored among the blocks of `kawa`.
@@ -891,10 +904,10 @@ where
             let mut regular_headers = false;
             let mut cookies_added = false;
             // RFC 9113 §8.3.1: a literal ``host`` header may appear, but if it
-            // does it MUST identify the same origin as ``:authority``. We defer
-            // the comparison to after the decode loop (authority may arrive in
-            // any order) and drop the literal header so the H1 serializer emits
-            // exactly one ``Host:`` line from the authority pseudo-header.
+            // does it MUST identify the same origin as ``:authority``, or take
+            // its place when there is none. We defer both to after the decode
+            // loop and drop the literal header so the H1 serializer emits
+            // exactly one ``Host:`` line from the authority.
             let mut host_value: Option<Vec<u8>> = None;
             let mut host_conflict = false;
             // Set when an `:authority` field was refused, including a second
@@ -908,7 +921,7 @@ where
                 limits,
                 rejected,
                 |k, v, invalid_headers, field_count, rejected| {
-                    if compare_no_case(&k, b":method") {
+                    if k.as_ref() == b":method" {
                         // RFC 9110 §9: method = token. Validate every byte is
                         // a tchar — spaces, delimiters, and CTLs in the method
                         // reach the H1 request line and can smuggle extra path
@@ -926,7 +939,7 @@ where
                             invalid_headers,
                             rejected
                         );
-                    } else if compare_no_case(&k, b":scheme") {
+                    } else if k.as_ref() == b":scheme" {
                         // RFC 9113 §8.3.1: the HPACK lowercase rule means a
                         // valid :scheme arrives exactly as "http" or "https".
                         // Anything else is a smuggling / SSRF vector.
@@ -943,7 +956,7 @@ where
                             invalid_headers,
                             rejected
                         );
-                    } else if compare_no_case(&k, b":path") {
+                    } else if k.as_ref() == b":path" {
                         // RFC 9112 §3.2: fragment identifiers (`#`) are
                         // prohibited in request-targets. A space (SP) is
                         // too: RFC 9113 §8.3.1 makes `:path` an RFC 3986
@@ -960,7 +973,7 @@ where
                             return;
                         }
                         store_or_reject!(path, regular_headers, kawa, v, invalid_headers, rejected);
-                    } else if compare_no_case(&k, b":authority") {
+                    } else if k.as_ref() == b":authority" {
                         // `store_or_reject!` expanded by hand: the refusal
                         // must also be remembered, see `authority_refused`.
                         match store_pseudo_header(&authority, regular_headers, kawa, &v) {
@@ -1059,9 +1072,10 @@ where
                         }
                     } else if compare_no_case(&k, b"host") {
                         // RFC 9113 §8.3.1: a literal ``host`` header is tolerated
-                        // but only if it matches ``:authority``. We buffer the
-                        // value here and reconcile after the decode loop — at
-                        // which point authority is known regardless of order.
+                        // but only if it matches ``:authority``, when there is
+                        // one. We buffer the value here and reconcile after the
+                        // decode loop — at which point authority is known
+                        // regardless of order.
                         regular_headers = true;
                         if let Some(reason) = classify_invalid_value_byte(&v) {
                             rejected.push(reason);
@@ -1149,7 +1163,10 @@ where
                         break 'validate Some(FieldBlockError::InvalidPathForm);
                     }
                 }
-                // RFC 9113 §8.3.1 requires all four pseudo-headers to be present and non-empty.
+                // RFC 9113 §8.3.1 requires `:method`, `:scheme` and `:path` to be present
+                // and non-empty. `:authority` may be absent, for `host` to take its place
+                // below: a request with neither goes nowhere, and is refused as its
+                // HTTP/1.1 counterpart is.
                 // Note: Store::is_empty() only matches Store::Empty — a pseudo-header stored
                 // with an empty value yields Store::Slice { len: 0 } which is_empty() misses.
                 // HPACK never produces zero-length pseudo-header values for valid requests, so
@@ -1159,7 +1176,7 @@ where
                 // (`RejectReason::ConnectMethod`) and never reaches this gate.
                 if invalid_headers
                     || method.is_empty()
-                    || authority.is_empty()
+                    || (authority.is_empty() && host_value.is_none())
                     || path.is_empty()
                     || scheme.is_empty()
                 {
@@ -1172,13 +1189,27 @@ where
                 if host_conflict {
                     break 'validate Some(FieldBlockError::SeveralHosts);
                 }
-                if let Some(ref host) = host_value {
-                    let authority_bytes = authority.data_opt(kawa.storage.buffer()).unwrap_or(&[]);
-                    if !host_matches_authority(host, authority_bytes) {
-                        break 'validate Some(FieldBlockError::HostNotAuthority);
-                    }
+                match (&host_value, authority.data_opt(kawa.storage.buffer())) {
                     // Match — drop it. kawa's H1 serializer emits Host: from
                     // :authority on its own.
+                    (Some(host), Some(authority)) if host_matches_authority(host, authority) => {}
+                    (Some(_), Some(_)) => {
+                        break 'validate Some(FieldBlockError::HostNotAuthority);
+                    }
+                    // An intermediary that makes its request from an HTTP/1.1 one
+                    // in origin form leaves `:authority` out and forwards `Host`:
+                    // RFC 7540 §8.1.2.3 asked for it, and HAProxy does so. `host`
+                    // is then the authority, held to all that is asked of
+                    // `:authority`. Last of the checks, so that a refused request
+                    // never logs it.
+                    (Some(host), None) => match store_lone_host(kawa, host) {
+                        Ok(host) => authority = host,
+                        Err(reason) => {
+                            rejected.push(reason);
+                            break 'validate Some(FieldBlockError::Malformed);
+                        }
+                    },
+                    (None, _) => {}
                 }
                 None
             };
@@ -1202,8 +1233,9 @@ where
                 record_rejected_request(kawa, method, authority, path);
                 return Err(error);
             }
-            // All four mandatory request pseudo-headers passed the presence gate
-            // above (RFC 9113 §8.3.1); none may be Store::Empty at this point.
+            // The three mandatory request pseudo-headers passed the presence gate
+            // above (RFC 9113 §8.3.1), and the authority came from `:authority` or
+            // from `host`; none may be Store::Empty at this point.
             // `store_pseudo_header` already enforced uniqueness and the
             // pseudo-before-regular ordering, so a populated quartet here is the
             // proof the request line is well-formed before we mint it.
@@ -1212,7 +1244,7 @@ where
                     && !authority.is_empty()
                     && !path.is_empty()
                     && !scheme.is_empty(),
-                "all four request pseudo-headers must be present after validation"
+                "a request must have a method, an authority, a path and a scheme after validation"
             );
             StatusLine::Request {
                 version: Version::V20,
@@ -1232,7 +1264,7 @@ where
                 limits,
                 rejected,
                 |k, v, invalid_headers, _field_count, rejected| {
-                    if compare_no_case(&k, b":status") {
+                    if k.as_ref() == b":status" {
                         // RFC 9113 §8.3.2 / RFC 9110 §15: :status is exactly
                         // three ASCII digits. `u16::from_str` would accept
                         // `+200`, ` 200`, `00200` etc., all of which diverge
@@ -1983,6 +2015,15 @@ mod tests {
     fn test_parse_rfc9218_priority_order_independent() {
         // "i" before "u=N" should work
         assert_eq!(parse_rfc9218_priority(b"i, u=1"), (1, true));
+    }
+
+    /// The last `i` is the one that counts (RFC 8941 §3.2), and a parameter that
+    /// is not known says nothing of it.
+    #[test]
+    fn the_last_incremental_of_a_priority_counts() {
+        assert_eq!(parse_rfc9218_priority(b"i, i=?0"), (3, false));
+        assert_eq!(parse_rfc9218_priority(b"i=?0, i"), (3, true));
+        assert_eq!(parse_rfc9218_priority(b"i, x=5"), (3, true));
     }
 
     // ── is_connection_specific_header ─────────────────────────────────────
@@ -3306,6 +3347,16 @@ mod tests {
         assert!(!host_matches_authority(b"example.com.evil", b"example.com"));
     }
 
+    /// An IPv6 address has colons of its own: only what follows its closing
+    /// bracket is a port, however long the address is.
+    #[test]
+    fn the_port_of_an_ipv6_address_is_not_part_of_it() {
+        let address = b"[2001:db8::1]";
+        assert_eq!(strip_port(b"[2001:db8::1]:8443"), address);
+        assert!(host_matches_authority(b"[2001:db8::1]:8443", address));
+        assert!(!host_matches_authority(b"[2001:db8::2]:8443", address));
+    }
+
     #[test]
     fn test_handle_header_host_matches_authority_is_deduplicated() {
         let kawa = decode_request_headers(
@@ -3328,6 +3379,41 @@ mod tests {
                     "literal host header must be dropped when it matches :authority"
                 );
             }
+        }
+    }
+
+    /// RFC 9113 §8.3.1 does not ask for `:authority`, and RFC 7540 §8.1.2.3 had
+    /// the intermediaries leave it out of a request made from an HTTP/1.1 one in
+    /// origin form. HAProxy does: `host` then says where the request goes.
+    ///
+    /// REVERT: ask for `:authority` in the presence gate of `read_head`, as for the
+    /// three other pseudo-headers. The first request is refused.
+    #[test]
+    fn a_host_takes_the_place_of_a_missing_authority() {
+        let request = |hosts: &[&'static [u8]]| {
+            let mut fields = vec![REQUEST[0], REQUEST[1], REQUEST[2], (b"x-a", b"b")];
+            assert!(fields.iter().all(|(name, _)| *name != b":authority"));
+            fields.extend(hosts.iter().map(|host| (&b"host"[..], *host)));
+            fields
+        };
+        let mut kawa = decode_request_headers(&request(&[b"Example.com:8443"]), true);
+        assert_eq!(kawa.header(b"host"), None, "the authority says it");
+        assert_eq!(
+            h1_head(&mut kawa),
+            "GET / HTTP/1.1\r\nHost: Example.com:8443\r\nx-a: b\r\nContent-Length: 0\r\n\r\n"
+        );
+
+        let refused = |reason| (vec![reason], FieldBlockError::Malformed);
+        for (hosts, error) in [
+            (&[][..], (vec![], FieldBlockError::Malformed)),
+            (&[&b"a"[..], b"a"], (vec![], FieldBlockError::SeveralHosts)),
+            (&[b""], refused(RejectReason::EmptyPseudo)),
+            (&[b" a"], refused(RejectReason::OversizedPseudoValue)),
+            (&[b"a\tb"], refused(RejectReason::OversizedPseudoValue)),
+            (&[b"a\r\nb: c"], refused(RejectReason::CrlfInValue)),
+        ] {
+            let found = head_error(Kind::Request, &request(hosts), true, NO_FIELD_LIMIT);
+            assert_eq!(found, error, "{hosts:?}");
         }
     }
 
@@ -3761,6 +3847,32 @@ mod tests {
         }
     }
 
+    /// The name of a field is in lower case (RFC 9113 §8.2.1), and no
+    /// pseudo-header is defined under another spelling (§8.3).
+    ///
+    /// REVERT: in `read_head`, compare these five names with `compare_no_case`
+    /// again. `a refused head leaves no block`: the first one is accepted.
+    #[test]
+    fn a_pseudo_header_in_capitals_is_unknown() {
+        let unknown = (
+            vec![RejectReason::UnknownPseudo],
+            FieldBlockError::Malformed,
+        );
+        for (at, name) in [b":METHOD".as_slice(), b":Scheme", b":patH", b":Authority"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut fields = REQUEST.to_vec();
+            assert!(fields[at].0.eq_ignore_ascii_case(name));
+            fields[at].0 = name;
+            let error = head_error(Kind::Request, &fields, true, NO_FIELD_LIMIT);
+            assert_eq!(error, unknown, "{name:?}");
+        }
+        let fields: [(&[u8], &[u8]); 1] = [(b":Status", b"200")];
+        let error = head_error(Kind::Response, &fields, true, NO_FIELD_LIMIT);
+        assert_eq!(error, unknown);
+    }
+
     /// The limits hold for a head and for trailers, and the error tells how far
     /// the block went. A block exactly at its limits is accepted.
     #[test]
@@ -3833,6 +3945,32 @@ mod tests {
             (vec![RejectReason::HeaderListOverBudget], Err(too_large))
         );
         assert_eq!(too_large.code(), H2Error::EnhanceYourCalm);
+    }
+
+    /// The trailers behind the one that passed a limit are only decoded, for the
+    /// HPACK table: the error tells where the block passed it.
+    #[test]
+    fn a_limit_is_told_where_the_trailers_passed_it() {
+        let too_many = FieldBlockError::TooManyFields { count: 5, max: 4 };
+        let too_large = FieldBlockError::ListTooLarge { size: 99, max: 66 };
+        for (max_fields, max_list_size, expected) in
+            [(4, usize::MAX, too_many), (usize::MAX, 66, too_large)]
+        {
+            // `x: ` weighs 1 + 0 + 32 bytes.
+            let (report, status) = decode_trailers(
+                &mut Decoder::new(),
+                &mut kawa_past_headers(Kind::Request),
+                &encode([(&b"x"[..], &b""[..]); 9]),
+                true,
+                FieldBlockLimits {
+                    max_list_size,
+                    max_fields,
+                },
+                |_, _| false,
+            );
+            assert_eq!(status, Err(expected));
+            assert_eq!(report.rejected.len(), 1);
+        }
     }
 
     /// A block that does not decode is an error of the connection, in a head
@@ -3924,6 +4062,20 @@ mod tests {
         );
     }
 
+    /// A `content-length: 0` ends a request with its head, even though its stream
+    /// goes on. A response waits for the end of its stream.
+    #[test]
+    fn a_request_of_length_zero_is_whole_with_its_head() {
+        const LENGTH: (&[u8], &[u8]) = (b"content-length", b"0");
+        let request: Vec<_> = REQUEST.iter().copied().chain([LENGTH]).collect();
+        let (_, result, kawa) = decode_block(Kind::Request, &request, false);
+        assert_eq!((result, kawa.is_terminated()), (Ok(()), true));
+
+        let response = [(&b":status"[..], &b"200"[..]), LENGTH];
+        let (_, result, kawa) = decode_block(Kind::Response, &response, false);
+        assert_eq!((result, kawa.is_terminated()), (Ok(()), false));
+    }
+
     /// A 1xx or a 204 loses its `content-length`, and the report says so. A 304
     /// keeps its own.
     #[test]
@@ -4001,6 +4153,18 @@ mod tests {
                 (Kind::Request, b"host".to_vec()),
             ]
         );
+    }
+
+    /// The first field that is refused in a trailer section is the one that is
+    /// told. Those behind it are only decoded.
+    #[test]
+    fn a_trailer_section_is_refused_for_one_reason() {
+        let fields: [(&[u8], &[u8]); 2] = [(b":path", b"/"), (b"te", b"gzip")];
+        let mut kawa = kawa_past_headers(Kind::Request);
+        let (verdict, report, kept) = run_trailer(&mut kawa, &fields);
+        assert_eq!(verdict, Err((H2Error::ProtocolError, false)));
+        assert_eq!(report.rejected, [RejectReason::UnknownPseudo]);
+        assert!(kept.is_empty());
     }
 
     /// A `content-length` repeated with one value is stored once, before the

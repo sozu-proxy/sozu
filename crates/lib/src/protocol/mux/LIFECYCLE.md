@@ -254,6 +254,14 @@ Declared in `h2.rs` (`pub enum H2State`):
   used at an earlier revision — a collision the drift rule cannot tell from
   staleness, because it keys on the citation and not on where it sits. Do not
   convert it back.
+- A frontend reads nothing in `ServerSettings`. The client may send its requests
+  right behind its SETTINGS, and this state has no frame to expect yet, so the
+  arm that enters it withdraws READABLE. The `ServerSettings` arm of
+  `ConnectionH2::dispatch_writable_state`, which runs once the settings of Sōzu
+  are out, turns it on again. Left on, a read pass spent the READABLE edge of
+  those requests for nothing when the client had no room yet for the settings,
+  and the session slept until its timeout. Pinned by
+  `the_bytes_behind_the_settings_are_read_once_those_of_sozu_are_out` (`mod.rs`).
 - `Discard` (stream refused, a frame dropped for a stream reset by a stream
   error or earlier by us — RFC 9113 §5.1 —, or an orphaned DATA remainder
   skipped — see §5.4) is set in `refuse_stream_and_discard`,
@@ -358,8 +366,8 @@ Declared in `h2.rs` (`pub enum H2State`):
   `Linked` and non-quiesced `Unlinked` streams, so it closed the session as
   soon as the advisory GOAWAY was flushed — the request was lost and no final
   GOAWAY followed. `ConnectionH2::peer_header_block_in_progress` now holds the
-  session in either reassembly state, within the forced-close budget
-  (invariant 31).
+  session in either reassembly state, and while the rest of a HEADERS frame is
+  still to come, within the forced-close budget (invariant 31).
 
 ### 2.3 Entry points
 
@@ -382,11 +390,29 @@ from `Mux::ready`. Termination may be triggered by:
   HUP also stands for a client's half-close (`EPOLLRDHUP`, which
   `Ready::from(&Event)` in `crates/command/src/ready.rs` maps to HUP): while
   `Mux::frontend_exchange_in_flight` (`mod.rs`) holds — input is still
-  unread (`Connection::has_unread_input`), or a stream whose request was
-  received whole is open — the session serves the exchange and closes once
+  unread (`Connection::has_unread_input`), a stream whose request was
+  received whole is open, or a page that Sōzu wrote itself has not all left —
+  the session serves the exchange and closes once
   the response is complete
   ([#1779](https://github.com/sozu-proxy/sozu/issues/1779)). A request left
-  incomplete at the client's EOF holds nothing, and a full hang-up
+  incomplete at the client's EOF holds nothing, but the page that answers it
+  already, a 400 or a 408, goes out whole. Pinned by
+  `a_page_leaves_whole_whatever_its_client_does_meanwhile` (`mod.rs`), which also
+  has the client go on with bytes that no request can hold
+  (`ConnectionH1::handle_read`). Nor does a response whose next
+  octets wait for a flow-control window (`ConnectionH2::waits_for_window`,
+  `h2.rs`): no WINDOW_UPDATE follows the EOF, so those octets can never leave,
+  and the close does not wait for them either
+  (`ConnectionH2::holds_stream_output`, `h2.rs`). Once the EOF is read
+  (`ConnectionH2::input_ended`), later edges come from the output, and the
+  READABLE that comes with them is no input any more: taken for some, it kept
+  the session, and the last octets of an answer, until a timeout. Pinned by
+  `an_edge_behind_the_end_of_a_client_brings_no_input` (`mod.rs`). A timeout
+  can end the last exchange of such a client, and no event follows to close the
+  session on: `Mux::needs_ready_pass` asks for the pass that does. Pinned by
+  `a_timeout_that_answers_a_half_closed_client_asks_for_the_pass_that_closes`
+  (`mod.rs`) and `test_a_504_ends_the_connection_of_a_half_closed_client`
+  (`crates/testing/e2e/src/tests/session_end_tests.rs`). A full hang-up
   (`Mux::client_is_gone`) is never in flight, nor does the close then wait for
   a flush: ERROR, or WRITE_CLOSED (mio's
   `is_write_closed`, `EPOLLHUP` or `EPOLLERR`, which a half-close never
@@ -406,7 +432,7 @@ from `Mux::ready`. Termination may be triggered by:
 - `MuxResult::CloseSession` from any readable/writable path (the frontend
   readable and writable arms of `Mux::ready_inner`, etc.).
 - A loop-iteration budget overrun (`MAX_LOOP_ITERATIONS = 10_000`, `mod.rs`,
-  checked in the inner loop of `Mux::ready_inner`) in a call that forwarded
+  checked in the inner loop of `Mux::ready_inner`) in a call that moved
   no stream byte (a call that did yields instead, §7.4 step 6) with nothing
   queued for
   the client, or reached again with no byte written to the client since the
@@ -414,7 +440,13 @@ from `Mux::ready`. Termination may be triggered by:
   open stream's response buffer, `Mux::wait_for_client_at_loop_limit` keeps
   the session and waits for its next writable event
   ([#1819](https://github.com/sozu-proxy/sozu/issues/1819)).
-- Timeout (`Mux::timeout`, `mod.rs`).
+- Timeout (`Mux::timeout`, `mod.rs`). What is still owed to the client then goes
+  first: over TLS, a `close_notify` at least. No event of a socket asks for that
+  write, so the deadline leaves a mark (`MuxTimeouts::is_over`), on which
+  `Mux::needs_ready_pass` asks for a pass, and that pass closes the session once
+  nothing is left. Without it, an idle HTTP/2 client over TLS heard the
+  `close_notify` one timeout late, and the end of the connection two. Pinned by
+  `an_idle_h2_client_over_tls_leaves_when_its_time_is_over` (`mod.rs`).
 - Graceful shutdown initiated by the server (`Mux::shutting_down`,
   `mod.rs`).
 
@@ -511,7 +543,8 @@ handshake facts and are frozen for the same reason — see §1.2.
   matched it in `HttpContext::tags`. `HttpContext::reset` (`editor.rs`) clears
   `tags` between the requests of an H1 connection, so a keep-alive request
   refused before routing falls back to this lookup instead of logging the
-  previous request's tags. Resolving it needs the request authority,
+  previous request's tags. It clears the cluster and the backend too, for the
+  log and the metrics of such a request. Resolving it needs the request authority,
   which does not exist yet at the capture point, and snapshotting the listener's
   whole authority-keyed map per request would cost more than the observability
   it buys.
@@ -669,6 +702,17 @@ StreamState:     Idle  → Link → Linked(Token) → Unlinked → Recycle
   `a_full_pooled_h2_connection_is_not_reused_connected_or_connecting`
   (`router.rs`).
 
+  The backend's SETTINGS can say later that it takes fewer streams than that.
+  `ConnectionH2::relink_excess_streams` (`h2.rs`) then gives the requests past
+  the limit back to the router, the last ones first, for another connection.
+  Sent, they would come back refused (RFC 9113 §5.1.2) and be answered 502. A
+  request that has a frame on this connection, sent or ready to leave, stays.
+  Such a relink takes nothing from `max_connection_attempts`, since the backend
+  serves that many streams on each connection, unless it takes none at all.
+  Pinned by `the_requests_past_the_stream_limit_of_a_backend_go_elsewhere`
+  (`h2.rs`) and `test_requests_past_the_stream_limit_of_a_backend_go_elsewhere`
+  (`crates/testing/e2e/src/tests/h2_backend_stream_limit_tests.rs`).
+
   The pool scan matches a connection by the cluster id in its
   `Position::Client`, and skips one whose backend has left the configuration.
   A cluster id outlives `RemoveCluster` followed by `AddCluster` of the same
@@ -783,13 +827,20 @@ StreamState:     Idle  → Link → Linked(Token) → Unlinked → Recycle
   unless `EAGAIN`), and Envoy closes on data received with no active request
   (`CodecClient::onData`).
 
+  A response with both `Content-Length` and `Transfer-Encoding` holds that window
+  open: a proxy on its way may read it as longer than Sōzu does, and still have
+  the rest of it to relay when the next request is written. Its connection is
+  closed instead of pooled, whatever the socket holds, and not counted
+  (`HttpContext::on_content_length_overridden`,
+  `crates/lib/src/protocol/kawa_h1/LIFECYCLE.md` §2.1).
+
   Pinned by `a_backend_that_sent_bytes_past_its_response_is_not_pooled` and
   `a_pooled_connection_reports_what_its_backend_sent_while_idle` (`h1.rs`;
   both read the counter, and the first also holds the zero-system-call
   column), `only_a_408_status_line_is_read_as_a_timeout_notice` (`h1.rs`),
   `an_idle_backend_that_sends_bytes_is_closed_before_a_request_can_read_them`
   (`mod.rs`), `a_pooled_connection_with_unexamined_input_is_never_reused`
-  (`router.rs`), and the four e2e tests of
+  (`router.rs`), and the six e2e tests of
   `crates/testing/e2e/src/tests/h1_backend_unsolicited_data_tests.rs`, where an HTTP/1.1 and
   an HTTP/2 client were answered `POISON` for their next request before the
   change.
@@ -1282,6 +1333,73 @@ header in behind it and took the RST for one of the backend's own frames
 (sozu-proxy/sozu#1597). It is queued in the ordered output queue now, like a
 PING or SETTINGS ACK, behind any half-written stream frame's rest.
 
+### 5.5 A request without room holds its connection back
+
+One buffer holds what a client uploads on a stream until a backend takes it.
+When the next DATA frame does not fit in what is left of it, the connection
+drops its READABLE interest and waits, `expect_read` naming that stream. All of
+it waits: frames are read in the order they came, so what the client sent for
+another stream, or a WINDOW_UPDATE, stays behind that DATA frame. The write that
+gives the upload to its backend makes room, and `Connection::try_resume_reading`
+resumes the read.
+
+Nothing makes room when nobody takes these bytes any more: the request was
+answered without its backend, or that backend is gone (`StreamState::Unlinked`),
+or it has closed its side behind the beginning of its answer, and
+`Mux::ready_inner` writes nothing more to it. The client and Sōzu then waited
+for each other until a timeout closed the connection with every stream on it,
+whenever the client had to send a frame for the exchange to go on, as the
+WINDOW_UPDATE the answer needs. `Mux::abandoned_request` finds that request,
+and `Mux::make_room_in_abandoned_request` drops what it holds, at each iteration
+of `Mux::ready_inner`; the rest of the upload goes the same way. A timeout
+answers a request outside `Mux::ready`, and no event announces frames that have
+been in the client's socket for long, so `Mux::needs_ready_pass` asks for the
+pass that reads them.
+
+A backend that is still there and takes nothing does hold the connection back,
+until it reads or a timeout answers for it.
+
+Pinned by `a_frame_behind_an_answered_upload_is_read`,
+`a_frame_behind_an_upload_that_timed_out_is_read` and
+`a_window_update_behind_an_upload_is_read_when_its_backend_has_closed`
+(`mod.rs`), and end to end by
+`test_h2_window_update_behind_a_refused_upload_is_read` and
+`test_h2_window_update_behind_an_upload_that_timed_out_is_read`
+(`crates/testing/e2e/src/tests/h2_window_update_tests.rs`).
+
+### 5.6 A response without room holds its backend back
+
+One buffer also holds what a backend answers on a stream until the client takes
+it. When it has no room left, the backend connection stops reading. An HTTP/1.1
+one drops its READABLE event (`parked_on_buffer_pressure`), which the kernel
+does not raise again for bytes that are in the socket already. An HTTP/2 one
+drops its READABLE interest when the next frame does not fit, `expect_read`
+naming the stream, and its other streams wait with it.
+
+No event says that the client took a part of the response, so
+`Mux::resume_backends` asks every backend whether it has room now
+(`Connection::try_resume_reading`). `Mux::ready_inner` does so after each of its
+writes to the client, and at the start of each pass for the writes made outside
+of one, by a timeout (`Mux::timeout_inner`) or by a drain
+(`Mux::drive_frontend_shutdown_io`, §8.3). The event that let the client's socket
+take these brings that pass, but the pass has nothing left to write, and the
+backend slept behind it: a slow HTTP/2 download stood still in the middle of a
+soft stop, until the forced close cut it.
+
+A backend that closes behind its response while it waits for room is kept, since
+the rest of the response is in its socket (`Connection::has_buffer_pressure`),
+and gets no other request (`Router::decide_after_gate`). One that Sōzu drops
+(`ConnectionH2::force_disconnect`) is not kept.
+
+Pinned by `a_backend_reads_on_behind_what_a_drain_wrote`,
+`an_h2_backend_that_closed_is_kept_for_the_frames_that_wait_for_room` and
+`an_h2_backend_that_sozu_drops_does_not_wait_for_room` (`mod.rs`), by
+`a_connection_whose_h2_backend_closed_is_never_reused` (`router.rs`), and end to
+end by `test_a_download_goes_on_while_its_worker_stops`
+(`crates/testing/e2e/src/tests/h2_drain_tests.rs`) and
+`test_a_late_client_gets_the_response_of_an_h2_backend_that_left`
+(`crates/testing/e2e/src/tests/session_end_tests.rs`).
+
 ---
 
 ## 6. `shrink_trailing_recycle` (mod.rs)
@@ -1423,11 +1541,15 @@ re-validates every delivery and puts an early one back — §7.6.
   acknowledgement-only pass arms nothing.
 - Handling: `Mux::timeout` inspects each stream's state (`Mux::timeout_inner`) and
   either writes a default 408/503/504 answer, forcefully terminates, or keeps
-  draining.
+  draining. A whole response stays, also when the client has taken none of it:
+  a client that pipelines may still be reading the one before, and a 504 used to
+  take the place of the next one. Pinned by
+  `a_whole_response_waits_for_a_client_that_takes_the_one_before` (`mod.rs`).
 - The head of an H1 request has one deadline, and none of its bytes moves it
-  (`ConnectionH1::awaits_head`, `h1.rs`). That of the first
-  request is `request_timeout` after its connection was built
-  (`Connection::new_h1_server`). That of a later one is `request_timeout` after
+  (`ConnectionH1::awaits_head`, `h1.rs`). That of the first request is
+  `request_timeout` after its client connected, or ended its TLS handshake: a
+  PROXY protocol header and the look for an HTTP/2 preface take from that time
+  (`MuxSetup::build`, `mod.rs`). That of a later one is `request_timeout` after
   its first byte (`ConnectionH1::arm_head_timeout`), or after the end of the
   response before it when it had started behind the request just answered;
   until then the connection is idle, and keeps the deadline armed when that
@@ -1575,7 +1697,7 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
 - A connection still `BackendStatus::Connecting` when it fires timed out on
   `connect_timeout`: no byte of any request reached the backend. The
   backend-token branch of `Mux::timeout_inner` flags its readiness `ERROR`, as
-  the kernel flags a refused dial, and returns; `Mux::has_pending_backend_failure`
+  the kernel flags a refused dial, and returns; `Mux::needs_ready_pass`
   makes `Server::timeout` run `ready` (`ProxySession::needs_ready_pass`), whose
   dead-backend branch counts the failure (`failures`, `retry_policy`,
   `backend.down`), records the address in each stream's
@@ -1600,7 +1722,8 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
 - Action: on an established connection, for each stream linked to that backend, either send 504, or forcefully
   terminate, or keep draining — see the backend-token branch of `Mux::timeout_inner`. The
   timeout is re-armed there if the session stays alive to avoid the "immortal zombie"
-  state.
+  state. A backend that waits for its client is not late: a response already
+  received, or the tunnel behind a 101 (§7.7), is left to the frontend timeout.
 - Access-log discriminator: the "response not started" arm sets
   `stream.context.access_log_message = Some("backend_timeout")`; the "response
   in progress" `forcefully_terminate_answer(InternalError)` arm sets it to
@@ -1624,12 +1747,17 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
 6. Loop budget (`MAX_LOOP_ITERATIONS = 10_000`, `mod.rs`) is a hard backstop
    in `Mux::ready_inner`, whose `counter` is declared above BOTH of its loops,
    so the budget is shared across every outer iteration of one `ready()` call.
-   A call that reaches it after forwarding at least one stream byte per
-   budgeted iteration (`progressed_through_loop_budget`: `Context::stream_bytes_out`
+   A call that reaches it after moving at least one stream byte per
+   budgeted iteration (`progressed_through_loop_budget`: `Context::stream_bytes_moved`
    moved that far since the call began, so a spin that trickles a few bytes
    still takes the spin path; stream bytes any
-   connection's write accepted, client or backend; H2 control frames
-   excluded) is a transfer whose peers keep up, not a spin: it yields. It
+   connection's write accepted, client or backend, and the H2 DATA frames
+   read from either; H2 control frames
+   excluded) is a transfer whose peers keep up, not a spin: it yields. The
+   frames read count on their own because the rest of an upload that is
+   already answered is read and dropped, two iterations a frame, and moves
+   nothing out: a client that sent it in thousands of small frames had its
+   connection closed, with every other stream on it. The call
    breaks out with every readiness bit left as it is, sets
    `Context::loop_budget_yielded`, counts `http.mux.loop_budget_yield`, and
    returns `Continue`. The session reports the flag through
@@ -1643,7 +1771,7 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
    for the whole budget in one call (about 160 MiB with 16 KiB buffers)
    ([#1906](https://github.com/sozu-proxy/sozu/issues/1906)). A session
    resumed on a turn where it also receives events gets one `ready` call more
-   than those events alone would give it. Only a call that forwarded nothing
+   than those events alone would give it. Only a call that moved nothing
    takes the
    `http.infinite_loop.error` path below.
    A frontend HUP never counts as work against it: the inner loop closes the
@@ -1659,9 +1787,10 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
    backend protocol error), after that iteration's check, and no socket
    event would bring the loop back to close the connection and answer the
    client. A dead backend the check keeps for the bytes it still has to
-   deliver (`Connection::has_buffer_pressure`) is not work: it waits for the
-   client to drain the stream buffer, which `Connection::try_resume_reading`
-   signals. Counting its HUP spun the loop to the budget whenever a slow
+   deliver, or for the tunnel behind a 101 (`Connection::has_buffer_pressure`),
+   is not work: it waits for the client to drain the stream buffer, which
+   `Connection::try_resume_reading` signals (§5.6), or to take that 101 (§7.7).
+   Counting its HUP spun the loop to the budget whenever a slow
    client downloaded a response its backend had already sent whole and
    closed ([#1819](https://github.com/sozu-proxy/sozu/issues/1819)). Reaching
    the budget is a bug: `Mux::wait_for_client_at_loop_limit` increments
@@ -1964,6 +2093,67 @@ later request of the client connection, whatever its cluster.
 `crates/lib/src/protocol/kawa_h1/LIFECYCLE.md` §2.4 has the predicate and its tests,
 §2.5 the h2c strip.
 
+The upgrade starts with the last byte of the 101, and over TLS with the last of
+its records. The client may have no room for them yet. Until it has, the backend
+is the other end of a tunnel to come (`kawa::response::holds_protocol_switch`)
+and nothing takes it away: not its own close, which may follow what it says
+behind its 101 (`Connection::has_buffer_pressure`), and neither its timeout nor
+the client's (`Mux::timeout_inner`). The client's bounds the wait. Let go, that
+backend left the client with a whole 101 and nobody behind it, and what it had
+said was lost.
+
+A timer can write that last byte too, since the kernel announces the room of a
+socket once a third of its buffer is free and takes bytes well before that.
+`Mux::timeout_inner` then answers `StateResult::Upgrade`, as `Mux::ready_inner`
+does. The session begins its `Pipe` there (`HttpSession::timeout`,
+`HttpsSession::timeout`) and asks to run at once (`ProxySession::needs_ready_pass`),
+because no event announces again what the peers already sent. Pinned by
+`the_backend_of_a_101_is_kept_until_the_client_has_it` and
+`a_timer_that_ends_a_101_hands_over_what_came_behind_it`
+(`crates/lib/src/protocol/mux/mod.rs`), by `a_timer_that_ends_a_101_begins_the_tunnel`
+(`crates/lib/src/http.rs`, and its twin in `crates/lib/src/https.rs`), and by the
+simulation `crates/testing/sim/tests/websocket_pipe_walk.rs`.
+
+A drain, for a soft stop or for `sozu cluster close-sessions`, waits for that last
+byte as for the end of any response, and the tunnel begins there although the
+stream is marked closing: it ends under its own rule, at once or when the
+listener's `drain_timeout_seconds` elapse (`SoftStopDrain::for_pipe`,
+`crates/lib/src/lib.rs`). `ConnectionH1::handle_write` used to close behind the 101,
+so a client that asked for its upgrade just before the soft stop never got the
+time that the listener leaves it. The pass of the drain itself writes nothing of a
+101 that waits for room (`Mux::drive_frontend_shutdown_io`), because it cannot
+hand the tunnel over: the kernel refused that head, so it announces the room to
+`Mux::ready`. Pinned by `a_soft_stop_waits_for_the_tunnel_of_an_upgrade_under_way`
+(`crates/lib/src/protocol/mux/mod.rs`), by
+`test_drain_keeps_a_websocket_session_upgraded_after_the_soft_stop`
+(`crates/testing/e2e/src/tests/drain_tests.rs`) and by the same simulation.
+
+A backend may answer its 101 before it took the whole request. The client uses the
+new protocol once its request is sent, so the end of that request goes through the
+pipe first (RFC 9110 §7.8). `inherited_bytes` (`crates/lib/src/protocol/pipe.rs`)
+puts it in the buffer that the pipe takes: what the mux had parsed and that this
+backend had no room for, as the mux would have written it, then the bytes that are
+not parsed. The mux used to hand over these alone. The others were lost, and when
+they filled the buffer the pipe had neither a byte for the backend nor room for the
+client: its two sides woke each other for 100,000 turns, then the session closed.
+Pinned by `a_pipe_goes_on_where_the_mux_was_in_the_request`,
+`a_pipe_waits_for_room_behind_a_request_that_fills_its_buffer` (same file),
+`a_tunnel_takes_the_rest_of_its_request_or_gives_its_backend_back`
+(`crates/lib/src/protocol/mux/mod.rs`),
+`test_upgrade_agreed_before_the_end_of_the_request_body` and its TLS twin
+`test_upgrade_agreed_before_the_end_of_the_request_body_over_tls`
+(`crates/testing/e2e/src/tests/h1_upgrade_request_body_tests.rs`).
+
+The two parts make up what came, each byte once, wherever the body was cut: `kawa`
+writes nothing of a body ahead of the client. `kawa::h1::parse`
+(`crates/kawa/src/protocol/h1/parser/mod.rs`) used to write the line end of a chunk
+once its data was complete, and to read the one of the client with the header of the
+next chunk. A backend that agreed between the two chunks got both, an empty line
+where it wanted a chunk size. Pinned by
+`a_chunked_body_is_handed_over_from_any_byte` (`crates/kawa/tests/edge_cases.rs`)
+and `test_upgrade_agreed_between_two_chunks_of_the_request_body` (same file as the
+two tests above).
+
 The upgrade also consumes the `Mux` without ever running `Mux::close`, so it owes
 the backend accounting `Mux::close` would have settled. The connection it hands
 to the `Pipe` is released by `Pipe::close` (`crates/lib/src/protocol/pipe.rs`): the
@@ -1971,10 +2161,12 @@ to the `Pipe` is released by `Pipe::close` (`crates/lib/src/protocol/pipe.rs`): 
 `backend.pool.size` and `connections_per_backend` gauges `attach_dialed` raised.
 Every other connection the session still pools for another cluster is released
 by `Mux::release_backend_connections_except` (`crates/lib/src/protocol/mux/mod.rs`),
-called first thing in `Pipe::from_mux` with the upgrading stream's backend token as
-the one it skips: it runs `Mux::close_backend_connections` and drains the ledger,
-because the mux does not outlive the upgrade to drain it later. The skip is what
-keeps the pipe's connection from being released twice. The skip has one cost:
+called by `Pipe::from_mux` once it holds the bytes of both sides, with the upgrading
+stream's backend token as the one it skips: it runs `Mux::close_backend_connections`
+and drains the ledger, because the mux does not outlive the upgrade to drain it
+later. The skip is what keeps the pipe's connection from being released twice. When
+its buffer cannot hold the end of the request (`UpgradeError::NoRoom`), no pipe
+follows: nothing is skipped, and every connection is released. The skip has one cost:
 an error of `Pipe::from_mux` after the release (an H2 frontend or backend,
 a backend no longer `Connected`, an unknown registry slot) drops the kept
 connection unreleased, since no `Pipe` takes it; none of these exits has a
@@ -2010,7 +2202,16 @@ Two GOAWAY frames in `ConnectionH2::graceful_goaway` (`h2.rs`):
 1. **Initial GOAWAY** — send GOAWAY with `last_stream_id = 0x7FFFFFFF`
    (`STREAM_ID_MAX`, `h2.rs`); keep `READABLE` so in-flight request bodies
    can still arrive. Called first time from `Mux::shutting_down_inner`
-   (`crates/lib/src/protocol/mux/mod.rs`). Draining flag set.
+   (`crates/lib/src/protocol/mux/mod.rs`). Draining flag set. A client whose
+   SETTINGS are still to come (`ConnectionH2::awaits_client_settings`) gets the
+   final GOAWAY instead, behind Sōzu's own SETTINGS, which a server sends before
+   anything else (RFC 9113 §3.4). It names stream 0: no request was read, so
+   the client may send every one of them again elsewhere. Alone, the advisory
+   GOAWAY was the first frame of the connection, which is a connection error for
+   the client. Pinned by
+   `a_drain_greets_an_h2_client_before_it_says_goodbye` (`mod.rs`) and
+   `test_a_drain_greets_a_client_before_it_says_goodbye`
+   (`crates/testing/e2e/src/tests/h2_drain_tests.rs`).
 2. **Final GOAWAY** — on the second invocation (draining already true), call
    `goaway(NoError)` (`ConnectionH2::goaway`, `h2.rs`) with the actual `highest_peer_stream_id`,
    remove `READABLE` interest (same function), transition to `H2State::GoAway`.
@@ -2086,7 +2287,10 @@ top of `Mux::ready_inner`, for a linger started by a timeout or a soft stop,
 neither of which holds the proxy. Recycled slots keep their buffers until the
 session drops, at the latest at the short deadline. With that, lingering after
 an error costs a session slot, two stream buffers per recycled slot and a
-socket for at most 1 s and 256 KiB of reads. Pinned by
+socket for at most 1 s and 256 KiB of reads. The write side is shut by then, so
+what a recycled slot still holds does not delay the close that the client's EOF
+decides (`Mux::delay_close_for_frontend_flush`). Pinned by
+`a_lingering_session_closes_at_the_clients_eof_whatever_its_streams_hold`,
 `an_error_goaway_lingers_under_the_short_budget_and_a_graceful_one_keeps_its_own`,
 `an_error_goaway_linger_releases_its_streams_and_backends_when_it_starts`
 and `an_error_goaway_linger_pending_on_close_notify_releases_before_pending_links`
@@ -2178,18 +2382,25 @@ Three directions:
   still pending open; the burnt id is closed implicitly by the next HEADERS on
   a higher id (§5.1.1), and a HEADERS block parked unsent is dropped with the
   stream and resets the HPACK encoder's table on the next pass (§9 invariant
-  28). The connection is shared by the concurrent streams of the session's
-  one frontend connection (`Router::plan_connect`; a backend connection
-  belongs to one `Mux` session and is never shared with another client
-  connection), so a RST here used to cost all of them
-  (sozu-proxy/sozu#1631). Pinned by
+  28). A request may also fail inside the converter: its field block outgrows
+  `MAX_HEADER_LIST_SIZE` (`crates/kawa/src/protocol/h2/settings.rs`) with the
+  fields Sōzu adds, which takes a `buffer_size` that lets such a head in.
+  `H2BlockConverter::finalize` writes no RST_STREAM for a request, whose
+  dropped block is most often the one that opens the stream:
+  `ConnectionH2::fail_request` ends it once the pass is over, with a
+  RST_STREAM only if `front.consumed`, and the frontend answers 502. The
+  connection is shared by the concurrent streams of the session's one frontend
+  connection (`Router::plan_connect`; a backend connection belongs to one `Mux`
+  session and is never shared with another client connection), so a RST here
+  used to cost all of them (sozu-proxy/sozu#1631). Pinned by
   `a_backend_stream_ended_before_its_headers_left_is_not_reset`,
   `a_backend_stream_ended_before_the_preface_leaves_the_preface_first`,
   `a_backend_stream_reaped_before_its_headers_left_is_not_reset`,
   `a_backend_stream_ended_with_its_headers_parked_is_not_reset` (`h2.rs`, red
-  on `d5161919`) and
+  on `d5161919`),
   `a_backend_stream_whose_request_failed_before_its_headers_left_is_not_reset`
-  (red on `6eef0ba1`).
+  (red on `6eef0ba1`) and
+  `a_request_too_large_to_be_sent_is_answered_and_spares_its_connection`.
 - **Proxy-initiated, idle cancel** — `cancel_timed_out_streams` (§7.2); the
   per-stream `forcefully_terminate_answer` call in the `Mux::timeout_inner` timeout
   path now arms `Ready::WRITABLE` via `arm_writable()` so the pair with
@@ -2288,7 +2499,7 @@ kept in lock-step:
   pairs `Ready::WRITABLE` interest with the matching event bit so `writable()`
   is scheduled on the next epoll tick.
 
-The four RST push sites retrofit to `enqueue_rst`:
+The five RST push sites retrofit to `enqueue_rst`:
 
 - DATA-on-closed-stream (the closed-stream DATA branch of
   `ConnectionH2::handle_header_state`, `h2.rs` — `H2Error::StreamClosed`).
@@ -2311,6 +2522,8 @@ pool-exhaustion refusals (sozu-proxy/sozu#1815).
 - `reset_stream` (`h2.rs` — per-stream error paths: malformed HEADERS,
   content-length mismatch, WINDOW_UPDATE zero-increment or overflow,
   unauthorised priority updates, self-dependent HEADERS).
+- `fail_request` (`h2.rs` — `H2Error::InternalError`, `RstOrigin::Local`: a
+  request already on its way whose trailers are too large to be encoded).
 
 Serialisation happens in `H2ControlTx::drain_rst_streams_into`
 (`h2_control_tx.rs`), which walks the module's own `pending_rst_streams` and
@@ -2348,7 +2561,8 @@ shutdown or listener reload. It:
    Unlike the event loop, the pass also reads an H1 client whose request is
    whole. What it finds starts a request that will never be served, but left
    unread it would turn the close into a reset, and the client would lose the
-   end of the response in flight.
+   end of the response in flight. What the pass writes makes room for the
+   backend, which the next `Mux::ready` pass wakes (§5.6).
 3. Checks the graceful-shutdown forced-close deadline: when
    `ConnectionH2::graceful_shutdown_deadline_elapsed` (`h2.rs`) returns
    `true` (i.e. `drain.started_at + drain.graceful_shutdown_deadline <=
@@ -2361,16 +2575,38 @@ shutdown or listener reload. It:
    already-draining path, which never reaches `graceful_goaway`. Without that
    unconditional refresh a silent draining session would freeze `now` at its
    last `ready()` pass and the budget would never expire.
-4. Marks `front_received_end_of_stream` on streams whose response is complete
-   and written, and whose request, forwarded so far, may still be uploading:
-   the backend answered it, and nobody waits for the rest. A stream whose
-   response is still to come is not marked: the next DATA frame would find a
-   half-closed stream and be refused with RST_STREAM(STREAM_CLOSED), and the
-   upload cut in the middle of the drain. Pinned by
-   `test_a_drain_lets_a_slow_h2_upload_finish`.
+4. Resets with NO_ERROR the streams whose response is complete and written, and
+   whose request, forwarded so far, may still be uploading
+   (`ConnectionH2::refuse_the_rest_of_answered_requests`, `h2.rs`): the backend
+   answered it, and nobody waits for the rest. RFC 9113 §8.1 has that code
+   behind a complete response, so the client keeps the response. The write pass
+   that sends the reset retires the stream, and what the client still sends on
+   it is ignored. The drain used to retire such a stream without a word: the
+   next DATA frame found a closed stream and was refused with
+   RST_STREAM(STREAM_CLOSED), an error for a request the client had the
+   response to. Pinned by
+   `a_drain_refuses_the_rest_of_an_answered_upload_without_error` and
+   `test_a_drain_refuses_the_rest_of_an_answered_h2_upload`. A request that
+   Sōzu answered itself, or whose backend is gone, needs no backend to have what
+   was received of it (`StreamState::Unlinked`): it held the session until the
+   forced close. Pinned by
+   `a_drain_refuses_the_rest_of_a_request_that_sozu_answered` (`mod.rs`) and
+   `test_a_drain_refuses_the_rest_of_a_request_that_sozu_answered`. A stream whose
+   response is still to come is left alone: the upload would be cut in the
+   middle of the drain. Pinned by `test_a_drain_lets_a_slow_h2_upload_finish`.
 5. Returns `true` when no `Linked` or non-quiesced `Unlinked` streams remain,
-   and, on an H2 frontend, no peer header block is in progress and no stream
-   awaits its link (`StreamState::Link`) — invariant 31.
+   and, on an H2 frontend, no peer header block is in progress, no stream
+   awaits its link (`StreamState::Link`) — invariant 31 — no RST_STREAM
+   waits to be sent (`ConnectionH2::has_pending_control_write`), and no frame is
+   being dropped (`Connection::is_discarding`): the final GOAWAY comes behind the
+   rest of it, and the client never got it. A stream is quiesced
+   (`Stream::is_quiesced`, `stream.rs`) once nothing of its response is left to
+   send. An answer of Sōzu's own keeps its bytes outside of the storage, so what
+   is left of one shows in the blocks: such an answer, larger than the window of
+   its client, was cut by the drain. Pinned by
+   `a_drain_waits_for_the_rest_of_a_frame_that_is_dropped` and
+   `a_drain_waits_for_the_window_that_a_page_of_sozu_needs` (`mod.rs`), and by
+   two e2e tests of the same names (`h2_drain_tests.rs`).
 
 The forced-close deadline is armed inside
 [`H2DrainState::begin_graceful_drain`](h2_drain.rs), which
@@ -2441,21 +2677,29 @@ complete response. Only a body with neither
 close (RFC 9112 §6.3 rule 8) and ends `Terminated`. A `Content-Length` body
 still expecting bytes (rule 5) or a chunked body without its terminating zero
 chunk (§7.1) is truncated: `warn!`,
-`h1.backend_eof_before_message_complete`, and the kawa goes to `Error`. When
-the backend goes away without that read path ending the body (a socket error,
-a backend timeout), the `CloseDelimited` arm of `ConnectionH2::end_stream`
-applies the same `body_size != BodySize::Empty` test, with the same `warn!`
-and metric, and ends the stream in `Error`. The `CloseDelimited` arm of
-`ConnectionH1::end_stream` ends the response the same way, by calling
-`ConnectionH1::terminate_close_delimited` itself (a socket error such as
-`ETIMEDOUT` is read as `SocketResult::Error`, which `ConnectionH1::handle_read`
-deliberately does not turn into an end of message, and the sweep of the dead
-backend then reaches the arm). It used to unlink the stream and arm the write
-and nothing else, which left the response neither terminated nor errored:
-`H1Shell::writable` has no exit for such a response, so the client waited
-for the frontend timeout before the connection closed: a delayed end for a
-close-delimited body, and for a length-framed one a truncation that left no
-`warn!` and no `h1.backend_eof_before_message_complete` count.
+`h1.backend_eof_before_message_complete`, and the kawa goes to `Error`.
+
+Only an EOF ends a close-delimited body. RFC 9112 §8 has it complete "unless an
+error was indicated by the underlying connection", so a backend that resets its
+connection, or that is lost without an EOF, truncates it as it does any other
+body: `ConnectionH1::cut_response`, with the same `warn!` and metric. A reset
+reads as `SocketResult::Closed`, as an EOF does, and
+`SocketHandler::was_reset` (`crates/lib/src/socket.rs`) tells them apart. The
+kernel gives what came before a reset first, and reports it once, to a read or
+to a write. A backend lost to another socket error, such as `ETIMEDOUT`, which
+`ConnectionH1::handle_read` does not turn into an end of message, reaches the
+`CloseDelimited` arm of `ConnectionH2::end_stream` or of
+`ConnectionH1::end_stream` through the sweep of the dead backend. An HTTP/2
+client then gets a RST_STREAM(INTERNAL_ERROR), where it got the END_STREAM of a
+whole response. An HTTP/1.1 client is told nothing: such a body ends with the
+connection for it too, and Sōzu shuts the connection down as usual. The access
+log and the metric say it. Pinned by
+`a_reset_cuts_a_body_that_only_the_end_of_the_stream_delimits` (`h1.rs`),
+`an_unframed_response_whose_backend_is_lost_ends_with_a_reset` (`h2.rs`),
+`a_session_stream_tells_a_reset_from_an_end_of_stream`
+(`crates/lib/src/socket.rs`) and
+`test_h2_close_delimited_body_cut_by_a_reset_rsts`
+(`crates/testing/e2e/src/tests/h2_correctness_tests.rs`).
 
 A response in `Error` then ends in error on both frontends, never with a
 substitute answer once part of it left: `end_stream_decision` answers
@@ -2546,9 +2790,8 @@ response is over asks `kawa::response::holds_whole_response`, which excludes one
 - `ConnectionH1::end_stream` pools a backend connection only after the final
   response. Pooled behind an interim head, the connection still owed that
   response, which then answered the next request of the session.
-- `ConnectionH1::handle_write` takes the `closing-context` exit a drain asks for
-  behind the final response, not behind an interim head whose stream is still
-  linked.
+- `ConnectionH1::handle_write` closes the connection of a drain behind the final
+  response, not behind an interim head whose stream is still linked.
 - `Mux::timeout_inner` counts a stream whose backend sent only an interim head
   as still waiting for it, and passive detection as one the backend owes a
   response. The bytes of that head may be out of `Stream::back` and still in
@@ -2589,7 +2832,8 @@ An H1 backend is not read ahead: kawa parses nothing past the interim head, so
 what the backend sent behind it, which may be the whole response, waits in the
 buffer (`kawa::response::holds_bytes_behind_interim_head`). It keeps the backend from
 being closed when it hangs up (`Connection::has_buffer_pressure`) and from
-being timed out: the client is what the stream waits for. An interim head that
+being timed out: the client is what the stream waits for. A 101 keeps its backend
+too, with or without bytes behind it (§7.7). An interim head that
 is itself cut short keeps nothing, since only the backend can finish it. Those
 bytes may fill the buffer. Once the interim head has left, nothing else moves
 them, and no room is left to read what follows: `ConnectionH1::poll_read_target` calls
@@ -2597,7 +2841,9 @@ them, and no room is left to read what follows: `ConnectionH1::poll_read_target`
 reads, with the blocks of a head that has started. The head of a request
 pipelined behind another is in the same place, and gets the same room. So do
 trailers that fill the buffer behind a body that has left: an H2 peer gets them
-in one header block, so none leaves before their end is read. `Kawa::consume`
+in one header block, so none leaves before their end is read. The size of the
+last chunk may stand in front of them, and nothing written to that peer frees
+it: `make_room` does. `Kawa::consume`
 calls `make_room` too, because `Connection::try_resume_reading`
 (`connection.rs`) resumes a parked read only if the write left room.
 
@@ -2668,6 +2914,12 @@ terminated but started — part of the head or of the body arrived — it sets
 a backend `Connection: close` response mid-upload, and the answers sozu
 generates itself to a partly received request (400, 401, 413, 503, 504, or a
 408 after part of a head): each lingers, bounded by `request_timeout`. A
+whole request with another one behind it lingers too, whether the bytes of the
+next one are read already or wait in the socket: a client is not read while its
+request is in flight, but the READABLE event stays. Closed on those bytes, a
+client that pipelined behind a `Connection: close` lost the end of a large
+response. The next request may also come after the close, and then the reset
+still cuts what the client has not read. A
 request of which no byte arrived (the 408 `client_timeout` to a silent client,
 whose `stream.front` is still at `StatusLine` with empty storage) has nothing
 in flight to drain and closes at once, as before. The branch ends the linked
@@ -2695,19 +2947,36 @@ that EOF rather than close at once — on a socket error, after `LINGER_MAX_BYTE
 deadline: the listener's `request_timeout` from the response's completion,
 which `Mux::timeout_inner` enforces before any per-stream timeout handling.
 Nothing is allocated for the drain, and `Mux::shutting_down_inner` leaves a
-lingering session to its own deadline. Past either bound the close may still
-reset; the bounds cap what one client can make sozu read after its response.
+session that waits for the rest of a request to its own deadline. Behind a
+request that came whole it closes once what came is read: nobody will serve
+another one, and a worker would stop up to `request_timeout` later for it. Past
+either bound the close may still reset; the bounds cap what one client can make
+sozu read after its response.
 The close sets `stream.context.closing`, as every close this branch takes does:
 a TLS close is deferred until `close_notify` is flushed and `writable` runs
 again, and that pass then takes the `closing-context` exit instead of
 completing the response a second time — which logged the request twice and
-re-took the keep-alive decision after `close_notify`. Each close for an
+re-took the keep-alive decision after `close_notify`. A drain sets the same flag
+before the response has left (`Mux::shutting_down_inner`), so the flag alone
+does not take that exit: `ConnectionH1::close_notify_sent` tells the two apart.
+The response of a drained stream takes this branch, which keeps no connection
+then, and lingers when its request is incomplete. Taken for it, the exit closed
+at once, and the reset destroyed what an uploading client had not read of its
+response; it also left the request to `Mux::close`, which logged it as a
+`session close`. The 101 of a drained stream does not take it either: its tunnel
+begins (§7.7). Each close for an
 incomplete request increments `http.close.request_incomplete`. Pinned by the
 e2e `test_h1_early_response_mid_content_length_upload`,
-`test_h1_early_response_mid_chunked_upload` and
-`test_h1_early_response_survives_the_rest_of_the_upload`, and the unit
+`test_h1_early_response_mid_chunked_upload`,
+`test_h1_early_response_survives_the_rest_of_the_upload`,
+`test_h1_early_response_survives_the_rest_of_the_upload_during_a_soft_stop` and
+`test_a_request_behind_the_last_one_does_not_cut_its_response`, and the units
+`a_close_lingers_when_another_request_waits_behind_the_answered_one` (`mod.rs`),
 `a_backend_that_answered_before_the_whole_request_is_not_pooled`,
 `a_deferred_tls_close_completes_the_response_once`,
+`a_drained_response_is_completed_once`,
+`a_drain_lets_an_upgrade_begin`,
+`a_drain_lingers_behind_an_early_response`,
 `a_lingering_close_half_closes_then_drains_to_the_client_eof`,
 `a_lingering_close_stops_at_its_byte_budget_and_its_deadline`,
 `a_linger_started_by_a_timeout_write_keeps_its_own_deadline`,
@@ -2910,7 +3179,7 @@ was it encoded for an H2 upstream?
 
 | Request state | Upstream answered | Action |
 |---|---|---|
-| untouched (`!front.consumed`, `!front_bound_to_backend`) | no | `Reconnect` — re-link and dial another backend with the front kawa as the first routing left it (not routed again) |
+| untouched (`!front.consumed`, `!front_bound_to_backend`), a replay whose dial failed included | no | `Reconnect` — re-link and dial another backend with the front kawa as the first routing left it (not routed again) |
 | encoded for an H2 backend, unsent (`!front.consumed`, `front_bound_to_backend`) | no | `SendDefault(502)` — its frames belong to that connection |
 | written, replayable | no | `ReplayOnFreshBackend` — re-link and re-serialize the captured bytes |
 | written, not replayable | no | `SendDefault(502)` |
@@ -3019,6 +3288,15 @@ memory bound:
   wherever the capture is, including the `Stream` simply being dropped.
   `doc/configure.md`'s "Capture budget" carries the operator-facing version.
 
+The copy belongs to the attempt that armed it: `Router::plan_connect` drops
+what the attempt before left (`Stream::forget_upstream_replay`). A pooled
+connection lost before it took a byte leaves its copy armed and empty, its
+request is untouched (`Reconnect`), and the connection dialled next copies
+nothing. Kept, that copy made the request replayable once the dialled backend
+had taken it and closed: the replay sent nothing to a third backend, and the
+client waited for its response until a timeout. Pinned by
+`a_copy_kept_for_a_replay_does_not_outlive_its_attempt` (`router.rs`).
+
 The cluster's `max_connection_attempts` is what bounds how many times a replay
 may be RE-ISSUED, but it
 is no longer the only thing that decides whether a replay happens at all —
@@ -3041,7 +3319,20 @@ replayed bytes (`prepare` appends; `queue_upstream_replay` prepends) as a
 second partial copy of the request. A replay whose `cluster_id` did not
 survive, and one whose cluster switched to `http2` between attempts, are both
 refused through `BackendConnectionError::ReplayRefused` and answered 502 —
-what the stream would have received before the replay existed.
+what the stream would have received before the replay existed. The second
+refusal reads `front.out`, not `front.consumed`: HTTP/1.1 bytes are there
+whether the replay comes straight from its stale upstream or from a dial that
+failed (`a_replay_is_refused_when_its_cluster_became_http2`, `router.rs`).
+
+`Router::plan_connect` then clears `front.consumed`: no byte of the new attempt
+has left, and what a replay sends is whole again in `front.out`. A replay whose
+dial is refused or times out is therefore linked to the next backend
+(`Reconnect`), within the same attempt budget as any request that no backend
+took. The flag used to stay set through that dial, and the first backend that
+refused the replay answered it 502 while others could serve it. Pinned by
+`a_replay_whose_dial_is_refused_goes_to_the_next_backend` (`router.rs`) and
+`test_a_replayed_request_survives_refused_backends_{h1,h2}`
+(`backend_failover_tests.rs`).
 
 It skips it on a `Reconnect` too, and for a reason that does not need a drained
 kawa: the front kawa of an untouched request is intact, but it is the one
@@ -3108,10 +3399,10 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
 7. **No duplicate QUEUED RST_STREAM.** Scoped to the queued path, which is
    not every RST_STREAM this proxy emits. `H2BlockConverter` serializes one
    straight into `kawa.out` from its `initialize` chokepoint, from the
-   trailer-error arm, and from the HPACK over-budget abort; `ConnectionH2::end_stream`
-   queues a `Cancel` frame in the ordered output queue directly. Those four sites
-   bypass the queue and this invariant says nothing about them — each carries
-   its own `rst_sent_contains` guard instead.
+   trailer-error arm, and from the HPACK over-budget abort of a response;
+   `ConnectionH2::end_stream` queues a `Cancel` frame in the ordered output
+   queue directly. Those four sites bypass the queue and this invariant says
+   nothing about them — each carries its own `rst_sent_contains` guard instead.
    On the queued path, `H2ControlTx::enqueue_rst` (`h2_control_tx.rs`) is the
    chokepoint: it inserts the id into `rst_sent` and short-circuits when the
    insert reports the id was already present, so the same stream cannot be
@@ -3181,14 +3472,17 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     `Mux::frontend_exchange_in_flight` holds: it queues `close_notify` on its
     first line, and a half-closed client (RFC 9293 §3.6) is still owed the
     whole response ([#1779](https://github.com/sozu-proxy/sozu/issues/1779)).
+    What a closed window holds back from a half-closed client delays no close
+    either (`ConnectionH2::holds_stream_output`, `h2.rs`): the session used to
+    wait for a WINDOW_UPDATE that could not come, until a timeout.
 12. **Loop budget.** Every inner loop in `Mux::ready` and
     `drive_frontend_shutdown_io` bounds iterations at
     `MAX_LOOP_ITERATIONS = 10_000` (`mod.rs`). A `Mux::ready` call that
-    reaches it after forwarding at least one stream byte per budgeted
-    iteration yields to the event loop with
+    reaches it after moving at least one stream byte per budgeted
+    iteration, out to a peer or in from an H2 DATA frame, yields to the event loop with
     its readiness intact, and the server resumes it after the next poll
     (§7.4, step 6; [#1906](https://github.com/sozu-proxy/sozu/issues/1906)).
-    Reaching it in `Mux::ready` without forwarding does not drop output queued for a client that is still draining it: the
+    Reaching it in `Mux::ready` without moving any does not drop output queued for a client that is still draining it: the
     session then waits for its next writable event, and closes on a second
     time with no byte written since (§7.4, step 6;
     [#1819](https://github.com/sozu-proxy/sozu/issues/1819)). In `ConnectionH1::handle_write`
@@ -3458,8 +3752,9 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     9218 incremental rotation and any future yield site) can leave bytes
     buffered without `expect_write` being set; stripping `WRITABLE` in that
     state strands the stream because edge-triggered epoll never re-fires for
-    sozu-owned buffers. Defence-in-depth for invariant 15. The same helper backs
-    `ConnectionH2::has_pending_write_full`, consulted by
+    sozu-owned buffers. Defence-in-depth for invariant 15. The same probe, less
+    what no client can release any more (invariant 11), backs
+    `H2Shell::has_pending_write_full`, consulted by
     `delay_close_for_frontend_flush` so shutdown-drain does not close before the
     stream bytes land on the socket.
 17. **RFC 9218 incremental peer count is bucket-scoped, ready-only, and kept
@@ -3482,7 +3777,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     `ConnectionH2::poll_write_target` call
     `ReadyIncrementalCensus::note_ineligible` so later same-urgency peers do
     not read the stale snapshot: the pre-prepare `rst_sent` insert, the
-    post-prepare HPACK over-budget insert, and `H2WritePhase::Flush`'s
+    post-prepare HPACK over-budget abort, and `H2WritePhase::Flush`'s
     `completed_streams.push` path. That method is where the
     non-incremental guard and the `saturating_sub` live, so a fourth site
     cannot get either wrong by copying them.
@@ -4141,7 +4436,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     control frame the connection serialises and the unsent rest of the one
     stream frame a partial write cut; each entry is a whole frame (or the
     rest of one already started) when it is queued. `zero` is input only.
-    Two properties MUST hold:
+    Three properties MUST hold:
     - **A stream's `kawa.out` starts on a frame boundary outside a header
       block.** A stream transmit gathers the output queue first, then the
       stream's frames (`h2_transmit::gather_after`). When the socket stops
@@ -4161,6 +4456,16 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
       assertions off, the wire assertions of the half-written-frame tests are
       what catch it — see the `TO SEE THIS RED` recipe of
       `a_ping_during_a_half_written_frame_is_acknowledged_after_it` (`h2.rs`).
+    - **A SETTINGS acknowledgement follows every frame encoded before it.** The
+      peer holds what it reads behind the acknowledgement to the new values
+      (RFC 9113 §6.5.3): DATA past a window it has shrunk, or a header block
+      that names entries of a table it has shrunk, may cost the connection.
+      Only the stream parked in `expect_write` can hold such frames, so
+      `ConnectionH2::handle_settings_frame` has the queue adopt them all
+      (`ConnectionH2::queue_parked_frames`) before the acknowledgement. Pinned by
+      `settings_are_acknowledged_after_the_data_cut_to_the_old_ones` and
+      `settings_are_acknowledged_after_the_field_block_encoded_under_the_old_ones`
+      (`h2.rs`).
     - **A header block encoded and dropped unsent resets the HPACK encoder's
       table before the next block is encoded (sozu-proxy/sozu#1627).** The
       framing guarantee above does not cover HPACK: an unsent
@@ -4189,9 +4494,9 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
       trailer still arriving and drop it. A block that the next queued flags
       do not close was cut short: it is dropped unencoded rather than waited
       on, and `ConnectionH2::end_stream`'s close-delimited arm ends a chunked
-      response its backend closed mid-body (trailers included), like a
-      `Content-Length` one short of its length, with RST_STREAM, as
-      `ConnectionH1::terminate_close_delimited` does (§8.4), so no
+      response its backend closed mid-body (trailers included), like any
+      other one that no EOF ended, with RST_STREAM, as
+      `ConnectionH1::cut_response` does (§8.4), so no
       stream waits forever on trailers. A frame header that fails to serialise
       (it cannot: 9-byte buffer, length < 2^24) also resets the table.
       `Encoder::reset_table` empties the table and records the
@@ -4274,11 +4579,11 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     `Position::Client`, until `front.consumed` is set no byte of the
     request has reached the socket, so its HEADERS have not left and the
     stream is idle on the backend. Retiring it (`ConnectionH2::end_stream`,
-    `ConnectionH2::cancel_timed_out_streams`) queues nothing, and a request
-    in error is not handed to the converter (`H2WritePhase::Prepare`): a
-    RST_STREAM on an idle stream is a connection error (RFC 9113 §5.1,
-    §6.4) on a connection the other streams of the same frontend connection
-    share. The client preface is the first thing queued on a backend
+    `ConnectionH2::cancel_timed_out_streams`, `ConnectionH2::fail_request`)
+    queues nothing, and a request in error is not handed to the converter
+    (`H2WritePhase::Prepare`): a RST_STREAM on an idle stream is a connection
+    error (RFC 9113 §5.1, §6.4) on a connection the other streams of the same
+    frontend connection share. The client preface is the first thing queued on a backend
     connection (debug-asserted in the `ClientPreface` arm
     of `ConnectionH2::dispatch_writable_state`), and a write readiness while
     the server's SETTINGS are awaited is withdrawn, never answered with a
@@ -4296,7 +4601,8 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
 31. **A draining H2 session waits for a request still on its way to a
     backend, and a forced close is announced.** `Mux::shutting_down_inner`
     (`crates/lib/src/protocol/mux/mod.rs`) keeps an H2 frontend open while
-    `ConnectionH2::peer_header_block_in_progress` holds (the block's stream is
+    `ConnectionH2::peer_header_block_in_progress` holds (the rest of a HEADERS
+    frame or a CONTINUATION is still to come, the block's stream is
     still `StreamState::Idle`) and while any stream is `StreamState::Link` —
     the state a CONTINUATION read by `Mux::drive_frontend_shutdown_io` leaves,
     since only `Mux::ready` links it. The request is then served and
@@ -4318,7 +4624,11 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     `test_h2_graceful_drain_deadline_mid_header_block_sends_final_goaway`,
     `test_h2_graceful_drain_deadline_with_a_linked_stream_sends_final_goaway`
     (`crates/testing/e2e/src/tests/h2_tests.rs`, all red before the change) and
-    `a_draining_h2_session_waits_for_a_stream_awaiting_its_link`.
+    `a_draining_h2_session_waits_for_a_stream_awaiting_its_link`. A HEADERS
+    frame cut by the network, without any CONTINUATION, was left out until
+    `a_drain_waits_for_the_rest_of_a_headers_frame`,
+    `test_h2_graceful_drain_waits_for_the_rest_of_a_headers_frame` and
+    `test_h2_graceful_drain_deadline_mid_headers_frame_sends_final_goaway`.
 32. **An H2 trailer block ends a chunked H1 body with the last chunk.**
     Once it has accepted a trailer block, `kawa::h2::headers::decode_trailers` queues
     `Flags { end_body: true }` in front of the trailer fields and closes them
@@ -4379,14 +4689,15 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     end by `stalled_client_tests.rs`.
 
 35. **The bytes of an H1 request head move no deadline.** That deadline is set
-    once: when the connection is built for its first request, at the first byte
-    for a later one (§7.1). A frontend that awaits a head and arms its timeout
-    all the same, on a read or on a write pass, brings back a connection that
-    lasts as long as its client sends a byte now and then. Pinned by
-    `the_bytes_of_a_first_request_head_do_not_move_its_deadline`,
+    once: when the client connects, or ends its TLS handshake, for its first
+    request, at the first byte for a later one (§7.1). A frontend that awaits a
+    head and arms its timeout all the same, on a read or on a write pass, brings
+    back a connection that lasts as long as its client sends a byte now and
+    then. Pinned by `the_bytes_of_a_first_request_head_do_not_move_its_deadline`,
     `a_later_request_head_has_request_timeout_from_its_first_byte` and
-    `a_response_that_ends_gives_the_next_request_its_deadline` (`mod.rs`), and
-    end to end by `slow_request_tests.rs`.
+    `a_response_that_ends_gives_the_next_request_its_deadline` (`mod.rs`), by
+    `what_comes_before_a_request_takes_from_its_time` (`crates/lib/src/http.rs`),
+    and end to end by `slow_request_tests.rs`.
 
 ---
 

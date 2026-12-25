@@ -51,7 +51,8 @@ use sozu_command_lib::{
     channel::Channel,
     config::Config,
     proto::command::{
-        MetricDetail, Request, Response, ResponseStatus, SetMetricDetail, request::RequestType,
+        MetricDetail, MetricDetailStatus, Request, Response, ResponseContent, ResponseStatus,
+        SetMetricDetail, request::RequestType, response_content::ContentType,
     },
 };
 
@@ -287,7 +288,8 @@ impl Drop for DetailGuard {
 
 /// Spawn the owner thread. It owns the `Channel`, caches the lease
 /// parameters, and dispatches `DetailRequest`s into wire-level
-/// `SetMetricDetail` writes.
+/// `SetMetricDetail` writes. The lease goes on when only some of the workers
+/// hold it, and `status` says once what the others answered.
 fn spawn_owner(
     mut channel: Channel<Request, Response>,
     rx: Receiver<DetailRequest>,
@@ -300,6 +302,19 @@ fn spawn_owner(
     std::thread::Builder::new()
         .name("sozu-top-detail-owner".into())
         .spawn(move || {
+            let mut noted = None;
+            let mut note = |refusals: Option<String>| {
+                if refusals == noted {
+                    return;
+                }
+                if let Some(refusals) = &refusals {
+                    publish_status(
+                        &status,
+                        format!("metric detail not elevated on every worker: {refusals}"),
+                    );
+                }
+                noted = refusals;
+            };
             while let Ok(msg) = rx.recv() {
                 match msg {
                     DetailRequest::Apply { reply } => {
@@ -314,7 +329,7 @@ fn spawn_owner(
                         let failed = result.is_err();
                         // Reply may be dropped if `apply` was cancelled
                         // (the caller already returned). Swallow.
-                        let _ = reply.send(result);
+                        let _ = reply.send(result.map(&mut note));
                         if failed {
                             // The initial apply is load-bearing; if it
                             // failed there is no point keeping the
@@ -325,21 +340,25 @@ fn spawn_owner(
                         }
                     }
                     DetailRequest::Renew => {
-                        if let Err(e) = send_set_detail(
+                        let renewed = send_set_detail(
                             &mut channel,
                             &client_id,
                             Some(detail),
                             Some(ttl_seconds),
                             Some(&format!("{reason} (renew)")),
                             false,
-                        ) {
-                            publish_status(
-                                &status,
-                                format!(
-                                    "renewer dropped: {e}; cardinality lapses in ≤ {ttl_seconds}s"
-                                ),
-                            );
-                            return;
+                        );
+                        match renewed {
+                            Ok(refusals) => note(refusals),
+                            Err(e) => {
+                                publish_status(
+                                    &status,
+                                    format!(
+                                        "renewer dropped: {e}; cardinality lapses in ≤ {ttl_seconds}s"
+                                    ),
+                                );
+                                return;
+                            }
                         }
                     }
                     DetailRequest::Clear => {
@@ -407,6 +426,8 @@ fn spawn_renewer(
         .expect("spawn sozu-top renewer")
 }
 
+/// Apply, renew or clear the lease. When only some of the workers did it, the
+/// result is what each one answered: the lease has to go on for these.
 fn send_set_detail(
     channel: &mut Channel<Request, Response>,
     client_id: &str,
@@ -414,7 +435,7 @@ fn send_set_detail(
     ttl_seconds: Option<u32>,
     reason: Option<&str>,
     clear: bool,
-) -> Result<(), CtlError> {
+) -> Result<Option<String>, CtlError> {
     let req = Request {
         request_type: Some(RequestType::SetMetricDetail(SetMetricDetail {
             client_id: client_id.to_owned(),
@@ -440,10 +461,23 @@ fn send_set_detail(
             .map_err(CtlError::ReadBlocking)?;
         match resp.status() {
             ResponseStatus::Processing => continue,
+            ResponseStatus::Failure if some_worker_did_it(&resp) => return Ok(Some(resp.message)),
             ResponseStatus::Failure => return Err(CtlError::WrongResponse(resp)),
-            ResponseStatus::Ok => return Ok(()),
+            ResponseStatus::Ok => return Ok(None),
         }
     }
+}
+
+fn some_worker_did_it(answer: &Response) -> bool {
+    matches!(
+        &answer.content,
+        Some(ResponseContent {
+            content_type: Some(ContentType::MetricDetailStatus(MetricDetailStatus {
+                workers,
+                ..
+            })),
+        }) if !workers.is_empty()
+    )
 }
 
 /// 8 hex chars used as the random portion of the lease `client_id`. On
@@ -538,6 +572,7 @@ mod tests {
     //! the renewer to reach — so it does not require a behavioural test
     //! beyond reading the code at `spawn_renewer`.
     use super::*;
+    use sozu_command_lib::proto::command::WorkerMetricDetailStatus;
     use std::time::Instant;
 
     /// `ttl_seconds = 2` minimum (clamped by `ttl_seconds.max(2)`) yields
@@ -597,5 +632,83 @@ mod tests {
             "renewer did not wake on drop: {:?}",
             start.elapsed()
         );
+    }
+
+    /// The main process says that the lease failed: `workers` have it all the same.
+    fn failure(workers: &[&str]) -> Response {
+        let holder = |id: &&str| ((*id).to_owned(), WorkerMetricDetailStatus::default());
+        let status = MetricDetailStatus {
+            workers: workers.iter().map(holder).collect(),
+            ..MetricDetailStatus::default()
+        };
+        Response {
+            status: ResponseStatus::Failure.into(),
+            message: "0: OK, 1: unknown request type".to_owned(),
+            content: Some(ContentType::MetricDetailStatus(status).into()),
+        }
+    }
+
+    /// One worker is too old for the lease, or did not answer in time, and another
+    /// holds it: the owner goes on, and says once what the first one answered.
+    ///
+    /// TO SEE THIS RED: make `send_set_detail` return an error for every failure.
+    #[test]
+    fn the_owner_renews_a_lease_that_only_some_workers_hold() {
+        let (ours, mut main) = Channel::<Request, Response>::generate(4096, 65536).unwrap();
+        main.blocking().unwrap();
+        for _ in 0..2 {
+            main.write_message(&failure(&["0"])).unwrap();
+        }
+        let status = new_status_slot();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let owner = spawn_owner(
+            ours,
+            rx,
+            "top:1:cafe".to_owned(),
+            MetricDetail::DetailBackend,
+            60,
+            "a test".to_owned(),
+            Arc::clone(&status),
+        );
+
+        let (reply, applied) = bounded(1);
+        tx.send(DetailRequest::Apply { reply }).unwrap();
+        let applied = applied.recv().expect("an answer");
+        assert!(applied.is_ok(), "{applied:?}");
+        let note = take_status(&status).expect("what the workers answered");
+        assert!(note.contains("1: unknown request type"), "{note}");
+
+        tx.send(DetailRequest::Renew).unwrap();
+        tx.send(DetailRequest::Stop).unwrap();
+        owner.join().expect("the owner panicked");
+        assert_eq!(take_status(&status), None, "it was said already");
+        for reason in ["a test", "a test (renew)"] {
+            let request = main.read_message().expect("an order");
+            let Some(RequestType::SetMetricDetail(order)) = request.request_type else {
+                panic!("the owner sent {request:?}");
+            };
+            assert_eq!(order.reason.as_deref(), Some(reason));
+        }
+    }
+
+    /// TO SEE THIS RED: make `some_worker_did_it` true for every failure that has a
+    /// content.
+    #[test]
+    fn a_lease_that_no_worker_holds_is_an_error() {
+        let refused_at_once = Response {
+            content: None,
+            ..failure(&[])
+        };
+        for answer in [failure(&[]), refused_at_once] {
+            let (mut ours, mut main) = Channel::<Request, Response>::generate(4096, 65536).unwrap();
+            main.blocking().unwrap();
+            main.write_message(&answer).unwrap();
+            let detail = Some(MetricDetail::DetailBackend);
+            let outcome = send_set_detail(&mut ours, "top:1:cafe", detail, Some(60), None, false);
+            assert!(
+                matches!(outcome, Err(CtlError::WrongResponse(_))),
+                "{outcome:?}"
+            );
+        }
     }
 }

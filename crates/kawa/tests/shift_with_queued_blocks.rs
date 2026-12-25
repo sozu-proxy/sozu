@@ -64,11 +64,15 @@ impl<T: AsBuffer> BlockConverter<T> for Stalling {
 #[derive(Default)]
 struct WholeTrailers {
     is_past_body: bool,
+    /// Write the last chunk with them, and nothing for it until then: an HTTP/2 converter has
+    /// nothing to write for it.
+    with_last_chunk: bool,
 }
 
 impl<T: AsBuffer> BlockConverter<T> for WholeTrailers {
     fn call(&mut self, block: Block, kawa: &mut Kawa<T>) -> bool {
-        self.is_past_body |= matches!(block, Block::Flags(Flags { end_body: true, .. }));
+        let is_last_chunk = matches!(block, Block::Flags(Flags { end_body: true, .. }));
+        self.is_past_body |= is_last_chunk;
         let is_whole = kawa.blocks.iter().any(|block| {
             matches!(
                 block,
@@ -78,7 +82,8 @@ impl<T: AsBuffer> BlockConverter<T> for WholeTrailers {
                 })
             )
         });
-        if self.is_past_body && matches!(block, Block::Header(_)) && !is_whole {
+        let waits = matches!(block, Block::Header(_)) || self.with_last_chunk && is_last_chunk;
+        if self.is_past_body && waits && !is_whole {
             kawa.blocks.push_front(block);
             return false;
         }
@@ -161,6 +166,36 @@ fn write(kawa: &mut Kawa<SliceBuffer>, limit: usize) -> Vec<u8> {
     }
     kawa.consume(accepted.len());
     accepted
+}
+
+/// Relay `message` through a Buffer of `CAPACITY` bytes, as a caller does that reads `piece` bytes
+/// at a time, makes room before each read, and writes when there is something to write. Returns
+/// what left, and how many times a full Buffer got room before a read.
+fn relay<const CAPACITY: usize>(
+    message: &[u8],
+    piece: usize,
+    mut converter: WholeTrailers,
+) -> (Vec<u8>, usize) {
+    let mut backing = vec![0u8; CAPACITY];
+    let mut kawa = Kawa::new(Kind::Response, Buffer::new(SliceBuffer(&mut backing)));
+    let (mut fed, mut sent, mut made_room) = (0, Vec::new(), 0);
+    while fed < message.len() {
+        let was_full = kawa.storage.is_full();
+        kawa.make_room();
+        made_room += usize::from(was_full && !kawa.storage.is_full());
+        assert!(
+            feed(&mut kawa, message, &mut fed, piece) > 0,
+            "no room for what follows the first {fed} bytes, read {piece} at a time"
+        );
+        if kawa.is_main_phase() {
+            kawa.prepare(&mut converter);
+        }
+        if !kawa.out.is_empty() {
+            sent.extend_from_slice(&write(&mut kawa, usize::MAX));
+        }
+    }
+    assert!(kawa.is_terminated() && kawa.is_completed());
+    (sent, made_room)
 }
 
 /// Where `store` starts in the Buffer, if it reads from the Buffer.
@@ -500,32 +535,38 @@ fn trailers_that_fill_the_buffer_after_the_last_write_get_room() {
     let message = chunked_response(300, &trailers);
     let mut made_room = 0;
     for piece in 1..=CAPACITY {
-        let mut backing = vec![0u8; CAPACITY];
-        let mut kawa = Kawa::new(Kind::Response, Buffer::new(SliceBuffer(&mut backing)));
-        let mut converter = WholeTrailers::default();
-        let mut fed = 0;
-        let mut sent = Vec::new();
-        while fed < message.len() {
-            let was_full = kawa.storage.is_full();
-            kawa.make_room();
-            made_room += usize::from(was_full && !kawa.storage.is_full());
-            assert!(
-                feed(&mut kawa, &message, &mut fed, piece) > 0,
-                "no room for what follows the first {fed} bytes, read {piece} at a time"
-            );
-            if kawa.is_main_phase() {
-                kawa.prepare(&mut converter);
-            }
-            // There is no write when there is nothing to write.
-            if !kawa.out.is_empty() {
-                sent.extend_from_slice(&write(&mut kawa, usize::MAX));
-            }
-        }
-        assert!(kawa.is_terminated() && kawa.is_completed());
+        let (sent, rooms) = relay::<CAPACITY>(&message, piece, WholeTrailers::default());
         assert!(sent == message, "the response changed");
+        made_room += rooms;
     }
     // The case must reach what it is about.
     assert!(made_room > 0, "the trailers never filled the Buffer");
+}
+
+/// The last chunk may come after the last write, and stand in front of the trailers. Nothing names
+/// its size, which may have any number of digits, and an HTTP/2 converter writes nothing for it
+/// that would release it. Trailers that take the whole Buffer get that room too.
+///
+/// TO SEE THIS RED: in `Kawa::make_room`, remove the call to `release`.
+#[test]
+fn trailers_get_the_room_of_the_last_chunk() {
+    const CAPACITY: usize = 1_024;
+    let first = "X-First: 1\r\nX-Second: ";
+    let second = "2".repeat(CAPACITY - first.len() - 4);
+    let message = chunked_response(300, &format!("{first}{second}\r\n\r\n"));
+    let size_at = message.len() - CAPACITY - b"0\r\n".len();
+    for more_digits in [0, 1, 900] {
+        let mut wire = message.clone();
+        wire.splice(size_at..size_at, vec![b'0'; more_digits]);
+        for piece in 1..=CAPACITY {
+            let converter = WholeTrailers {
+                with_last_chunk: true,
+                ..Default::default()
+            };
+            let (sent, _) = relay::<CAPACITY>(&wire, piece, converter);
+            assert!(sent == message, "the response changed");
+        }
+    }
 }
 
 /// `Kawa::push_left` is what follows a `Buffer::shift`, whoever shifts: every Store that reads

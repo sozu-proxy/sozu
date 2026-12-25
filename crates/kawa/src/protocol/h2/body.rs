@@ -24,7 +24,9 @@ use crate::{
 ///
 /// The content of a chunked message gets the framing of a chunk too, for
 /// [`crate::h1::BlockConverter`]; the HTTP/2 converter leaves it out. An empty
-/// content gets none: a chunk of length 0 would end the body (RFC 9112 §7.1).
+/// content adds no block. As a chunk of length 0 it would end the body (RFC 9112
+/// §7.1), and in any message a block without a byte to send is never consumed:
+/// the message would not be complete once the rest of it has left.
 pub fn push_data<T: AsBuffer>(kawa: &mut Kawa<T>, mut content: Slice, wire_len: usize) {
     debug_assert!(
         content.start as usize + content.len() <= wire_len,
@@ -35,10 +37,15 @@ pub fn push_data<T: AsBuffer>(kawa: &mut Kawa<T>, mut content: Slice, wire_len: 
         "a DATA payload is read whole before it is added to its message"
     );
     let content_len = content.len();
+    if content_len == 0 {
+        // No block refers to its padding, so nothing would free the room it takes.
+        discard_data(kawa, wire_len);
+        return;
+    }
     // The head moves over the padding as well, or the next frame would read it.
     content.start = content.start.saturating_add(kawa.storage.head as u32);
     kawa.storage.head += wire_len;
-    let chunked = kawa.body_size == BodySize::Chunked && content_len > 0;
+    let chunked = kawa.body_size == BodySize::Chunked;
     if chunked {
         let mut length = Vec::with_capacity(16);
         let _ = write!(length, "{content_len:x}");
@@ -61,10 +68,12 @@ pub fn push_data<T: AsBuffer>(kawa: &mut Kawa<T>, mut content: Slice, wire_len: 
 
 /// Drop the payload of a DATA frame, `wire_len` octets as for [`push_data`].
 ///
-/// For the content of a response to HEAD, which has none (RFC 9110 §9.3.2).
-/// The payload leaves the storage at once: no block refers to it, so nothing
-/// would free the room it takes, and a payload larger than the buffer would
-/// block the reads of the connection before its END_STREAM.
+/// For the content of a response to HEAD, which has none (RFC 9110 §9.3.2), and
+/// for the padding of a frame without content. The payload leaves the storage at
+/// once: no block refers to it, so nothing would free the room it takes, and a
+/// payload larger than the buffer would block the reads of the connection before
+/// its END_STREAM. What came before it may have left while it was read, and then
+/// the whole buffer is free again.
 pub fn discard_data<T: AsBuffer>(kawa: &mut Kawa<T>, wire_len: usize) {
     debug_assert_eq!(
         kawa.storage.end,
@@ -72,6 +81,7 @@ pub fn discard_data<T: AsBuffer>(kawa: &mut Kawa<T>, wire_len: usize) {
         "a DATA payload being read is the tail of the stream buffer"
     );
     kawa.storage.end = kawa.storage.head;
+    kawa.make_room();
 }
 
 /// End `kawa` with its body, as the END_STREAM flag of a DATA frame does. No
@@ -213,6 +223,47 @@ mod tests {
             h1_bytes(&mut kawa),
             b"11\r\n0123456789abcdefg\r\n1\r\n!\r\n0\r\n\r\n"
         );
+    }
+
+    /// A frame without content leaves nothing to send, whatever the framing
+    /// and the padding, and takes no room: the message is complete when what came
+    /// before has left.
+    #[test]
+    fn an_empty_frame_adds_no_block() {
+        for body_size in [BodySize::Length(4), BodySize::Chunked] {
+            let mut kawa = make_kawa(body_size);
+            let room = kawa.storage.available_space();
+            for padding in [None, Some(3)] {
+                let (slice, wire_len) = read_data(&mut kawa, b"", padding);
+                push_data(&mut kawa, slice, wire_len);
+                assert_eq!(kawa.storage.head, kawa.storage.end);
+                assert_eq!(kawa.storage.available_space(), room, "{padding:?}");
+            }
+            assert!(kawa.is_completed(), "{:?}", kawa.blocks);
+        }
+    }
+
+    /// What came before a payload may leave while it is read. Once that payload
+    /// is dropped the buffer is empty, and has all its room.
+    ///
+    /// TO SEE THIS RED: leave `Kawa::make_room` out of `discard_data`.
+    #[test]
+    fn a_payload_dropped_behind_what_has_left_frees_the_whole_buffer() {
+        for dropped in [&b""[..], b"dropped"] {
+            let mut kawa = make_kawa(BodySize::Length(4));
+            let (slice, wire_len) = read_data(&mut kawa, b"sent", None);
+            push_data(&mut kawa, slice, wire_len);
+            let (slice, wire_len) = read_data(&mut kawa, dropped, Some(9));
+            assert_eq!(h1_bytes(&mut kawa), b"sent");
+            kawa.consume(4);
+            assert!(kawa.is_completed() && kawa.storage.start > 0);
+            if dropped.is_empty() {
+                push_data(&mut kawa, slice, wire_len);
+            } else {
+                discard_data(&mut kawa, wire_len);
+            }
+            assert_eq!(kawa.storage.available_space(), kawa.storage.capacity());
+        }
     }
 
     /// A payload dropped leaves no block and gives its room back.

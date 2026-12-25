@@ -599,8 +599,17 @@ pub struct HttpContext {
     /// set to false if Kawa finds a "Connection" header with a "close" value in the response,
     /// or if the response is a non-persistent HTTP/1.0 one (RFC 9112 §9.3)
     pub keep_alive_backend: bool,
-    /// set to false if Kawa finds a "Connection" header with a "close" value in the request
+    /// set to false if Kawa finds a "Connection" header with a "close" value in the request, or
+    /// both framings (`request_has_two_framings`)
     pub keep_alive_frontend: bool,
+    /// The request came with both `Content-Length` and `Transfer-Encoding`:
+    /// the client connection closes behind its response, which says so
+    /// (RFC 9112 §6.1). Set by `on_content_length_overridden`.
+    pub(crate) request_has_two_framings: bool,
+    /// The response came with both: its backend connection gets no other
+    /// request (`ConnectionH1::end_stream`, `crates/lib/src/protocol/mux/h1.rs`).
+    /// Set by `on_content_length_overridden`.
+    pub(crate) response_has_two_framings: bool,
     /// the value of the sticky session cookie in the request
     pub sticky_session_found: Option<String>,
     // ---------- Status Line
@@ -1072,6 +1081,31 @@ pub struct TrailerFilterOutcome {
 }
 
 impl kawa::h1::ParserCallbacks<Checkout> for HttpContext {
+    /// Keep no connection behind a message that carries both `Content-Length`
+    /// and `Transfer-Encoding`.
+    ///
+    /// kawa ends its body by the second and takes the first out, so whoever
+    /// reads what Sōzu forwards finds the same end. The peer that it came from
+    /// may have found another one. A proxy that read it by its length takes the
+    /// bytes behind the last chunk for the rest of it, and Sōzu would take them
+    /// for the next message: a request that this proxy never checked, or the
+    /// answer to a request sent since (CWE-444). RFC 9112 §6.1 has a server
+    /// close the connection behind the response to such a request.
+    ///
+    /// A response leaves `keep_alive_backend` alone: cleared, it would have a
+    /// body cut before its last chunk pass for one that ends with the
+    /// connection (`shared::end_stream_decision`,
+    /// `crates/lib/src/protocol/mux/shared.rs`).
+    fn on_content_length_overridden(&mut self, stream: &GenericHttpStream) {
+        match stream.kind {
+            kawa::Kind::Request => {
+                self.request_has_two_framings = true;
+                self.keep_alive_frontend = false;
+            }
+            kawa::Kind::Response => self.response_has_two_framings = true,
+        }
+    }
+
     fn on_headers(&mut self, stream: &mut GenericHttpStream) {
         match stream.kind {
             kawa::Kind::Request => self.on_request_headers(stream),
@@ -1105,6 +1139,8 @@ impl HttpContext {
             closing: false,
             keep_alive_backend: true,
             keep_alive_frontend: true,
+            request_has_two_framings: false,
+            response_has_two_framings: false,
             protocol,
             public_address,
             session_address,
@@ -1880,9 +1916,9 @@ impl HttpContext {
         // response (`ConnectionH1::handle_write`, `crates/lib/src/protocol/mux/h1.rs`),
         // so the request announces the close too. Only Sōzu's own options
         // are left to merge with it (`strip_connection_nominated_fields`,
-        // above). It refuses a protocol upgrade: `handle_write` tests
-        // `closing` before it handles a 101, so an upgrade would switch the
-        // client to a connection that closes at once. Dropping the `upgrade`
+        // above). It refuses a protocol upgrade, which would begin a tunnel
+        // in a worker that stops: at once, or after what is left of the
+        // listener's `drain_timeout_seconds`. Dropping the `upgrade`
         // option with its `Upgrade` field lets the backend answer in
         // HTTP/1.1, which it always may (RFC 9110 §7.8), and the client
         // retry the upgrade on a new connection.
@@ -2271,7 +2307,8 @@ impl HttpContext {
         // (`may_end_too_early`, above).
         //
         // A shutting-down Sōzu closes the client connection after the
-        // response too (`ConnectionH1::handle_write` tests `closing` first), in
+        // response too (`ConnectionH1::handle_write` keeps none once `closing`
+        // is set), in
         // HTTP/1.1 as in HTTP/1.0, and announces it the same way. Either
         // close merges the response's `Connection` options, Sōzu's own only
         // since `strip_connection_nominated_fields`, into one line ending in
@@ -2284,8 +2321,18 @@ impl HttpContext {
         if is_http10 && !is_interim && (!asks_keep_alive || has_transfer_encoding) {
             self.keep_alive_backend = false;
         }
+        // The same goes for the close behind a request that carries both
+        // `Content-Length` and `Transfer-Encoding`, whose backend knows of one
+        // (`on_content_length_overridden`).
+        debug_assert!(
+            !(self.request_has_two_framings && self.keep_alive_frontend),
+            "a client connection is kept behind a request with two framings"
+        );
         if !is_interim
-            && (self.closing || may_end_too_early || (is_http10 && !self.keep_alive_backend))
+            && (self.closing
+                || self.request_has_two_framings
+                || may_end_too_early
+                || (is_http10 && !self.keep_alive_backend))
         {
             merge_connection_options_into_close(response, false);
             announces_close = true;
@@ -2541,6 +2588,8 @@ impl HttpContext {
         self.id = request_id;
         self.keep_alive_backend = true;
         self.keep_alive_frontend = true;
+        self.request_has_two_framings = false;
+        self.response_has_two_framings = false;
         self.sticky_session_found = None;
         // The sticky-session answer is request-scoped (#1822):
         // `backend_from_request` writes it only when the request's frontend
@@ -2549,6 +2598,13 @@ impl HttpContext {
         // frontend that does not stick the previous request's cookie.
         self.sticky_session = None;
         self.affinity_key = None;
+        // Where the previous request went is not where this one goes. It may
+        // go nowhere: Sōzu answers it (a 400, a 404, a 408) before the router
+        // writes these again, and would log and count that answer under a
+        // cluster and a backend that never saw it.
+        self.cluster_id = None;
+        self.backend_id = None;
+        self.backend_address = None;
         self.cluster_metrics_incarnation = Default::default();
         self.method = None;
         self.authority = None;
@@ -2596,6 +2652,9 @@ impl HttpContext {
         // would leak across pipelined requests on the same connection).
         debug_assert!(
             self.method.is_none()
+                && self.cluster_id.is_none()
+                && self.backend_id.is_none()
+                && self.backend_address.is_none()
                 && self.sticky_session.is_none()
                 && self.authority.is_none()
                 && self.path.is_none()
@@ -2607,6 +2666,8 @@ impl HttpContext {
                 && self.headers_response.is_empty()
                 && self.trailer_fields == 0
                 && !self.backends_unavailable
+                && !self.request_has_two_framings
+                && !self.response_has_two_framings
                 && !self.upgrade_requested
                 && self.upgrade_offer.is_empty(),
             "reset() must clear all request-scoped state"
@@ -2947,14 +3008,33 @@ mod tests {
 
         // Connection-level state is preserved
         assert!(ctx.closing);
-        assert_eq!(ctx.cluster_id.as_deref(), Some("cluster-1"));
-        assert_eq!(ctx.backend_id.as_deref(), Some("backend-1"));
-        // The request id is request-scoped: a keep-alive connection's next
-        // request must not inherit the previous one's.
+        // The cluster, the backend and the id are request-scoped: a keep-alive
+        // connection's next request must not inherit the previous one's.
+        assert_eq!(ctx.cluster_id, None);
+        assert_eq!(ctx.backend_id, None);
         assert_ne!(ctx.id, original_id);
         assert_eq!(ctx.id, next_id);
         assert_eq!(ctx.protocol, original_protocol);
         assert_eq!(ctx.public_address, original_public_address);
+    }
+
+    /// A request that Sōzu answers before it routes it (a 400, a 404, a 408)
+    /// has neither cluster nor backend. The logs and the metrics of that answer
+    /// named the ones of the request before it on the connection.
+    ///
+    /// TO SEE THIS RED: keep one of the three in `HttpContext::reset`.
+    #[test]
+    fn reset_forgets_where_the_previous_request_went() {
+        let mut ctx = make_context();
+        ctx.cluster_id = Some("cluster-1".into());
+        ctx.backend_id = Some("backend-1".into());
+        ctx.backend_address = Some("127.0.0.1:1026".parse().expect("a socket address"));
+
+        ctx.reset(Ulid::generate());
+
+        let logged = ctx.log_context();
+        assert_eq!((logged.cluster_id, logged.backend_id), (None, None));
+        assert_eq!(ctx.backend_address, None);
     }
 
     /// The response a context's editor builds for `bytes`, serialised.
@@ -5795,6 +5875,114 @@ mod tests {
         }
     }
 
+    /// A request that carries both `Content-Length` and `Transfer-Encoding`
+    /// goes to its backend with the second alone, and the client connection
+    /// closes behind its response, which announces it whatever the backend
+    /// says of its own (RFC 9112 §6.1). A proxy that read the request by its
+    /// length takes what follows the last chunk for its body, so Sōzu must not
+    /// take that for another request.
+    ///
+    /// TO SEE THIS RED, delete `HttpContext::on_content_length_overridden`:
+    /// the client connection is kept, and no response announces the close.
+    #[test]
+    fn a_request_with_two_framings_closes_the_client_behind_its_response() {
+        const CLOSE: &str = "Connection: close";
+        // (the framing of the request, whether the client connection is kept)
+        let requests = [
+            (
+                "Content-Length: 13\r\nTransfer-Encoding: chunked\r\n",
+                false,
+            ),
+            (
+                "Transfer-Encoding: chunked\r\nContent-Length: 13\r\n",
+                false,
+            ),
+            // A length that says nothing is overridden like any other.
+            ("content-length: x\r\ntransfer-encoding: Chunked\r\n", false),
+            ("Transfer-Encoding: chunked\r\n", true),
+            ("Content-Length: 13\r\n", true),
+            ("Content-Length: 13\r\nContent-Length: 13\r\n", true),
+        ];
+        // (a response, its `Connection` lines behind a request that keeps the
+        // client connection, and behind one that does not)
+        let responses: [(&str, &[&str], &[&str]); 5] = [
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+                &[],
+                &[CLOSE],
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok",
+                &["Connection: keep-alive"],
+                &[CLOSE],
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+                &[CLOSE],
+                &[CLOSE],
+            ),
+            ("HTTP/1.1 200 OK\r\n\r\nok", &[], &[CLOSE]),
+            // It answers nothing yet.
+            ("HTTP/1.1 100 Continue\r\n\r\n", &[], &[]),
+        ];
+        for (fields, keeps) in requests {
+            for (response, kept, closed) in responses {
+                let mut pool = crate::pool::Pool::with_capacity(2, 2, 4096);
+                let request =
+                    format!("POST / HTTP/1.1\r\nHost: a\r\n{fields}\r\n3\r\nabc\r\n0\r\n\r\n");
+                let (mut kawa, ctx) = parse_request(&mut pool, request.as_bytes());
+                assert_eq!(ctx.keep_alive_frontend, keeps, "{fields:?}: the client");
+                assert!(ctx.keep_alive_backend, "{fields:?}: the backend is kept");
+                let wire = serialized_request(&mut kawa).to_ascii_lowercase();
+                let framings = ["\r\ncontent-length:", "\r\ntransfer-encoding:"]
+                    .map(|name| wire.matches(name).count());
+                assert_eq!(
+                    framings.iter().sum::<usize>(),
+                    1,
+                    "{fields:?}: one framing is forwarded, got {wire:?}"
+                );
+
+                let (mut kawa, mut ctx) = parse_response_on(&mut pool, ctx, response.as_bytes());
+                let wire = serialized_request(&mut kawa);
+                assert_eq!(
+                    connection_lines(&wire),
+                    if keeps { kept } else { closed },
+                    "{fields:?}, then {response:?}: got {wire:?}"
+                );
+                ctx.reset(Ulid::generate());
+                assert!(ctx.keep_alive_frontend, "{fields:?}: and the next request");
+            }
+        }
+    }
+
+    /// The mirror for a response that carries both `Content-Length` and
+    /// `Transfer-Encoding`: `ConnectionH1::end_stream` is told not to use its
+    /// backend connection again. The client gets one framing, so nothing
+    /// changes for its own connection.
+    ///
+    /// TO SEE THIS RED, delete `HttpContext::on_content_length_overridden`.
+    #[test]
+    fn a_response_with_two_framings_is_the_last_of_its_backend_connection() {
+        for (fields, has_two) in [
+            ("Content-Length: 14\r\nTransfer-Encoding: chunked\r\n", true),
+            ("Transfer-Encoding: chunked\r\nContent-Length: 14\r\n", true),
+            ("Transfer-Encoding: chunked\r\n", false),
+            ("Content-Length: 14\r\n", false),
+            ("Content-Length: 14\r\nContent-Length: 14\r\n", false),
+        ] {
+            let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+            let response = format!("HTTP/1.1 200 OK\r\n{fields}\r\n4\r\nabcd\r\n0\r\n\r\n");
+            let (mut kawa, mut ctx) = parse_response(&mut pool, response.as_bytes());
+            assert_eq!(ctx.response_has_two_framings, has_two, "{fields:?}");
+            assert!(ctx.keep_alive_frontend, "{fields:?}: the client is kept");
+            assert!(ctx.keep_alive_backend, "{fields:?}: a cut body is an error");
+            let wire = serialized_request(&mut kawa);
+            assert!(connection_lines(&wire).is_empty(), "{fields:?}: {wire:?}");
+            ctx.reset(Ulid::generate());
+            assert!(!ctx.response_has_two_framings, "{fields:?}: the next one");
+        }
+    }
+
     /// A client request parsed by kawa's H1 parser on a context the test
     /// keeps, so it can read what `on_request_headers` recorded.
     fn parse_request(
@@ -6832,11 +7020,10 @@ mod tests {
         }
     }
 
-    /// A shutting-down Sōzu refuses a protocol upgrade: it closes the client
-    /// connection as soon as the response is written
-    /// (`ConnectionH1::handle_write`, `crates/lib/src/protocol/mux/h1.rs`, tests
-    /// `closing` before it handles a 101), so a 101 would hand the client a
-    /// switched protocol on a connection that is already closing. The
+    /// A shutting-down Sōzu refuses a protocol upgrade: the tunnel would begin
+    /// in a worker that stops, which closes it at once or after what is left of
+    /// the listener's `drain_timeout_seconds` (`SoftStopDrain::for_pipe`,
+    /// `crates/lib/src/lib.rs`). The
     /// `upgrade` option is dropped with the `Upgrade` field it nominates
     /// (RFC 9110 §7.6.1), so the backend answers in HTTP/1.1, which it may
     /// always do (RFC 9110 §7.8), and the client retries the upgrade on a

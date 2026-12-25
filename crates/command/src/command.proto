@@ -2658,8 +2658,9 @@ enum MetricDetail {
 // =======================
 // Workers that pre-date this verb cannot decode `SetMetricDetail` and return
 // `WorkerResponse::error("unknown request type")` which folds into the standard
-// fan-out error tally (`extras.fanout.workers_err`); operators see "succeeded
-// with errors" rather than a dedicated capability-skip list. Production
+// fan-out error tally (`extras.fanout.workers_err`); operators see a failure
+// that says what each worker answered, with the `MetricDetailStatus` of those
+// that took the lease, rather than a dedicated capability-skip list. Production
 // deployments keep master + workers in sync via the `UpgradeMain` hot-upgrade
 // flow, so this mixed-version state is transient. The master has no runtime
 // lease table: its response contribution is the configured floor initialized
@@ -2716,7 +2717,8 @@ message WorkerMetricDetailStatus {
 
 // Aggregated `SetMetricDetail` outcome across the fleet. Returned by the
 // master to the requesting client (no `WorkerResponses` indirection needed
-// because the schema is symmetric per-worker).
+// because the schema is symmetric per-worker), with a success as with the
+// failure that follows when a worker refused or did not answer in time.
 message MetricDetailStatus {
     // The master's own `configured` view (mirrors a worker's view since the
     // master also runs the metrics aggregator).
@@ -2725,8 +2727,8 @@ message MetricDetailStatus {
     required MetricDetail effective = 2;
     // Master's effective level BEFORE the verb.
     required MetricDetail previous_effective = 3;
-    // Per-worker status. Map keyed by worker_id (string form for parity
-    // with `WorkerResponses`).
+    // Per-worker status of the workers that answered OK. Map keyed by
+    // worker_id (string form for parity with `WorkerResponses`).
     map<string, WorkerMetricDetailStatus> workers = 4;
     reserved 5;
     reserved "unsupported_workers";

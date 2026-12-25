@@ -1,12 +1,17 @@
 use std::{
     collections::{HashMap, HashSet},
+    io::{self, ErrorKind},
     net::{SocketAddr, TcpListener},
     os::fd::{IntoRawFd, RawFd},
     sync::{Mutex, OnceLock},
+    thread,
+    time::{Duration, Instant},
 };
 
 use sozu_command_lib::scm_socket::Listeners;
 use sozu_lib::testing::reserve_port;
+
+use crate::mock::EVENT_BUDGET;
 
 // Keep test allocations in a high user-space range. Every port handed out is
 // first held by `sozu_lib::testing::reserve_port` while the process reserves
@@ -134,9 +139,29 @@ pub(crate) fn take_reserved_listener(address: SocketAddr) -> Option<TcpListener>
         .take_listener(address)
 }
 
+/// Bind a port that a mock may have just released, for example a backend that
+/// a test stops and starts again.
+///
+/// Closing a socket does not always free its port at once. All the tests share
+/// one process, and a program that one of them spawns (`h2spec`, `curl`) starts
+/// with a copy of every descriptor of that process, sockets included, until its
+/// `exec` closes them. The port stays in use for that long, a few milliseconds
+/// on a loaded machine, so this waits for it.
+pub(crate) fn bind_released_port<T>(bind: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    let deadline = Instant::now() + EVENT_BUDGET;
+    loop {
+        match bind() {
+            Err(error) if error.kind() == ErrorKind::AddrInUse && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(1));
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(crate) fn bind_std_listener(address: SocketAddr, context: &str) -> TcpListener {
     take_reserved_listener(address).unwrap_or_else(|| {
-        TcpListener::bind(address)
+        bind_released_port(|| TcpListener::bind(address))
             .unwrap_or_else(|error| panic!("{context}: could not bind {address}: {error}"))
     })
 }
@@ -150,7 +175,7 @@ pub(crate) fn bind_tokio_listener(address: SocketAddr, context: &str) -> tokio::
             panic!("{context}: could not adopt reserved listener {address}: {error}")
         })
     } else {
-        let std_listener = TcpListener::bind(address)
+        let std_listener = bind_released_port(|| TcpListener::bind(address))
             .unwrap_or_else(|error| panic!("{context}: could not bind {address}: {error}"));
         std_listener.set_nonblocking(true).unwrap_or_else(|error| {
             panic!("{context}: could not set nonblocking {address}: {error}")
@@ -188,4 +213,71 @@ fn into_listener_fd(address: SocketAddr, context: &str) -> RawFd {
         .set_nonblocking(true)
         .unwrap_or_else(|error| panic!("{context}: could not set nonblocking {address}: {error}"));
     listener.into_raw_fd()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::UdpSocket;
+
+    use super::*;
+
+    /// A second descriptor of the listener stands for the copy that a spawned
+    /// program holds until its `exec`.
+    #[test]
+    fn a_port_still_held_by_a_copy_of_its_listener_is_bound_once_free() {
+        let address = SocketAddr::from(([127, 0, 0, 1], provide_port()));
+        let listener = bind_std_listener(address, "first listener");
+        let copy = listener.try_clone().expect("could not copy the listener");
+        drop(listener);
+        assert_eq!(
+            TcpListener::bind(address)
+                .map_err(|error| error.kind())
+                .err(),
+            Some(ErrorKind::AddrInUse),
+            "the copy alone must hold the port"
+        );
+
+        let exec = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            drop(copy);
+        });
+        let again = bind_std_listener(address, "second listener");
+        assert_eq!(again.local_addr().expect("no local address"), address);
+        exec.join()
+            .expect("the thread that holds the copy panicked");
+    }
+
+    #[test]
+    fn a_udp_port_still_held_by_a_copy_of_its_socket_is_bound_once_free() {
+        let address = SocketAddr::from(([127, 0, 0, 1], provide_unbound_port()));
+        let socket = UdpSocket::bind(address).expect("could not bind the first socket");
+        let copy = socket.try_clone().expect("could not copy the socket");
+        drop(socket);
+        assert_eq!(
+            UdpSocket::bind(address).map_err(|error| error.kind()).err(),
+            Some(ErrorKind::AddrInUse),
+            "the copy alone must hold the port"
+        );
+
+        let exec = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            drop(copy);
+        });
+        let again = bind_released_port(|| UdpSocket::bind(address))
+            .expect("the port must be bound once the copy is closed");
+        assert_eq!(again.local_addr().expect("no local address"), address);
+        exec.join()
+            .expect("the thread that holds the copy panicked");
+    }
+
+    #[test]
+    fn a_port_that_is_never_released_is_still_an_error() {
+        let address = SocketAddr::from(([127, 0, 0, 1], provide_port()));
+        let listener = bind_std_listener(address, "first listener");
+
+        let error =
+            bind_released_port(|| TcpListener::bind(address)).expect_err("the port is in use");
+        assert_eq!(error.kind(), ErrorKind::AddrInUse);
+        drop(listener);
+    }
 }

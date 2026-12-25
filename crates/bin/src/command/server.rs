@@ -40,7 +40,7 @@ use sozu_command_lib::{
     },
     ready::Ready,
     secret::ProtectedTransfer,
-    state::ConfigState,
+    state::{ConfigState, Undo},
     tags::ClusterTags,
 };
 
@@ -83,7 +83,7 @@ use crate::{
             GatheringTask, Route, TaskContainer, TaskContainerSnapshot, TaskRestoreTiming,
             TaskSnapshotTiming, TaskTable, TaskVerdict, scatter_request_id,
         },
-        upgrade::{UpgradeData, upgrade_main},
+        upgrade::{UpgradeData, recover_listeners, upgrade_main},
     },
     util::{UtilError, disable_close_on_exec, enable_close_on_exec, get_executable_path},
     worker::WorkerError,
@@ -238,6 +238,13 @@ pub trait MessageClient {
 
     /// return failure to the client
     fn finish_failure<T: Into<String>>(&mut self, message: T);
+
+    /// return failure to the client, with what a part of the workers did all the same
+    fn finish_failure_with_content<T: Into<String>>(
+        &mut self,
+        content: ResponseContent,
+        message: T,
+    );
 
     /// notify the client about an ongoing task
     fn return_processing<T: Into<String>>(&mut self, message: T);
@@ -617,6 +624,9 @@ impl CommandHub {
         #[cfg(debug_assertions)]
         self.server.rollbacks.check_invariants();
         self.finish_stop();
+        if self.server.run_state == ServerState::Stopping {
+            self.end_orders_in_flight();
+        }
         // The one place the tasks that stay alive are all in sight, the ones
         // that just chained included: a worker is upgrading exactly while one
         // of them names it, so a task that ended however it ended frees it.
@@ -704,14 +714,15 @@ impl CommandHub {
         }
         if stop_main {
             self.server.run_state = ServerState::Stopping;
-            self.answer_orders_in_flight();
         }
     }
 
-    /// The main process ends before some orders do, and no longer reads what the
-    /// workers say of them: tell the clients that wait for one.
-    fn answer_orders_in_flight(&mut self) {
-        for task in self.server.task_table.live() {
+    /// The main process ends, and no longer reads what the workers say of the orders
+    /// that are still in flight. Tell the clients that wait for one, and end it as if its
+    /// time were over: the audit trail is owed its last line. An order left in the table
+    /// could reach its deadline while the clients read, and answer its own again.
+    fn end_orders_in_flight(&mut self) {
+        for (task_id, task) in self.server.task_table.take_orders() {
             let waiting = task.job.client_token();
             if let Some(client) = waiting.and_then(|token| self.clients.get_mut(&token)) {
                 let response = Response {
@@ -721,7 +732,16 @@ impl CommandHub {
                 };
                 client.queue_response(response, 1);
             }
+            task.job.on_finish(&mut self.server, &mut None, true);
+            self.server.task_table.retire_routes_of(task_id);
         }
+        debug_assert!(
+            self.server
+                .task_table
+                .live()
+                .all(|task| task.job.client_token().is_none()),
+            "an order that ends with the main process must not start another one"
+        );
     }
 
     /// Launch the workers, then load the configuration and the saved state:
@@ -2204,6 +2224,7 @@ impl CommandHub {
             return;
         }
 
+        recover_listeners(&mut self.server, worker_id);
         let task_id = match self.server.task_table.route(worker_id, &response.id) {
             Route::Task(task_id) => task_id,
             Route::Unknown => {
@@ -2406,9 +2427,9 @@ pub struct Server {
     startup_workers: HashSet<WorkerId>,
     /// The changes committed to `state` that no worker has answered yet, per
     /// object, so a revert of an unacknowledged order never runs ahead of a
-    /// newer order on the same object (`crates/bin/src/command/rollback.rs`). Not part
-    /// of a snapshot: a task restored by a main process upgrade holds no claim
-    /// and reverts on its own.
+    /// newer order on the same object (`crates/bin/src/command/rollback.rs`). The
+    /// upgrade of the main process hands it over with the tasks
+    /// (`RollbackLedger::snapshot`).
     pub(crate) rollbacks: RollbackLedger,
     /// Which requests that `command_allowed_uids` refuses write a line of the
     /// audit trail (`crates/bin/src/command/refusals.rs`). Not part of a
@@ -2450,10 +2471,39 @@ pub struct Server {
     /// is refused while it is not empty. Never part of a snapshot.
     pub(crate) bootstrapping_workers: HashSet<WorkerId>,
     /// When automatic restart may launch a worker again after a launch failed
-    /// ([`Self::automatic_worker_spawn_with`]); cleared by the next launch that
-    /// succeeds. Past its instant it holds nothing back. Never part of a
-    /// snapshot: a new main process starts without a delay.
+    /// ([`Self::automatic_worker_spawn_with`]) or a worker ended before it was
+    /// ready ([`Self::pace_failed_start`]); cleared by the next launch that
+    /// succeeds, and by a worker that is ready. Past its instant it holds nothing
+    /// back. Never part of a snapshot: a new main process starts without a delay.
     spawn_retry_at: Option<Instant>,
+    /// How many pauses in a row followed a worker that was not ready when it ended:
+    /// each one is longer. Never part of a snapshot either.
+    failed_starts: u32,
+}
+
+/// What a main process still has to see through ([`Server::unsettled`]): the
+/// default value when it has nothing to do before the next request.
+#[allow(dead_code)]
+#[derive(Debug, Default, PartialEq)]
+pub struct Unsettled {
+    /// The kind of each task that is not over.
+    pub tasks: BTreeMap<TaskId, &'static str>,
+    /// The orders sent to a worker that has not answered them.
+    pub unanswered: BTreeSet<RequestId>,
+    /// How many orders may still be undone, or hold back the undo of another.
+    pub undecided_orders: usize,
+    /// The workers that have not said that they are ready.
+    pub unready_workers: BTreeSet<WorkerId>,
+    /// The workers that stopped, without a proof that their process has exited.
+    pub unproven_exits: BTreeSet<WorkerId>,
+    /// The workers whose last upgrade failed before the main process knew where
+    /// their listening sockets are, or whether the replacement still runs. Another
+    /// upgrade of the same worker finds out.
+    pub upgrades_to_retry: BTreeSet<WorkerId>,
+    /// Those of them that may listen on nothing, and are asked to listen again as
+    /// soon as they answer.
+    pub deaf_workers: BTreeSet<WorkerId>,
+    pub is_stopping: bool,
 }
 
 impl Server {
@@ -2545,12 +2595,59 @@ impl Server {
             listener_handoff_replacements: BTreeMap::new(),
             bootstrapping_workers: HashSet::new(),
             spawn_retry_at: None,
+            failed_starts: 0,
         })
     }
 
     /// The current time, from the clock of the main process.
     pub(crate) fn now(&self) -> Instant {
         self.system.now()
+    }
+
+    /// What the main process still has to see through.
+    ///
+    /// The simulator asks (`crates/testing/sim/tests/main_process_simulation.rs`).
+    /// The binary compiles this module as its own, where nobody does.
+    #[allow(dead_code)]
+    pub fn unsettled(&self) -> Unsettled {
+        let sources_in_doubt = self
+            .workers
+            .values()
+            .filter(|worker| worker.is_active() && worker.listener_handoff_recovery.is_some())
+            .map(|worker| worker.id);
+        let retained_replacements = self.listener_handoff_replacements.keys().copied();
+        let deaf_workers = self
+            .workers
+            .values()
+            .filter(|worker| worker.may_be_deaf() && !self.worker_upgrade_in_flight(worker.id))
+            .map(|worker| worker.id)
+            .collect();
+        Unsettled {
+            tasks: self
+                .task_table
+                .tasks
+                .iter()
+                .chain(&self.task_table.queued_tasks)
+                .map(|(task_id, task)| (*task_id, task.job.kind()))
+                .collect(),
+            unanswered: self.task_table.in_flight.keys().cloned().collect(),
+            undecided_orders: self.rollbacks.live_tickets(),
+            unready_workers: self
+                .startup_workers
+                .union(&self.bootstrapping_workers)
+                .copied()
+                .collect(),
+            unproven_exits: self
+                .unresolved_stopped_workers()
+                .map(|worker| worker.id)
+                .collect(),
+            upgrades_to_retry: sources_in_doubt
+                .chain(retained_replacements)
+                .filter(|worker_id| !self.worker_upgrade_in_flight(*worker_id))
+                .collect(),
+            deaf_workers,
+            is_stopping: self.pending_stop.is_some(),
+        }
     }
 
     /// Append a fully rendered audit line to the dedicated sink if one is
@@ -2969,10 +3066,10 @@ impl Server {
     pub(crate) fn claim_rollback(
         &mut self,
         request: &Request,
-        inverse: Option<Request>,
+        inverse: Option<Undo>,
     ) -> Option<RollbackTicket> {
         if let Some(inverse) = inverse {
-            return self.rollbacks.owe(inverse);
+            return self.rollbacks.owe_undo(inverse);
         }
         let request = request.request_type.as_ref()?;
         if let RequestType::RemoveCluster(cluster_id) = request {
@@ -5799,6 +5896,83 @@ pub(super) mod tests {
             hub.server.next_worker_id, 9,
             "late listeners must reach replacement launch"
         );
+    }
+
+    /// A worker that hands its listening sockets over once its upgrade was given up
+    /// keeps none of them. It is asked to listen again as soon as it answers, with no
+    /// client to ask for it, and the client of the upgrade was told so.
+    ///
+    /// TO SEE THIS RED: take `recover_listeners` out of
+    /// `CommandHub::handle_worker_response`. No order follows the late answer.
+    #[test]
+    fn a_worker_that_answers_after_its_upgrade_was_given_up_listens_again() {
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 60;
+        let (client_token, mut client_peer) = register_observable_client(&mut hub);
+        let (mut worker_side, _scm_owner, scm_peer) = listener_handoff_test_worker(&mut hub);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("old listener");
+        let bound = listener.local_addr().unwrap();
+        let queued_peer = std::net::TcpStream::connect(bound).expect("queue connection");
+        let address = add_active_http_listener(&mut hub, bound.port());
+        upgrade_worker_7_answer(&mut hub, client_token, &mut client_peer);
+        let handoff = next_listener_handoff_order(&mut hub, &mut worker_side);
+        hub.finish_ready_tasks(Instant::now() + Duration::from_secs(61));
+        let barrier = next_listener_handoff_order(&mut hub, &mut worker_side);
+        hub.finish_ready_tasks(Instant::now() + Duration::from_secs(61));
+        flush_client_responses(&mut hub, client_token, &mut client_peer);
+        let answers: Vec<Response> =
+            std::iter::from_fn(|| client_peer.read_message().ok()).collect();
+        let last = answers.last().expect("the client gets an answer");
+        assert_eq!(last.status, ResponseStatus::Failure as i32);
+        assert!(
+            last.message
+                .contains("worker 7 may accept no new connection until it answers"),
+            "{last:?}"
+        );
+
+        ScmSocket::new(scm_peer.as_raw_fd())
+            .expect("worker SCM socket")
+            .send_listeners(&Listeners {
+                http: vec![(address.into(), listener.as_raw_fd())],
+                ..Listeners::default()
+            })
+            .expect("the worker hands its listener over after the end of the upgrade");
+        drop(listener);
+        hub.handle_worker_response(7, status_answer(&handoff.id, ResponseStatus::Ok));
+        let fence = next_listener_handoff_order(&mut hub, &mut worker_side);
+        assert!(
+            matches!(fence.content.request_type, Some(RequestType::Status(_))),
+            "a barrier comes before the listeners; got {fence:?}"
+        );
+        hub.handle_worker_response(7, status_answer(&barrier.id, ResponseStatus::Ok));
+        let orders = drain_worker_requests(&mut hub.server, &mut worker_side);
+        assert!(orders.is_empty(), "one barrier is enough; got {orders:?}");
+        hub.handle_worker_response(7, status_answer(&fence.id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+        assert_rejected_listener_closed(queued_peer);
+        let activation = next_listener_handoff_order(&mut hub, &mut worker_side);
+        assert!(
+            matches!(
+                &activation.content.request_type,
+                Some(RequestType::ActivateListener(activate)) if activate.address == address
+            ),
+            "the worker listens again; got {activation:?}"
+        );
+        hub.handle_worker_response(7, status_answer(&activation.id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+
+        assert_eq!(hub.live_task_count(), 0);
+        assert_eq!(
+            hub.server.next_worker_id, 8,
+            "nobody waits for a replacement any more"
+        );
+        flush_client_responses(&mut hub, client_token, &mut client_peer);
+        assert!(
+            client_peer.read_message().is_err(),
+            "the client had its last answer"
+        );
+        hub.generate_upgrade_data(client_token)
+            .expect("no handoff is in doubt any more");
     }
 
     /// Send `upgrade --worker 7` for the client `token`, and return the last

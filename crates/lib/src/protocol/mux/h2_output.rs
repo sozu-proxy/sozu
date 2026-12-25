@@ -3,8 +3,9 @@
 //! Every byte the connection sends that is not still owned by a stream goes
 //! through here, in the order it must reach the peer: the control frames the
 //! connection serialises (SETTINGS and its ACK, PING ACK, WINDOW_UPDATE,
-//! RST_STREAM, GOAWAY, the client preface) and the unsent rest of the one
-//! stream frame a partial write cut. Each entry is a WHOLE frame when it is
+//! RST_STREAM, GOAWAY, the client preface), the unsent rest of the one
+//! stream frame a partial write cut, and the frames a SETTINGS
+//! acknowledgement must not overtake. Each entry is a WHOLE frame when it is
 //! queued, so nothing that later removes a stream can leave a frame truncated
 //! on the wire (sozu-proxy/sozu#1604).
 //!
@@ -32,8 +33,12 @@
 //! frame between a HEADERS without END_HEADERS and its last CONTINUATION.
 //!
 //! The copy is bounded by one frame or one header block and only happens on a
-//! partial write. The two reference implementations reach the same guarantee
-//! by owning the in-flight bytes:
+//! partial write. One other copy exists: SETTINGS that arrive while the socket
+//! is full take the frames of the parked stream along
+//! ([`H2Output::adopt_frames`]), because the peer holds what follows their
+//! acknowledgement to the new values (RFC 9113 §6.5.3). It is bounded by what
+//! one stream buffer encodes to. The two reference implementations reach the
+//! same guarantee by owning the in-flight bytes:
 //!
 //! - HAProxy copies every frame into its connection output ring (`mbuf`,
 //!   `src/mux_h2.c`: `h2c_ack_settings` and `h2c_send_ping` append with
@@ -86,8 +91,8 @@ pub struct H2Output {
     spilled: bool,
     /// Index of the first unsent byte.
     head: usize,
-    /// How many of the leading unsent bytes were already counted to the
-    /// stream whose frame they finish.
+    /// How many of the unsent bytes were already counted to their stream. They are
+    /// taken off the first bytes sent, so what is queued ahead of them is counted later.
     prepaid: usize,
 }
 
@@ -260,8 +265,27 @@ impl H2Output {
             self.is_empty(),
             "a stream frame rest can only be adopted by an empty output queue"
         );
+        self.adopt(kawa, tail);
+    }
+
+    /// Move every frame `kawa.out` holds here, behind what is queued, and
+    /// answer their size. They are prepaid, as in [`Self::adopt_tail`].
+    pub fn adopt_frames<T: AsBuffer>(&mut self, kawa: &mut Kawa<T>) -> usize {
+        let size = kawa
+            .out
+            .iter()
+            .map(|block| match block {
+                kawa::OutBlock::Delimiter => 0,
+                kawa::OutBlock::Store(store) => store.len(),
+            })
+            .sum();
+        self.adopt(kawa, size);
+        size
+    }
+
+    fn adopt<T: AsBuffer>(&mut self, kawa: &mut Kawa<T>, size: usize) {
         let buffer = kawa.storage.buffer();
-        let mut left = tail;
+        let mut left = size;
         for block in kawa.out.iter() {
             if left == 0 {
                 break;
@@ -276,8 +300,8 @@ impl H2Output {
                 }
             }
         }
-        debug_assert_eq!(left, 0, "the frame rest must be queued in `kawa.out`");
-        let adopted = tail - left;
+        debug_assert_eq!(left, 0, "the adopted bytes must be queued in `kawa.out`");
+        let adopted = size - left;
         self.prepaid += adopted;
         kawa.consume(adopted);
     }
@@ -329,6 +353,23 @@ mod tests {
         assert_eq!(output.consume(5), 0, "the adopted rest was counted already");
         assert_eq!(output.consume(5), 3, "only the ACK is overhead");
         assert!(output.is_empty());
+    }
+
+    #[test]
+    fn adopted_frames_follow_what_is_queued_and_are_prepaid() {
+        let mut storage = [0u8; 64];
+        let mut kawa = Kawa::new(Kind::Response, Buffer::new(SliceBuffer(&mut storage)));
+        kawa.push_out(Store::Static(b"0123"));
+        kawa.push_out(Store::Static(b"456789"));
+
+        let mut output = H2Output::default();
+        output.push(b"PING");
+        assert_eq!(output.adopt_frames(&mut kawa), 10);
+        output.push(b"ACK");
+
+        assert_eq!(output.pending(), b"PING0123456789ACK");
+        assert!(kawa.is_completed(), "the stream keeps nothing");
+        assert_eq!(output.consume(17), 7, "the PING and the ACK are overhead");
     }
 
     #[test]

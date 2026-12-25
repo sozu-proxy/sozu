@@ -12,7 +12,7 @@ However, if you built the project from source, `sozu` is placed in the `target` 
 
     ./target/release/sozu start -c <path/to/your/config.toml>
 
-> `cargo build --release --locked` puts the resulting binary in `target/release` instead of `target/debug`.
+> `cargo build -p sozu --release --locked` puts the resulting binary in `target/release` instead of `target/debug`.
 
 You can find a working `config.toml` example [here][cfg].
 
@@ -131,6 +131,11 @@ asking the old worker to bind again. While the child may still serve outside
 command fan-out, the same configuration and runtime command refusals apply.
 Retry `sozu upgrade --worker` with the original worker ID to continue
 recovery. During shutdown, the main retains the child and waits for its exit.
+
+A worker that says nothing for two `worker_timeout`, because it is frozen for
+example, is not upgraded: the command fails, and says that this worker may accept
+no new connection. The worker gives its listening sockets away when it wakes up,
+and the main asks it to listen again as soon as it answers.
 
 <a id="first-hot-upgrade-from-221"></a>
 
@@ -251,6 +256,10 @@ stays on the pinned Rust image):
 To build with another crypto provider (`crypto-aws-lc-rs` by default), for instance ring:
 
     docker build --build-arg CRYPTO_PROVIDER=crypto-ring -t sozu:main-ring .
+
+Link-time optimisation takes most of the build. To try a change out without it:
+
+    docker build --build-arg CARGO_PROFILE_RELEASE_LTO=off --build-arg CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 -t sozu:try .
 
 ### Using a custom `config.toml` configuration file
 

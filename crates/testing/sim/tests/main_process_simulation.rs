@@ -1,0 +1,284 @@
+//! A random walk ([`moonpool_walk`]) over the main process of Sōzu, whole
+//! ([`CommandHub`](sozu::command::server::CommandHub)), between its workers, its
+//! clients and the system that runs it.
+//!
+//! # What must hold
+//!
+//! 1. Once nothing moves any more, every worker has the configuration of the main
+//!    process, which is made of all the changes that nobody undid. A worker only
+//!    differs on what it was asked to change and did not, although another one did.
+//! 2. An order gets one last answer, and a true one: it is a success when every
+//!    worker did it, and said so before the main process gave up, and only then. The
+//!    counts and the contents that come with it are those of the workers.
+//! 3. A change that no worker accepted is undone, the newest one of an object first,
+//!    and also on the workers that started with it. One that a worker accepted stays. A
+//!    frontend that comes back takes its place among the rules again.
+//! 4. A worker gets the orders in the order in which they were accepted. The main
+//!    process waits for the answers that are due, and for no other one.
+//! 5. It sleeps when it has nothing left to do, and wakes up for its next deadline at
+//!    the latest.
+//! 6. A worker that dies is replaced at once. After a launch that failed, or a worker
+//!    that ended before it was ready, the next launch waits, twice as long each time
+//!    that no worker could start, until one is ready. There are never more workers than
+//!    the configuration says, but for the replacements under way. A new worker gets the
+//!    listening sockets of the one that it replaces, and no other descriptor.
+//! 7. A worker is replaced on order: the new one listens, then the old one leaves. This
+//!    fails for a reason only, and the old one then listens again. One that says nothing
+//!    does as soon as it answers.
+//! 8. A new main process knows all that the old one had to see through. If it does
+//!    not take over, the old one goes on.
+//! 9. The main process stops once its workers have ended, and stays, and says so, when
+//!    it cannot tell that they have. No client is left without an answer.
+//! 10. A saved state holds the whole configuration.
+//!
+//! # How it is driven
+//!
+//! `CommandHub::turn` runs as it does in production, over the real sockets of a
+//! simulated machine (`machine.rs`). There is no other process and no thread: a worker
+//! (`worker.rs`) and a new main process are objects, and the clock only moves when the
+//! walk says so, or when the main process waits. The kernel says which sockets are
+//! ready, and the seed draws in which order.
+//!
+//! The walk decides what the clients ask, when a worker works, and what goes wrong
+//! (`actors.rs`): a worker refuses an order, does it and does not say so, answers
+//! twice or for another worker, or dies in the middle; a launch fails; the main process
+//! gets no processor time for a while; a new one dies, hangs or is late; a file is cut
+//! (`files.rs`). The model (`world.rs`) is a list of orders (`history.rs`) with what the
+//! workers made of them. The changes that stand give the configuration (`objects.rs`).
+//!
+//! A message arrives whole or not at all: `command_channel_walk.rs` cuts them. What only
+//! the kernel can say (`fork`, `exec`, the signals) is up to `crates/bin/tests/`. Left
+//! out: more listening sockets than one message holds, the health checks with
+//! protected values, and the readers of the events.
+
+use std::{
+    convert::Infallible,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+};
+
+use moonpool_walk::{Cx, Model, Phase, Walk};
+use sozu_command_lib::logging::setup_default_logging;
+use sozu_sim::Campaign;
+
+#[path = "main_process_simulation/actors.rs"]
+mod actors;
+#[path = "main_process_simulation/files.rs"]
+mod files;
+#[path = "main_process_simulation/history.rs"]
+mod history;
+#[path = "main_process_simulation/machine.rs"]
+mod machine;
+#[path = "main_process_simulation/objects.rs"]
+mod objects;
+#[path = "main_process_simulation/worker.rs"]
+mod worker;
+#[path = "main_process_simulation/world.rs"]
+mod world;
+
+use machine::Event;
+use world::World;
+
+/// `SOZU_MAIN_PROCESS_SIM_SEED`, `SOZU_MAIN_PROCESS_SIM_SEEDS` and
+/// `SOZU_MAIN_PROCESS_SIM_STEPS`.
+const CAMPAIGN: Campaign = Campaign {
+    harness: env!("CARGO_CRATE_NAME"),
+    knob: "MAIN_PROCESS",
+    seeds: 256,
+    steps: 400,
+};
+
+const REFUSED_BY_ALL: &str = "a change that no worker accepts is undone";
+const MIXED: &str = "one worker accepts a change that another refuses";
+const EXPIRED: &str = "an order ends at its deadline";
+const HELD_BACK: &str = "a change is undone only after a newer one on the same object";
+const SUPERSEDED: &str = "a change stays because a newer one on the same object was accepted";
+const BACK_IN_PLACE: &str = "a frontend comes back ahead of another one";
+const UNDONE_LATE: &str = "a worker got from the main process a change that nobody accepts";
+const NEVER_ANSWERED: &str = "the main process waits for a worker until this one leaves";
+const UPGRADED: &str = "a worker is replaced on order";
+const LISTENS_AGAIN: &str = "a worker is asked to listen again after its upgrade was given up";
+const MAIN_UPGRADED: &str = "the main process is replaced while it waits for answers";
+const MAIN_KEPT: &str = "the new main process is ready, and the old one stays";
+const MAIN_STOPPED: &str = "the main process stops after its workers";
+const STOP_GIVEN_UP: &str = "the main process stays because a worker does not end";
+const LOADED: &str = "a saved state is loaded";
+const LEASED_BY_SOME: &str = "some workers take a lease that another one refuses";
+const NONE_STARTS: &str = "the main process waits longest before it launches a worker again";
+
+/// More turns than the main process ever needs before it sleeps.
+const PATIENCE: usize = 200;
+const CLIENTS: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    /// A client sends an order that changes the configuration.
+    ClientChanges,
+    /// A client asks something of every worker.
+    ClientAsks,
+    /// A client has the main process save its configuration, or change it as a file says.
+    ClientUsesFile,
+    /// A client has a worker replaced.
+    ClientUpgradesWorker,
+    /// A client asks again for the upgrade that failed, where the answer tells it to.
+    ClientRetriesUpgrade,
+    /// A client has the main process replaced.
+    ClientUpgradesMain,
+    /// A client stops the service.
+    ClientStops,
+    /// A client leaves, without the answer it waits for if there is one.
+    ClientLeaves,
+    /// The system stops the service.
+    SystemStops,
+    WorkerDies,
+    /// The next workers are not launched, or cannot start.
+    LaunchesFail,
+    TimePasses,
+}
+
+impl Model for World {
+    type Msg = Infallible;
+    type Node = ();
+    type Action = Action;
+    type Event = Event;
+
+    fn new(cx: &mut Cx<'_, Self>) -> Self {
+        World::new(cx.rng())
+    }
+
+    fn actions() -> &'static [Action] {
+        &[
+            Action::ClientChanges,
+            Action::ClientAsks,
+            Action::ClientUsesFile,
+            Action::ClientUpgradesWorker,
+            Action::ClientRetriesUpgrade,
+            Action::ClientUpgradesMain,
+            Action::ClientStops,
+            Action::ClientLeaves,
+            Action::SystemStops,
+            Action::WorkerDies,
+            Action::LaunchesFail,
+            Action::TimePasses,
+        ]
+    }
+
+    fn weight(action: Action, phase: Phase) -> u32 {
+        match (action, phase) {
+            (
+                Action::TimePasses
+                | Action::ClientRetriesUpgrade
+                | Action::ClientStops
+                | Action::WorkerDies,
+                Phase::Settle,
+            ) => 1,
+            (_, Phase::Settle | Phase::Quiet) => 0,
+            (Action::ClientChanges, _) => 40,
+            (Action::TimePasses, _) => 20,
+            (
+                Action::ClientAsks
+                | Action::ClientUsesFile
+                | Action::ClientUpgradesWorker
+                | Action::ClientRetriesUpgrade
+                | Action::ClientUpgradesMain,
+                _,
+            ) => 8,
+            (Action::ClientLeaves | Action::WorkerDies | Action::LaunchesFail, _) => 2,
+            (Action::ClientStops | Action::SystemStops, _) => 1,
+        }
+    }
+
+    fn act(&mut self, action: Action, cx: &mut Cx<'_, Self>) {
+        self.machine.rng.replace(cx.rng().fork());
+        let is_settling = cx.phase() == Phase::Settle;
+        let played = catch_unwind(AssertUnwindSafe(|| {
+            match action {
+                Action::ClientChanges => self.client_changes(),
+                Action::ClientAsks => self.client_asks(),
+                Action::ClientUsesFile => self.client_uses_file(),
+                Action::ClientUpgradesWorker => self.client_upgrades_worker(),
+                Action::ClientRetriesUpgrade => self.client_retries_upgrade(),
+                Action::ClientUpgradesMain => self.client_upgrades_main(),
+                Action::ClientStops => self.client_stops(is_settling),
+                Action::ClientLeaves => self.client_leaves(),
+                Action::SystemStops => self.system_stops(),
+                Action::WorkerDies => self.worker_dies(is_settling),
+                Action::LaunchesFail => {
+                    let mut rng = self.machine.rng.borrow_mut();
+                    let which = if rng.chance(1, 2) {
+                        &self.machine.launch_failures
+                    } else {
+                        &self.machine.false_starts
+                    };
+                    which.set(1 + rng.below(8) as u32);
+                }
+                Action::TimePasses => self.time_passes(is_settling),
+            }
+            self.machine.exits_complete(is_settling);
+            self.run_main(is_settling);
+            self.workers_work(is_settling);
+            self.run_main(is_settling);
+        }));
+        for event in self.machine.log.take() {
+            cx.record(event);
+        }
+        if let Err(panic) = played {
+            resume_unwind(panic);
+        }
+    }
+
+    fn calm(&mut self, _cx: &mut Cx<'_, Self>) {
+        self.machine.launch_failures.set(0);
+        self.machine.false_starts.set(0);
+    }
+
+    fn deliver(&mut self, message: Infallible, _cx: &mut Cx<'_, Self>) {
+        match message {}
+    }
+
+    fn converged(&self) -> Result<(), String> {
+        World::converged(self)
+    }
+
+    fn sometimes_sites() -> &'static [&'static str] {
+        &[
+            REFUSED_BY_ALL,
+            MIXED,
+            EXPIRED,
+            HELD_BACK,
+            SUPERSEDED,
+            BACK_IN_PLACE,
+            UNDONE_LATE,
+            NEVER_ANSWERED,
+            UPGRADED,
+            LISTENS_AGAIN,
+            MAIN_UPGRADED,
+            MAIN_KEPT,
+            MAIN_STOPPED,
+            STOP_GIVEN_UP,
+            LOADED,
+            LEASED_BY_SOME,
+            NONE_STARTS,
+        ]
+    }
+}
+
+fn walk() -> Walk<World> {
+    setup_default_logging(false, "off", "SIM").expect("could not silence the logger");
+    Walk::new()
+        .deliver_weights(0, 0)
+        .crash_weights(0, 0)
+        .quiet_steps(0)
+        .settle_rounds(500)
+}
+
+#[test]
+fn main_process_simulation_seed_sweep() {
+    CAMPAIGN.walk(walk);
+}
+
+#[test]
+fn main_process_simulation_is_deterministic() {
+    for seed in [0, 1, 0x5EED] {
+        walk().check_determinism(seed).expect("a seed replays");
+    }
+}

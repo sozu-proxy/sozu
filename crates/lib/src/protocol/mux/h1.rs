@@ -13,11 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kawa::{
-    edit::edit_response_head,
-    h1::framing,
-    response::{holds_interim_head, holds_whole_response},
-};
+use kawa::{edit::edit_response_head, h1::framing, response::holds_whole_response};
 use rusty_ulid::Ulid;
 use sozu_command::{logging::ansi_palette, ready::Ready};
 
@@ -541,10 +537,7 @@ impl ConnectionH1 {
         dropped_trailers
     }
 
-    /// End a response body at the backend's EOF, or when the backend is lost
-    /// without one (the `CloseDelimited` arm of `ConnectionH1::end_stream`,
-    /// reached by a socket error the read path does not turn into an end of
-    /// message).
+    /// End a response body at the backend's EOF.
     ///
     /// `kawa::h1::framing::end_at_close` tells a body that the close delimits
     /// from a truncated one, which it demotes to `ParsingPhase::Error`: the H2
@@ -580,6 +573,21 @@ impl ConnectionH1 {
             kawa.is_terminated() || kawa.is_error(),
             "a response whose backend closed has an end"
         );
+    }
+
+    /// End a response whose backend connection broke: the backend reset it, or
+    /// it is lost without an EOF. No body ends there, whatever its framing
+    /// (RFC 9112 §8), so this one ends as [`Self::terminate_close_delimited`]
+    /// ends a truncated body.
+    fn cut_response(kawa: &mut super::GenericHttpStream, stream_id: GlobalStreamId) {
+        framing::cut(kawa);
+        warn!(
+            "{} H1 backend lost in the middle of a {:?} response on stream {}: emitting RST_STREAM",
+            log_module_context!(),
+            kawa.body_size,
+            stream_id
+        );
+        incr!(names::h1::BACKEND_EOF_BEFORE_MESSAGE_COMPLETE);
     }
 
     /// Whether this client has nothing left to send for the request in flight,
@@ -678,7 +686,9 @@ impl ConnectionH1 {
     }
 
     /// The second half of a read pass: `size` bytes landed in
-    /// [`Self::read_space`], and the socket answered `status`.
+    /// [`Self::read_space`], and the socket answered `status`. `reset` tells
+    /// the two ends that [`SocketResult::Closed`] stands for apart
+    /// (`Transport::was_reset`, `crates/lib/src/transport.rs`).
     fn handle_read<E, L>(
         &mut self,
         context: &mut Context<L>,
@@ -686,6 +696,7 @@ impl ConnectionH1 {
         stream_id: GlobalStreamId,
         size: usize,
         status: SocketResult,
+        reset: bool,
     ) -> H1StepTarget
     where
         E: Endpoint,
@@ -771,20 +782,25 @@ impl ConnectionH1 {
             // size=0: the socket returned EOF (Closed) or WouldBlock.
             // For a close-delimited backend response (no Content-Length, no
             // chunked), a graceful EOF IS the end-of-body signal. Terminate
-            // the kawa so the H2 converter emits DATA with END_STREAM.
-            // SocketResult::Error (a timeout, an unreachable host; a reset
-            // reads as Closed) does not end the body here: the sweep of the
-            // dead backend ends the stream, and the `CloseDelimited` arm of
+            // the kawa so the H2 converter emits DATA with END_STREAM. A
+            // reset reads as Closed too, and cuts the body.
+            // SocketResult::Error (a timeout, an unreachable host) does not
+            // end the body here: the sweep of the dead backend ends the
+            // stream, and the `CloseDelimited` arm of
             // `ConnectionH1::end_stream` (`crates/lib/src/protocol/mux/h1.rs`) or
             // `ConnectionH2::end_stream` (`crates/lib/src/protocol/mux/h2.rs`)
-            // applies the same framed-versus-unframed test.
+            // cuts it.
             if status == SocketResult::Closed
                 && self.position.is_client()
                 && kawa.is_main_phase()
                 && !kawa.is_terminated()
                 && !parts.context.keep_alive_backend
             {
-                Self::terminate_close_delimited(kawa, stream_id);
+                if reset {
+                    Self::cut_response(kawa, stream_id);
+                } else {
+                    Self::terminate_close_delimited(kawa, stream_id);
+                }
                 self.timeout_deadline = None;
                 self.readiness.interest.remove(Ready::READABLE);
                 // The EOF ended the body: the backend answered in full.
@@ -857,6 +873,12 @@ impl ConnectionH1 {
                         "a response in error leaves nothing to probe"
                     );
                     endpoint.end_stream(token, stream_id, context);
+                }
+                // The timeout answered this request before its head was whole.
+                // What is wrong with the rest changes nothing: the page goes
+                // out, and the linger behind it drops what still comes.
+                Position::Server if answered => {
+                    return H1StepTarget::Done(MuxResult::Continue);
                 }
                 Position::Server if stream.back.consumed => {
                     // The response already started on the wire — a backend
@@ -1116,7 +1138,11 @@ impl ConnectionH1 {
             && !context.streams[stream_id].back.is_terminated()
         {
             let kawa = &mut context.streams[stream_id].back;
-            Self::terminate_close_delimited(kawa, stream_id);
+            if reset {
+                Self::cut_response(kawa, stream_id);
+            } else {
+                Self::terminate_close_delimited(kawa, stream_id);
+            }
             self.timeout_deadline = None;
             self.readiness.interest.remove(Ready::READABLE);
             // The EOF ended the body: the backend answered in full.
@@ -1421,15 +1447,19 @@ impl ConnectionH1 {
             match self.position {
                 Position::Client(..) => self.readiness.interest.insert(Ready::READABLE),
                 Position::Server => {
-                    // A drain closes behind the response, not behind an
-                    // interim head: the backend still owes the response, and
-                    // the client may owe the body a 100 asks for. Unless the
-                    // backend is gone: nothing more will come, and the request
-                    // is logged once, by the interim arm below if it closed
-                    // the session first, by `Mux::close` otherwise.
-                    if stream.context.closing
-                        && !(stream.linked_token().is_some() && holds_interim_head(&stream.back))
-                    {
+                    // The arms below that close mark the stream closing. A
+                    // TLS close then waits for `close_notify` to be flushed,
+                    // and `writable` runs again: that pass has a request
+                    // already logged and counted, and only closes.
+                    //
+                    // A drain marks the stream closing too, while its
+                    // response is on its way (`Mux::shutting_down_inner`).
+                    // That response ends as any other does, below: a client
+                    // still sending its request must not lose it to a reset,
+                    // and the tunnel that begins behind a 101 drains under
+                    // its own rule (`SoftStopDrain::for_pipe`,
+                    // `crates/lib/src/lib.rs`).
+                    if stream.context.closing && self.close_notify_sent {
                         return H1StepTarget::Close("closing-context");
                     }
                     let kawa = &mut stream.back;
@@ -1633,6 +1663,9 @@ impl ConnectionH1 {
                     // pooled: `ConnectionH1::end_stream` checks it, and a
                     // default answer leaves a request it never forwarded.
                     //
+                    // A drain keeps no connection either
+                    // (`HttpContext::closing`).
+                    //
                     // Pre: the decision is taken once, when the whole response
                     // has left, never while part of it is still queued.
                     debug_assert!(
@@ -1640,10 +1673,10 @@ impl ConnectionH1 {
                         "the keep-alive decision must follow a completely written response"
                     );
                     let request_complete = stream.front.is_terminated();
-                    let keep_alive = request_complete
-                        && stream.context.keep_alive_frontend
-                        && stream.context.keep_alive_backend;
-                    if keep_alive {
+                    let close_asked = stream.context.closing
+                        || !stream.context.keep_alive_frontend
+                        || !stream.context.keep_alive_backend;
+                    if request_complete && !close_asked {
                         self.timeout_deadline = now.checked_add(self.timeout_duration);
                         if let StreamState::Linked(token) = old_state {
                             endpoint.end_stream(token, stream_id, context);
@@ -1754,15 +1787,14 @@ impl ConnectionH1 {
                         }
                     } else {
                         // Pair: at least one side asked for the close, or
+                        // the worker drains, or
                         // the request was not received whole. A
                         // pipelined request already buffered is dropped with
                         // the connection, never answered on it; the client
                         // retries it on a new connection (RFC 9112 §9.3.2).
                         debug_assert!(
-                            !request_complete
-                                || !stream.context.keep_alive_frontend
-                                || !stream.context.keep_alive_backend,
-                            "the frontend closes only when one side asked to or the request is incomplete"
+                            !request_complete || close_asked,
+                            "the frontend closes only when one side asked to, the worker drains or the request is incomplete"
                         );
                         // A TLS close is deferred until `close_notify` is
                         // flushed, and `writable` runs again: mark the stream
@@ -1778,11 +1810,16 @@ impl ConnectionH1 {
                         let request_started =
                             !matches!(stream.front.parsing_phase, kawa::ParsingPhase::StatusLine)
                                 || !stream.front.storage.is_empty();
-                        if !request_complete && request_started {
-                            // The client may still be sending the request:
-                            // drain it once the response is flushed, so the
-                            // close does not reset the response away (RFC
-                            // 9112 §9.6).
+                        // The client sends requests one behind the other, and
+                        // this close drops the ones that follow. READABLE is
+                        // not asked for while a whole request is in flight, but
+                        // its event stays.
+                        let pipelining = !stream.front.storage.unparsed_data().is_empty()
+                            || self.readiness.event.is_readable();
+                        if (!request_complete && request_started) || pipelining {
+                            // The client may still be sending: drain it once
+                            // the response is flushed, so the close does not
+                            // reset the response away (RFC 9112 §9.6).
                             self.linger = Linger::Pending {
                                 deadline: now + self.request_timeout,
                             };
@@ -1802,8 +1839,8 @@ impl ConnectionH1 {
                             endpoint.end_stream(token, stream_id, context);
                         }
                         let stream = &mut context.streams[stream_id];
-                        if stream.context.keep_alive_frontend && stream.context.keep_alive_backend {
-                            // Both sides wanted to keep it: only the
+                        if !close_asked {
+                            // Nobody asked for the close: only the
                             // incomplete request closes it.
                             debug_assert!(
                                 !request_complete,
@@ -2087,7 +2124,15 @@ impl ConnectionH1 {
                 //   reading when its response ended, so the edge they raised
                 //   is still recorded, and `H1Shell::probe_unsolicited_input`
                 //   asks the kernel what is behind it.
+                //
+                // They may also come later, once the next request is written:
+                // a proxy between Sōzu and the backend may read a response
+                // that carries both `Content-Length` and `Transfer-Encoding`
+                // as longer than Sōzu did, and still have the rest of it to
+                // relay (`HttpContext::on_content_length_overridden`,
+                // `crates/lib/src/protocol/kawa_h1/editor.rs`).
                 let exchange_complete = stream_context.keep_alive_backend
+                    && !stream_context.response_has_two_framings
                     && holds_whole_response(&stream.back)
                     && stream.front.is_terminated()
                     && stream.front.is_completed();
@@ -2121,15 +2166,14 @@ impl ConnectionH1 {
                     // ended the body (a socket error, which `readable` does
                     // not turn into an end of message), so the response is
                     // neither terminated nor errored and `writable` has no
-                    // exit for it. End it as that read path does, and as the
-                    // `CloseDelimited` arm of `ConnectionH2::end_stream`
-                    // (`crates/lib/src/protocol/mux/h2.rs`) does: a body with
-                    // neither `Content-Length` nor chunked coding is
-                    // terminated, any other is truncated and goes to Error.
+                    // exit for it. With no EOF, the body is truncated whatever
+                    // its framing, as in the `CloseDelimited` arm of
+                    // `ConnectionH2::end_stream`
+                    // (`crates/lib/src/protocol/mux/h2.rs`).
                     // `end_stream_decision` picks this action only for a
-                    // response in its body phase that is not terminated,
-                    // which is what `terminate_close_delimited` requires.
-                    Self::terminate_close_delimited(&mut stream.back, stream_id);
+                    // response in its body phase that is not terminated, so
+                    // there is something to cut.
+                    Self::cut_response(&mut stream.back, stream_id);
                     stream.state = StreamState::Unlinked;
                     self.readiness.arm_writable();
                 }
@@ -2398,9 +2442,10 @@ impl<Front: transport::Transport> H1Shell<Front> {
             H1ReadTarget::Fill { stream_id } => {
                 let space = self.core.read_space(context, stream_id);
                 let (size, status) = self.socket.socket_read(space);
+                let reset = self.socket.was_reset();
                 let step = self
                     .core
-                    .handle_read(context, endpoint, stream_id, size, status);
+                    .handle_read(context, endpoint, stream_id, size, status, reset);
                 self.settled(step)
             }
         }
@@ -3238,6 +3283,8 @@ mod tests {
         HttpContext {
             keep_alive_backend: true,
             keep_alive_frontend: true,
+            request_has_two_framings: false,
+            response_has_two_framings: false,
             sticky_session_found: None,
             method: None,
             authority: None,
@@ -3828,11 +3875,12 @@ mod tests {
     /// `SocketResult::Error`, which `ConnectionH1::handle_read` does not turn
     /// into an end of body) is swept by `Mux::ready_inner`, which ends the
     /// frontend's stream with `end_stream_decision` answering `CloseDelimited`.
-    /// The H1 frontend must then end the response, as `ConnectionH2::end_stream`
-    /// does: a body short of its `Content-Length` is cut (Error phase), a
-    /// close-delimited body is terminated. An H1 arm that only unlinks the
-    /// stream leaves the response in its body phase, neither ended nor
-    /// failed, and `writable` has no exit for it until the frontend timeout.
+    /// The H1 frontend must then cut the response (Error phase), as
+    /// `ConnectionH2::end_stream` does: a body short of its `Content-Length`,
+    /// and a close-delimited one, which only an EOF ends (RFC 9112 §8). An H1
+    /// arm that only unlinks the stream leaves the response in its body phase,
+    /// neither ended nor failed, and `writable` has no exit for it until the
+    /// frontend timeout.
     #[test]
     fn an_h1_frontend_ends_a_response_whose_close_delimited_backend_is_gone() {
         // (response bytes, the response must be cut, not cleanly terminated)
@@ -3841,7 +3889,7 @@ mod tests {
                 b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 10\r\n\r\nabcd",
                 true,
             ),
-            (b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabcd", false),
+            (b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabcd", true),
         ];
         let mut failures = Vec::new();
         for (response, truncated) in cases {
@@ -5386,6 +5434,91 @@ mod tests {
         }
     }
 
+    /// One H1 frontend whose stream a drain has marked closing, with
+    /// `response` read whole from a backend that is gone. Runs two write
+    /// passes, a TLS close needing both (`PendingCloseNotifySocket`), and
+    /// returns their results.
+    fn two_write_passes_of_a_drained_response(response: &[u8]) -> [MuxResult; 2] {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(2, 4, 16384)));
+        let mut context = test_context(&pool);
+        context
+            .create_stream(Ulid::generate(), 1 << 16)
+            .expect("the test pool must hand out stream buffers");
+        let (socket, _peer) = connected_socket();
+        let mut frontend = Connection::new_h1_server(
+            Ulid::generate(),
+            PendingCloseNotifySocket {
+                stream: socket,
+                closing: false,
+            },
+            Duration::from_secs(60),
+        );
+        if let Connection::H1(server) = &mut frontend {
+            server.stream = Some(0);
+        }
+        let stream = &mut context.streams[0];
+        stream.state = StreamState::Unlinked;
+        stream.context.closing = true;
+        stream.context.keep_alive_frontend = true;
+        stream.context.upgrade_requested = true;
+        stream.front.parsing_phase = kawa::ParsingPhase::Terminated;
+        stream.metrics.service_start();
+        stream.back.storage.space()[..response.len()].copy_from_slice(response);
+        stream.back.storage.fill(response.len());
+        kawa::h1::parse(&mut stream.back, &mut kawa::h1::NoCallbacks);
+        assert!(
+            stream.back.is_terminated(),
+            "premise: the response is whole"
+        );
+
+        let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
+        [(); 2].map(|()| {
+            frontend.readiness_mut().event.insert(Ready::WRITABLE);
+            frontend.writable(&mut context, EndpointClient(&mut router))
+        })
+    }
+
+    /// A drain marks the stream closing before its response has left. That
+    /// response is completed as any other is, on the first pass, and once: the
+    /// pass a deferred TLS close brings after it only closes.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::handle_write`, take the
+    /// `closing-context` exit whenever the stream is closing: the request is
+    /// never logged as complete. Never take it: it is logged twice.
+    #[test]
+    fn a_drained_response_is_completed_once() {
+        let output = crate::capture_test_logs(|| {
+            let passes = two_write_passes_of_a_drained_response(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            );
+            assert!(
+                matches!(passes, [MuxResult::Continue, MuxResult::CloseSession]),
+                "the close waits for `close_notify`, then the drain keeps no connection: {passes:?}"
+            );
+        });
+        assert_eq!(
+            output.matches("H1::Complete").count(),
+            1,
+            "one response, one log: {output}"
+        );
+    }
+
+    /// A 101 that comes during a drain begins its tunnel, which drains under
+    /// its own rule.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::handle_write`, take the
+    /// `closing-context` exit whenever the stream is closing.
+    #[test]
+    fn a_drain_lets_an_upgrade_begin() {
+        let [pass, _] = two_write_passes_of_a_drained_response(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
+        );
+        assert!(
+            matches!(pass, MuxResult::Upgrade),
+            "the listener may leave that tunnel its time: {pass:?}"
+        );
+    }
+
     /// Once `writable` decided to close after a response, a deferred TLS
     /// close must not run the completion again: the next pass would log the
     /// request a second time, count it twice, and re-take the keep-alive
@@ -6854,6 +6987,32 @@ mod tests {
         }
     }
 
+    /// The core of a client connection and the one of a backend connection,
+    /// over a stream that no request uses yet.
+    fn two_h1_cores<L: ListenerHandler + L7ListenerHandler>(
+        context: &mut Context<L>,
+    ) -> (ConnectionH1, ConnectionH1) {
+        context
+            .create_stream(Ulid::generate(), 1 << 16)
+            .expect("the test pool must hand out stream buffers");
+        let new_core = |position| {
+            ConnectionH1::new(
+                Ulid::generate(),
+                Some(cached_peer()),
+                position,
+                Duration::from_secs(60),
+                Ready::READABLE | Ready::HUP | Ready::ERROR,
+                Instant::now(),
+            )
+        };
+        let backend = Position::Client(
+            "test-cluster".into(),
+            test_backend_id(cached_peer()),
+            BackendStatus::Connected,
+        );
+        (new_core(Position::Server), new_core(backend))
+    }
+
     /// One read pass of `core` that receives `bytes` and then has nothing more
     /// to read.
     fn read_pass<L: ListenerHandler + L7ListenerHandler>(
@@ -6872,6 +7031,7 @@ mod tests {
             stream_id,
             bytes.len(),
             SocketResult::WouldBlock,
+            false,
         );
         assert!(
             matches!(step, H1StepTarget::Done(MuxResult::Continue)),
@@ -6935,25 +7095,7 @@ mod tests {
 
         let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
         let mut context = test_context(&pool);
-        context
-            .create_stream(Ulid::generate(), 1 << 16)
-            .expect("the test pool must hand out stream buffers");
-        let new_core = |position| {
-            ConnectionH1::new(
-                Ulid::generate(),
-                Some(cached_peer()),
-                position,
-                Duration::from_secs(60),
-                Ready::READABLE | Ready::HUP | Ready::ERROR,
-                Instant::now(),
-            )
-        };
-        let mut client_side = new_core(Position::Server);
-        let mut backend_side = new_core(Position::Client(
-            "test-cluster".into(),
-            test_backend_id(cached_peer()),
-            BackendStatus::Connected,
-        ));
+        let (mut client_side, mut backend_side) = two_h1_cores(&mut context);
 
         read_pass(
             &mut client_side,
@@ -7038,5 +7180,80 @@ mod tests {
             ),
             "the backend connection goes back to the pool: {backend_side:?}"
         );
+    }
+
+    /// The end of the backend's stream ends a body with neither
+    /// `Content-Length` nor chunked coding. A reset does not: "considered
+    /// complete unless an error was indicated by the underlying connection"
+    /// (RFC 9112 §8). The client keeps what came of it, and the response ends
+    /// in error, for which an HTTP/2 client gets a RST_STREAM.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::handle_read`, call
+    /// `Self::terminate_close_delimited` whatever `reset` is, in either of the
+    /// two places that ask.
+    #[test]
+    fn a_reset_cuts_a_body_that_only_the_end_of_the_stream_delimits() {
+        const FRONTEND: mio::Token = mio::Token(0);
+        const BACKEND: mio::Token = mio::Token(1);
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n\r\nabcd";
+
+        for reset in [false, true] {
+            // The socket tells the end behind the last bytes, or with them.
+            for together in [false, true] {
+                let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+                let mut context = test_context(&pool);
+                let (mut client_side, mut backend_side) = two_h1_cores(&mut context);
+                read_pass(
+                    &mut client_side,
+                    &mut backend_side,
+                    &mut context,
+                    b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+                );
+                context.link_stream(0, BACKEND);
+                assert!(
+                    PeerCore(&mut backend_side).start_stream(FRONTEND, 0, &mut context),
+                    "premise: a connected backend connection takes the stream"
+                );
+                write_pass(
+                    &mut backend_side,
+                    &mut client_side,
+                    &mut context,
+                    usize::MAX,
+                );
+
+                let last = if together {
+                    RESPONSE
+                } else {
+                    read_pass(&mut backend_side, &mut client_side, &mut context, RESPONSE);
+                    b""
+                };
+                let H1ReadTarget::Fill { stream_id } = backend_side.poll_read_target(&mut context)
+                else {
+                    panic!("premise: the backend connection goes on reading");
+                };
+                backend_side.read_space(&mut context, stream_id)[..last.len()]
+                    .copy_from_slice(last);
+                backend_side.handle_read(
+                    &mut context,
+                    PeerCore(&mut client_side),
+                    stream_id,
+                    last.len(),
+                    SocketResult::Closed,
+                    reset,
+                );
+
+                let back = &context.streams[0].back;
+                assert_eq!(
+                    (back.is_error(), back.is_terminated()),
+                    (reset, !reset),
+                    "reset: {reset}, together: {together}: {:?}",
+                    back.parsing_phase
+                );
+                assert!(
+                    !back.blocks.is_empty() || !back.out.is_empty(),
+                    "reset: {reset}, together: {together}: what came is forwarded"
+                );
+            }
+        }
     }
 }
