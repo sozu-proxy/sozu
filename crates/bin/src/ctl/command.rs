@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant, SystemTime};
 
 use sozu_command_lib::proto::{
@@ -158,42 +158,28 @@ impl CommandManager {
         })
         .into();
 
+        // On a terminal, each answer of `--refresh` takes the place of the one
+        // before, on a clean screen. The escape sequences that clear it go
+        // nowhere else: a program that reads a JSON answer refuses them, and a
+        // file would keep them.
+        let on_a_screen = !self.json && std::io::stdout().is_terminal();
+
+        let mut response = self.send_request_get_response(request.clone(), true)?;
         // a loop to reperform the query every refresh time
         loop {
-            self.write_request_on_channel(request.clone())?;
+            response.display(self.json).map_err(CtlError::Display)?;
+            let Some(seconds) = refresh else {
+                return Ok(());
+            };
+            std::thread::sleep(Duration::from_secs(seconds.into()));
 
-            print!("{}", termion::cursor::Save);
-
-            // a loop to process responses
-            loop {
-                let response = self.read_channel_message_with_timeout()?;
-
-                match response.status() {
-                    ResponseStatus::Processing => {
-                        if !self.json {
-                            debug!("Processing: {}", response.message);
-                        }
-                    }
-                    ResponseStatus::Failure | ResponseStatus::Ok => {
-                        response.display(self.json).map_err(CtlError::Display)?;
-                        break;
-                    }
-                }
+            // Cleared only once the next answer is there: an error is said
+            // under the last one.
+            response = self.send_request_get_response(request.clone(), true)?;
+            if on_a_screen {
+                print!("{}{}", termion::clear::All, termion::cursor::Goto(1, 1));
             }
-
-            match refresh {
-                None => break,
-                Some(seconds) => std::thread::sleep(std::time::Duration::from_secs(seconds as u64)),
-            }
-
-            print!(
-                "{}{}",
-                termion::cursor::Restore,
-                termion::clear::BeforeCursor
-            );
         }
-
-        Ok(())
     }
 
     pub fn upgrade_main(&mut self) -> Result<(), CtlError> {

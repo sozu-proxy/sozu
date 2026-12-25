@@ -39,6 +39,11 @@ takes a list of values, separated by commas:
 | `--clusters` | only these clusters, each with all its backends |
 | `--backends` | only these backends, under every cluster that has one of this id. With `--clusters`, only in these clusters |
 
+`--refresh N` asks again every N seconds. On a terminal, each answer takes the
+place of the one before, on a clean screen; in a file or in a pipe, they follow
+each other. With `sozu --json metrics get`, an answer is one JSON document and
+nothing else.
+
 A cluster has metrics from its first request on, and so does a backend with
 `detail = "backend"` in `[metrics]`. The answer names the ids that no worker has
 a metric for, and says how many workers gave their metrics when some did not.

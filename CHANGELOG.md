@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:metrics-get-json -->
+
+### Fixed
+
+- `sozu --json metrics get` writes a JSON document that a program can read. Every form of `sozu metrics get` wrote an escape sequence of the terminal first, in a file and in a pipe too, and a JSON parser refuses it. With `--refresh`, a terminal shows each answer on a clean screen, and no longer over parts of the one before. A query that the main process refuses ends the command with an error, like any other order, and no longer with the exit code 0.
+
 <!-- changelog-slot:long-response-behind-an-interim-head -->
 
 ### Fixed

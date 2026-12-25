@@ -2,20 +2,22 @@
 //! operator beside the answer.
 //!
 //! Each test runs the real `sozu` binary (`CARGO_BIN_EXE_sozu`) against a peer
-//! that holds the command socket in place of a main process, keeps the request
-//! and answers that all went well. No proxy, no port: not `#[ignore]`d.
+//! that holds the command socket in place of a main process, keeps the requests
+//! and gives the answers of the test. No proxy, no port: not `#[ignore]`d.
 
 use std::{
     collections::BTreeMap,
-    fs,
+    fs::{self, File},
+    io::Read,
     os::unix::net::UnixListener,
     path::Path,
-    process::{Command, Output},
-    thread,
+    process::{Command, Output, Stdio},
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 use mio::net::UnixStream;
+use nix::pty::openpty;
 use sozu_command_lib::{
     channel::Channel,
     proto::command::{
@@ -24,6 +26,70 @@ use sozu_command_lib::{
         response_content::ContentType,
     },
 };
+
+/// A peer that holds the command socket in place of a main process. It answers
+/// one request with each of the answers of a test, then it closes the
+/// connection.
+struct MainProcess {
+    directory: tempfile::TempDir,
+    requests: JoinHandle<Vec<RequestType>>,
+}
+
+impl MainProcess {
+    fn answering(answers: Vec<Response>) -> Self {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let socket = directory.path().join("command.sock");
+        fs::write(
+            directory.path().join("config.toml"),
+            format!("command_socket = {socket:?}\n"),
+        )
+        .expect("write the configuration");
+        let listener = UnixListener::bind(&socket).expect("hold the command socket");
+        listener.set_nonblocking(true).expect("nonblocking accept");
+
+        let requests = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "the command did not connect");
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept the command: {error}"),
+                }
+            };
+            let mut channel: Channel<Response, Request> =
+                Channel::new(UnixStream::from_std(stream), 16_384, 163_840);
+            channel.blocking().expect("a blocking channel");
+            answers
+                .iter()
+                .map(|answer| {
+                    let request = channel
+                        .read_message_blocking_timeout(Some(Duration::from_secs(10)))
+                        .expect("the request of the command");
+                    channel.write_message(answer).expect("answer the command");
+                    request.request_type.expect("a request of a known type")
+                })
+                .collect()
+        });
+        Self {
+            directory,
+            requests,
+        }
+    }
+
+    /// The command `sozu` with `arguments`, which talks to this main process.
+    fn command(&self, arguments: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sozu"));
+        command
+            .arg("--config")
+            .arg(self.directory.path().join("config.toml"))
+            .args(["--timeout", "10000"])
+            .args(arguments);
+        command
+    }
+}
 
 /// Run one `sozu` command from `directory` and return the request it sent with
 /// its output.
@@ -34,46 +100,19 @@ fn sozu(directory: &Path, arguments: &[&str]) -> (RequestType, Output) {
 
 /// [`sozu`], with the answer of the main process.
 fn sozu_answered(directory: &Path, arguments: &[&str], answer: Response) -> (RequestType, Output) {
-    let sockets = tempfile::tempdir().expect("tempdir");
-    let socket = sockets.path().join("command.sock");
-    let config = sockets.path().join("config.toml");
-    fs::write(&config, format!("command_socket = {socket:?}\n")).expect("write the configuration");
-    let listener = UnixListener::bind(&socket).expect("hold the command socket");
-    listener.set_nonblocking(true).expect("nonblocking accept");
-
-    let main_process = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "the command did not connect");
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => panic!("accept the command: {error}"),
-            }
-        };
-        let mut channel: Channel<Response, Request> =
-            Channel::new(UnixStream::from_std(stream), 16_384, 163_840);
-        channel.blocking().expect("a blocking channel");
-        let request = channel
-            .read_message_blocking_timeout(Some(Duration::from_secs(10)))
-            .expect("the request of the command");
-        channel.write_message(&answer).expect("answer the command");
-        request.request_type.expect("a request of a known type")
-    });
-    let output = Command::new(env!("CARGO_BIN_EXE_sozu"))
+    let main_process = MainProcess::answering(vec![answer]);
+    let output = main_process
+        .command(arguments)
         .current_dir(directory)
-        .args(["--config", config.to_str().expect("utf-8 path")])
-        .args(["--timeout", "10000"])
-        .args(arguments)
         .output()
         .expect("run sozu");
     let said = [output.stdout.as_slice(), &output.stderr].concat();
     let said = String::from_utf8_lossy(&said);
     let request = main_process
+        .requests
         .join()
-        .unwrap_or_else(|_| panic!("{arguments:?} sends no request: {said}"));
+        .unwrap_or_else(|_| panic!("{arguments:?} sends no request: {said}"))
+        .remove(0);
     assert!(
         output.status.success(),
         "{arguments:?} fails although it was answered: {said}"
@@ -244,4 +283,109 @@ fn no_list_prints_a_private_key() {
             "{arguments:?}: {printed}"
         );
     }
+}
+
+/// Two answers to tell from each other.
+fn two_answers() -> Vec<Response> {
+    ["first", "second"]
+        .map(|message| Response::new(ResponseStatus::Ok, message.into(), None))
+        .into()
+}
+
+/// What `sozu --json metrics get` writes is one JSON document, for a program to
+/// read.
+///
+/// TO SEE THIS RED: in `CommandManager::get_metrics`
+/// (`crates/bin/src/ctl/command.rs`), write `termion::cursor::Save` before the
+/// answer. Measured: `left: "\u{1b}[s{}\n"`.
+#[test]
+fn the_metrics_in_json_are_nothing_but_json() {
+    let directory = tempfile::tempdir().expect("tempdir");
+
+    let (request, output) = sozu(directory.path(), &["--json", "metrics", "get"]);
+
+    assert!(matches!(request, RequestType::QueryMetrics(_)));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "{}\n");
+}
+
+/// A refused query of the metrics ends the command with an error, as any other
+/// refused order does.
+///
+/// TO SEE THIS RED: in `CommandManager::get_metrics`
+/// (`crates/bin/src/ctl/command.rs`), display a `Failure` as an answer.
+/// Measured: the command ends with the exit code 0.
+#[test]
+fn a_refused_query_of_the_metrics_is_an_error() {
+    let refusal = Response::new(ResponseStatus::Failure, "no such worker".into(), None);
+    let main_process = MainProcess::answering(vec![refusal]);
+
+    let output = main_process
+        .command(&["metrics", "get"])
+        .output()
+        .expect("run sozu");
+
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no such worker"), "it says why: {stderr}");
+}
+
+/// `sozu metrics get --refresh` writes one answer after the other to a file or
+/// to a program, without the escape sequences of a terminal, and says on its
+/// standard error that the main process left.
+///
+/// TO SEE THIS RED: in `CommandManager::get_metrics`
+/// (`crates/bin/src/ctl/command.rs`), clear the screen without asking
+/// `is_terminal`. Measured: `\u{1b}[2J\u{1b}[1;1H` between the two answers.
+#[test]
+fn refreshed_metrics_hold_no_escape_sequence_outside_a_terminal() {
+    let main_process = MainProcess::answering(two_answers());
+
+    let output = main_process
+        .command(&["metrics", "get", "--refresh", "0"])
+        .output()
+        .expect("run sozu");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.ends_with("Success: first\nNo content\nSuccess: second\nNo content\n"),
+        "{stdout:?}"
+    );
+    assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
+    assert!(!output.status.success(), "the main process left");
+    assert!(!output.stderr.is_empty(), "and the command says so");
+}
+
+/// On a terminal, `sozu metrics get --refresh` clears the screen for the next
+/// answer, once this answer is there: the last one is still on the screen, above
+/// the error, when the main process leaves.
+///
+/// TO SEE THIS RED: in `CommandManager::get_metrics`
+/// (`crates/bin/src/ctl/command.rs`), clear the screen before the query.
+/// Measured: `\u{1b}[2J\u{1b}[1;1H` after the last answer too.
+#[test]
+fn refreshed_metrics_take_the_place_of_the_last_ones_on_a_terminal() {
+    let main_process = MainProcess::answering(two_answers());
+    let terminal = openpty(None, None).expect("a terminal");
+
+    let mut command = main_process.command(&["metrics", "get", "--refresh", "0"]);
+    let mut process = command
+        .stdout(terminal.slave)
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("run sozu");
+    // It holds the terminal too, which ends with the last process that does.
+    drop(command);
+    let mut screen = Vec::new();
+    // Linux ends the reads of a terminal that nobody holds with an error.
+    let _ = File::from(terminal.master).read_to_end(&mut screen);
+    process.wait().expect("the end of sozu");
+
+    let screen = String::from_utf8_lossy(&screen);
+    let clear = "\u{1b}[2J\u{1b}[1;1H";
+    assert!(
+        screen.ends_with(&format!(
+            "Success: first\r\nNo content\r\n{clear}Success: second\r\nNo content\r\n"
+        )),
+        "{screen:?}"
+    );
 }
