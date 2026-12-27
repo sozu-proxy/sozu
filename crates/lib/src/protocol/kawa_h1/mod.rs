@@ -50,6 +50,17 @@ pub enum DefaultAnswer {
     Answer302 {
         location: String,
     },
+    /// RFC 9110 §15.4.4 — the client fetches the `Location` with a GET.
+    /// Surfaced by `RedirectPolicy::SeeOther` (#2010).
+    Answer303 {
+        location: String,
+    },
+    /// RFC 9110 §15.4.8 — temporary redirect that PRESERVES the request
+    /// method on follow (no GET-rewrite on POST). Surfaced by
+    /// `RedirectPolicy::TemporaryRedirect` (#2010).
+    Answer307 {
+        location: String,
+    },
     /// RFC 9110 §15.4.9 — permanent redirect that PRESERVES the request
     /// method on follow (no GET-rewrite on POST). Surfaced by
     /// `RedirectPolicy::PermanentRedirect` (#1009).
@@ -123,6 +134,8 @@ impl From<&DefaultAnswer> for u16 {
         match answer {
             DefaultAnswer::Answer301 { .. } => 301,
             DefaultAnswer::Answer302 { .. } => 302,
+            DefaultAnswer::Answer303 { .. } => 303,
+            DefaultAnswer::Answer307 { .. } => 307,
             DefaultAnswer::Answer308 { .. } => 308,
             DefaultAnswer::Answer400 { .. } => 400,
             DefaultAnswer::Answer401 { .. } => 401,

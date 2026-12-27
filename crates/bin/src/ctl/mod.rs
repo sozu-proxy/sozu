@@ -369,6 +369,8 @@ fn redirect_page(frontend: &HttpFrontendConfig) -> Option<(&'static str, &str)> 
     let status = match frontend.redirect? {
         RedirectPolicy::Permanent => "301",
         RedirectPolicy::Found => "302",
+        RedirectPolicy::SeeOther => "303",
+        RedirectPolicy::TemporaryRedirect => "307",
         RedirectPolicy::PermanentRedirect => "308",
         RedirectPolicy::Forward
         | RedirectPolicy::Unauthorized
@@ -831,6 +833,8 @@ mod tests {
         for (policy, expected) in [
             (RedirectPolicy::Permanent, Some(("301", page()))),
             (RedirectPolicy::Found, Some(("302", page()))),
+            (RedirectPolicy::SeeOther, Some(("303", page()))),
+            (RedirectPolicy::TemporaryRedirect, Some(("307", page()))),
             (RedirectPolicy::PermanentRedirect, Some(("308", page()))),
             (RedirectPolicy::Forward, None),
             (RedirectPolicy::Unauthorized, None),

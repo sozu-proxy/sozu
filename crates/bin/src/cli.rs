@@ -1270,7 +1270,7 @@ pub struct HttpFrontendArgs {
     pub tags: Option<BTreeMap<String, String>>,
     #[clap(
         long = "redirect",
-        help = "Redirect policy. Possible values: 'forward' (default), 'permanent' (301), 'found' (302), 'permanent_redirect' (308), 'unauthorized' (401), 'silent_close' (close without any response), 'answer' (answer --answer-status without contacting a backend)"
+        help = "Redirect policy. Possible values: 'forward' (default), 'permanent' (301), 'found' (302), 'see_other' (303), 'temporary_redirect' (307), 'permanent_redirect' (308), 'unauthorized' (401), 'silent_close' (close without any response), 'answer' (answer --answer-status without contacting a backend)"
     )]
     pub redirect: Option<String>,
     #[clap(
@@ -1286,12 +1286,12 @@ pub struct HttpFrontendArgs {
     pub priority: Option<i32>,
     #[clap(
         long = "redirect-scheme",
-        help = "Scheme of the Location of a 301, 302 or 308 redirect. Possible values: 'use-same' (default), 'use-http', 'use-https'"
+        help = "Scheme of the Location of a 301, 302, 303, 307 or 308 redirect. Possible values: 'use-same' (default), 'use-http', 'use-https'"
     )]
     pub redirect_scheme: Option<String>,
     #[clap(
         long = "redirect-template",
-        help = "Optional template of the 301, 302 or 308 answer. Supports %REDIRECT_LOCATION."
+        help = "Optional template of the 301, 302, 303, 307 or 308 answer. Supports %REDIRECT_LOCATION."
     )]
     pub redirect_template: Option<String>,
     #[clap(

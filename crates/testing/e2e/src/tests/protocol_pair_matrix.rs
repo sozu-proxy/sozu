@@ -537,8 +537,9 @@ protocol_pair_matrix!(basic_auth, try_basic_auth_cell, "basic auth");
 /// intentionally unbound — a redirect MUST short-circuit before the
 /// upstream connect, so a registry-bound port would mask a regression.
 ///
-/// Used by the Permanent (301), Found (302), and PermanentRedirect (308)
-/// matrix cells (closes #1009 with full 4-cell coverage per status).
+/// Used by the Permanent (301), Found (302), SeeOther (303),
+/// TemporaryRedirect (307) and PermanentRedirect (308) matrix cells, four per
+/// status (#1009, #2010).
 fn try_redirect_cell_inner(
     log_tag: &str,
     cluster_id: &str,
@@ -647,6 +648,40 @@ fn try_redirect_found_cell(frontend_h2: bool, backend_h2: bool) -> State {
 }
 
 protocol_pair_matrix!(redirect_found, try_redirect_found_cell, "redirect 302");
+
+fn try_redirect_see_other_cell(frontend_h2: bool, backend_h2: bool) -> State {
+    try_redirect_cell_inner(
+        "MATRIX-REDIR-303",
+        "matrix_redir_303_cluster",
+        frontend_h2,
+        backend_h2,
+        RedirectPolicy::SeeOther,
+        303,
+    )
+}
+
+protocol_pair_matrix!(
+    redirect_see_other,
+    try_redirect_see_other_cell,
+    "redirect 303"
+);
+
+fn try_redirect_temporary_redirect_cell(frontend_h2: bool, backend_h2: bool) -> State {
+    try_redirect_cell_inner(
+        "MATRIX-REDIR-307",
+        "matrix_redir_307_cluster",
+        frontend_h2,
+        backend_h2,
+        RedirectPolicy::TemporaryRedirect,
+        307,
+    )
+}
+
+protocol_pair_matrix!(
+    redirect_temporary_redirect,
+    try_redirect_temporary_redirect_cell,
+    "redirect 307"
+);
 
 fn try_redirect_permanent_redirect_cell(frontend_h2: bool, backend_h2: bool) -> State {
     try_redirect_cell_inner(

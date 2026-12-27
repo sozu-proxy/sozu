@@ -1395,6 +1395,10 @@ message ListenersList {
 // rewrite POST to GET on follow.
 // PERMANENT_REDIRECT returns 308 — a permanent redirect (RFC 9110 §15.4.9); the
 // HTTP method MUST be preserved on follow (no GET-rewrite on POST).
+// SEE_OTHER returns 303 (RFC 9110 §15.4.4): the client fetches the `Location`
+// with a GET, typically the result page after a POST.
+// TEMPORARY_REDIRECT returns 307 — a temporary redirect (RFC 9110 §15.4.8); the
+// HTTP method MUST be preserved on follow (no GET-rewrite on POST).
 // UNAUTHORIZED returns 401 with `WWW-Authenticate: Basic realm=...`
 // using `cluster.www_authenticate`; suitable for blanket deny-by-default
 // routes that still want to surface a login prompt.
@@ -1416,10 +1420,12 @@ enum RedirectPolicy {
     PERMANENT_REDIRECT = 4;
     SILENT_CLOSE = 5;
     ANSWER = 6;
+    SEE_OTHER = 7;
+    TEMPORARY_REDIRECT = 8;
 }
 
 // Scheme to use when building the `Location` header of a redirect (PERMANENT,
-// FOUND or PERMANENT_REDIRECT).
+// FOUND, SEE_OTHER, TEMPORARY_REDIRECT or PERMANENT_REDIRECT).
 // USE_SAME preserves the request scheme (default), USE_HTTP forces `http://`,
 // USE_HTTPS forces `https://`.
 enum RedirectScheme {
@@ -1508,10 +1514,12 @@ message RequestHttpFrontend {
     // `Authorization: Basic <user:pass>` header whose hash matches one of
     // `cluster.authorized_hashes`. Default: false.
     optional bool required_auth = 9;
-    // Scheme to use when emitting the `Location` header of a 301, 302 or 308.
+    // Scheme to use when emitting the `Location` header of a 301, 302, 303, 307
+    // or 308.
     // Default `USE_SAME` (preserve the request scheme).
     optional RedirectScheme redirect_scheme = 10 [default = USE_SAME];
-    // Optional template applied when emitting a 301, 302 or 308. Supports
+    // Optional template applied when emitting a 301, 302, 303, 307 or
+    // 308. Supports
     // `%REDIRECT_LOCATION` and the variables documented in `doc/configure.md`.
     optional string redirect_template = 11;
     // Rewrite host template. Supports `$HOST[n]` / `$PATH[n]` placeholders

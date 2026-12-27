@@ -31,7 +31,9 @@ use crate::{
     mock::{client::Client, h2_backend::H2Backend, sync_backend::Backend as SyncBackend},
     sozu::worker::Worker,
     tests::{
-        State, repeat_until_error_or,
+        State,
+        h2_tests::query_proxy_count,
+        repeat_until_error_or,
         tests::{create_local_address, create_unbound_local_address},
     },
 };
@@ -211,13 +213,16 @@ fn test_redirect_permanent_h1_skips_backend() {
 /// allocations every time the helper retried via
 /// `repeat_until_error_or` (M5 from the PR #1238 review).
 const REDIR_302_CLIENT: &str = "redir_302_client";
+const REDIR_303_CLIENT: &str = "redir_303_client";
+const REDIR_307_CLIENT: &str = "redir_307_client";
 const REDIR_308_CLIENT: &str = "redir_308_client";
 
 /// Helper: drive a single H1 redirect request through `policy` and assert
 /// the response carries the expected status line, a `Location: https://...`
 /// header pointing at the test's frontend authority, and that the entire
 /// response was read from the TCP stream (loop-read until eof per
-/// CLAUDE.md). Used by the 302 / 308 tests below (closes #1009).
+/// CLAUDE.md). Used by the 302 / 303 / 307 / 308 tests below
+/// (#1009, #2010).
 fn try_redirect_emits_status(
     log_tag: &str,
     client_label: &'static str,
@@ -292,6 +297,173 @@ pub fn try_redirect_found_h1_emits_302() -> State {
 fn test_redirect_found_h1_emits_302() {
     assert_eq!(
         repeat_until_error_or(2, "302 redirect", try_redirect_found_h1_emits_302),
+        State::Success
+    );
+}
+
+/// `RedirectPolicy::SeeOther` emits 303 with the resolved HTTPS `Location`
+/// (#2010).
+pub fn try_redirect_see_other_h1_emits_303() -> State {
+    try_redirect_emits_status(
+        "REDIR-H1-303",
+        REDIR_303_CLIENT,
+        RedirectPolicy::SeeOther,
+        303,
+    )
+}
+
+#[test]
+fn test_redirect_see_other_h1_emits_303() {
+    assert_eq!(
+        repeat_until_error_or(2, "303 redirect", try_redirect_see_other_h1_emits_303),
+        State::Success
+    );
+}
+
+/// `RedirectPolicy::TemporaryRedirect` emits 307 with the resolved HTTPS
+/// `Location` (#2010).
+pub fn try_redirect_temporary_redirect_h1_emits_307() -> State {
+    try_redirect_emits_status(
+        "REDIR-H1-307",
+        REDIR_307_CLIENT,
+        RedirectPolicy::TemporaryRedirect,
+        307,
+    )
+}
+
+#[test]
+fn test_redirect_temporary_redirect_h1_emits_307() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "307 redirect",
+            try_redirect_temporary_redirect_h1_emits_307
+        ),
+        State::Success
+    );
+}
+
+/// Helper: a `POST` with a body gets the redirect of `policy`, and the answer
+/// is counted once under `counter` and never under `other_counter`.
+///
+/// 303 and 307 differ in what the client does next with a `POST` (a `GET` for
+/// the first, the same `POST` for the second), so the status it reads is what
+/// decides whether its body is sent again. The counters are compared as a pair
+/// because swapping their names would leave the wire answer unchanged.
+fn try_post_redirect_is_counted(
+    log_tag: &str,
+    client_label: &'static str,
+    policy: RedirectPolicy,
+    expected_status: u16,
+    counter: &str,
+    other_counter: &str,
+) -> State {
+    let front_address = create_local_address();
+    let unused_back = create_unbound_local_address();
+    let cluster_id = format!("redir_{log_tag}_cluster");
+    let back_id = format!("redir_{log_tag}_back_0");
+    let mut worker = spawn_worker_with_http_listener(log_tag, front_address);
+
+    worker.send_proxy_request(
+        RequestType::AddCluster(Cluster {
+            https_redirect_port: Some(8443),
+            ..Worker::default_cluster(&cluster_id)
+        })
+        .into(),
+    );
+    worker.send_proxy_request(
+        RequestType::AddHttpFrontend(RequestHttpFrontend {
+            redirect: Some(policy as i32),
+            redirect_scheme: Some(RedirectScheme::UseHttps as i32),
+            ..Worker::default_http_frontend(&cluster_id, front_address)
+        })
+        .into(),
+    );
+    add_backend(&mut worker, &cluster_id, &back_id, unused_back);
+    worker.read_to_last();
+
+    let counted_before = query_proxy_count(&mut worker, counter);
+
+    let mut client = Client::new(
+        client_label,
+        front_address,
+        http_request("POST", "/form", "name=value", "localhost"),
+    );
+    client.connect();
+    client.send();
+    let response = client
+        .receive_until_eof(Duration::from_millis(SYNC_BACKEND_ACCEPT_BUDGET_MS))
+        .expect("frontend must emit a redirect default-answer");
+
+    // Read before the stop: a stopped worker answers no query.
+    let counted_after = query_proxy_count(&mut worker, counter);
+    let other_after = query_proxy_count(&mut worker, other_counter);
+    worker.soft_stop();
+    worker.wait_for_server_stop();
+
+    let status_ok = response.starts_with(&format!("HTTP/1.1 {expected_status} "));
+    let location_ok = response
+        .to_ascii_lowercase()
+        .contains("location: https://localhost:8443/form\r\n");
+    let counters_ok = (counted_before, counted_after, other_after) == (0, 1, 0);
+    if status_ok && location_ok && counters_ok {
+        State::Success
+    } else {
+        eprintln!(
+            "expected {expected_status} to https://localhost:8443/form and {counter} 0 -> 1, \
+             got {counter} {counted_before} -> {counted_after}, {other_counter} {other_after}, \
+             and:\n{response}"
+        );
+        State::Fail
+    }
+}
+
+/// A `POST` answered by `RedirectPolicy::SeeOther` gets a 303, counted in
+/// `http.303.redirection` (#2010).
+pub fn try_redirect_see_other_h1_post_is_counted() -> State {
+    try_post_redirect_is_counted(
+        "REDIR-H1-POST-303",
+        REDIR_303_CLIENT,
+        RedirectPolicy::SeeOther,
+        303,
+        "http.303.redirection",
+        "http.307.redirection",
+    )
+}
+
+#[test]
+fn test_redirect_see_other_h1_post_is_counted() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "303 redirect of a POST",
+            try_redirect_see_other_h1_post_is_counted
+        ),
+        State::Success
+    );
+}
+
+/// A `POST` answered by `RedirectPolicy::TemporaryRedirect` gets a 307,
+/// counted in `http.307.redirection` (#2010).
+pub fn try_redirect_temporary_redirect_h1_post_is_counted() -> State {
+    try_post_redirect_is_counted(
+        "REDIR-H1-POST-307",
+        REDIR_307_CLIENT,
+        RedirectPolicy::TemporaryRedirect,
+        307,
+        "http.307.redirection",
+        "http.303.redirection",
+    )
+}
+
+#[test]
+fn test_redirect_temporary_redirect_h1_post_is_counted() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "307 redirect of a POST",
+            try_redirect_temporary_redirect_h1_post_is_counted
+        ),
         State::Success
     );
 }

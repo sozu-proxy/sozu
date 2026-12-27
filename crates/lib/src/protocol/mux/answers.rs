@@ -215,6 +215,12 @@ fn default_answer_for_code(
         302 => DefaultAnswer::Answer302 {
             location: redirect_location.unwrap_or_default().to_owned(),
         },
+        303 => DefaultAnswer::Answer303 {
+            location: redirect_location.unwrap_or_default().to_owned(),
+        },
+        307 => DefaultAnswer::Answer307 {
+            location: redirect_location.unwrap_or_default().to_owned(),
+        },
         308 => DefaultAnswer::Answer308 {
             location: redirect_location.unwrap_or_default().to_owned(),
         },
@@ -348,6 +354,8 @@ fn set_default_answer_with(
     let key = match code {
         301 => "http.301.redirection",
         302 => "http.302.redirection",
+        303 => names::http::REDIRECTION_303,
+        307 => names::http::REDIRECTION_307,
         308 => "http.308.redirection",
         400 => names::http::ERR_400,
         401 => "http.401.errors",
@@ -377,7 +385,7 @@ fn set_default_answer_with(
     // computed — this preserves behaviour for the historical
     // `cluster.https_redirect = true` path that did not carry per-frontend
     // policy.
-    let is_redirect = matches!(code, 301 | 302 | 308);
+    let is_redirect = matches!(code, 301 | 302 | 303 | 307 | 308);
     let fallback_location;
     let redirect_location = match context.redirect_location.as_deref() {
         Some(l) => Some(l),
@@ -418,9 +426,10 @@ fn set_default_answer_with(
 
     // ── Frontend-scoped redirect template override (#1009) ──
     //
-    // A `Frontend` with `redirect = permanent | found | permanent_redirect`
-    // may carry its own `redirect_template` body that overrides the
-    // persistent listener / cluster default for this one request.
+    // A `Frontend` with `redirect = permanent | found | see_other |
+    // temporary_redirect | permanent_redirect` may carry its own
+    // `redirect_template` body that overrides the persistent listener /
+    // cluster default for this one request.
     // Compile on demand via `HttpAnswers::render_inline_redirect`; on
     // any compile failure (operator config bug surfacing late) fall
     // through to the regular `answers.get` path so the request still
@@ -845,7 +854,7 @@ mod tests {
             String::from_utf8_lossy(&bytes).into_owned()
         };
         // The page of the listener, and the ones a frontend sets for itself.
-        for code in [503, 301, 302, 308] {
+        for code in [503, 301, 302, 303, 307, 308] {
             let get = wire(Method::Get, code);
             let body = "busy: GET HEAD.example/HEAD";
             assert!(get.starts_with(&format!("HTTP/1.1 {code} ")), "{get}");

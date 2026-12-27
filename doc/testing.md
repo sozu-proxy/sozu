@@ -1082,8 +1082,8 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   removed rather than documented, and
   `test_h2_default_answer_terminates_stream` passes on the decoded `:status`
   alone. The H1 form of the rule is a
-  status-line prefix check rather than `response.contains("302")`
-  (`crates/testing/e2e/src/tests/redirect_rewrite_auth_tests.rs:267-268`). Nineteen indexed-status
+  status-line prefix check rather than `response.contains("302")`: `try_redirect_emits_status`
+  (`crates/testing/e2e/src/tests/redirect_rewrite_auth_tests.rs`). Nineteen indexed-status
   byte probes survive in `h2_security_tests.rs` and
   `h2_security_header_injection.rs`, inventoried in
   `crates/testing/e2e/COVERAGE.md > Status assertions`, together with the `0x8D` / `:status 404`

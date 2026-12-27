@@ -890,7 +890,7 @@ pub enum ConfigError {
     /// `redirect = "<value>"` on a frontend used a value the parser doesn't
     /// recognise. [`parse_redirect_policy`] holds the accepted values.
     #[error(
-        "invalid redirect policy '{0}'. Valid values: \"forward\", \"permanent\", \"found\", \"permanent_redirect\", \"unauthorized\", \"silent_close\", \"answer\""
+        "invalid redirect policy '{0}'. Valid values: \"forward\", \"permanent\", \"found\", \"see_other\", \"temporary_redirect\", \"permanent_redirect\", \"unauthorized\", \"silent_close\", \"answer\""
     )]
     InvalidRedirectPolicy(String),
     /// A frontend's `redirect = "answer"` and `answer_status` do not agree
@@ -2745,17 +2745,17 @@ pub struct FileClusterFrontendConfig {
     pub position: RulePosition,
     pub tags: Option<BTreeMap<String, String>>,
     /// Frontend-level redirect policy. Accepted values are `forward`
-    /// (default — route to the backend), `permanent`, `found` or
-    /// `permanent_redirect` (return 301, 302 or 308 with the computed
-    /// `Location`), `unauthorized` (return 401 with
+    /// (default — route to the backend), `permanent`, `found`, `see_other`,
+    /// `temporary_redirect` or `permanent_redirect` (return 301, 302, 303,
+    /// 307 or 308 with the computed `Location`), `unauthorized` (return 401 with
     /// `WWW-Authenticate: Basic realm=…`), `silent_close` (close without a
     /// response) or `answer` (return `answer_status`). Case-insensitive.
     pub redirect: Option<String>,
-    /// Scheme of the `Location` of a 301, 302 or 308. Accepted values are
+    /// Scheme of the `Location` of a 301, 302, 303, 307 or 308. Accepted values are
     /// `use-same` (default — preserve request scheme), `use-http`,
     /// `use-https`. Case-insensitive.
     pub redirect_scheme: Option<String>,
-    /// Optional template of the 301, 302 or 308 this frontend answers.
+    /// Optional template of the 301, 302, 303, 307 or 308 this frontend answers.
     /// Supports the `%REDIRECT_LOCATION` and other variables documented in
     /// `doc/configure.md`.
     pub redirect_template: Option<String>,
@@ -3313,6 +3313,8 @@ pub fn parse_redirect_policy(value: &str) -> Result<RedirectPolicy, ConfigError>
         "forward" => Ok(RedirectPolicy::Forward),
         "permanent" => Ok(RedirectPolicy::Permanent),
         "found" => Ok(RedirectPolicy::Found),
+        "see_other" => Ok(RedirectPolicy::SeeOther),
+        "temporary_redirect" => Ok(RedirectPolicy::TemporaryRedirect),
         "permanent_redirect" => Ok(RedirectPolicy::PermanentRedirect),
         "unauthorized" => Ok(RedirectPolicy::Unauthorized),
         "silent_close" => Ok(RedirectPolicy::SilentClose),
@@ -8301,6 +8303,8 @@ mod tests {
             ("permanent", "", RedirectPolicy::Permanent),
             ("found", "", RedirectPolicy::Found),
             ("Found", "", RedirectPolicy::Found),
+            ("see_other", "", RedirectPolicy::SeeOther),
+            ("temporary_redirect", "", RedirectPolicy::TemporaryRedirect),
             ("permanent_redirect", "", RedirectPolicy::PermanentRedirect),
             ("PERMANENT_REDIRECT", "", RedirectPolicy::PermanentRedirect),
             ("unauthorized", "", RedirectPolicy::Unauthorized),

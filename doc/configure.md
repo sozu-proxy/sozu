@@ -556,6 +556,8 @@ These answers are customizable:
 
 - 301 Moved Permanently
 - 302 Found
+- 303 See Other
+- 307 Temporary Redirect
 - 308 Permanent Redirect
 - 400 Bad Request
 - 401 Unauthorized
@@ -573,7 +575,7 @@ These answers are customizable:
 
 Each of them can be set in the `answers` map of the listener. The section
 [Custom HTTP answer templates](#custom-http-answer-templates) describes that map
-and the one of a cluster. All but 302, 308, 403 and 500 also have a listener key
+and the one of a cluster. All but 302, 303, 307, 308, 403 and 500 also have a listener key
 of their own, the path of a file: `answer_404` for the 404. When a listener sets
 both for one status, the entry of the map wins.
 
@@ -4032,8 +4034,8 @@ original query string, `?` included, is **appended** to the rewritten path,
 unless the rewritten path already carries a `?` of its own: then its query is
 kept as written and the original one is dropped. A request without a `?` gets
 nothing appended; a request ending in a bare `?` keeps it. The redirect
-`Location` of a `redirect = "permanent"` / `"found"` / `"permanent_redirect"`
-frontend is built from the same rewritten path, so it carries the query over
+`Location` of a frontend that redirects (`"permanent"`, `"found"`, `"see_other"`,
+`"temporary_redirect"` or `"permanent_redirect"`) is built from the same rewritten path, so it carries the query over
 too:
 
 ```toml
@@ -5665,7 +5667,7 @@ optional placeholders. Sōzu substitutes the placeholders at render time:
 | `%ROUTE`                                                     | all                      | header & body | Request method + authority + path                                      |
 | `%CLUSTER_ID`                                                | 429, 502, 503, 504, 507  | header & body | Cluster the request was routed to (or empty)                           |
 | `%BACKEND_ID`                                                | 502, 503, 504, 507       | header & body | Backend the request was forwarded to (or empty)                        |
-| `%REDIRECT_LOCATION`                                         | 301, 302, 308            | header & body | Resolved `Location` URL                                                |
+| `%REDIRECT_LOCATION`                                         | 301, 302, 303, 307, 308  | header & body | Resolved `Location` URL                                                |
 | `%WWW_AUTHENTICATE`                                          | 401                      | header only   | The cluster's `www_authenticate`, such as `Basic realm="MyCluster"` (header is elided when empty) |
 | `%RETRY_AFTER`                                               | 429                      | header only   | The cluster's `retry_after`, or the global one, in seconds (header is elided when it is `0`) |
 | `%MESSAGE`                                                   | 400, 413, 502, 503, 507  | body only     | One sentence on what went wrong                                        |
@@ -5794,7 +5796,7 @@ Three top-level knobs drive different policies:
 address  = "0.0.0.0:80"
 hostname = "old.example.com"
 # Force a permanent 301 to the canonical name on a different port.
-redirect        = "permanent"      # forward (default) | permanent | found | permanent_redirect | unauthorized | silent_close | answer
+redirect        = "permanent"      # forward (default) | permanent | found | see_other | temporary_redirect | permanent_redirect | unauthorized | silent_close | answer
 redirect_scheme = "use-https"      # use-same (default) | use-http | use-https
 rewrite_host    = "new.example.com"
 rewrite_port    = 8443             # paired with `cluster.https_redirect_port`
@@ -5803,11 +5805,14 @@ rewrite_port    = 8443             # paired with `cluster.https_redirect_port`
 `redirect = "permanent"` returns a 301 with a resolved `Location` URL built from
 `redirect_scheme`, the (optionally rewritten) host, the cluster's
 `https_redirect_port` (or the rewritten `rewrite_port`), and the original
-request path. `redirect = "found"` and `redirect = "permanent_redirect"` share
-the same `Location`-resolution machinery and emit 302 (RFC 9110 §15.4.3) or 308
-(RFC 9110 §15.4.9) respectively. The semantic distinction matters to clients:
-301 and 302 permit user agents to rewrite POST → GET on follow, whereas 308 (and
-the IETF-modern 307) MUST preserve the request method. Pick `permanent_redirect`
+request path. `redirect = "found"`, `"see_other"`, `"temporary_redirect"` and
+`"permanent_redirect"` share the same `Location`-resolution machinery and emit
+302 (RFC 9110 §15.4.3), 303 (§15.4.4), 307 (§15.4.8) or 308 (§15.4.9)
+respectively. The semantic distinction matters to clients: 301 and 302 permit
+user agents to rewrite POST → GET on follow, 303 has them follow with a GET, and
+307 and 308 MUST preserve the request method. Pick `see_other` (303) to send the
+client to a result page after a POST, and `temporary_redirect` (307) for a
+temporary move that must keep a POST a POST. Pick `permanent_redirect`
 (308) when you want a stable cacheable redirect that keeps method semantics —
 e.g. an API endpoint relocation. Pick `found` (302) for short-lived forwards
 (login flows, A/B-testing gates). `redirect = "unauthorized"` returns 401
@@ -5937,8 +5942,7 @@ reaches this step. Sōzu sets up no tunnel and refuses it before routing, with a
 400 in HTTP/1.1 and a stream reset in HTTP/2.
 
 The path `rewrite_path` produces is the request target sent to the backend and
-the path of the `Location` of a `permanent` / `found` / `permanent_redirect`
-frontend, and captures are copied into it as the client wrote them. It must be
+the path of the `Location` of a frontend that redirects, and captures are copied into it as the client wrote them. It must be
 an absolute path that stays under what the template wrote. One shape is
 completed first: an empty rewritten path becomes `/`, and one that starts with
 `?` (a query alone) gets `/` put in front of it, the request target RFC 9112
@@ -6049,8 +6053,7 @@ without a regex.
 
 The host `rewrite_host` produces is the authority sent to the backend — the
 `Host` of an HTTP/1.1 backend, the `:authority` of an HTTP/2 one — and the
-authority of the `Location` of a `permanent` / `found` / `permanent_redirect`
-frontend, and `$PATH[n]` captures are copied into it as the client wrote them.
+authority of the `Location` of a frontend that redirects, and `$PATH[n]` captures are copied into it as the client wrote them.
 It must be `host[:port]`: `host` is a non-empty sequence of labels of ASCII
 letters, digits, `-` and `_` separated by single dots, with an optional single
 trailing dot, at most 253 bytes long without that dot, or a bracketed IPv6
@@ -7168,6 +7171,8 @@ as [`metrics.detail`](#cardinality-knob-metricsdetail) keeps them.
 | -------------------------------------- | ------- | ----- | ------------------------------------------------------------------------------------------------------------------------ |
 | `http.301.redirection`                 | counter | proxy, cluster | 301 Moved Permanently: `https_redirect` of a cluster, counted under it, or `RedirectPolicy::Permanent` of a frontend, counted for the proxy |
 | `http.302.redirection`                 | counter | proxy | 302 Found (`RedirectPolicy::Found` — UA may rewrite POST → GET)                                                          |
+| `http.303.redirection`                 | counter | proxy | 303 See Other (`RedirectPolicy::SeeOther` — followed with a GET)                                                         |
+| `http.307.redirection`                 | counter | proxy | 307 Temporary Redirect (`RedirectPolicy::TemporaryRedirect` — method MUST be preserved)                                  |
 | `http.308.redirection`                 | counter | proxy | 308 Permanent Redirect (`RedirectPolicy::PermanentRedirect` — method MUST be preserved)                                  |
 | `http.redirect_template.compile_error` | counter | proxy | Operator-supplied per-frontend `redirect_template` failed to compile at request time; the listener default fired instead |
 | `http.400.errors`                      | counter | proxy, cluster, backend | 400 Bad Request (cannot parse hostname)                                                                                  |

@@ -1223,6 +1223,11 @@
   Several frontends do not change at the same instant, and a worker that missed a replacement is not repaired by another reload: restart it. See "Frontends on a reload" in `doc/configure.md`.
 
 - **BREAKING (library API).** In `sozu-command-lib`, `request::RequestType` gains `ReplaceHttpFrontend` and `ReplaceHttpsFrontend`, and `EventKind` gains `FrontendReplaced`, which an exhaustive `match` has to handle. In `sozu-lib`, `ProxyError` gains `ReplaceFrontend` and `router::RouterError` gains `ReplaceRoute`. In `sozu`, `cli::HttpFrontendCmd::Add` holds an `HttpFrontendArgs` where it had named fields, and `HttpFrontendCmd` gains `Replace`.
+<!-- changelog-slot:redirect-303-307 -->
+
+### Added
+
+- A frontend can redirect with 303 and 307 ([#2010](https://github.com/sozu-proxy/sozu/issues/2010)): `redirect = "see_other"` sends the client to the `Location` with a GET, and `redirect = "temporary_redirect"` is a temporary redirect that keeps the method, so a POST stays a POST. `sozu frontend http add` and `sozu frontend https add` take the same values in `--redirect`, and the command API has `RedirectPolicy::SEE_OTHER` and `RedirectPolicy::TEMPORARY_REDIRECT`. `redirect_scheme`, the `rewrite_*` keys, `redirect_template` and the `answers` of a listener apply as they do to the other redirects. Two counters come with them, `http.303.redirection` and `http.307.redirection`.
 
 <!-- changelog-slot:state-save-private-file -->
 
