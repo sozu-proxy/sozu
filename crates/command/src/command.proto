@@ -310,6 +310,21 @@ message Request {
     // add an HTTPS frontend whose `redirect` is `ANSWER`. See
     // `add_http_frontend_with_answer`.
     RequestHttpFrontend add_https_frontend_with_answer = 78;
+    // add an HTTP frontend whose `redirect` is `SEE_OTHER` or
+    // `TEMPORARY_REDIRECT` (sozu-proxy/sozu#2010). Same payload as
+    // `add_http_frontend`, distinct verb for the reason given on
+    // `add_http_frontend_with_answer`: a worker that predates the two
+    // policies resolves them to `FORWARD` and forwards the traffic the
+    // operator asked to redirect. It cannot decode this verb, so the request
+    // fails. Like the answer verbs, it is picked BEFORE the header-predicate
+    // ones and carries the predicates, and it has no removal verb. It is also
+    // picked BEFORE the priority verbs, and carries the priority: a worker that
+    // knows `priority` but not these policies would accept those verbs and
+    // forward, while a worker that decodes this verb knows `priority` too.
+    RequestHttpFrontend add_http_frontend_with_extended_redirect = 79;
+    // add an HTTPS frontend whose `redirect` is `SEE_OTHER` or
+    // `TEMPORARY_REDIRECT`. See `add_http_frontend_with_extended_redirect`.
+    RequestHttpFrontend add_https_frontend_with_extended_redirect = 80;
     // add an HTTP frontend whose `priority` is not 0 (sozu-proxy/sozu#1963).
     // Same payload as `add_http_frontend`, distinct verb for the reason given
     // on `add_http_frontend_with_header_predicates`: a worker that predates
@@ -317,7 +332,8 @@ message Request {
     // so an open rule can answer for the protected one it overlaps. It cannot
     // decode this verb, so the request fails.
     //
-    // It is picked BEFORE every other add verb: a worker that knows `ANSWER`,
+    // It is picked BEFORE every other add verb but the extended-redirect ones
+    // (79 and 80), whose workers know `priority`: a worker that knows `ANSWER`,
     // header predicates or silent close but not `priority` would accept their
     // verbs and rank the route wrongly. A worker that decodes this verb knows
     // all of them too, so the verb carries them.
@@ -326,9 +342,6 @@ message Request {
     // There is no removal verb: a removal names the frontend by its route
     // key, which holds no priority and which an older worker reads the same
     // way.
-    //
-    // Tags 79 and 80 are left free on purpose: the work on
-    // sozu-proxy/sozu#2010 uses them for two other verbs.
     RequestHttpFrontend add_http_frontend_with_priority = 81;
     // add an HTTPS frontend whose `priority` is not 0. See
     // `add_http_frontend_with_priority`.

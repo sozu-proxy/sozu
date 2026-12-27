@@ -143,6 +143,14 @@ impl std::fmt::Debug for command::request::RequestType {
                 .debug_tuple("AddHttpsFrontendWithPriority")
                 .field(value)
                 .finish(),
+            RequestType::AddHttpFrontendWithExtendedRedirect(value) => f
+                .debug_tuple("AddHttpFrontendWithExtendedRedirect")
+                .field(value)
+                .finish(),
+            RequestType::AddHttpsFrontendWithExtendedRedirect(value) => f
+                .debug_tuple("AddHttpsFrontendWithExtendedRedirect")
+                .field(value)
+                .finish(),
             RequestType::ReplaceHttpFrontend(value) => {
                 f.debug_tuple("ReplaceHttpFrontend").field(value).finish()
             }
@@ -1998,6 +2006,40 @@ mod tests {
                     "{name} Debug leaked {secret}: {output}"
                 );
             }
+        }
+    }
+
+    /// The verbs of `SEE_OTHER` and `TEMPORARY_REDIRECT`
+    /// (sozu-proxy/sozu#2010) print their own name, never the hostname.
+    #[test]
+    fn extended_redirect_frontend_request_debug_keeps_redacted_payload() {
+        const HOSTNAME_SECRET: &str = "REDIRECT_HOSTNAME_SECRET_SENTINEL";
+
+        let frontend = RequestHttpFrontend {
+            hostname: HOSTNAME_SECRET.to_owned(),
+            redirect: Some(RedirectPolicy::SeeOther as i32),
+            ..Default::default()
+        };
+
+        for (name, request_type) in [
+            (
+                "AddHttpFrontendWithExtendedRedirect",
+                RequestType::AddHttpFrontendWithExtendedRedirect(frontend.clone()),
+            ),
+            (
+                "AddHttpsFrontendWithExtendedRedirect",
+                RequestType::AddHttpsFrontendWithExtendedRedirect(frontend.clone()),
+            ),
+        ] {
+            let output = format!("{request_type:?}");
+            assert!(
+                output.starts_with(name),
+                "{name} Debug must name its own verb: {output}"
+            );
+            assert!(
+                !output.contains(HOSTNAME_SECRET),
+                "{name} Debug leaked the hostname: {output}"
+            );
         }
     }
 

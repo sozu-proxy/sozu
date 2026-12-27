@@ -4964,8 +4964,9 @@ open one included.
 
 **Mixed versions.** A frontend whose priority is not 0 is sent to the workers as
 `AddHttpFrontendWithPriority` or `AddHttpsFrontendWithPriority`, whatever else it
-carries (header predicates or a `redirect` policy, for example). The others keep
-their orders. **Upgrade the main process and every worker before you set a
+carries (header predicates or a `redirect` policy, for example), except one whose
+`redirect` is `see_other` or `temporary_redirect`: it keeps the order of these
+policies, which carries the priority too. The others keep their orders. **Upgrade the main process and every worker before you set a
 priority:**
 
 - A worker that predates the key cannot read these orders and never answers
@@ -5820,6 +5821,15 @@ unconditionally — useful for blanket deny-by-default frontends that still want
 to surface a login prompt with the cluster's `www_authenticate` realm.
 `--redirect`, on `sozu frontend http add` and `sozu frontend https add`, takes
 the values of `redirect`.
+
+A `see_other` or `temporary_redirect` frontend is sent to the workers as
+`AddHttpFrontendWithExtendedRedirect` / `AddHttpsFrontendWithExtendedRedirect`.
+It keeps this order when it has a `priority`. A worker that predates these two
+policies would read them as `forward` and send the traffic to the cluster; it
+cannot decode the new verbs, so it fails the request instead. An older binary
+cannot decode such a frontend of a saved state either. Upgrade the main process
+and every worker before adding one. It is removed with the ordinary
+`RemoveHttpFrontend` / `RemoveHttpsFrontend`.
 
 `redirect = "silent_close"` refuses the request without sending any response,
 the equivalent of nginx's `return 444`: on an HTTP/1.x frontend Sōzu closes the

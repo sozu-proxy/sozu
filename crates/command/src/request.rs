@@ -53,6 +53,7 @@ impl Request {
             | RequestType::AddHttpFrontendWithSilentClose(_)
             | RequestType::AddHttpFrontendWithAnswer(_)
             | RequestType::AddHttpFrontendWithPriority(_)
+            | RequestType::AddHttpFrontendWithExtendedRedirect(_)
             | RequestType::ReplaceHttpFrontend(_)
             | RequestType::RemoveHttpFrontend(_)
             | RequestType::AddHttpFrontendWithHeaderPredicates(_)
@@ -64,6 +65,7 @@ impl Request {
             | RequestType::AddHttpsFrontendWithSilentClose(_)
             | RequestType::AddHttpsFrontendWithAnswer(_)
             | RequestType::AddHttpsFrontendWithPriority(_)
+            | RequestType::AddHttpsFrontendWithExtendedRedirect(_)
             | RequestType::ReplaceHttpsFrontend(_)
             | RequestType::RemoveHttpsFrontend(_)
             | RequestType::AddHttpsFrontendWithHeaderPredicates(_)
@@ -245,6 +247,15 @@ impl HttpsListenerConfig {
     }
 }
 
+/// Whether the redirect policy of this frontend is one of the two that came
+/// after `ANSWER`, `SEE_OTHER` and `TEMPORARY_REDIRECT`
+/// (sozu-proxy/sozu#2010). `FOUND` and `PERMANENT_REDIRECT` are not: they keep
+/// the verbs they have always travelled on.
+fn needs_the_extended_redirect_verb(front: &RequestHttpFrontend) -> bool {
+    front.redirect == Some(RedirectPolicy::SeeOther as i32)
+        || front.redirect == Some(RedirectPolicy::TemporaryRedirect as i32)
+}
+
 impl RequestType {
     /// True for an order on running workers, or a question to them, that
     /// leaves the configuration as it was: a stop, the return of the listen
@@ -305,6 +316,7 @@ impl RequestType {
             | RequestType::AddHttpFrontendWithSilentClose(_)
             | RequestType::AddHttpFrontendWithAnswer(_)
             | RequestType::AddHttpFrontendWithPriority(_)
+            | RequestType::AddHttpFrontendWithExtendedRedirect(_)
             | RequestType::AddHttpFrontendWithHeaderPredicates(_)
             | RequestType::ReplaceHttpFrontend(_)
             | RequestType::RemoveHttpFrontend(_)
@@ -313,6 +325,7 @@ impl RequestType {
             | RequestType::AddHttpsFrontendWithSilentClose(_)
             | RequestType::AddHttpsFrontendWithAnswer(_)
             | RequestType::AddHttpsFrontendWithPriority(_)
+            | RequestType::AddHttpsFrontendWithExtendedRedirect(_)
             | RequestType::AddHttpsFrontendWithHeaderPredicates(_)
             | RequestType::ReplaceHttpsFrontend(_)
             | RequestType::RemoveHttpsFrontend(_)
@@ -426,6 +439,7 @@ impl RequestType {
             | RequestType::AddHttpFrontendWithSilentClose(front)
             | RequestType::AddHttpFrontendWithAnswer(front)
             | RequestType::AddHttpFrontendWithPriority(front)
+            | RequestType::AddHttpFrontendWithExtendedRedirect(front)
             | RequestType::AddHttpFrontendWithHeaderPredicates(front) => {
                 RequestType::add_http_frontend(front)
             }
@@ -437,6 +451,7 @@ impl RequestType {
             | RequestType::AddHttpsFrontendWithSilentClose(front)
             | RequestType::AddHttpsFrontendWithAnswer(front)
             | RequestType::AddHttpsFrontendWithPriority(front)
+            | RequestType::AddHttpsFrontendWithExtendedRedirect(front)
             | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => {
                 RequestType::add_https_frontend(front)
             }
@@ -450,7 +465,14 @@ impl RequestType {
 
     /// The request that adds this HTTP frontend, on the verb it calls for.
     ///
-    /// A frontend with a priority other than 0 goes out as
+    /// A frontend whose policy is `SEE_OTHER` or `TEMPORARY_REDIRECT` goes out
+    /// as `AddHttpFrontendWithExtendedRedirect`, whatever else it carries: a
+    /// worker that predates these policies would accept it on any verb it
+    /// knows, the priority one included, and resolve the unknown policy to
+    /// `FORWARD`. It cannot decode this verb, so it fails the request instead.
+    /// A worker that decodes it knows priorities too (sozu-proxy/sozu#2010).
+    ///
+    /// Otherwise a frontend with a priority other than 0 goes out as
     /// `AddHttpFrontendWithPriority`, whatever else it carries: a worker that
     /// predates the field skips it on every other verb and ranks the route as
     /// if it had none, so an open rule can answer for the protected one it
@@ -463,7 +485,8 @@ impl RequestType {
     /// request instead of resolving the unknown policy to `FORWARD`, and a
     /// worker that knows header predicates but not `ANSWER` would accept the
     /// header-predicate verb and forward (sozu-proxy/sozu#1962). Otherwise a
-    /// frontend with header predicates goes out as
+    /// frontend with header predicates
+    /// goes out as
     /// `AddHttpFrontendWithHeaderPredicates`, which a worker that predates
     /// header routing cannot decode, so it fails the request instead of
     /// installing the frontend without its guard. Otherwise a frontend whose
@@ -473,7 +496,9 @@ impl RequestType {
     /// unknown policy to `FORWARD` and forwarding the traffic. Any other
     /// frontend keeps `AddHttpFrontend`, which every version understands.
     pub fn add_http_frontend(front: RequestHttpFrontend) -> Self {
-        if front.has_priority() {
+        if needs_the_extended_redirect_verb(&front) {
+            RequestType::AddHttpFrontendWithExtendedRedirect(front)
+        } else if front.has_priority() {
             RequestType::AddHttpFrontendWithPriority(front)
         } else if front.redirect == Some(RedirectPolicy::Answer as i32) {
             RequestType::AddHttpFrontendWithAnswer(front)
@@ -498,7 +523,9 @@ impl RequestType {
 
     /// As [`RequestType::add_http_frontend`], for an HTTPS frontend.
     pub fn add_https_frontend(front: RequestHttpFrontend) -> Self {
-        if front.has_priority() {
+        if needs_the_extended_redirect_verb(&front) {
+            RequestType::AddHttpsFrontendWithExtendedRedirect(front)
+        } else if front.has_priority() {
             RequestType::AddHttpsFrontendWithPriority(front)
         } else if front.redirect == Some(RedirectPolicy::Answer as i32) {
             RequestType::AddHttpsFrontendWithAnswer(front)
@@ -1271,24 +1298,26 @@ mod tests {
     ];
 
     /// `front` on each verb that adds an HTTP frontend.
-    fn http_adds(front: &RequestHttpFrontend) -> [RequestType; 5] {
+    fn http_adds(front: &RequestHttpFrontend) -> [RequestType; 6] {
         [
             RequestType::AddHttpFrontend(front.clone()),
             RequestType::AddHttpFrontendWithSilentClose(front.clone()),
             RequestType::AddHttpFrontendWithHeaderPredicates(front.clone()),
             RequestType::AddHttpFrontendWithAnswer(front.clone()),
             RequestType::AddHttpFrontendWithPriority(front.clone()),
+            RequestType::AddHttpFrontendWithExtendedRedirect(front.clone()),
         ]
     }
 
     /// `front` on each verb that adds an HTTPS frontend.
-    fn https_adds(front: &RequestHttpFrontend) -> [RequestType; 5] {
+    fn https_adds(front: &RequestHttpFrontend) -> [RequestType; 6] {
         [
             RequestType::AddHttpsFrontend(front.clone()),
             RequestType::AddHttpsFrontendWithSilentClose(front.clone()),
             RequestType::AddHttpsFrontendWithHeaderPredicates(front.clone()),
             RequestType::AddHttpsFrontendWithAnswer(front.clone()),
             RequestType::AddHttpsFrontendWithPriority(front.clone()),
+            RequestType::AddHttpsFrontendWithExtendedRedirect(front.clone()),
         ]
     }
 
@@ -1643,6 +1672,167 @@ mod tests {
                     None
                 );
                 assert_eq!(decode_on_an_answer_aware_worker(request_type), None);
+            }
+        }
+    }
+
+    /// A frontend of `policy`, with one header predicate or none.
+    fn redirect_frontend(policy: RedirectPolicy, predicates: bool) -> RequestHttpFrontend {
+        RequestHttpFrontend {
+            hostname: "example.com".to_owned(),
+            redirect: Some(policy as i32),
+            header_predicates: if predicates {
+                vec![HeaderPredicate {
+                    name: "x-canary".to_owned(),
+                    kind: HeaderMatchKind::Present as i32,
+                    value: None,
+                }]
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// `SEE_OTHER` and `TEMPORARY_REDIRECT` frontends leave on their own verb
+    /// from whichever verb they came on, header predicates or not, and any
+    /// other policy leaves that verb for its own (sozu-proxy/sozu#2010).
+    #[test]
+    fn see_other_and_temporary_redirect_travel_on_their_own_verb() {
+        for policy in [RedirectPolicy::SeeOther, RedirectPolicy::TemporaryRedirect] {
+            for predicates in [false, true] {
+                let front = redirect_frontend(policy, predicates);
+                for sent in [
+                    RequestType::AddHttpFrontend(front.clone()),
+                    RequestType::AddHttpFrontendWithSilentClose(front.clone()),
+                    RequestType::AddHttpFrontendWithAnswer(front.clone()),
+                    RequestType::AddHttpFrontendWithHeaderPredicates(front.clone()),
+                    RequestType::AddHttpFrontendWithExtendedRedirect(front.clone()),
+                ] {
+                    assert_eq!(
+                        sent.into_canonical(),
+                        RequestType::AddHttpFrontendWithExtendedRedirect(front.clone()),
+                        "{policy:?} (predicates: {predicates}) must move to its own verb"
+                    );
+                }
+                for sent in [
+                    RequestType::AddHttpsFrontend(front.clone()),
+                    RequestType::AddHttpsFrontendWithSilentClose(front.clone()),
+                    RequestType::AddHttpsFrontendWithAnswer(front.clone()),
+                    RequestType::AddHttpsFrontendWithHeaderPredicates(front.clone()),
+                    RequestType::AddHttpsFrontendWithExtendedRedirect(front.clone()),
+                ] {
+                    assert_eq!(
+                        sent.into_canonical(),
+                        RequestType::AddHttpsFrontendWithExtendedRedirect(front.clone()),
+                        "HTTPS {policy:?} (predicates: {predicates}) must move to its own verb"
+                    );
+                }
+            }
+        }
+        // Negative space: the redirects every worker knows keep the verbs
+        // every worker decodes.
+        for policy in [
+            RedirectPolicy::Forward,
+            RedirectPolicy::Permanent,
+            RedirectPolicy::Found,
+            RedirectPolicy::PermanentRedirect,
+        ] {
+            let front = redirect_frontend(policy, false);
+            assert_eq!(
+                RequestType::AddHttpFrontendWithExtendedRedirect(front.clone()).into_canonical(),
+                RequestType::AddHttpFrontend(front.clone()),
+                "{policy:?} keeps the historical verb"
+            );
+            assert_eq!(
+                RequestType::AddHttpsFrontendWithExtendedRedirect(front.clone()).into_canonical(),
+                RequestType::AddHttpsFrontend(front),
+                "HTTPS {policy:?} keeps the historical verb"
+            );
+        }
+    }
+
+    /// A worker can know `priority` and predate these two policies: on the
+    /// priority verb it would read the policy as `FORWARD`. So a frontend that
+    /// has both leaves on the extended-redirect verb, from whichever verb it
+    /// came on, and keeps its priority (sozu-proxy/sozu#2010).
+    ///
+    /// To SEE THIS RED: in `RequestType::add_http_frontend` or
+    /// `RequestType::add_https_frontend`, test the priority first.
+    #[test]
+    fn see_other_and_temporary_redirect_keep_their_verb_with_a_priority() {
+        for policy in [RedirectPolicy::SeeOther, RedirectPolicy::TemporaryRedirect] {
+            for predicates in [false, true] {
+                let front = prioritised(Some(10), predicates, Some(policy));
+                for sent in http_adds(&front) {
+                    assert_eq!(
+                        sent.into_canonical(),
+                        RequestType::AddHttpFrontendWithExtendedRedirect(front.clone()),
+                        "{policy:?}, predicates {predicates}"
+                    );
+                }
+                for sent in https_adds(&front) {
+                    assert_eq!(
+                        sent.into_canonical(),
+                        RequestType::AddHttpsFrontendWithExtendedRedirect(front.clone()),
+                        "HTTPS, {policy:?}, predicates {predicates}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The verbs of `SEE_OTHER` and `TEMPORARY_REDIRECT` sit on tags 79 and
+    /// 80, after every verb a released worker knows.
+    #[test]
+    fn extended_redirect_verbs_use_their_allocated_wire_tags() {
+        let front = redirect_frontend(RedirectPolicy::SeeOther, false);
+        let encode = |request_type| {
+            Request {
+                request_type: Some(request_type),
+            }
+            .encode_to_vec()
+        };
+        // key = (tag << 3) | length-delimited(2), as a varint
+        assert_eq!(
+            &encode(RequestType::AddHttpFrontendWithExtendedRedirect(
+                front.clone()
+            ))[..2],
+            &[0xFA, 0x04],
+            "tag 79"
+        );
+        assert_eq!(
+            &encode(RequestType::AddHttpsFrontendWithExtendedRedirect(front))[..2],
+            &[0x82, 0x05],
+            "tag 80"
+        );
+    }
+
+    /// A worker that predates the two policies would read them as `FORWARD`
+    /// and send the traffic to the backend, so it must not be able to decode
+    /// the frontend at all, header predicates or not (sozu-proxy/sozu#2010).
+    #[test]
+    fn a_worker_that_predates_see_other_cannot_decode_its_frontend() {
+        for policy in [RedirectPolicy::SeeOther, RedirectPolicy::TemporaryRedirect] {
+            for predicates in [false, true] {
+                let front = redirect_frontend(policy, predicates);
+                // The failure mode the verbs exist for.
+                assert!(
+                    decode_on_a_predicate_aware_worker(RequestType::AddHttpFrontend(front.clone()))
+                        .is_some(),
+                    "precondition: the historical verb decodes on that worker"
+                );
+                for request in [
+                    RequestType::add_http_frontend(front.clone()),
+                    RequestType::add_https_frontend(front.clone()),
+                ] {
+                    assert_eq!(
+                        decode_on_a_predicate_aware_worker(request.clone()),
+                        None,
+                        "{policy:?} (predicates: {predicates}) must be undecodable"
+                    );
+                    assert_eq!(decode_on_a_legacy_worker(request), None);
+                }
             }
         }
     }

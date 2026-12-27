@@ -1227,7 +1227,9 @@
 
 ### Added
 
-- A frontend can redirect with 303 and 307 ([#2010](https://github.com/sozu-proxy/sozu/issues/2010)): `redirect = "see_other"` sends the client to the `Location` with a GET, and `redirect = "temporary_redirect"` is a temporary redirect that keeps the method, so a POST stays a POST. `sozu frontend http add` and `sozu frontend https add` take the same values in `--redirect`, and the command API has `RedirectPolicy::SEE_OTHER` and `RedirectPolicy::TEMPORARY_REDIRECT`. `redirect_scheme`, the `rewrite_*` keys, `redirect_template` and the `answers` of a listener apply as they do to the other redirects. Two counters come with them, `http.303.redirection` and `http.307.redirection`.
+- A frontend can redirect with 303 and 307 ([#2010](https://github.com/sozu-proxy/sozu/issues/2010)): `redirect = "see_other"` sends the client to the `Location` with a GET, and `redirect = "temporary_redirect"` is a temporary redirect that keeps the method, so a POST stays a POST. `sozu frontend http add` and `sozu frontend https add` take the same values in `--redirect`, and the command API has `RedirectPolicy::SEE_OTHER` and `RedirectPolicy::TEMPORARY_REDIRECT`. `redirect_scheme`, the `rewrite_*` keys, `redirect_template` and the `answers` of a listener apply as they do to the other redirects. Two counters come with them, `http.303.redirection` and `http.307.redirection`. The main process sends such a frontend as `AddHttpFrontendWithExtendedRedirect` (field 79) or `AddHttpsFrontendWithExtendedRedirect` (field 80), so that a worker that predates the two policies fails the request instead of forwarding the traffic: upgrade every worker before adding one.
+
+- **BREAKING (library API).** In `sozu-command-lib`, `RedirectPolicy` gains `SeeOther` and `TemporaryRedirect`, and `request::RequestType` gains `AddHttpFrontendWithExtendedRedirect` and `AddHttpsFrontendWithExtendedRedirect`. In `sozu-lib`, `protocol::kawa_h1::DefaultAnswer` gains `Answer303` and `Answer307`. None of these enums is `#[non_exhaustive]`, so an exhaustive `match` on any of them must handle the new variants.
 
 <!-- changelog-slot:state-save-private-file -->
 

@@ -667,11 +667,13 @@ pub(crate) fn is_mutating_verb(req: &RequestType) -> bool {
             | RequestType::AddHttpFrontendWithSilentClose(_)
             | RequestType::AddHttpFrontendWithAnswer(_)
             | RequestType::AddHttpFrontendWithPriority(_)
+            | RequestType::AddHttpFrontendWithExtendedRedirect(_)
             | RequestType::AddHttpListener(_)
             | RequestType::AddHttpsFrontend(_)
             | RequestType::AddHttpsFrontendWithSilentClose(_)
             | RequestType::AddHttpsFrontendWithAnswer(_)
             | RequestType::AddHttpsFrontendWithPriority(_)
+            | RequestType::AddHttpsFrontendWithExtendedRedirect(_)
             | RequestType::AddHttpsListener(_)
             | RequestType::AddHttpsListenerWithClientAuth(_)
             | RequestType::AddTcpFrontend(_)
@@ -874,11 +876,13 @@ impl Server {
             | RequestType::AddHttpFrontendWithSilentClose(_)
             | RequestType::AddHttpFrontendWithAnswer(_)
             | RequestType::AddHttpFrontendWithPriority(_)
+            | RequestType::AddHttpFrontendWithExtendedRedirect(_)
             | RequestType::AddHttpListener(_)
             | RequestType::AddHttpsFrontend(_)
             | RequestType::AddHttpsFrontendWithSilentClose(_)
             | RequestType::AddHttpsFrontendWithAnswer(_)
             | RequestType::AddHttpsFrontendWithPriority(_)
+            | RequestType::AddHttpsFrontendWithExtendedRedirect(_)
             | RequestType::AddHttpsListener(_)
             | RequestType::AddHttpsListenerWithClientAuth(_)
             | RequestType::AddTcpFrontend(_)
@@ -1940,11 +1944,13 @@ impl FrontendReplacements {
                 | RequestType::AddHttpFrontendWithSilentClose(front)
                 | RequestType::AddHttpFrontendWithAnswer(front)
                 | RequestType::AddHttpFrontendWithPriority(front)
+                | RequestType::AddHttpFrontendWithExtendedRedirect(front)
                 | RequestType::AddHttpFrontendWithHeaderPredicates(front) => (false, front),
                 RequestType::AddHttpsFrontend(front)
                 | RequestType::AddHttpsFrontendWithSilentClose(front)
                 | RequestType::AddHttpsFrontendWithAnswer(front)
                 | RequestType::AddHttpsFrontendWithPriority(front)
+                | RequestType::AddHttpsFrontendWithExtendedRedirect(front)
                 | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => (true, front),
                 _ => return true,
             };
@@ -3734,6 +3740,7 @@ fn audit_entry_for(
         | RequestType::AddHttpFrontendWithSilentClose(frontend)
         | RequestType::AddHttpFrontendWithAnswer(frontend)
         | RequestType::AddHttpFrontendWithPriority(frontend)
+        | RequestType::AddHttpFrontendWithExtendedRedirect(frontend)
         | RequestType::AddHttpFrontendWithHeaderPredicates(frontend) => {
             let (verb, counter) = audit_verb!("http_frontend_added");
             Some(AuditEntry {
@@ -3751,6 +3758,7 @@ fn audit_entry_for(
         | RequestType::AddHttpsFrontendWithSilentClose(frontend)
         | RequestType::AddHttpsFrontendWithAnswer(frontend)
         | RequestType::AddHttpsFrontendWithPriority(frontend)
+        | RequestType::AddHttpsFrontendWithExtendedRedirect(frontend)
         | RequestType::AddHttpsFrontendWithHeaderPredicates(frontend) => {
             let (verb, counter) = audit_verb!("https_frontend_added");
             Some(AuditEntry {
@@ -4829,11 +4837,13 @@ fn validate_frontend_request(request: &RequestType) -> Result<(), String> {
         | RequestType::AddHttpFrontendWithSilentClose(front)
         | RequestType::AddHttpFrontendWithAnswer(front)
         | RequestType::AddHttpFrontendWithPriority(front)
+        | RequestType::AddHttpFrontendWithExtendedRedirect(front)
         | RequestType::AddHttpFrontendWithHeaderPredicates(front)
         | RequestType::AddHttpsFrontend(front)
         | RequestType::AddHttpsFrontendWithSilentClose(front)
         | RequestType::AddHttpsFrontendWithAnswer(front)
         | RequestType::AddHttpsFrontendWithPriority(front)
+        | RequestType::AddHttpsFrontendWithExtendedRedirect(front)
         | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => front,
         RequestType::ReplaceHttpFrontend(replace) if replace.frontend.hsts.is_some() => {
             return Err("HSTS is only valid on HTTPS frontends (RFC 6797 §7.2)".to_owned());

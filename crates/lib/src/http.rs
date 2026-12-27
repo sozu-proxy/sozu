@@ -2074,6 +2074,7 @@ impl ProxyConfiguration for HttpProxy {
                 | RequestType::AddHttpFrontendWithSilentClose(front)
                 | RequestType::AddHttpFrontendWithAnswer(front)
                 | RequestType::AddHttpFrontendWithPriority(front)
+                | RequestType::AddHttpFrontendWithExtendedRedirect(front)
                 | RequestType::AddHttpFrontendWithHeaderPredicates(front),
             ) => {
                 debug!(
@@ -5426,6 +5427,7 @@ mod absolute_form_twin_tests {
                 | RequestType::AddHttpFrontendWithSilentClose(front)
                 | RequestType::AddHttpFrontendWithAnswer(front)
                 | RequestType::AddHttpFrontendWithPriority(front)
+                | RequestType::AddHttpFrontendWithExtendedRedirect(front)
                 | RequestType::AddHttpFrontendWithHeaderPredicates(front),
             ) = request.content.request_type
             {

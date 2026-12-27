@@ -8326,7 +8326,8 @@ mod tests {
                     Some(
                         RequestType::AddHttpFrontend(front)
                         | RequestType::AddHttpFrontendWithSilentClose(front)
-                        | RequestType::AddHttpFrontendWithAnswer(front),
+                        | RequestType::AddHttpFrontendWithAnswer(front)
+                        | RequestType::AddHttpFrontendWithExtendedRedirect(front),
                     ) => Some(front.redirect),
                     _ => None,
                 })

@@ -1663,10 +1663,10 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
         // ── 1. Explicit redirect policies ──────────────────────────────
         // Resolved BEFORE the clusterless-deny branch so a frontend that
         // declares `redirect = permanent | found | see_other |
-        // temporary_redirect | permanent_redirect` emits the matching 3xx even when no cluster is bound. This is
-        // the canonical "moved" shape from the original proposal in
-        // #1161 and is the only way to express "this hostname has moved"
-        // without standing up a dummy cluster. The block does not read
+        // temporary_redirect | permanent_redirect` emits the matching 3xx
+        // even when no cluster is bound. This is the canonical "moved" shape
+        // from the original proposal in #1161 and is the only way to express
+        // "this hostname has moved" without standing up a dummy cluster. The block does not read
         // `cluster_id`; per-cluster values (`https_redirect_port`,
         // `www_authenticate`, …) default to safe sentinels at the cluster
         // lookup above when `cluster_id` is `None`, so the reorder is
