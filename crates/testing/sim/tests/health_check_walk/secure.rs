@@ -5,7 +5,7 @@
 use std::{collections::VecDeque, io::Read, io::Write, sync::Arc};
 
 use rustls::{
-    Error, ProtocolVersion, ServerConfig, ServerConnection,
+    Error, ProtocolVersion, RootCertStore, ServerConfig, ServerConnection,
     pki_types::{CertificateDer, PrivateKeyDer, UnixTime, pem::PemObject},
     time_provider::TimeProvider,
     version::{TLS12, TLS13},
@@ -35,6 +35,14 @@ impl TimeProvider for Date {
         let date = std::time::Duration::from_secs(1_893_456_000);
         Some(UnixTime::since_unix_epoch(date))
     }
+}
+
+/// What the system of the simulation trusts: [`CA`], and nothing of the machine it runs on.
+pub fn system_roots() -> Arc<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    let authority = CertificateDer::from_pem_slice(CA.as_bytes()).expect("a certificate");
+    roots.add(authority).expect("a trust anchor");
+    Arc::new(roots)
 }
 
 /// The certificate that a backend shows.
@@ -119,7 +127,9 @@ impl Demand {
             Credential::Named | Credential::Stranger => self.tls.server_name.is_some(),
             Credential::Elsewhere => false,
         };
-        proves_it && self.tls.ca_certificates == [authority]
+        // `None`: the check relies on the system.
+        let trusted = self.tls.ca_certificates.first();
+        proves_it && trusted.map_or(CA, String::as_str) == authority
     }
 
     /// Whether both sides find a version of HTTP. A client that wants HTTP/2 needs to be

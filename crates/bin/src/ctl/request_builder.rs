@@ -2738,6 +2738,12 @@ mod tests {
         assert_eq!(tls.verification(), BackendTlsVerification::None);
         assert!(tls.server_name.is_none() && tls.ca_certificates.is_empty());
 
+        for extra in [&["--tls"][..], &["--tls", "--verify", "required"]] {
+            let tls = set(extra).expect("a check").tls.expect("a client");
+            assert_eq!(tls.verification(), BackendTlsVerification::SystemRoots);
+            assert!(tls.ca_certificates.is_empty(), "{extra:?}");
+        }
+
         let directory = tempfile::tempdir().expect("a directory");
         let large = directory.path().join("large.pem");
         let bundle = tls_bundle_over_the_bound(&ca);
@@ -2748,8 +2754,6 @@ mod tests {
             (&["--ca-file", &ca], "--tls"),
             (&["--mode", "https"], "--tls"),
             (&["--mode", "tls"], "--tls"),
-            (&["--tls"], "ca_file"),
-            (&["--tls", "--verify", "required"], "ca_file"),
             (&["--tls", "--verify", "none", "--ca-file", &ca], "no use"),
             (
                 &["--mode", "tcp", "--tls", "--ca-file", &ca, "--alpn", "h2"],

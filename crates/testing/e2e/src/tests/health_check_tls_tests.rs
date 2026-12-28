@@ -29,7 +29,7 @@ use std::{
 };
 
 use rustls::{
-    HandshakeKind, ServerConfig, ServerConnection,
+    HandshakeKind, RootCertStore, ServerConfig, ServerConnection,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     server::Acceptor,
 };
@@ -154,16 +154,23 @@ impl TlsBackend {
         self.shared.seen.lock().expect("what it saw").to_owned()
     }
 
-    /// The first connection that ended, which may take the backend a while to notice.
-    fn first_seen(&self) -> Seen {
+    /// What it saw, once `count` connections ended. The worker counts a probe before the
+    /// backend notices that it is over.
+    fn seen_at_least(&self, count: usize) -> Vec<Seen> {
         let deadline = Instant::now() + VERDICT_BUDGET;
         while Instant::now() < deadline {
-            if let Some(seen) = self.seen().into_iter().next() {
+            let seen = self.seen();
+            if seen.len() >= count {
                 return seen;
             }
             thread::sleep(Duration::from_millis(20));
         }
-        panic!("no probe reached {}", self.address);
+        panic!("fewer than {count} probes reached {}", self.address);
+    }
+
+    /// The first connection that ended.
+    fn first_seen(&self) -> Seen {
+        self.seen_at_least(1).remove(0)
     }
 }
 
@@ -481,7 +488,7 @@ fn the_status_decides(name: &str, is_tcp: bool, http2: bool, method: Option<Heal
     let authority = format!("{NAME}:{}", backend.address.port());
     let method = method.unwrap_or(HealthCheckMethod::Get).as_str_name();
     let method = method.rsplit('_').next().expect("GET or HEAD");
-    let seen = backend.seen();
+    let seen = backend.seen_at_least(3);
     assert!(seen.len() >= 3, "each verdict had its probe");
     for probe in seen {
         assert_eq!(probe.name.as_deref(), Some(NAME));
@@ -610,6 +617,66 @@ fn test_health_check_tls_verifies_who_the_backend_is() {
     }
 }
 
+/// A check without authorities of its own trusts the ones of the system. A system that
+/// has none sends no probe, and says nothing of the backend.
+///
+/// TO SEE THIS RED: build with `RootCertStore::empty()` in `HealthChecker::update_tls`,
+/// or with a `NoVerification` for `SystemRoots` in `TlsClient::build`.
+#[test]
+fn test_health_check_tls_trusts_the_roots_of_the_system() {
+    let system = |authority: Option<&str>| {
+        let mut roots = RootCertStore::empty();
+        if let Some(pem) = authority {
+            let certificate = CertificateDer::from_pem_slice(pem.as_bytes()).expect("PEM");
+            roots.add(certificate).expect("a trust anchor");
+        }
+        Arc::new(roots)
+    };
+    let config = HealthCheckConfig {
+        tls: Some(BackendTlsConfig {
+            server_name: Some(NAME.to_owned()),
+            verification: Some(BackendTlsVerification::SystemRoots as i32),
+            ca_certificates: Vec::new(),
+        }),
+        ..fast_health_check(HealthCheckMode::Https)
+    };
+    for (what, authority, verdict) in [
+        ("its authority", Some(asset!("ca")), Some(true)),
+        ("another authority", Some(asset!("other-ca")), Some(false)),
+        ("nobody", None, None),
+    ] {
+        let (server_config, listeners, state) = Worker::empty_config();
+        let mut worker = Worker::start_new_worker_trusting(
+            "HC-TLS-SYSTEM",
+            server_config,
+            &listeners,
+            state,
+            system(authority),
+        );
+        let cluster = Worker::default_cluster("cluster_0");
+        worker.send_proxy_request_type(RequestType::AddCluster(cluster));
+        worker.read_to_last();
+        let backend = TlsBackend::new(APP, Manner::Serves);
+        add_backend(&mut worker, "cluster_0-tls", backend.address);
+        assert_ok(set_health_check(&mut worker, config.to_owned()));
+
+        let mut skipped = 0;
+        let [success, failure, down, _] = wait_for_health_counters(&mut worker, |counters| {
+            counters[0] + counters[1] > 0 || {
+                skipped += 1;
+                // Three cycles of a second.
+                verdict.is_none() && skipped > 15
+            }
+        });
+        let ended = (success + failure > 0).then_some(failure == 0);
+        assert_eq!(ended, verdict, "the system trusts {what}");
+        assert_eq!(down > 0, verdict == Some(false), "the system trusts {what}");
+        let seen = backend.seen_at_least(usize::from(verdict.is_some()));
+        assert_eq!(seen.is_empty(), verdict.is_none(), "{what}");
+        stop(worker);
+    }
+}
+
 /// Two backends of one cluster prove an address each, on a probe port they share.
 #[test]
 fn test_health_check_tls_verifies_each_backend_by_its_own_address() {
@@ -686,7 +753,7 @@ fn test_health_check_tls_never_resumes_a_session() {
     let counters = wait_for_health_counters(&mut worker, |[success, ..]| success >= 3);
     assert_eq!(counters[1], 0);
     stop(worker);
-    let seen = backend.seen();
+    let seen = backend.seen_at_least(3);
     assert!(seen.len() >= 3);
     assert!(seen.iter().all(|probe| probe.is_complete && probe.is_whole));
 }

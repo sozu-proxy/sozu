@@ -6322,8 +6322,9 @@ expected_status = 0       # 0 = any 2xx; exclusive with accepted_statuses
 # tls = true
 # sni = "app.internal"    # the DNS name the certificate must be valid for, also sent as
 #                         # SNI and Host (default: verify the IP address of each backend)
-# ca_file = "/etc/sozu/backends-ca.pem"   # authorities to trust; required, unless:
-# verify = "none"         # accept any certificate; refused with headers
+# ca_file = "/etc/sozu/backends-ca.pem"   # authorities to trust (default: the ones of
+#                         # the system, see health_checks.md)
+# verify = "none"         # accept any certificate; refused with ca_file and headers
 # alpn = "h2"             # HTTP mode: "h2" or "http/1.1" (default: as `http2` says)
 
 # HTTP mode: custom request headers, sent in this order. The configuration holds

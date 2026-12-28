@@ -241,15 +241,19 @@ fn draw_front(rng: &mut Rng) -> Front {
 
 /// How a check verifies its backends.
 fn draw_tls(rng: &mut Rng) -> BackendTlsConfig {
-    let authorities = [Some(CA), Some(CA), Some(CA), Some(OTHER_CA), None];
-    let authority = pick(rng, &authorities);
-    let verification = match authority {
-        Some(_) => BackendTlsVerification::CaCertificates,
-        None => BackendTlsVerification::None,
-    };
+    use BackendTlsVerification::{CaCertificates, None as Nothing, SystemRoots};
+    let clients = [
+        (Some(CaCertificates), Some(CA)),
+        (Some(CaCertificates), Some(CA)),
+        (Some(CaCertificates), Some(OTHER_CA)),
+        (Some(SystemRoots), None),
+        (None, None),
+        (Some(Nothing), None),
+    ];
+    let (verification, authority) = pick(rng, &clients);
     BackendTlsConfig {
         server_name: pick(rng, &[Some(NAME), None]).map(ToOwned::to_owned),
-        verification: Some(verification.into()),
+        verification: verification.map(Into::into),
         ca_certificates: authority.map(ToOwned::to_owned).into_iter().collect(),
     }
 }
@@ -436,7 +440,7 @@ impl Checks {
         let asks_whoever = check
             .tls
             .as_ref()
-            .is_some_and(|tls| tls.ca_certificates.is_empty());
+            .is_some_and(|tls| tls.verification == Some(BackendTlsVerification::None.into()));
         let mode = check.mode();
         let asks = matches!(mode, HealthCheckMode::Http | HealthCheckMode::Https);
         if site.headers && asks && !asks_whoever {

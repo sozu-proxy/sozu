@@ -30,12 +30,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustls::time_provider::TimeProvider;
+use rustls::{RootCertStore, time_provider::TimeProvider};
 use sozu_command::{
     config::HEALTH_CHECK_MAX_HPACK_BLOCK,
     proto::command::{
-        BackendTlsConfig, Event, EventKind, HealthCheckAlpn, HealthCheckConfig, HealthCheckMethod,
-        HealthCheckMode, ProtectedHealthCheckPhase, WorkerResponse, request::RequestType,
+        BackendTlsConfig, BackendTlsVerification, Event, EventKind, HealthCheckAlpn,
+        HealthCheckConfig, HealthCheckMethod, HealthCheckMode, ProtectedHealthCheckPhase,
+        WorkerResponse, request::RequestType,
     },
     secret::{ProtectedHeader, ProtectedHeaderSet, Zeroizing},
     state::{ClusterId, ConfigState},
@@ -298,6 +299,8 @@ pub struct HealthChecker<N: Network> {
     tls: HashMap<ClusterId, ClusterTls>,
     /// The date that the certificates of the backends are judged at.
     tls_time: Arc<dyn TimeProvider>,
+    /// The authorities of the checks that name none, empty when the system has none.
+    system_roots: Arc<RootCertStore>,
 }
 
 impl<N: Network> fmt::Debug for HealthChecker<N> {
@@ -315,8 +318,9 @@ impl<N: Network> fmt::Debug for HealthChecker<N> {
 
 impl<N: Network> HealthChecker<N> {
     /// A checker that probes nothing yet. `tls_time` is the date that it judges the
-    /// certificates of the backends at, `clock::tls_time` in a worker.
-    pub fn new(tls_time: Arc<dyn TimeProvider>) -> Self {
+    /// certificates of the backends at, `clock::tls_time` in a worker. `system_roots` are
+    /// the authorities of the checks that name none, `system_roots::shared` in a worker.
+    pub fn new(tls_time: Arc<dyn TimeProvider>, system_roots: Arc<RootCertStore>) -> Self {
         HealthChecker {
             in_flight: Vec::new(),
             schedule: ProbeSchedule::default(),
@@ -325,7 +329,17 @@ impl<N: Network> HealthChecker<N> {
             launches: VecDeque::new(),
             tls: HashMap::new(),
             tls_time,
+            system_roots,
         }
+    }
+
+    /// Trust these authorities instead of the ones the system has, for a test that
+    /// cannot choose what its system trusts. No probe may have been sent.
+    #[cfg(any(test, feature = "e2e-hooks"))]
+    pub(crate) fn replace_system_roots(&mut self, system_roots: Arc<RootCertStore>) {
+        debug_assert!(self.tls.is_empty(), "no TLS client was built yet");
+        debug_assert!(self.in_flight.is_empty(), "no probe was sent yet");
+        self.system_roots = system_roots;
     }
 
     /// Lend a token to a new probe. Returns `None` when the entire capacity is
@@ -451,7 +465,11 @@ impl<N: Network> HealthChecker<N> {
             return;
         }
         let had_name = held.is_some_and(|held| held.built_from.server_name.is_some());
-        let client = match TlsClient::build(tls, Arc::clone(&self.tls_time)) {
+        let had_ca_file = held.is_some_and(|held| {
+            held.built_from.verification() == BackendTlsVerification::CaCertificates
+        });
+        let system_roots = || Arc::clone(&self.system_roots);
+        let client = match TlsClient::build(tls, Arc::clone(&self.tls_time), system_roots) {
             Ok(client) => Some(client),
             Err(error) => {
                 error!(
@@ -472,6 +490,17 @@ impl<N: Network> HealthChecker<N> {
         if had_name && tls.server_name.is_none() {
             warn!(
                 "{} the backends of cluster {} are now verified by their addresses: its health check lost its server name",
+                log_context!(),
+                cluster_id
+            );
+        }
+        // Without a client nothing is verified: the error above says so.
+        if had_ca_file
+            && client.is_some()
+            && tls.verification() == BackendTlsVerification::SystemRoots
+        {
+            warn!(
+                "{} the backends of cluster {} are now verified with the root certificates of the system: its health check lost its ca_file, and any authority that the system trusts can vouch for them",
                 log_context!(),
                 cluster_id
             );
@@ -2280,7 +2309,8 @@ mod tests {
             .health_check_configs
             .insert(CLUSTER.into(), h2c_config(0));
         let backends = Rc::new(RefCell::new(backend_map));
-        let mut checker = HealthChecker::new(crate::clock::tls_time());
+        let mut checker =
+            HealthChecker::new(crate::clock::tls_time(), Arc::new(RootCertStore::empty()));
 
         checker.initiate_checks(&backends, poll.registry(), Instant::now());
         assert_eq!(
@@ -2353,7 +2383,8 @@ mod tests {
             left.map(|left| (left - start).as_secs())
                 .collect::<Vec<_>>()
         };
-        let mut checker = HealthChecker::new(crate::clock::tls_time());
+        let mut checker =
+            HealthChecker::new(crate::clock::tls_time(), Arc::new(RootCertStore::empty()));
         assert!(
             turn(&mut checker, 0).is_empty(),
             "there is no backend to probe"
@@ -2428,7 +2459,8 @@ mod tests {
             },
         );
         let backends = Rc::new(RefCell::new(backend_map));
-        let mut checker = HealthChecker::new(crate::clock::tls_time());
+        let mut checker =
+            HealthChecker::new(crate::clock::tls_time(), Arc::new(RootCertStore::empty()));
 
         checker.initiate_checks(&backends, poll.registry(), Instant::now());
 
@@ -2518,7 +2550,8 @@ mod tests {
             backend_map.cluster_http2.insert(CLUSTER.into(), true);
         }
         let backends = Rc::new(RefCell::new(backend_map));
-        let mut checker = HealthChecker::new(crate::clock::tls_time());
+        let mut checker =
+            HealthChecker::new(crate::clock::tls_time(), Arc::new(RootCertStore::empty()));
 
         checker.initiate_checks(&backends, poll.registry(), Instant::now());
         assert_eq!(checker.in_flight.len(), 1, "one probe is launched");
@@ -2684,7 +2717,8 @@ mod tests {
             let configs = &mut backend_map.health_check_configs;
             configs.insert(CLUSTER.into(), config);
             let backends = Rc::new(RefCell::new(backend_map));
-            let mut checker = HealthChecker::new(crate::clock::tls_time());
+            let mut checker =
+                HealthChecker::new(crate::clock::tls_time(), Arc::new(RootCertStore::empty()));
             checker.initiate_checks(&backends, poll.registry(), Instant::now());
             let (mut accepted, _) = listener.accept().expect("the probe dialed the listener");
 
@@ -2742,7 +2776,8 @@ mod tests {
             },
         );
         let backends = Rc::new(RefCell::new(backend_map));
-        let mut checker = HealthChecker::new(crate::clock::tls_time());
+        let mut checker =
+            HealthChecker::new(crate::clock::tls_time(), Arc::new(RootCertStore::empty()));
 
         checker.initiate_checks(&backends, poll.registry(), Instant::now());
 
@@ -3120,7 +3155,8 @@ mod tests {
             .insert(CLUSTER.into(), held);
         let backends = Rc::new(RefCell::new(backend_map));
         let poll = mio::Poll::new().unwrap();
-        let mut checker = HealthChecker::new(crate::clock::tls_time());
+        let mut checker =
+            HealthChecker::new(crate::clock::tls_time(), Arc::new(RootCertStore::empty()));
 
         checker.poll(&backends, poll.registry(), Instant::now());
 
@@ -3158,7 +3194,8 @@ mod tests {
                 .insert(CLUSTER.into(), held);
             let backends = Rc::new(RefCell::new(map));
             let poll = mio::Poll::new().unwrap();
-            let mut checker = HealthChecker::new(crate::clock::tls_time());
+            let mut checker =
+                HealthChecker::new(crate::clock::tls_time(), Arc::new(RootCertStore::empty()));
             checker.poll(&backends, poll.registry(), Instant::now());
             assert_eq!(checker.in_flight_len(), probes, "{given_for:?}");
             let backend = backends.borrow().backends[CLUSTER].backends[0].to_owned();

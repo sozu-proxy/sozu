@@ -5664,6 +5664,7 @@ dependencies = [
  "regex",
  "ring",
  "rustls",
+ "rustls-native-certs",
  "rustls-openssl",
  "rustls-webpki",
  "rusty_ulid",

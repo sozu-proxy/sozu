@@ -3754,10 +3754,26 @@ pub fn health_check_tls_notice(config: &HealthCheckConfig) -> Option<&'static st
              anyone who can answer in its place passes the probe",
         );
     }
-    tls.server_name.is_none().then_some(
-        "the health check has no sni, so it verifies the backend IP address: the certificate \
-         must have it as an iPAddress subject alternative name",
-    )
+    if tls.server_name.is_some() {
+        return None;
+    }
+    Some(match (tls.verification(), config.headers.is_empty()) {
+        (BackendTlsVerification::SystemRoots, true) => {
+            "the health check has no sni and no ca_file, so it verifies the backend IP address \
+             with the authorities that the system trusts: any public authority can vouch for this \
+             address, which the certificate must have as an iPAddress subject alternative name"
+        }
+        (BackendTlsVerification::SystemRoots, false) => {
+            "the health check has no sni and no ca_file, so it verifies the backend IP address \
+             with the authorities that the system trusts, and sends header values to whoever \
+             answers there with a certificate for this address (an iPAddress subject alternative \
+             name) that any public authority vouches for: set sni, or ca_file"
+        }
+        _ => {
+            "the health check has no sni, so it verifies the backend IP address: the certificate \
+             must have it as an iPAddress subject alternative name"
+        }
+    })
 }
 
 /// One `[[clusters.<id>.health_check.headers]]` entry: a header name and the
@@ -4481,7 +4497,9 @@ fn validate_health_check_tls(
     };
     match verification {
         BackendTlsVerification::SystemRoots => {
-            return Err("system roots are not supported yet: set ca_file");
+            if !tls.ca_certificates.is_empty() {
+                return Err("health check ca_certificates need verification CA_CERTIFICATES");
+            }
         }
         BackendTlsVerification::CaCertificates => {
             if tls.ca_certificates.is_empty() {
@@ -4501,7 +4519,7 @@ fn validate_health_check_tls(
     ));
     debug_assert_eq!(
         tls.ca_certificates.is_empty(),
-        verification == BackendTlsVerification::None
+        verification != BackendTlsVerification::CaCertificates
     );
     Ok(())
 }
@@ -15992,7 +16010,7 @@ client_auth = "require"
         fn tls(config: &mut HealthCheckConfig) -> &mut BackendTlsConfig {
             config.tls.as_mut().expect("a TLS client")
         }
-        let accepted: [(HealthCheckMode, Edit); 11] = [
+        let accepted: [(HealthCheckMode, Edit); 14] = [
             (Https, |_| {}),
             (Tls, |_| {}),
             (Tls, |c| c.uri.clear()),
@@ -16006,6 +16024,18 @@ client_auth = "require"
             (Tls, |c| {
                 tls(c).verification = Some(BackendTlsVerification::None as i32);
                 tls(c).ca_certificates.clear();
+            }),
+            (Https, |c| {
+                tls(c).verification = Some(BackendTlsVerification::SystemRoots as i32);
+                tls(c).ca_certificates.clear();
+            }),
+            (Tls, |c| {
+                tls(c).verification = None;
+                tls(c).ca_certificates.clear();
+            }),
+            (Https, |c| {
+                *tls(c) = BackendTlsConfig::default();
+                c.headers = health_check_with_headers(&[("Authorization", "")]).headers;
             }),
         ];
         for (index, (mode, edit)) in accepted.into_iter().enumerate() {
@@ -16055,8 +16085,8 @@ client_auth = "require"
             (Https, |c| c.method = Some(2), "GET or HEAD"),
             (Https, |c| tls(c).verification = Some(3), "unknown"),
             (Https, |c| tls(c).verification = Some(-1), "unknown"),
-            (Https, |c| tls(c).verification = Some(0), "system roots"),
-            (Tls, |c| tls(c).verification = None, "system roots"),
+            (Https, |c| tls(c).verification = Some(0), "CA_CERTIFICATES"),
+            (Tls, |c| tls(c).verification = None, "CA_CERTIFICATES"),
             (Https, |c| tls(c).ca_certificates.clear(), "needs ca"),
             (Https, |c| tls(c).verification = Some(2), "no use with"),
             (
@@ -16342,6 +16372,7 @@ client_auth = "require"
             notice.contains("verifies the backend IP address"),
             "{notice}"
         );
+        assert!(!notice.contains("any public authority"), "{notice}");
 
         let unverified =
             file_health_check("tls = true\nverify = \"none\"\nalpn = \"http/1.1\"\n").unwrap();
@@ -16349,6 +16380,39 @@ client_auth = "require"
         assert!(!health_check_verifies_backend_ip(&unverified));
         let notice = health_check_tls_notice(&unverified).unwrap();
         assert!(notice.contains("does not verify"), "{notice}");
+
+        // Without a `ca_file` the authorities are the ones of the system.
+        for (toml, name) in [
+            ("tls = true\nsni = \"a.b\"\n", Some("a.b")),
+            ("tls = true\nverify = \"required\"\n", None),
+        ] {
+            let config = file_health_check(toml).expect(toml);
+            let tls = config.tls.as_ref().expect("a TLS client");
+            assert_eq!(tls.verification(), BackendTlsVerification::SystemRoots);
+            assert_eq!(tls.server_name.as_deref(), name);
+            assert!(tls.ca_certificates.is_empty());
+            assert_eq!(health_check_verifies_backend_ip(&config), name.is_none());
+            assert_eq!(health_check_tls_notice(&config).is_some(), name.is_none());
+        }
+
+        // Of an address, any of these authorities can vouch. With headers, more is at stake.
+        let mut by_any = file_health_check("tls = true\n").unwrap();
+        for has_headers in [false, true] {
+            if has_headers {
+                by_any.headers = health_check_with_headers(&[("Authorization", "")]).headers;
+            }
+            for verification in [None, Some(BackendTlsVerification::SystemRoots as i32)] {
+                by_any.tls.as_mut().unwrap().verification = verification;
+                let notice = health_check_tls_notice(&by_any).unwrap();
+                assert!(notice.contains("backend IP address"), "{notice}");
+                assert!(notice.contains("any public authority"), "{notice}");
+                assert_eq!(
+                    notice.contains("sends header values"),
+                    has_headers,
+                    "{notice}"
+                );
+            }
+        }
 
         let cleartext = file_health_check("tls = false\n").unwrap();
         assert_eq!(cleartext.tls, None);
@@ -16363,8 +16427,6 @@ client_auth = "require"
             ("alpn = \"h2\"\n", "set tls = true"),
             (ca.as_str(), "set tls = true"),
             (&format!("tls = true\nverify = \"none\"\n{ca}"), "no use"),
-            ("tls = true\nsni = \"a.b\"\n", "system roots"),
-            ("tls = true\nverify = \"required\"\n", "system roots"),
             ("tls = true\nca_file = \"/nonexistent\"\n", "cannot be read"),
         ] {
             let error = file_health_check(toml).expect_err(toml);

@@ -2013,8 +2013,8 @@ enum HealthCheckMode {
 
 // What the TLS client of a probe holds the backend's certificate against.
 enum BackendTlsVerification {
-    // The trust store of the system. Not supported yet: refused, like an
-    // absent value, which means the same.
+    // The trust store of the system each worker runs on, read when it starts.
+    // An absent value means the same.
     BACKEND_TLS_VERIFICATION_SYSTEM_ROOTS = 0;
     // `ca_certificates`, and nothing else.
     BACKEND_TLS_VERIFICATION_CA_CERTIFICATES = 1;

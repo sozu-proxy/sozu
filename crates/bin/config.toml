@@ -1008,7 +1008,8 @@ backends = [
 #                        # sent as SNI and Host (default: the certificate must
 #                        # be valid for the IP address of each backend)
 # ca_file = "/etc/sozu/backends-ca.pem" # PEM file of the authorities to trust,
-#                        # 64 KiB at most; required unless verify = "none"
+#                        # 64 KiB at most (default: the authorities that the
+#                        # system trusts, read when a worker starts)
 # verify = "required"    # or "none": accept any certificate; refused with
 #                        # ca_file and with headers (default: "required")
 # alpn = "h2"            # HTTP mode only: "h2" or "http/1.1" (default: the

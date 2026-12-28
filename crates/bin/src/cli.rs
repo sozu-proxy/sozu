@@ -444,7 +444,8 @@ impl From<HealthCheckModeArg> for HealthCheckMode {
 /// the configuration file.
 #[derive(clap::ValueEnum, PartialEq, Eq, Clone, Copy, Debug)]
 pub enum HealthCheckVerifyArg {
-    /// The certificate must come from an authority of `--ca-file` (the default).
+    /// The certificate must come from an authority of `--ca-file`, or of the system
+    /// without one (the default).
     Required,
     /// Any certificate passes. Refused with `--header-file`.
     None,
@@ -1037,7 +1038,7 @@ pub enum HealthCheckCmd {
         #[clap(
             long = "ca-file",
             value_name = "PATH",
-            help = "with --tls: PEM file of the certificate authorities to trust; its contents are sent, 64 KiB at most"
+            help = "with --tls: PEM file of the certificate authorities to trust instead of the ones of the system; its contents are sent, 64 KiB at most"
         )]
         ca_file: Option<PathBuf>,
         #[clap(

@@ -261,8 +261,8 @@ established. `--method` is `GET` (the default) or `HEAD`, in upper case; it is r
 `--mode tcp`, which sends no request. `--port` probes that port on each backend's
 IP address instead of its data port, and is refused for a cluster with a `unix_path`
 backend (a UNIX socket has no IP address or port to probe; without `--port` it is probed through its socket). The probe
-runs inside TLS with `--tls`, in both modes: it trusts the authorities of `--ca-file`,
-and the certificate must be valid for `--sni`, or for the IP address of the backend without
+runs inside TLS with `--tls`, in both modes: it trusts the authorities of `--ca-file`, or the ones
+of the system without it, and the certificate must be valid for `--sni`, or for the IP address of the backend without
 it. `--verify none` accepts any certificate, and `--alpn` (`http/1.1` or `h2`) chooses the
 HTTP version. The probe
 timeout is `--probe-timeout` (seconds); `--timeout` is the global

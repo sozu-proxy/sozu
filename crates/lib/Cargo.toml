@@ -50,6 +50,7 @@ rcgen = { workspace = true }
 regex = { workspace = true }
 ring = { workspace = true, optional = true }
 rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
 rustls-openssl = { workspace = true, optional = true }
 rustls-webpki = { workspace = true }
 rusty_ulid = { workspace = true }

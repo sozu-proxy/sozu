@@ -10,11 +10,23 @@
 
   **Upgrade note.** 2.3.8 has none of these commands. A default build from source (`cargo build -p sozu`, `cargo install sozu`) and the packages above now have the four, and link tokio beside aws-lc-rs, which they already linked. The Pulsar commands also need zlib. The packages have it in the binary and need nothing more on the machine. In a build from source, when the build machine has its development files, the binary loads the `libz` of the system, `libz.so.1` on Linux, so the machine that runs it needs that library too. `LIBZ_SYS_STATIC=1` in the environment of the build puts zlib in the binary instead, as the packages do. Nothing of these commands runs unless one of the commands is started. To leave them out: `--no-default-features --features jemallocator,simd,crypto-aws-lc-rs`. For ring, `--no-default-features --features jemallocator,simd,crypto-ring` has neither the commands nor aws-lc-rs, and `--features crypto-ring` on top of the default has the commands and links both providers.
 
+<!-- changelog-slot:health-check-system-roots -->
+
+### Added
+
+- A health check inside TLS verifies its backends with the authorities that the system trusts when it has no `ca_file` (`--ca-file`), which replaces them ([#1981](https://github.com/sozu-proxy/sozu/issues/1981)). Each worker reads them once, when it starts, and logs how many it found. `SSL_CERT_FILE` or `SSL_CERT_DIR` replaces them all. A warning tells of a check without `sni` that relies on them, and of one that loses its `ca_file`. After the store of the system changed, run `sozu upgrade` or restart Sōzu.
+
+  On a system that has none, such as a container without `ca-certificates`, `sozu cluster health-check set` is refused without `--ca-file`. A configuration file, a saved state or another change of the cluster with such a check is accepted with a warning: the traffic is served and no probe is sent, which `health_check.tls_client_error` counts (`doc/health_checks.md`).
+
+### Changed
+
+- **BREAKING (library API).** In `sozu-lib`, `HealthChecker::new` takes the authorities of the system too, as a `rustls::RootCertStore`: `system_roots::shared` gives them.
+
 <!-- changelog-slot:health-check-tls -->
 
 ### Added
 
-- The active health check of a cluster can probe inside TLS ([#1981](https://github.com/sozu-proxy/sozu/issues/1981)): `tls = true` in `[clusters.<id>.health_check]`, or `sozu cluster health-check set --tls`. `mode = "HTTP"` then sends an HTTPS request, over HTTP/1.1 or HTTP/2, and `mode = "TCP"` needs the TLS handshake to complete. The certificate of the backend must come from an authority of `ca_file` (`--ca-file`) and be valid for the name `sni` (`--sni`), or without it for the IP address of the backend. `verify = "none"` (`--verify none`) accepts any certificate. `alpn` (`--alpn`) chooses `h2` or `http/1.1`, which otherwise follows the `http2` of the cluster. The request leaves once the backend is verified, and custom headers are refused with `verify = "none"`. `sozu cluster health-check list` has a `tls` column. The traffic to the backends does not change.
+- The active health check of a cluster can probe inside TLS ([#1981](https://github.com/sozu-proxy/sozu/issues/1981)): `tls = true` in `[clusters.<id>.health_check]`, or `sozu cluster health-check set --tls`. `mode = "HTTP"` then sends an HTTPS request, over HTTP/1.1 or HTTP/2, and `mode = "TCP"` needs the TLS handshake to complete. The certificate of the backend must come from an authority of `ca_file` (`--ca-file`), or without it from one that the system trusts, and be valid for the name `sni` (`--sni`), or without it for the IP address of the backend. `verify = "none"` (`--verify none`) accepts any certificate. `alpn` (`--alpn`) chooses `h2` or `http/1.1`, which otherwise follows the `http2` of the cluster. The request leaves once the backend is verified, and custom headers are refused with `verify = "none"`. `sozu cluster health-check list` has a `tls` column. The traffic to the backends does not change.
 
   Upgrade the main process, every worker and the `sozu` command before you set it: an older version refuses an order, a cluster of a saved state and a configuration file that has it. Before a downgrade, remove such a check or set it again without TLS (`doc/health_checks.md`).
 - `health_check.tls_client_error` counts the check cycles that sent no probe because a worker cannot build the TLS client of the health check.

@@ -60,7 +60,7 @@ use std::{
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use rustls::{
-    ServerConfig, ServerConnection,
+    RootCertStore, ServerConfig, ServerConnection,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 use sozu_command_lib::proto::command::{
@@ -201,7 +201,7 @@ struct Worker {
 impl Worker {
     fn new(network: Nowhere) -> Self {
         Worker {
-            http: HealthChecker::new(clock::tls_time()),
+            http: HealthChecker::new(clock::tls_time(), Arc::new(RootCertStore::empty())),
             udp: UdpHealthChecker::new(),
             backends: Rc::new(RefCell::new(BackendMap::new())),
             network,
@@ -479,7 +479,7 @@ fn shake(config: &Arc<ServerConfig>, ca: &str, probes: u32) -> (Duration, Durati
         wires: RefCell::default(),
         tokens: RefCell::default(),
     };
-    let mut checker = HealthChecker::new(clock::tls_time());
+    let mut checker = HealthChecker::new(clock::tls_time(), Arc::new(RootCertStore::empty()));
     let now = Instant::now();
     let (mut whole, mut longest) = (Duration::ZERO, Duration::ZERO);
     loop {
@@ -525,11 +525,20 @@ fn tls(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// What a worker pays once, before it serves, for the authorities of this machine.
+fn system_roots(criterion: &mut Criterion) {
+    let count = sozu_lib::system_roots::load().len();
+    criterion.bench_function(&format!("system_roots/load/{count}"), |bencher| {
+        bencher.iter(sozu_lib::system_roots::load);
+    });
+}
+
 criterion_group!(
     benches,
     no_cluster_is_due,
     ten_thousand_turns_per_second,
     every_cluster_is_due,
-    tls
+    tls,
+    system_roots
 );
 criterion_main!(benches);

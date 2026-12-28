@@ -57,17 +57,25 @@ pub enum TlsClientError {
     ServerName,
     #[error("the cryptographic provider refuses the TLS client of the health check")]
     Provider,
+    #[error(
+        "the health check relies on the root certificates of the system, which has none: install them and restart, or set ca_file"
+    )]
+    NoSystemRoots,
 }
 
 /// Check that a worker can build the TLS client of `config`, when it has one. The
 /// main process asks before it accepts a health check: `sozu-command-lib` validates
 /// its shape, and does not link `rustls`.
+///
+/// `system_roots` gives the authorities of the system, as
+/// `sozu_lib::system_roots::shared` does. It is called only when `config` relies on them.
 pub fn validate_tls_client(
     config: &HealthCheckConfig,
     time: Arc<dyn TimeProvider>,
+    system_roots: impl FnOnce() -> Arc<RootCertStore>,
 ) -> Result<(), TlsClientError> {
     match &config.tls {
-        Some(tls) => TlsClient::build(tls, time).map(|_| ()),
+        Some(tls) => TlsClient::build(tls, time, system_roots).map(|_| ()),
         None => Ok(()),
     }
 }
@@ -93,24 +101,40 @@ impl TlsClient {
     pub(super) fn build(
         tls: &BackendTlsConfig,
         time: Arc<dyn TimeProvider>,
+        system_roots: impl FnOnce() -> Arc<RootCertStore>,
     ) -> Result<Self, TlsClientError> {
         let verification = tls.verification.unwrap_or_default();
         let provider = Arc::new(default_provider());
-        let verifier: Arc<dyn ServerCertVerifier> =
-            match BackendTlsVerification::try_from(verification) {
-                Ok(BackendTlsVerification::CaCertificates) => {
-                    let roots = Arc::new(trust_anchors(&tls.ca_certificates)?);
-                    WebPkiServerVerifier::builder_with_provider(roots, Arc::clone(&provider))
-                        .build()
-                        .map_err(|_| TlsClientError::Provider)?
-                }
-                Ok(BackendTlsVerification::None) => Arc::new(NoVerification {
-                    provider: Arc::clone(&provider),
-                }),
-                Ok(BackendTlsVerification::SystemRoots) | Err(_) => {
-                    return Err(TlsClientError::Verification);
-                }
-            };
+        let roots = match BackendTlsVerification::try_from(verification) {
+            Ok(BackendTlsVerification::CaCertificates) => {
+                Some(Arc::new(trust_anchors(&tls.ca_certificates)?))
+            }
+            // Authorities that come with it were to replace the ones of the system:
+            // to trust these instead would verify less than what was asked.
+            Ok(BackendTlsVerification::SystemRoots) if tls.ca_certificates.is_empty() => {
+                Some(system_roots())
+            }
+            Ok(BackendTlsVerification::None) => None,
+            Ok(BackendTlsVerification::SystemRoots) | Err(_) => {
+                return Err(TlsClientError::Verification);
+            }
+        };
+        debug_assert!(
+            roots.is_some() || verification == BackendTlsVerification::None as i32,
+            "a backend goes unverified only when the check says so"
+        );
+        let verifier: Arc<dyn ServerCertVerifier> = match roots {
+            // Only the store of the system can be empty: `trust_anchors` refuses it.
+            Some(roots) if roots.is_empty() => return Err(TlsClientError::NoSystemRoots),
+            Some(roots) => {
+                WebPkiServerVerifier::builder_with_provider(roots, Arc::clone(&provider))
+                    .build()
+                    .map_err(|_| TlsClientError::Provider)?
+            }
+            None => Arc::new(NoVerification {
+                provider: Arc::clone(&provider),
+            }),
+        };
         let name = tls
             .server_name
             .as_ref()
@@ -749,8 +773,13 @@ mod tests {
                 verification: Some(BackendTlsVerification::CaCertificates as i32),
                 ca_certificates: vec![self.pem.to_owned()],
             };
-            TlsClient::build(&tls, Arc::new(date)).expect("a client")
+            TlsClient::build(&tls, Arc::new(date), no_roots).expect("a client")
         }
+    }
+
+    /// The store of a system that trusts nobody.
+    fn no_roots() -> Arc<RootCertStore> {
+        Arc::new(RootCertStore::empty())
     }
 
     /// Whether a server with the groups of the probe asks for another key share. `rustls`
@@ -1015,7 +1044,7 @@ mod tests {
             let key = Key::new();
             let certificate = params.self_signed(&key).expect("a certificate");
             let tls = trusting(&pem(&certificate), Some(NAME)).expect("a TLS client");
-            let client = TlsClient::build(&tls, Arc::new(IN_2030)).expect("a client");
+            let client = TlsClient::build(&tls, Arc::new(IN_2030), no_roots).expect("a client");
             let server = serve(default_provider(), &certificate, key, &[]);
             let verdict = Meeting::new(client, "192.0.2.1", None, &server).settle();
             assert_eq!(verdict, Some(expected));
@@ -1335,12 +1364,53 @@ mod tests {
             verification: Some(BackendTlsVerification::None as i32),
             ..Default::default()
         };
-        let client = TlsClient::build(&tls, Arc::new(IN_2041)).expect("a client");
+        let client = TlsClient::build(&tls, Arc::new(IN_2041), no_roots).expect("a client");
         let by = Authority::new();
         assert_eq!(
             handshake(client, "192.0.2.1", &[dns("other.internal")], &by),
             Some(Ok(()))
         );
+    }
+
+    /// Without authorities of its own a check trusts the ones of the system, which a
+    /// `ca_file` replaces: nobody asks for them then.
+    ///
+    /// TO SEE THIS RED: call `system_roots` for `CaCertificates` too in
+    /// `TlsClient::build`, or build a `NoVerification` for `SystemRoots`.
+    #[test]
+    fn the_roots_of_the_system_verify_a_check_that_names_none() {
+        let (system, other) = (Authority::new(), Authority::new());
+        let mut store = RootCertStore::empty();
+        let authority = CertificateDer::from_pem_slice(system.pem.as_bytes());
+        store
+            .add(authority.expect("a certificate"))
+            .expect("a trust anchor");
+        let store = Arc::new(store);
+        for verification in [None, Some(BackendTlsVerification::SystemRoots as i32)] {
+            let tls = BackendTlsConfig {
+                server_name: Some(NAME.to_owned()),
+                verification,
+                ca_certificates: Vec::new(),
+            };
+            let build = || {
+                let client = TlsClient::build(&tls, Arc::new(IN_2030), || Arc::clone(&store));
+                client.expect("a client")
+            };
+            for (name, by, expected) in [
+                (NAME, &system, Ok(())),
+                ("other.internal", &system, Err(ProbeFailure::Name)),
+                (NAME, &other, Err(ProbeFailure::Certificate)),
+            ] {
+                let verdict = handshake(build(), "192.0.2.1", &[dns(name)], by);
+                assert_eq!(verdict, Some(expected), "{name}");
+            }
+        }
+
+        let replaced = trusting(&other.pem, Some(NAME)).expect("a TLS client");
+        let untouched = || unreachable!("a check with authorities needs no other");
+        let client = TlsClient::build(&replaced, Arc::new(IN_2030), untouched).expect("a client");
+        let verdict = handshake(client, "192.0.2.1", &[dns(NAME)], &other);
+        assert_eq!(verdict, Some(Ok(())));
     }
 
     #[test]
@@ -1380,7 +1450,10 @@ mod tests {
                 "{name:?} is accepted, and rustls refuses it"
             );
             if is_valid {
-                assert_eq!(validate_tls_client(&config, Arc::new(IN_2030)), Ok(()));
+                assert_eq!(
+                    validate_tls_client(&config, Arc::new(IN_2030), no_roots),
+                    Ok(())
+                );
             }
             is_valid
         };
@@ -1412,7 +1485,7 @@ mod tests {
     #[test]
     fn a_client_that_cannot_be_built_says_why_without_quoting_it() {
         let build = |tls: BackendTlsConfig| {
-            let error = TlsClient::build(&tls, Arc::new(IN_2030)).expect_err("refused");
+            let error = TlsClient::build(&tls, Arc::new(IN_2030), no_roots).expect_err("refused");
             (error, error.to_string())
         };
         let pem = |pem: &str| BackendTlsConfig {
@@ -1432,6 +1505,13 @@ mod tests {
                 ..pem(&good)
             };
             assert_eq!(build(tls).0, TlsClientError::Verification);
+        }
+        for verification in [None, Some(0)] {
+            let tls = BackendTlsConfig {
+                verification,
+                ..Default::default()
+            };
+            assert_eq!(build(tls).0, TlsClientError::NoSystemRoots);
         }
         let tls = BackendTlsConfig {
             server_name: Some("not a name".to_owned()),
@@ -1550,7 +1630,7 @@ mod tests {
             80,
             check(HealthCheckMode::Tls, trusting(&by.pem, Some(NAME))),
         );
-        let mut checker = HealthChecker::<Lab>::new(Arc::new(IN_2030));
+        let mut checker = HealthChecker::<Lab>::new(Arc::new(IN_2030), no_roots());
         let start = Instant::now();
         let turn = |checker: &mut HealthChecker<Lab>, turn: u64| {
             checker.poll(&backends, &Lab, start + Duration::from_millis(turn));
@@ -1593,7 +1673,7 @@ mod tests {
         let by = Authority::new();
         let config = check(HealthCheckMode::Tls, trusting(&by.pem, Some(NAME)));
         let backends = cluster_of(200, config.to_owned());
-        let mut checker = HealthChecker::<Lab>::new(Arc::new(IN_2030));
+        let mut checker = HealthChecker::<Lab>::new(Arc::new(IN_2030), no_roots());
         let start = Instant::now();
         checker.poll(&backends, &Lab, start);
         const SMALL: &str = "a-small-cluster";
@@ -1667,7 +1747,7 @@ mod tests {
                     .insert(CLUSTER.into(), held)
             };
             hold(held);
-            let mut checker = HealthChecker::<Lab>::new(Arc::new(IN_2030));
+            let mut checker = HealthChecker::<Lab>::new(Arc::new(IN_2030), no_roots());
             let start = Instant::now();
             checker.poll(&backends, &Lab, start);
             assert_eq!(checker.in_flight.len(), MAX_TLS_LAUNCHES_PER_TURN);
@@ -1742,7 +1822,7 @@ mod tests {
                 .insert(CLUSTER.into(), held.headers().to_owned());
         };
         hold(old);
-        let mut checker = HealthChecker::<Lab>::new(Arc::new(IN_2030));
+        let mut checker = HealthChecker::<Lab>::new(Arc::new(IN_2030), no_roots());
         let start = Instant::now();
         checker.poll(&backends, &Lab, start);
         assert_eq!(checker.in_flight.len(), MAX_TLS_LAUNCHES_PER_TURN);
@@ -1765,7 +1845,7 @@ mod tests {
         let mut config = check(HealthCheckMode::Http, None);
         config.mode = 4;
         let backends = cluster_of(2, config);
-        let mut checker = HealthChecker::<Lab>::new(Arc::new(IN_2030));
+        let mut checker = HealthChecker::<Lab>::new(Arc::new(IN_2030), no_roots());
         checker.poll(&backends, &Lab, Instant::now());
         assert!(checker.in_flight.is_empty() && !checker.has_launches_left());
     }
@@ -1776,7 +1856,7 @@ mod tests {
         let by = Authority::new();
         let config = check(HealthCheckMode::Tls, trusting(&by.pem, Some(NAME)));
         let backends = cluster_of(80, config);
-        let mut checker = HealthChecker::<Lab>::new(Arc::new(IN_2030));
+        let mut checker = HealthChecker::<Lab>::new(Arc::new(IN_2030), no_roots());
         let now = Instant::now();
         checker.poll(&backends, &Lab, now);
         assert!(checker.has_launches_left() && checker.tls.contains_key(CLUSTER));
@@ -1797,7 +1877,7 @@ mod tests {
         let (by, other) = (Authority::new(), Authority::new());
         let mut config = check(HealthCheckMode::Tls, trusting(&by.pem, Some(NAME)));
         let backends = cluster_of(1, config.to_owned());
-        let mut checker = HealthChecker::<Lab>::new(Arc::new(IN_2030));
+        let mut checker = HealthChecker::<Lab>::new(Arc::new(IN_2030), no_roots());
         let now = Instant::now();
         let mut client_of = |config: &HealthCheckConfig| {
             let config = Some(config.to_owned());
@@ -1825,21 +1905,90 @@ mod tests {
     #[test]
     fn a_check_without_a_client_probes_nothing() {
         let garbage = "-----BEGIN CERTIFICATE-----\nc3ludGhldGlj\n-----END CERTIFICATE-----\n";
-        let config = check(HealthCheckMode::Https, trusting(garbage, Some(NAME)));
-        let backends = cluster_of(2, config);
-        let mut checker = HealthChecker::<Lab>::new(Arc::new(IN_2030));
-        let start = Instant::now();
-        let before = global_count(TLS_CLIENT_ERROR);
-        for turn in 0..3 {
-            checker.poll(&backends, &Lab, start + Duration::from_secs(20 * turn));
-            // Between two cycles, nothing is counted.
-            checker.poll(&backends, &Lab, start + Duration::from_secs(20 * turn));
+        // A certificate that is none, and a system that has no root.
+        for tls in [
+            trusting(garbage, Some(NAME)),
+            Some(BackendTlsConfig::default()),
+        ] {
+            let backends = cluster_of(2, check(HealthCheckMode::Https, tls));
+            let mut checker = HealthChecker::<Lab>::new(Arc::new(IN_2030), no_roots());
+            let start = Instant::now();
+            let before = global_count(TLS_CLIENT_ERROR);
+            for turn in 0..3 {
+                checker.poll(&backends, &Lab, start + Duration::from_secs(20 * turn));
+                // Between two cycles, nothing is counted.
+                checker.poll(&backends, &Lab, start + Duration::from_secs(20 * turn));
+            }
+            assert_eq!(global_count(TLS_CLIENT_ERROR) - before, 3, "one per cycle");
+            assert!(checker.in_flight.is_empty() && !checker.has_launches_left());
+            let backends = backends.borrow();
+            let mut list = backends.backends[CLUSTER].backends.iter();
+            assert!(list.all(|backend| backend.borrow().health.is_healthy()));
         }
-        assert_eq!(global_count(TLS_CLIENT_ERROR) - before, 3, "one per cycle");
-        assert!(checker.in_flight.is_empty() && !checker.has_launches_left());
-        let backends = backends.borrow();
-        let mut list = backends.backends[CLUSTER].backends.iter();
-        assert!(list.all(|backend| backend.borrow().health.is_healthy()));
+    }
+
+    /// A check that loses its authorities trusts more of them than it did, which an
+    /// operator may not have meant. It is said once, and of no other change.
+    ///
+    /// TO SEE THIS RED: leave the warning out of `HealthChecker::update_tls`, or any of its
+    /// three conditions.
+    #[test]
+    fn a_check_that_loses_its_authorities_is_told_of() {
+        let (by, other) = (Authority::new(), Authority::new());
+        let mut store = RootCertStore::empty();
+        let authority = CertificateDer::from_pem_slice(by.pem.as_bytes());
+        store
+            .add(authority.expect("a certificate"))
+            .expect("a trust anchor");
+        let store = Arc::new(store);
+
+        let given = trusting(&by.pem, Some(NAME));
+        let system = |verification: Option<BackendTlsVerification>| {
+            Some(BackendTlsConfig {
+                server_name: Some(NAME.to_owned()),
+                verification: verification.map(|verification| verification as i32),
+                ca_certificates: Vec::new(),
+            })
+        };
+        let roots = system(Some(BackendTlsVerification::SystemRoots));
+        let anyone = system(Some(BackendTlsVerification::None));
+        let changes = [
+            ("lost", &store, given.to_owned(), roots.to_owned()),
+            ("absent", &store, given.to_owned(), system(None)),
+            ("rootless", &no_roots(), given.to_owned(), roots.to_owned()),
+            (
+                "replaced",
+                &store,
+                given.to_owned(),
+                trusting(&other.pem, Some(NAME)),
+            ),
+            ("unverified", &store, given.to_owned(), anyone.to_owned()),
+            ("gained", &store, roots.to_owned(), given),
+            ("never", &store, anyone, roots),
+        ]
+        .map(|(name, store, before, after)| (name, Arc::clone(store), before, after));
+
+        let output = crate::capture_test_logs(move || {
+            for (name, store, before, after) in changes {
+                let mut checker = HealthChecker::<Lab>::new(Arc::new(IN_2030), store);
+                // The last one changes nothing.
+                for tls in [before, after.to_owned(), after] {
+                    checker.update_tls(&name.into(), &check(HealthCheckMode::Https, tls));
+                }
+            }
+            warn!("the end of the test");
+        });
+        assert!(output.contains("the end of the test"), "{output}");
+        let told = |name: &str| {
+            let warning = format!("of cluster {name} are now verified with the root certificates");
+            output.matches(&warning).count()
+        };
+        for name in ["lost", "absent"] {
+            assert_eq!(told(name), 1, "{name}: {output}");
+        }
+        for name in ["rootless", "replaced", "unverified", "gained", "never"] {
+            assert_eq!(told(name), 0, "{name}: {output}");
+        }
     }
 
     /// `alpn` wins over the `http2` of the cluster, and one value says what TLS offers, how
@@ -1860,7 +2009,7 @@ mod tests {
             config.alpn = alpn.map(|alpn| alpn as i32);
             let backends = cluster_of(1, config);
             backends.borrow_mut().set_cluster_http2(CLUSTER, http2);
-            let mut checker = HealthChecker::<Lab>::new(Arc::new(IN_2030));
+            let mut checker = HealthChecker::<Lab>::new(Arc::new(IN_2030), no_roots());
             let now = Instant::now();
             checker.poll(&backends, &Lab, now);
             assert_eq!(checker.in_flight[0].h2c, expected, "{alpn:?} {http2}");

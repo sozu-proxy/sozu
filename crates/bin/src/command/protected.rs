@@ -57,10 +57,10 @@ use sozu_command_lib::{
     },
     state::ConfigState,
 };
-use sozu_lib::{clock, health_check::validate_tls_client};
+use sozu_lib::{clock, health_check::validate_tls_client, system_roots};
 
 use crate::command::{
-    requests::{AuditErrorCode, ReloadAudit, audit_protected_health_check},
+    requests::{AuditErrorCode, ReloadAudit, audit_protected_health_check, judge_tls_client},
     server::{MessageClient, Server, ServerState, UNCONFIRMED_WORKER_EXIT, WorkerId},
     sessions::{ClientIdentity, ClientSession, OptionalClient, sanitize_for_audit_kv},
     tasks::{
@@ -1197,9 +1197,13 @@ fn begin_change(
         conclude_err(server, client, origin, reason);
         return;
     }
-    if let Err(error) = validate_tls_client(&order.config, clock::tls_time()) {
+    // A configuration file says more than this check: a system without roots does not
+    // end its reload, nor the start.
+    let needs_roots = matches!(origin, Origin::Order(_));
+    let verdict = validate_tls_client(&order.config, clock::tls_time(), system_roots::shared);
+    if let Err(reason) = judge_tls_client(&cluster, verdict, needs_roots) {
         origin.blame(AuditErrorCode::InvalidInput);
-        conclude_err(server, client, origin, error.to_string());
+        conclude_err(server, client, origin, reason);
         return;
     }
     if server.protected.key.is_none() {

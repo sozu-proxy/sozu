@@ -1,8 +1,8 @@
 # `crates/testing/e2e/assets/health_tls/`: backends of TLS health checks
 
 Throwaway certificates for the backends that the TLS health check tests spin up:
-`crates/testing/e2e/src/tests/health_check_tls_tests.rs`, and the simulation
-`crates/testing/sim/tests/health_check_walk.rs`. No build of Sōzu embeds them, and no
+`crates/testing/e2e/src/tests/health_check_tls_tests.rs`, `crates/bin/tests/system_roots_e2e.rs`
+and the simulation `crates/testing/sim/tests/health_check_walk.rs`. No build of Sōzu embeds them, and no
 deployment may use them: the key is public.
 
 All the leaves share `key.pem`. It is an RSA key, whose signatures all have one length: two

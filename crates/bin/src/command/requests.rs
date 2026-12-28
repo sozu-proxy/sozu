@@ -43,10 +43,11 @@ use sozu_command_lib::{
 };
 use sozu_lib::{
     ListenerError, clock,
-    health_check::validate_tls_client,
+    health_check::{TlsClientError, validate_tls_client},
     metrics::METRICS,
     protocol::kawa_h1::answers::{HttpAnswers, merge_legacy_into_map},
     router::{MAX_HOSTNAME_LENGTH, pattern_trie::TrieNode, render_hsts},
+    system_roots,
     tls::build_validated_certificate,
 };
 use tempfile::NamedTempFile;
@@ -4430,25 +4431,70 @@ fn validate_certificate_request(request: &RequestType) -> Result<(), String> {
 /// [`HttpAnswers`] builder. Otherwise a rejected cluster upsert has already
 /// replaced the cluster in main and worker configuration state when the
 /// runtime discovers the malformed template.
-///
-/// The health check of a cluster, set with it or by itself, may need a TLS
-/// client: a worker has to be able to build it, or the cluster would lose the
-/// probes it had.
 fn validate_cluster_request(request: &RequestType) -> Result<(), String> {
-    let health_check = match request {
-        RequestType::AddCluster(cluster) => cluster.health_check.as_ref(),
-        RequestType::SetHealthCheck(set) => Some(&set.config),
-        _ => return Ok(()),
-    };
-    if let Some(health_check) = health_check.filter(|check| check.tls.is_some()) {
-        // Its shape first, whose errors say what to change. The state checks it again.
-        validate_health_check_config(health_check)?;
-        validate_tls_client(health_check, clock::tls_time()).map_err(|error| error.to_string())?;
+    if !matches!(request, RequestType::AddCluster(_)) {
+        return Ok(());
     }
 
     HttpAnswers::templates(&answer_pages(request))
         .map(|_| ())
         .map_err(|(name, error)| ListenerError::TemplateParse(name, error).to_string())
+}
+
+/// Check that a worker can build the TLS client of a health check, set with its cluster or
+/// by itself. The cluster would otherwise lose the probes it had. [`judge_tls_client`]
+/// says when a system without roots is one more reason to refuse.
+fn validate_health_check_request(
+    request: &RequestType,
+    origin: RequestOrigin,
+) -> Result<(), String> {
+    let (cluster_id, health_check, needs_roots) = match request {
+        RequestType::AddCluster(cluster) => {
+            (&cluster.cluster_id, cluster.health_check.as_ref(), false)
+        }
+        RequestType::SetHealthCheck(set) => {
+            let is_live = origin == RequestOrigin::Authored;
+            (&set.cluster_id, Some(&set.config), is_live)
+        }
+        _ => return Ok(()),
+    };
+    let Some(health_check) = health_check.filter(|check| check.tls.is_some()) else {
+        return Ok(());
+    };
+    // Its shape first, whose errors say what to change. The state checks it again.
+    validate_health_check_config(health_check)?;
+    let verdict = validate_tls_client(health_check, clock::tls_time(), system_roots::shared);
+    let outcome = judge_tls_client(cluster_id, verdict, needs_roots);
+    debug_assert!(
+        verdict.is_err() || outcome.is_ok(),
+        "a client that can be built is never refused"
+    );
+    debug_assert!(
+        outcome.is_err() || matches!(verdict, Ok(()) | Err(TlsClientError::NoSystemRoots)),
+        "only the lack of roots is forgiven"
+    );
+    outcome
+}
+
+/// What the main process makes of a TLS client that it tried to build.
+///
+/// A client that relies on the roots of a system that has none is a fault of the
+/// machine, not of the order. An order for the health check alone is refused for it
+/// (`needs_roots`), since it would do nothing. What also says how to serve the cluster,
+/// in a configuration file, a saved state or an `AddCluster`, is accepted with a warning:
+/// the workers send no probe, and the traffic goes on.
+pub(crate) fn judge_tls_client(
+    cluster_id: &str,
+    verdict: Result<(), TlsClientError>,
+    needs_roots: bool,
+) -> Result<(), String> {
+    match verdict {
+        Err(error @ TlsClientError::NoSystemRoots) if !needs_roots => {
+            warn!("no probe will be sent to cluster {}: {}", cluster_id, error);
+            Ok(())
+        }
+        verdict => verdict.map_err(|error| error.to_string()),
+    }
 }
 
 /// The custom answer pages a listener or a cluster order carries, by status,
@@ -4541,6 +4587,7 @@ fn validate_request(request: &RequestType, origin: RequestOrigin) -> Result<(), 
         validate_replayable(request)?;
     }
     validate_cluster_request(request)?;
+    validate_health_check_request(request, origin)?;
     validate_listener_request(request)?;
     validate_certificate_request(request)?;
     if origin == RequestOrigin::Authored {
@@ -11289,7 +11336,8 @@ mod health_check_tls_tests {
     };
 
     use super::{
-        RequestOrigin, load_state_rollback_tests::create_test_hub, validate_request,
+        RequestOrigin, TlsClientError, judge_tls_client,
+        load_state_rollback_tests::create_test_hub, system_roots, validate_request,
         validate_tls_client,
     };
 
@@ -11327,7 +11375,7 @@ mod health_check_tls_tests {
     /// A check that no worker could probe with never reaches one, whichever order
     /// brings it, live or saved.
     ///
-    /// TO SEE THIS RED: leave `validate_tls_client` out of `validate_cluster_request`.
+    /// TO SEE THIS RED: leave `validate_tls_client` out of `validate_health_check_request`.
     #[test]
     fn a_tls_client_that_no_worker_can_build_is_refused() {
         use sozu_command_lib::config::validate_health_check_config;
@@ -11352,16 +11400,41 @@ mod health_check_tls_tests {
             }
         }
         let time = sozu_lib::clock::tls_time();
-        assert!(validate_tls_client(&HealthCheckConfig::default(), time).is_ok());
+        let untouched = || unreachable!("a check without TLS needs no root");
+        assert!(validate_tls_client(&HealthCheckConfig::default(), time, untouched).is_ok());
 
-        // A client that leaves `verification` out reads what to set.
+        // A client that leaves `verification` out relies on the roots of the system.
         let mut unsaid = trusting(AUTHORITY);
         let tls = unsaid.tls.as_mut().unwrap();
         tls.verification = None;
         tls.ca_certificates.clear();
-        let order = RequestType::AddCluster(cluster(unsaid));
-        let error = validate_request(&order, RequestOrigin::Authored).unwrap_err();
-        assert!(error.to_string().contains("set ca_file"), "{error}");
+        let order = RequestType::AddCluster(cluster(unsaid.to_owned()));
+        assert_eq!(validate_request(&order, RequestOrigin::Authored), Ok(()));
+        let order = RequestType::SetHealthCheck(SetHealthCheck {
+            cluster_id: "app".to_owned(),
+            config: unsaid,
+        });
+        assert_eq!(validate_request(&order, RequestOrigin::Replayed), Ok(()));
+        // The machine that runs this test may have none.
+        let verdict = validate_request(&order, RequestOrigin::Authored);
+        assert_eq!(verdict.is_ok(), !system_roots::shared().is_empty());
+    }
+
+    /// Without a root on the system, only an order that would do nothing is refused.
+    /// `crates/bin/tests/system_roots_e2e.rs` has the orders themselves.
+    ///
+    /// TO SEE THIS RED: leave the first arm of `judge_tls_client` out, or its guard.
+    #[test]
+    fn a_system_without_roots_refuses_a_health_check_and_not_a_cluster() {
+        let rootless = Err(TlsClientError::NoSystemRoots);
+        assert_eq!(judge_tls_client("app", rootless, false), Ok(()));
+        let reason = judge_tls_client("app", rootless, true).unwrap_err();
+        assert!(reason.contains("which has none"), "{reason}");
+        for needs_roots in [false, true] {
+            assert_eq!(judge_tls_client("app", Ok(()), needs_roots), Ok(()));
+            let broken = Err(TlsClientError::TrustAnchor);
+            assert!(judge_tls_client("app", broken, needs_roots).is_err());
+        }
     }
 
     /// `sozu cluster h2` and `sozu cluster connection-attempts` ask for a cluster,

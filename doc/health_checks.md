@@ -404,7 +404,7 @@ value_file = "/run/secrets/sozu-probe-authorization"
 | `port`                | u32      | —        | Port the probe dials on the backend's IP address, in `1-65535`, in both modes. Unset = the backend's data port. Refused with a `unix_path` backend in the cluster. |
 | `tls`                 | bool     | `false`  | Probe inside TLS: an HTTPS request in `HTTP` mode, a TLS handshake in `TCP` mode (see [Probes inside TLS](#probes-inside-tls)). The four keys below are refused without it. |
 | `sni`                 | string   | —        | The DNS name the certificate must be valid for, also sent as SNI and as `Host` (`:authority`). Not an IP address, and no wildcard. Unset = the certificate must be valid for the IP address of each backend. |
-| `ca_file`             | string   | —        | PEM file of the certificate authorities to trust, at most 64 KiB. Required unless `verify = "none"`, and refused with it. |
+| `ca_file`             | string   | —        | PEM file of the certificate authorities to trust in place of the ones of the system, at most 64 KiB. Refused with `verify = "none"`. Unset = [the roots of the system](#the-roots-of-the-system). |
 | `verify`              | string   | `"required"` | `"required"` or `"none"`, which accepts any certificate and is refused with `headers`. |
 | `alpn`                | string   | —        | `HTTP` mode: `"http/1.1"` or `"h2"`, the HTTP version of the probe. Unset = the one that the `http2` flag of the cluster gives. |
 | `headers`             | [table]  | `[]`     | `HTTP` mode: extra request headers, each `{ name, value_file }`, sent in order (see [Custom request headers](#custom-request-headers)). Refused in `TCP` mode. |
@@ -468,14 +468,14 @@ and `Host` is `ip:port`. Sōzu logs a warning when it loads such a check, becaus
 certificates name an address. A `unix_path` backend has none, so a check that verifies
 one needs an `sni`: the two are refused together, in either order.
 
-**Whom to trust.** `ca_file` holds the certificates of the authorities, in PEM. Only
+**Whom to trust.** Without `ca_file`, the authorities that the system trusts (see
+[below](#the-roots-of-the-system)). `ca_file` replaces them, it does not add to them. It
+holds the certificates of the authorities, in PEM. Only
 these are kept, without the comments around them, and a file that has another PEM block,
 such as a private key, is refused. The intermediate certificates must come from the
 backend. For a self-signed backend, give its own certificate, which must not be marked
 as an authority: `openssl req -x509` marks it `CA:TRUE` by default, and the probe
-refuses it. There is no default: the authorities of the system are not supported, and a
-check that verifies without `ca_file` is refused. The file is read when the
-configuration is loaded or the command is run, and only its certificates go to the
+refuses it. The file is read when the configuration is loaded or the command is run, and only its certificates go to the
 workers, which never open it. Write an absolute path: a relative one starts from the
 working directory of the process that reads it, not from the directory of the
 configuration file. Every `sozu` command that loads the configuration file reads it too.
@@ -511,6 +511,36 @@ passes over HTTP/1.1.
 - **Whether traffic stops.** When every backend of a cluster fails its checks, because of
   a wrong `ca_file` for instance, Sōzu still sends traffic to them unless the cluster has
   `fail_open = false` (see [Design considerations](#design-considerations)).
+
+#### The roots of the system
+
+A check without `ca_file` accepts a backend whose certificate comes from any public
+authority. That suits a backend with a public certificate and an `sni`. For an internal
+authority, a `ca_file` that holds it alone trusts fewer people. Sōzu logs a warning when
+such a check has no `sni`, since any public authority can then vouch for the address, and
+when a check that had a `ca_file` loses it.
+
+Every worker reads the store of the platform once, before it serves (`/etc/ssl/certs` or
+`/etc/pki/tls`, depending on the distribution), and shares it between its health checks.
+Every certificate of the PEM files in these directories is trusted, whatever the name of
+the file and even when the certificate is not marked as an authority: keep the
+certificates of servers out of them. Two environment variables of the main process, which
+the workers inherit, replace this store: `SSL_CERT_FILE`, a PEM file, and `SSL_CERT_DIR`,
+a list of directories. Unlike OpenSSL, where each replaces only its own default, one of
+them alone replaces both the file and the directories of the platform. A worker logs how many certificates it loaded and from where, and warns when
+some of them cannot be read or used, without naming them.
+
+- **After a root was added or removed**, run `sozu upgrade`, which replaces the main
+  process and the workers, or restart Sōzu. `sozu reload` does not read the store again.
+- **Without any root**, as in a container without the `ca-certificates` package, the main
+  process refuses `sozu cluster health-check set`: install the package or give a
+  `--ca-file`. A configuration file, a saved state or another change of the cluster is
+  accepted with a warning, so that the traffic is served. The workers send no probe for
+  this check, log an error, count `health_check.tls_client_error`, and leave the health
+  of the backends as it was. The image built by the [Dockerfile](../Dockerfile) has the
+  package.
+
+#### What a handshake costs
 
 A handshake costs a worker a fraction of a millisecond (0.3 to 0.9 ms with an RSA
 certificate of 2048 bits, measured on a busy machine by
@@ -600,7 +630,7 @@ the two flags collided and every `health-check set` invocation panicked.
 | `--port`                | no       | —       | Port the probe dials on the backend's IP address, `1-65535`. Unset = the data port. Refused with `unix_path`. |
 | `--tls`                 | no       | —       | Probe inside TLS, in either mode. See [Probes inside TLS](#probes-inside-tls). The four flags below need it. |
 | `--sni`                 | no       | —       | The DNS name the certificate must be valid for, also sent as SNI and `Host`. Unset = the IP address of each backend. |
-| `--ca-file`             | no       | —       | PEM file of the certificate authorities to trust, at most 64 KiB. Required unless `--verify none`. With `--header-file` it is read twice, so it cannot be a pipe. |
+| `--ca-file`             | no       | —       | PEM file of the certificate authorities to trust in place of the ones of the system, at most 64 KiB. Refused with `--verify none`. Unset = [the roots of the system](#the-roots-of-the-system). With `--header-file` it is read twice, so it cannot be a pipe. |
 | `--verify`              | no       | `required` | `required`, or `none` to accept any certificate. |
 | `--alpn`                | no       | —       | `http/1.1` or `h2`. Unset = as the backends of the cluster. Refused in `tcp` mode. |
 | `--header-file`         | no       | —       | `NAME=PATH`: send the header `NAME` on every HTTP probe, its value read from the file `PATH` (`-` reads standard input, at most once). Repeatable, up to 32. See [Custom request headers](#custom-request-headers). |
@@ -640,7 +670,7 @@ before its value was provided, shows as `<name>: (no fingerprint)`. It never
 shows a value (see
 [Custom request headers](#custom-request-headers)). The `mode` column shows `https` or
 `tls` for a probe inside TLS, and the `tls` column what it verifies: the `sni`, or
-`backend ip`, with the number of certificates of `ca_file`, or `not verified`. The
+`backend ip`, with the number of certificates of `ca_file`, `system roots`, or `not verified`. The
 answer never holds these certificates, not even in JSON.
 
 When `--id` is provided, only the health check for that cluster is shown. When
@@ -832,7 +862,9 @@ health check keeps it, as long as the names, the fingerprints, `mode`, `tls`, `s
 these, or a `uri` so long that the request no longer fits in one HTTP/2 frame, drops the
 values from the main process and from the workers, and the check sends no probe until
 they are given again. A value given for an HTTPS probe is so never sent in cleartext, nor
-to a backend that another authority vouches for.
+to a backend that an authority outside `ca_file` vouches for. Without `ca_file`, the value
+goes to any backend that one of [the roots of the system](#the-roots-of-the-system)
+vouches for, for the `sni` or the address that the check verifies.
 
 ### What is stored, shown and logged
 
@@ -967,7 +999,7 @@ Sōzu exposes the following health check metrics:
 | `health_check.success`          | counter | Total number of successful health check responses.                                                                                                                                                                                                                                                                                                  |
 | `health_check.failure`          | counter | Total number of failed health check attempts.                                                                                                                                                                                                                                                                                                       |
 | `health_check.missing_secret`   | counter | Check cycles that sent no probe because the health check names [custom headers](#custom-request-headers) whose values this worker does not hold. Neither a success nor a failure.                                                                                                                                                                   |
-| `health_check.tls_client_error` | counter | Check cycles that sent no probe because this worker cannot build the TLS client of the health check. The worker logs an error, and the health of the backends does not change. The main process refuses such a check first, so this counts a worker that differs from it. |
+| `health_check.tls_client_error` | counter | Check cycles that sent no probe because this worker cannot build the TLS client of the health check. The worker logs an error, and the health of the backends does not change. The main process refuses such a check first, so this counts a worker that differs from it, or a system without [roots](#the-roots-of-the-system) for a check that a configuration file, a saved state or another change of the cluster brought. |
 | `health_check.up`               | counter | Number of healthy transitions (unhealthy → healthy).                                                                                                                                                                                                                                                                                                |
 | `health_check.down`             | counter | Number of unhealthy transitions (healthy → unhealthy).                                                                                                                                                                                                                                                                                              |
 | `health_check.healthy_backends` | gauge   | Healthy backends per cluster — labelled with `cluster_id`. Updated after every probe-result update for clusters with at least one configured backend (including `0` when all backends are unhealthy, so dashboards can detect universal-outage / fail-open), and once more when the health check is removed. The label was missing in earlier releases and per-cluster values overwrote each other. |
