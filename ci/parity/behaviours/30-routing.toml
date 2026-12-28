@@ -93,6 +93,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "An explicit priority ranks the rules of `PRE`, of `POST` or of one host name of the tree before anything else"
+tests = []
+gap = "The initial state had no priority. `a_priority_beats_the_order_of_addition`, `a_priority_beats_predicates_a_longer_prefix_and_an_exact_method`, `a_priority_beats_the_spelling_of_the_hostname`, `a_priority_does_not_cross_positions_nor_the_hostnames_of_the_trie` and `rules_of_one_priority_keep_their_historical_precedence` came with it, and the simulation `router_walk` plays it since."
+
+[[behaviour]]
 name = "A path that another decoding would send to a protected rule is refused, never misrouted"
 tests = [
   "sozu_lib::router::canonical_path::tests::*",

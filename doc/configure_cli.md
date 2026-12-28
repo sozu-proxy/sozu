@@ -144,7 +144,7 @@ To route only the requests that carry a header to a cluster — a canary by
 header, for instance — add one `--match-header <match>=<name>[=<value>]` per
 predicate, where `<match>` is `exact`, `regex` (anchored at both ends) or
 `present` (no value). Every predicate must hold, and the frontend outranks the
-predicate-free ones of its hostname:
+predicate-free ones of its hostname that have the same priority:
 
 ```bash
 sozu --config /etc/sozu/config.toml frontend http add --address 0.0.0.0:80 --hostname <my_cluster_hostname> --match-header exact=X-Canary=always id <my_canary_cluster_id>
@@ -166,6 +166,21 @@ broken endpoint fenced off while the rest of the host keeps working — set
 ```bash
 sozu --config /etc/sozu/config.toml frontend http add --address 0.0.0.0:80 --hostname <my_cluster_hostname> --path-prefix /broken --redirect answer --answer-status 500 id <my_cluster_id>
 ```
+
+To say which frontend answers when several match a request, add
+`--priority <n>`. The highest value answers; a frontend without the option has
+the priority 0, and a negative value ranks after it. Raise the frontend that
+protects a path, never the open one:
+
+```bash
+sozu --config /etc/sozu/config.toml frontend http add --address 0.0.0.0:80 --hostname <my_cluster_hostname> --path-prefix /admin --priority 10 id <my_admin_cluster_id>
+```
+
+`frontend https add` takes it too. `frontend http remove` and
+`frontend https remove` do not need it. To change a priority, remove the frontend
+and add it again: in between, the next matching frontend answers its requests.
+Upgrade the main process and every worker before you use it. See "Explicit priority" in
+[`configure.md`](./configure.md).
 
 ### Add https frontend
 
