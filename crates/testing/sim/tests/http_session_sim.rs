@@ -1584,8 +1584,10 @@ impl World {
         let fresh = client.work.turns.back().is_none_or(|it| it.age < silence)
             && client.idle(number, &self.exchanges) < silence;
         client.work.reaches(received);
-        // Whatever came of its silence has arrived too, unless the silence is younger.
-        if client.served && fresh && connection.unsent == 0 && ending.is_none() {
+        // Whatever came of its silence has arrived too, unless the silence is younger, or some
+        // of it had no room and waits for the next turn.
+        let all = connection.unsent == 0 && !client.work.choked;
+        if client.served && fresh && all && ending.is_none() {
             (client.served, client.silent) = (false, false);
         }
         if let Some(ending) = ending {
