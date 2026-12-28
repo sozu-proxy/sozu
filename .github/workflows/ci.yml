@@ -876,8 +876,8 @@ jobs:
   # 3.51GB in total — a third of what one `pipeline` cell reaches, well
   # under the 8Gi ephemeral-storage limit described at the top of this file,
   # so this job needs none of the target-pruning the cells do. The steps on
-  # `kawa` and on the Pulsar commands of `sozu` came later and are not in
-  # these numbers.
+  # `kawa` and on the connector and exporter commands of `sozu` came later and
+  # are not in these numbers.
   vendored-crates:
     name: In-tree crates (client, connectors, poule, kawa)
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
@@ -947,17 +947,26 @@ jobs:
           cargo clippy --locked --all-targets --all-features ${{ env.PACKAGES }} -- -D warnings
           cargo test --locked --all-features ${{ env.PACKAGES }} --verbose
 
-      # `sozu exporter pulsar` and `sozu connector pulsar` run the code of
-      # `sozu-pulsar-connector` in the binary of the proxy. No cell of the
-      # matrix enables their two features and `cargo doc` checks no function
-      # body, so this step alone sees a change of the connector break the
-      # binary. It also compiles `sozu-lib`, which the crates above do not
-      # reach. The tests stop at `--lib`: the two features change nothing in
-      # `crates/bin/tests/`, which the cells of the matrix run.
-      - name: Lint and test the Pulsar commands of sozu
+      # `sozu connector pki`, `sozu connector pulsar` and `sozu exporter pulsar`
+      # run the code of these crates in the binary of the proxy. No cell of the
+      # matrix enables their features and `cargo doc` checks no function body,
+      # so this step alone sees a change of a connector break the binary. It
+      # also compiles `sozu-lib`, which the crates above do not reach.
+      #
+      # Each feature is linted alone too: with the others beside it, a `#[cfg]`
+      # that forgets one of them still compiles. In `crates/bin/tests/`, the
+      # features change the two targets named here only: the cells of the matrix
+      # run all of that directory without them.
+      #
+      # The tests run with one feature too: `a_connector_needs_its_own_feature`
+      # can only fail in a build that has one connector and not the other.
+      - name: Lint and test the connector and exporter commands of sozu
         run: |
-          cargo clippy --locked --all-targets -p sozu --features exporter-pulsar,connector-pulsar -- -D warnings
-          cargo test --locked -p sozu --features exporter-pulsar,connector-pulsar --lib --verbose
+          for features in connector-pki connector-pulsar exporter-pulsar connector-pki,connector-pulsar,exporter-pulsar; do
+            cargo clippy --locked --all-targets -p sozu --features $features -- -D warnings
+          done
+          cargo test --locked -p sozu --features connector-pki --lib --test documented_commands --verbose
+          cargo test --locked -p sozu --features connector-pki,connector-pulsar,exporter-pulsar --lib --test documented_commands --test connector_pki_log_target --verbose
 
       - name: Lint kawa
         run: |
