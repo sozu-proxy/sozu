@@ -16,7 +16,8 @@
 //! - `editor::HttpContext` — per-request state plus the Kawa parser
 //!   callbacks that rewrite `Forwarded` / `X-Forwarded-*` / `Sozu-Id`;
 //! - `parser::hostname_and_port` — the authority splitter used by the mux
-//!   router, beside `parser::Method`, the method enum of `kawa`.
+//!   router, beside `parser::Method`, the method enum of `kawa`, and
+//!   `parser::selected_scanner`, how `kawa` scans a head on this processor.
 //!
 //! Long-form map: `crates/lib/src/protocol/kawa_h1/LIFECYCLE.md`.
 

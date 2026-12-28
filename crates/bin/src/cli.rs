@@ -9,6 +9,7 @@ use sozu_command_lib::{
     },
     trusted_sources::IpNetwork,
 };
+use sozu_lib::protocol::kawa_h1::parser::selected_scanner;
 
 #[derive(Parser, PartialEq, Eq, Clone, Debug)]
 #[clap(author, version, about)]
@@ -37,6 +38,23 @@ pub struct Args {
     #[clap(subcommand)]
     pub cmd: SubCmd,
 }
+
+/// What `sozu --version` prints behind the name: the version, the features in the
+/// binary, and what this processor makes of `simd`.
+fn long_version(features: &str) -> String {
+    format!(
+        "{} ({})\n{}\n{}{}",
+        env!("CARGO_PKG_VERSION"),
+        env!("SOZU_BUILD_GIT"),
+        features,
+        SCANNER_LABEL,
+        selected_scanner(),
+    )
+}
+
+/// The start of the line of `sozu --version` that names the scanner in use:
+/// `sse4.2`, `neon`, or `scalar`.
+const SCANNER_LABEL: &str = "HTTP/1 scan on this processor: ";
 
 impl paw::ParseArgs for Args {
     type Error = std::io::Error;
@@ -72,12 +90,7 @@ impl paw::ParseArgs for Args {
             plain_features.to_owned()
         };
 
-        let long_version = format!(
-            "{} ({})\n{}",
-            env!("CARGO_PKG_VERSION"),
-            env!("SOZU_BUILD_GIT"),
-            features,
-        );
+        let long_version = long_version(&features);
 
         // clap requires &'static str for long_version. This intentional leak occurs once
         // during argument parsing (~300 bytes) and lasts for the process lifetime.
@@ -3609,6 +3622,50 @@ mod tests {
             assert!(
                 named.contains(&feature),
                 "`{feature}` is not in the output of `sozu --version`: {named:?}"
+            );
+        }
+    }
+
+    /// `simd` in the features says what is in the binary, and the last line of
+    /// `sozu --version` what this processor runs: the same package runs on
+    /// processors with SSE4.2 and on others.
+    ///
+    /// TO SEE THIS RED: write `"scalar"` in place of `selected_scanner()` in
+    /// `long_version`, on a processor with a vector scan. Measured on 2026-12-28:
+    /// `left: Some("scalar")`, `right: Some("sse4.2")`.
+    #[test]
+    fn the_version_names_the_scanner_of_this_processor() {
+        use super::{SCANNER_LABEL, long_version};
+
+        let features = env!("SOZU_BUILD_FEATURES");
+        let has_vector_scan = cfg!(any(
+            target_arch = "x86_64",
+            all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            )
+        ));
+        let is_reported = features.split(' ').any(|flag| flag == "+simd");
+        assert_eq!(is_reported, cfg!(feature = "simd") && has_vector_scan);
+
+        #[cfg(target_arch = "x86_64")]
+        let vector = std::is_x86_feature_detected!("sse4.2").then_some("sse4.2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let vector = has_vector_scan.then_some("neon");
+
+        let version = long_version(features);
+        let lines: Vec<&str> = version.lines().collect();
+        assert_eq!(lines.len(), 3, "{version}");
+        assert_eq!(lines[1], features);
+        let scanner = lines[2].strip_prefix(SCANNER_LABEL);
+        if is_reported {
+            assert_eq!(scanner, Some(vector.unwrap_or("scalar")));
+        } else {
+            // Another package of the same command may turn `kawa/simd` on.
+            assert!(
+                scanner == Some("scalar") || (scanner.is_some() && scanner == vector),
+                "{version}"
             );
         }
     }

@@ -26,12 +26,20 @@
 
 - Sōzu no longer forwards `Proxy-Connection` to an HTTP/1.1 backend, as RFC 9110 §7.6.1 has a proxy do. Some servers read this field, which was never standard, as `Connection`. An HTTP/2 backend never received it.
 
+<!-- changelog-slot:runtime-simd -->
+
+### Changed
+
+- The published binaries of Sōzu (the archives, the Docker image, the RPM and Arch packages) and its default build scan the heads of HTTP/1 requests and responses 16 bytes at a time: with SSE4.2 when the processor has it, which Sōzu asks when it runs, and with NEON on aarch64. A processor without SSE4.2 runs the same binary and scans byte by byte, as every published binary did ([#2057](https://github.com/sozu-proxy/sozu/issues/2057)). No message is read in another way. The `simd` feature no longer needs `RUSTFLAGS`, and `sozu --version` has a new last line, which names the scan of this processor: `sse4.2`, `neon` or `scalar`.
+
+  **Upgrade note.** `simd` is now a default feature of `sozu`. A build with `--no-default-features` has to name it, as it does the allocator: `--no-default-features --features jemallocator,simd,crypto-ring`. `sozu --version` reports `-simd` on a target for which there is no vector scan.
+
 <!-- changelog-slot:short-http2-frames -->
 
 ### Fixed
 
 - An HTTP/2 DATA or HEADERS frame that is too short for the pad length or the priority that its flags announce ends the connection with `FRAME_SIZE_ERROR`, as RFC 9113 §4.2 wants. Sōzu closed it with `PROTOCOL_ERROR`, in its GOAWAY frame and in `h2.goaway.sent.<code>`.
-- `kawa` built with `simd` for a processor with SSE4.2 no longer reads outside its input when a function of `kawa::h1::parser::primitives` is called on an empty slice that points nowhere, such as `&[]`, which crashed the program. Sōzu never does: `kawa::h1::parse` stops before that.
+- `kawa` with its `simd` feature no longer reads outside its input when a function of `kawa::h1::parser::primitives` is called on an empty slice that points nowhere, such as `&[]`, which crashed a program compiled with `RUSTFLAGS="-C target-feature=+sse4.2"`. Sōzu never does: `kawa::h1::parse` stops before that.
 
 <!-- changelog-slot:head-that-fits-without-its-version -->
 
@@ -665,7 +673,7 @@
 
 ### Added
 
-- `kawa` documents its Cargo features and has an example, `cargo run -p kawa --example forward_request`, which reads an HTTP/1.1 request from a socket, edits its head and forwards it ([CleverCloud/kawa#10](https://github.com/CleverCloud/kawa/issues/10), [CleverCloud/kawa#14](https://github.com/CleverCloud/kawa/issues/14)). `doc/getting_started.md` says which `RUSTFLAGS` the `simd` feature of `sozu` needs to take effect.
+- `kawa` documents its Cargo features and has an example, `cargo run -p kawa --example forward_request`, which reads an HTTP/1.1 request from a socket, edits its head and forwards it ([CleverCloud/kawa#10](https://github.com/CleverCloud/kawa/issues/10), [CleverCloud/kawa#14](https://github.com/CleverCloud/kawa/issues/14)).
 
 ### Removed
 

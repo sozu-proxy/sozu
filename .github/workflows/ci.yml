@@ -60,7 +60,7 @@ concurrency:
 # Cloud (label `clever-sozu`): a fixed pool, one job per machine at a time, so
 # a job waits for a free machine instead of failing. The two `proc-observer`
 # jobs, `systemd-hardening` and `dockerhub` stay on GitHub-hosted runners for
-# those four reasons.
+# those four reasons, and `kawa-aarch64` because it needs an ARM machine.
 #   - GitHub runs at most 20 of its own machines at a time for this repository,
 #     all workflows together. On 2026-12-24, 26 pull requests pushed within
 #     25 minutes left up to 400 such jobs waiting, and a merge group waited 22
@@ -362,8 +362,9 @@ jobs:
       matrix:
         include:
           # `msrv-bare` baseline: only the workspace defaults
-          # (`jemallocator + crypto-aws-lc-rs`). Catches breakage when the
-          # optional features (`opentelemetry`, `splice`, `simd`) are
+          # (`jemallocator + crypto-aws-lc-rs + simd` for `sozu`, the provider
+          # alone for `sozu-lib` and `sozu-e2e`). Catches breakage when the
+          # optional features (`opentelemetry`, `splice`) are
           # *off* and only the default-features path is built. Mirrors
           # `cargo install sozu` for a fresh user install.
           - &msrv-bare
@@ -972,38 +973,42 @@ jobs:
           cargo test --locked -p sozu --features connector-pki,exporter-prometheus --lib --test documented_commands --verbose
           cargo test --locked -p sozu --features connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar --lib --test documented_commands --test connector_pki_log_target --test exporter_prometheus_log_target --verbose
 
+      # The third set is that of the `sozu` binary.
       - name: Lint kawa
         run: |
-          for features in "" --no-default-features --all-features; do
+          for features in "" --no-default-features "--no-default-features --features simd" --all-features; do
             cargo clippy --locked -p kawa --all-targets $features -- -D warnings
           done
 
       # In release because `bench_long` and `bench_short` parse ten million
-      # requests each, and with SSE4.2 because the `simd` parser, on by default,
-      # is only compiled for a target that has it.
+      # requests each. `simd` is on by default, and the parser takes SSE4.2 when
+      # the processor has it: no `RUSTFLAGS`, which would leave it nothing to
+      # choose. With `KAWA_REQUIRE_SIMD`, the tests that compare the vector scan
+      # with the scalar one fail on a machine where only the second would run.
       - name: Test kawa
         env:
-          RUSTFLAGS: -C target-feature=+sse4.2
+          KAWA_REQUIRE_SIMD: '1'
         run: cargo test --locked -p kawa --release --verbose
 
-      # The step above scans with SSE4.2 in the tolerant parser, and the step
-      # below does without. This is the parser of a Sōzu built with `simd`.
+      # The step above has the tolerant parser. This is the one that Sōzu ships.
       - name: Test kawa (the strict parser with SSE4.2)
         env:
-          RUSTFLAGS: -C target-feature=+sse4.2
+          KAWA_REQUIRE_SIMD: '1'
         run: cargo test --locked -p kawa --no-default-features --features simd --verbose -- --skip bench_
 
-      - name: Test kawa (--no-default-features, --all-features)
+      # Without `simd`, the scan of a processor that has no vector one.
+      - name: Test kawa (the scalar scan, strict and tolerant)
         run: |
-          for features in --no-default-features --all-features; do
-            cargo test --locked -p kawa $features --verbose -- --skip bench_
+          for features in "" "--features tolerant-parsing,rc-alloc"; do
+            cargo test --locked -p kawa --no-default-features $features --verbose -- --skip bench_
           done
 
       # kawa keeps the MSRV it is published with, lower than the workspace's.
       # It is built from a copy, because Cargo 1.80.0 cannot read a workspace
       # with edition 2024 members, and with dependencies that still support
       # 1.80.0, or a release of `log` could turn this job red.
-      - name: Build kawa on its MSRV (1.80.0)
+      - &kawa-msrv
+        name: Build kawa on its MSRV (1.80.0)
         env:
           CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
         run: |
@@ -1016,6 +1021,41 @@ jobs:
             cargo +1.80.0 build --locked $features
           done
 
+  # The archives for aarch64 scan HTTP/1 heads with NEON, code that no x86_64
+  # machine compiles. `kawa` alone holds it and needs neither `protoc` nor
+  # `cmake`, so this job runs on a pull request too, like `vendored-crates`. Its
+  # runner is the one that `release.yml` builds those archives on. No cache:
+  # `kawa` has a handful of dependencies.
+  kawa-aarch64:
+    name: kawa on aarch64 (NEON)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Install rust 1.98.0
+        uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
+
+      - name: Lint kawa
+        run: |
+          for features in "" "--no-default-features --features simd"; do
+            cargo clippy --locked -p kawa --all-targets $features -- -D warnings
+          done
+
+      # The tolerant parser, then the strict one, which Sōzu ships.
+      - name: Test kawa
+        env:
+          KAWA_REQUIRE_SIMD: '1'
+        run: |
+          for features in "" "--no-default-features --features simd"; do
+            cargo test --locked -p kawa $features --verbose -- --skip bench_
+          done
+
+      - *kawa-msrv
+
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group C — dedicated fuzz job (nightly toolchain, real fuzzing)│
   # └──────────────────────────────────────────────────────────────┘
@@ -1026,7 +1066,7 @@ jobs:
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 30
     env:
-      TARGETS: fuzz_frame_parser fuzz_hpack_decoder fuzz_udp_flow fuzz_tcp_clienthello
+      TARGETS: fuzz_frame_parser fuzz_hpack_decoder fuzz_udp_flow fuzz_tcp_clienthello fuzz_kawa_h1
     steps:
       - name: Install system dependencies
         if: runner.environment == 'github-hosted'
@@ -1056,8 +1096,8 @@ jobs:
             cargo +nightly fuzz build --fuzz-dir crates/testing/fuzz "$target"
           done
 
-      # A target keeps one CPU busy, so the four run at the same time: one
-      # after the other they took 20 minutes, more than any cell, and a merge
+      # A target keeps one CPU busy, so they all run at the same time: one after
+      # the other, four of them took 20 minutes, more than any cell, and a merge
       # waits for the longest job. Each line of the log starts with its target.
       # A target that finds a crash does not stop the others. cargo-fuzz writes
       # crash artefacts to `crates/testing/fuzz/artifacts/<target>/`, picked up
@@ -1317,11 +1357,27 @@ jobs:
           cargo test -p sozu-sim --locked \
             | grep -a -v -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z '
 
-      # `kawa` holds one HTTP/1 parser of two, chosen when it is compiled: the
-      # step above walks the one that Sōzu ships.
+      # The HTTP/1 parser of `kawa` is chosen in part when it is compiled. The step
+      # above walks the strict one with its scalar scan, that of a processor
+      # without SSE4.2, and this one the parser that Sōzu ships. With
+      # `KAWA_REQUIRE_SIMD`, a runner that has no vector scan fails.
+      - name: The HTTP/1 of kawa with its vector scan
+        env:
+          KAWA_REQUIRE_SIMD: '1'
+        run: |
+          cargo test -p sozu-sim --locked --features simd \
+            --test kawa_h1_walk --test kawa_h2_walk
+
       - name: The HTTP/1 of kawa with its tolerant parser
         run: |
           cargo test -p sozu-sim --locked --features tolerant-http1-parser \
+            --test kawa_h1_walk --test kawa_h2_walk
+
+      - name: The HTTP/1 of kawa with its vector scan and its tolerant parser
+        env:
+          KAWA_REQUIRE_SIMD: '1'
+        run: |
+          cargo test -p sozu-sim --locked --features simd,tolerant-http1-parser \
             --test kawa_h1_walk --test kawa_h2_walk
 
   # ┌──────────────────────────────────────────────────────────────┐
@@ -1502,7 +1558,7 @@ jobs:
           prefix-key: ci-release-${{ matrix.provider }}-${{ runner.environment }}
 
       - name: Build sozu (release, ${{ matrix.provider }})
-        run: cargo build --release -p sozu --no-default-features --features jemallocator,${{ matrix.provider }}
+        run: cargo build --release -p sozu --no-default-features --features jemallocator,simd,${{ matrix.provider }}
 
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group D′ — the packaged unit, hardened, under a real systemd  │
@@ -1602,6 +1658,7 @@ jobs:
       - proc-observer-e2e
       - proc-observer-full
       - vendored-crates
+      - kawa-aarch64
       - fuzz
       - cargo-audit
       - test-hygiene

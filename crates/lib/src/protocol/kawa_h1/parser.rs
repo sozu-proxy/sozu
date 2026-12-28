@@ -17,7 +17,7 @@ use nom::{
     sequence::preceded,
 };
 
-pub use kawa::{field::compare_no_case, method::Method};
+pub use kawa::{field::compare_no_case, h1::selected_scanner, method::Method};
 
 #[cfg(feature = "tolerant-http1-parser")]
 fn is_hostname_char(i: u8) -> bool {
