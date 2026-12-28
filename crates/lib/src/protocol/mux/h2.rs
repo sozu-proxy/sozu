@@ -2893,7 +2893,17 @@ impl ConnectionH2 {
         //   moved bytes — outbound application data is activity too, and an
         //   acknowledgement-only write pass moves none of it
         let Some((stream_id, amount)) = self.stream_table.expect_read() else {
-            self.readiness.event.remove(Ready::READABLE);
+            // Behind the final GOAWAY of a frontend, the close reads what the client
+            // still sent (`H2Shell::linger_instead_of_closing`). Until then the event
+            // stays: with a half-close, it alone says that something is unread
+            // (`Connection::has_unread_input`), and a close that leaves it so resets
+            // the connection, and the client loses the GOAWAY. Only the interest goes,
+            // which the drive of a soft stop had raised.
+            if self.position.is_server() && matches!(self.state, H2State::GoAway) {
+                self.readiness.interest.remove(Ready::READABLE);
+            } else {
+                self.readiness.event.remove(Ready::READABLE);
+            }
             return H2ReadTarget::Done(MuxResult::Continue);
         };
         // Every frame read can queue an answer in `self.output` (an ACK, a

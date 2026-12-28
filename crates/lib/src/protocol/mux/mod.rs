@@ -11906,6 +11906,63 @@ mod tests {
         assert!(sent.ends_with(&goaway), "the client is told first");
     }
 
+    /// A client breaks a rule in the middle of a response that its socket has no room for,
+    /// sends more, and ends its stream. The drive of a soft stop reads nothing behind the
+    /// GOAWAY, and must not forget that something is unread: once the rest of the response
+    /// had left, the session closed on the half-close with those bytes unread, and the reset
+    /// took the response and the GOAWAY away.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::poll_read_target`
+    /// (`crates/lib/src/protocol/mux/h2.rs`), let a frontend in `H2State::GoAway` drop its
+    /// READABLE event as the others do.
+    #[test]
+    fn a_soft_stop_reads_what_a_half_closed_client_sent_behind_its_mistake() {
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody";
+        // An empty WINDOW_UPDATE of the connection (RFC 9113, section 6.9), then a PING.
+        const MISTAKE: [u8; 13] = [0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        const PING: [u8; 17] = [0, 0, 8, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        const GOAWAY: [u8; 17] = [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1];
+
+        for stops in [false, true] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, _) = memory_exchange(&pool, true, false);
+            memory_backend(&mut mux).socket_handler_mut().arrived = RESPONSE.to_vec();
+            // The write stops inside of the first frame.
+            memory_pass(&mut mux, 5);
+
+            let client = mux.frontend.socket_handler_mut();
+            client.arrived = [&MISTAKE[..], &PING[..]].concat();
+            client.ended = true;
+            let ready = |mux: &mut MemoryMux| {
+                mux.ready(
+                    Rc::new(RefCell::new(NoDialSession)),
+                    Rc::new(RefCell::new(RemoveOnlyProxy)),
+                    &mut SessionMetrics::new(None),
+                )
+            };
+            mux.update_readiness(Token(0), Ready::READABLE | Ready::HUP);
+            assert_eq!(ready(&mut mux), SessionResult::Continue);
+            if stops {
+                assert!(!mux.shutting_down(), "premise: the GOAWAY has no room yet");
+                let readiness = mux.frontend.readiness();
+                assert!(readiness.event.is_readable(), "something is unread");
+                assert!(!readiness.interest.is_readable(), "nothing reads it yet");
+            }
+            let client = mux.frontend.socket_handler_mut();
+            assert_eq!(client.arrived, PING, "premise: it is not read yet");
+
+            client.room = usize::MAX;
+            let event = Ready::READABLE | Ready::WRITABLE | Ready::HUP;
+            mux.update_readiness(Token(0), event);
+            assert_eq!(ready(&mut mux), SessionResult::Close);
+            let client = mux.frontend.socket_handler_mut();
+            let told = client.sent.windows(17).any(|frame| frame == GOAWAY);
+            assert!(told, "the client is told why");
+            let unread = &client.arrived;
+            assert!(unread.is_empty(), "stops: {stops}, unread: {unread:?}");
+        }
+    }
+
     /// `request_timeout` of the frontends of the next three tests.
     const STAGED_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 

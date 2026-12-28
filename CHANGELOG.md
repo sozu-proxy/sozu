@@ -101,6 +101,12 @@
 
 - The session of an HTTP/2 client that ends its connection in the middle of its request closes at once, if none of its other requests is still owed a response, even when a backend is in the middle of the head or of the trailers of a response to it. It kept its place, its buffers and its connections to the backends for the rest of that response, until `back_timeout` (30 seconds by default) or for longer behind a backend that sent it octet by octet, and the request was logged as a timeout of the backend.
 
+<!-- changelog-slot:goaway-of-a-worker-that-stops -->
+
+### Fixed
+
+- An HTTP/2 client that breaks the protocol, then ends its side of the connection while a response waits for room in its socket, gets the end of what Sōzu has for it and the `GOAWAY` that says why, when the worker is stopping too. Sōzu closed the connection without reading the last octets of the client, which resets it and loses all that the client had yet to receive.
+
 <!-- changelog-slot:length-of-a-204-over-h2 -->
 
 ### Fixed

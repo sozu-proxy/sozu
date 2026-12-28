@@ -2307,6 +2307,13 @@ alone of a client's half-close: that client still reads, so the TLS records
 still buffered are flushed, a close after the final GOAWAY lingers (the client's
 EOF is already there, so the drain ends at once), and a draining connection
 keeps its output queue, its parked stream and its control frames for it.
+Until that linger reads, the READABLE event of a half-closed client stays
+raised: it alone says that something is unread (`Connection::has_unread_input`),
+and holds the session open against the HUP while a parked stream is written.
+The drive of a soft stop (§8.3) calls `readable` behind the GOAWAY all the same,
+and `ConnectionH2::poll_read_target` then withdraws the interest, not the event.
+Pinned by `a_soft_stop_reads_what_a_half_closed_client_sent_behind_its_mistake`
+(`mod.rs`).
 
 **The close after a final GOAWAY lingers.** The client may still be
 sending frames it wrote before it read the GOAWAY (RFC 9113 §6.8 lets it), and
