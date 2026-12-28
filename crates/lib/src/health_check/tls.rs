@@ -587,7 +587,8 @@ mod tests {
         SanType, date_time_ymd,
     };
     use rustls::{
-        HandshakeKind, ServerConfig, ServerConnection, pki_types::PrivateKeyDer, sign::SigningKey,
+        HandshakeKind, NamedGroup, ServerConfig, ServerConnection, pki_types::PrivateKeyDer,
+        sign::SigningKey,
     };
     use sozu_command::{
         config::validate_health_check_config,
@@ -705,6 +706,26 @@ mod tests {
 
         /// A server whose certificate has these names.
         fn server(&self, names: &[SanType], protocols: &[&[u8]]) -> Arc<ServerConfig> {
+            self.server_with(default_provider(), names, protocols)
+        }
+
+        /// A server that asks for another key share (HelloRetryRequest), so the handshake
+        /// takes one more exchange. It wants P-256, for which no probe sends a share: they
+        /// send one for the first post-quantum group and one for the first other group.
+        fn server_that_asks_again(&self, names: &[SanType]) -> Arc<ServerConfig> {
+            let mut provider = default_provider();
+            provider
+                .kx_groups
+                .retain(|group| group.name() == NamedGroup::secp256r1);
+            self.server_with(provider, names, &[])
+        }
+
+        fn server_with(
+            &self,
+            provider: CryptoProvider,
+            names: &[SanType],
+            protocols: &[&[u8]],
+        ) -> Arc<ServerConfig> {
             let mut params = certificate_params();
             // Nobody reads the common name (RFC 9525 §2).
             params
@@ -715,7 +736,7 @@ mod tests {
             params.not_after = date_time_ymd(2040, 1, 1);
             let key = Key::new();
             let certificate = params.signed_by(&key, &self.issuer).expect("a certificate");
-            serve(&certificate, key, protocols)
+            serve(provider, &certificate, key, protocols)
         }
 
         fn client(&self, name: Option<&str>) -> TlsClient {
@@ -732,8 +753,22 @@ mod tests {
         }
     }
 
-    fn serve(certificate: &Certificate, key: Key, protocols: &[&[u8]]) -> Arc<ServerConfig> {
-        let mut config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+    /// Whether a server with the groups of the probe asks for another key share. `rustls`
+    /// prefers a post-quantum group, then P-384. OpenSSL before 3.5 has no such group, and
+    /// its probes send a share for X25519 alone.
+    fn is_asked_again_by_default() -> bool {
+        let groups = default_provider().kx_groups;
+        let has = |name| groups.iter().any(|group| group.name() == name);
+        !has(NamedGroup::X25519MLKEM768) && groups[0].name() != NamedGroup::secp384r1
+    }
+
+    fn serve(
+        provider: CryptoProvider,
+        certificate: &Certificate,
+        key: Key,
+        protocols: &[&[u8]],
+    ) -> Arc<ServerConfig> {
+        let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .expect("the versions of the provider")
             .with_no_client_auth()
@@ -892,6 +927,22 @@ mod tests {
             }
         }
 
+        /// Go on until the last flight of the backend is there for the probe to read. A
+        /// backend that asks for another key share sends it one exchange later.
+        fn begin(&mut self) {
+            assert_eq!(self.advance(), None);
+            self.answer();
+            if self.asked_again() {
+                assert_eq!(self.advance(), None);
+                self.answer();
+            }
+        }
+
+        /// Whether the backend asked for another key share.
+        fn asked_again(&self) -> bool {
+            self.backend.handshake_kind() == Some(HandshakeKind::FullWithHelloRetryRequest)
+        }
+
         /// Both take turns until the probe has a verdict, or the backend the request.
         fn settle(&mut self) -> Option<Result<(), ProbeFailure>> {
             for _ in 0..8 {
@@ -965,7 +1016,7 @@ mod tests {
             let certificate = params.self_signed(&key).expect("a certificate");
             let tls = trusting(&pem(&certificate), Some(NAME)).expect("a TLS client");
             let client = TlsClient::build(&tls, Arc::new(IN_2030)).expect("a client");
-            let server = serve(&certificate, key, &[]);
+            let server = serve(default_provider(), &certificate, key, &[]);
             let verdict = Meeting::new(client, "192.0.2.1", None, &server).settle();
             assert_eq!(verdict, Some(expected));
         }
@@ -1136,21 +1187,27 @@ mod tests {
     #[test]
     fn a_probe_passes_once_all_it_had_to_say_left() {
         let by = Authority::new();
-        let mut server = by.server(&[dns(NAME)], &[]);
-        Arc::make_mut(&mut server).send_half_rtt_data = true;
-        for request in [None, Some(false)] {
-            let mut meeting = Meeting::new(by.client(Some(NAME)), "192.0.2.1", request, &server);
-            assert_eq!(meeting.advance(), None);
-            meeting.answer();
-            // An answer that did not wait for the question.
-            meeting.say(b"+");
-            meeting.wire.room = Some(0);
-            assert_eq!(meeting.advance(), None, "{request:?}");
-            assert_eq!(meeting.probe.stage(), ProbeStage::Response);
-            meeting.wire.room = Some(10);
-            assert_eq!(meeting.advance(), None, "{request:?}");
-            meeting.wire.room = None;
-            assert_eq!(meeting.advance(), Some(Ok(())), "{request:?}");
+        let names = [dns(NAME)];
+        for (mut server, asks_again) in [
+            (by.server(&names, &[]), is_asked_again_by_default()),
+            (by.server_that_asks_again(&names), true),
+        ] {
+            Arc::make_mut(&mut server).send_half_rtt_data = true;
+            for request in [None, Some(false)] {
+                let mut meeting =
+                    Meeting::new(by.client(Some(NAME)), "192.0.2.1", request, &server);
+                meeting.begin();
+                assert_eq!(meeting.asked_again(), asks_again);
+                // An answer that did not wait for the question.
+                meeting.say(b"+");
+                meeting.wire.room = Some(0);
+                assert_eq!(meeting.advance(), None, "{request:?}");
+                assert_eq!(meeting.probe.stage(), ProbeStage::Response);
+                meeting.wire.room = Some(10);
+                assert_eq!(meeting.advance(), None, "{request:?}");
+                meeting.wire.room = None;
+                assert_eq!(meeting.advance(), Some(Ok(())), "{request:?}");
+            }
         }
     }
 
@@ -1162,8 +1219,7 @@ mod tests {
         let begin = || {
             let mut meeting =
                 Meeting::new(by.client(Some(NAME)), "192.0.2.1", Some(false), &server);
-            assert_eq!(meeting.advance(), None);
-            meeting.answer();
+            meeting.begin();
             meeting
         };
         // In the middle of its ServerHello.
@@ -1252,14 +1308,23 @@ mod tests {
     #[test]
     fn every_probe_verifies_the_backend_again() {
         let by = Authority::new();
-        let (client, server) = (by.client(Some(NAME)), by.server(&[dns(NAME)], &[]));
-        for _ in 0..3 {
-            let mut meeting = Meeting::new(client.to_owned(), "192.0.2.1", Some(false), &server);
-            assert_eq!(meeting.settle(), None);
-            // The tickets come with the response.
-            meeting.say(b"+");
-            assert_eq!(meeting.advance(), Some(Ok(())));
-            assert_eq!(meeting.backend.handshake_kind(), Some(HandshakeKind::Full));
+        let names = [dns(NAME)];
+        for (server, asks_again) in [
+            (by.server(&names, &[]), is_asked_again_by_default()),
+            (by.server_that_asks_again(&names), true),
+        ] {
+            let client = by.client(Some(NAME));
+            for _ in 0..3 {
+                let mut meeting =
+                    Meeting::new(client.to_owned(), "192.0.2.1", Some(false), &server);
+                assert_eq!(meeting.settle(), None);
+                // The tickets come with the response.
+                meeting.say(b"+");
+                assert_eq!(meeting.advance(), Some(Ok(())));
+                let kind = meeting.backend.handshake_kind();
+                assert!(kind.is_some_and(|kind| kind != HandshakeKind::Resumed));
+                assert_eq!(meeting.asked_again(), asks_again);
+            }
         }
     }
 

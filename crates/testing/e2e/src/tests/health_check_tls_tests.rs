@@ -274,7 +274,11 @@ fn shake(stream: &mut TcpStream, shared: &Shared, first: Vec<u8>, seen: &mut See
     loop {
         // A probe of the handshake alone is gone before the tickets that end it here.
         seen.is_complete = !session.is_handshaking();
-        seen.is_whole = session.handshake_kind() == Some(HandshakeKind::Full);
+        // With OpenSSL before 3.5, a server of `rustls` asks for another key share.
+        seen.is_whole = matches!(
+            session.handshake_kind(),
+            Some(HandshakeKind::Full | HandshakeKind::FullWithHelloRetryRequest)
+        );
         if !say(stream, shared, &mut session) {
             return;
         }
