@@ -3132,7 +3132,11 @@ READABLE interest, as `ConnectionH1::handle_read` does for a request it read: a
 read during the exchange would find a full buffer and park
 (`ConnectionH1::parked_on_buffer_pressure`), and only a write to a backend ends
 that (`Connection::try_resume_reading`, `connection.rs`), while the head that
-comes next goes to no backend before it is whole. Pinned by
+comes next goes to no backend before it is whole. A `100 Continue` asks for that
+read again. If its backend then answers a request that it has not taken whole,
+it is written nothing more, and the branch resumes the read itself
+(`a_request_behind_one_answered_before_its_backend_took_it_is_read`, `mod.rs`).
+Pinned by
 `test_answers_go_on_past_the_size_of_the_buffer`
 (`crates/testing/e2e/src/tests/frontend_answer_tests.rs`) and
 `test_h1_large_head_behind_pipelined_requests_is_answered`

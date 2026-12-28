@@ -184,7 +184,9 @@ pub struct ConnectionH1 {
     /// Set when a read pass ends early because the kawa buffer was full.
     /// Edge-triggered epoll will not re-fire READABLE for data already in the
     /// kernel socket buffer, so the cross-readiness mechanism must re-arm it
-    /// via `try_resume_reading` once the peer drains the buffer.
+    /// via `try_resume_reading` once the peer drains the buffer. The end of a
+    /// request that its backend did not take whole frees it too, and re-arms it
+    /// in the keep-alive arm of `handle_write`.
     pub parked_on_buffer_pressure: bool,
     /// A write to the client failed (reset, broken pipe or another socket
     /// error): nothing more can be flushed to it, so the connection reports
@@ -694,8 +696,9 @@ impl ConnectionH1 {
             self.readiness.event.remove(Ready::READABLE);
             self.parked_on_buffer_pressure = true;
             // Pair the park flag with the cleared READABLE event: only
-            // `try_resume_reading` may re-arm it once the peer drains space, or
-            // `handle_read` once the parser has made some.
+            // `try_resume_reading` may re-arm it once the peer drains space,
+            // `handle_read` once the parser has made some, or `handle_write`
+            // once the request that filled the buffer is over.
             debug_assert!(
                 self.parked_on_buffer_pressure && !self.readiness.event.is_readable(),
                 "parking on buffer pressure must clear the READABLE event"
@@ -1767,6 +1770,17 @@ impl ConnectionH1 {
                         // it whole: the bytes of the requests that Sōzu
                         // answers itself would fill it one after the other.
                         stream.front.consume(0);
+                        // A read that a `100 Continue` allowed may have parked
+                        // on a buffer full of this request, which its backend
+                        // answered before it took all of it: no write to that
+                        // backend comes to resume the read
+                        // (`Connection::try_resume_reading`), and no event tells
+                        // of what the socket holds already.
+                        if self.parked_on_buffer_pressure
+                            && stream.front.storage.available_space() > 0
+                        {
+                            self.readiness.signal_pending_read();
+                        }
                         // The next request has not been encoded for any
                         // backend yet (sozu-proxy/sozu#1632).
                         stream.front_bound_to_backend = false;

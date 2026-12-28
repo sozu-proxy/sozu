@@ -44,7 +44,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/1, connection fields](#http1-connection-fields) | 15 | 15 | 11 |  |  |
 | [HTTP/1, upgrades](#http1-upgrades) | 35 | 18 | 37 |  |  |
 | [HTTP/1, writing messages](#http1-writing-messages) | 21 | 31 | 9 |  | 1 |
-| [HTTP/1, reused connections](#http1-reused-connections) | 30 | 31 | 24 |  | 1 |
+| [HTTP/1, reused connections](#http1-reused-connections) | 31 | 31 | 24 |  | 2 |
 | [HTTP/1, timeouts and closing](#http1-timeouts-and-closing) | 67 | 58 | 40 |  | 3 |
 | [HTTP/2, frames and preface](#http2-frames-and-preface) | 37 | 60 | 20 | 5 | 2 |
 | [HTTP/2, settings](#http2-settings) | 10 | 11 | 4 |  | 3 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1368 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1369 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -723,6 +723,7 @@ Several requests on a connection, towards clients and backends.
 | Framed responses from a keep-alive backend keep the client connection open for its next requests<br><sub>`sozu_e2e::tests::mux_tests::test_h1_framed_keep_alive_responses_keep_the_client`</sub><br><sub>`sozu_e2e::tests::mux_tests::test_keepalive_then_hup`</sub><br><sub>`sozu_e2e::tests::mux_tests::test_proxy_protocol_keepalive_hup`</sub><br><sub>`sozu_e2e::tests::tests::test_async`</sub><br><sub>`sozu_e2e::tests::tests::test_keep_alive`</sub><br><sub>`sozu_e2e::tests::tests::test_keep_alive_rotates_request_id`</sub><br><sub>`sozu_e2e::tests::tests::test_sync`</sub> |  | 7 |  |  |
 | The next request on a client connection starts with an id of its own and nothing left from the previous request or response<br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::header_editing_output_is_byte_exact_across_keep_alive_requests`</sub><br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::test_reset_clears_request_response_state`</sub><br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::test_reset_preserves_connection_state`</sub> | 3 |  |  |  |
 | The addresses, protocol and TLS details of a client connection are kept for every request on it, so each access log carries them<br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::test_reset_preserves_connection_state`</sub><br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::test_reset_preserves_tls_metadata`</sub> | 2 |  |  |  |
+| A request pipelined behind one that its backend answered early, after a 100 Continue, is read at once<br><sub>**Gap:** The initial state left the rest of that request unread until a timeout. `a_request_behind_one_answered_before_its_backend_took_it_is_read` came with the fix.</sub> |  |  |  |  |
 | A request pipelined behind a close-delimited response is never processed, so nothing follows that body<br><sub>`sozu_e2e::tests::mux_tests::test_h1_close_delimited_body_is_not_followed_by_a_pipelined_response`</sub> |  | 1 |  |  |
 | A response with a length, or with no body by definition, keeps its backend connection, and a close-delimited one does not<br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::an_unframed_http11_response_is_close_delimited_and_a_framed_one_is_not`</sub> | 1 |  |  |  |
 | An HTTP/1.0 response with a length and keep-alive keeps its backend connection, and no close is announced to the client<br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::an_http10_keep_alive_response_is_forwarded_as_http11`</sub> | 1 |  |  |  |

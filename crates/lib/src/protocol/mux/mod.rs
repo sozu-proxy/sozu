@@ -15488,6 +15488,74 @@ mod tests {
         assert!(received.contains("\r\n\r\nokHTTP/1.1 413 "), "{received:?}");
     }
 
+    /// A backend may ask for the body of a request that it has not taken whole,
+    /// with a `100 Continue`, and answer it at once. The read that the 100 allowed
+    /// has found a buffer full of that request and of the next one, and waits for
+    /// room. No write to a backend makes any: the answer does, by ending the
+    /// request. The rest of the next one is in the socket, and no event announces
+    /// it.
+    ///
+    /// TO SEE THIS RED: drop the `signal_pending_read` of the keep-alive arm of
+    /// `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`): the
+    /// next request is not read before its timeout.
+    #[test]
+    fn a_request_behind_one_answered_before_its_backend_took_it_is_read() {
+        const BUFFER: usize = 2048;
+        const BACKEND: Token = Token(1);
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, BUFFER)));
+        let (mut mux, mut client) = h1_mux_with_idle_stream(&pool, Duration::from_secs(60));
+        let Connection::H1(h1) = &mut mux.frontend else {
+            unreachable!("the helper builds an H1 frontend")
+        };
+        h1.stream = Some(0);
+        // The second one fits in no buffer: it is answered without a backend, once
+        // enough of it is read.
+        let requests = format!(
+            "POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 1000\r\n\r\n{}\
+             GET /second HTTP/1.1\r\nHost: a\r\nX: {}\r\n\r\n",
+            "b".repeat(1000),
+            "f".repeat(2 * BUFFER),
+        );
+        let slot = read_h2_requests(&mut mux, &mut client, requests.as_bytes(), 1)[0];
+        let mut back_peer = link_to_new_h1_backend(&mut mux, slot, BACKEND);
+        // The socket of the backend has no room, and never tells of any.
+        let backend = mux.router.backends.get_mut(&BACKEND).expect("linked above");
+        backend.readiness_mut().event.remove(Ready::WRITABLE);
+
+        // The kernel told of all these bytes at once. It tells of the room to answer.
+        mux.update_readiness(Token(0), Ready::READABLE | Ready::WRITABLE);
+        let mut received = Vec::new();
+        let interim = b"HTTP/1.1 100 Continue\r\n\r\n";
+        deliver(&mut mux, BACKEND, &mut back_peer, interim);
+        for _ in 0..200 {
+            serve(&mut mux);
+            drain_into(&mut client, &mut received);
+            if received.ends_with(b"\r\n\r\n") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(received.starts_with(b"HTTP/1.1 100 "), "premise");
+        assert!(
+            matches!(&mux.frontend, Connection::H1(h1) if h1.parked_on_buffer_pressure),
+            "premise: the client waits for room in the buffer of its request"
+        );
+
+        let answer = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno";
+        deliver(&mut mux, BACKEND, &mut back_peer, answer);
+        for _ in 0..200 {
+            serve(&mut mux);
+            drain_into(&mut client, &mut received);
+            if received.windows(4).any(|it| it == b" 413") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let received = String::from_utf8_lossy(&received);
+        assert!(received.contains("\r\n\r\nnoHTTP/1.1 413 "), "{received:?}");
+    }
+
     /// A request that does not parse counts in `http.frontend_parse_errors` when it
     /// waited in the buffer behind another one, as it does when it comes alone. It
     /// was answered 400 without being counted.

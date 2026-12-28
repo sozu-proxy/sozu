@@ -121,6 +121,12 @@
 
 - An HTTP/1.1 client that sends its next request while it still receives a response gets the end of that response when the worker stops at that moment, or when its connection is closed on demand. Sōzu closed the connection without reading what had just arrived, which resets it and loses all that the client had yet to receive. What arrives after that last read can still reset it.
 
+<!-- changelog-slot:request-behind-an-early-response -->
+
+### Fixed
+
+- An HTTP/1.1 client that sends its requests one behind the other gets an answer to the next one at once when a backend sends `100 Continue`, then a response, before it took the whole request. When the next request did not fit in the buffer with the first one, Sōzu stopped reading it, and the client got a 408 after `request_timeout`, 10 seconds by default.
+
 <!-- changelog-slot:length-of-a-204-over-h2 -->
 
 ### Fixed

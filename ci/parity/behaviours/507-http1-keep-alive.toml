@@ -29,6 +29,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "A request pipelined behind one that its backend answered early, after a 100 Continue, is read at once"
+tests = []
+gap = "The initial state left the rest of that request unread until a timeout. `a_request_behind_one_answered_before_its_backend_took_it_is_read` came with the fix."
+
+[[behaviour]]
 name = "A request pipelined behind a close-delimited response is never processed, so nothing follows that body"
 tests = [
   "sozu_e2e::tests::mux_tests::test_h1_close_delimited_body_is_not_followed_by_a_pipelined_response",

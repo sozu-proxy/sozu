@@ -96,3 +96,12 @@ moonpool = "0.9.0"
 commit = "4f3e776cd"
 issue = "https://github.com/sozu-proxy/sozu/issues/2179"
 note = "a worker that stops left what had just arrived unread: the reset took the end of a response away"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x21871451e"
+steps = 400
+moonpool = "0.9.0"
+commit = "4f3e776cd"
+issue = "https://github.com/sozu-proxy/sozu/issues/2179"
+note = "a backend answered a request before it took it whole: the one behind it was no longer read"
