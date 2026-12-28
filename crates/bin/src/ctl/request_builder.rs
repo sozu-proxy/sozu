@@ -20,16 +20,17 @@ use sozu_command_lib::{
     proto::command::{
         ActivateListener, AddBackend, AddCertificate, AlpnProtocols, CloseSessions, Cluster,
         CountRequests, CustomHttpAnswers, DeactivateListener, ForwardedHeaders, FrontendFilters,
-        HardStop, HealthCheckConfig, HealthCheckHeader, HealthCheckHeaderValue, HealthCheckMode,
-        ListListeners, ListedFrontends, ListenerType, LoadBalancingParams, MetricsConfiguration,
-        ObserveMode, OnError, PathRule, ProxyProtocolConfig, ProxyProtocolTrustedSources,
-        QueryCertificatesFilters, QueryClusterByDomain, QueryClustersHashes, QueryHealthChecks,
-        QueryMaxConnectionsPerIp, QueryMaxConnectionsPerSubnet, RemoveBackend, RemoveCertificate,
-        RemoveListener, ReplaceCertificate, RequestHttpFrontend, RequestTcpFrontend,
-        RequestUdpFrontend, ResponseContent, RulePosition, SetHealthCheck, SetProtectedHealthCheck,
-        ShardMode, SocketAddress, SoftStop, Status, SubscribeEvents, TlsVersion,
-        UpdateHttpListenerConfig, UpdateHttpsListenerConfig, UpdateTcpListenerConfig,
-        UpdateUdpListenerConfig, request::RequestType, response_content::ContentType,
+        HardStop, HealthCheckConfig, HealthCheckHeader, HealthCheckHeaderValue, HealthCheckMethod,
+        HealthCheckMode, ListListeners, ListedFrontends, ListenerType, LoadBalancingParams,
+        MetricsConfiguration, ObserveMode, OnError, PathRule, ProxyProtocolConfig,
+        ProxyProtocolTrustedSources, QueryCertificatesFilters, QueryClusterByDomain,
+        QueryClustersHashes, QueryHealthChecks, QueryMaxConnectionsPerIp,
+        QueryMaxConnectionsPerSubnet, RemoveBackend, RemoveCertificate, RemoveListener,
+        ReplaceCertificate, RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend,
+        ResponseContent, RulePosition, SetHealthCheck, SetProtectedHealthCheck, ShardMode,
+        SocketAddress, SoftStop, Status, SubscribeEvents, TlsVersion, UpdateHttpListenerConfig,
+        UpdateHttpsListenerConfig, UpdateTcpListenerConfig, UpdateUdpListenerConfig,
+        request::RequestType, response_content::ContentType,
     },
     proto::display::print_json_response,
     secret::read_header_value,
@@ -119,6 +120,7 @@ impl TryFrom<HealthCheckCmd> for HealthCheckSet {
             expected_status,
             accepted_statuses,
             port,
+            method,
             header_files,
         } = cmd
         else {
@@ -152,6 +154,7 @@ impl TryFrom<HealthCheckCmd> for HealthCheckSet {
                     fingerprint: String::new(),
                 })
                 .collect(),
+            method: method.map(|method| HealthCheckMethod::from(method) as i32),
         };
         if let Err(reason) = validate_health_check_config(&config) {
             return Err(CtlError::Failure(reason.to_owned()));
@@ -2614,6 +2617,44 @@ mod tests {
         ResponseContent {
             content_type: Some(content_type),
         }
+    }
+
+    /// `--method` reaches the order as given; unset it stays unset, which is
+    /// the only method that `--mode tcp` takes.
+    #[test]
+    fn health_check_set_carries_the_probe_method() {
+        use clap::Parser;
+
+        use crate::cli::{Args, ClusterCmd, SubCmd};
+
+        let method = |extra: &[&str]| {
+            let mut argv = vec!["sozu", "cluster", "health-check", "set", "--id", "app"];
+            argv.extend_from_slice(extra);
+            let args = Args::try_parse_from(argv).expect("clap accepts the flags");
+            let SubCmd::Cluster {
+                cmd: ClusterCmd::HealthCheck { cmd },
+            } = args.cmd
+            else {
+                panic!("expected cluster health-check");
+            };
+            HealthCheckSet::try_from(cmd)
+                .map(|set| set.config.method)
+                .map_err(|error| error.to_string())
+        };
+
+        assert_eq!(method(&[]), Ok(None));
+        assert_eq!(
+            method(&["--method", "HEAD"]),
+            Ok(Some(HealthCheckMethod::Head as i32))
+        );
+        assert_eq!(
+            method(&["--method", "GET"]),
+            Ok(Some(HealthCheckMethod::Get as i32))
+        );
+        assert_eq!(method(&["--mode", "tcp"]), Ok(None));
+        let refused = method(&["--mode", "tcp", "--method", "HEAD"])
+            .expect_err("a TCP probe sends no request");
+        assert!(refused.contains("HTTP mode only"), "{refused}");
     }
 
     #[test]

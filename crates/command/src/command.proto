@@ -1994,6 +1994,13 @@ message HealthCheckHeaderValue {
     required bytes value = 2;
 }
 
+// Method of the HTTP probe's request. The response to a HEAD carries no body
+// (RFC 9110 section 9.3.2); its status is judged like the one of a GET.
+enum HealthCheckMethod {
+    HEALTH_CHECK_METHOD_GET = 0;
+    HEALTH_CHECK_METHOD_HEAD = 1;
+}
+
 message HealthCheckConfig {
     // Request target of the HTTP probe; must start with `/`. Ignored in
     // `TCP` mode. Kept `required` on the wire for compatibility with
@@ -2036,6 +2043,10 @@ message HealthCheckConfig {
     // A peer that predates this field ignores it, probes without the headers,
     // and drops them when it re-emits the state.
     repeated HealthCheckHeader headers = 10;
+    // HTTP mode: method of the probe's request. Absent = `GET`. Refused in
+    // `TCP` mode, which sends no request. A peer that predates this field
+    // ignores it and sends `GET`.
+    optional HealthCheckMethod method = 12;
     // The probe wire format is derived from `Cluster.http2` (the same
     // backend-capability hint the mux router reads). When the cluster
     // sets `http2 = true`, the probe sends the HTTP/2 connection

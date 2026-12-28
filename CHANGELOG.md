@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:health-check-method -->
+
+### Added
+
+- The active health check of a cluster can send `HEAD` in place of `GET`: `method = "HEAD"` in `[clusters.<id>.health_check]`, or `sozu cluster health-check set --method HEAD`. The backend is judged by the status of its response, as with `GET`, over HTTP/1.1 and HTTP/2. Without `method` nothing changes: the probe is a `GET`. A `method` beside `mode = "TCP"` is refused, because such a probe sends no request. `sozu cluster health-check list` has a `method` column.
+
+  Upgrade the main process, every worker and the `sozu` command before you set it: an older version ignores the field in an order or a saved state and sends a `GET`, and refuses a configuration file that has the key (`doc/health_checks.md`).
+
+### Changed
+
+- **BREAKING (library API).** In `sozu-command-lib`, `HealthCheckConfig` gains the optional `method` (proto field 12, `HealthCheckMethod`), and `FileHealthCheckConfig` the public field `method`: a struct literal must name it, or end with `..Default::default()` for the protobuf one. In `sozu`, `HealthCheckCmd::Set` gains `method` too. A message or a saved state without the field loads as before.
+
 <!-- changelog-slot:h1-upgrade-with-a-body -->
 
 ### Security

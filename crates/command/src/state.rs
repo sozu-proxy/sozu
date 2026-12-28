@@ -14102,6 +14102,64 @@ pub(crate) mod tests {
         assert_eq!(state.clusters["app"].health_check, Some(probe));
     }
 
+    /// The probe method is part of the state: a change of it is a change of
+    /// the cluster, and it survives the saved-state file.
+    #[test]
+    fn health_check_method_survives_diff_and_the_saved_state() {
+        use crate::{
+            parser::parse_several_requests,
+            proto::command::{HealthCheckConfig, HealthCheckMethod},
+        };
+
+        let with_method = |method: Option<HealthCheckMethod>| {
+            let mut state = ConfigState::new();
+            state
+                .dispatch(
+                    &RequestType::AddCluster(Cluster {
+                        cluster_id: String::from("app"),
+                        health_check: Some(HealthCheckConfig {
+                            uri: "/health".to_owned(),
+                            interval: 10,
+                            timeout: 5,
+                            healthy_threshold: 3,
+                            unhealthy_threshold: 3,
+                            method: method.map(Into::into),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })
+                    .into(),
+                )
+                .expect("the cluster is added");
+            state
+        };
+        let method = |state: &ConfigState| {
+            let check = state.clusters["app"].health_check.as_ref();
+            check.expect("a health check").method
+        };
+
+        let head = with_method(Some(HealthCheckMethod::Head));
+        let mut moved = with_method(None);
+        for request in moved.diff(&head) {
+            moved.dispatch(&request).expect("the difference applies");
+        }
+        assert_eq!(method(&moved), Some(HealthCheckMethod::Head as i32));
+
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let path = directory.path().join("method.state");
+        let mut file = File::create(&path).expect("creatable");
+        head.write_requests_to_file(&mut file).expect("saves");
+        drop(file);
+        let saved = std::fs::read(&path).expect("readable");
+        let (_, requests) =
+            parse_several_requests::<WorkerRequest>(&saved).expect("the file parses");
+        let mut loaded = ConfigState::new();
+        for request in &requests {
+            loaded.dispatch(&request.content).expect("replays");
+        }
+        assert_eq!(method(&loaded), Some(HealthCheckMethod::Head as i32));
+    }
+
     /// Custom health-check headers: validation runs before any mutation, and
     /// the exact ordered values survive query, diff, the saved-state file and
     /// a generated replay.

@@ -10,6 +10,9 @@
   the configuration file itself, and `ConnectionProperties::try_from` kept the
   relative path, which the operating system then resolved from the working
   directory of the process.
+- `sozu-command-lib` adds the method of the active health check:
+  `HealthCheckConfig.method`, `GET` or `HEAD`. Code that builds a
+  `HealthCheckConfig` without `..Default::default()` must name the new field.
 
 ## 0.7.2 - 2026-12-05
 

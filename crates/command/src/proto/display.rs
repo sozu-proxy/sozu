@@ -17,13 +17,14 @@ use crate::{
             AggregatedMetrics, AvailableMetrics, CertificateAndKey, CertificateSummary,
             CertificatesWithFingerprints, ClientAuthMode, Cluster, ClusterMetrics,
             CustomHttpAnswers, Event, EventKind, FilteredMetrics, ForwardedHeaders,
-            HealthCheckConfig, HealthCheckMode, HealthChecksList, HttpEndpoint, HttpListenerConfig,
-            HttpStatusRange, HttpsListenerConfig, ListOfCertificatesByAddress, ListedFrontends,
-            ListenersList, MetricDetailStatus, ProtobufEndpoint, QueryCertificatesFilters,
-            RequestCounts, RequestHttpFrontend, Response, ResponseContent, ResponseStatus,
-            RulePosition, RunState, SocketAddress, TcpListenerConfig, TlsVersion,
-            UdpListenerConfig, WorkerInfos, WorkerMetrics, WorkerResponses, filtered_metrics,
-            protobuf_endpoint, request::RequestType, response_content::ContentType,
+            HealthCheckConfig, HealthCheckMethod, HealthCheckMode, HealthChecksList, HttpEndpoint,
+            HttpListenerConfig, HttpStatusRange, HttpsListenerConfig, ListOfCertificatesByAddress,
+            ListedFrontends, ListenersList, MetricDetailStatus, ProtobufEndpoint,
+            QueryCertificatesFilters, RequestCounts, RequestHttpFrontend, Response,
+            ResponseContent, ResponseStatus, RulePosition, RunState, SocketAddress,
+            TcpListenerConfig, TlsVersion, UdpListenerConfig, WorkerInfos, WorkerMetrics,
+            WorkerResponses, filtered_metrics, protobuf_endpoint, request::RequestType,
+            response_content::ContentType,
         },
     },
 };
@@ -1196,6 +1197,7 @@ fn print_health_checks(list: &HealthChecksList) -> Result<(), DisplayError> {
         "cluster",
         "mode",
         "port",
+        "method",
         "uri",
         "interval",
         "timeout",
@@ -1223,6 +1225,7 @@ fn print_health_checks(list: &HealthChecksList) -> Result<(), DisplayError> {
             cluster_id,
             mode,
             port,
+            probe_method(config),
             uri,
             format!("{}s", config.interval),
             format!("{}s", config.timeout),
@@ -1234,6 +1237,19 @@ fn print_health_checks(list: &HealthChecksList) -> Result<(), DisplayError> {
     }
     table.printstd();
     Ok(())
+}
+
+/// The method of an HTTP-mode probe, `GET` when unset; a TCP probe sends no
+/// request.
+fn probe_method(config: &HealthCheckConfig) -> &'static str {
+    if config.mode == HealthCheckMode::Tcp as i32 {
+        return "-";
+    }
+    match config.method.map(HealthCheckMethod::try_from) {
+        None | Some(Ok(HealthCheckMethod::Get)) => "GET",
+        Some(Ok(HealthCheckMethod::Head)) => "HEAD",
+        Some(Err(_)) => "unknown",
+    }
 }
 
 /// The custom header names of a probe with their fingerprints, in the order
@@ -1922,6 +1938,26 @@ mod tests {
         cluster_hashes_table, cluster_http_frontends_table, event_line, http_frontends_table,
         tcp_listeners_table, tls_version_label, udp_listeners_table, worker_has_metrics,
     };
+
+    /// The listing shows the method that the probe sends, and none for a TCP
+    /// probe.
+    #[test]
+    fn the_health_check_listing_shows_the_probe_method() {
+        use crate::proto::command::{HealthCheckConfig, HealthCheckMethod, HealthCheckMode};
+
+        let shown = |mode: HealthCheckMode, method: Option<i32>| {
+            super::probe_method(&HealthCheckConfig {
+                mode: mode as i32,
+                method,
+                ..Default::default()
+            })
+        };
+        let head = HealthCheckMethod::Head as i32;
+        assert_eq!(shown(HealthCheckMode::Http, None), "GET");
+        assert_eq!(shown(HealthCheckMode::Http, Some(head)), "HEAD");
+        assert_eq!(shown(HealthCheckMode::Http, Some(7)), "unknown");
+        assert_eq!(shown(HealthCheckMode::Tcp, None), "-");
+    }
 
     /// What a command prints ends up in terminals, in tickets and in logs.
     ///

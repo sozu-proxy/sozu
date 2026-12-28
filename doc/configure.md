@@ -2843,11 +2843,11 @@ max_connections_per_ip = 64       # concurrent flows per source address
 ```
 
 For a UDP service with a companion HTTP health endpoint, configure
-`[clusters.<id>.health_check]` with `mode = "HTTP"`. Sōzu sends a GET over TCP
-to each backend IP. Set `port` if the companion endpoint uses a different
-port number from the UDP service. Omit `[clusters.<id>.udp.health]` or set its
-`mode` to `"HEALTH_OFF"` so that the HTTP probe alone determines backend
-health. Both probers write to the same health state when enabled together.
+`[clusters.<id>.health_check]` with `mode = "HTTP"`. Sōzu sends a GET (a HEAD
+with `method = "HEAD"`) over TCP to each backend IP. Set `port` if the
+companion endpoint uses a different port number from the UDP service. Omit
+`[clusters.<id>.udp.health]` or set its `mode` to `"HEALTH_OFF"` so that the
+HTTP probe alone determines backend health. Both probers write to the same health state when enabled together.
 
 ```toml
 [clusters.dns.health_check]
@@ -6069,13 +6069,15 @@ probe (the default) or a TCP connect probe. See
 [health_checks.md](./health_checks.md) for full details. Upgrade the main
 process and every worker, and use the new `sozu` CLI, before setting
 `mode = "TCP"` or `accepted_statuses`: an older Sōzu ignores both and probes
-`GET <uri>` accepting only 2xx. The same holds for `port`: an older Sōzu
-ignores it and probes the backend's data port.
+`GET <uri>` accepting only 2xx. The same holds for `port`, and for `method`: an
+older Sōzu ignores them, probes the backend's data port and sends a `GET`. An
+older `sozu` refuses a configuration file that has a key it does not know.
 
 ```toml
 [clusters.NameOfYourCluster.health_check]
 mode = "HTTP"             # or "TCP": healthy iff the TCP connection is established
 uri = "/health"           # HTTP mode only (default: "/")
+# method = "HEAD"         # HTTP mode only: "GET" (default) or "HEAD"
 interval = 10
 timeout = 5
 healthy_threshold = 3

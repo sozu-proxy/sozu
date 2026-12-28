@@ -320,6 +320,12 @@ impl Cluster {
         }));
         Request {
             http2,
+            // Unset, it is a GET (`doc/health_checks.md`).
+            method: match check.method {
+                Some(1) => "HEAD",
+                _ => "GET",
+            }
+            .to_owned(),
             uri: check.uri.to_owned(),
             authority: backend.probed(check.port).to_string(),
             headers,

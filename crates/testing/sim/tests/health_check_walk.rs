@@ -48,9 +48,10 @@ use std::{convert::Infallible, net::SocketAddr, time::Duration};
 use moonpool_walk::{Cx, Model as Walked, Phase, Rng, Walk};
 use sozu_command_lib::proto::command::{
     AddBackend, Cluster, Event, EventKind, HealthCheckConfig, HealthCheckHeader,
-    HealthCheckHeaderValue, HealthCheckMode, HttpStatusRange, OnError, ProtectedHealthCheckOrder,
-    ProtectedHealthCheckPhase, RemoveBackend, SetHealthCheck, SetProtectedHealthCheck,
-    UdpClusterConfig, UdpHealthConfig, UdpHealthMode, request::RequestType,
+    HealthCheckHeaderValue, HealthCheckMethod, HealthCheckMode, HttpStatusRange, OnError,
+    ProtectedHealthCheckOrder, ProtectedHealthCheckPhase, RemoveBackend, SetHealthCheck,
+    SetProtectedHealthCheck, UdpClusterConfig, UdpHealthConfig, UdpHealthMode,
+    request::RequestType,
 };
 use sozu_lib::metrics::names::health_check::MISSING_SECRET;
 use sozu_sim::Campaign;
@@ -244,6 +245,15 @@ fn draw_check(rng: &mut Rng) -> HealthCheckConfig {
     };
     let range = |&(start, end): &(u32, u32)| HttpStatusRange { start, end };
     check.accepted_statuses = statuses.iter().map(range).collect();
+    // A TCP probe sends no request, and takes no method.
+    if check.mode() == HealthCheckMode::Http {
+        let methods = [
+            None,
+            Some(HealthCheckMethod::Get),
+            Some(HealthCheckMethod::Head),
+        ];
+        check.method = pick(rng, &methods).map(Into::into);
+    }
     check
 }
 
