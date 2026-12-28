@@ -36,12 +36,21 @@
 //! answered after the second one once the listener was added back, and `/admin` answered
 //! without credentials.
 //!
+//! A frontend with a priority depends on none of that: it answers before the ones of its
+//! hostname that rank below it, whatever the order the worker received them in
+//! (sozu-proxy/sozu#1963). The last two tests declare a protected `EQUALS /admin` of
+//! priority 10 before an open `REGEX /.*`, the order that leaves `/admin` open without the
+//! priority, and expect the running worker, the worker whose listener was removed and added
+//! back, and the worker built from the state to protect it.
+//!
 //! ## Test list
 //! 1. [`test_a_worker_built_from_the_state_keeps_protecting_admin`]
 //! 2. [`test_an_http_listener_added_back_keeps_protecting_admin`]
 //! 3. [`test_an_https_listener_added_back_keeps_protecting_admin`]
 //! 4. [`test_a_refused_http_removal_keeps_protecting_admin`]
 //! 5. [`test_a_refused_https_removal_keeps_protecting_admin`]
+//! 6. [`test_an_http_priority_keeps_protecting_admin`]
+//! 7. [`test_an_https_priority_keeps_protecting_admin`]
 
 use std::{net::SocketAddr, time::Duration};
 
@@ -255,6 +264,16 @@ fn admin_is_protected(front_address: SocketAddr, phase: &str) -> bool {
 /// A worker with one active HTTP listener on `front_address`, [`CLUSTER`] with
 /// one backend on `back_address`, and the frontends of [`HOSTNAMES`].
 fn http_worker(name: &str, front_address: SocketAddr, back_address: SocketAddr) -> Worker {
+    http_worker_with(name, front_address, back_address, &frontends(front_address))
+}
+
+/// [`http_worker`], with `frontends` in the order given, each on the verb it calls for.
+fn http_worker_with(
+    name: &str,
+    front_address: SocketAddr,
+    back_address: SocketAddr,
+    frontends: &[RequestHttpFrontend],
+) -> Worker {
     let (config, mut listeners, state) = Worker::empty_config();
     attach_reserved_http_listener(&mut listeners, front_address);
     let mut worker = Worker::start_new_worker_owned(name, config, listeners, state);
@@ -277,8 +296,8 @@ fn http_worker(name: &str, front_address: SocketAddr, back_address: SocketAddr) 
         back_address,
         None,
     )));
-    for front in frontends(front_address) {
-        worker.send_proxy_request_type(RequestType::AddHttpFrontend(front));
+    for front in frontends {
+        worker.send_proxy_request_type(RequestType::add_http_frontend(front.to_owned()));
     }
     worker.read_to_last();
     worker
@@ -592,6 +611,21 @@ fn https_listener(front_address: SocketAddr) -> RequestType {
 /// A worker with one active HTTPS listener on `front_address`, [`CLUSTER`] with
 /// one backend on `back_address`, and the frontends of [`https_frontends`].
 fn https_worker(name: &str, front_address: SocketAddr, back_address: SocketAddr) -> Worker {
+    https_worker_with(
+        name,
+        front_address,
+        back_address,
+        &https_frontends(front_address),
+    )
+}
+
+/// [`https_worker`], with `frontends` in the order given, each on the verb it calls for.
+fn https_worker_with(
+    name: &str,
+    front_address: SocketAddr,
+    back_address: SocketAddr,
+    frontends: &[RequestHttpFrontend],
+) -> Worker {
     let (config, listeners, state) = Worker::empty_https_config(front_address);
     let mut worker = Worker::start_new_worker_owned(name, config, listeners, state);
     worker.send_proxy_request_type(https_listener(front_address));
@@ -602,8 +636,8 @@ fn https_worker(name: &str, front_address: SocketAddr, back_address: SocketAddr)
         from_scm: false,
     }));
     worker.send_proxy_request_type(RequestType::AddCluster(protected_cluster()));
-    for front in https_frontends(front_address) {
-        worker.send_proxy_request_type(RequestType::AddHttpsFrontend(front));
+    for front in frontends {
+        worker.send_proxy_request_type(RequestType::add_https_frontend(front.to_owned()));
     }
     worker.send_proxy_request_type(RequestType::AddCertificate(AddCertificate {
         address: front_address.into(),
@@ -724,6 +758,163 @@ fn test_a_refused_https_removal_keeps_protecting_admin() {
             2,
             "state replay: an HTTPS frontend that the worker refuses to remove keeps its place among the rules",
             try_a_refused_https_removal_keeps_protecting_admin,
+        ),
+        State::Success,
+    );
+}
+
+/// A protected `EQUALS /admin` of priority 10, then an open method-less
+/// `REGEX /.*`, both on `hostname`. Without the priority the later rule of the
+/// two answers, so this order leaves `/admin` open.
+fn prioritised_frontends(front_address: SocketAddr, hostname: &str) -> [RequestHttpFrontend; 2] {
+    let rule =
+        |path, protected| front(front_address, hostname, path, RulePosition::Tree, protected);
+    [
+        RequestHttpFrontend {
+            priority: Some(10),
+            ..rule(PathRule::equals("/admin"), true)
+        },
+        rule(PathRule::regex("/.*"), false),
+    ]
+}
+
+/// To SEE THIS RED: in `RequestHttpFrontend::to_frontend`
+/// (`crates/command/src/request.rs`), store no priority: the running worker
+/// already serves `/admin` without credentials. Or in
+/// `Server::notify_add_http_listener` (`crates/lib/src/server.rs`), clear the
+/// priority of the `retained_frontends`: only the listener added back serves it.
+/// Or in `ConfigState::produce_initial_state` (`crates/command/src/state.rs`),
+/// clear the priority of the frontends: only the worker built from the state
+/// serves it.
+fn try_an_http_priority_keeps_protecting_admin() -> State {
+    const HOSTNAME: &str = "priority.test";
+    let front_address = create_local_address();
+    let back_address = create_local_address();
+    let mut worker = http_worker_with(
+        "PRIORITY-HTTP",
+        front_address,
+        back_address,
+        &prioritised_frontends(front_address, HOSTNAME),
+    );
+    let mut backend = AsyncBackend::spawn_detached_backend(
+        "BACKEND_0",
+        back_address,
+        SimpleAggregator::default(),
+        AsyncBackend::http_handler("pong"),
+    );
+    let is_protected = |phase: &str| {
+        let without = status(front_address, HOSTNAME, "/admin", false);
+        let with = status(front_address, HOSTNAME, "/admin", true);
+        let open = status(front_address, HOSTNAME, "/x", false);
+        println!(
+            "PRIORITY HTTP {phase}: /admin without credentials: {without:?}, with: {with:?}, /x: {open:?}"
+        );
+        without.starts_with("HTTP/1.1 401")
+            && with.starts_with("HTTP/1.1 200")
+            && open.starts_with("HTTP/1.1 200")
+    };
+
+    let live = is_protected("live");
+    let added_back = remove_and_add_back(
+        &mut worker,
+        front_address,
+        ListenerType::Http,
+        RequestType::AddHttpListener(
+            ListenerBuilder::new_http(front_address.into())
+                .to_http(None)
+                .expect("could not build the http listener config"),
+        ),
+    );
+    let after_add_back = is_protected("listener added back");
+    let mut upgraded = worker.upgrade("PRIORITY-HTTP-UPGRADED");
+    let after_upgrade = is_protected("upgraded");
+
+    upgraded.soft_stop();
+    let stopped = worker.wait_for_server_stop() && upgraded.wait_for_server_stop();
+    backend.stop_and_get_aggregator();
+
+    println!(
+        "PRIORITY HTTP: live={live} added_back={added_back} after_add_back={after_add_back} after_upgrade={after_upgrade} stopped={stopped}"
+    );
+    if live && added_back && after_add_back && after_upgrade && stopped {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_an_http_priority_keeps_protecting_admin() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "priority: a protected HTTP path rule of a higher priority answers before an open one added after it, live, on a listener added back and on a worker built from the state",
+            try_an_http_priority_keeps_protecting_admin,
+        ),
+        State::Success,
+    );
+}
+
+/// To SEE THIS RED: as [`try_an_http_priority_keeps_protecting_admin`], the last
+/// change in `Server::notify_add_https_listener`. The certificate's name is
+/// `localhost`, so the two rules are on it.
+fn try_an_https_priority_keeps_protecting_admin() -> State {
+    let front_address = create_local_address();
+    let back_address = create_local_address();
+    let mut worker = https_worker_with(
+        "PRIORITY-HTTPS",
+        front_address,
+        back_address,
+        &prioritised_frontends(front_address, "localhost"),
+    );
+    let mut backend = AsyncBackend::spawn_detached_backend(
+        "BACKEND_0",
+        back_address,
+        SimpleAggregator::default(),
+        AsyncBackend::http_handler("pong"),
+    );
+    let is_protected = |phase: &str| {
+        let without = https_status(front_address, "/admin", false);
+        let with = https_status(front_address, "/admin", true);
+        let open = https_status(front_address, "/x", false);
+        println!(
+            "PRIORITY HTTPS {phase}: /admin without credentials: {without:?}, with: {with:?}, /x: {open:?}"
+        );
+        without == Some(401) && with == Some(200) && open == Some(200)
+    };
+
+    let live = is_protected("live");
+    let added_back = remove_and_add_back(
+        &mut worker,
+        front_address,
+        ListenerType::Https,
+        https_listener(front_address),
+    );
+    let after_add_back = is_protected("listener added back");
+    let mut upgraded = worker.upgrade("PRIORITY-HTTPS-UPGRADED");
+    let after_upgrade = is_protected("upgraded");
+
+    upgraded.soft_stop();
+    let stopped = worker.wait_for_server_stop() && upgraded.wait_for_server_stop();
+    backend.stop_and_get_aggregator();
+
+    println!(
+        "PRIORITY HTTPS: live={live} added_back={added_back} after_add_back={after_add_back} after_upgrade={after_upgrade} stopped={stopped}"
+    );
+    if live && added_back && after_add_back && after_upgrade && stopped {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_an_https_priority_keeps_protecting_admin() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "priority: a protected HTTPS path rule of a higher priority answers before an open one added after it, live, on a listener added back and on a worker built from the state",
+            try_an_https_priority_keeps_protecting_admin,
         ),
         State::Success,
     );
