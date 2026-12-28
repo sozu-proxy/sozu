@@ -119,7 +119,7 @@
 
 ### Fixed
 
-- An HTTP/1.1 client that sends its next request while it still receives a response gets the end of that response when the worker stops at that moment, or when its connection is closed on demand. Sōzu closed the connection without reading what had just arrived, which resets it and loses all that the client had yet to receive. What arrives after the close can still reset it.
+- An HTTP/1.1 client that sends its next request while it still receives a response gets the end of that response when the worker stops at that moment, or when its connection is closed on demand. Sōzu closed the connection without reading what had just arrived, which resets it and loses all that the client had yet to receive. What arrives after that last read can still reset it.
 
 <!-- changelog-slot:length-of-a-204-over-h2 -->
 

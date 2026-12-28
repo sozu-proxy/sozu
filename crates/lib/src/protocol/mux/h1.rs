@@ -2792,8 +2792,9 @@ impl<Front: transport::Transport> H1Shell<Front> {
     /// and never parsed: no request starts here.
     ///
     /// The answer changes nothing, as the session closes anyway: nothing there,
-    /// the client's EOF, an error, or `LAST_READ_MAX_BYTES` read. A client that
-    /// sent no request has no response to lose, and costs no system call.
+    /// the client's EOF, an error, or `LAST_READ_MAX_BYTES` read. An idle
+    /// client that sent no request has no response to lose, and costs no system
+    /// call.
     pub(super) fn discard_unread_input(&mut self) {
         debug_assert!(self.core.position.is_server(), "a drain closes a frontend");
         if self.core.requests == 0 {

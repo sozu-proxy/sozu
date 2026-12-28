@@ -73,8 +73,9 @@ pub(super) const ERROR_GOAWAY_LINGER_MAX_BYTES: usize = 256 * 1024;
 
 /// Most bytes read and dropped at once from an HTTP/1.1 client whose session a
 /// drain closes (`H1Shell::discard_unread_input`). As for an error GOAWAY, it is
-/// what the receive buffer can already hold, twice over. The worker does nothing
-/// else meanwhile, and does it for each of its sessions.
+/// twice what Linux's default receive buffer holds. A client that has more in
+/// flight may still be reset: the worker does nothing else during this read, and
+/// makes it for each token of each of its sessions.
 pub(super) const LAST_READ_MAX_BYTES: usize = 256 * 1024;
 
 const _: () = assert!(

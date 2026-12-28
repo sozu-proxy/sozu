@@ -2645,8 +2645,8 @@ shutdown or listener reload. It:
    unread it would turn the close into a reset, and the client would lose the
    end of the response in flight. What the pass writes makes room for the
    backend, which the next `Mux::ready` pass wakes (§5.6). This read follows the
-   READABLE event, and is one buffer long at most: a session that closes is read
-   once more (see below).
+   READABLE event, and is one buffer long at most, unless the session lingers
+   already: a session that closes is read once more (see below).
 3. Checks the graceful-shutdown forced-close deadline: when
    `ConnectionH2::graceful_shutdown_deadline_elapsed` (`h2.rs`) returns
    `true` (i.e. `drain.started_at + drain.graceful_shutdown_deadline <=
@@ -2699,7 +2699,8 @@ shutdown or listener reload. It:
    unread, it would turn the close into a reset. It is dropped below TLS, up to
    `LAST_READ_MAX_BYTES`, and starts no request. An idle session does not linger:
    it would hold the worker. What arrives after that read can still reset the
-   connection, until the client has acknowledged the response. Pinned by
+   connection, until the client has acknowledged the response: the worker asks
+   all its sessions before it closes one. Pinned by
    `a_soft_stop_reads_what_no_event_has_announced_yet`,
    `a_soft_stop_reads_its_client_behind_the_response_it_ends` and
    `a_soft_stop_resets_no_client_over_tls` (`mod.rs`).
