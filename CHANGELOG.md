@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:third-party-licences -->
+
+### Added
+
+- Every package has the licence texts of what its binary links, in one file, `THIRD-PARTY-LICENSES.txt`: those of the crates, of the C code that some of them vendor, with the copyright lines that only their source files have, and of the Rust standard library, with musl and libunwind in a musl build. The release archives have it beside `LICENSE-AGPL3` and `LICENSE-LGPL3`, the Docker image in `/usr/share/licenses/sozu/`, and the RPM and Arch packages in their directory of licences. `os-build/third_party_licenses.py` writes it when the package is built, from the features of that build. The document of the Rust standard library is the one of the toolchain: when a distribution's `rustc` has none, or a shorter one, the file says so. A build with `fips` has no such file ([#2195](https://github.com/sozu-proxy/sozu/issues/2195)).
+
+### Fixed
+
+- The Docker image, the RPM and the Arch package lacked the text of the LGPL, and the image that of the AGPL too. They have both. The Arch package named the AGPL `LICENSE-MIT`: it is `LICENSE` now.
+
 <!-- changelog-slot:fips-archives -->
 
 ### Removed

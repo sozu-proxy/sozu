@@ -58,6 +58,8 @@ To get started check out our [documentation](./doc/README.md) !
   tar -xzf sozu-<VERSION>-${TARGET}-${PROVIDER}.tar.gz
   ```
 
+  Each tarball has the licence texts of what its binary links in `THIRD-PARTY-LICENSES.txt`. The Docker image has them in `/usr/share/licenses/sozu/`.
+
   Build provenance can be inspected with `gh attestation verify sozu-<VERSION>-<TARGET>-<PROVIDER>.tar.gz --owner sozu-proxy`. Pre-release tags (`X.Y.Z-rc.N`) are published as GitHub pre-releases.
 
 - **Docker** images are published to [Docker Hub](https://hub.docker.com/r/clevercloud/sozu/) for every tagged release as `clevercloud/sozu:<VERSION>` and `clevercloud/sozu:latest` (stable tags only).

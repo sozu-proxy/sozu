@@ -24,7 +24,8 @@ RUN apk add --no-cache \
   cmake \
   pkgconf \
   protobuf \
-  protobuf-dev
+  protobuf-dev \
+  python3
 
 # The provider defaults to `crypto-aws-lc-rs`, as the `sozu` binary's Cargo
 # default does; `--build-arg CRYPTO_PROVIDER=crypto-ring` builds a ring-only
@@ -74,13 +75,21 @@ ARG CARGO_PROFILE_RELEASE_CODEGEN_UNITS
 #
 # The connector and exporter commands link aws-lc-rs, so only the images that
 # have it as their provider get them.
+#
+# `target/licenses/` is what the image ships of the licences: those of Sōzu, and the texts of
+# what the binary links, written from the features of the build. An image with `fips`
+# has only the former: https://github.com/sozu-proxy/sozu/issues/2195.
 RUN case "${CRYPTO_PROVIDER}" in \
   crypto-aws-lc-rs | fips) commands=,connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar ;; \
   crypto-ring | crypto-openssl) commands= ;; \
   *) echo "unknown CRYPTO_PROVIDER: ${CRYPTO_PROVIDER}" >&2; exit 1 ;; \
   esac; \
   cargo build -p sozu --release --frozen --no-default-features \
-    --features "jemallocator,simd,${CRYPTO_PROVIDER}${commands}"
+    --features "jemallocator,simd,${CRYPTO_PROVIDER}${commands}" && \
+  mkdir target/licenses && cp LICENSE crates/command/LICENSE-LGPL3 target/licenses/ && \
+  { [ "${CRYPTO_PROVIDER}" = fips ] || python3 os-build/third_party_licenses.py --require-complete \
+    --features "jemallocator,simd,${CRYPTO_PROVIDER}${commands}" \
+    --output target/licenses/THIRD-PARTY-LICENSES.txt; }
 
 FROM alpine:${ALPINE_VERSION} AS bin
 
@@ -98,6 +107,7 @@ RUN apk update && apk add --no-cache \
   ca-certificates
 
 COPY --from=builder /usr/src/sozu/target/release/sozu /usr/local/bin/sozu
+COPY --from=builder /usr/src/sozu/target/licenses/ /usr/share/licenses/sozu/
 COPY os-build/config.toml /etc/sozu/config.toml
 
 ENTRYPOINT ["/usr/local/bin/sozu"]

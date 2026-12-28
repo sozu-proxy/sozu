@@ -213,6 +213,10 @@ jobs:
           cargo build --locked --release -p sozu --no-default-features \
             --features "jemallocator,simd,${PROVIDER}${commands}" \
             --target "${TARGET}"
+          # The features of the build, or the texts are not those of the binary.
+          python3 os-build/third_party_licenses.py --require-complete --target "${TARGET}" \
+            --features "jemallocator,simd,${PROVIDER}${commands}" \
+            --output THIRD-PARTY-LICENSES.txt
           echo "commands=${commands}" >> "${GITHUB_OUTPUT}"
 
       - name: Strip binary
@@ -232,6 +236,7 @@ jobs:
           cp "target/${TARGET}/release/sozu" "${STAGE}/sozu"
           cp LICENSE "${STAGE}/LICENSE-AGPL3"
           cp crates/command/LICENSE-LGPL3 "${STAGE}/LICENSE-LGPL3"
+          cp THIRD-PARTY-LICENSES.txt "${STAGE}/THIRD-PARTY-LICENSES.txt"
           cp README.md "${STAGE}/README.md"
           cp CHANGELOG.md "${STAGE}/CHANGELOG.md"
           # Use the packaging variant — `crates/bin/config.toml` is the developer
@@ -262,7 +267,7 @@ jobs:
 
           The full AGPL-3.0 license text is in this archive as LICENSE-AGPL3.
           The full LGPL-3.0 license text is in this archive as LICENSE-LGPL3.
-          The other license texts are in the source code, in the directory of each crate.
+          The license texts of every crate and library in the binary are in this archive as THIRD-PARTY-LICENSES.txt.
 
           Build configuration:
             - target: ${TARGET}

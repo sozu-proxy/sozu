@@ -8,7 +8,7 @@ arch=('i686' 'x86_64')
 url="https://github.com/sozu-proxy/sozu"
 license=('GPL')
 depends=()
-makedepends=('cargo' 'protobuf' 'cmake')
+makedepends=('cargo' 'protobuf' 'cmake' 'python')
 backup=('etc/sozu/config.toml')
 source=(
   'git://github.com/sozu-proxy/sozu'
@@ -47,6 +47,11 @@ build() {
   esac
   cargo build --release -p sozu --locked --no-default-features \
     --features "jemallocator,simd,${_crypto_provider}${commands}"
+  # The texts of what the binary links. A package with fips has none:
+  # https://github.com/sozu-proxy/sozu/issues/2195
+  [ "${_crypto_provider}" = fips ] || python3 os-build/third_party_licenses.py \
+    --features "jemallocator,simd,${_crypto_provider}${commands}" \
+    --output target/THIRD-PARTY-LICENSES.txt
 }
 
 package() {
@@ -69,7 +74,10 @@ package() {
   done
 
   install -Dm644 "README.md" "$pkgdir/usr/share/doc/${pkgname}/README.md"
-  install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/${pkgname}/LICENSE-MIT"
+  install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "crates/command/LICENSE-LGPL3" "$pkgdir/usr/share/licenses/${pkgname}/LICENSE-LGPL3"
+  [ "${_crypto_provider}" = fips ] || install -Dm644 "target/THIRD-PARTY-LICENSES.txt" \
+    "$pkgdir/usr/share/licenses/${pkgname}/THIRD-PARTY-LICENSES.txt"
 
   install -Dm644 os-build/systemd/sozu.service "$pkgdir"/usr/lib/systemd/system/sozu.service
   install -Dm644 os-build/systemd/sozu@.service "$pkgdir"/usr/lib/systemd/system/sozu@.service
