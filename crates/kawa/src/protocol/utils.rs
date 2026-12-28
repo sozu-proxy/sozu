@@ -94,6 +94,7 @@ macro_rules! compile_lookup {
             #[allow(unused_imports)]
             use super::*;
             use $crate::h1::parser::primitives::{CharLookup, CharRanges, CharTable};
+            use $crate::h1::parser::scanner::{CharClass, Detected, Scanner, Table};
             pub const LOOKUP: CharLookup = $crate::make_char_lookup!($($t)*);
             pub const TABLE: CharTable = LOOKUP.table;
             #[allow(dead_code)]
@@ -108,118 +109,11 @@ macro_rules! compile_lookup {
                 unsafe { *TABLE.get_unchecked(i as usize) }
             }
 
-            #[inline]
-            #[cfg(all(
-                feature = "simd",
-                target_arch = "x86_64",
-                target_feature = "sse4.2"
-            ))]
-            /// Returns the longest string that fits the rule (simd optimized)
-            ///
-            /// *Streaming version* will return a Err::Incomplete(Needed::Unknown) if the pattern reaches the end of the input.
-            fn take_while_simd(input: &[u8]) -> nom::IResult<&[u8], &[u8]> {
-                use std::arch::x86_64::{
-                    _mm_cmpestri, _mm_lddqu_si128, _mm_loadu_si128, _SIDD_CMP_RANGES,
-                    _SIDD_LEAST_SIGNIFICANT, _SIDD_UBYTE_OPS,
-                };
+            /// This rule, for the scanners
+            pub(crate) struct Class;
 
-                let mut i = 0;
-                let mut found = false;
-
-                // The input has the 16 bytes that are read from `i` on.
-                while input.len() - i >= 16 {
-                    let ranges_128 = unsafe { _mm_loadu_si128(RANGES.as_ptr() as *const _) };
-                    let input_128 = unsafe { _mm_lddqu_si128(input.as_ptr().add(i) as *const _) };
-                    let index = unsafe {
-                        _mm_cmpestri(
-                            ranges_128,
-                            LENGTH,
-                            input_128,
-                            16,
-                            _SIDD_LEAST_SIGNIFICANT | _SIDD_CMP_RANGES | _SIDD_UBYTE_OPS,
-                        )
-                    };
-                    if index != 16 {
-                        i += index as usize;
-                        found = true;
-                        break;
-                    }
-                    i += 16;
-                }
-
-                if !found {
-                    while i < input.len() {
-                        if unsafe { !TABLE.get_unchecked(*input.get_unchecked(i) as usize) } {
-                            break;
-                        }
-                        i += 1;
-                    }
-                }
-
-                if i == input.len() {
-                    return Err(nom::Err::Incomplete(nom::Needed::Unknown));
-                } else {
-                    unsafe {
-                        Ok((
-                            input.get_unchecked(i..),
-                            input.get_unchecked(..i),
-                        ))
-                    }
-                }
-            }
-
-            #[inline]
-            #[cfg(all(
-                feature = "simd",
-                target_arch = "x86_64",
-                target_feature = "sse4.2"
-            ))]
-            /// Returns the longest string that fits the rule (simd optimized)
-            fn take_while_complete_simd(input: &[u8]) -> nom::IResult<&[u8], &[u8]> {
-                use std::arch::x86_64::{
-                    _mm_cmpestri, _mm_lddqu_si128, _mm_loadu_si128, _SIDD_CMP_RANGES,
-                    _SIDD_LEAST_SIGNIFICANT, _SIDD_UBYTE_OPS,
-                };
-
-                let mut i = 0;
-                let mut found = false;
-
-                // The input has the 16 bytes that are read from `i` on.
-                while input.len() - i >= 16 {
-                    let ranges_128 = unsafe { _mm_loadu_si128(RANGES.as_ptr() as *const _) };
-                    let input_128 = unsafe { _mm_lddqu_si128(input.as_ptr().add(i) as *const _) };
-                    let index = unsafe {
-                        _mm_cmpestri(
-                            ranges_128,
-                            LENGTH,
-                            input_128,
-                            16,
-                            _SIDD_LEAST_SIGNIFICANT | _SIDD_CMP_RANGES | _SIDD_UBYTE_OPS,
-                        )
-                    };
-                    if index != 16 {
-                        i += index as usize;
-                        found = true;
-                        break;
-                    }
-                    i += 16;
-                }
-
-                if !found {
-                    while i < input.len() {
-                        if unsafe { !TABLE.get_unchecked(*input.get_unchecked(i) as usize) } {
-                            break;
-                        }
-                        i += 1;
-                    }
-                }
-
-                unsafe {
-                    Ok((
-                        input.get_unchecked(i..),
-                        input.get_unchecked(..i),
-                    ))
-                }
+            impl CharClass for Class {
+                const LOOKUP: CharLookup = LOOKUP;
             }
 
             #[inline]
@@ -228,82 +122,30 @@ macro_rules! compile_lookup {
             ///
             /// *Streaming version* will return a Err::Incomplete(Needed::Unknown) if the pattern reaches the end of the input.
             pub fn take_while(input: &[u8]) -> nom::IResult<&[u8], &[u8]> {
-                let mut i = 0;
-                while i < input.len() {
-                    if unsafe { !TABLE.get_unchecked(*input.get_unchecked(i) as usize) } {
-                        break;
-                    }
-                    i += 1;
-                }
-                if i == input.len() {
-                    return Err(nom::Err::Incomplete(nom::Needed::Unknown));
-                } else {
-                    unsafe {
-                        Ok((
-                            input.get_unchecked(i..),
-                            input.get_unchecked(..i),
-                        ))
-                    }
-                }
+                Table.take_while::<Class>(input)
             }
 
             #[inline]
             #[allow(dead_code)]
             /// Returns the longest string that fits the rule (not simd optimized)
             pub fn take_while_complete(input: &[u8]) -> nom::IResult<&[u8], &[u8]> {
-                let mut i = 0;
-                while i < input.len() {
-                    if unsafe { !TABLE.get_unchecked(*input.get_unchecked(i) as usize) } {
-                        break;
-                    }
-                    i += 1;
-                }
-                unsafe {
-                    Ok((
-                        input.get_unchecked(i..),
-                        input.get_unchecked(..i),
-                    ))
-                }
+                Table.take_while_complete::<Class>(input)
             }
 
             #[inline]
             #[allow(dead_code)]
-            /// Returns the longest string that fits the rule (using simd if enabled)
+            /// Returns the longest string that fits the rule (using simd if the processor has it)
             ///
             /// *Streaming version* will return a Err::Incomplete(Needed::Unknown) if the pattern reaches the end of the input.
             pub fn take_while_fast(input: &[u8]) -> nom::IResult<&[u8], &[u8]> {
-                #[cfg(all(
-                    feature = "simd",
-                    target_arch = "x86_64",
-                    target_feature = "sse4.2"
-                ))]
-                let result = take_while_simd(input);
-                #[cfg(not(all(
-                    feature = "simd",
-                    target_arch = "x86_64",
-                    target_feature = "sse4.2"
-                )))]
-                let result = take_while(input);
-                result
+                Detected.take_while::<Class>(input)
             }
 
             #[inline]
             #[allow(dead_code)]
-            /// Returns the longest string that fits the rule (using simd if enabled)
+            /// Returns the longest string that fits the rule (using simd if the processor has it)
             pub fn take_while_complete_fast(input: &[u8]) -> nom::IResult<&[u8], &[u8]> {
-                #[cfg(all(
-                    feature = "simd",
-                    target_arch = "x86_64",
-                    target_feature = "sse4.2"
-                ))]
-                let result = take_while_complete_simd(input);
-                #[cfg(not(all(
-                    feature = "simd",
-                    target_arch = "x86_64",
-                    target_feature = "sse4.2"
-                )))]
-                let result = take_while_complete(input);
-                result
+                Detected.take_while_complete::<Class>(input)
             }
         }
     }
