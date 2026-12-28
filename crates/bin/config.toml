@@ -644,17 +644,23 @@ cipher_list = [
 #                                 Only available with crypto-aws-lc-rs or fips (rustls-openssl 0.4.2
 #                                 does not provide it). Not in the default list.
 #                                 Skipped with a warning if the compiled provider does not support it.
-#   "SecP384r1MLKEM1024" is not available with any provider: rustls 0.23 does not implement it.
+#   - "SecP384r1MLKEM1024" / "secp384r1MLKEM1024"
+#                               — Post-quantum hybrid (NIST P-384 + ML-KEM 1024)
+#                                 Only available with crypto-aws-lc-rs or fips (rustls-openssl 0.4.2
+#                                 does not provide it).
+#                                 Skipped with a warning if the compiled provider does not support it.
 #
 # To require post-quantum key exchange, list only hybrid groups: clients
 # without one, and every TLS 1.2 client (the hybrids are TLS 1.3 only), are
 # then refused. With tls_versions lacking "TLS_V13", such a list still builds
 # but refuses every client. This fails open: if the compiled provider resolves
 # none of the listed hybrids (crypto-ring, crypto-openssl before OpenSSL 3.5,
-# or crypto-openssl for a list holding only "SecP256r1MLKEM768", which
-# rustls-openssl 0.4.2 lacks), the listener falls back to its classical
+# or crypto-openssl for a list without "X25519MLKEM768", the only hybrid
+# rustls-openssl 0.4.2 has), the listener falls back to its classical
 # default groups, as described below, and only logs a warning containing
-# "falling back to its default groups". Check with `openssl s_client -connect
+# "falling back to its default groups". A listener left with hybrid groups only
+# logs a warning containing "this configuration leaves only hybrid key exchange
+# groups", which names it and says which clients are refused. Check with `openssl s_client -connect
 # <address>:<port> -servername <hostname> -tls1_3 -groups X25519:P-256`, where
 # <hostname> is a name the listener has a certificate for: it must end with
 # "SSL alert number 40" (no common group). Without SNI Sōzu refuses every
@@ -673,12 +679,23 @@ cipher_list = [
 # offered and only classical groups are served. These are warn-level lines:
 # they need log_level = "warn" or more verbose ("info", "debug", "trace").
 #
-# Defaults to ["X25519MLKEM768", "x25519", "P-256", "P-384"]: a client that
-# offers X25519MLKEM768 negotiates it when the provider supports it, whatever
-# its order; any other client negotiates P-384 if it offers it, else the first
-# of x25519 and P-256 in its own order.
+# Defaults to ["X25519MLKEM768", "SecP384r1MLKEM1024", "x25519", "P-256", "P-384"]:
+# a client that offers one of the two hybrids negotiates it when the provider
+# supports it, the first in its own order if it offers both; any other client
+# negotiates P-384 if it offers it, else the first of x25519 and P-256 in its
+# own order. The names of this default list that the provider lacks are skipped
+# without a warning as long as the listener still offers a hybrid. An empty list
+# is not the default list: it selects the provider's own default groups, which do
+# not include SecP384r1MLKEM1024.
 #
+# groups_list = ["X25519MLKEM768", "SecP384r1MLKEM1024", "x25519", "P-256", "P-384"]
+#
+# To leave SecP384r1MLKEM1024 out:
 # groups_list = ["X25519MLKEM768", "x25519", "P-256", "P-384"]
+#
+# groups_list is fixed when a listener is created: reload, upgrade and a saved
+# state keep the groups of a listener that already runs. Remove it and add it
+# again to change them.
 #
 # Without P-384, a client that offers it but sends an x25519 key share only
 # (OpenSSL before 3.5, Go before 1.24, Java) keeps x25519 instead of negotiating
@@ -686,7 +703,7 @@ cipher_list = [
 # groups_list = ["X25519MLKEM768", "x25519", "P-256"]
 #
 # To also accept the P-256 hybrid (crypto-aws-lc-rs or fips):
-# groups_list = ["X25519MLKEM768", "SecP256r1MLKEM768", "x25519", "P-256", "P-384"]
+# groups_list = ["X25519MLKEM768", "SecP384r1MLKEM1024", "SecP256r1MLKEM768", "x25519", "P-256", "P-384"]
 #
 # For a fips build (--features fips) with classical groups only, which under
 # fips are the NIST curves (X25519 is not allowed). rustls counts ML-KEM as

@@ -28,19 +28,20 @@ static DEFAULT_PROVIDER: LazyLock<CryptoProvider> = LazyLock::new(default_provid
 /// is cut to these, so a group the provider implements but Sōzu does not
 /// offer (the pure `MLKEM768` and `MLKEM1024`, or P-521) needs an edit here
 /// as well as in the table before it can be selected.
-const NAMED_KX_GROUPS: [rustls::NamedGroup; 5] = [
+const NAMED_KX_GROUPS: [rustls::NamedGroup; 6] = [
     rustls::NamedGroup::X25519,
     rustls::NamedGroup::secp256r1,
     rustls::NamedGroup::secp384r1,
     rustls::NamedGroup::X25519MLKEM768,
     rustls::NamedGroup::secp256r1MLKEM768,
+    rustls::NamedGroup::secp384r1MLKEM1024,
 ];
 
 /// Every key exchange group the compiled provider implements, this build
 /// may offer, and Sōzu names, which is more than
 /// `default_provider().kx_groups`: aws-lc-rs implements `SECP256R1MLKEM768`
-/// but leaves it out of its defaults, so a name looked up in the defaults
-/// alone could never select it. Built once, because the `crypto-openssl` arm
+/// and `SECP384R1MLKEM1024` but leaves them out of its defaults, so a name
+/// looked up in the defaults alone could never select them. Built once, because the `crypto-openssl` arm
 /// runs one key generation per group.
 static ALL_PROVIDER_KX_GROUPS: LazyLock<Vec<&'static dyn SupportedKxGroup>> = LazyLock::new(|| {
     all_provider_kx_groups()
@@ -143,7 +144,7 @@ pub use rustls::crypto::ring::{
 /// short of reimplementing its parts: the signature-verification table and
 /// the random and key providers it fills in are private to rustls.
 /// `crypto-ring` is an explicit
-/// opt-in that already skips `X25519MLKEM768` with a warning, so the
+/// opt-in that already skips the hybrids with a warning, so the
 /// deprecation is expected here, once, rather than at every caller of a
 /// re-export.
 #[cfg(all(feature = "crypto-ring", not(feature = "fips")))]
@@ -386,6 +387,8 @@ fn generate_rsa_2048_pkcs8_bytes() -> Option<Result<Vec<u8>, KeyGenerationError>
 ///   when the linked OpenSSL is 3.5 or later)
 /// - `"SecP256r1MLKEM768"` / `"secp256r1MLKEM768"` — Post-quantum hybrid of
 ///   P-256 and ML-KEM 768 (aws-lc-rs and `fips` only)
+/// - `"SecP384r1MLKEM1024"` / `"secp384r1MLKEM1024"` — Post-quantum hybrid of
+///   P-384 and ML-KEM 1024 (aws-lc-rs and `fips` only)
 ///
 /// The name is resolved against every group the compiled provider implements
 /// and this build may offer (`ALL_PROVIDER_KX_GROUPS`), not only the ones
@@ -408,6 +411,7 @@ pub fn kx_group_by_name(name: &str) -> Option<&'static dyn SupportedKxGroup> {
         "secp384r1" | "P-384" => rustls::NamedGroup::secp384r1,
         "X25519MLKEM768" => rustls::NamedGroup::X25519MLKEM768,
         "SecP256r1MLKEM768" | "secp256r1MLKEM768" => rustls::NamedGroup::secp256r1MLKEM768,
+        "SecP384r1MLKEM1024" | "secp384r1MLKEM1024" => rustls::NamedGroup::secp384r1MLKEM1024,
         _ => return None,
     };
     let resolved = ALL_PROVIDER_KX_GROUPS
@@ -817,6 +821,54 @@ mod tests {
                 kx_group_by_name(name).is_none(),
                 "{name:?} must not resolve on {PROVIDER_FEATURE}"
             );
+        }
+    }
+
+    /// The two spellings of the P-384 hybrid, RFC 10024's and rustls's.
+    const SECP384R1_MLKEM1024_NAMES: [&str; 2] = ["SecP384r1MLKEM1024", "secp384r1MLKEM1024"];
+
+    /// sozu#1964: aws-lc-rs implements `SECP384R1MLKEM1024` since rustls
+    /// 0.23.49, outside its default groups. P-384, its first component, is
+    /// allowed in FIPS mode, so a `fips` build offers it too.
+    #[cfg(any(
+        feature = "fips",
+        all(feature = "crypto-aws-lc-rs", not(feature = "crypto-ring"))
+    ))]
+    #[test]
+    fn kx_group_by_name_resolves_secp384r1mlkem1024_on_aws_lc_rs_and_fips() {
+        for name in SECP384R1_MLKEM1024_NAMES {
+            let group = kx_group_by_name(name)
+                .unwrap_or_else(|| panic!("{name:?} must resolve on {PROVIDER_FEATURE}"));
+            assert_eq!(group.name(), NamedGroup::secp384r1MLKEM1024, "{name:?}");
+            #[cfg(feature = "fips")]
+            assert!(group.fips(), "{name:?} must be allowed in FIPS mode");
+        }
+    }
+
+    /// Neither ring nor rustls-openssl 0.4.2 implements the P-384 hybrid.
+    #[cfg(not(any(
+        feature = "fips",
+        all(feature = "crypto-aws-lc-rs", not(feature = "crypto-ring"))
+    )))]
+    #[test]
+    fn kx_group_by_name_returns_none_for_secp384r1mlkem1024_without_aws_lc_rs() {
+        for name in SECP384R1_MLKEM1024_NAMES {
+            assert!(
+                kx_group_by_name(name).is_none(),
+                "{name:?} must not resolve on {PROVIDER_FEATURE}"
+            );
+        }
+    }
+
+    /// The P-384 hybrid's names are matched exactly too.
+    #[test]
+    fn kx_group_by_name_matches_the_p384_hybrid_names_exactly() {
+        for name in [
+            "SECP384R1MLKEM1024",
+            "secp384r1mlkem1024",
+            "SecP384r1-MLKEM1024",
+        ] {
+            assert!(kx_group_by_name(name).is_none(), "{name:?}");
         }
     }
 

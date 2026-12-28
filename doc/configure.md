@@ -1098,9 +1098,12 @@ The `groups_list` option is the set of key exchange groups the listener
 accepts during the TLS handshake. Its order is not a preference, and neither
 is the client's: among the groups of the client's `supported_groups` that
 `groups_list` also holds, the listener takes the one rustls ranks highest.
-Post-quantum hybrids (`X25519MLKEM768`, `SecP256r1MLKEM768`) come first, then
-`P-384`, then `x25519` and `P-256`; the client's order only breaks a tie
-between two groups of the same rank, such as `x25519` and `P-256`. When the
+Post-quantum hybrids (`X25519MLKEM768`, `SecP384r1MLKEM1024`,
+`SecP256r1MLKEM768`) come first, then `P-384`, then `x25519` and `P-256`; the
+client's order only breaks a tie between two groups of the same rank, such as
+`x25519` and `P-256`, or two hybrids: whatever the order of `groups_list`, a
+client that lists `SecP384r1MLKEM1024` before `X25519MLKEM768` negotiates the
+former, provided `groups_list` holds it. When the
 client sent no key share for the chosen group, a TLS 1.3 listener asks for one
 with a HelloRetryRequest, which costs the client one more round trip. So a
 client that ranks `x25519` above `X25519MLKEM768` still negotiates
@@ -1123,11 +1126,24 @@ This recipe fails open. When the compiled provider resolves none of the
 listed hybrids, the listener is not refused: it falls back to the provider's
 default groups, which are then classical only, as described below. That is
 the case on `crypto-ring`, on `crypto-openssl` linked against an OpenSSL older
-than 3.5, and on `crypto-openssl` for a list holding only `SecP256r1MLKEM768`
-whatever the OpenSSL version, since rustls-openssl 0.4.2 lacks that group. The
-warning to look for contains `falling back to its default groups` and ends
-with `post-quantum key exchange is NOT offered, only classical groups are
-served`.
+than 3.5, and on `crypto-openssl` for a list holding only `SecP256r1MLKEM768`,
+`SecP384r1MLKEM1024` or both, whatever the OpenSSL version, since
+rustls-openssl 0.4.2 lacks these groups. The warning to look for contains
+`falling back to its default groups` and ends with `post-quantum key exchange
+is NOT offered, only classical groups are served`.
+
+A listener left with hybrid groups only says so too, each time its TLS context
+is built. The warning names the listener and its groups and contains `this
+configuration leaves only hybrid key exchange groups`. It then says that clients
+without one of them and every TLS 1.2 client are refused, or that every client
+is when TLS 1.3 is not enabled. Skipped names do not count: `X25519MLKEM768`
+beside a mistyped name, or beside `x25519` in a `fips` build, leaves a hybrid
+only. If refusing them is what you want, there is
+nothing to do. If it is not, add a classical group such as `P-256`. The main
+process builds the TLS context of every listener it is asked to add, before it
+notices that the listener exists already. So a reload can log this warning, and
+the fallback one, for the `groups_list` of the file while the listener keeps
+running with its old one.
 
 To check a listener, connect with a client that offers only classical
 groups, which must be refused, then with one that offers a hybrid, which must
@@ -1148,38 +1164,47 @@ session`. The successful handshake prints `Negotiated TLS1.3 group:
 X25519MLKEM768` (OpenSSL 3.5 or later).
 
 ```toml
-# Default: ["X25519MLKEM768", "x25519", "P-256", "P-384"]
-groups_list = ["X25519MLKEM768", "x25519", "P-256", "P-384"]
+# Default: ["X25519MLKEM768", "SecP384r1MLKEM1024", "x25519", "P-256", "P-384"]
+groups_list = ["X25519MLKEM768", "SecP384r1MLKEM1024", "x25519", "P-256", "P-384"]
 ```
 
-| Group name                                | Description                                   | `crypto-ring` | `crypto-aws-lc-rs` | `crypto-openssl`                 | `fips` |
-| ----------------------------------------- | --------------------------------------------- | ------------- | ------------------ | -------------------------------- | ------ |
-| `x25519` / `X25519`                       | Curve25519 ECDHE                              | yes           | yes                | yes                              | no     |
-| `secp256r1` / `P-256`                     | NIST P-256 ECDHE                              | yes           | yes                | yes                              | yes    |
-| `secp384r1` / `P-384`                     | NIST P-384 ECDHE                              | yes           | yes                | yes                              | yes    |
-| `X25519MLKEM768`                          | Post-quantum hybrid (X25519 + ML-KEM 768)     | no            | yes                | OpenSSL 3.5+                     | yes    |
-| `SecP256r1MLKEM768` / `secp256r1MLKEM768` | Post-quantum hybrid (NIST P-256 + ML-KEM 768) | no            | yes                | no (not in rustls-openssl 0.4.2) | yes    |
+| Group name                                  | Description                                    | `crypto-ring` | `crypto-aws-lc-rs` | `crypto-openssl`                 | `fips` |
+| ------------------------------------------- | ---------------------------------------------- | ------------- | ------------------ | -------------------------------- | ------ |
+| `x25519` / `X25519`                         | Curve25519 ECDHE                               | yes           | yes                | yes                              | no     |
+| `secp256r1` / `P-256`                       | NIST P-256 ECDHE                               | yes           | yes                | yes                              | yes    |
+| `secp384r1` / `P-384`                       | NIST P-384 ECDHE                               | yes           | yes                | yes                              | yes    |
+| `X25519MLKEM768`                            | Post-quantum hybrid (X25519 + ML-KEM 768)      | no            | yes                | OpenSSL 3.5+                     | yes    |
+| `SecP256r1MLKEM768` / `secp256r1MLKEM768`   | Post-quantum hybrid (NIST P-256 + ML-KEM 768)  | no            | yes                | no (not in rustls-openssl 0.4.2) | yes    |
+| `SecP384r1MLKEM1024` / `secp384r1MLKEM1024` | Post-quantum hybrid (NIST P-384 + ML-KEM 1024) | no            | yes                | no (not in rustls-openssl 0.4.2) | yes    |
 
-`SecP384r1MLKEM1024` (NIST P-384 + ML-KEM 1024) is not available with any
-provider: rustls 0.23 does not implement it, so the name is skipped with a
-warning. The P-256 hybrid is missing from `crypto-openssl` because
-rustls-openssl 0.4.2, which that feature uses, does not provide it; OpenSSL
-itself implements it.
+The P-256 and P-384 hybrids are missing from `crypto-openssl` because
+rustls-openssl 0.4.2, which that feature uses, does not provide them; OpenSSL
+itself implements them since 3.5.
+
+The default list is the same for every provider, and each build offers the
+groups of it that its provider has: `crypto-ring` offers no hybrid,
+`crypto-openssl` lacks `SecP384r1MLKEM1024`, and `X25519MLKEM768` too before
+OpenSSL 3.5, and `fips` lacks `x25519`.
 
 Names are matched exactly as written: each group accepts the spellings shown
 and no other case. They are looked up among every group the compiled provider
 implements, not only the ones it offers by default: aws-lc-rs implements
-`SecP256r1MLKEM768` but does not offer it by default. It is not in the default
-`groups_list` either, because `crypto-ring` and `crypto-openssl` builds would
-skip it with a warning, so a listener accepts it only when it is listed. A
-group the provider implements but this table does not name, such as the pure
-`MLKEM768`, cannot be selected. A `crypto-openssl` build only considers the
-groups the linked OpenSSL implements.
+`SecP384r1MLKEM1024` and `SecP256r1MLKEM768` but offers neither by default.
+Sōzu's default `groups_list` names the first. It leaves out the second, which
+carries the same ML-KEM 768 as `X25519MLKEM768`, so a listener accepts it only
+when it is listed. A group the provider implements but this table does not
+name, such as the pure `MLKEM768`, cannot be selected. A `crypto-openssl` build
+only considers the groups the linked OpenSSL implements.
+
+An empty list, `groups_list = []`, is not the default list: it selects the
+groups the crypto provider itself offers by default, which do not include
+`SecP384r1MLKEM1024`.
 
 A `fips` build only considers the groups rustls allows in FIPS mode; rustls
-rates a hybrid by its first component, ML-KEM for `X25519MLKEM768` and P-256
-for `SecP256r1MLKEM768`. rustls counts ML-KEM as allowed in FIPS mode, and
-`ServerConfig::fips()` reports that rustls policy, not a CMVP validation.
+rates a hybrid by its first component, ML-KEM for `X25519MLKEM768`, P-256 for
+`SecP256r1MLKEM768` and P-384 for `SecP384r1MLKEM1024`. rustls counts ML-KEM as
+allowed in FIPS mode, and `ServerConfig::fips()` reports that rustls policy,
+not a CMVP validation.
 Whether ML-KEM is inside the validated boundary depends on the version of the
 AWS-LC FIPS module linked: check that module's CMVP certificate. Where the key
 exchange must use a validated algorithm and the certificate does not cover
@@ -1191,9 +1216,14 @@ crypto provider (`crypto-ring`, `crypto-aws-lc-rs`, `crypto-openssl` or
 `fips`). The main process and each worker log each distinct such warning once,
 not once per listener, remembering up to 32 distinct warnings, after which
 every occurrence is logged. This allows using the same configuration across
-different crypto providers — for example, `X25519MLKEM768` is skipped when building with
-`crypto-ring`, so with the default `groups_list` a `crypto-ring` build logs
-that warning once in the main process and once in each worker.
+different crypto providers — for example, a `crypto-ring` build skips
+`X25519MLKEM768` and `SecP384r1MLKEM1024`, so with the default `groups_list` it
+logs that warning once in the main process and once in each worker.
+
+There is no such warning for the default `groups_list` as long as the listener
+still offers a hybrid, which is the case with `fips` and with `crypto-openssl`
+on OpenSSL 3.5 or later: nobody asked for the missing groups by name. A
+`groups_list` that states exactly the default is treated the same way.
 
 If none of the configured names is supported, the listener is not refused: it
 offers the provider's default groups, the ones an empty `groups_list` selects,
@@ -1208,12 +1238,24 @@ post-quantum key exchange is NOT offered and only classical groups are served.
 These warnings are logged at the `warn` level: `log_level` must be `warn` or
 more verbose (`info`, `debug`, `trace`) for them to appear.
 
+`groups_list` is fixed when a listener is created. A `sozu reload`, a `sozu
+upgrade` and a saved state all keep the groups of a listener that already runs,
+and so does a release that changes the default list. To give it the new ones,
+remove the listener and add it again, or stop Sōzu and start it from its
+configuration file. `sozu listener https add` has no option for the groups: it
+always uses the default list, so state another one in the configuration file or
+in the `groups_list` field of the `HttpsListenerConfig` message.
+
 **Examples:**
 
 ```toml
-# Post-quantum enabled (default). A client that offers X25519MLKEM768
-# negotiates it, whatever its order; any other client negotiates P-384 if it
-# offers it, else the first of x25519 and P-256 in its own order.
+# Post-quantum enabled (default). A client that offers X25519MLKEM768 or
+# SecP384r1MLKEM1024 negotiates it, the first in its own order if it offers
+# both; any other client negotiates P-384 if it offers it, else the first of
+# x25519 and P-256 in its own order.
+groups_list = ["X25519MLKEM768", "SecP384r1MLKEM1024", "x25519", "P-256", "P-384"]
+
+# The default of the releases before SecP384r1MLKEM1024 joined it.
 groups_list = ["X25519MLKEM768", "x25519", "P-256", "P-384"]
 
 # Post-quantum enabled, without P-384: a client that offers P-384 but sends an
@@ -1223,14 +1265,14 @@ groups_list = ["X25519MLKEM768", "x25519", "P-256"]
 
 # Also accept the P-256 hybrid (crypto-aws-lc-rs or fips), for clients that
 # offer SecP256r1MLKEM768 rather than X25519MLKEM768.
-groups_list = ["X25519MLKEM768", "SecP256r1MLKEM768", "x25519", "P-256", "P-384"]
+groups_list = ["X25519MLKEM768", "SecP384r1MLKEM1024", "SecP256r1MLKEM768", "x25519", "P-256", "P-384"]
 
 # Require post-quantum key exchange: clients without one of these hybrids,
 # and every TLS 1.2 client, are refused. This fails open: on a build that
-# resolves neither (crypto-ring, or crypto-openssl before OpenSSL 3.5), the
-# listener falls back to the provider's classical default groups and only
+# resolves none of them (crypto-ring, or crypto-openssl before OpenSSL 3.5),
+# the listener falls back to the provider's classical default groups and only
 # logs a warning containing "falling back to its default groups".
-groups_list = ["X25519MLKEM768", "SecP256r1MLKEM768"]
+groups_list = ["X25519MLKEM768", "SecP384r1MLKEM1024", "SecP256r1MLKEM768"]
 
 # Classical only (explicitly disable post-quantum)
 groups_list = ["x25519", "P-256", "P-384"]
@@ -1241,12 +1283,15 @@ groups_list = ["P-256", "P-384"]
 ```
 
 > **Post-quantum key exchange**: X25519MLKEM768 is a hybrid scheme that combines
-> classical X25519 with the ML-KEM 768 post-quantum algorithm, and
-> SecP256r1MLKEM768 combines NIST P-256 with the same ML-KEM 768. They protect
-> against future quantum computer attacks while maintaining security against
-> current classical attacks. The handshake is slightly larger (~1 KB overhead)
-> but has negligible latency impact. Clients that do not support them
-> negotiate a classical group, unless `groups_list` holds no classical group.
+> classical X25519 with the ML-KEM 768 post-quantum algorithm,
+> SecP256r1MLKEM768 combines NIST P-256 with the same ML-KEM 768, and
+> SecP384r1MLKEM1024 combines NIST P-384 with ML-KEM 1024, the strongest ML-KEM
+> parameter set. They protect against future quantum computer attacks while
+> maintaining security against current classical attacks. The handshake is
+> larger: a key share takes 1665 bytes each way with SecP384r1MLKEM1024, and
+> 1216 bytes from the client and 1120 from the server with X25519MLKEM768,
+> where x25519 takes 32. Clients that do not support them negotiate a classical
+> group, unless `groups_list` holds no classical group.
 
 ##### Certificates
 

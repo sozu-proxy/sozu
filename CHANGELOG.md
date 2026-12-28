@@ -1832,7 +1832,27 @@
 
 ### Upgrade notes
 
-- With the default `groups_list` (`X25519MLKEM768`, `x25519`, `P-256`, `P-384`), a TLS 1.3 client that offers P-384 but sends a key share for X25519 only now negotiates P-384 after a HelloRetryRequest, one more round trip on each full handshake, where it negotiated X25519 at once before. OpenSSL before 3.5 (curl and Python on Ubuntu 24.04, which ships OpenSSL 3.0), Go before 1.24 and Java behave this way by default; browsers and OpenSSL 3.5 or later offer X25519MLKEM768 with a key share and are not affected. To keep those clients on X25519, set `groups_list = ["X25519MLKEM768", "x25519", "P-256"]` on the HTTPS listener: P-256 is mandatory to implement in TLS 1.3, so every conforming client still shares a group with it. The default is unchanged.
+- With the default `groups_list`, which holds `P-384`, a TLS 1.3 client that offers P-384 but sends a key share for X25519 only now negotiates P-384 after a HelloRetryRequest, one more round trip on each full handshake, where it negotiated X25519 at once before. OpenSSL before 3.5 (curl and Python on Ubuntu 24.04, which ships OpenSSL 3.0), Go before 1.24 and Java behave this way by default; browsers and OpenSSL 3.5 or later offer X25519MLKEM768 with a key share and are not affected. To keep those clients on X25519, set `groups_list = ["X25519MLKEM768", "x25519", "P-256"]` on the HTTPS listener: P-256 is mandatory to implement in TLS 1.3, so every conforming client still shares a group with it.
+
+<!-- changelog-slot:secp384r1mlkem1024 -->
+
+### Added
+
+- An HTTPS listener can negotiate the post-quantum hybrid key exchange group `SecP384r1MLKEM1024` (NIST P-384 + ML-KEM 1024), on `crypto-aws-lc-rs` (the default provider) and `fips` builds ([#1964](https://github.com/sozu-proxy/sozu/issues/1964)). `groups_list` accepts it, also spelled `secp384r1MLKEM1024`. `crypto-ring` and `crypto-openssl` do not have this group and skip it.
+- Sōzu logs a warning when a listener is left with hybrid key exchange groups only. The line names the listener and its groups, and says that clients without one of them and every TLS 1.2 client are refused, or that every client is when TLS 1.3 is not enabled.
+
+### Changed
+
+- The default `groups_list` is now `["X25519MLKEM768", "SecP384r1MLKEM1024", "x25519", "P-256", "P-384"]`. `SecP384r1MLKEM1024` is new in it.
+- A listener with the default `groups_list` no longer logs a warning for the groups its provider lacks, as long as it still offers a hybrid. A `fips` build logged one for `x25519`. A `crypto-ring` build, or a `crypto-openssl` one with an OpenSSL older than 3.5, still warns that post-quantum key exchange is not offered. A list that differs from the default keeps every warning.
+- For users of `sozu-command-lib`: the type of `config::DEFAULT_GROUPS_LIST` goes from `[&str; 4]` to `[&str; 5]`.
+
+### Upgrade notes
+
+- If your `groups_list` already names `SecP384r1MLKEM1024`, a `crypto-aws-lc-rs` or `fips` build now uses it instead of skipping it. **A list that names only this group used to fall back to the default groups of the provider. It now refuses every client without `SecP384r1MLKEM1024` and every TLS 1.2 client.** Add `P-256`, or the other groups you need, to keep them.
+- With the default `groups_list`, a client that offers `SecP384r1MLKEM1024` can now negotiate it. Each side then sends a key share of 1665 bytes. A client that lists `X25519MLKEM768` before it, or that does not offer it, sees no change. Any other client that offers it without sending a key share for it, even one that lists `P-384` first, is asked for one with a HelloRetryRequest, which costs one more round trip.
+- To keep the previous default, set `groups_list = ["X25519MLKEM768", "x25519", "P-256", "P-384"]` on the HTTPS listener in the configuration file.
+- A running listener keeps its groups across `sozu upgrade` and `sozu reload`, and a saved state keeps those it recorded. To give a listener the new default, remove it and add it again, or stop Sōzu and start it from its configuration file. A program that compares states with `ConfigState::diff` sees a listener with the old default as different from one with the new default, and gets the requests that remove it and add it again.
 
 <!-- changelog-slot:tcp-load-metric-requests -->
 
