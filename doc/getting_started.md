@@ -75,6 +75,7 @@ mutually exclusive at runtime via the precedence chain in
 | `tolerant-http1-parser` | `lib`, `bin` | Relaxes H1 parsing via `kawa/tolerant-parsing`. |
 | `simd` (default of `bin`) | `lib`, `bin` | Enables `kawa/simd`: the H1 parser scans a head 16 bytes at a time, with SSE4.2 on an `x86_64` processor that has it and with NEON on `aarch64`. Sōzu asks the processor when it runs, so it needs no `RUSTFLAGS`, and one binary runs on every `x86_64` processor: those without SSE4.2 scan byte by byte. On another architecture the feature changes nothing. `sozu --version` says [what is in the binary and what this processor runs](#what-is-in-a-binary). |
 | `splice` | `lib`, `bin` | Linux-only zero-copy TCP forwarding via `splice(2)`. Default 64 KiB kernel-pipe per session per direction; tunable via `splice_pipe_capacity_bytes` (clamped at `/proc/sys/fs/pipe-max-size`). Applies to `Protocol::TCP` listeners only. |
+| `connector-pki`, `connector-pulsar`, `exporter-prometheus`, `exporter-pulsar` (default) | `bin` | Each one adds the command of its name to `sozu`: `sozu connector pki`, for example. They link tokio, and AWS-LC whatever the crypto provider is. Nothing of them runs until the command is started. See [Run a companion connector](configure_cli.md#run-a-companion-connector). |
 | `opentelemetry` | `lib`, `bin` | Forwards the W3C `traceparent` header and writes the trace ids in the access log. It exports nothing: see [OpenTelemetry traceparent passthrough](configure.md#opentelemetry-traceparent-passthrough). |
 | `logs-debug` | all | Compiles in `DEBUG` logs (release strips them otherwise). |
 | `logs-trace` | all | Compiles in `TRACE` logs (release strips them otherwise). |
@@ -160,6 +161,10 @@ cd crates/bin && cargo build --release --locked --no-default-features --features
 > keeps both, the OpenSSL and FIPS ones keep `simd` alone and use the allocator of the
 > system.
 >
+> It leaves out the connector and exporter commands too, as the published packages
+> do. Add those you want, `connector-pki` for example: each one links AWS-LC, also
+> beside ring or OpenSSL.
+>
 > `--features crypto-ring` without `--no-default-features` also yields a ring
 > binary, because the precedence chain ranks ring above the default aws-lc-rs,
 > but it still compiles AWS-LC. Use `--no-default-features` to leave it out.
@@ -173,7 +178,8 @@ cd crates/bin && cargo build --release --locked --no-default-features --features
 >
 > CI builds and tests Sōzu on Linux only. The code has branches for FreeBSD,
 > NetBSD, OpenBSD and macOS, which nobody runs for the project. On 2026-12-24,
-> `cargo check` with the `crypto-ring` provider, run on Linux, found no error for
+> `cargo check` with the `crypto-ring` provider and without the connector and
+> exporter commands, run on Linux, found no error for
 > `x86_64-unknown-freebsd`, `x86_64-unknown-netbsd` and `x86_64-apple-darwin`. It
 > does not link and it runs no test, so you may still have to fix the build.
 >

@@ -362,8 +362,9 @@ jobs:
       matrix:
         include:
           # `msrv-bare` baseline: only the workspace defaults
-          # (`jemallocator + crypto-aws-lc-rs + simd` for `sozu`, the provider
-          # alone for `sozu-lib` and `sozu-e2e`). Catches breakage when the
+          # (`jemallocator + crypto-aws-lc-rs + simd` and the four connector
+          # and exporter commands for `sozu`, the provider alone for
+          # `sozu-lib` and `sozu-e2e`). Catches breakage when the
           # optional features (`opentelemetry`, `splice`) are
           # *off* and only the default-features path is built. Mirrors
           # `cargo install sozu` for a fresh user install.
@@ -379,7 +380,9 @@ jobs:
           # (matches the feature flags the published Docker image is
           # built with). `--no-default-features` explicitly excludes
           # `jemallocator` (the binary feature) because the lib-only
-          # test runs do not link the bin crate.
+          # test runs do not link the bin crate. It also leaves out the
+          # connector and exporter commands of `sozu`, which the release
+          # artefacts do not have either.
           - &crypto-ring
             cell: crypto-ring
             toolchain: '1.98.0'
@@ -950,15 +953,21 @@ jobs:
 
       # `sozu connector pki`, `sozu connector pulsar`, `sozu exporter prometheus`
       # and `sozu exporter pulsar` run the code of these crates in the binary of
-      # the proxy. No cell of the matrix enables their features and `cargo doc`
-      # checks no function body, so this step alone sees a change of a connector
-      # break the binary. It also compiles `sozu-lib`, which the crates above do
+      # the proxy. Their features are on by default, so `lint` and the cells of
+      # the matrix that keep the default features build the four together, and the
+      # cells of a crypto provider build none. This step alone builds some of them
+      # without the others. It also compiles `sozu-lib`, which the crates above do
       # not reach.
       #
-      # Each feature is linted alone too: with the others beside it, a `#[cfg]`
-      # that forgets one of them still compiles. In `crates/bin/tests/`, the
-      # features change the three targets named here only: the cells of the matrix
-      # run all of that directory without them.
+      # Hence `--no-default-features`: on top of the default, every line below
+      # would be the build with the four. `$base` is the rest of the default.
+      #
+      # Each feature is linted alone: with the others beside it, a `#[cfg]`
+      # that forgets one of them still compiles. The first iteration has none of
+      # the four, as the published packages: no other job of a pull request
+      # lints `sozu` that way. In `crates/bin/tests/`, the features change the
+      # three targets named here only: the cells of the matrix run all of that
+      # directory with the four, or with none.
       #
       # The tests run with one connector and one exporter too:
       # `a_service_needs_its_own_feature` can only fail in a build that has one
@@ -967,11 +976,12 @@ jobs:
       # forgets a feature.
       - name: Lint and test the connector and exporter commands of sozu
         run: |
-          for features in connector-pki connector-pulsar exporter-prometheus exporter-pulsar connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar; do
-            cargo clippy --locked --all-targets -p sozu --features $features -- -D warnings
+          base=jemallocator,simd,crypto-aws-lc-rs
+          for features in "" connector-pki connector-pulsar exporter-prometheus exporter-pulsar connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar; do
+            cargo clippy --locked --all-targets -p sozu --no-default-features --features "$base,$features" -- -D warnings
           done
-          cargo test --locked -p sozu --features connector-pki,exporter-prometheus --lib --test documented_commands --verbose
-          cargo test --locked -p sozu --features connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar --lib --test documented_commands --test connector_pki_log_target --test exporter_prometheus_log_target --verbose
+          cargo test --locked -p sozu --no-default-features --features "$base,connector-pki,exporter-prometheus" --lib --test documented_commands --verbose
+          cargo test --locked -p sozu --no-default-features --features "$base,connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar" --lib --test documented_commands --test connector_pki_log_target --test exporter_prometheus_log_target --verbose
 
       # The third set is that of the `sozu` binary.
       - name: Lint kawa
@@ -1576,8 +1586,9 @@ jobs:
   # binary instead of taking that of `build-sozu`, which is linked on a pod,
   # against another libc.
   #
-  # Release profile and default features, as shipped, with link-time
-  # optimisation off to shorten the build: it changes no system call.
+  # Release profile and default features, with link-time optimisation off to
+  # shorten the build: it changes no system call. The published packages lack the
+  # connector and exporter commands of this build, which the job does not start.
   systemd-hardening:
     name: systemd hardening drop-in
     runs-on: ubuntu-latest

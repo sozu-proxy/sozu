@@ -291,9 +291,9 @@ pub enum SubCmd {
         #[clap(subcommand)]
         cmd: ConnectionAttemptsCmd,
     },
-    /// Run a companion connector from this binary. Built behind a Cargo
-    /// feature per connector so production binaries stay lean; without the
-    /// feature the subcommand does not exist.
+    /// Run a companion connector from this binary. Each connector has its
+    /// Cargo feature, on by default; without the feature the subcommand does
+    /// not exist.
     #[cfg(any(feature = "connector-pulsar", feature = "connector-pki"))]
     #[clap(
         name = "connector",
@@ -303,9 +303,9 @@ pub enum SubCmd {
         #[clap(subcommand)]
         cmd: ConnectorCmd,
     },
-    /// Give the events or the metrics of Sōzu to another system. Built behind a
-    /// Cargo feature per exporter so production binaries stay lean; without the
-    /// feature the subcommand does not exist.
+    /// Give the events or the metrics of Sōzu to another system. Each exporter
+    /// has its Cargo feature, on by default; without the feature the subcommand
+    /// does not exist.
     #[cfg(any(feature = "exporter-pulsar", feature = "exporter-prometheus"))]
     #[clap(
         name = "exporter",

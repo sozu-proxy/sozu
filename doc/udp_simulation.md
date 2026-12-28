@@ -14,7 +14,7 @@ model, invariants, and replay knobs below carried over essentially unchanged.
 > **moonpool engine.** The harness runs as an `async` moonpool `Workload` that
 > draws from moonpool's seeded RNG, advances moonpool's virtual clock, and steps
 > the **synchronous** `UdpManager` between awaits. `crates/lib/` stays async-free:
-> only `sozu-sim`, which no published crate depends on, links moonpool and tokio.
+> `sozu-sim`, which no published crate depends on, links moonpool and tokio for it.
 
 This page describes that harness. The others, the variables they share, the seeds
 kept from past failures and the recipe for one more are in `doc/testing.md`, §3
