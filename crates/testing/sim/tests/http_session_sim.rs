@@ -381,6 +381,10 @@ struct Exchange {
     /// once does not count, under [`STALL_FLOOR`]. The model does not ask that the worker
     /// had something left to send.
     shut: Option<(Duration, usize)>,
+    /// How long ago the worker read the head of the request, and the first head that its
+    /// backend answers.
+    asked: Duration,
+    answered: Duration,
     /// The worker refused it at once, which gave its client no more time.
     refused: bool,
     /// Its client went away before it ended the stream of the request, which is whole for
@@ -721,6 +725,8 @@ struct Work {
     mute: Duration,
     /// Its last words did not all have room.
     choked: bool,
+    /// How long its words have lacked room, whatever little left in the meantime.
+    cramped: Duration,
     /// The turns whose words the peer has not all received.
     turns: VecDeque<Words>,
     /// What the worker had read there before the last words that the peer has all received.
@@ -737,8 +743,10 @@ struct Words {
     /// How much it had written there by the end of it, and read before it.
     written: usize,
     read: usize,
-    /// How long ago it had them ready, at the most.
+    /// How long ago it had them ready, at the most, if those before were all that it had.
     age: Duration,
+    /// The same, if they were behind others that had no room either.
+    cramped: Duration,
 }
 
 impl Work {
@@ -750,21 +758,32 @@ impl Work {
         // What the worker writes once there is room may have waited for it all along.
         let choked = std::mem::replace(&mut self.choked, after.waits_for_room);
         let age = if choked { self.mute } else { Duration::ZERO };
+        if !choked {
+            self.cramped = Duration::ZERO;
+        }
         if after.written > written || (after.read > read && !ahead) {
             self.quiet = Duration::ZERO;
         }
         if after.written > written {
             self.mute = Duration::ZERO;
             let written = after.written;
-            self.turns.push_back(Words { written, read, age });
+            let cramped = self.cramped;
+            self.turns.push_back(Words {
+                written,
+                read,
+                age,
+                cramped,
+            });
         }
     }
 
     fn time_passes(&mut self, time: Duration) {
         self.quiet += time;
         self.mute += time;
+        self.cramped += time;
         for words in &mut self.turns {
             words.age += time;
+            words.cramped += time;
         }
     }
 
@@ -867,22 +886,28 @@ impl Client {
     }
 
     /// How long ago something last moved that gives the client more time. Over HTTP/2, that
-    /// is a piece of a request or of an answer. What a backend took of a request that the
-    /// client gave up on is none.
+    /// is a piece of a request or of an answer.
     fn idle(&self, number: usize, exchanges: &[Exchange]) -> Duration {
-        let its = exchanges.iter().enumerate();
-        let its = its.filter(|(_, it)| it.client == number);
-        let said = |(dropped, at): &(usize, usize)| (*at <= self.sent).then_some(*dropped);
-        let dropped: Vec<usize> = self.dropped.values().filter_map(said).collect();
-        let quiet = its.map(|(id, it)| match dropped.contains(&id) {
-            true => it.quiet.max(it.still),
-            false => it.quiet,
-        });
-        let quiet = quiet.chain([self.age]).min();
+        let its = exchanges.iter().filter(|it| it.client == number);
+        let quiet = its.map(|exchange| exchange.quiet).chain([self.age]).min();
         match (self.version, quiet) {
             (Version::Http2, Some(quiet)) => quiet.max(self.work.quiet),
             _ => self.work.quiet,
         }
+    }
+
+    /// Whatever came of its silence has arrived, if it received a whole answer since.
+    fn forget_silence(&mut self) {
+        if self.served {
+            (self.served, self.silent) = (false, false);
+        }
+    }
+
+    /// Whether it said that it gave up on a request. What a backend still takes of it gives
+    /// the client no more time.
+    fn gave_up(&self, id: usize) -> bool {
+        let mut dropped = self.dropped.values();
+        dropped.any(|(it, at)| *it == id && *at <= self.sent)
     }
 
     /// How much the worker may send on a stream, once it has read `read` bytes.
@@ -1365,6 +1390,8 @@ impl World {
             },
             still: Duration::ZERO,
             shut: None,
+            asked: Duration::ZERO,
+            answered: Duration::ZERO,
             refused: false,
             unended: false,
             crowded: false,
@@ -1595,8 +1622,8 @@ impl World {
         // Whatever came of its silence has arrived too, unless the silence is younger, or some
         // of it had no room and waits for the next turn.
         let all = connection.unsent == 0 && !client.work.choked;
-        if client.served && fresh && all && ending.is_none() {
-            (client.served, client.silent) = (false, false);
+        if fresh && all && ending.is_none() {
+            client.forget_silence();
         }
         if let Some(ending) = ending {
             self.client_loses_connection(number, ending);
@@ -1692,17 +1719,29 @@ impl World {
 
     /// The windows of a client are shut on answers that began to come, since the words
     /// that it receives now at the latest.
+    ///
+    /// The worker counts from when it encodes the answer, which may then leave a few bytes at
+    /// a time: from when the socket ran out of room, but not before it had something to
+    /// answer. What the client opens meanwhile is no later start: the worker looks at the
+    /// window when it writes, and a few bytes do not start its clock again. The model does not
+    /// know when in all that time it encoded this answer. It misses a worker that gives up too
+    /// early on one that had to wait for the others.
     fn notice_shut_windows(&mut self, number: usize) {
         let client = &self.clients[number];
         let Some(words) = client.work.turns.front() else {
             return;
         };
-        let (age, read) = (words.age, words.read);
+        let (age, cramped, read) = (words.age, words.cramped, words.read);
         for (stream, id) in &client.streams {
             let exchange = &mut self.exchanges[*id];
             if client.window(*stream, read) == 0 && exchange.got.head.is_some() {
-                let (shut, _) = exchange.shut.get_or_insert_default();
-                *shut = age.max(*shut);
+                let known = match exchange.got.head {
+                    Some(0) => exchange.answered,
+                    _ => exchange.asked,
+                };
+                let since = cramped.max(age).min(known);
+                let (shut, _) = exchange.shut.get_or_insert((since, 0));
+                *shut = age.min(known).max(*shut);
             }
         }
     }
@@ -2441,8 +2480,11 @@ impl World {
             return;
         };
         let exchange = &mut self.exchanges[id];
-        exchange.quiet = link.work.age();
-        link.still = link.still.min(exchange.quiet);
+        let quiet = link.work.age();
+        if !self.clients[exchange.client].gave_up(id) {
+            exchange.quiet = quiet;
+        }
+        link.still = link.still.min(quiet);
         let mut attempts = exchange.attempts.iter_mut();
         let attempt = attempts.find(|attempt| (attempt.link, attempt.stream) == (link_id, stream));
         let attempt = attempt.expect("the one on this connection");
@@ -2520,8 +2562,11 @@ impl World {
             .get_mut(&link_id)
             .expect("an accepted connection");
         let exchange = &mut self.exchanges[id];
-        exchange.quiet = link.work.age();
-        link.still = link.still.min(exchange.quiet);
+        let quiet = link.work.age();
+        if !self.clients[exchange.client].gave_up(id) {
+            exchange.quiet = quiet;
+        }
+        link.still = link.still.min(quiet);
         let owner = link.client.get_or_insert(exchange.client);
         assert_eq!(*owner, exchange.client, "a connection serves two clients");
         let babbled = link.spoiled.is_some() && link.version == Version::Http1;
@@ -3328,6 +3373,8 @@ impl World {
             let client = self.clients[exchange.client].id;
             if self.network.connection(client).held {
                 exchange.quiet += time;
+                exchange.asked += time;
+                exchange.answered += time;
                 exchange.still += time;
             }
         }
@@ -3893,8 +3940,19 @@ impl Harness {
             let client = world.clients[exchange.client].id;
             let known = before.get(&client).map_or(0, |view| view.read);
             let read = world.network.connection(client).read;
-            if known < exchange.head.end && exchange.head.end <= read && !exchange.refused {
-                exchange.quiet = Duration::ZERO;
+            if known < exchange.head.end && exchange.head.end <= read {
+                exchange.asked = Duration::ZERO;
+                if !exchange.refused {
+                    exchange.quiet = Duration::ZERO;
+                }
+            }
+            let mut attempts = exchange.attempts.iter();
+            if attempts.any(|Attempt { link, heads, .. }| {
+                let known = before.get(link).map_or(0, |view| view.read);
+                let read = world.network.connection(*link).read;
+                (heads.first()).is_some_and(|head| (known + 1..=read).contains(&head.end))
+            }) {
+                exchange.answered = Duration::ZERO;
             }
         }
         for client in &world.clients {
@@ -3949,7 +4007,9 @@ impl Harness {
                 };
             }
         }
+        let silence = world.shortest_timeout();
         let clients = world.clients.iter();
+        let choked: Vec<bool> = clients.clone().map(|it| it.work.choked).collect();
         let ahead: Vec<bool> = clients.map(|client| world.reads_ahead(client)).collect();
         let clients = world.clients.iter_mut().zip(ahead);
         let clients = clients.map(|(it, ahead)| (it.id, &mut it.work, ahead));
@@ -3957,6 +4017,14 @@ impl Harness {
         let links = links.map(|(id, it)| (*id, &mut it.work, false));
         for (id, work, ahead) in clients.chain(links) {
             work.turn(before.get(&id), &world.network.connection(id), ahead);
+        }
+        // There was nothing left of its last words after all.
+        for (number, choked) in choked.into_iter().enumerate() {
+            let client = &world.clients[number];
+            let all = world.network.connection(client.id).unsent == 0 && !client.work.choked;
+            if choked && all && client.idle(number, &world.exchanges) < silence {
+                world.clients[number].forget_silence();
+            }
         }
         for (id, before) in spent {
             let written = written(world, id);

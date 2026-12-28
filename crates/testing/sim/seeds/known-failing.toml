@@ -132,3 +132,12 @@ moonpool = "0.9.0"
 commit = "4f3e776cd"
 issue = "https://github.com/sozu-proxy/sozu/issues/2179"
 note = "a backend took a request that its HTTP/2 client had given up on: that gives the client no more time"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x9502f9391"
+steps = 400
+moonpool = "0.9.0"
+commit = "4f3e776cd"
+issue = "https://github.com/sozu-proxy/sozu/issues/2179"
+note = "a window shut on an answer that left little by little: the worker counts from when it encoded it"
