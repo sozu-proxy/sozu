@@ -125,7 +125,17 @@ fn is_sozu(word: &str) -> bool {
 const OPTIONAL_SUBCOMMANDS: [(&str, bool); 3] = [
     ("top", cfg!(feature = "tui")),
     ("exporter", cfg!(feature = "exporter-pulsar")),
-    ("connector", cfg!(feature = "connector-pulsar")),
+    (
+        "connector",
+        cfg!(any(feature = "connector-pulsar", feature = "connector-pki")),
+    ),
+];
+
+/// The connectors, which have a feature each: `sozu connector` alone says
+/// nothing of the ones this build has.
+const CONNECTORS: [(&str, bool); 2] = [
+    ("pulsar", cfg!(feature = "connector-pulsar")),
+    ("pki", cfg!(feature = "connector-pki")),
 ];
 
 /// Whether this build lacks the feature of a subcommand of `words`.
@@ -133,6 +143,12 @@ fn needs_a_feature(words: &[String]) -> bool {
     OPTIONAL_SUBCOMMANDS
         .iter()
         .any(|(name, built)| !built && words.iter().any(|word| word == name))
+        || CONNECTORS.iter().any(|(name, built)| {
+            !built
+                && words
+                    .windows(2)
+                    .any(|pair| pair[0] == "connector" && pair[1] == *name)
+        })
 }
 
 /// What the parser has against the words of a command, or nothing. `<ip:port>`
@@ -158,6 +174,22 @@ fn a_drawing_and_a_value_of_the_reader_are_accepted() {
     assert!(parse(&format!("{add} <ip:port>")).is_none());
     assert!(parse(&format!("{add} nowhere")).is_some());
     assert!(parse(&format!("{add} <ip:port> --no-such-option")).is_some());
+}
+
+/// Each connector is left out of the builds without its own feature, and checked
+/// in the others.
+///
+/// TO SEE THIS RED: give `connector-pki` without `connector-pulsar` to Cargo, and
+/// remove `CONNECTORS` from `needs_a_feature`.
+#[test]
+fn a_connector_needs_its_own_feature() {
+    let needs = |command: &str| needs_a_feature(&words(command).expect("the words"));
+    let pulsar = cfg!(feature = "connector-pulsar");
+    let pki = cfg!(feature = "connector-pki");
+
+    assert_eq!(needs("sozu -c sozu.toml connector pulsar"), !pulsar);
+    assert_eq!(needs("sozu -c sozu.toml connector pki"), !pki);
+    assert_eq!(needs("sozu connector"), !pulsar && !pki);
 }
 
 #[test]

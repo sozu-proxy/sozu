@@ -49,6 +49,9 @@ pub enum CtlError {
     #[cfg(feature = "connector-pulsar")]
     #[error("the pulsar connector failed: {0}")]
     Connector(sozu_pulsar_connector::Error),
+    #[cfg(feature = "connector-pki")]
+    #[error("the pki connector failed: {0}")]
+    PkiConnector(sozu_pki_connector::Error),
     #[error("failed to load config: {0}")]
     LoadConfig(ConfigError),
     #[error("could not create channel to Sōzu. Are you sure the proxy is up?: {0}")]
@@ -222,7 +225,7 @@ pub fn ctl(args: cli::Args) -> Result<(), CtlError> {
     // connects eagerly and would refuse to start whenever the proxy is down.
     // The exporter is supposed to outlive that: it waits for the events socket
     // to appear and reconnects across a main upgrade.
-    #[cfg(feature = "connector-pulsar")]
+    #[cfg(any(feature = "connector-pulsar", feature = "connector-pki"))]
     if let SubCmd::Connector { cmd } = args.cmd {
         // Same reasoning as the exporter below: a connector talks to Sōzu
         // through its own pooled client, not through this channel, so it must
@@ -371,7 +374,7 @@ fn redirect_page(frontend: &HttpFrontendConfig) -> Option<(&'static str, &str)> 
 /// as the proxy does. They keep the log targets of the configuration.
 fn runs_as_a_service(command: &SubCmd) -> bool {
     match command {
-        #[cfg(feature = "connector-pulsar")]
+        #[cfg(any(feature = "connector-pulsar", feature = "connector-pki"))]
         SubCmd::Connector { .. } => true,
         #[cfg(feature = "exporter-pulsar")]
         SubCmd::Exporter { .. } => true,
@@ -570,7 +573,7 @@ pub fn create_channel(config: &Config) -> Result<Channel<Request, Response>, Ctl
     Ok(channel)
 }
 
-#[cfg(feature = "connector-pulsar")]
+#[cfg(any(feature = "connector-pulsar", feature = "connector-pki"))]
 /// Run a companion connector in the foreground until it is interrupted.
 ///
 /// As for the exporter, `crates/bin/` only parses arguments: the connector crate owns
@@ -578,10 +581,17 @@ pub fn create_channel(config: &Config) -> Result<Channel<Request, Response>, Ctl
 /// no-`async fn`-in-`crates/bin/` rule holds.
 fn run_connector(cmd: cli::ConnectorCmd) -> Result<(), CtlError> {
     match cmd {
+        #[cfg(feature = "connector-pulsar")]
         cli::ConnectorCmd::Pulsar { connector_config } => {
             use sozu_pulsar_connector::svc::logging::Output;
 
             sozu_pulsar_connector::run(connector_config, Output::Host).map_err(CtlError::Connector)
+        }
+        #[cfg(feature = "connector-pki")]
+        cli::ConnectorCmd::Pki { connector_config } => {
+            use sozu_pki_connector::svc::logging::Output;
+
+            sozu_pki_connector::run(connector_config, Output::Host).map_err(CtlError::PkiConnector)
         }
     }
 }
@@ -661,15 +671,33 @@ mod tests {
     }
 
     /// A service has no answer to print, and its log is all that it says.
-    #[cfg(all(feature = "connector-pulsar", feature = "exporter-pulsar"))]
+    #[cfg(any(
+        feature = "connector-pulsar",
+        feature = "connector-pki",
+        feature = "exporter-pulsar"
+    ))]
     #[test]
     fn a_service_logs_to_the_configured_targets_even_with_json() {
-        for line in [
-            "sozu connector pulsar",
-            "sozu --json connector pulsar",
-            "sozu exporter pulsar --exporter-config exporter.toml",
-            "sozu --json exporter pulsar --exporter-config exporter.toml",
+        for (built, line) in [
+            (cfg!(feature = "connector-pulsar"), "sozu connector pulsar"),
+            (
+                cfg!(feature = "connector-pulsar"),
+                "sozu --json connector pulsar",
+            ),
+            (cfg!(feature = "connector-pki"), "sozu connector pki"),
+            (cfg!(feature = "connector-pki"), "sozu --json connector pki"),
+            (
+                cfg!(feature = "exporter-pulsar"),
+                "sozu exporter pulsar --exporter-config exporter.toml",
+            ),
+            (
+                cfg!(feature = "exporter-pulsar"),
+                "sozu --json exporter pulsar --exporter-config exporter.toml",
+            ),
         ] {
+            if !built {
+                continue;
+            }
             assert_eq!(
                 log_output(&args(line)),
                 LogOutput::ConfiguredTargets,

@@ -76,6 +76,19 @@ you can start it with the following command.
 sozu-pki-connector -vvv -c /etc/sozu/connector/pki.toml
 ```
 
+A `sozu` binary built with the feature `connector-pki` runs the same connector:
+
+```
+sozu -c /etc/sozu/config.toml connector pki -n /etc/sozu/connector/pki.toml
+```
+
+There, `-c` is the configuration of Sōzu. It says where the connector logs and
+from which level, with `log_target` and `log_level`: there is no `-v`, and debug and
+trace lines are never written, whatever `log_level` is. The command socket still
+comes from `configuration`, in the section `[sozu]` of the connector's file: name
+the same configuration of Sōzu in both.
+See [`doc/configure_cli.md`](../../../doc/configure_cli.md#run-a-companion-connector).
+
 ## License
 
 See the [`LICENSE`](./LICENSE) file
