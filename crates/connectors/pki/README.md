@@ -23,7 +23,7 @@ Set the values. You can set these things:
 
 - watching the pki directory:
     - its path
-    - the check intervals
+    - the interval between two checks, in milliseconds, at least 1
 - the metrics server's address
 - the path to Sōzu's configuration
 - the address of the HTTPS listener where Sōzu will load it's certificates
