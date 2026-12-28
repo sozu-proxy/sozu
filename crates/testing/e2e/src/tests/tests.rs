@@ -63,6 +63,7 @@ fn default_health_check_config() -> HealthCheckConfig {
         accepted_statuses: Vec::new(),
         port: None,
         headers: Vec::new(),
+        method: None,
     }
 }
 

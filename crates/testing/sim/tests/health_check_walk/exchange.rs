@@ -33,6 +33,7 @@ const PRIORITY: u8 = 0x20;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub http2: bool,
+    pub method: String,
     pub uri: String,
     /// `Host`, or `:authority`.
     pub authority: String,
@@ -65,8 +66,10 @@ impl Request {
         let head = bytes.strip_suffix(b"\r\n\r\n")?;
         let head = std::str::from_utf8(head).expect("a request is text");
         let mut lines = head.split("\r\n");
-        let target = lines.next().and_then(|line| line.strip_prefix("GET "));
-        let uri = target.and_then(|line| line.strip_suffix(" HTTP/1.1"));
+        let target = lines.next().and_then(|line| line.strip_suffix(" HTTP/1.1"));
+        let (method, uri) = target
+            .and_then(|line| line.split_once(' '))
+            .expect("a request line");
         let mut headers = lines.map(|line| {
             let (name, value) = line.split_once(": ").expect("a header line");
             (name.to_owned(), value.to_owned())
@@ -75,7 +78,8 @@ impl Request {
         assert_eq!(host.0, "Host", "the first header of a request");
         Some(Request {
             http2: false,
-            uri: uri.expect("a request line").to_owned(),
+            method: method.to_owned(),
+            uri: uri.to_owned(),
             authority: host.1,
             headers: headers.collect(),
         })
@@ -104,10 +108,11 @@ impl Request {
             assert_eq!(field.0, name, "the pseudo-headers of a probe");
             field.1
         };
-        assert_eq!(pseudo(":method"), "GET");
+        let method = pseudo(":method");
         assert_eq!(pseudo(":scheme"), "http");
         Some(Request {
             http2: true,
+            method,
             uri: pseudo(":path"),
             authority: pseudo(":authority"),
             headers: fields.into(),

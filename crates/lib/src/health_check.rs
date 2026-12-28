@@ -4,8 +4,8 @@
 //! connections. Each check cycle is triggered by a timer. For each backend with a
 //! configured health check, we open a non-blocking TCP connection, then either:
 //!
-//! - `HealthCheckMode::Http`: send a minimal HTTP/1.1 (or h2c) GET request, parse the
-//!   response status and judge it against the accepted statuses;
+//! - `HealthCheckMode::Http`: send a minimal HTTP/1.1 (or h2c) GET or HEAD
+//!   request, parse the response status and judge it against the accepted statuses;
 //! - `HealthCheckMode::Tcp`: send nothing and count the probe as passed once the
 //!   connection is established, then close it.
 //!
@@ -28,8 +28,8 @@ use std::{
 use sozu_command::{
     config::HEALTH_CHECK_MAX_HPACK_BLOCK,
     proto::command::{
-        Event, EventKind, HealthCheckConfig, HealthCheckMode, ProtectedHealthCheckPhase,
-        WorkerResponse, request::RequestType,
+        Event, EventKind, HealthCheckConfig, HealthCheckMethod, HealthCheckMode,
+        ProtectedHealthCheckPhase, WorkerResponse, request::RequestType,
     },
     secret::{ProtectedHeader, ProtectedHeaderSet, Zeroizing},
     state::{ClusterId, ConfigState},
@@ -375,6 +375,8 @@ impl<N: Network> HealthChecker<N> {
             // here, no defense-in-depth divergence between what the
             // operator typed and what hits the wire.
             let probe_uri = config.uri.as_str();
+            // Validated there too: an unset method is a GET.
+            let method = config.method();
             let tcp_connect_only = config.mode == HealthCheckMode::Tcp as i32;
             // A connect-only probe never writes or reads: it waits for the
             // writability that signals the end of the handshake.
@@ -442,7 +444,7 @@ impl<N: Network> HealthChecker<N> {
                             None
                         } else if h2c {
                             let Some(bytes) =
-                                build_h2c_probe_bytes(probe_uri, address, headers.headers())
+                                build_h2c_probe(method, probe_uri, address, headers.headers())
                             else {
                                 // Validation bounds the block; reaching this
                                 // is an invariant break. The probe fails
@@ -466,7 +468,12 @@ impl<N: Network> HealthChecker<N> {
                             };
                             Some(bytes)
                         } else {
-                            Some(build_h1_probe_bytes(probe_uri, address, headers.headers()))
+                            Some(build_h1_probe(
+                                method,
+                                probe_uri,
+                                address,
+                                headers.headers(),
+                            ))
                         };
                         // A connect-only probe carries no request; every
                         // HTTP probe carries one.
@@ -1126,6 +1133,14 @@ fn is_status_healthy(actual: u32, config: &HealthCheckConfig) -> bool {
     healthy
 }
 
+/// The method of a probe as it is written on the wire (RFC 9110 §9.1).
+fn method_token(method: HealthCheckMethod) -> &'static str {
+    match method {
+        HealthCheckMethod::Get => "GET",
+        HealthCheckMethod::Head => "HEAD",
+    }
+}
+
 /// Compose the HTTP/1.1 probe request.
 ///
 /// RFC 9110 §7.2: `Host` MUST carry the authority component, including the
@@ -1135,13 +1150,18 @@ fn is_status_healthy(actual: u32, config: &HealthCheckConfig) -> bool {
 /// name should expose a non-vhost health endpoint (the same pattern
 /// nginx/apache document). The configured `headers`, validated by
 /// `sozu_command::config::validate_health_check_config`, follow in order.
-fn build_h1_probe_bytes(
+fn build_h1_probe(
+    method: HealthCheckMethod,
     uri: &str,
     address: SocketAddr,
     headers: &[ProtectedHeader],
 ) -> Zeroizing<Vec<u8>> {
     let mut request = Zeroizing::new(
-        format!("GET {uri} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n").into_bytes(),
+        format!(
+            "{} {uri} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n",
+            method_token(method)
+        )
+        .into_bytes(),
     );
     // The head is sized once so that appending the values never reallocates,
     // which would leave an unwiped copy of the ones already written.
@@ -1163,7 +1183,7 @@ fn build_h1_probe_bytes(
 /// Compose a bare-minimum h2c (HTTP/2 over cleartext, prior-knowledge)
 /// probe: the 24-byte connection preface, an empty client SETTINGS
 /// frame (acknowledging the spec-mandated handshake), and a single
-/// HEADERS frame on stream 1 carrying `GET <path>` with
+/// HEADERS frame on stream 1 carrying `<method> <path>` with
 /// END_STREAM | END_HEADERS.
 ///
 /// HPACK encoding is delegated to `crate::protocol::mux::hpack::Encoder` —
@@ -1178,7 +1198,8 @@ fn build_h1_probe_bytes(
 /// table. `None` when `headers` is not empty and the block exceeds one
 /// frame ([`HEALTH_CHECK_MAX_HPACK_BLOCK`]): nothing is truncated or dropped.
 /// A headerless probe is never refused, as before.
-fn build_h2c_probe_bytes(
+fn build_h2c_probe(
+    method: HealthCheckMethod,
     uri: &str,
     address: SocketAddr,
     headers: &[ProtectedHeader],
@@ -1197,7 +1218,7 @@ fn build_h2c_probe_bytes(
         HEALTH_CHECK_MAX_HPACK_BLOCK
     }));
     let pseudo_headers: [(&[u8], &[u8]); 4] = [
-        (b":method", b"GET"),
+        (b":method", method_token(method).as_bytes()),
         (b":scheme", b"http"),
         (b":path", uri.as_bytes()),
         (b":authority", authority.as_bytes()),
@@ -1767,6 +1788,7 @@ mod tests {
             accepted_statuses: Vec::new(),
             port: None,
             headers: Vec::new(),
+            method: None,
         };
 
         let buf = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
@@ -2419,6 +2441,7 @@ mod tests {
             accepted_statuses: Vec::new(),
             port: None,
             headers: Vec::new(),
+            method: None,
         }
     }
 
@@ -2496,6 +2519,24 @@ mod tests {
         assert_eq!(scheme.as_deref(), Some(b"http" as &[u8]));
         assert_eq!(path.as_deref(), Some(b"/health" as &[u8]));
         assert_eq!(authority.as_deref(), Some(b"127.0.0.1:8080" as &[u8]));
+    }
+
+    /// The h1 probe of a health check that sets no method.
+    fn build_h1_probe_bytes(
+        uri: &str,
+        address: SocketAddr,
+        headers: &[ProtectedHeader],
+    ) -> Zeroizing<Vec<u8>> {
+        build_h1_probe(h2c_config(0).method(), uri, address, headers)
+    }
+
+    /// The h2c probe of a health check that sets no method.
+    fn build_h2c_probe_bytes(
+        uri: &str,
+        address: SocketAddr,
+        headers: &[ProtectedHeader],
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        build_h2c_probe(h2c_config(0).method(), uri, address, headers)
     }
 
     fn header(name: &str, value: &str) -> ProtectedHeader {
@@ -2740,6 +2781,119 @@ mod tests {
             .collect();
         let bound = sozu_command::config::health_check_hpack_upper_bound(&config, &lens);
         assert!(bound >= actual, "bound {bound} < encoded {actual}");
+    }
+
+    #[test]
+    fn h1_head_probe_only_changes_the_method() {
+        let address: SocketAddr = PROBE_ADDRESS.parse().unwrap();
+        let headers = [header("X-Probe", "1")];
+        assert_eq!(
+            build_h1_probe(HealthCheckMethod::Head, "/health?a=b", address, &headers).as_slice(),
+            b"HEAD /health?a=b HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nConnection: close\r\nX-Probe: 1\r\n\r\n"
+        );
+    }
+
+    /// The HPACK block of a HEAD probe sent to `address`.
+    fn h2c_head_block(uri: &str, address: SocketAddr, headers: &[ProtectedHeader]) -> Vec<u8> {
+        let bytes = build_h2c_probe(HealthCheckMethod::Head, uri, address, headers)
+            .expect("the probe is built");
+        bytes[H2_PRI.len() + FRAME_HEADER_SIZE * 2..].to_vec()
+    }
+
+    #[test]
+    fn h2c_head_probe_only_changes_the_method() {
+        let headers = [header("X-Probe", "1")];
+        let block = h2c_head_block("/health", PROBE_ADDRESS.parse().unwrap(), &headers);
+        let mut fields = Vec::new();
+        crate::protocol::mux::hpack::Decoder::new()
+            .decode_with_cb(&block, |name, value| {
+                let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).expect("text");
+                fields.push((text(&name), text(&value)));
+            })
+            .expect("the block decodes");
+        let expected = [
+            (":method", "HEAD"),
+            (":scheme", "http"),
+            (":path", "/health"),
+            (":authority", PROBE_ADDRESS),
+            ("x-probe", "1"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        assert_eq!(fields, expected);
+    }
+
+    /// With the longest `:authority`, the bound of the validation leaves no
+    /// room for the bytes of `HEAD` unless it counts them. The largest block it
+    /// accepts is then one that the probe can send.
+    #[test]
+    fn validator_bound_is_conservative_for_head_at_the_frame_limit() {
+        let address = SocketAddr::V6(std::net::SocketAddrV6::new(
+            "1111:1111:1111:1111:1111:1111:1111:1111".parse().unwrap(),
+            65535,
+            0,
+            u32::MAX,
+        ));
+        assert_eq!(
+            address.to_string().len(),
+            sozu_command::config::HEALTH_CHECK_MAX_AUTHORITY_LEN,
+            "the longest authority there is"
+        );
+        let bound = |config: &HealthCheckConfig| {
+            sozu_command::config::health_check_hpack_upper_bound(config, &[1])
+        };
+        let headers = [header("x-pad", "v")];
+        let mut config = HealthCheckConfig {
+            headers: metadata(&headers),
+            method: Some(HealthCheckMethod::Head as i32),
+            uri: format!("/{}", "a".repeat(200)),
+            ..h2c_config(0)
+        };
+        let spare = HEALTH_CHECK_MAX_HPACK_BLOCK - bound(&config);
+        // One byte of `spare` goes to the longer length of the URI.
+        config.uri.push_str(&"a".repeat(spare - 1));
+        assert_eq!(bound(&config), HEALTH_CHECK_MAX_HPACK_BLOCK);
+
+        let encoded = h2c_head_block(&config.uri, address, &headers).len();
+        assert!(
+            encoded <= HEALTH_CHECK_MAX_HPACK_BLOCK,
+            "accepted by the validation and encoded in {encoded} bytes"
+        );
+        assert!(
+            HEALTH_CHECK_MAX_HPACK_BLOCK - encoded < 5,
+            "the bound is tight here: it would be too low without the bytes of HEAD, {encoded}"
+        );
+    }
+
+    /// The response to a HEAD may announce the length of the body a GET would
+    /// have got (RFC 9110 §8.6). The verdict comes from the status: it waits
+    /// neither for that body nor for the end of the connection.
+    #[test]
+    fn a_head_response_is_judged_without_the_body_it_announces() {
+        let config = HealthCheckConfig {
+            method: Some(HealthCheckMethod::Head as i32),
+            ..h2c_config(0)
+        };
+        for (status, passes) in [(200, true), (204, true), (404, false), (500, false)] {
+            let h1 = format!(
+                "HTTP/1.1 {status} Whatever\r\nContent-Length: 1234\r\nConnection: keep-alive\r\n\r\n"
+            );
+            assert_eq!(
+                parse_probe_response(h1.as_bytes(), &config, false),
+                Some(passes),
+                "HTTP/1.1 {status}"
+            );
+            let block = encode_response_headers(&[
+                (b":status", status.to_string().as_bytes()),
+                (b"content-length", b"1234"),
+            ]);
+            // END_STREAM (0x1): no DATA frame follows.
+            let h2c = frame_with_header(0x01, FLAG_END_HEADERS | 0x01, 1, &block);
+            assert_eq!(
+                parse_probe_response(&h2c, &config, true),
+                Some(passes),
+                "h2c {status}"
+            );
+        }
     }
 
     #[test]

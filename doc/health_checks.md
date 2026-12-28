@@ -8,17 +8,18 @@ resumes.
 
 Two probe modes exist (`mode`):
 
-- **`HTTP`** (the default): an HTTP `GET <uri>`; the backend passes when the
-  response status is accepted (`accepted_statuses`, or `expected_status` when
-  that list is empty).
+- **`HTTP`** (the default): an HTTP `GET <uri>`, or `HEAD <uri>` when `method`
+  is `HEAD`; the backend passes when the response status is accepted
+  (`accepted_statuses`, or `expected_status` when that list is empty).
 - **`TCP`**: a TCP connect; the backend passes when the TCP connection is
   established within `timeout`. Nothing is sent and the connection is closed as
   soon as it is established. `uri` is ignored; a non-zero `expected_status` or
   a non-empty `accepted_statuses` is refused, since a TCP probe judges no
-  status. Use it when the only question is whether the
-  backend accepts connections — for example to take blackholed backends out of
-  rotation on a platform where an application answering 3xx, 401, 404 or even
-  500 on a fixed path is still serving.
+  status, and so is a `method`, since it sends no request. Use it when the
+  only question is whether the backend accepts connections — for example to
+  take blackholed backends out of rotation on a platform where an
+  application answering 3xx, 401, 404 or even 500 on a fixed path is still
+  serving.
 
 Both modes dial each backend's address, unless `port` is set: the probe then
 connects to the backend's IP address on that port, for a backend whose health
@@ -49,6 +50,15 @@ would be ambiguous. Without `port`, a `unix_path` backend is probed through its 
 > would have answered. Only the new `unix_path`, header-routing and
 > `silent_close` request verbs are refused by an older worker.
 
+> **Before setting `method`, upgrade the main process and every worker, and use
+> the new `sozu` CLI.** `method` is `HealthCheckConfig` field 12, which an older
+> Sōzu ignores: it sends a `GET`. A backend that answers `GET` and `HEAD` with
+> different statuses can then be marked down, or kept up, by mistake. An older
+> `sozu` CLI that patches a cluster (`sozu cluster h2 enable|disable`) drops the
+> field, and so does an older binary that loads the saved state. An older binary
+> refuses a configuration file that has the key: remove `method` from the file
+> before a downgrade.
+
 > **Custom request headers** (`headers`, 2.3.2) carry credentials and follow
 > their own rules: values come from files or standard input, never from the
 > configuration, and they stay in memory. Read
@@ -69,11 +79,12 @@ every check cycle:
    (the socket becomes writable with no pending error) and fails on a
    connection error or when `timeout` elapses first
 2. Sends a probe whose wire format follows the cluster's `http2` flag: HTTP/1.1
-   (`GET <uri> HTTP/1.1` with `Connection: close`) when `cluster.http2 = false`
+   (`<method> <uri> HTTP/1.1` with `Connection: close`) when `cluster.http2 = false`
    (the default), or HTTP/2 prior-knowledge (connection preface + empty
-   SETTINGS + HEADERS frame on stream 1 carrying `GET <uri>`) when
-   `cluster.http2 = true`. Its `Host` (h2c `:authority`) is the `ip:port`
-   dialed, so it names the probe port when `port` is set. The custom
+   SETTINGS + HEADERS frame on stream 1 carrying `<method> <uri>`) when
+   `cluster.http2 = true`. The method is `GET` unless `method` says `HEAD`.
+   Its `Host` (h2c `:authority`) is the `ip:port` dialed, so it names the
+   probe port when `port` is set. The custom
    [request headers](#custom-request-headers) of the health check, if any, follow
    in their declared order
 3. Reads the response: HTTP/1.1 status line for the default path, or HTTP/2
@@ -118,6 +129,10 @@ of response before reaching its verdict, interim responses included: a backend
 that sends, say, a `103 Early Hints` with more than about 4 KB of headers
 before its final status fails the probe. A final status that ends within these
 4096 bytes is judged, however the response is cut into packets.
+
+The body is never judged. A backend answers a `HEAD` without one, and may still
+announce its length in `Content-Length` (RFC 9110 §9.3.2): the probe does not
+wait for it.
 
 Setting both a non-zero `expected_status` and `accepted_statuses` is refused
 when the configuration is loaded or sent, so one never silently overrides the
@@ -324,6 +339,14 @@ uri = "/health"
 port = 9090
 ```
 
+A `HEAD` probe, for a health endpoint whose `GET` has a large body:
+
+```toml
+[clusters.my-cluster.health_check]
+uri = "/status"
+method = "HEAD"
+```
+
 A probe that sends an `Authorization` header whose value is read from a file
 (see [Custom request headers](#custom-request-headers)):
 
@@ -342,6 +365,7 @@ value_file = "/run/secrets/sozu-probe-authorization"
 | --------------------- | -------- | -------- | --------------------------------------------------------------------------------------------------------------- |
 | `mode`                | string   | `"HTTP"` | `"HTTP"` probes `uri` and judges the status; `"TCP"` only checks that the TCP connection is established.        |
 | `uri`                 | string   | `"/"`    | `HTTP` mode: the path to request (e.g. `/livez`, `/healthz`, `/readyz`). Must start with `/`. Ignored in `TCP`. |
+| `method`              | string   | `"GET"`  | `HTTP` mode: the method of the request, `"GET"` or `"HEAD"`. Refused in `TCP` mode, even as `"GET"`. |
 | `interval`            | u32      | `10`     | Seconds between check cycles for this cluster. Sōzu adds a fixed offset to it, less than a fifth of the interval and different for each cluster, so that clusters are not all probed at once. |
 | `timeout`             | u32      | `5`      | Seconds to wait for the connection (`TCP`) or the response (`HTTP`) before marking the check as failed.         |
 | `healthy_threshold`   | u32      | `3`      | Consecutive successes required to transition from unhealthy to healthy.                                         |
@@ -368,11 +392,14 @@ Every bound must lie in `100-599` (RFC 9110 §15). In the protocol
 message without field 7 decodes as `HTTP`, so configurations written before
 the modes existed keep their meaning. `headers` is field 10, a list of
 `HealthCheckHeader { name, fingerprint }`: names and fingerprints only, never a
-value.
+value. `method` is the optional field 12 (`HealthCheckMethod`), absent when
+unset, which means `GET`; a number that names no method is refused.
 
 In TOML, `mode` is written in upper case, `"HTTP"` or `"TCP"`, and the
 spelling is case-sensitive like every other protocol enum key (`shard_mode`,
-`udp.health.mode`). The CLI takes `--mode http|tcp`. A UDP cluster can use
+`udp.health.mode`). The CLI takes `--mode http|tcp`. `method` is `"GET"` or
+`"HEAD"` in TOML, and `--method GET|HEAD` on the command line, in upper case in
+both, as HTTP writes it. A UDP cluster can use
 `[clusters.<id>.health_check]` to probe a companion HTTP endpoint over TCP.
 For the example and the effect on UDP flows, see
 [UDP clusters](./configure.md#udp-clusters). The `[clusters.<id>.udp.health]`
@@ -407,6 +434,9 @@ sozu cluster health-check set --id my-cluster --uri /livez --accepted-statuses 2
 
 # TCP connect probe on port 9090 of each backend instead of its data port
 sozu cluster health-check set --id my-cluster --mode tcp --port 9090
+
+# HTTP probe sending HEAD instead of GET
+sozu cluster health-check set --id my-cluster --uri /status --method HEAD
 
 # HTTP probe sending an Authorization header whose value is read from a file
 sozu cluster health-check set --id my-cluster --uri /health \
@@ -443,6 +473,7 @@ the two flags collided and every `health-check set` invocation panicked.
 | `--id`, `-i`            | yes      | —       | Cluster ID to configure.                                                                   |
 | `--mode`                | no       | `http`  | `http` or `tcp` (see [Configuration parameters](#configuration-parameters)).               |
 | `--uri`, `-u`           | no       | `/`     | HTTP path to request (e.g. `/health`). Ignored in `tcp` mode.                              |
+| `--method`              | no       | `GET`   | `GET` or `HEAD`, in upper case. Refused in `tcp` mode.                                     |
 | `--interval`            | no       | `10`    | Seconds between check cycles.                                                              |
 | `--probe-timeout`       | no       | `5`     | Seconds before a check is considered failed.                                               |
 | `--healthy-threshold`   | no       | `3`     | Consecutive successes to mark a backend UP.                                                |
@@ -465,19 +496,20 @@ sozu cluster health-check list --id my-cluster
 Example output:
 
 ```
-┌────────────┬──────┬──────┬─────────┬──────────┬─────────┬───────────────────┬─────────────────────┬───────────────────┬───────────────────────────────────────────────────┐
-│ cluster    │ mode │ port │ uri     │ interval │ timeout │ healthy threshold │ unhealthy threshold │ accepted statuses │ headers                                           │
-├────────────┼──────┼──────┼─────────┼──────────┼─────────┼───────────────────┼─────────────────────┼───────────────────┼───────────────────────────────────────────────────┤
-│ api        │ http │ data │ /ready  │ 5s       │ 3s      │ 2                 │ 5                   │ 200               │ Authorization: sozu-hc-hmac-sha256:v1:3f9a…:c41e… │
-│            │      │      │         │          │         │                   │                     │                   │ X-Probe-Token: sozu-hc-hmac-sha256:v1:3f9a…:08d7… │
-│ apps       │ tcp  │ 9090 │ -       │ 10s      │ 5s      │ 3                 │ 3                   │ -                 │ -                                                 │
-│ my-cluster │ http │ data │ /health │ 10s      │ 5s      │ 3                 │ 3                   │ 2xx               │ -                                                 │
-│ web        │ http │ data │ /livez  │ 10s      │ 5s      │ 3                 │ 3                   │ 200-399,404       │ -                                                 │
-└────────────┴──────┴──────┴─────────┴──────────┴─────────┴───────────────────┴─────────────────────┴───────────────────┴───────────────────────────────────────────────────┘
+┌────────────┬──────┬──────┬────────┬─────────┬──────────┬─────────┬───────────────────┬─────────────────────┬───────────────────┬───────────────────────────────────────────────────┐
+│ cluster    │ mode │ port │ method │ uri     │ interval │ timeout │ healthy threshold │ unhealthy threshold │ accepted statuses │ headers                                           │
+├────────────┼──────┼──────┼────────┼─────────┼──────────┼─────────┼───────────────────┼─────────────────────┼───────────────────┼───────────────────────────────────────────────────┤
+│ api        │ http │ data │ GET    │ /ready  │ 5s       │ 3s      │ 2                 │ 5                   │ 200               │ Authorization: sozu-hc-hmac-sha256:v1:3f9a…:c41e… │
+│            │      │      │        │         │          │         │                   │                     │                   │ X-Probe-Token: sozu-hc-hmac-sha256:v1:3f9a…:08d7… │
+│ apps       │ tcp  │ 9090 │ -      │ -       │ 10s      │ 5s      │ 3                 │ 3                   │ -                 │ -                                                 │
+│ my-cluster │ http │ data │ GET    │ /health │ 10s      │ 5s      │ 3                 │ 3                   │ 2xx               │ -                                                 │
+│ web        │ http │ data │ HEAD   │ /livez  │ 10s      │ 5s      │ 3                 │ 3                   │ 200-399,404       │ -                                                 │
+└────────────┴──────┴──────┴────────┴─────────┴──────────┴─────────┴───────────────────┴─────────────────────┴───────────────────┴───────────────────────────────────────────────────┘
 ```
 
 The `port` column shows the probe `port`, or `data` when the probe dials each
-backend's data port. The `accepted statuses` column uses the
+backend's data port. The `method` column shows `-` in `tcp` mode, which sends no
+request. The `accepted statuses` column uses the
 `--accepted-statuses` syntax; a legacy `expected_status` shows as `2xx` (for
 `0`) or as its code. The `headers` column lists, in sending order, each custom
 header name with the fingerprint of its value, or `-` when there is none; a
@@ -955,7 +987,7 @@ the bus — is diagrammed in [architecture.md](architecture.md#events).
   default) the probe sends a plain-text HTTP/1.1 request. When
   `cluster.http2 = true` the probe sends the HTTP/2 connection preface, an empty
   client SETTINGS frame, and a single HEADERS frame on stream 1 carrying
-  `GET <uri>` with `END_STREAM | END_HEADERS`. The response parser walks the H2
+  `<method> <uri>` with `END_STREAM | END_HEADERS`. The response parser walks the H2
   frames looking for a HEADERS frame on stream 1 and decodes the `:status`
   pseudo-header to determine probe outcome; a GOAWAY frame on the connection is
   treated as a probe failure. The probe and the data-plane backend connection

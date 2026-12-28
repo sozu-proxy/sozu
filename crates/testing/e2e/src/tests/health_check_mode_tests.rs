@@ -16,6 +16,8 @@
 //!   backend serving on its data port but closed on the probe port is marked
 //!   down, and one refusing its data port but answering on the probe port
 //!   stays up, with the HTTP `Host` naming the probed address.
+//! - `method = HEAD` reaches the backend over HTTP/1.1 and h2c, and the status
+//!   alone decides, whatever body the response announces; unset, it is a GET.
 //!
 //! The mode switch itself is guarded by
 //! `test_health_check_tcp_mode_keeps_500_and_404_backends_up`: an HTTP probe
@@ -44,10 +46,10 @@ use std::{
 use sozu_command_lib::{
     config::Config,
     proto::command::{
-        HealthCheckConfig, HealthCheckHeader, HealthCheckHeaderValue, HealthCheckMode,
-        HttpStatusRange, ProtectedHealthCheckOrder, ProtectedHealthCheckPhase, QueryMetricsOptions,
-        ResponseStatus, SetHealthCheck, SetProtectedHealthCheck, WorkerResponse, filtered_metrics,
-        request::RequestType, response_content::ContentType,
+        HealthCheckConfig, HealthCheckHeader, HealthCheckHeaderValue, HealthCheckMethod,
+        HealthCheckMode, HttpStatusRange, ProtectedHealthCheckOrder, ProtectedHealthCheckPhase,
+        QueryMetricsOptions, ResponseStatus, SetHealthCheck, SetProtectedHealthCheck,
+        WorkerResponse, filtered_metrics, request::RequestType, response_content::ContentType,
     },
     secret::{FingerprintKey, ProtectedHealthCheck},
 };
@@ -89,6 +91,7 @@ fn fast_health_check(mode: HealthCheckMode) -> HealthCheckConfig {
         accepted_statuses: Vec::new(),
         port: None,
         headers: Vec::new(),
+        method: None,
     }
 }
 
@@ -1880,4 +1883,145 @@ fn test_health_check_in_flight_probe_keeps_its_headers_h1() {
 #[test]
 fn test_health_check_in_flight_probe_keeps_its_headers_h2c() {
     in_flight_probe_keeps_its_headers_then_later_probes_use_the_new_set("HC-HDR-CUTOVER-H2C", true);
+}
+
+// ---------------------------------------------------------------------------
+// Probe method
+// ---------------------------------------------------------------------------
+
+/// The HPACK block of an h2c probe: what its HEADERS frame carries, behind the
+/// preface and an empty SETTINGS frame.
+fn read_h2c_probe_block(stream: &mut TcpStream) -> Vec<u8> {
+    let mut head = [0u8; 24 + 9 + 9];
+    stream.read_exact(&mut head).expect("the head of a probe");
+    let [.., high, middle, low, kind, _flags, _, _, _, _stream] = head;
+    assert_eq!(kind, 0x01, "SETTINGS is empty, and HEADERS follows");
+    let length = u32::from_be_bytes([0, high, middle, low]) as usize;
+    let mut block = vec![0; length];
+    stream.read_exact(&mut block).expect("the block of a probe");
+    block
+}
+
+/// Answer a probe with `status` and the length of a body that never comes, and
+/// leave the connection open, as a backend does for a HEAD on keep-alive.
+fn answer_without_body(stream: &mut TcpStream, h2c: bool, status: &str) {
+    let response = if h2c {
+        let mut block = Vec::new();
+        let fields = [
+            (b":status".as_slice(), status.as_bytes()),
+            (b"content-length".as_slice(), b"1234".as_slice()),
+        ];
+        Encoder::new().encode_into(fields, &mut block);
+        let len = u8::try_from(block.len()).expect("a short block");
+        // SETTINGS, then HEADERS with END_STREAM | END_HEADERS on stream 1.
+        let mut frames = vec![0, 0, 0, 0x04, 0, 0, 0, 0, 0];
+        frames.extend_from_slice(&[0, 0, len, 0x01, 0x05, 0, 0, 0, 1]);
+        frames.extend_from_slice(&block);
+        frames
+    } else {
+        format!("HTTP/1.1 {status} Status\r\nContent-Length: 1234\r\n\r\n").into_bytes()
+    };
+    stream
+        .write_all(&response)
+        .expect("could not answer the probe");
+}
+
+/// Each probe reaches the backend as `expected`, a 404 marks the backend down
+/// and a 200 brings it back. The backend never closes a connection nor sends
+/// the body it announces, and the timeout is far beyond the budget: the status
+/// alone can decide.
+fn probe_method_reaches_the_backend_and_its_status_decides(
+    name: &str,
+    h2c: bool,
+    method: Option<HealthCheckMethod>,
+    expected: &str,
+) {
+    let front_address = create_local_address();
+    let (config, listeners, state) = Worker::empty_config();
+    let (mut worker, _) = setup_async_test(name, config, listeners, state, front_address, 0, false);
+    if h2c {
+        let mut cluster = Worker::default_cluster("cluster_0");
+        cluster.http2 = Some(true);
+        worker.send_proxy_request_type(RequestType::AddCluster(cluster));
+        worker.read_to_last();
+    }
+    let listener = bind_std_listener(create_local_address(), name);
+    listener
+        .set_nonblocking(true)
+        .expect("could not make the listener nonblocking");
+    let address = listener.local_addr().expect("a bound listener");
+    add_backend(&mut worker, "cluster_0-method", address);
+    let check = HealthCheckConfig {
+        timeout: 60,
+        method: method.map(Into::into),
+        ..fast_health_check(HealthCheckMode::Http)
+    };
+    assert_eq!(
+        set_health_check(&mut worker, check).status,
+        ResponseStatus::Ok as i32
+    );
+
+    let read_method = |stream: &mut TcpStream| {
+        if h2c {
+            let block = read_h2c_probe_block(stream);
+            let mut method = None;
+            Decoder::new()
+                .decode_with_cb(&block, |name, value| {
+                    if name.as_ref() == b":method" {
+                        method = Some(value.to_vec());
+                    }
+                })
+                .expect("the probe HPACK block decodes");
+            String::from_utf8(method.expect("a method")).expect("an ASCII method")
+        } else {
+            let request = String::from_utf8(read_probe_request(stream)).expect("UTF-8");
+            let (method, rest) = request.split_once(' ').expect("a request line");
+            assert!(rest.starts_with("/livez HTTP/1.1\r\n"), "{request}");
+            method.to_owned()
+        }
+    };
+
+    let mut failing = accept_probe(&listener);
+    assert_eq!(read_method(&mut failing), expected);
+    answer_without_body(&mut failing, h2c, "404");
+    let counters = wait_for_health_counters(&mut worker, |[_, _, down, _]| down >= 1);
+    assert_eq!(counters, [0, 1, 1, 0], "a 404 marks the backend down");
+
+    let mut passing = accept_probe(&listener);
+    assert_eq!(read_method(&mut passing), expected);
+    answer_without_body(&mut passing, h2c, "200");
+    let counters = wait_for_health_counters(&mut worker, |[_, _, _, up]| up >= 1);
+    assert_eq!(counters, [1, 1, 1, 1], "a 200 marks it up again");
+
+    stop(worker);
+}
+
+#[test]
+fn test_health_check_head_probe_status_decides_h1() {
+    probe_method_reaches_the_backend_and_its_status_decides(
+        "HC-HEAD-H1",
+        false,
+        Some(HealthCheckMethod::Head),
+        "HEAD",
+    );
+}
+
+#[test]
+fn test_health_check_head_probe_status_decides_h2c() {
+    probe_method_reaches_the_backend_and_its_status_decides(
+        "HC-HEAD-H2C",
+        true,
+        Some(HealthCheckMethod::Head),
+        "HEAD",
+    );
+}
+
+#[test]
+fn test_health_check_probe_without_method_is_a_get_h1() {
+    probe_method_reaches_the_backend_and_its_status_decides("HC-GET-H1", false, None, "GET");
+}
+
+#[test]
+fn test_health_check_probe_without_method_is_a_get_h2c() {
+    probe_method_reaches_the_backend_and_its_status_decides("HC-GET-H2C", true, None, "GET");
 }

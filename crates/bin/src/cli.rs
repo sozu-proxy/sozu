@@ -3,7 +3,10 @@ use std::{collections::BTreeMap, io::IsTerminal, net::SocketAddr, path::PathBuf}
 use clap::{ArgAction, CommandFactory, FromArgMatches, Parser, Subcommand};
 use sozu_command_lib::{
     config::ForwardedHeadersMode,
-    proto::command::{HealthCheckMode, LoadBalancingAlgorithms, ObserveMode, OnError, TlsVersion},
+    proto::command::{
+        HealthCheckMethod, HealthCheckMode, LoadBalancingAlgorithms, ObserveMode, OnError,
+        TlsVersion,
+    },
     trusted_sources::IpNetwork,
 };
 
@@ -399,7 +402,8 @@ impl From<ForwardedHeadersArg> for ForwardedHeadersMode {
 /// the proto `HealthCheckMode` with lowercase spellings.
 #[derive(clap::ValueEnum, PartialEq, Eq, Clone, Copy, Debug)]
 pub enum HealthCheckModeArg {
-    /// HTTP `GET <uri>`; healthy iff the response status is accepted.
+    /// HTTP `GET <uri>`, or `HEAD <uri>` with `--method`; healthy iff the
+    /// response status is accepted.
     Http,
     /// Healthy iff the TCP connection is established within the timeout.
     Tcp,
@@ -410,6 +414,26 @@ impl From<HealthCheckModeArg> for HealthCheckMode {
         match arg {
             HealthCheckModeArg::Http => HealthCheckMode::Http,
             HealthCheckModeArg::Tcp => HealthCheckMode::Tcp,
+        }
+    }
+}
+
+/// `--method` clap value enum for `sozu cluster health-check set`. Mirrors
+/// the proto `HealthCheckMethod`, spelled as on the wire and in the
+/// configuration file.
+#[derive(clap::ValueEnum, PartialEq, Eq, Clone, Copy, Debug)]
+#[value(rename_all = "UPPER")]
+pub enum HealthCheckMethodArg {
+    Get,
+    /// The response carries no body; its status is judged as for `GET`.
+    Head,
+}
+
+impl From<HealthCheckMethodArg> for HealthCheckMethod {
+    fn from(arg: HealthCheckMethodArg) -> Self {
+        match arg {
+            HealthCheckMethodArg::Get => HealthCheckMethod::Get,
+            HealthCheckMethodArg::Head => HealthCheckMethod::Head,
         }
     }
 }
@@ -874,7 +898,7 @@ pub enum HealthCheckCmd {
             long = "mode",
             value_enum,
             default_value = "http",
-            help = "probe mode: http (GET <uri>, judge the status) or tcp (healthy iff the TCP connection is established)"
+            help = "probe mode: http (request <uri>, judge the status) or tcp (healthy iff the TCP connection is established)"
         )]
         mode: HealthCheckModeArg,
         #[clap(
@@ -929,6 +953,12 @@ pub enum HealthCheckCmd {
             help = "port the probe dials on the backend's IP address, 1-65535 (default: the backend's data port)"
         )]
         port: Option<u32>,
+        #[clap(
+            long = "method",
+            value_enum,
+            help = "HTTP probe method (default: GET); refused in tcp mode"
+        )]
+        method: Option<HealthCheckMethodArg>,
         #[clap(
             long = "header-file",
             value_name = "NAME=PATH",
@@ -3213,6 +3243,38 @@ mod tests {
 
         assert_eq!(port(&[]), None);
         assert_eq!(port(&["--mode", "tcp", "--port", "8081"]), Some(8081));
+    }
+
+    /// `sozu cluster health-check set` leaves the probe method unset by
+    /// default, so that `--mode tcp` alone stays valid, and takes `--method`.
+    #[test]
+    fn cluster_health_check_set_parses_probe_method() {
+        use super::*;
+
+        let method = |extra: &[&str]| -> Option<Option<HealthCheckMethod>> {
+            let mut argv = vec!["sozu", "cluster", "health-check", "set", "--id", "app"];
+            argv.extend_from_slice(extra);
+            match Args::try_parse_from(argv).ok()?.cmd {
+                SubCmd::Cluster {
+                    cmd:
+                        ClusterCmd::HealthCheck {
+                            cmd: HealthCheckCmd::Set { method, .. },
+                        },
+                } => Some(method.map(HealthCheckMethod::from)),
+                other => panic!("expected cluster health-check set, got {other:?}"),
+            }
+        };
+
+        assert_eq!(method(&[]), Some(None));
+        assert_eq!(
+            method(&["--method", "GET"]),
+            Some(Some(HealthCheckMethod::Get))
+        );
+        assert_eq!(
+            method(&["--method", "HEAD"]),
+            Some(Some(HealthCheckMethod::Head))
+        );
+        assert_eq!(method(&["--method", "POST"]), None, "refused by clap");
     }
 
     /// `sozu cluster add` leaves fail-open unset by default; `--no-fail-open`

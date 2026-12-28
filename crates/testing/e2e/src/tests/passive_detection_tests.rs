@@ -223,6 +223,7 @@ fn reinstating_health_check() -> HealthCheckConfig {
         accepted_statuses: Vec::new(),
         port: None,
         headers: Vec::new(),
+        method: None,
     }
 }
 
@@ -595,6 +596,7 @@ fn try_layer4_resets_take_a_tcp_backend_out() -> State {
                 accepted_statuses: Vec::new(),
                 port: Some(u32::from(probe_address.port())),
                 headers: Vec::new(),
+                method: None,
             }),
             ..Worker::default_cluster("cluster_0")
         }),

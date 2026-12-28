@@ -68,13 +68,14 @@ use crate::{
         ActivateListener, AddBackend, AddCertificate, CertificateAndKey, ClientAuthMode, Cluster,
         CustomHttpAnswers, ForwardedHeaders, Header, HeaderMatchKind, HeaderPosition,
         HeaderPredicate, HealthCheckConfig, HealthCheckHeader, HealthCheckHeaderValue,
-        HealthCheckMode, HstsConfig, HttpListenerConfig, HttpStatusRange, HttpsListenerConfig,
-        ListenerType, LoadBalancingAlgorithms, LoadBalancingParams, LoadMetric, MetricDetail,
-        MetricsConfiguration, ObserveMode, OnError, PathRule, ProtobufAccessLogFormat,
-        ProxyProtocolConfig, RedirectPolicy, RedirectScheme, Request, RequestHttpFrontend,
-        RequestTcpFrontend, RequestUdpFrontend, RulePosition, ServerConfig, ServerMetricsConfig,
-        ShardMode, SocketAddress, TcpListenerConfig, TlsVersion, UdpAffinityKey, UdpClusterConfig,
-        UdpHealthConfig, UdpHealthMode, UdpListenerConfig, WorkerRequest, request::RequestType,
+        HealthCheckMethod, HealthCheckMode, HstsConfig, HttpListenerConfig, HttpStatusRange,
+        HttpsListenerConfig, ListenerType, LoadBalancingAlgorithms, LoadBalancingParams,
+        LoadMetric, MetricDetail, MetricsConfiguration, ObserveMode, OnError, PathRule,
+        ProtobufAccessLogFormat, ProxyProtocolConfig, RedirectPolicy, RedirectScheme, Request,
+        RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend, RulePosition, ServerConfig,
+        ServerMetricsConfig, ShardMode, SocketAddress, TcpListenerConfig, TlsVersion,
+        UdpAffinityKey, UdpClusterConfig, UdpHealthConfig, UdpHealthMode, UdpListenerConfig,
+        WorkerRequest, request::RequestType,
     },
     trusted_sources::{TrustedSourceError, TrustedSources},
 };
@@ -3594,6 +3595,10 @@ pub struct FileHealthCheckConfig {
     /// the probe is set up, and parsing never opens it.
     #[serde(default)]
     pub headers: Vec<FileHealthCheckHeader>,
+    /// HTTP mode: method of the probe's request, `"GET"` or `"HEAD"`. Unset
+    /// sends `GET`; refused in `TCP` mode, which sends no request.
+    #[serde(default)]
+    pub method: Option<HealthCheckMethod>,
 }
 
 /// One `[[clusters.<id>.health_check.headers]]` entry: a header name and the
@@ -3661,6 +3666,7 @@ impl FileHealthCheckConfig {
                     fingerprint: String::new(),
                 })
                 .collect(),
+            method: self.method.map(|method| method as i32),
         };
         // POST: the proto mirrors the file config exactly — the URI and all
         // timing knobs are carried through verbatim (no clamping or defaulting
@@ -3893,6 +3899,10 @@ fn hpack_string_length_bytes(length: usize) -> usize {
 pub fn health_check_hpack_upper_bound(cfg: &HealthCheckConfig, value_lens: &[usize]) -> usize {
     // `:method GET` and `:scheme http` are static-table entries, one byte each.
     let mut bound = 2;
+    // `:method HEAD` is not: an indexed name plus the literal value.
+    if cfg.method() == HealthCheckMethod::Head {
+        bound += hpack_string_length_bytes("HEAD".len()) + "HEAD".len();
+    }
     // `:path`: an indexed name, or the whole `/` entry, plus the literal URI.
     bound += 1 + hpack_string_length_bytes(cfg.uri.len()) + cfg.uri.len();
     // `:authority`: an indexed name plus the literal address.
@@ -4018,7 +4028,8 @@ pub fn validate_health_check_header_values(
 /// request-target; the leading `/` is only required in HTTP mode, the
 /// only one that sends it), accepted status ranges within `100..=599`,
 /// at most one of `expected_status` / `accepted_statuses`, neither in
-/// TCP mode, which judges no status, and a probe `port`, when set, within
+/// TCP mode, which judges no status, a known `method`, unset in TCP mode,
+/// which sends no request, and a probe `port`, when set, within
 /// `1..=65535`. Used by
 /// the CLI request builder and the worker `SetHealthCheck` handler so
 /// off-channel inputs (TOML reload, third-party clients) are
@@ -4076,6 +4087,17 @@ pub fn validate_health_check_config(cfg: &HealthCheckConfig) -> Result<(), &'sta
              leave them unset with mode TCP",
         );
     }
+    // Checked on the number: the generated getter reads an unknown one as GET.
+    if let Some(method) = cfg.method {
+        if HealthCheckMethod::try_from(method).is_err() {
+            return Err("health check method must be GET or HEAD");
+        }
+        if mode == HealthCheckMode::Tcp {
+            return Err(
+                "health check method applies to HTTP mode only: leave it unset with mode TCP",
+            );
+        }
+    }
     // The probe dials `ip:port`: 0 names no port, and a TCP port is 16 bits.
     if cfg
         .port
@@ -4108,6 +4130,12 @@ pub fn validate_health_check_config(cfg: &HealthCheckConfig) -> Result<(), &'sta
         mode == HealthCheckMode::Http
             || (cfg.expected_status == 0 && cfg.accepted_statuses.is_empty()),
         "a validated TCP health check sets no status field"
+    );
+    debug_assert!(
+        cfg.method
+            .is_none_or(|method| mode == HealthCheckMode::Http
+                && HealthCheckMethod::try_from(method).is_ok()),
+        "a validated method is a known one, on an HTTP health check"
     );
     debug_assert!(
         cfg.port
@@ -10494,6 +10522,7 @@ mod tests {
             accepted_statuses: Vec::new(),
             port: None,
             headers: Vec::new(),
+            method: None,
         };
         assert_eq!(validate_health_check_config(&http), Ok(()));
 
@@ -10723,7 +10752,157 @@ mod tests {
                     fingerprint: String::new(),
                 })
                 .collect(),
+            method: None,
         }
+    }
+
+    /// The probe `method` is optional: unset, `GET` and `HEAD` are the HTTP
+    /// probes; an unknown number is refused, and so is any method in TCP mode.
+    #[test]
+    fn health_check_validation_covers_the_probe_method() {
+        let check = |mode: HealthCheckMode, method: Option<i32>| {
+            let mut config = health_check_with_headers(&[]);
+            config.mode = mode as i32;
+            config.method = method;
+            validate_health_check_config(&config)
+        };
+        let get = HealthCheckMethod::Get as i32;
+        let head = HealthCheckMethod::Head as i32;
+        const UNKNOWN: Result<(), &str> = Err("health check method must be GET or HEAD");
+        const TCP: Result<(), &str> =
+            Err("health check method applies to HTTP mode only: leave it unset with mode TCP");
+        for (mode, method, expected) in [
+            (HealthCheckMode::Http, None, Ok(())),
+            (HealthCheckMode::Http, Some(get), Ok(())),
+            (HealthCheckMode::Http, Some(head), Ok(())),
+            (HealthCheckMode::Http, Some(2), UNKNOWN),
+            (HealthCheckMode::Http, Some(-1), UNKNOWN),
+            (HealthCheckMode::Tcp, None, Ok(())),
+            (HealthCheckMode::Tcp, Some(get), TCP),
+            (HealthCheckMode::Tcp, Some(head), TCP),
+            (HealthCheckMode::Tcp, Some(2), UNKNOWN),
+        ] {
+            assert_eq!(check(mode, method), expected, "{mode:?} {method:?}");
+        }
+    }
+
+    /// The TOML `method` reaches the `AddCluster` order of an HTTP and of a
+    /// TCP cluster, an absent one stays unset, and a method the probe does not
+    /// have, or one beside `mode = "TCP"`, is refused at load.
+    #[test]
+    fn health_check_toml_method_reaches_the_add_cluster_order() {
+        let parse = |protocol: &str, block: &str| {
+            toml::from_str::<FileClusterConfig>(&format!(
+                "protocol = \"{protocol}\"\nfrontends = []\nbackends = []\n[health_check]\n{block}"
+            ))
+        };
+        let method = |protocol: &str, block: &str| -> Option<i32> {
+            let orders = match parse(protocol, block)
+                .expect("the cluster must parse")
+                .to_cluster_config("checked", &HashSet::new())
+                .expect("a valid health check builds")
+            {
+                ClusterConfig::Http(http) => http.generate_requests(),
+                ClusterConfig::Tcp(tcp) => tcp.generate_requests(),
+            }
+            .expect("the orders must build");
+            let Some(RequestType::AddCluster(cluster)) =
+                orders.first().and_then(|order| order.request_type.as_ref())
+            else {
+                panic!("the orders must lead with an AddCluster");
+            };
+            let check = cluster.health_check.as_ref();
+            check.expect("the health check must travel").method
+        };
+
+        for protocol in ["http", "tcp"] {
+            assert_eq!(method(protocol, ""), None);
+            assert_eq!(
+                method(protocol, "method = \"GET\"\n"),
+                Some(HealthCheckMethod::Get as i32)
+            );
+            assert_eq!(
+                method(protocol, "method = \"HEAD\"\n"),
+                Some(HealthCheckMethod::Head as i32)
+            );
+            for unknown in ["\"POST\"", "\"head\"", "1"] {
+                assert!(
+                    parse(protocol, &format!("method = {unknown}\n")).is_err(),
+                    "{unknown} must not parse"
+                );
+            }
+            assert!(
+                matches!(
+                    parse(protocol, "mode = \"TCP\"\nmethod = \"HEAD\"\n")
+                        .expect("the cluster must parse")
+                        .to_cluster_config("checked", &HashSet::new()),
+                    Err(ConfigError::InvalidHealthCheck { .. })
+                ),
+                "a TCP probe sends no request: its method must be refused"
+            );
+        }
+    }
+
+    /// A record written before `method` existed loads without one, and a set
+    /// one survives the state file (JSON) and the command socket (protobuf).
+    #[test]
+    fn health_check_method_defaults_to_unset_and_round_trips() {
+        use prost::Message;
+
+        let mut config = health_check_with_headers(&[]);
+        config.method = Some(HealthCheckMethod::Head as i32);
+
+        let mut value = serde_json::to_value(&config).expect("serialize");
+        let back: HealthCheckConfig =
+            serde_json::from_value(value.clone()).expect("the record loads");
+        assert_eq!(back, config);
+        let removed = value.as_object_mut().expect("an object").remove("method");
+        assert!(removed.is_some(), "the key is serialized");
+        let legacy: HealthCheckConfig = serde_json::from_value(value).expect("legacy record loads");
+        assert_eq!(legacy.method, None);
+        assert_eq!(legacy.method(), HealthCheckMethod::Get);
+
+        let decoded = HealthCheckConfig::decode(config.encode_to_vec().as_slice());
+        assert_eq!(decoded, Ok(config));
+    }
+
+    /// `:method HEAD` takes five bytes more than the static `:method GET`, and
+    /// the refusal of a too large HTTP/2 block counts them.
+    #[test]
+    fn health_check_hpack_bound_counts_the_head_method() {
+        let mut config = health_check_with_headers(&[("x", "")]);
+        let value = HealthCheckHeaderValue {
+            name: "x".to_owned(),
+            value: b"v".to_vec(),
+        };
+        config.uri = "/".to_owned();
+        let values = [value];
+        // The longest URI that still fits with a GET.
+        let spare = HEALTH_CHECK_MAX_HPACK_BLOCK - health_check_hpack_upper_bound(&config, &[1]);
+        config.uri = format!("/{}", "a".repeat(spare - 2));
+        assert_eq!(
+            health_check_hpack_upper_bound(&config, &[1]),
+            HEALTH_CHECK_MAX_HPACK_BLOCK
+        );
+        assert_eq!(
+            validate_health_check_header_values(&config, &values),
+            Ok(())
+        );
+
+        config.method = Some(HealthCheckMethod::Head as i32);
+        assert_eq!(
+            health_check_hpack_upper_bound(&config, &[1]),
+            HEALTH_CHECK_MAX_HPACK_BLOCK + 5
+        );
+        assert_eq!(
+            validate_health_check_header_values(&config, &values),
+            Err("health check URI and headers may exceed the 16384-byte HTTP/2 probe block")
+        );
+        config.uri.truncate(config.uri.len() - 5);
+        assert_eq!(
+            validate_health_check_header_values(&config, &values),
+            Ok(())
+        );
     }
 
     /// Names, then values, through both validators a protected order meets.

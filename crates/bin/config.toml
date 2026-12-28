@@ -964,6 +964,8 @@ backends = [
 # mode = "HTTP"          # "HTTP" (default) probes uri; "TCP" only checks the
 #                        # TCP connection is established, nothing is sent
 # uri = "/health"        # HTTP mode only (default: "/")
+# method = "HEAD"        # HTTP mode only: "GET" (default) or "HEAD"; refused
+#                        # with mode = "TCP"
 # interval = 10          # seconds between check cycles (default: 10)
 # timeout = 5            # seconds to wait for a response, or for the TCP
 #                        # connection in TCP mode (default: 5)
