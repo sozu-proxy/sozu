@@ -3357,6 +3357,7 @@ impl ProxyConfiguration for HttpsProxy {
             RequestType::AddHttpsFrontend(front)
             | RequestType::AddHttpsFrontendWithSilentClose(front)
             | RequestType::AddHttpsFrontendWithAnswer(front)
+            | RequestType::AddHttpsFrontendWithPriority(front)
             | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => {
                 debug!(
                     "{} {} add https front {:?}",
@@ -7639,6 +7640,84 @@ mod absolute_form_twin_tests {
                     );
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod priority_tests {
+    use sozu_command::{
+        config::ListenerBuilder,
+        proto::command::{PathRule, RequestHttpFrontend, ResponseStatus, SocketAddress},
+    };
+
+    use super::*;
+    use crate::testing::{ServerParts, prebuild_server, provide_port};
+
+    /// An HTTPS worker takes a frontend sent with the verb of the priorities
+    /// and routes with its priority: the protected `/admin` answers although a
+    /// regex added after it covers that path, which wins between two rules of one
+    /// priority.
+    ///
+    /// To SEE THIS RED: drop `AddHttpsFrontendWithPriority` from
+    /// `HttpsProxy::notify`: the order is answered with an error.
+    #[test]
+    fn an_https_worker_takes_a_frontend_with_a_priority() {
+        let ServerParts {
+            registry,
+            sessions,
+            pool,
+            backends,
+            ..
+        } = prebuild_server(16, 16384, false).expect("could not prebuild a test server");
+        let mut proxy = HttpsProxy::new(registry, sessions, pool, backends);
+        let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        let config = ListenerBuilder::new_https(address)
+            .to_tls(None)
+            .expect("could not build the listener config");
+        proxy
+            .add_listener(config, Token(0))
+            .expect("could not add the listener");
+        let front = |cluster: &str, path, priority| RequestHttpFrontend {
+            cluster_id: Some(cluster.to_owned()),
+            address,
+            hostname: "x.example.net".to_owned(),
+            path,
+            priority,
+            ..Default::default()
+        };
+        let admin = PathRule::prefix("/admin".to_owned());
+        let open = PathRule::regex("/.*".to_owned());
+        for front in [front("ADMIN", admin, Some(10)), front("OPEN", open, None)] {
+            let prioritized = front.priority.is_some();
+            let order = RequestType::AddHttpsFrontend(front).into_canonical();
+            assert_eq!(
+                matches!(order, RequestType::AddHttpsFrontendWithPriority(_)),
+                prioritized,
+                "{order:?}"
+            );
+            let response = proxy.notify(WorkerRequest {
+                id: "priority".to_owned(),
+                content: order.into(),
+            });
+            assert_eq!(
+                response.status,
+                ResponseStatus::Ok as i32,
+                "{}",
+                response.message
+            );
+        }
+        let listener = proxy.listeners[&Token(0)].borrow();
+        for (path, expected) in [("/admin", "ADMIN"), ("/other", "OPEN")] {
+            let route = listener
+                .frontend_from_request(
+                    "x.example.net",
+                    path,
+                    &Method::Get,
+                    &crate::router::NoHeaders,
+                )
+                .unwrap_or_else(|error| panic!("{path} must route: {error}"));
+            assert_eq!(route.cluster_id.as_deref(), Some(expected), "{path}");
         }
     }
 }

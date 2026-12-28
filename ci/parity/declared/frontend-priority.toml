@@ -1,0 +1,13 @@
+# A rule of the router's `PRE` and `POST` lists is a struct, `ListedRule`
+# (`crates/lib/src/router/mod.rs`), where it was a tuple: it gained a priority.
+# The tests read the same field by its name, and assert the same thing about it.
+
+[[renamed]]
+from = "router.pre[0].4"
+to = "router.pre[0].route"
+reason = "The route of a `PRE` rule is a named field."
+
+[[renamed]]
+from = "router.post[0].4"
+to = "router.post[0].route"
+reason = "The route of a `POST` rule is a named field."

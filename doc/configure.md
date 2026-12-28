@@ -44,7 +44,8 @@ that key, or give the command a longer `--timeout`, in milliseconds.
 
 A reload sends the listeners and the clusters of the file. It removes nothing
 that the file no longer holds, it does not apply again a frontend that is
-already there (see [When declaration order decides](#when-declaration-order-decides)),
+already there, even when its settings changed in the file (see
+[Rule order within `PRE` and `POST`](#rule-order-within-pre-and-post)),
 and it changes nothing in a running listener but its client authentication (see
 "Refreshing CRLs and CAs"). The global parameters keep the values they had at
 the start, except that `disable_cluster_metrics = true` in the file that is read
@@ -2002,6 +2003,8 @@ frontends = [
 # additional options for frontends:
 # position: "TREE" (default), "PRE" or "POST", in upper case — see
 # "Catch-all hostname" below for `hostname = "*"` with `position = "POST"`
+# priority: which HTTP or HTTPS frontend answers when several match, the highest
+# first (default 0) — see "Explicit priority" below
 
 backends  = [
   { address = "127.0.0.1:1026" }
@@ -2023,8 +2026,8 @@ warns of them when it loads the file, in one line per cluster or frontend:
 warning: TCP frontend 0.0.0.0:9443: required_auth has no effect, a TCP cluster relays bytes and reads no request in them
 ```
 
-A few of these keys are refused instead, such as `path` or `certificate` on a TCP
-frontend.
+A few of these keys are refused instead, such as `path`, `certificate` or
+`priority` on a TCP frontend.
 
 A backend `address` is either a socket address (`"127.0.0.1:1026"`,
 `"[::1]:1026"`) or a `host:port` such as `"ingress.internal:1026"`
@@ -3748,8 +3751,10 @@ empty-prefix frontend on `example-main`. Per-frontend `certificate` / `key` /
 `certificate_chain` fields are omitted here for brevity but are valid on each
 frontend entry.
 
-When multiple frontends share the same `(address, hostname)` tuple and differ
-only on `path` / `path_type`, the lookup resolves them in one pass over the
+When multiple frontends share the same `(address, hostname)` tuple, the one with
+the highest `priority` that matches the request answers (see "Explicit priority"
+below). When they have the same priority, which is the case without the key, and
+differ only on `path` / `path_type`, the lookup resolves them in one pass over the
 rules in declaration order. Exactly one thing ends that pass early, and whether
 a rule does so depends on its `method` as much as its `path_type`:
 
@@ -3983,7 +3988,7 @@ take precedence over it when several are given.
 
 `method` is optional on a frontend, so tier 2 is the default shape unless you
 set one; declaration order is load-bearing in more cases than it looks. See
-"When declaration order decides" below.
+"When declaration order decides" below, or set a `priority` to depend on neither.
 
 Operators wanting to route `/.well-known/acme-challenge` separately from `/` on
 the same hostname should declare:
@@ -4005,7 +4010,8 @@ path_type = "PREFIX"
 Both PREFIX rules match a request, but the longer prefix
 (`/.well-known/acme-challenge`) wins per the longest-match rule above — and note
 *why* that example is safe to declare in any order: it is built from `PREFIX`
-rules only. That is a property of `PREFIX`, not a general guarantee.
+rules only, of one `priority`. That is a property of `PREFIX`, not a general
+guarantee.
 
 ### Non-canonical request paths
 
@@ -4345,6 +4351,10 @@ What a client can see change:
 
 ### When declaration order decides
 
+This section is about frontends that have the same `priority`, which is the case
+of all those that set none. Between two priorities, the highest answers and
+nothing below applies: see "Explicit priority".
+
 Everything below describes the ordinary hostname-routed frontends this document
 covers — those matched through the routing trie, which is the default. The two
 other rule positions sit outside it entirely: a `Pre` frontend is consulted
@@ -4354,7 +4364,8 @@ nothing for. How rules are ordered inside those two lists is covered in
 "Rule order within `PRE` and `POST`" below.
 
 The `path` rules of one hostname are not resolved by trie structure. They are a
-flat list held at the trie leaf, in the order they were added, and scanned once.
+flat list held at the trie leaf, in the order they were added within one
+priority, and scanned once.
 Whether a rule **ends** that scan decides everything, and that depends on its
 `method`, which has three cases and not two: it may match the request, be
 absent, or be set to something the request does not match. The third case
@@ -4427,9 +4438,9 @@ lets it win; a regex that does not is the case covered in the bullet above.
 Read "whole path" as "the entire request-target the client sent", not as the
 path you wrote in the configuration file.
 
-Keep overlapping `REGEX`/`EQUALS` path rules either mutually exclusive or
-deliberately ordered. "Most specific first" is the right instinct only for rules
-that carry a matching `method`; without one, a later rule wins, so the order to
+Keep overlapping `REGEX`/`EQUALS` path rules mutually exclusive, or give them a
+`priority`, or order them deliberately. "Most specific first" is the right
+instinct only for rules that carry a matching `method`; without one, a later rule wins, so the order to
 write is most specific *last*. Only `PREFIX`-against-`PREFIX` sorts itself out.
 "Declared" means received by the worker: that is the order of the configuration
 file within one cluster, but rules spread over several clusters arrive in the
@@ -4437,7 +4448,7 @@ order of their cluster ids. "Rule order within `PRE` and `POST`" below lists
 what decides that order, for the trie as for those two lists.
 
 None of that carries over to hostnames, which have a precedence order of their
-own — see the next section.
+own, that no `priority` changes — see the next section.
 
 ### Hostname precedence
 
@@ -4460,7 +4471,9 @@ a first-declared segment carrying only `method = "POST"` no longer 404s a `GET`
 that a later segment would serve.
 
 Declaration order therefore changes nothing outside step 2, and reordering two
-overlapping regex segments is the only reordering that changes an answer.
+overlapping regex segments is the only reordering of hostnames that changes an
+answer. A `priority` changes nothing in this search: it ranks the rules of one
+hostname.
 Keeping hostname patterns mutually exclusive is still the clearest
 configuration, but overlap is now resolved by a stated rule rather than by the
 shape of the trie. (Before the fix, an exact name added *after* a regex segment
@@ -4561,6 +4574,10 @@ file, has it replaced the same way.
 
 ### Rule order within `PRE` and `POST`
 
+In this section too, the order counts between rules of the same `priority` only:
+a `PRE` or `POST` rule of a higher priority is read first, whatever its hostname
+and whenever it was added (see "Explicit priority" below).
+
 The three positions are consulted in a fixed order: every `PRE` rule, then the
 routing trie, then every `POST` rule. Inside the trie, hostname specificity
 comes first and does not depend on the order of the frontends, except between
@@ -4572,14 +4589,15 @@ rule loses to a later match, as described in "When declaration order decides"
 above. `PRE` and `POST` are plain lists, one of each per listener, scanned from
 the start, and the **first** rule whose hostname, path and method all match
 answers the request (`Router::lookup`), whatever hostname it was declared on: a
-protected `PRE` rule on `app.example.com` only protects it if it comes before
-an open `PRE` rule on `*.example.com`, a regex hostname or `*` that also
-matches. A worker appends each new rule to the end of its list and ignores a
-second rule on the same hostname, path and method (`Router::add_pre_rule`,
-`Router::add_post_rule`). The two spellings of a
+protected `PRE` rule on `app.example.com` only protects it if it has a higher
+`priority` than an open `PRE` rule on `*.example.com`, a regex hostname or `*`
+that also matches, or the same one and comes before it. A worker puts each new
+rule after those of its priority and ignores a second rule on the same hostname,
+path and method (`Router::add_pre_rule`, `Router::add_post_rule`). The two spellings of a
 hostname, `x.example.net` and `x.example.net.`, are two rules there, and the
-one declared with the dot is passed over for a request that a rule declared
-without it also matches in the same list, even when it comes first; see "A frontend
+one declared with the dot is passed over for a request that a rule of the same
+priority declared without it also matches in the same list, even when it comes
+first; see "A frontend
 declared in both spellings still loads" under "Hostname case" below.
 
 What decides that order, for the path rules of one trie hostname, for two regex
@@ -4589,9 +4607,10 @@ the worker, and that is not always the order of the configuration file:
 - **A reload does not re-apply existing frontends.** `sozu reload` re-sends
   every frontend of the file, and the main process refuses each one whose
   address, hostname, path and method it already holds, with `Skipping a config
-  entry the state refused` at `warn`. The key includes neither `position` nor
-  `cluster_id`, so reordering frontends in the file, or changing only the
-  position or cluster of an existing one, changes nothing on a reload. A
+  entry the state refused` at `warn`. The key includes neither `position`,
+  `cluster_id` nor `priority`, so reordering frontends in the file, or changing
+  only the position, cluster or priority of an existing one, changes nothing on a
+  reload. A
   frontend deleted from the file is not removed either.
 - **Clusters start in cluster id order.** When Sōzu starts from its
   configuration file, and for the frontends a `sozu reload` adds, the main
@@ -4599,9 +4618,9 @@ the worker, and that is not always the order of the configuration file:
   cluster in the order of its `frontends` list. Rules declared in two clusters
   therefore arrive in the order of their cluster ids, not in the order the
   clusters appear in the file. When the rules route to different backends, and
-  so cannot share a cluster, the cluster ids are the lever: they sort bytewise,
-  so digits come before uppercase letters, uppercase before lowercase, and
-  `10-x` before `9-x`. A protected `PRE` rule for `/admin` on
+  so cannot share a cluster, set a `priority`, or choose the cluster ids: they
+  sort bytewise, so digits come before uppercase letters, uppercase before
+  lowercase, and `10-x` before `9-x`. A protected `PRE` rule for `/admin` on
   `app.example.com` in cluster `web` and an open `PRE` catch-all on
   `*.example.com` in cluster `static` arrive catch-all first, because `s` sorts
   before `w`; naming the clusters `10-web` and `20-static` puts the protected
@@ -4618,7 +4637,8 @@ the worker, and that is not always the order of the configuration file:
   `POST` rules of each address in the order they were added. The main process
   numbers every frontend when it is added, so the next worker gets them in the
   order the running ones did. Removing a frontend and adding it again moves it
-  to the end, on the running workers and on the next one alike. The trie
+  after the others of its priority, on the running workers and on the next one
+  alike. The trie
   hostnames follow their key order, except those with a regex label: the next
   worker creates their regex segments in the order the running ones did, which
   is the order each segment entered the trie. A segment, such as `/app[0-9]+/`
@@ -4685,8 +4705,162 @@ the worker, and that is not always the order of the configuration file:
   the removal and its failure is the exception: it started without the rule,
   then gets it last, and keeps it there until it is replaced.
 
-Keep overlapping `PRE` rules, and overlapping `POST` rules, mutually exclusive
-rather than relying on their order.
+Keep overlapping `PRE` rules, and overlapping `POST` rules, mutually exclusive, or
+give them a `priority`, rather than relying on their order.
+
+### Explicit priority
+
+`priority` on an `http` or `https` frontend says which frontend answers when
+several of them match one request
+([#1963](https://github.com/sozu-proxy/sozu/issues/1963)). The highest value
+answers. It is a signed 32-bit integer. A frontend without the key has the
+priority 0, so a negative value ranks after the frontends that set none, and
+`priority = 0` is the same as no key. A `tcp` or `udp` frontend that sets it is
+refused when the file is loaded.
+
+The usual reason is a protected path beside an open pattern:
+
+```toml
+[[clusters.admin.frontends]]
+address       = "0.0.0.0:80"
+hostname      = "app.example.com"
+path          = "/admin"
+required_auth = true
+priority      = 10
+
+[[clusters.web.frontends]]
+address   = "0.0.0.0:80"
+hostname  = "app.example.com"
+path      = "/.*"
+path_type = "REGEX"
+```
+
+Without the priority, `GET /admin/users` goes to `web`, whichever of the two was
+declared first: the regex matches the whole path and the prefix only a part of
+it. With it, `admin` answers every path that starts with `/admin`, and `web` the
+others.
+
+**It ranks the rules of one list.** A list is all the `PRE` rules of a listener,
+all its `POST` rules, or the `TREE` rules of one hostname:
+
+- In `PRE` and `POST` it ranks rules of different hostnames, regexes and `*`
+  included. In `TREE` it ranks the rules of one hostname only: the exact name,
+  the regex segments and the `*` wildcard are still tried in the order of
+  "Hostname precedence", whatever their priorities, and so are two regex
+  segments that overlap.
+- It never crosses the positions. A `TREE` frontend of priority 1000 does not
+  answer a request that a `PRE` frontend of priority -1000 matches.
+- When no rule of the highest priority matches the request, those of the next
+  priority are read, then the next hostname candidate or the next position.
+
+**It comes before everything else in that list:** header predicates, a `method`
+that matches, `EQUALS`, `REGEX` or `PREFIX`, the length of a prefix, the
+spelling of the hostname (`x.test` or `x.test.`), and the order in which the
+frontends reached the worker. Between frontends of one priority, all the rules
+described in the other sections apply unchanged, so a configuration without
+`priority` is routed as before. The check of "Non-canonical request paths" reads
+the priorities too.
+
+Four frontends of one hostname and path that each test another header have no
+other way to be ranked. Here a request that carries several of these headers
+reaches the first of `a`, `b`, `c` and `d` that it satisfies, whatever the order
+in which they were added:
+
+```toml
+[[clusters.a.frontends]]
+address  = "0.0.0.0:80"
+hostname = "api.example.com"
+priority = 40
+header_predicates = [ { name = "X-A", match = "present" } ]
+
+[[clusters.b.frontends]]
+address  = "0.0.0.0:80"
+hostname = "api.example.com"
+priority = 30
+header_predicates = [ { name = "X-B", match = "present" } ]
+
+[[clusters.c.frontends]]
+address  = "0.0.0.0:80"
+hostname = "api.example.com"
+priority = 20
+header_predicates = [ { name = "X-C", match = "present" } ]
+
+[[clusters.d.frontends]]
+address  = "0.0.0.0:80"
+hostname = "api.example.com"
+priority = 10
+header_predicates = [ { name = "X-D", match = "present" } ]
+```
+
+Leave room between the values, so that a later frontend fits between two of them.
+
+On the command line, `sozu frontend http add` and `sozu frontend https add` take
+`--priority <n>`, a negative value included (`--priority -5`), and
+`sozu frontend list` shows the priority of each frontend.
+
+> **Warning: raise the frontend that protects, never the open one.** A frontend
+> that asks for credentials, denies or answers is skipped as soon as an open
+> frontend of a higher priority matches the request, however broad that one is.
+> The two spellings of a hostname make no exception: an open frontend declared
+> as `x.test.` with a higher priority than the protected `x.test` answers both
+> `Host: x.test.` and `Host: x.test`, and the protection is gone for both.
+
+**Changing a priority.** The priority is not part of what names a frontend, next
+to its address, hostname, path, method and header predicates:
+
+- An add that only differs by its priority is refused, as the frontend is
+  already there. Remove the frontend, then add it with its new priority.
+  `sozu frontend http remove` and `sozu frontend https remove` take no priority.
+- Between the two orders the frontend does not exist, and **the next matching
+  frontend answers its requests**, an open one included.
+  [#2181](https://github.com/sozu-proxy/sozu/issues/2181) proposes a single order
+  without that gap.
+- The frontend added again goes after those of its new priority.
+- `sozu reload` does not apply a priority changed in the file. Nothing says so:
+  the line it logs is the one of every frontend that is already there, changed
+  or not. The other settings of a frontend behave the same way.
+
+**Mixed versions.** A frontend whose priority is not 0 is sent to the workers as
+`AddHttpFrontendWithPriority` or `AddHttpsFrontendWithPriority`, whatever else it
+carries (header predicates or a `redirect` policy, for example). The others keep
+their orders. **Upgrade the main process and every worker before you set a
+priority:**
+
+- A worker that predates the key cannot read these orders and never answers
+  them. The command fails once `worker_timeout` has passed (10 seconds by
+  default, and up to ten times that for a reload or a `sozu state load`).
+- When no worker accepted the frontend, the main process forgets it. When another
+  one did, the main process keeps it: the older worker runs without it, and **may
+  serve its path through a broader open frontend**.
+
+**Downgrade.** First make the rules safe without priorities: in the example above,
+`/admin` without its priority is answered by the open regex of `web`, so narrow that
+regex, or move the protected frontend to `PRE`. Then remove every frontend that has a
+priority, add it again without one if you still need it, and save the state again
+(`sozu state save`). An older version does not read a priority:
+
+- `sozu state load`, and the load of `saved_state` at startup, stop at the first
+  frontend that has a priority. What follows it in the file is lost: the other
+  HTTP frontends, the certificates, the HTTPS, TCP and UDP frontends, and the
+  backends.
+- `sozu upgrade` to an older version is refused when the configuration file that
+  Sōzu started with sets a `priority`. Remove the key from the file and restart
+  Sōzu first.
+- The same upgrade silently drops a priority that was only given by a command:
+  the frontend stays, ranked as if it had none, and a broader open frontend may
+  answer for it.
+
+`a_priority_beats_the_order_of_addition`,
+`a_priority_beats_predicates_a_longer_prefix_and_an_exact_method`,
+`a_priority_beats_the_spelling_of_the_hostname`,
+`a_negative_priority_loses_to_a_frontend_without_one`,
+`priorities_rank_rules_whose_predicates_hold_together`,
+`a_priority_ranks_the_hostnames_of_pre_and_post`,
+`a_priority_does_not_cross_positions_nor_the_hostnames_of_the_trie`,
+`rules_of_one_priority_keep_their_historical_precedence` and
+`the_divergence_check_selects_by_priority` in `crates/lib/src/router/mod.rs`, and
+`a_worker_that_predates_priority_cannot_decode_a_frontend_that_has_one` in
+`crates/command/src/request.rs`, pin this behaviour.
 
 ### Hostname case
 
@@ -4773,12 +4947,14 @@ Consequences worth knowing:
 - **A frontend declared in both spellings still loads.** Two frontends
   `x.example.net` and `x.example.net.`, as earlier documentation advised, are
   both accepted and stay two entries in the saved state; the router holds them
-  as two rules on one host, each with its own tags. Within one `position`, the
-  rule declared without the dot answers every request it matches, in either
+  as two rules on one host, each with its own tags. Within one `position` and one
+  `priority`, the rule declared without the dot answers every request it matches, in either
   spelling; the rule declared with the dot answers only a request that no rule
   declared without it matches in that position, such as another path, another
   method or a header predicate only the dotted rule carries. The same holds
-  for wildcard twins, `*.example.net` and `*.example.net.`. The order the two
+  for wildcard twins, `*.example.net` and `*.example.net.`. A higher
+  `priority` on the dotted rule does change it: that rule then answers both
+  spellings (see "Explicit priority" above). The order the two
   were added in does not change this, so a worker replaying the saved state,
   which adds the trie twins `x.example.net.` first and the `PRE` or `POST`
   twins in the order they were added, answers as the running workers do.
@@ -4815,8 +4991,8 @@ Consequences worth knowing:
 - **A frontend declared with the dot now answers both spellings, and can open
   the spelling without it.** At its `position` it answers `Host:
   x.example.net` ahead of the rules that used to answer that spelling: a rule
-  of the same hostname declared without the dot is still preferred (the
-  bullets above), but a wildcard, a hostname regex and every rule of a later
+  of the same hostname declared without the dot is still preferred, unless its
+  `priority` is lower (the bullets above), but a wildcard, a hostname regex and every rule of a later
   position are not. Where those rules were stricter, the spelling without the
   dot loses their protection. The three cases, answering `Host:
   x.example.net` / `Host: x.example.net.`, where `P` is protected (Basic auth
@@ -4893,7 +5069,8 @@ The two frontends above share one regex segment, and the order in which they
 are declared or added does not matter: either may be declared first, and both
 resolve.
 
-Two regex segments that **overlap** are decided by declaration order, under the
+Two regex segments that **overlap** are decided by declaration order, whatever
+the `priority` of their frontends, under the
 same first-declared-wins rule as `REGEX` path rules above: a node holds its
 regex segments in an ordered list, a lookup takes the first that matches *and
 serves the request*, and a new segment is appended. With both of these
@@ -5131,15 +5308,17 @@ The rules:
   not `us-eu-west`. It follows the same grammar as a `REGEX` path, so a value
   that does not compile, or only compiles once wrapped, is refused when the
   frontend is added.
-- **Precedence.** For one hostname, a frontend whose predicates all hold
-  outranks every frontend without predicates, whatever their paths and
-  declaration order; among frontends of one kind the path and method
+- **Precedence.** For one hostname and one `priority`, a frontend whose
+  predicates all hold outranks every frontend without predicates, whatever their
+  paths and declaration order, and a higher priority comes before both
+  (see "Explicit priority" above); among frontends of one kind the path and method
   precedence above applies unchanged. A frontend whose predicates do not all
   hold is skipped, like one whose method does not match, so a hostname whose
   only frontends are unsatisfied predicated ones hands the request to the next
   hostname candidate (a wildcard, for instance). `PRE` and `POST` lists apply
-  the same rule: the first satisfied predicated rule in declaration order, else
-  the first rule without predicates (`Router::lookup_with_headers`).
+  the same rule within one `priority`: the first satisfied predicated rule in
+  declaration order, else the first rule without predicates
+  (`Router::lookup_with_headers`).
 - **Identity.** Predicates are part of a frontend's identity, next to address,
   hostname, path and method: a canary and its base coexist, and removing a
   frontend — `sozu frontend http remove … --match-header …` — must name the
@@ -5156,7 +5335,9 @@ The rules:
   every request for the host to the canary cluster; it cannot decode the new
   verbs, so it fails the request instead, and is counted as failed once
   `worker_timeout` expires. Frontends without predicates keep the historical
-  verbs and work across versions as before.
+  verbs and work across versions as before. A frontend that also has a
+  `priority` is added with the verbs of "Explicit priority" instead, which such a
+  worker cannot decode either.
 - **Visibility.** The predicate values appear in clear in the saved state and
   in the main process's state key, exactly as hostnames and paths already do;
   `Debug` logs carry only their count and lengths. The human-readable frontend
@@ -5171,7 +5352,8 @@ like `^(?!\/\.well-known\/acme-challenge)` will not compile or will be rejected
 at frontend registration.
 
 If you need "match all paths except X", decompose into two PREFIX rules per the
-example above and rely on the longest-prefix rule, or declare an explicit list
+example above and rely on the longest-prefix rule, or give the rules for X a
+higher `priority`, or declare an explicit list
 of EQUALS rules.
 
 The [`fancy-regex`](https://docs.rs/fancy-regex/) crate supports look-around but
@@ -5425,8 +5607,8 @@ answer_status = 500
 - **No backend.** The request never reaches a backend, whether the frontend has
   a `cluster_id` or not. A clusterless answer frontend answers its own status,
   never the 401 a clusterless frontend answers otherwise. The more specific
-  frontend wins as for any route, so `/v1/broken` above answers 500 while the
-  host's broader `/` frontend keeps forwarding.
+  frontend wins as for any route of the same `priority`, so `/v1/broken` above
+  answers 500 while the host's broader `/` frontend keeps forwarding.
 - **Precedence.** The answer is decided after the HSTS settings are read and
   before the rewritten path and host checks, the clusterless deny, the 301 of a
   cluster's legacy `https_redirect` and `required_auth`. `rewrite_host`,
@@ -5460,8 +5642,9 @@ answer_status = 500
   as a forward to its cluster (or a 401 when clusterless); it cannot decode the
   new verbs, so it fails the request instead, and is counted as failed once
   `worker_timeout` expires. An older binary cannot decode the answer frontend
-  of a saved state either. Upgrade the main process and every worker before
-  adding one. It is removed with the ordinary `RemoveHttpFrontend` /
+  of a saved state either. One that also has a `priority` is sent with the verbs
+  of "Explicit priority" instead, with the same effect. Upgrade the main process
+  and every worker before adding one. It is removed with the ordinary `RemoveHttpFrontend` /
   `RemoveHttpsFrontend`. A reload does not change the `answer_status` of a
   frontend that is already there: remove the frontend first.
 

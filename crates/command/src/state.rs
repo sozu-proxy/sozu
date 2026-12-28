@@ -95,12 +95,14 @@ pub fn rollback_request(request: &RequestType) -> Option<Request> {
         RequestType::AddHttpFrontend(front)
         | RequestType::AddHttpFrontendWithSilentClose(front)
         | RequestType::AddHttpFrontendWithAnswer(front)
+        | RequestType::AddHttpFrontendWithPriority(front)
         | RequestType::AddHttpFrontendWithHeaderPredicates(front) => {
             RequestType::remove_http_frontend(front.clone())
         }
         RequestType::AddHttpsFrontend(front)
         | RequestType::AddHttpsFrontendWithSilentClose(front)
         | RequestType::AddHttpsFrontendWithAnswer(front)
+        | RequestType::AddHttpsFrontendWithPriority(front)
         | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => {
             RequestType::remove_https_frontend(front.clone())
         }
@@ -136,6 +138,7 @@ pub fn rollback_key(inverse: &Request) -> Option<String> {
         RequestType::AddHttpFrontend(front)
         | RequestType::AddHttpFrontendWithSilentClose(front)
         | RequestType::AddHttpFrontendWithAnswer(front)
+        | RequestType::AddHttpFrontendWithPriority(front)
         | RequestType::AddHttpFrontendWithHeaderPredicates(front)
         | RequestType::RemoveHttpFrontend(front)
         | RequestType::RemoveHttpFrontendWithHeaderPredicates(front) => {
@@ -144,6 +147,7 @@ pub fn rollback_key(inverse: &Request) -> Option<String> {
         RequestType::AddHttpsFrontend(front)
         | RequestType::AddHttpsFrontendWithSilentClose(front)
         | RequestType::AddHttpsFrontendWithAnswer(front)
+        | RequestType::AddHttpsFrontendWithPriority(front)
         | RequestType::AddHttpsFrontendWithHeaderPredicates(front)
         | RequestType::RemoveHttpsFrontend(front)
         | RequestType::RemoveHttpsFrontendWithHeaderPredicates(front) => {
@@ -746,11 +750,11 @@ impl ConfigState {
     /// the order they were added (`fronts_in_replay_order`,
     /// `crates/command/src/state.rs`).
     ///
-    /// A router appends the rules it receives. Its `PRE` list and its `POST`
-    /// list each answer with their first match, whatever the hostname, in the
-    /// trie a hostname's later rule can win over an earlier one, and a trie
-    /// node tries its regex segments in the order they were created
-    /// (`Router::add_pre_rule`, `Router::add_tree_rule`,
+    /// A router appends the rules it receives to those of their priority. Within
+    /// one priority, its `PRE` list and its `POST` list each answer with their
+    /// first match, whatever the hostname, and in the trie a hostname's later
+    /// rule can win over an earlier one. A trie node tries its regex segments in
+    /// the order they were created (`Router::add_pre_rule`, `Router::add_tree_rule`,
     /// `crates/lib/src/router/mod.rs`; `TrieNode::lookup_recursive`,
     /// `crates/lib/src/router/pattern_trie.rs`). Every replay of the frontends into a
     /// router goes through this or [`Self::https_fronts_in_replay_order`],
@@ -1096,6 +1100,7 @@ impl ConfigState {
                 RequestType::AddHttpFrontend(front)
                 | RequestType::AddHttpFrontendWithSilentClose(front)
                 | RequestType::AddHttpFrontendWithAnswer(front)
+                | RequestType::AddHttpFrontendWithPriority(front)
                 | RequestType::AddHttpFrontendWithHeaderPredicates(front),
             ) => (
                 front,
@@ -1106,6 +1111,7 @@ impl ConfigState {
                 RequestType::AddHttpsFrontend(front)
                 | RequestType::AddHttpsFrontendWithSilentClose(front)
                 | RequestType::AddHttpsFrontendWithAnswer(front)
+                | RequestType::AddHttpsFrontendWithPriority(front)
                 | RequestType::AddHttpsFrontendWithHeaderPredicates(front),
             ) => (
                 front,
@@ -1217,6 +1223,7 @@ impl ConfigState {
             RequestType::AddHttpFrontend(front)
             | RequestType::AddHttpFrontendWithSilentClose(front)
             | RequestType::AddHttpFrontendWithAnswer(front)
+            | RequestType::AddHttpFrontendWithPriority(front)
             | RequestType::AddHttpFrontendWithHeaderPredicates(front) => {
                 self.add_http_frontend(front)
             }
@@ -1230,6 +1237,7 @@ impl ConfigState {
             RequestType::AddHttpsFrontend(front)
             | RequestType::AddHttpsFrontendWithSilentClose(front)
             | RequestType::AddHttpsFrontendWithAnswer(front)
+            | RequestType::AddHttpsFrontendWithPriority(front)
             | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => {
                 self.add_https_frontend(front)
             }
@@ -7807,6 +7815,7 @@ pub(crate) mod tests {
             hsts: None,
             header_predicates: Vec::new(),
             answer_status: None,
+            priority: None,
         };
         let mut state = ConfigState::default();
         state
@@ -8000,6 +8009,7 @@ pub(crate) mod tests {
             }),
             header_predicates: Vec::new(),
             answer_status: None,
+            priority: None,
         };
         let retained = request
             .clone()
@@ -17140,6 +17150,304 @@ pub(crate) mod tests {
                 .expect("the diff must apply");
         }
         assert_eq!(state.http_fronts, target.http_fronts);
+    }
+
+    /// `front` with `priority`, on the verb that calls for.
+    fn add_with_priority(
+        https: bool,
+        front: &RequestHttpFrontend,
+        priority: Option<i32>,
+    ) -> RequestType {
+        let front = RequestHttpFrontend {
+            priority,
+            ..front.to_owned()
+        };
+        if https {
+            RequestType::add_https_frontend(front)
+        } else {
+            RequestType::add_http_frontend(front)
+        }
+    }
+
+    /// The priorities of the frontends of `state`, on either protocol, by
+    /// route key.
+    fn stored_priorities(state: &ConfigState) -> Vec<(String, Option<i32>)> {
+        state
+            .http_fronts
+            .iter()
+            .chain(&state.https_fronts)
+            .map(|(key, front)| (key.to_owned(), front.priority))
+            .collect()
+    }
+
+    /// The route key holds no priority: a frontend that differs from a stored
+    /// one by its priority alone is refused as a duplicate, and a removal finds
+    /// the stored one whatever priority it names (sozu-proxy/sozu#1963).
+    ///
+    /// To SEE THIS RED: append the priority to the route key in the `Display` of
+    /// `RequestHttpFrontend` (`crates/command/src/request.rs`). Or take one of
+    /// the two priority verbs out of its arm of `ConfigState::dispatch`.
+    #[test]
+    fn a_priority_is_not_part_of_the_route_key() {
+        for https in [false, true] {
+            let front = regex_test_front(https, "a.test", PathRule::prefix("/admin"));
+            for (first, second) in [
+                (None, Some(10)),
+                (Some(10), None),
+                (Some(10), Some(10)),
+                (Some(10), Some(-5)),
+            ] {
+                let mut state = state_with_cluster();
+                dispatch_ok(&mut state, add_with_priority(https, &front, first));
+                let before = stored_priorities(&state);
+                assert_eq!(before, [(front.to_string(), first)]);
+
+                assert!(
+                    matches!(
+                        state.dispatch(&add_with_priority(https, &front, second).into()),
+                        Err(StateError::Exists { .. })
+                    ),
+                    "{second:?} after {first:?} names the same route"
+                );
+                assert_eq!(
+                    stored_priorities(&state),
+                    before,
+                    "a refused add changes nothing"
+                );
+
+                let other = RequestHttpFrontend {
+                    priority: second,
+                    ..front.to_owned()
+                };
+                dispatch_ok(&mut state, remove_front(https, &other));
+                assert_eq!(stored_priorities(&state), []);
+            }
+        }
+    }
+
+    /// A priority is part of a saved state, of what a worker starts from and of
+    /// what `sozu upgrade` hands over, on the verb that an older worker cannot
+    /// decode (sozu-proxy/sozu#1963).
+    ///
+    /// To SEE THIS RED: in `RequestHttpFrontend::from`
+    /// (`crates/command/src/response.rs`), give `priority: None`. Or put
+    /// `#[serde(skip)]` on `HttpFrontend::priority`.
+    #[test]
+    fn a_priority_survives_the_replay_and_the_saved_state() {
+        for https in [false, true] {
+            let admin = regex_test_front(https, "a.test", PathRule::prefix("/admin"));
+            let any = regex_test_front(https, "a.test", PathRule::regex("/.*"));
+            let last = regex_test_front(https, "a.test", PathRule::prefix("/"));
+            let adds = [(&admin, Some(10)), (&any, None), (&last, Some(-5))]
+                .map(|(front, priority)| add_with_priority(https, front, priority));
+            let mut state = state_with_cluster();
+            for add in &adds {
+                dispatch_ok(&mut state, add.to_owned());
+            }
+
+            let is_frontend = |request: &RequestType| {
+                matches!(
+                    request,
+                    RequestType::AddHttpFrontend(_)
+                        | RequestType::AddHttpsFrontend(_)
+                        | RequestType::AddHttpFrontendWithPriority(_)
+                        | RequestType::AddHttpsFrontendWithPriority(_)
+                )
+            };
+            let started_from: Vec<RequestType> = state
+                .produce_initial_state()
+                .requests
+                .into_iter()
+                .filter_map(|request| request.content.request_type)
+                .filter(is_frontend)
+                .collect();
+            assert_eq!(started_from, adds, "each on its verb, as they arrived");
+
+            let mut loaded = ConfigState::new();
+            for request in state.generate_requests() {
+                let json = serde_json::to_string(&request).expect("serialize the request");
+                let request: Request =
+                    serde_json::from_str(&json).expect("deserialize the request");
+                loaded.dispatch(&request).expect("the state takes it");
+            }
+            assert_eq!(configuration(&loaded), configuration(&state));
+
+            let json = serde_json::to_string(&state).expect("serialize the state");
+            let handed_over: ConfigState =
+                serde_json::from_str(&json).expect("deserialize the state");
+            assert_eq!(handed_over, state);
+            assert_eq!(stored_priorities(&handed_over), stored_priorities(&state));
+        }
+    }
+
+    /// A frontend without a priority is serialized as it was before the field
+    /// existed, and a state written then reads as one without a priority
+    /// (sozu-proxy/sozu#1963).
+    ///
+    /// To SEE THIS RED: delete the `skip_serializing_if` of
+    /// `HttpFrontend::priority` (`crates/command/src/response.rs`).
+    #[test]
+    fn a_frontend_without_a_priority_is_serialized_as_before() {
+        let front = regex_test_front(false, "a.test", PathRule::prefix("/"));
+        for (given, written) in [(None, None), (Some(0), None), (Some(-5), Some(-5))] {
+            let stored = RequestHttpFrontend {
+                priority: given,
+                ..front.to_owned()
+            }
+            .to_frontend()
+            .expect("the frontend converts");
+            let json = serde_json::to_value(&stored).expect("serialize the frontend");
+            assert_eq!(
+                json.get("priority").and_then(serde_json::Value::as_i64),
+                written.map(i64::from),
+                "{given:?}"
+            );
+            assert_eq!(json.get("priority").is_some(), written.is_some());
+            let read: HttpFrontend =
+                serde_json::from_value(json).expect("deserialize the frontend");
+            assert_eq!(read, stored);
+        }
+    }
+
+    /// Two states that differ by one priority have different hashes and a
+    /// difference that converges: the frontend is removed, then added with its
+    /// new priority. An explicit 0 is no difference (sozu-proxy/sozu#1963).
+    ///
+    /// To SEE THIS RED: in `RequestHttpFrontend::to_frontend`
+    /// (`crates/command/src/request.rs`), store `None`, or `self.priority` as it
+    /// is.
+    #[test]
+    fn a_change_of_priority_alone_is_a_difference_that_converges() {
+        for https in [false, true] {
+            let front = regex_test_front(https, "a.test", PathRule::prefix("/admin"));
+            let with = |priority: Option<i32>| {
+                let mut state = state_with_cluster();
+                dispatch_ok(&mut state, add_with_priority(https, &front, priority));
+                state
+            };
+            for (from, to) in [(None, Some(10)), (Some(10), None), (Some(10), Some(-5))] {
+                let mut state = with(from);
+                let target = with(to);
+                assert_ne!(state.hash_state(), target.hash_state(), "{from:?} {to:?}");
+
+                let diff: Vec<RequestType> = state
+                    .diff(&target)
+                    .into_iter()
+                    .filter_map(|request| request.request_type)
+                    .collect();
+                let stored = RequestHttpFrontend {
+                    priority: from,
+                    ..front.to_owned()
+                };
+                assert_eq!(
+                    diff,
+                    [
+                        remove_front(https, &stored),
+                        add_with_priority(https, &front, to)
+                    ]
+                );
+                for request in diff {
+                    dispatch_ok(&mut state, request);
+                }
+                assert_eq!(state.http_fronts, target.http_fronts);
+                assert_eq!(state.https_fronts, target.https_fronts);
+                assert_eq!(state.hash_state(), target.hash_state());
+            }
+
+            assert_eq!(with(None).diff(&with(Some(0))), []);
+            assert_eq!(with(None).hash_state(), with(Some(0)).hash_state());
+        }
+    }
+
+    /// An addition with a priority is undone by the removal of its route, on the
+    /// verb every worker reads, and both name one object, so that the reverts of
+    /// the orders on that route are stacked (sozu-proxy/sozu#1963).
+    ///
+    /// To SEE THIS RED: take one of the two priority verbs out of its arm of
+    /// [`rollback_request`] or of [`rollback_key`].
+    #[test]
+    fn the_inverse_of_an_add_with_a_priority_removes_its_route() {
+        for https in [false, true] {
+            let front = regex_test_front(https, "a.test", PathRule::prefix("/admin"));
+            let add = add_with_priority(https, &front, Some(10));
+            let mut state = state_with_cluster();
+            let inverse = rollback_request(&add).expect("an add has an inverse");
+            assert_eq!(state.rollback_for(&add), Some(inverse.to_owned()));
+            assert_eq!(
+                inverse.request_type,
+                Some(remove_front(
+                    https,
+                    &RequestHttpFrontend {
+                        priority: Some(10),
+                        ..front.to_owned()
+                    }
+                ))
+            );
+            let key = rollback_key(&inverse);
+            assert!(key.is_some(), "an inverse names an object");
+            assert_eq!(rollback_key(&add.to_owned().into()), key);
+            assert_eq!(
+                rollback_key(&add_with_priority(https, &front, None).into()),
+                key,
+                "one route, with a priority or without"
+            );
+
+            let before = configuration(&state);
+            dispatch_ok(&mut state, add);
+            state.dispatch(&inverse).expect("the inverse applies");
+            assert_eq!(state.http_fronts, before.http_fronts);
+            assert_eq!(state.https_fronts, before.https_fronts);
+        }
+    }
+
+    /// The removal of a frontend names its route, not its priority. Taken back,
+    /// the frontend has its priority again, and its place among those that share
+    /// it, ahead of the ones added since (sozu-proxy/sozu#1963).
+    ///
+    /// To SEE THIS RED: take one of the two priority verbs out of its arm of
+    /// [`ConfigState::undo`]. The debug assertion on the place panics, and the
+    /// frontend is last without it. Or give `priority: None` in
+    /// `RequestHttpFrontend::from` (`crates/command/src/response.rs`).
+    #[test]
+    fn a_removal_taken_back_gives_the_priority_and_the_place_again() {
+        for https in [false, true] {
+            for position in [RulePosition::Pre, RulePosition::Tree, RulePosition::Post] {
+                let [admin, any, since] = ["/admin", "/any", "/since"].map(|path| {
+                    let front = regex_test_front(https, "a.test", PathRule::prefix(path));
+                    RequestHttpFrontend {
+                        position: position.into(),
+                        ..front
+                    }
+                });
+                let mut state = state_with_cluster();
+                for front in [&admin, &any] {
+                    dispatch_ok(&mut state, add_with_priority(https, front, Some(10)));
+                }
+                let removal = remove_front(https, &admin);
+                let undo = state.undo_for(&removal).expect("a removal has an inverse");
+                assert_eq!(
+                    undo.request.request_type,
+                    Some(add_with_priority(https, &admin, Some(10)))
+                );
+                dispatch_ok(&mut state, removal);
+                dispatch_ok(&mut state, add_with_priority(https, &since, Some(10)));
+                state
+                    .undo(&handed_over(&undo))
+                    .expect("the frontend comes back");
+
+                let rule = |front: &HttpFrontend| (front.path.value.to_owned(), front.priority);
+                let replayed: Vec<_> = if https {
+                    state.https_fronts_in_replay_order(None).map(rule).collect()
+                } else {
+                    state.http_fronts_in_replay_order(None).map(rule).collect()
+                };
+                assert_eq!(
+                    replayed,
+                    ["/admin", "/any", "/since"].map(|path| (path.to_owned(), Some(10))),
+                    "{position:?} rules, HTTPS: {https}"
+                );
+            }
+        }
     }
 
     /// An order and the inverse that undoes it name one object, however the

@@ -530,10 +530,12 @@ fn adds_a_frontend_to(request: &Request, cluster_id: &str) -> bool {
             RequestType::AddHttpFrontend(front)
             | RequestType::AddHttpFrontendWithSilentClose(front)
             | RequestType::AddHttpFrontendWithAnswer(front)
+            | RequestType::AddHttpFrontendWithPriority(front)
             | RequestType::AddHttpFrontendWithHeaderPredicates(front)
             | RequestType::AddHttpsFrontend(front)
             | RequestType::AddHttpsFrontendWithSilentClose(front)
             | RequestType::AddHttpsFrontendWithAnswer(front)
+            | RequestType::AddHttpsFrontendWithPriority(front)
             | RequestType::AddHttpsFrontendWithHeaderPredicates(front),
         ) => front.cluster_id.as_deref(),
         Some(RequestType::AddTcpFrontend(front)) => Some(front.cluster_id.as_str()),
@@ -1630,6 +1632,82 @@ pub(super) mod order_tests {
         }
     }
 
+    /// A frontend with a priority that no worker took is undone like any other: a
+    /// worker that predates the priority answers nothing to its verb. The client is
+    /// told that the order failed, whether every worker refused it or none answered,
+    /// and whether the client or a saved state gave it. One worker that took it keeps it
+    /// (sozu-proxy/sozu#1963). A client that gives the priority on a verb that older
+    /// workers decode changes nothing: the workers get it on the verb of its own.
+    ///
+    /// TO SEE THIS RED: take one of the two priority verbs out of its arm of
+    /// `rollback_request` (`crates/command/src/state.rs`). The frontend stays in the
+    /// state, and every worker started later routes with it. Or drop the
+    /// `into_canonical` call in `Server::scatter_on_matching`
+    /// (`crates/bin/src/command/server.rs`): the workers get the historical verb.
+    #[test]
+    fn an_add_with_a_priority_that_no_worker_took_is_undone() {
+        let front = RequestHttpFrontend {
+            priority: Some(10),
+            ..frontend("a.example.com")
+        };
+        let http = RequestType::add_http_frontend(front.to_owned());
+        assert!(matches!(http, RequestType::AddHttpFrontendWithPriority(_)));
+        let https = RequestType::add_https_frontend(front.to_owned());
+        assert!(matches!(
+            https,
+            RequestType::AddHttpsFrontendWithPriority(_)
+        ));
+
+        let (ok, failure) = (Some(ResponseStatus::Ok), Some(ResponseStatus::Failure));
+        for (sent, add) in [
+            (http.to_owned(), http.to_owned()),
+            (RequestType::AddHttpFrontend(front.to_owned()), http),
+            (https.to_owned(), https.to_owned()),
+            (RequestType::AddHttpsFrontend(front), https),
+        ] {
+            for replayed in [false, true] {
+                for (answers, kept) in [
+                    ([failure, failure], 0),
+                    ([None, None], 0),
+                    ([failure, None], 0),
+                    ([ok, failure], 1),
+                    ([ok, None], 1),
+                ] {
+                    let mut main = Supervised::with_workers(2);
+                    if replayed {
+                        main.replay(std::slice::from_ref(&sent));
+                    } else {
+                        main.order(sent.to_owned());
+                    }
+                    assert_eq!(main.frontends(), 1, "the order is in flight");
+                    for (worker, answer) in answers.into_iter().enumerate() {
+                        let orders = main.received(worker);
+                        assert_eq!(
+                            orders
+                                .iter()
+                                .map(|order| order.content.request_type.to_owned())
+                                .collect::<Vec<_>>(),
+                            [Some(add.to_owned())],
+                            "a worker gets the frontend on its own verb"
+                        );
+                        if let Some(status) = answer {
+                            main.answer_to(worker, orders, status);
+                        }
+                    }
+                    main.wait(TIMEOUT + PER_ENTRY + TICK);
+                    let context = format!("{sent:?}, replayed: {replayed}, {answers:?}");
+                    assert_eq!(main.frontends(), kept, "{context}");
+                    assert_eq!(
+                        main.last_answer().status,
+                        ResponseStatus::Failure as i32,
+                        "{context}"
+                    );
+                    assert_eq!(main.hub.rollbacks.live_tickets(), 0, "{context}");
+                }
+            }
+        }
+    }
+
     /// An order that was accepted settles its claim like any other, or it would
     /// hold back every older order on its object.
     ///
@@ -2011,7 +2089,17 @@ pub(super) mod order_tests {
                 RequestType::RemoveUdpFrontend(udp),
             ),
         ];
-        for front in [frontend("a.example.com"), answer, silent, predicate] {
+        let priority = RequestHttpFrontend {
+            priority: Some(10),
+            ..frontend("a.example.com")
+        };
+        for front in [
+            frontend("a.example.com"),
+            answer,
+            silent,
+            predicate,
+            priority,
+        ] {
             frontends.push((
                 RequestType::add_http_frontend(front.to_owned()),
                 RequestType::remove_http_frontend(front.to_owned()),
