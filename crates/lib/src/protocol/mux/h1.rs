@@ -33,8 +33,9 @@ use crate::{
         parser::H2Error,
         remove_backend_stream, set_default_answer,
         shared::{
-            EndStreamAction, LingerRead, ShellEndpoint, drain_discard, drain_tls_close_notify,
-            end_stream_decision, is_head_over_buffer, record_close_notify, refuse_head_over_buffer,
+            EndStreamAction, LAST_READ_MAX_BYTES, LingerRead, ShellEndpoint, drain_discard,
+            drain_tls_close_notify, end_stream_decision, is_head_over_buffer, record_close_notify,
+            refuse_head_over_buffer,
         },
         shutdown_write, update_readiness_after_read, update_readiness_after_write,
     },
@@ -183,7 +184,9 @@ pub struct ConnectionH1 {
     /// Set when a read pass ends early because the kawa buffer was full.
     /// Edge-triggered epoll will not re-fire READABLE for data already in the
     /// kernel socket buffer, so the cross-readiness mechanism must re-arm it
-    /// via `try_resume_reading` once the peer drains the buffer.
+    /// via `try_resume_reading` once the peer drains the buffer. The end of a
+    /// request that its backend did not take whole frees it too, and re-arms it
+    /// in the keep-alive arm of `handle_write`.
     pub parked_on_buffer_pressure: bool,
     /// A write to the client failed (reset, broken pipe or another socket
     /// error): nothing more can be flushed to it, so the connection reports
@@ -693,8 +696,9 @@ impl ConnectionH1 {
             self.readiness.event.remove(Ready::READABLE);
             self.parked_on_buffer_pressure = true;
             // Pair the park flag with the cleared READABLE event: only
-            // `try_resume_reading` may re-arm it once the peer drains space, or
-            // `handle_read` once the parser has made some.
+            // `try_resume_reading` may re-arm it once the peer drains space,
+            // `handle_read` once the parser has made some, or `handle_write`
+            // once the request that filled the buffer is over.
             debug_assert!(
                 self.parked_on_buffer_pressure && !self.readiness.event.is_readable(),
                 "parking on buffer pressure must clear the READABLE event"
@@ -1766,6 +1770,17 @@ impl ConnectionH1 {
                         // it whole: the bytes of the requests that Sōzu
                         // answers itself would fill it one after the other.
                         stream.front.consume(0);
+                        // A read that a `100 Continue` allowed may have parked
+                        // on a buffer full of this request, which its backend
+                        // answered before it took all of it: no write to that
+                        // backend comes to resume the read
+                        // (`Connection::try_resume_reading`), and no event tells
+                        // of what the socket holds already.
+                        if self.parked_on_buffer_pressure
+                            && stream.front.storage.available_space() > 0
+                        {
+                            self.readiness.signal_pending_read();
+                        }
                         // The next request has not been encoded for any
                         // backend yet (sozu-proxy/sozu#1632).
                         stream.front_bound_to_backend = false;
@@ -2779,6 +2794,34 @@ impl<Front: transport::Transport> H1Shell<Front> {
             remaining,
         };
         result
+    }
+
+    /// Read and drop what the client has sent, just before a drain closes its
+    /// connection.
+    ///
+    /// The end of the last response may still be in the socket, and a close
+    /// that leaves input unread resets the connection and takes it away. The
+    /// kernel is asked, and not the READABLE event: what arrived since the last
+    /// poll has none yet. It is read below TLS, as in [`Self::drain_linger`],
+    /// and never parsed: no request starts here.
+    ///
+    /// The answer changes nothing, as the session closes anyway: nothing there,
+    /// the client's EOF, an error, or `LAST_READ_MAX_BYTES` read. An idle
+    /// client that sent no request has no response to lose, and costs no system
+    /// call.
+    pub(super) fn discard_unread_input(&mut self) {
+        debug_assert!(self.core.position.is_server(), "a drain closes a frontend");
+        if self.core.requests == 0 {
+            return;
+        }
+        let position = &self.core.position;
+        let mut remaining = LAST_READ_MAX_BYTES;
+        drain_discard(&mut self.socket, &mut remaining, |size| {
+            crate::protocol::mux::h2::record_metric(position.bytes_in_event(size));
+        });
+        // A session is asked once for each of its tokens before it closes: what
+        // is dropped here must not start a request at the next one.
+        self.core.readiness.event.remove(Ready::READABLE);
     }
 
     /// Ask the kernel what a backend connection with no outstanding request

@@ -44,8 +44,8 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/1, connection fields](#http1-connection-fields) | 15 | 15 | 11 |  |  |
 | [HTTP/1, upgrades](#http1-upgrades) | 35 | 18 | 37 |  |  |
 | [HTTP/1, writing messages](#http1-writing-messages) | 21 | 31 | 9 |  | 1 |
-| [HTTP/1, reused connections](#http1-reused-connections) | 30 | 31 | 24 |  | 1 |
-| [HTTP/1, timeouts and closing](#http1-timeouts-and-closing) | 66 | 58 | 40 |  | 2 |
+| [HTTP/1, reused connections](#http1-reused-connections) | 31 | 31 | 24 |  | 2 |
+| [HTTP/1, timeouts and closing](#http1-timeouts-and-closing) | 67 | 58 | 40 |  | 3 |
 | [HTTP/2, frames and preface](#http2-frames-and-preface) | 37 | 60 | 20 | 5 | 2 |
 | [HTTP/2, settings](#http2-settings) | 10 | 11 | 4 |  | 3 |
 | [HPACK](#hpack) | 25 | 47 | 8 | 1 |  |
@@ -57,7 +57,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/2, flow control](#http2-flow-control) | 35 | 42 | 14 | 3 | 1 |
 | [HTTP/2, scheduling and priorities](#http2-scheduling-and-priorities) | 38 | 65 | 17 |  | 2 |
 | [HTTP/2, streams](#http2-streams) | 38 | 41 | 26 | 3 | 1 |
-| [HTTP/2, GOAWAY and shutdown](#http2-goaway-and-shutdown) | 45 | 50 | 24 |  | 3 |
+| [HTTP/2, GOAWAY and shutdown](#http2-goaway-and-shutdown) | 47 | 50 | 24 |  | 5 |
 | [HTTP/2, timeouts](#http2-timeouts) | 27 | 21 | 15 | 1 | 3 |
 | [HTTP/2, flood protection](#http2-flood-protection) | 65 | 81 | 19 |  | 4 |
 | [HTTP/2, backend connections](#http2-backend-connections) | 36 | 28 | 21 |  | 7 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1365 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1369 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -723,6 +723,7 @@ Several requests on a connection, towards clients and backends.
 | Framed responses from a keep-alive backend keep the client connection open for its next requests<br><sub>`sozu_e2e::tests::mux_tests::test_h1_framed_keep_alive_responses_keep_the_client`</sub><br><sub>`sozu_e2e::tests::mux_tests::test_keepalive_then_hup`</sub><br><sub>`sozu_e2e::tests::mux_tests::test_proxy_protocol_keepalive_hup`</sub><br><sub>`sozu_e2e::tests::tests::test_async`</sub><br><sub>`sozu_e2e::tests::tests::test_keep_alive`</sub><br><sub>`sozu_e2e::tests::tests::test_keep_alive_rotates_request_id`</sub><br><sub>`sozu_e2e::tests::tests::test_sync`</sub> |  | 7 |  |  |
 | The next request on a client connection starts with an id of its own and nothing left from the previous request or response<br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::header_editing_output_is_byte_exact_across_keep_alive_requests`</sub><br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::test_reset_clears_request_response_state`</sub><br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::test_reset_preserves_connection_state`</sub> | 3 |  |  |  |
 | The addresses, protocol and TLS details of a client connection are kept for every request on it, so each access log carries them<br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::test_reset_preserves_connection_state`</sub><br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::test_reset_preserves_tls_metadata`</sub> | 2 |  |  |  |
+| A request pipelined behind one that its backend answered early, after a 100 Continue, is read at once<br><sub>**Gap:** The initial state left the rest of that request unread until a timeout. `a_request_behind_one_answered_before_its_backend_took_it_is_read` came with the fix.</sub> |  |  |  |  |
 | A request pipelined behind a close-delimited response is never processed, so nothing follows that body<br><sub>`sozu_e2e::tests::mux_tests::test_h1_close_delimited_body_is_not_followed_by_a_pipelined_response`</sub> |  | 1 |  |  |
 | A response with a length, or with no body by definition, keeps its backend connection, and a close-delimited one does not<br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::an_unframed_http11_response_is_close_delimited_and_a_framed_one_is_not`</sub> | 1 |  |  |  |
 | An HTTP/1.0 response with a length and keep-alive keeps its backend connection, and no close is announced to the client<br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::an_http10_keep_alive_response_is_forwarded_as_http11`</sub> | 1 |  |  |  |
@@ -822,6 +823,7 @@ Who is late, what the client is told, and how the connection closes.
 | A drain_timeout_seconds set at runtime on a TCP or HTTPS listener applies to its sessions<br><sub>**Gap:** No test of the initial state. `tcp::sni_routing_tests::a_drain_set_at_runtime_keeps_the_open_sessions` and `https::tests::a_drain_set_at_runtime_keeps_the_open_tunnels` prove it since.</sub> |  |  |  |  |
 | A backend that closes without answering the request it received is answered 502<br><sub>`sozu_e2e::tests::tests::test_http_behaviors`</sub> |  | 1 |  |  |
 | A soft stop closes an idle kept-alive HTTP/1.1 connection without writing anything to it, then the worker stops<br><sub>`sozu_e2e::tests::tests::test_msg_close`</sub> |  | 1 |  |  |
+| An HTTP/1.1 client whose next request arrives as the worker stops still receives the end of the response before it<br><sub>**Gap:** The initial state left that request unread when no event had announced it, and the reset took the end of the response away. `a_soft_stop_reads_what_no_event_has_announced_yet` came with the fix.</sub> |  |  |  |  |
 | A backend that stops while the zombie check runs never takes the worker down<br><sub>`sozu_e2e::tests::tests::test_issue_808`</sub><br><sub>**Gap:** The body of this test is commented out: it checks nothing and always passes.</sub> |  | 1 |  |  |
 
 ## HTTP/2, frames and preface
@@ -1268,6 +1270,8 @@ How a connection ends without losing a request.
 | An abrupt client disconnection, with or without GOAWAY, leaves the worker serving other clients and able to stop<br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_peer_goaway_during_response_body`</sub><br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_peer_goaway_protocol_error_then_rst_clean_drain`</sub><br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_session_teardown_clean_with_active_backends`</sub><br><sub>`sozu_e2e::tests::h2_security_session::e2e_session_tls_client_fin_not_truncated`</sub> |  | 4 |  |  |
 | A client that closes its sending side right after its request still receives the response<br><sub>`sozu_e2e::tests::h2_security_session::e2e_session_tls_client_fin_not_truncated`</sub> |  | 1 |  |  |
 | A client that leaves with its whole response ends its session at once, even if it never ended the stream of its request<br><sub>**Gap:** The initial state kept such a session until the frontend timeout. `a_client_that_half_closes_behind_its_whole_answer_closes_the_session_at_once` came with the fix.</sub> |  |  |  |  |
+| A half-closed client that broke the protocol still receives the GOAWAY when the worker stops meanwhile<br><sub>**Gap:** The initial state left the last bytes of such a client unread, and the reset took the GOAWAY away. `a_soft_stop_reads_what_a_half_closed_client_sent_behind_its_mistake` came with the fix.</sub> |  |  |  |  |
+| A client that ends its connection in the middle of its request ends its session at once, even if its backend is in the middle of a head or of trailers<br><sub>**Gap:** The initial state kept such a session until the backend timeout. `a_client_that_leaves_its_request_unfinished_does_not_wait_for_its_backend` came with the fix.</sub> |  |  |  |  |
 | A client that half-closes during a drain still receives the rest of the frame being sent<br><sub>`sozu_lib::protocol::mux::h2::tests::a_half_closed_client_still_receives_the_frame_a_short_write_cut_while_draining`</sub> | 1 |  |  |  |
 | A Connection: close or HTTP/1.0 response of an HTTP/1.1 backend never closes the HTTP/2 client connection<br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_close_delimited_body_keeps_the_h2_connection`</sub><br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_content_length_with_connection_close_keeps_the_h2_connection`</sub><br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_http10_close_delimited_body_keeps_the_h2_connection`</sub> |  | 3 |  |  |
 | A closing connection stays open, for a client still there, until its pending TLS records are flushed<br><sub>`sozu_lib::protocol::mux::h2::tests::a_flush_that_does_not_drain_keeps_the_connection_open`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::a_force_disconnect_raised_inside_handle_read_is_settled_before_the_pass_returns`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::a_refused_goaway_flush_waits_for_the_kernel_edge_then_closes`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::a_rustls_frontend_in_error_state_stays_open_until_its_records_drain`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::a_rustls_frontend_in_goaway_stays_open_until_its_records_drain`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::force_disconnect_over_a_real_rustls_frontend_waits_for_the_records_to_drain`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::force_disconnect_re_arms_while_tls_records_are_pending`</sub><br><sub>`sozu_lib::protocol::mux::h2_close::tests::error_arm_is_exhaustive`</sub><br><sub>`sozu_lib::protocol::mux::h2_close::tests::force_disconnect_arm_is_exhaustive`</sub><br><sub>`sozu_lib::protocol::mux::h2_close::tests::goaway_after_flush_is_exhaustive_and_ignores_peer_gone`</sub><br><sub>`sozu_lib::protocol::mux::h2_close::tests::goaway_before_flush_is_exhaustive`</sub><br><sub>`sozu_lib::protocol::mux::h2_close::tests::no_site_closes_on_a_live_peer_with_records_pending`</sub> | 12 |  |  |  |

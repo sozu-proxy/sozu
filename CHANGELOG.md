@@ -140,6 +140,30 @@
 
 - The session of an HTTP/2 client that closes its connection ends at once when the client has its whole response, and had announced `content-length: 0` without ending the stream of its request. It kept its place, its buffers and its connections to the backends until `front_timeout`, 60 seconds by default.
 
+<!-- changelog-slot:client-that-leaves-before-a-whole-head -->
+
+### Fixed
+
+- The session of an HTTP/2 client that ends its connection in the middle of its request closes at once, if none of its other requests is still owed a response, even when a backend is in the middle of the head or of the trailers of a response to it. It kept its place, its buffers and its connections to the backends for the rest of that response, until `back_timeout` (30 seconds by default) or for longer behind a backend that sent it octet by octet, and the request was logged as a timeout of the backend.
+
+<!-- changelog-slot:goaway-of-a-worker-that-stops -->
+
+### Fixed
+
+- An HTTP/2 client that breaks the protocol, then ends its side of the connection while a response waits for room in its socket, gets the end of what Sōzu has for it and the `GOAWAY` that says why, when the worker is stopping too. Sōzu closed the connection without reading the last octets of the client, which resets it and loses all that the client had yet to receive.
+
+<!-- changelog-slot:end-of-a-response-when-a-worker-stops -->
+
+### Fixed
+
+- An HTTP/1.1 client that sends its next request while it still receives a response gets the end of that response when the worker stops at that moment, or when its connection is closed on demand. Sōzu closed the connection without reading what had just arrived, which resets it and loses all that the client had yet to receive. What arrives after that last read can still reset it.
+
+<!-- changelog-slot:request-behind-an-early-response -->
+
+### Fixed
+
+- An HTTP/1.1 client that sends its requests one behind the other gets an answer to the next one at once when a backend sends `100 Continue`, then a response, before it took the whole request. When the next request did not fit in the buffer with the first one, Sōzu stopped reading it, and the client got a 408 after `request_timeout`, 10 seconds by default.
+
 <!-- changelog-slot:length-of-a-204-over-h2 -->
 
 ### Fixed

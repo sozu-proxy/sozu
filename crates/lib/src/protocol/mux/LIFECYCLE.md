@@ -425,7 +425,12 @@ from `Mux::ready`. Termination may be triggered by:
   octets wait for a flow-control window (`ConnectionH2::waits_for_window`,
   `h2.rs`): no WINDOW_UPDATE follows the EOF, so those octets can never leave,
   and the close does not wait for them either
-  (`ConnectionH2::holds_stream_output`, `h2.rs`). Once the EOF is read
+  (`ConnectionH2::holds_stream_output`, `h2.rs`). Nor do a head or trailers that
+  the backend has sent in part, which are only encoded whole (`waits_for_fields`,
+  `h2.rs`): behind an incomplete request they used to keep the session until the
+  backend timeout. Pinned by
+  `a_client_that_leaves_its_request_unfinished_does_not_wait_for_its_backend`
+  (`mod.rs`). Once the EOF is read
   (`ConnectionH2::input_ended`), later edges come from the output, and the
   READABLE that comes with them is no input any more: taken for some, it kept
   the session, and the last octets of an answer, until a timeout. Pinned by
@@ -2302,6 +2307,13 @@ alone of a client's half-close: that client still reads, so the TLS records
 still buffered are flushed, a close after the final GOAWAY lingers (the client's
 EOF is already there, so the drain ends at once), and a draining connection
 keeps its output queue, its parked stream and its control frames for it.
+Until that linger reads, the READABLE event of a half-closed client stays
+raised: it alone says that something is unread (`Connection::has_unread_input`),
+and holds the session open against the HUP while a parked stream is written.
+The drive of a soft stop (§8.3) calls `readable` behind the GOAWAY all the same,
+and `ConnectionH2::poll_read_target` then withdraws the interest, not the event.
+Pinned by `a_soft_stop_reads_what_a_half_closed_client_sent_behind_its_mistake`
+(`mod.rs`).
 
 **The close after a final GOAWAY lingers.** The client may still be
 sending frames it wrote before it read the GOAWAY (RFC 9113 §6.8 lets it), and
@@ -2632,7 +2644,9 @@ shutdown or listener reload. It:
    whole. What it finds starts a request that will never be served, but left
    unread it would turn the close into a reset, and the client would lose the
    end of the response in flight. What the pass writes makes room for the
-   backend, which the next `Mux::ready` pass wakes (§5.6).
+   backend, which the next `Mux::ready` pass wakes (§5.6). This read follows the
+   READABLE event, and is one buffer long at most, unless the session lingers
+   already: a session that closes is read once more (see below).
 3. Checks the graceful-shutdown forced-close deadline: when
    `ConnectionH2::graceful_shutdown_deadline_elapsed` (`h2.rs`) returns
    `true` (i.e. `drain.started_at + drain.graceful_shutdown_deadline <=
@@ -2677,6 +2691,19 @@ shutdown or listener reload. It:
    `a_drain_waits_for_the_rest_of_a_frame_that_is_dropped` and
    `a_drain_waits_for_the_window_that_a_page_of_sozu_needs` (`mod.rs`), and by
    two e2e tests of the same names (`h2_drain_tests.rs`).
+
+   An H1 frontend that got a request has its socket read once more behind that
+   `true`, whichever step answers it (`H1Shell::discard_unread_input`, `h1.rs`, in
+   `Mux::shutting_down`). The end of a response can still be in the socket, and
+   what the client sent since the last poll has no READABLE event yet: left
+   unread, it would turn the close into a reset. It is dropped below TLS, up to
+   `LAST_READ_MAX_BYTES`, and starts no request. An idle session does not linger:
+   it would hold the worker. What arrives after that read can still reset the
+   connection, until the client has acknowledged the response: the worker asks
+   all its sessions before it closes one. Pinned by
+   `a_soft_stop_reads_what_no_event_has_announced_yet`,
+   `a_soft_stop_reads_its_client_behind_the_response_it_ends` and
+   `a_soft_stop_resets_no_client_over_tls` (`mod.rs`).
 
 The forced-close deadline is armed inside
 [`H2DrainState::begin_graceful_drain`](h2_drain.rs), which
@@ -3105,7 +3132,11 @@ READABLE interest, as `ConnectionH1::handle_read` does for a request it read: a
 read during the exchange would find a full buffer and park
 (`ConnectionH1::parked_on_buffer_pressure`), and only a write to a backend ends
 that (`Connection::try_resume_reading`, `connection.rs`), while the head that
-comes next goes to no backend before it is whole. Pinned by
+comes next goes to no backend before it is whole. A `100 Continue` asks for that
+read again. If its backend then answers a request that it has not taken whole,
+it is written nothing more, and the branch resumes the read itself
+(`a_request_behind_one_answered_before_its_backend_took_it_is_read`, `mod.rs`).
+Pinned by
 `test_answers_go_on_past_the_size_of_the_buffer`
 (`crates/testing/e2e/src/tests/frontend_answer_tests.rs`) and
 `test_h1_large_head_behind_pipelined_requests_is_answered`
@@ -3640,7 +3671,8 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     whole response ([#1779](https://github.com/sozu-proxy/sozu/issues/1779)).
     What a closed window holds back from a half-closed client delays no close
     either (`ConnectionH2::holds_stream_output`, `h2.rs`): the session used to
-    wait for a WINDOW_UPDATE that could not come, until a timeout.
+    wait for a WINDOW_UPDATE that could not come, until a timeout. Nor do a head
+    or trailers that a backend has sent in part (`waits_for_fields`, `h2.rs`).
 12. **Loop budget.** Every inner loop in `Mux::ready` and
     `drive_frontend_shutdown_io` bounds iterations at
     `MAX_LOOP_ITERATIONS = 10_000` (`mod.rs`). A `Mux::ready` call that

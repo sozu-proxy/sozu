@@ -188,6 +188,16 @@ tests = []
 gap = "The initial state kept such a session until the frontend timeout. `a_client_that_half_closes_behind_its_whole_answer_closes_the_session_at_once` came with the fix."
 
 [[behaviour]]
+name = "A half-closed client that broke the protocol still receives the GOAWAY when the worker stops meanwhile"
+tests = []
+gap = "The initial state left the last bytes of such a client unread, and the reset took the GOAWAY away. `a_soft_stop_reads_what_a_half_closed_client_sent_behind_its_mistake` came with the fix."
+
+[[behaviour]]
+name = "A client that ends its connection in the middle of its request ends its session at once, even if its backend is in the middle of a head or of trailers"
+tests = []
+gap = "The initial state kept such a session until the backend timeout. `a_client_that_leaves_its_request_unfinished_does_not_wait_for_its_backend` came with the fix."
+
+[[behaviour]]
 name = "A client that half-closes during a drain still receives the rest of the frame being sent"
 tests = [
   "sozu_lib::protocol::mux::h2::tests::a_half_closed_client_still_receives_the_frame_a_short_write_cut_while_draining",

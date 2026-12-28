@@ -411,6 +411,11 @@ name = "A soft stop closes an idle kept-alive HTTP/1.1 connection without writin
 tests = ["sozu_e2e::tests::tests::test_msg_close"]
 
 [[behaviour]]
+name = "An HTTP/1.1 client whose next request arrives as the worker stops still receives the end of the response before it"
+tests = []
+gap = "The initial state left that request unread when no event had announced it, and the reset took the end of the response away. `a_soft_stop_reads_what_no_event_has_announced_yet` came with the fix."
+
+[[behaviour]]
 name = "A backend that stops while the zombie check runs never takes the worker down"
 tests = ["sozu_e2e::tests::tests::test_issue_808"]
 gap = "The body of this test is commented out: it checks nothing and always passes."

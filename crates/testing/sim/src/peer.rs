@@ -174,8 +174,8 @@ pub trait Endpoint {
     }
 
     /// How much the other side may still send, on a stream or on the whole connection
-    /// (stream 0), once it has read all that left. HTTP/1.1 has no windows.
-    fn window(&self, _stream: u32) -> usize {
+    /// (stream 0), once it has read `_read` bytes. HTTP/1.1 has no windows.
+    fn window(&self, _stream: u32, _read: usize) -> usize {
         usize::MAX
     }
 

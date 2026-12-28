@@ -42,3 +42,66 @@ moonpool = "0.9.0"
 commit = "fbc8d0277"
 issue = "https://github.com/sozu-proxy/sozu/pull/2164"
 note = "an HTTP/2 client that ended its stream in the middle of a TLS record: that end was never read"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0xffc147ec"
+steps = 400
+moonpool = "0.9.0"
+commit = "3857e041c"
+issue = "https://github.com/sozu-proxy/sozu/issues/2179"
+note = "the model gave more time to an HTTP/1.1 client that takes nothing and asks for more"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x1a13bb280"
+steps = 400
+moonpool = "0.9.0"
+commit = "4f3e776cd"
+issue = "https://github.com/sozu-proxy/sozu/issues/2179"
+note = "the model knew nothing of the time that a client may leave its HTTP/2 windows shut"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x218711afd"
+steps = 400
+moonpool = "0.9.0"
+commit = "4f3e776cd"
+issue = "https://github.com/sozu-proxy/sozu/issues/2179"
+note = "the model forgot that a worker that stops waits for the rest of a request it answered"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x1a13b92f7"
+steps = 400
+moonpool = "0.9.0"
+commit = "4f3e776cd"
+issue = "https://github.com/sozu-proxy/sozu/issues/2179"
+note = "a client that left its request unfinished: its session waited for the rest of a response head"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x218713b8a"
+steps = 400
+moonpool = "0.9.0"
+commit = "4f3e776cd"
+issue = "https://github.com/sozu-proxy/sozu/issues/2179"
+note = "a worker that stops forgot that a half-closed client had more to read: the reset took the GOAWAY away"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x2187129e1"
+steps = 400
+moonpool = "0.9.0"
+commit = "4f3e776cd"
+issue = "https://github.com/sozu-proxy/sozu/issues/2179"
+note = "a worker that stops left what had just arrived unread: the reset took the end of a response away"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x21871451e"
+steps = 400
+moonpool = "0.9.0"
+commit = "4f3e776cd"
+issue = "https://github.com/sozu-proxy/sozu/issues/2179"
+note = "a backend answered a request before it took it whole: the one behind it was no longer read"
