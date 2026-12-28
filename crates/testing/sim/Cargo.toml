@@ -88,3 +88,7 @@ tempfile = { workspace = true }
 # also takes the bytes 0xA0 to 0xFF, a choice made at compile time. Off by default,
 # as in Sōzu.
 tolerant-http1-parser = ["sozu-lib/tolerant-http1-parser"]
+# The same walks over a parser that scans 16 bytes at a time, where the processor can.
+# On by default in the `sozu` binary, and not here: without it they walk the scan of a
+# processor that cannot.
+simd = ["sozu-lib/simd"]
