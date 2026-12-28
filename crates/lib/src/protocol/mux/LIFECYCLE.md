@@ -425,7 +425,12 @@ from `Mux::ready`. Termination may be triggered by:
   octets wait for a flow-control window (`ConnectionH2::waits_for_window`,
   `h2.rs`): no WINDOW_UPDATE follows the EOF, so those octets can never leave,
   and the close does not wait for them either
-  (`ConnectionH2::holds_stream_output`, `h2.rs`). Once the EOF is read
+  (`ConnectionH2::holds_stream_output`, `h2.rs`). Nor do a head or trailers that
+  the backend has sent in part, which are only encoded whole (`waits_for_fields`,
+  `h2.rs`): behind an incomplete request they used to keep the session until the
+  backend timeout. Pinned by
+  `a_client_that_leaves_its_request_unfinished_does_not_wait_for_its_backend`
+  (`mod.rs`). Once the EOF is read
   (`ConnectionH2::input_ended`), later edges come from the output, and the
   READABLE that comes with them is no input any more: taken for some, it kept
   the session, and the last octets of an answer, until a timeout. Pinned by
@@ -3640,7 +3645,8 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     whole response ([#1779](https://github.com/sozu-proxy/sozu/issues/1779)).
     What a closed window holds back from a half-closed client delays no close
     either (`ConnectionH2::holds_stream_output`, `h2.rs`): the session used to
-    wait for a WINDOW_UPDATE that could not come, until a timeout.
+    wait for a WINDOW_UPDATE that could not come, until a timeout. Nor do a head
+    or trailers that a backend has sent in part (`waits_for_fields`, `h2.rs`).
 12. **Loop budget.** Every inner loop in `Mux::ready` and
     `drive_frontend_shutdown_io` bounds iterations at
     `MAX_LOOP_ITERATIONS = 10_000` (`mod.rs`). A `Mux::ready` call that

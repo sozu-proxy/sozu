@@ -95,6 +95,12 @@
 
 - The session of an HTTP/2 client that closes its connection ends at once when the client has its whole response, and had announced `content-length: 0` without ending the stream of its request. It kept its place, its buffers and its connections to the backends until `front_timeout`, 60 seconds by default.
 
+<!-- changelog-slot:client-that-leaves-before-a-whole-head -->
+
+### Fixed
+
+- The session of an HTTP/2 client that ends its connection in the middle of its request closes at once, if none of its other requests is still owed a response, even when a backend is in the middle of the head or of the trailers of a response to it. It kept its place, its buffers and its connections to the backends for the rest of that response, until `back_timeout` (30 seconds by default) or for longer behind a backend that sent it octet by octet, and the request was logged as a timeout of the backend.
+
 <!-- changelog-slot:length-of-a-204-over-h2 -->
 
 ### Fixed

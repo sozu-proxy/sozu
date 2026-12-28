@@ -7117,6 +7117,66 @@ mod tests {
         );
     }
 
+    /// A client that goes away in the middle of its request is owed nothing,
+    /// however far its backend is in an answer. The pass that reads its FIN closes
+    /// the session, which used to wait for the rest of a head or of trailers,
+    /// until the backend timeout. Behind a whole request, the answer still comes.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::holds_stream_output`, drop
+    /// `waits_for_fields`; the pass answers `Continue` for each piece but the first.
+    #[test]
+    fn a_client_that_leaves_its_request_unfinished_does_not_wait_for_its_backend() {
+        const BACKEND: Token = Token(1);
+        const REST: &[u8] = b"\r\nContent-Length: 4\r\n\r\nbody";
+
+        let half_closed = |ended: bool, piece: &[u8]| {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, mut client) = h2_mux_past_preface(&pool);
+            let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+            let mut request = h2_get_frame(&mut encoder, 1, b"/cut");
+            if !ended {
+                request[4] &= !parser::FLAG_END_STREAM;
+            }
+            let slots = read_h2_requests(&mut mux, &mut client, &request, 1);
+            let mut backend = link_to_new_h1_backend(&mut mux, slots[0], BACKEND);
+            backend_reads_request(&mut mux, &mut backend, "/cut");
+            if !piece.is_empty() {
+                deliver_to_backend(&mut mux, BACKEND, &mut backend, piece);
+                ready_pass(&mut mux);
+            }
+            half_close(&mut mux, &client);
+            let result = counted_ready_pass(&mut mux);
+            (mux, client, backend, result)
+        };
+
+        let pieces: [&[u8]; 5] = [
+            b"",
+            b"HTTP/1.1 100 Continue\r\nX-Long: a",
+            b"HTTP/1.1 100 Continue\r\nX-Long: a\r\nX-Lon",
+            b"HTTP/1.1 200 OK\r\nX-Long: a",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\nX-End: a\r\nX-",
+        ];
+        let kept: Vec<_> = pieces
+            .iter()
+            .filter(|piece| half_closed(false, piece).3 != (SessionResult::Close, 0))
+            .map(|piece| String::from_utf8_lossy(piece))
+            .collect();
+        assert!(kept.is_empty(), "the session waits behind {kept:?}");
+
+        let (mut mux, mut client, mut backend, result) = half_closed(true, pieces[3]);
+        assert_eq!(result, (SessionResult::Continue, 0), "the answer is owed");
+        deliver_to_backend(&mut mux, BACKEND, &mut backend, REST);
+        mux.update_readiness(Token(0), Ready::WRITABLE);
+        assert_eq!(counted_ready_pass(&mut mux), (SessionResult::Close, 0));
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !h2_stream_ended(&received, 1) {
+            assert!(Instant::now() < deadline, "the answer must come whole");
+            drain_into(&mut client, &mut received);
+        }
+        assert_eq!(h2_stream_data(&received, 1), b"body");
+    }
+
     /// A `Content-Length: 0` makes a request whole at the end of its head: it is
     /// answered before the client ends its stream. A client that then goes away
     /// without having ended it has all it will ever get, and the pass that reads

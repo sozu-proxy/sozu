@@ -69,3 +69,12 @@ moonpool = "0.9.0"
 commit = "4f3e776cd"
 issue = "https://github.com/sozu-proxy/sozu/issues/2179"
 note = "the model forgot that a worker that stops waits for the rest of a request it answered"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x1a13b92f7"
+steps = 400
+moonpool = "0.9.0"
+commit = "4f3e776cd"
+issue = "https://github.com/sozu-proxy/sozu/issues/2179"
+note = "a client that left its request unfinished: its session waited for the rest of a response head"

@@ -576,6 +576,17 @@ fn waits_for_window(kawa: &GenericHttpStream, window: i32) -> bool {
     }
 }
 
+/// Whether the next output of a stream waits for its sender: a head or
+/// trailers that are there in part. Such a block is only encoded whole.
+fn waits_for_fields(kawa: &GenericHttpStream) -> bool {
+    let is_field = matches!(
+        kawa.blocks.front(),
+        Some(kawa::Block::StatusLine | kawa::Block::Header(_) | kawa::Block::Cookies)
+    );
+    let is_flags = |block| matches!(block, &kawa::Block::Flags(_));
+    kawa.out.is_empty() && is_field && !kawa.is_error() && !kawa.blocks.iter().any(is_flags)
+}
+
 /// Whether the client was sent the whole response of `stream`. Its request
 /// may still be on its way.
 pub(super) fn is_answered(stream: &Stream) -> bool {
@@ -1893,12 +1904,15 @@ impl ConnectionH2 {
 
     /// Whether a stream holds output that can still leave.
     ///
-    /// What waits for a window cannot, once the client's end of input was
-    /// read: no WINDOW_UPDATE follows it.
+    /// Once the client's end of input was read, what waits for a window cannot:
+    /// no WINDOW_UPDATE follows it. Nor do a head or trailers that a backend is
+    /// in the middle of hold anything: a response still owed to that client
+    /// keeps the session by itself (`Mux::frontend_exchange_in_flight`).
     fn holds_stream_output(&self, streams: &[Stream]) -> bool {
         any_stream_id_matches(self.stream_table.streams(), |gid| {
             streams.get(gid).is_some_and(|stream| {
-                has_pending_back(stream) && !(self.input_ended && self.waits_for_window(stream))
+                let waits = || self.waits_for_window(stream) || waits_for_fields(&stream.back);
+                has_pending_back(stream) && !(self.input_ended && waits())
             })
         })
     }
@@ -9547,7 +9561,8 @@ impl<Front: transport::Transport> H2Shell<Front> {
     /// paths that must not close while any open stream still has outbound
     /// kawa bytes queued — a voluntary scheduler yield can leave `back.out`
     /// or `back.blocks` non-empty without `expect_write` being set. What
-    /// nothing can release any more does not count
+    /// waits for a window that nothing opens any more, or for the rest of its
+    /// fields, does not count once the client's end of input was read
     /// (`ConnectionH2::holds_stream_output`).
     pub fn has_pending_write_full<L>(&self, context: &Context<L>) -> bool
     where
@@ -11237,6 +11252,33 @@ pub(super) mod tests {
     // module, without needing a full `ConnectionH2` fixture.
 
     // ── LIFECYCLE §9 invariant 16: any_stream_has_pending_back ───────────
+
+    /// The next output of a stream waits for its backend only when it is a head or
+    /// trailers that came in part, and nothing before them is left to write.
+    #[test]
+    fn a_whole_head_does_not_wait_for_its_fields() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(2, 2, 4096)));
+        let received = |bytes: &[u8]| {
+            let buffer = pool.borrow_mut().checkout().expect("a buffer is free");
+            let mut kawa = GenericHttpStream::new(kawa::Kind::Response, kawa::Buffer::new(buffer));
+            kawa.storage.space()[..bytes.len()].copy_from_slice(bytes);
+            kawa.storage.fill(bytes.len());
+            kawa::h1::parse(&mut kawa, &mut kawa::h1::NoCallbacks);
+            kawa
+        };
+        const PART: &[u8] = b"HTTP/1.1 200 OK\r\nX-Long: a\r\nX-";
+        const WHOLE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n";
+        assert!(!waits_for_fields(&received(b"")), "there is nothing");
+        assert!(waits_for_fields(&received(PART)));
+        assert!(!waits_for_fields(&received(WHOLE)), "it can leave");
+
+        let mut encoded = received(PART);
+        encoded.out.push_back(kawa::OutBlock::Delimiter);
+        assert!(!waits_for_fields(&encoded), "what comes before can leave");
+        let mut failed = received(PART);
+        failed.parsing_phase.error("cut".into());
+        assert!(!waits_for_fields(&failed), "its backend is done with it");
+    }
 
     /// Build a minimal `Stream` for invariant-16 probing. Uses the pool
     /// plumbing so `back.blocks` / `back.out` exist; every other field is

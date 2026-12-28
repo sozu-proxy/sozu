@@ -3583,19 +3583,6 @@ impl World {
         moved
     }
 
-    /// Whether the worker has read a piece of a head that comes for a client. It keeps an
-    /// HTTP/2 session for the rest of it, even behind a request that never ends.
-    fn awaits_a_head(&self, client: &Client) -> bool {
-        let attempts = client.streams.values();
-        let mut attempts = attempts.filter_map(|id| self.exchanges[*id].attempts.last());
-        client.version == Version::Http2
-            && attempts.any(|attempt| {
-                let read = self.network.connection(attempt.link).read;
-                let cut = |head: &Range<usize>| head.start < read && read < head.end;
-                self.links[&attempt.link].version == Version::Http1 && attempt.heads.iter().any(cut)
-            })
-    }
-
     /// Whether the worker waits for the end of an answer that an HTTP/1.1 client has whole.
     /// One without a body ends with its head there, but an HTTP/2 backend says apart that it
     /// is done, and can send trailers before.
@@ -3636,7 +3623,6 @@ impl World {
             let full = self.has_no_room(number);
             let waits = connection.unread > 0
                 || whole.next().is_some()
-                || self.awaits_a_head(client)
                 || self.awaits_an_end(number)
                 || full;
             assert!(
