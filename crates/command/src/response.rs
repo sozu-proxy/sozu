@@ -3,9 +3,11 @@ use std::{cmp::Ordering, collections::BTreeMap, fmt, net::SocketAddr};
 use crate::{
     proto::command::{
         AddBackend, FilteredTimeSerie, Header, HeaderPredicate, HstsConfig, LoadBalancingParams,
-        PathRule, PathRuleKind, RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend,
-        Response, ResponseContent, ResponseStatus, RulePosition, RunState, WorkerResponse,
+        PathRule, PathRuleKind, RedirectPolicy, RedirectScheme, RequestHttpFrontend,
+        RequestTcpFrontend, RequestUdpFrontend, Response, ResponseContent, ResponseStatus,
+        RulePosition, RunState, WorkerResponse,
     },
+    request::normalized_predicates,
     state::ClusterId,
 };
 
@@ -146,6 +148,41 @@ impl fmt::Debug for HttpFrontend {
             .field("answer_status", &self.answer_status)
             .field("priority", &self.priority)
             .finish_non_exhaustive()
+    }
+}
+
+impl HttpFrontend {
+    /// Whether `other` does exactly what this frontend does. Unlike `==`, an absent
+    /// value equals the default it stands for (tags, redirect policy and scheme,
+    /// `required_auth`, priority), and the header predicates compare as they do in
+    /// the route key.
+    pub fn is_equivalent_to(&self, other: &Self) -> bool {
+        self.canonical() == other.canonical()
+    }
+
+    /// This frontend with each value spelled one way.
+    fn canonical(&self) -> Self {
+        let front = self.to_owned();
+        Self {
+            tags: front.tags.filter(|tags| !tags.is_empty()),
+            redirect: front
+                .redirect
+                .filter(|policy| *policy != RedirectPolicy::Forward as i32),
+            redirect_scheme: front
+                .redirect_scheme
+                .filter(|scheme| *scheme != RedirectScheme::UseSame as i32),
+            required_auth: front.required_auth.filter(|required| *required),
+            header_predicates: normalized_predicates(&self.header_predicates)
+                .into_iter()
+                .map(|(name, kind, value)| HeaderPredicate {
+                    name,
+                    kind,
+                    value: value.map(str::to_owned),
+                })
+                .collect(),
+            priority: front.priority.filter(|priority| *priority != 0),
+            ..front
+        }
     }
 }
 
@@ -737,7 +774,120 @@ mod tests {
     //! `&self.last_minute[0..10] … [50..60]` / `&self.last_hour[..]` fixed
     //! windows — the short-series expectation below then panics with
     //! `range end index 10 out of range for slice of length 3`.
-    use crate::proto::command::{FilteredTimeSerie, PathRule, PathRuleKind};
+    use crate::proto::command::{
+        FilteredTimeSerie, HeaderPredicate, PathRule, PathRuleKind, RedirectPolicy, RedirectScheme,
+        RequestHttpFrontend,
+    };
+
+    /// A reload replaces the frontends that the file changed, and no other: two
+    /// spellings of one frontend are equivalent, and each attribute that changes
+    /// what a frontend does makes a difference (sozu-proxy/sozu#2181).
+    ///
+    /// To SEE THIS RED: in `HttpFrontend::canonical`, drop any one of the fields
+    /// it spells. Or answer `true` in `HttpFrontend::is_equivalent_to`.
+    #[test]
+    fn a_frontend_is_equivalent_to_its_other_spellings_only() {
+        let predicate = |name: &str| HeaderPredicate {
+            name: name.to_owned(),
+            ..Default::default()
+        };
+        let plain = RequestHttpFrontend {
+            cluster_id: Some("cluster_1".to_owned()),
+            hostname: "a.test".to_owned(),
+            header_predicates: vec![predicate("x-a"), predicate("x-b")],
+            ..Default::default()
+        };
+        let mut stored = plain.to_owned().to_frontend().expect("it converts");
+        let spelled = |changed: RequestHttpFrontend| changed.to_frontend().expect("it converts");
+        for (field, same) in [
+            (
+                "redirect",
+                RequestHttpFrontend {
+                    redirect: Some(RedirectPolicy::Forward as i32),
+                    ..plain.to_owned()
+                },
+            ),
+            (
+                "redirect_scheme",
+                RequestHttpFrontend {
+                    redirect_scheme: Some(RedirectScheme::UseSame as i32),
+                    ..plain.to_owned()
+                },
+            ),
+            (
+                "required_auth",
+                RequestHttpFrontend {
+                    required_auth: Some(false),
+                    ..plain.to_owned()
+                },
+            ),
+            (
+                "header_predicates",
+                RequestHttpFrontend {
+                    header_predicates: vec![predicate("X-B"), predicate("x-a"), predicate("x-b")],
+                    ..plain.to_owned()
+                },
+            ),
+        ] {
+            let same = spelled(same);
+            assert!(stored != same, "{field}: `==` tells them apart");
+            assert!(stored.is_equivalent_to(&same), "{field}");
+            assert!(same.is_equivalent_to(&stored), "{field}");
+        }
+        // Neither comes from a conversion, but an older state can hold them.
+        let same = stored.to_owned();
+        stored.tags = None;
+        assert!(stored.is_equivalent_to(&same), "tags");
+        stored.priority = Some(0);
+        assert!(stored.is_equivalent_to(&same), "priority");
+
+        for (field, other) in [
+            (
+                "cluster_id",
+                RequestHttpFrontend {
+                    cluster_id: None,
+                    ..plain.to_owned()
+                },
+            ),
+            (
+                "required_auth",
+                RequestHttpFrontend {
+                    required_auth: Some(true),
+                    ..plain.to_owned()
+                },
+            ),
+            (
+                "redirect",
+                RequestHttpFrontend {
+                    redirect: Some(RedirectPolicy::Permanent as i32),
+                    ..plain.to_owned()
+                },
+            ),
+            (
+                "tags",
+                RequestHttpFrontend {
+                    tags: [("owner".to_owned(), "a".to_owned())].into(),
+                    ..plain.to_owned()
+                },
+            ),
+            (
+                "priority",
+                RequestHttpFrontend {
+                    priority: Some(-1),
+                    ..plain.to_owned()
+                },
+            ),
+            (
+                "rewrite_path",
+                RequestHttpFrontend {
+                    rewrite_path: Some("/".to_owned()),
+                    ..plain.to_owned()
+                },
+            ),
+        ] {
+            assert!(!stored.is_equivalent_to(&spelled(other)), "{field}");
+        }
+    }
 
     /// `--path-regex-path` (sozu-proxy/sozu#1909) builds a `REGEX_PATH` rule
     /// when it is the only path flag, and ranks below the three older flags.

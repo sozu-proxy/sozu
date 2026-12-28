@@ -941,6 +941,10 @@ impl Server {
             RequestType::LaunchWorker(_) => {
                 client.finish_failure("LaunchWorker is not implemented");
             }
+            // The proxies of the workers do not apply these orders yet.
+            RequestType::ReplaceHttpFrontend(_) | RequestType::ReplaceHttpsFrontend(_) => {
+                client.finish_failure("the replacement of a frontend is not implemented");
+            }
             RequestType::ReturnListenSockets(_) => {
                 client.finish_failure("ReturnListenSockets is an internal worker upgrade request");
             }
@@ -3699,6 +3703,8 @@ fn audit_entry_for(
         | RequestType::QueryProtectedHealthCheckSupport(_) => None,
         // The main process does nothing for a client that sends these.
         RequestType::LaunchWorker(_)
+        | RequestType::ReplaceHttpFrontend(_)
+        | RequestType::ReplaceHttpsFrontend(_)
         | RequestType::ReturnListenSockets(_)
         | RequestType::ListenerHandoff(_)
         | RequestType::ProtectedHealthCheckOrder(_) => None,
@@ -4671,15 +4677,18 @@ fn revert_unacknowledged(
 ) -> usize {
     let mut reverted = 0usize;
     let mut undone = Vec::new();
-    for (entry, unwound) in gatherer.settle(&mut server.rollbacks, timed_out) {
+    for (entry, mut unwound) in gatherer.settle(&mut server.rollbacks, timed_out) {
         // Counts only, never request content: a `RequestHttpFrontend`
         // rendering carries the operator-supplied hostname.
         match server.state.undo(&unwound.inverse) {
-            Ok(()) => {
+            Ok(Some(applied)) => {
                 reverted += usize::from(!unwound.deferred);
-                align_protected_journal(server, &unwound.inverse.request);
+                align_protected_journal(server, &applied);
+                unwound.inverse.request = applied;
                 undone.push(unwound);
             }
+            // The entry went with its cluster.
+            Ok(None) => {}
             Err(revert_error) => error!(
                 "sozu#1313 rollback: could not revert an unacknowledged replay entry \
                  (ok=0, errors={}, expected={}, timed_out={}){}: {}",
@@ -5299,7 +5308,7 @@ impl GatheringTask for WorkerTask {
         // for it and runs after its own, newest first.
         let revert = should_rollback_fanout(timed_out, expected, ok, errors);
         let mut undone = Vec::new();
-        for unwound in
+        for mut unwound in
             server
                 .rollbacks
                 .settle_order(self.rollback_ticket, self.rollback.as_ref(), revert)
@@ -5308,14 +5317,17 @@ impl GatheringTask for WorkerTask {
             match server.state.undo(&unwound.inverse) {
                 // Counts only, never request content: a `RequestHttpFrontend`
                 // rendering carries the operator-supplied hostname.
-                Ok(()) => {
+                Ok(Some(applied)) => {
                     warn!(
                         "sozu#1301/sozu#1314 rollback: reverted a change from main-process state \
                          (ok=0, errors={}, expected={}, timed_out={}){}",
                         errors, expected, timed_out, note
                     );
+                    unwound.inverse.request = applied;
                     undone.push(unwound);
                 }
+                // What the order added went with its cluster.
+                Ok(None) => {}
                 Err(revert_error) => error!(
                     "sozu#1301/sozu#1314 rollback: could not revert main-process state after an \
                      unacknowledged fan-out (ok=0, errors={}, expected={}, timed_out={}){}: {}",

@@ -98,6 +98,8 @@ pub fn format_request_type(request_type: &RequestType) -> &str {
         RequestType::AddHttpsFrontendWithAnswer(_) => "AddHttpsFrontendWithAnswer",
         RequestType::AddHttpFrontendWithPriority(_) => "AddHttpFrontendWithPriority",
         RequestType::AddHttpsFrontendWithPriority(_) => "AddHttpsFrontendWithPriority",
+        RequestType::ReplaceHttpFrontend(_) => "ReplaceHttpFrontend",
+        RequestType::ReplaceHttpsFrontend(_) => "ReplaceHttpsFrontend",
         RequestType::RemoveHttpsFrontend(_) => "RemoveHttpsFrontend",
         RequestType::AddHttpFrontendWithHeaderPredicates(_) => {
             "AddHttpFrontendWithHeaderPredicates"

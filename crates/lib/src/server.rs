@@ -2269,6 +2269,18 @@ impl Server {
                 ));
                 return Ok(());
             }
+            if matches!(
+                request.content.request_type,
+                Some(RequestType::ReplaceHttpFrontend(_) | RequestType::ReplaceHttpsFrontend(_))
+            ) {
+                // The proxies look the rule up by its route alone: they would
+                // replace the one of another cluster, and no undo would follow.
+                push_queue(WorkerResponse::error(
+                    request.id,
+                    format!("Could not execute order on config state: {e}"),
+                ));
+                return Ok(());
+            }
             if matches!(e, StateError::ClusterNotFound { .. }) {
                 // A backend belongs to its cluster
                 // (`ConfigState::add_backend`, `crates/command/src/state.rs`): the
@@ -9671,8 +9683,8 @@ mod remove_cluster_cascade_tests {
     use sozu_command::{
         config::ListenerBuilder,
         proto::command::{
-            LoadBalancingParams, PathRule, RequestHttpFrontend, RequestTcpFrontend,
-            RequestUdpFrontend, RulePosition, SocketAddress,
+            LoadBalancingParams, PathRule, ReplaceHttpFrontend, RequestHttpFrontend,
+            RequestTcpFrontend, RequestUdpFrontend, RulePosition, SocketAddress,
         },
         state::ClusterId,
     };
@@ -9929,6 +9941,71 @@ mod remove_cluster_cascade_tests {
         let expected = [ahead.hostname, behind.hostname];
         assert_eq!(http, expected);
         assert_eq!(https, expected);
+    }
+
+    /// A proxy finds a rule by its route alone: a replacement that the state refuses,
+    /// here for its cluster, stops there. One that the state accepts and the proxy
+    /// refuses (this worker has no listener) leaves the frontend and its place as they
+    /// were (sozu-proxy/sozu#2181).
+    ///
+    /// TO SEE THIS RED: in `Server::notify_proxys_inner`, drop the early answer to a
+    /// refused replacement: the proxy answers in its place. Or in
+    /// `Server::finish_proxy_order`, do not undo.
+    #[test]
+    fn a_refused_frontend_replacement_stops_at_the_state_or_is_undone() {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        let rule = |hostname: &str| RequestHttpFrontend {
+            position: RulePosition::Pre.into(),
+            required_auth: Some(true),
+            address,
+            ..http_front(Some("held"), hostname, "/")
+        };
+        let ahead = rule("protected.test");
+        let mut server = bare_server();
+        for front in [&ahead, &rule("*.test")] {
+            for add in [
+                RequestType::AddHttpFrontend(front.to_owned()),
+                RequestType::AddHttpsFrontend(front.to_owned()),
+            ] {
+                let stored = server.config_state.dispatch(&add.into());
+                stored.expect("the setup frontend must be stored");
+            }
+        }
+        let fronts = |server: &Server| -> Vec<_> {
+            let state = &server.config_state;
+            let http = state.http_fronts_in_replay_order(None);
+            let https = state.https_fronts_in_replay_order(None);
+            http.chain(https).cloned().collect()
+        };
+        let before = fronts(&server);
+
+        for verb in [
+            RequestType::ReplaceHttpFrontend,
+            RequestType::ReplaceHttpsFrontend,
+        ] {
+            for (current, by_the_state) in [("another", true), ("held", false)] {
+                let order = verb(ReplaceHttpFrontend {
+                    frontend: RequestHttpFrontend {
+                        cluster_id: Some("new".to_owned()),
+                        required_auth: None,
+                        priority: Some(-1),
+                        ..ahead.to_owned()
+                    },
+                    current_cluster_id: Some(current.to_owned()),
+                });
+                let responses = send(&mut server, "replace", order);
+                assert_eq!(responses.len(), 1, "{responses:?}");
+                assert_eq!(responses[0].status, ResponseStatus::Failure as i32);
+                assert_eq!(
+                    responses[0]
+                        .message
+                        .starts_with("Could not execute order on config state"),
+                    by_the_state,
+                    "{current}: {responses:?}"
+                );
+                assert_eq!(fronts(&server), before, "{current}");
+            }
+        }
     }
 
     /// A request-only inverse is safe only after the corresponding `Add`
