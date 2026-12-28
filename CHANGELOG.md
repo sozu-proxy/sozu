@@ -107,6 +107,12 @@
 
 - An HTTP/2 client that breaks the protocol, then ends its side of the connection while a response waits for room in its socket, gets the end of what Sōzu has for it and the `GOAWAY` that says why, when the worker is stopping too. Sōzu closed the connection without reading the last octets of the client, which resets it and loses all that the client had yet to receive.
 
+<!-- changelog-slot:end-of-a-response-when-a-worker-stops -->
+
+### Fixed
+
+- An HTTP/1.1 client that sends its next request while it still receives a response gets the end of that response when the worker stops at that moment. Sōzu closed the connection without reading what had just arrived, which resets it and loses all that the client had yet to receive.
+
 <!-- changelog-slot:length-of-a-204-over-h2 -->
 
 ### Fixed

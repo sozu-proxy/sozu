@@ -1321,7 +1321,9 @@ but a draining TCP or WebSocket one (below), that is its `shutting_down` answer.
   on every call, does not move that deadline when the client takes nothing.
   That call also reads what the client sends behind its request, the start of
   one that will never be served: left unread, it would turn the close into a
-  reset, and the client would lose the end of its response.
+  reset, and the client would lose the end of its response. For the same reason
+  an idle connection that got a response is read once more just before it closes
+  (`H1Shell::discard_unread_input`), whether or not an event announced something.
 - **Targeted close.** A `CloseSessions` request applies
   `ProxySession::shutting_down` to the sessions holding a backend connection to
   one cluster or backend (`Server::close_sessions`), and

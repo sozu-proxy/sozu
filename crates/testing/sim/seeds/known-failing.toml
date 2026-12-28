@@ -87,3 +87,12 @@ moonpool = "0.9.0"
 commit = "4f3e776cd"
 issue = "https://github.com/sozu-proxy/sozu/issues/2179"
 note = "a worker that stops forgot that a half-closed client had more to read: the reset took the GOAWAY away"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x2187129e1"
+steps = 400
+moonpool = "0.9.0"
+commit = "4f3e776cd"
+issue = "https://github.com/sozu-proxy/sozu/issues/2179"
+note = "a worker that stops left what had just arrived unread: the reset took the end of a response away"

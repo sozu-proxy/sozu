@@ -2781,6 +2781,35 @@ impl<Front: transport::Transport> H1Shell<Front> {
         result
     }
 
+    /// Read and drop what the client of an idle connection has sent, just
+    /// before a drain closes it.
+    ///
+    /// The end of the last response may still be in the socket, and a close
+    /// that leaves input unread resets the connection and takes it away. The
+    /// kernel is asked, and not the READABLE event: what arrived since the last
+    /// poll has none yet. It is read below TLS, as in [`Self::drain_linger`],
+    /// and never parsed: no request starts here.
+    ///
+    /// The answer changes nothing, as the session closes anyway: nothing there,
+    /// the client's EOF, an error, or `LINGER_MAX_BYTES` read. A client that got
+    /// no response loses nothing to a reset, and costs no system call.
+    pub(super) fn discard_unread_input(&mut self) {
+        debug_assert!(
+            self.core.position.is_server() && !self.core.is_lingering(),
+            "a drain closes an idle frontend"
+        );
+        if self.core.requests == 0 {
+            return;
+        }
+        let position = &self.core.position;
+        let mut remaining = LINGER_MAX_BYTES;
+        drain_discard(&mut self.socket, &mut remaining, |size| {
+            crate::protocol::mux::h2::record_metric(position.bytes_in_event(size));
+        });
+        // A session is asked once for each of its tokens before it closes.
+        self.core.readiness.event.remove(Ready::READABLE);
+    }
+
     /// Ask the kernel what a backend connection with no outstanding request
     /// has received, when an input edge is recorded for it.
     ///

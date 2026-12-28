@@ -2644,7 +2644,9 @@ shutdown or listener reload. It:
    whole. What it finds starts a request that will never be served, but left
    unread it would turn the close into a reset, and the client would lose the
    end of the response in flight. What the pass writes makes room for the
-   backend, which the next `Mux::ready` pass wakes (§5.6).
+   backend, which the next `Mux::ready` pass wakes (§5.6). This read follows the
+   READABLE event, and is one buffer long at most: when the session closes in the
+   same pass, step 5 reads the rest.
 3. Checks the graceful-shutdown forced-close deadline: when
    `ConnectionH2::graceful_shutdown_deadline_elapsed` (`h2.rs`) returns
    `true` (i.e. `drain.started_at + drain.graceful_shutdown_deadline <=
@@ -2689,6 +2691,17 @@ shutdown or listener reload. It:
    `a_drain_waits_for_the_rest_of_a_frame_that_is_dropped` and
    `a_drain_waits_for_the_window_that_a_page_of_sozu_needs` (`mod.rs`), and by
    two e2e tests of the same names (`h2_drain_tests.rs`).
+
+   An idle H1 frontend that got a response has its socket read once more before
+   that `true` (`H1Shell::discard_unread_input`, `h1.rs`). The end of the response
+   can still be in the socket, and what the client sent since the last poll has no
+   READABLE event yet: left unread, it would turn the close into a reset. It is
+   dropped below TLS, up to `LINGER_MAX_BYTES`, and starts no request. The session
+   does not linger: it would hold the worker for each idle connection. What
+   arrives after that read can still reset the connection, until the client has
+   acknowledged the response. Pinned by
+   `a_soft_stop_reads_what_no_event_has_announced_yet` and
+   `a_soft_stop_resets_no_client_over_tls` (`mod.rs`).
 
 The forced-close deadline is armed inside
 [`H2DrainState::begin_graceful_drain`](h2_drain.rs), which

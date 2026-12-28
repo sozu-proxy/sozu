@@ -45,7 +45,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/1, upgrades](#http1-upgrades) | 35 | 18 | 37 |  |  |
 | [HTTP/1, writing messages](#http1-writing-messages) | 21 | 31 | 9 |  | 1 |
 | [HTTP/1, reused connections](#http1-reused-connections) | 30 | 31 | 24 |  | 1 |
-| [HTTP/1, timeouts and closing](#http1-timeouts-and-closing) | 66 | 58 | 40 |  | 2 |
+| [HTTP/1, timeouts and closing](#http1-timeouts-and-closing) | 67 | 58 | 40 |  | 3 |
 | [HTTP/2, frames and preface](#http2-frames-and-preface) | 37 | 60 | 20 | 5 | 2 |
 | [HTTP/2, settings](#http2-settings) | 10 | 11 | 4 |  | 3 |
 | [HPACK](#hpack) | 25 | 47 | 8 | 1 |  |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1366 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1367 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -821,6 +821,7 @@ Who is late, what the client is told, and how the connection closes.
 | A drain_timeout_seconds set at runtime on a TCP or HTTPS listener applies to its sessions<br><sub>**Gap:** No test of the initial state. `tcp::sni_routing_tests::a_drain_set_at_runtime_keeps_the_open_sessions` and `https::tests::a_drain_set_at_runtime_keeps_the_open_tunnels` prove it since.</sub> |  |  |  |  |
 | A backend that closes without answering the request it received is answered 502<br><sub>`sozu_e2e::tests::tests::test_http_behaviors`</sub> |  | 1 |  |  |
 | A soft stop closes an idle kept-alive HTTP/1.1 connection without writing anything to it, then the worker stops<br><sub>`sozu_e2e::tests::tests::test_msg_close`</sub> |  | 1 |  |  |
+| An HTTP/1.1 client whose next request arrives as the worker stops still receives the end of the response before it<br><sub>**Gap:** The initial state left that request unread when no event had announced it, and the reset took the end of the response away. `a_soft_stop_reads_what_no_event_has_announced_yet` came with the fix.</sub> |  |  |  |  |
 | A backend that stops while the zombie check runs never takes the worker down<br><sub>`sozu_e2e::tests::tests::test_issue_808`</sub><br><sub>**Gap:** The body of this test is commented out: it checks nothing and always passes.</sub> |  | 1 |  |  |
 
 ## HTTP/2, frames and preface
