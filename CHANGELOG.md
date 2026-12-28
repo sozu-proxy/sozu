@@ -2,11 +2,17 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:fips-archives -->
+
+### Removed
+
+- A release has no `-fips` archive any more: eight archives instead of ten. `aws-lc-fips-sys`, which only the `fips` feature links, declares the licence `ISC AND (Apache-2.0 OR ISC) AND OpenSSL`, and the publication of these archives is held pending a legal opinion ([#2195](https://github.com/sozu-proxy/sozu/issues/2195)). The feature itself does not change: `doc/getting_started.md` has the command that builds it from source, `CRYPTO_PROVIDER=fips` and `_crypto_provider='fips'` still select it in the `Dockerfile` and the `PKGBUILD`, and CI goes on building and testing it.
+
 <!-- changelog-slot:default-connectors -->
 
 ### Changed
 
-- A default build of `sozu` has the commands `sozu connector pki`, `sozu connector pulsar`, `sozu exporter prometheus` and `sozu exporter pulsar`: their Cargo features, `connector-pki`, `connector-pulsar`, `exporter-prometheus` and `exporter-pulsar`, are on by default. The published packages with aws-lc-rs have them too: the `-crypto-aws-lc-rs` and `-fips` archives, the Docker image, and the RPM and Arch packages as their recipes build them by default. The `-crypto-ring` and `-crypto-openssl` archives do not, nor does an image or a package built with ring or OpenSSL, because these commands link aws-lc-rs. CI lints `sozu` without the four features too.
+- A default build of `sozu` has the commands `sozu connector pki`, `sozu connector pulsar`, `sozu exporter prometheus` and `sozu exporter pulsar`: their Cargo features, `connector-pki`, `connector-pulsar`, `exporter-prometheus` and `exporter-pulsar`, are on by default. The published packages with aws-lc-rs have them too: the `-crypto-aws-lc-rs` archives, the Docker image, and the RPM and Arch packages as their recipes build them by default. The `-crypto-ring` and `-crypto-openssl` archives do not, nor does an image or a package built with ring or OpenSSL, because these commands link aws-lc-rs. CI lints `sozu` without the four features too.
 
   **Upgrade note.** 2.3.8 has none of these commands. A default build from source (`cargo build -p sozu`, `cargo install sozu`) and the packages above now have the four, and link tokio beside aws-lc-rs, which they already linked. The Pulsar commands also need zlib. The packages have it in the binary and need nothing more on the machine. In a build from source, when the build machine has its development files, the binary loads the `libz` of the system, `libz.so.1` on Linux, so the machine that runs it needs that library too. `LIBZ_SYS_STATIC=1` in the environment of the build puts zlib in the binary instead, as the packages do. Nothing of these commands runs unless one of the commands is started. To leave them out: `--no-default-features --features jemallocator,simd,crypto-aws-lc-rs`. For ring, `--no-default-features --features jemallocator,simd,crypto-ring` has neither the commands nor aws-lc-rs, and `--features crypto-ring` on top of the default has the commands and links both providers.
 

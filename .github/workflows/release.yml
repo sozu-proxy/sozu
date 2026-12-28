@@ -95,13 +95,18 @@ jobs:
       # release is structurally impossible.
       fail-fast: false
       matrix:
-        # 10 cells = 3 ring + 3 aws-lc-rs + 2 openssl-gnu + 2 fips-gnu.
+        # 8 cells = 3 ring + 3 aws-lc-rs + 2 openssl-gnu.
         # `crypto-openssl` is gnu-only because rustls-openssl pulls in
         # `openssl-sys`, which on musl needs `openssl/vendored` to link
-        # cleanly — out of scope here. `fips` is gnu-only because the
-        # aws-lc-fips-sys precompiled FIPS module assumes glibc. cmake is
-        # required by the fips cells only: a non-FIPS aws-lc-rs builds
-        # AWS-LC with the cc crate, and cmake is its fallback.
+        # cleanly — out of scope here. cmake is a fallback of aws-lc-sys,
+        # which builds AWS-LC with the cc crate.
+        #
+        # No `fips` cell: `aws-lc-fips-sys`, which only that feature links,
+        # declares `ISC AND (Apache-2.0 OR ISC) AND OpenSSL`. The archives
+        # with it are held pending a legal opinion, see
+        # https://github.com/sozu-proxy/sozu/issues/2195. The feature still
+        # builds from source, and `ci.yml` builds and tests it.
+        #
         # `aarch64-unknown-linux-musl` is excluded across all providers:
         # `jemalloc-sys 0.5.4+5.3.0-patched`'s autoconf cross-compile
         # probe (host=aarch64-unknown-linux-musl, build=…-gnu) cannot
@@ -147,15 +152,6 @@ jobs:
             runner: ubuntu-24.04-arm
             provider: crypto-openssl
             apt: protobuf-compiler libssl-dev pkg-config
-          # fips (aws-lc-rs in FIPS mode, no SLA per project policy) — gnu only
-          - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
-            provider: fips
-            apt: protobuf-compiler cmake
-          - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
-            provider: fips
-            apt: protobuf-compiler cmake
     steps:
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y ${{ matrix.apt }}
@@ -195,14 +191,13 @@ jobs:
           TARGET: ${{ matrix.target }}
           PROVIDER: ${{ matrix.provider }}
           SOURCE_DATE_EPOCH: ${{ steps.sde.outputs.epoch }}
-          # aws-lc-sys and aws-lc-fips-sys link a system AWS-LC instead of
-          # the vendored one when `OPENSSL_DIR` or pkg-config exposes one
-          # that passes their probe. `0` skips that detection, so every
-          # aws-lc-rs and fips artefact carries the AWS-LC of the locked
-          # crate version whatever the runner image installs. Neither crate
-          # is in the ring or openssl graphs, where the variables are inert.
+          # aws-lc-sys links a system AWS-LC instead of the vendored one
+          # when `OPENSSL_DIR` or pkg-config exposes one that passes its
+          # probe. `0` skips that detection, so every aws-lc-rs artefact
+          # carries the AWS-LC of the locked crate version whatever the
+          # runner image installs. The crate is not in the ring or openssl
+          # graphs, where the variable is inert.
           AWS_LC_SYS_USE_SYSTEM: '0'
-          AWS_LC_FIPS_SYS_USE_SYSTEM: '0'
           # The same for zlib, which the Pulsar commands need: the binary has
           # that of the locked libz-sys and does not load `libz.so.1`.
           LIBZ_SYS_STATIC: '1'
@@ -211,7 +206,7 @@ jobs:
           # The connector and exporter commands link aws-lc-rs, so only the
           # artefacts that have it as their provider get them.
           case "${PROVIDER}" in
-            crypto-aws-lc-rs | fips) commands=,connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar ;;
+            crypto-aws-lc-rs) commands=,connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar ;;
             crypto-ring | crypto-openssl) commands= ;;
             *) echo "::error::unknown provider: ${PROVIDER}"; exit 1 ;;
           esac
@@ -312,18 +307,18 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Verify all 10 tarballs landed
+      - name: Verify all 8 tarballs landed
         working-directory: dist
         run: |
           set -euo pipefail
           # Defensive count assertion — catches silent collisions if
           # `download-artifact merge-multiple: true` ever flattens two
-          # cells into the same name. 10 = 3 ring + 3 aws-lc-rs + 2
-          # openssl-gnu + 2 fips-gnu (matches the build matrix above;
-          # aarch64-musl excluded — see matrix comment for context).
+          # cells into the same name. 8 = 3 ring + 3 aws-lc-rs + 2
+          # openssl-gnu (matches the build matrix above; aarch64-musl and
+          # fips excluded — see matrix comment for context).
           count=$(find . -maxdepth 1 -name 'sozu-*.tar.gz' | wc -l)
-          if [ "${count}" -ne 10 ]; then
-            echo "::error::expected 10 tarballs in dist/, found ${count}"
+          if [ "${count}" -ne 8 ]; then
+            echo "::error::expected 8 tarballs in dist/, found ${count}"
             ls -la
             exit 1
           fi

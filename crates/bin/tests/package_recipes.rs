@@ -61,8 +61,11 @@ const RECIPES: [&str; 4] = [
     "os-build/linux-rpm/sozu.spec",
     "os-build/archlinux/PKGBUILD",
     "Dockerfile",
-    ".github/workflows/release.yml",
+    RELEASE_WORKFLOW,
 ];
+
+/// What builds the archives of a release.
+const RELEASE_WORKFLOW: &str = ".github/workflows/release.yml";
 
 /// What every PEM or OpenSSL private key carries, whatever its algorithm and
 /// whether it is encrypted.
@@ -511,6 +514,56 @@ fn spec_builds(spec: &str) -> Vec<(String, Vec<Vec<String>>)> {
         .collect()
 }
 
+/// The value of each `provider:` key of a workflow, comments left out.
+fn matrix_providers(workflow: &str) -> Vec<&str> {
+    workflow
+        .lines()
+        .filter_map(|line| {
+            let key = line.trim_start().trim_start_matches("- ");
+            let value = key.strip_prefix("provider:")?;
+            value.split(" #").next().map(str::trim)
+        })
+        .collect()
+}
+
+/// No archive of a release is built with `fips`, whose publication is held:
+/// sozu-proxy/sozu#2195. The workflow has no cell with it, its build refuses it, and the
+/// number of archives it waits for is the number of its cells.
+///
+/// TO SEE THIS RED, each measured on 2026-12-28: put back a `provider: fips` cell (`a
+/// release must have no fips archive`), or `crypto-aws-lc-rs | fips)` in the build step
+/// (`the release build must refuse fips`), or `-ne 10` in the count
+/// (`the release must wait for its 8 archives`).
+#[test]
+fn no_release_archive_is_built_with_fips() {
+    let text = fs::read_to_string(repository().join(RELEASE_WORKFLOW))
+        .unwrap_or_else(|error| panic!("read {RELEASE_WORKFLOW}: {error}"));
+    assert_eq!(
+        matrix_providers("- provider: fips  # held\n  provider: crypto-ring\n# provider: x"),
+        ["fips", "crypto-ring"]
+    );
+    let providers = matrix_providers(&text);
+    for published in ["crypto-aws-lc-rs", "crypto-ring", "crypto-openssl"] {
+        assert!(
+            providers.contains(&published),
+            "a release must have {published} archives: {providers:?}"
+        );
+    }
+    assert!(
+        !providers.iter().any(|provider| provider.contains("fips")),
+        "a release must have no fips archive: {providers:?}"
+    );
+    assert!(
+        shell_builds(&text, "fips").is_err(),
+        "the release build must refuse fips"
+    );
+    let cells = providers.len();
+    assert!(
+        text.contains(&format!("[ \"${{count}}\" -ne {cells} ]")),
+        "the release must wait for its {cells} archives"
+    );
+}
+
 /// A recipe builds the connector and exporter commands with aws-lc-rs, in FIPS mode
 /// or not, and none of them with ring or OpenSSL. The shell recipes refuse a
 /// provider they do not know.
@@ -531,16 +584,27 @@ fn the_aws_lc_rs_packages_alone_have_the_connector_and_exporter_commands() {
                 shell_builds(&text, "crypto-unknown").is_err(),
                 "{recipe} must refuse a provider it does not know"
             );
-            ["crypto-aws-lc-rs", "fips", "crypto-ring", "crypto-openssl"]
+            let mut providers = vec!["crypto-aws-lc-rs", "crypto-ring", "crypto-openssl"];
+            // `no_release_archive_is_built_with_fips` holds that one to refuse it.
+            if recipe != RELEASE_WORKFLOW {
+                providers.push("fips");
+            }
+            providers
+                .into_iter()
                 .map(|provider| {
                     let builds = shell_builds(&text, provider)
                         .unwrap_or_else(|error| panic!("{recipe} with {provider}: {error}"));
                     (provider.to_owned(), builds)
                 })
-                .to_vec()
+                .collect()
         };
-        // The spec has no FIPS build.
-        assert!(builds.len() >= 3, "{recipe}: {builds:?}");
+        // The spec and the release archives have no FIPS build.
+        let expected = if ["Dockerfile", "os-build/archlinux/PKGBUILD"].contains(&recipe) {
+            4
+        } else {
+            3
+        };
+        assert_eq!(builds.len(), expected, "{recipe}: {builds:?}");
         assert_eq!(
             cargo_builds(&text).len(),
             if recipe.ends_with(".spec") {

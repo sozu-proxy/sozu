@@ -379,11 +379,12 @@ jobs:
           # feature matrix (`<crypto>,opentelemetry,splice,simd`) so
           # the CI cells reflect what release artefacts ship with
           # (matches the feature flags the published Docker image is
-          # built with). `--no-default-features` explicitly excludes
+          # built with), but for `fips`, held out of the releases
+          # (sozu-proxy/sozu#2195). `--no-default-features` explicitly excludes
           # `jemallocator` (the binary feature) because the lib-only
           # test runs do not link the bin crate. It also leaves out the
           # connector and exporter commands of `sozu`, which the release
-          # artefacts with aws-lc-rs or FIPS have: `build-sozu` links those,
+          # artefacts with aws-lc-rs have: `build-sozu` links those,
           # and `vendored-crates` tests the commands.
           - &crypto-ring
             cell: crypto-ring
