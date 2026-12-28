@@ -785,11 +785,10 @@ impl Endpoint for Http2 {
         frames.any(|(end, it, moving)| *it == stream && *moving > 0 && end - moving < read.end)
     }
 
-    fn window(&self, id: u32) -> usize {
-        let sent = self.written - self.out.len();
-        let unsent = self.openings.iter().rev();
-        let unsent = unsent.take_while(|(end, ..)| *end > sent);
-        let to_come: i64 = unsent
+    fn window(&self, id: u32, read: usize) -> usize {
+        let unread = self.openings.iter().rev();
+        let unread = unread.take_while(|(end, ..)| *end > read);
+        let to_come: i64 = unread
             .filter(|(_, stream, _)| *stream == id)
             .map(|(.., more)| more)
             .sum();

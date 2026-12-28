@@ -127,6 +127,10 @@ const TICK: Duration = Duration::from_millis(100);
 /// How long the worker waits for the acknowledgement of its SETTINGS, at least.
 const SETTINGS_ACK_TIMEOUT: Duration = Duration::from_millis(4900);
 
+/// What an answer has to bring to a client whose window is shut for the worker to count its
+/// patience anew (`FC_STALL_CLEAR_FLOOR`).
+const STALL_FLOOR: usize = 16_384;
+
 /// How long a worker that stops waits for its HTTP/2 clients.
 const GRACE: Duration = Duration::from_secs(5);
 
@@ -372,6 +376,11 @@ struct Exchange {
     quiet: Duration,
     /// The same, for its client alone: what moves on the side of its backend does not count.
     still: Duration,
+    /// How long the window of its client has been shut on the rest of its answer, at the
+    /// most, and how much came all the same. What the client opens and the worker fills at
+    /// once does not count, under [`STALL_FLOOR`]. The model does not ask that the worker
+    /// had something left to send.
+    shut: Option<(Duration, usize)>,
     /// The worker refused it at once, which gave its client no more time.
     refused: bool,
     /// Its client went away before it ended the stream of the request, which is whole for
@@ -868,6 +877,12 @@ impl Client {
         }
     }
 
+    /// How much the worker may send on a stream, once it has read `read` bytes.
+    fn window(&self, stream: u32, read: usize) -> usize {
+        let all = self.peer.window(0, read);
+        all.min(self.peer.window(stream, read))
+    }
+
     /// Its last answer is whole, and so was the request when the worker answered it. One
     /// that stops does not wait for what the client may still say.
     fn check_linger(&self, number: usize) {
@@ -1341,6 +1356,7 @@ impl World {
                 quiet.chain([asking.age]).min().expect("one at least")
             },
             still: Duration::ZERO,
+            shut: None,
             refused: false,
             unended: false,
             crowded: false,
@@ -1557,6 +1573,7 @@ impl World {
         );
         let events = hear(&self.exchanges, &client.streams, &mut *client.peer, &bytes);
         let events = events.unwrap_or_else(|error| panic!("client {number} received {error}"));
+        self.notice_shut_windows(number);
         for event in events {
             self.client_hears(number, event);
         }
@@ -1624,8 +1641,10 @@ impl World {
                 // not look at the last ones.
                 let stopping = self.stopping.is_some() && exchange.attempts.is_empty();
                 let refused = stopping || exchange.excuses.contains(&Excuse::BackendFailed);
+                let shut = exchange.shut.map_or(Duration::ZERO, |(shut, _)| shut);
+                let starved = code == CANCEL && shut > self.stream_timeout();
                 assert!(
-                    (refused && code == REFUSED_STREAM) || self.may_be_lost(id),
+                    (refused && code == REFUSED_STREAM) || starved || self.may_be_lost(id),
                     "client {number} sees the reset of {id}, {code}: {exchange:?}"
                 );
                 assert_sometimes!(code == REFUSED_STREAM, "a client may ask again elsewhere");
@@ -1656,6 +1675,39 @@ impl World {
                         exchange.attempts.is_empty(),
                         "{id} was not looked at, and yet {exchange:?}"
                     );
+                }
+            }
+        }
+    }
+
+    /// The windows of a client are shut on answers that began to come, since the words
+    /// that it receives now at the latest.
+    fn notice_shut_windows(&mut self, number: usize) {
+        let client = &self.clients[number];
+        let Some(words) = client.work.turns.front() else {
+            return;
+        };
+        let (age, read) = (words.age, words.read);
+        for (stream, id) in &client.streams {
+            let exchange = &mut self.exchanges[*id];
+            if client.window(*stream, read) == 0 && exchange.got.head.is_some() {
+                let (shut, _) = exchange.shut.get_or_insert_default();
+                *shut = age.max(*shut);
+            }
+        }
+    }
+
+    /// The worker read that a client opened its windows, and left them open: all that it
+    /// wrote since has arrived.
+    fn notice_open_windows(&mut self) {
+        for client in &self.clients {
+            let view = self.network.connection(client.id);
+            if view.unsent > 0 {
+                continue;
+            }
+            for (stream, id) in &client.streams {
+                if client.window(*stream, view.read) > 0 {
+                    self.exchanges[*id].shut = None;
                 }
             }
         }
@@ -1758,8 +1810,15 @@ impl World {
                 let mut connection = head.fields("connection");
                 let closing = connection.any(|value| value.eq_ignore_ascii_case("close"));
                 self.clients[client].closing |= closing;
+                self.notice_shut_windows(client);
             }
             Part::Body(bytes) => {
+                if let Some((shut, came)) = &mut exchange.shut {
+                    *came += bytes.len();
+                    if *came >= STALL_FLOOR {
+                        (*shut, *came) = (exchange.quiet, 0);
+                    }
+                }
                 if exchange.got.head == Some(0) {
                     exchange.check_body(id, &bytes);
                 }
@@ -1995,8 +2054,10 @@ impl World {
         };
         let all: usize = client.awaits().map(|(_, id)| to_come(id)).sum();
         let unsent = self.network.connection(client.id).unsent;
-        let open = client.peer.is_acknowledged() && all + unsent <= client.peer.window(0);
-        let fits = |stream: u32, id: usize| open && to_come(id) <= client.peer.window(stream);
+        let open =
+            client.peer.is_acknowledged() && all + unsent <= client.peer.window(0, client.sent);
+        let fits =
+            |stream: u32, id: usize| open && to_come(id) <= client.peer.window(stream, client.sent);
         let streams = client.streams.iter().map(|(stream, id)| (*stream, *id));
         let narrow: Vec<usize> = streams
             .filter(|(stream, id)| !fits(*stream, *id))
@@ -3218,6 +3279,13 @@ impl World {
         Duration::from_secs(shortest.into()) - TICK
     }
 
+    /// How long the worker keeps an HTTP/2 stream that does not move
+    /// (`h2_stream_idle_timeout_seconds`).
+    fn stream_timeout(&self) -> Duration {
+        let own = self.config.h2_stream_idle_timeout_seconds;
+        Duration::from_secs(own.unwrap_or(self.config.back_timeout.max(30)).into())
+    }
+
     fn time_passes(&mut self, time: Duration) {
         // How much of that time the settings of the worker waited to be acknowledged.
         let unsettled = |peer: &dyn Endpoint, view: &ConnectionView, time: Duration| {
@@ -3247,6 +3315,19 @@ impl World {
             if self.network.connection(client).held {
                 exchange.quiet += time;
                 exchange.still += time;
+            }
+        }
+        for client in &self.clients {
+            let view = self.network.connection(client.id);
+            // An opening that came, and that the worker does not read, is no fault of the
+            // client.
+            let come = view.read + view.unread;
+            for (stream, id) in client.streams.iter().filter(|_| view.held) {
+                if let Some((shut, _)) = &mut self.exchanges[*id].shut
+                    && client.window(*stream, come) == 0
+                {
+                    *shut += time;
+                }
             }
         }
         for (number, client) in self.clients.iter_mut().enumerate() {
@@ -3788,6 +3869,7 @@ impl Harness {
         }
         world.notice_dead_dials();
         world.notice_failed_dials();
+        world.notice_open_windows();
         for id in accepted {
             world.link(id).known = true;
         }
