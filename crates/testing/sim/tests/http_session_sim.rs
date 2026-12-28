@@ -867,10 +867,18 @@ impl Client {
     }
 
     /// How long ago something last moved that gives the client more time. Over HTTP/2, that
-    /// is a piece of a request or of an answer.
+    /// is a piece of a request or of an answer. What a backend took of a request that the
+    /// client gave up on is none.
     fn idle(&self, number: usize, exchanges: &[Exchange]) -> Duration {
-        let its = exchanges.iter().filter(|it| it.client == number);
-        let quiet = its.map(|exchange| exchange.quiet).chain([self.age]).min();
+        let its = exchanges.iter().enumerate();
+        let its = its.filter(|(_, it)| it.client == number);
+        let said = |(dropped, at): &(usize, usize)| (*at <= self.sent).then_some(*dropped);
+        let dropped: Vec<usize> = self.dropped.values().filter_map(said).collect();
+        let quiet = its.map(|(id, it)| match dropped.contains(&id) {
+            true => it.quiet.max(it.still),
+            false => it.quiet,
+        });
+        let quiet = quiet.chain([self.age]).min();
         match (self.version, quiet) {
             (Version::Http2, Some(quiet)) => quiet.max(self.work.quiet),
             _ => self.work.quiet,

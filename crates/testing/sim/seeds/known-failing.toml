@@ -123,3 +123,12 @@ moonpool = "0.9.0"
 commit = "4f3e776cd"
 issue = "https://github.com/sozu-proxy/sozu/issues/2179"
 note = "a 408 that came in two times, the first with no room for the rest: the client was silent all along"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x28fa6d281"
+steps = 400
+moonpool = "0.9.0"
+commit = "4f3e776cd"
+issue = "https://github.com/sozu-proxy/sozu/issues/2179"
+note = "a backend took a request that its HTTP/2 client had given up on: that gives the client no more time"
