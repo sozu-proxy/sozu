@@ -474,7 +474,7 @@ impl<'a> RoutingView<'a> {
     /// The backend connection attempt budget of a request routed to
     /// `cluster_id`: the cluster's own `max_connection_attempts` when it sets
     /// one, the worker's otherwise (sozu-proxy/sozu#1800).
-    fn max_connection_attempts(&self, cluster_id: Option<&str>) -> u32 {
+    pub(super) fn max_connection_attempts(&self, cluster_id: Option<&str>) -> u32 {
         cluster_id
             .and_then(|cluster_id| self.cluster(cluster_id))
             .and_then(|cluster| cluster.max_connection_attempts)

@@ -14,6 +14,16 @@ tests = [
 ]
 
 [[behaviour]]
+name = "Without a configured stream idle timeout, a backend that was slow to connect to has all of its timeout to answer, and its client gets a 504"
+tests = []
+gap = "The initial state reset the stream, whose deadline ran from the request. `http::tests::a_slow_dial_leaves_its_time_to_the_backend` came with the fix, and the simulation `http_session_sim` after it."
+
+[[behaviour]]
+name = "A configured stream idle timeout runs from the last byte, and the time to connect to the backend takes from it"
+tests = []
+gap = "No test of the initial state dials slowly. `http::tests::an_idle_timeout_that_is_set_does_not_cover_the_dials` proves it since."
+
+[[behaviour]]
 name = "A connection keeps serving new streams after one timed out"
 tests = ["sozu_e2e::tests::h2_correctness_tests::test_h2_idle_stream_timeout_frees_slot"]
 

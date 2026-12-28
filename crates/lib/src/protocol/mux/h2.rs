@@ -958,6 +958,12 @@ pub struct ConnectionH2 {
     /// against `stream_table`'s per-stream activity/flow-control-stall
     /// caches — see `h2_stream_table::H2StreamTable::collect_timed_out`.
     pub stream_idle_timeout: std::time::Duration,
+    /// Whether a silent stream has the time of its dials on top of
+    /// `stream_idle_timeout` ([`Self::set_idle_deadline`]). `MuxSetup::http2`
+    /// (`crates/lib/src/protocol/mux/mod.rs`) sets it on a frontend whose
+    /// listener left the deadline to its default, for as long as the
+    /// connection lasts.
+    pub(super) idle_covers_dials: bool,
     /// RFC 9113 §5.1.2 back-pressure: count of stream refusals
     /// (REFUSED_STREAM emitted via [`Self::refuse_stream_and_discard`]) within
     /// the current back-pressure window. When the count reaches
@@ -2191,6 +2197,7 @@ impl ConnectionH2 {
             last_gauge_snapshot: None,
             metric_events: Vec::new(),
             stream_idle_timeout,
+            idle_covers_dials: false,
             refuse_count_window: 0,
             refuse_window_start: now,
             mcs_backpressure_applied: false,
@@ -5623,7 +5630,17 @@ impl ConnectionH2 {
         }
     }
 
-    /// Cancel streams that have been idle longer than [`Self::stream_idle_timeout`].
+    /// Have the stream of `slot` live for `idle` without a byte, and never for
+    /// less than [`Self::stream_idle_timeout`]. A stream that waits for its
+    /// window keeps the latter.
+    pub(super) fn set_idle_deadline(&mut self, slot: GlobalStreamId, idle: Duration) {
+        debug_assert!(self.position.is_server(), "only a client waits for a dial");
+        let grace = idle.saturating_sub(self.stream_idle_timeout);
+        self.stream_table.set_idle_grace(slot, grace);
+    }
+
+    /// Cancel streams that have been idle longer than [`Self::stream_idle_timeout`],
+    /// or than what [`Self::set_idle_deadline`] gave them.
     ///
     /// A stream is considered idle when no meaningful application data (non-empty
     /// DATA frames or HEADERS) has been received since the last activity timestamp
@@ -5669,8 +5686,10 @@ impl ConnectionH2 {
         }
         let now = self.now;
         let deadline = self.stream_idle_timeout;
-        // Two independent per-stream guards reap on the same deadline — see
-        // `H2StreamTable::collect_timed_out`. The flow-control-stall guard
+        // Two independent per-stream guards — see
+        // `H2StreamTable::collect_timed_out`. The liveness one has the grace of
+        // its stream (`Self::set_idle_deadline`) on top of this deadline, the
+        // other one has not. The flow-control-stall guard
         // (`stream_fc_stalled_since`) closes the HTTP/2 window-stall vector that
         // the bidirectional liveness guard (`stream_last_activity_at`) misses,
         // because an inbound DATA drip keeps the liveness timer warm while the
@@ -5680,6 +5699,10 @@ impl ConnectionH2 {
             return;
         }
         for (sid, reason) in timed_out {
+            let deadline = match reason {
+                "H2::IdleTimeout" => deadline.saturating_add(self.stream_table.idle_grace(sid)),
+                _ => deadline,
+            };
             info!(
                 "{} H2 stream {} exceeded {:?} ({}), cancelling",
                 log_context!(self),

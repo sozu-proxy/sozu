@@ -1677,11 +1677,11 @@ re-validates every delivery and puts an early one back — §7.6.
 
 ### 7.2 Per-stream reap guards (slow-multiplex + window-stall)
 
-Two independent per-stream deadlines, both bounded by
+Two independent per-stream deadlines, both from
 `ConnectionH2.stream_idle_timeout` and reaped by
 `ConnectionH2::cancel_timed_out_streams` (`h2.rs`), which unions them
-(deduped) via the unit-testable free function `collect_timed_out_streams`. Both
-deadlines are compared against `ConnectionH2.now` (§7.5):
+(deduped) in `H2StreamTable::collect_timed_out`
+(`h2_stream_table.rs`). Both deadlines are compared against `ConnectionH2.now` (§7.5):
 
 - **Bidirectional-silence guard** — `H2StreamTable.stream_last_activity_at:
   BTreeMap<StreamId, Instant>`. Refreshed on every non-empty inbound DATA frame,
@@ -1690,7 +1690,35 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
   (slow-multiplex Slowloris: the connection-level timer resets on every frame,
   so without this per-stream guard a peer could hold `max_concurrent_streams`
   slots for the full session timeout).
-- **Outbound-flow-control-stall guard** — `H2StreamTable.stream_fc_stalled_since:
+  - Its deadline is longer when the listener leaves
+    `h2_stream_idle_timeout_seconds` unset. The clock of this guard runs from the
+    request, and that of the backend (§7.3) from the end of its dial, so
+    `stream_idle_timeout`, which is `max(30, back_timeout)` then, came first and
+    reset a stream whose backend was in time. `default_idle_deadline` (`mod.rs`)
+    is `back_timeout`, plus `connect_timeout` and a tick of the wheel for each of
+    the attempts that the cluster allows, `front_timeout` at most, plus a second:
+    46.5 s with the defaults. `Mux::ready_inner` gives it to the stream at each
+    link, once the router knows the cluster, through
+    `ConnectionH2::set_idle_deadline` (`h2.rs`); `H2StreamTable::set_idle_grace`
+    (`h2_stream_table.rs`) keeps what it has over `stream_idle_timeout`, which is
+    never negative. It belongs to the stream: a cluster with many attempts does
+    not keep the streams of another one that share the connection.
+  - A deadline that is set applies as it is, and the dials take from it, even
+    when it is the value of the default. `MuxSetup::http2` (`mod.rs`) reads which
+    one it is when it reads the deadline, into `ConnectionH2::idle_covers_dials`:
+    a patch of the listener is for its next connections.
+  - A dial that the budget of attempts does not count
+    (`ConnectionH2::relink_excess_streams`, `h2.rs`), one that follows a
+    backend which had used part of its `back_timeout`, or dials longer than
+    `front_timeout` are not covered: no backend can move the bound of a client
+    that sends and gets nothing.
+- **Outbound-flow-control-stall guard** — its deadline is `stream_idle_timeout`,
+  without the time of the dials: the peer that keeps its window shut is the only
+  one late. The last byte of a silent stream is no later than its stall, and the
+  silence guard wins a tie. So with a deadline
+  that is set, it ends as `H2::IdleTimeout`; with the default one, the stall comes
+  first and it ends as `H2::WindowStall`, unless its last byte is older than the
+  stall by more than the time of the dials. Tracker: `H2StreamTable.stream_fc_stalled_since:
   BTreeMap<StreamId, Instant>`, paired with
   `H2StreamTable.stream_fc_stalled_progress: BTreeMap<StreamId, usize>` (the
   cumulative-stall budget). Armed (in `ConnectionH2::poll_write_target`) whenever a stream holds
@@ -1753,7 +1781,10 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
 - Armed with `configured_connect_timeout` when the connection is built
   (`Connection::new_h1_client`, `Connection::new_h2_client`), and set to
   `configured_backend_timeout` after successful connect
-  (`Connection::set_timeout_duration`, called from `Mux::ready_inner`).
+  (`Connection::set_timeout_duration`, called from `Mux::ready_inner`). An H2
+  client therefore waits for the dials, then for that time. The default deadline
+  of its silent stream (§7.2) covers both, so that this timer answers first,
+  with a 504.
 - A connection still `BackendStatus::Connecting` when it fires timed out on
   `connect_timeout`: no byte of any request reached the backend. The
   backend-token branch of `Mux::timeout_inner` flags its readiness `ERROR`, as
@@ -1800,7 +1831,10 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
 ### 7.4 Interaction order on a loaded connection
 
 1. `readable()` entry runs `cancel_timed_out_streams` first, inside
-   `ConnectionH2::poll_read_target` (§7.2).
+   `ConnectionH2::poll_read_target` (§7.2). It comes before the timer of a
+   backend that is due at the same time, and `Mux::timeout_inner` runs it before
+   the 504 of the frontend timer too: a stream past its deadline is reset, not
+   answered.
 2. Then that same call optionally fires `goaway(SettingsTimeout)` if the
    SETTINGS ACK is overdue (`ConnectionH2::poll_read_target`, `h2.rs`) — before
    any read is offered.

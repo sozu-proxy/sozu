@@ -180,6 +180,10 @@ pub(super) struct H2StreamTable {
     /// reap guard. `BTreeMap` for deterministic reap order — see the module
     /// doc's Determinism section.
     stream_last_activity_at: BTreeMap<StreamId, Instant>,
+    /// What a silent stream has on top of the deadline of
+    /// [`Self::collect_timed_out`], see [`Self::set_idle_grace`]. Without an
+    /// entry, nothing.
+    idle_grace: BTreeMap<StreamId, Duration>,
     /// Per-stream timestamp of when the stream first became outbound
     /// flow-control-stalled — the window-stall reap guard. Kept in lockstep
     /// with `stream_fc_stalled_progress`; see [`Self::check_invariants`].
@@ -235,6 +239,7 @@ impl H2StreamTable {
             reset_data_allowance: HashMap::new(),
             reset_header_blocks: HashMap::new(),
             stream_last_activity_at: BTreeMap::new(),
+            idle_grace: BTreeMap::new(),
             stream_fc_stalled_since: BTreeMap::new(),
             stream_fc_stalled_progress: BTreeMap::new(),
         };
@@ -371,6 +376,7 @@ impl H2StreamTable {
             self.remember_reset(stream_id);
         }
         self.stream_last_activity_at.remove(&stream_id);
+        self.idle_grace.remove(&stream_id);
         self.stream_fc_stalled_since.remove(&stream_id);
         self.stream_fc_stalled_progress.remove(&stream_id);
         if matches!(self.expect_write, Some(H2StreamId::Other { gid, .. }) if gid == global_stream_id)
@@ -568,6 +574,22 @@ impl H2StreamTable {
         }
     }
 
+    /// Give the stream of `slot` `grace` more before its silence ends it. It
+    /// does not move the deadline of a stream that waits for its window: only
+    /// the peer that keeps it shut is late then.
+    pub(super) fn set_idle_grace(&mut self, slot: GlobalStreamId, grace: Duration) {
+        // From the newest: a stream that is linked has usually just come.
+        let mut streams = self.streams.iter().rev();
+        if let Some((&stream_id, _)) = streams.find(|(_, gid)| **gid == slot) {
+            self.idle_grace.insert(stream_id, grace);
+        }
+        self.debug_assert_invariants();
+    }
+
+    pub(super) fn idle_grace(&self, stream_id: StreamId) -> Duration {
+        self.idle_grace.get(&stream_id).copied().unwrap_or_default()
+    }
+
     pub(super) fn fc_stall_is_empty(&self) -> bool {
         self.stream_fc_stalled_since.is_empty()
     }
@@ -598,6 +620,8 @@ impl H2StreamTable {
     /// RSTs. Streams not currently in the wire map, or already RST'd, are
     /// skipped. The idle-timeout guard takes precedence on a tie (a stream
     /// present in both maps and expired in both), purely for a stable label.
+    /// A silent stream has its [`Self::idle_grace`] on top of `deadline`, a
+    /// stalled one has not.
     ///
     /// Both source maps are `BTreeMap`s, so each guard group is walked in
     /// ascending `StreamId` order — see the module doc's Determinism
@@ -622,16 +646,17 @@ impl H2StreamTable {
         // omission, and must not be deleted as apparently-dead code.
         let eligible =
             |sid: StreamId| self.streams.contains_key(&sid) && !self.rst_sent.contains(&sid);
-        let expired = |t: Instant| now.saturating_duration_since(t) > deadline;
+        let expired = |t: Instant, deadline: Duration| now.saturating_duration_since(t) > deadline;
         let mut seen: HashSet<StreamId> = HashSet::new();
         let mut out: Vec<(StreamId, &'static str)> = Vec::new();
         for (&sid, &t) in &self.stream_last_activity_at {
-            if eligible(sid) && expired(t) && seen.insert(sid) {
+            let deadline = deadline.saturating_add(self.idle_grace(sid));
+            if eligible(sid) && expired(t, deadline) && seen.insert(sid) {
                 out.push((sid, "H2::IdleTimeout"));
             }
         }
         for (&sid, &t) in &self.stream_fc_stalled_since {
-            if eligible(sid) && expired(t) && seen.insert(sid) {
+            if eligible(sid) && expired(t, deadline) && seen.insert(sid) {
                 out.push((sid, "H2::WindowStall"));
             }
         }
@@ -676,6 +701,12 @@ impl H2StreamTable {
                 .keys()
                 .eq(self.stream_fc_stalled_progress.keys()),
             "stream_fc_stalled_since and stream_fc_stalled_progress must track exactly the same stream ids"
+        );
+        debug_assert!(
+            self.idle_grace
+                .keys()
+                .all(|stream_id| self.streams.contains_key(stream_id)),
+            "a stream that left must not leave its idle_grace behind"
         );
     }
 
@@ -886,6 +917,39 @@ mod tests {
         table.arm_fc_stall(7, now - Duration::from_secs(5), 0);
         let timed_out = table.collect_timed_out(now, deadline);
         assert_eq!(timed_out, vec![(7, "H2::WindowStall")]);
+    }
+
+    /// The time that a silent stream has on top of the deadline is its own. It
+    /// does not move the deadline of a stream that waits for its window, and
+    /// goes with the stream.
+    ///
+    /// TO SEE THIS RED: in `H2StreamTable::collect_timed_out`, compare the
+    /// stalls with that time too; or keep it in `H2StreamTable::remove`.
+    #[test]
+    fn an_idle_grace_is_for_the_silence_of_one_stream() {
+        let mut table = H2StreamTable::new(None);
+        let start = Instant::now();
+        let seconds = Duration::from_secs;
+        for (stream_id, gid) in [(1, 0), (3, 1), (5, 2)] {
+            table.register(stream_id, gid, start);
+        }
+        table.set_idle_grace(1, seconds(10));
+        table.set_idle_grace(2, seconds(10));
+        table.set_idle_grace(7, seconds(10));
+        table.arm_fc_stall(5, start, 0);
+        let timed_out = |table: &H2StreamTable, at| {
+            table.collect_timed_out(start + Duration::from_millis(at), seconds(30))
+        };
+
+        assert_eq!(timed_out(&table, 30_000), vec![]);
+        let first = vec![(1, "H2::IdleTimeout"), (5, "H2::WindowStall")];
+        assert_eq!(timed_out(&table, 30_001), first);
+        assert_eq!(timed_out(&table, 40_000), first);
+        let all = [1, 3, 5].map(|stream_id| (stream_id, "H2::IdleTimeout"));
+        assert_eq!(timed_out(&table, 40_001), all);
+
+        table.remove(3, 1);
+        assert_eq!(table.idle_grace(3), Duration::ZERO);
     }
 
     #[test]

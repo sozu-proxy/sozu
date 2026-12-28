@@ -3134,7 +3134,7 @@ per-listener with safe compile-time defaults:
 | `h2_max_concurrent_streams`             | 100                     | Maximum concurrent H2 streams the proxy accepts (`SETTINGS_MAX_CONCURRENT_STREAMS`). Minimum: 1. A connection that has 1000 streams refused within 60 seconds, by this limit or for want of buffers, is held to half of this limit until it closes, once, with a `warn!`; the client is not told and sees `REFUSED_STREAM` earlier.                                                                                                                                                                                                                        |
 | `h2_stream_shrink_ratio`                | 2                       | Shrink threshold ratio for recycled stream slots, each of which holds two pool buffers. The internal stream Vec is shrunk when `total_slots > active_streams * ratio`, checked when a stream is created and at the end of every pass over the connection; a connection with no stream open keeps `ratio` slots. Minimum: 2. |
 | `h2_max_header_list_size`               | 65536                   | Maximum accumulated HPACK-decoded header list size per request. Sōzu announces it to the peer (`SETTINGS_MAX_HEADER_LIST_SIZE`, RFC 9113 §6.5.2) and refuses a header block that passes it. Accounted as name + value + 32 octets per field, per §6.5.2; the per-field overhead also bounds the field count. The head of a request must also fit in `buffer_size`, which a client is not told: with the default 16393, a request is refused well before 65536.                                                                                                                                                                                                              |
-| `h2_stream_idle_timeout_seconds`        | `max(30, back_timeout)` | Per-stream idle timeout in seconds. An open H2 stream that receives no meaningful application data (non-empty DATA or HEADERS) for this duration is cancelled (`RST_STREAM` / `CANCEL`, or `NO_ERROR` behind a complete response) to defend against slow-multiplex Slowloris. When unset the listener inherits `back_timeout` (floored at 30 s) so streams are not cancelled before the backend socket budget elapses; set explicitly to cap the per-stream deadline below `back_timeout` when under a slow-multiplex attack. Active uploads that trickle DATA frames reset the timer on each frame. The same deadline also governs a second, independent guard: a stream whose buffered response cannot drain because the peer keeps its receive window exhausted (HTTP/2 window-stall / `WINDOW_UPDATE`-drip) is reaped too. That flow-control-stall guard is NOT refreshed by inbound activity, so neither an inbound DATA drip nor a `WINDOW_UPDATE(+1)` drip can keep a window-stalled stream alive: the deadline clears only on a genuinely open send window or once cumulative outbound progress reaches one max DATA frame (16 KiB), so a trickle below that floor ages out and is reaped, while legitimate slow-but-steady transfers (sustaining more than ~0.5 KiB/s at the 30 s default) are unaffected. The guard is bidirectional — it also reaps a stalled request **upload** to a slow H2 backend (returning the client a 502), so raise this timeout if you proxy large uploads to slow H2 backends. A continuously window-blocked peer sustaining less than ~0.5 KiB/s for a full timeout is the one disclosed residual (raise the timeout to tolerate it). |
+| `h2_stream_idle_timeout_seconds`        | `max(30, back_timeout)` | Per-stream idle timeout in seconds. An open H2 stream that receives no meaningful application data (non-empty DATA or HEADERS) for this duration is cancelled (`RST_STREAM` / `CANCEL`, or `NO_ERROR` behind a complete response) to defend against slow-multiplex Slowloris. When unset the listener inherits `back_timeout` (floored at 30 s), and a stream on which nothing moves has the time of the backend connections of its request on top: 46.5 s with the defaults, see "The default stream idle timeout" below. Set it explicitly to cap the per-stream deadline, below `back_timeout` when under a slow-multiplex attack: a value that is set is the deadline of every stream, connection time included. Active uploads that trickle DATA frames reset the timer on each frame. The same timeout, without the time of the backend connections, also governs a second, independent guard: a stream whose buffered response cannot drain because the peer keeps its receive window exhausted (HTTP/2 window-stall / `WINDOW_UPDATE`-drip) is reaped too. That flow-control-stall guard is NOT refreshed by inbound activity, so neither an inbound DATA drip nor a `WINDOW_UPDATE(+1)` drip can keep a window-stalled stream alive: the deadline clears only on a genuinely open send window or once cumulative outbound progress reaches one max DATA frame (16 KiB), so a trickle below that floor ages out and is reaped, while legitimate slow-but-steady transfers (sustaining more than ~0.5 KiB/s at the 30 s default) are unaffected. The guard is bidirectional — it also reaps a stalled request **upload** to a slow H2 backend (returning the client a 502), so raise this timeout if you proxy large uploads to slow H2 backends. A continuously window-blocked peer sustaining less than ~0.5 KiB/s for a full timeout is the one disclosed residual (raise the timeout to tolerate it). |
 | `h2_max_header_table_size`              | 65536                   | Maximum HPACK dynamic table size (`SETTINGS_HEADER_TABLE_SIZE`) accepted from the peer. Caps the peer-advertised value to prevent unbounded HPACK encoder memory growth.                                                                                                                                                                                                                                                                                                                                                                                   |
 | `h2_max_header_fields`                  | 128                     | Maximum number of materialized header fields, enforced per HEADERS block and (independently) per trailers block — HPACK fields plus expanded cookie crumbs (RFC 9113 §8.2.3). Bounds the HPACK indexed-reference "header bomb", where 1-byte indexed references amplify into per-entry bookkeeping; cookie crumbs are counted individually (cf. Apache CVE-2026-49975). The same value bounds the trailer section of an HTTP/1.1 chunked request, where one field more is answered 400 (#1701). Minimum: 1. |
 | `h2_graceful_shutdown_deadline_seconds` | 5                       | Maximum wall-clock seconds to wait for in-flight H2 streams after `GOAWAY(NO_ERROR)` has been sent during soft-stop. This includes a request whose header block is still arriving when the soft-stop lands. Once the deadline elapses the connection is forcibly closed, after a final `GOAWAY(NO_ERROR)` whose `last_stream_id` excludes a stream whose header block never completed. It also bounds the HTTP/2 sessions drained by `sozu cluster close-sessions`. Set to `0` to disable the forced close entirely — shutdown (or that drain) then waits for every stream to drain naturally (use with caution: a long-running request can delay the whole soft-stop indefinitely).                                                                                                                                                                         |
@@ -3151,11 +3151,50 @@ h2_initial_connection_window = 16777216           # 16 MiB, min 65535, max 21474
 h2_max_concurrent_streams = 100                   # min 1
 h2_stream_shrink_ratio = 2                        # min 2
 h2_max_header_list_size = 65536                   # HPACK decoded header budget
-h2_stream_idle_timeout_seconds = 30               # per-stream idle timeout (default: max(30, back_timeout))
+# per-stream idle timeout; unset, max(30, back_timeout) and the time to connect to the
+# backends. Any value set here, 30 included, leaves that time out:
+# h2_stream_idle_timeout_seconds = 30
 h2_max_header_table_size = 65536                  # HPACK dynamic table size cap
 h2_max_header_fields = 128                         # max header fields/request (incl. cookie crumbs)
 h2_graceful_shutdown_deadline_seconds = 5         # soft-stop forced-close deadline (0 = wait forever)
 ```
+
+##### The default stream idle timeout
+
+`back_timeout` runs once the connection to the backend is established, and the
+idle timeout of a stream runs from the last byte that the client sent or
+received. When `h2_stream_idle_timeout_seconds` is unset, a stream on which
+nothing moves is therefore cancelled after
+
+```text
+back_timeout + min(max_connection_attempts × (connect_timeout + 0.1 s), front_timeout) + 1 s
+```
+
+and never before `max(30, back_timeout)`. A backend that is slow to connect to
+then has all of `back_timeout` to answer, and the client of one that never
+answers gets the `504` of `back_timeout`. `max_connection_attempts` is that of
+the cluster of the request, or the global one.
+
+With the defaults (30 s, 5 attempts of 3 s, 60 s) this is 46.5 s. It was 30 s up
+to 2.3.8: a request whose connection took a few seconds could be cancelled
+(`RST_STREAM(CANCEL)`) before its `504`. The trade-off: a silent client, one that
+only sends PING frames for instance, can hold a stream, its two buffers and its
+place in `h2_max_concurrent_streams` for 16.5 s longer by default. Set
+`h2_stream_idle_timeout_seconds` to the larger of 30 and `back_timeout` to restore
+the former deadline.
+
+A value given to a running listener is for its next connections, and cannot be
+unset there: `sozu reload` leaves the key of a running listener as it is, even
+when the file no longer has it. A restart, or a listener that is removed and
+added again, brings the default back.
+
+Connections that take longer than `front_timeout` together are not covered, nor is
+a retry behind a backend that has used part of `back_timeout`: such a request can
+still be cancelled. A response that waits because the client keeps its window
+shut gets none of that time: it is cancelled `max(30, back_timeout)` after the
+window began to hold it back. That comes first by default, so a stream that is
+silent for this reason is an `H2::WindowStall` in the access log, and no longer
+an `H2::IdleTimeout`.
 
 #### H2 RST_STREAM lifetime caps
 
@@ -6124,7 +6163,7 @@ request on, while an open HTTP/1.1 connection keeps the old one until it closes
 | `h2_max_header_list_size`                 | `u32` (≥ 1)     | per-connection setup | `65536`                 | HPACK decoded header budget, announced in `SETTINGS_MAX_HEADER_LIST_SIZE` and enforced. `0` refuses every request.                                           |
 | `h2_max_header_table_size`                | `u32` (≥ 1)     | per-connection setup | `65536`                 | HPACK dynamic table size cap (`SETTINGS_HEADER_TABLE_SIZE`)                                                                                                  |
 | `h2_max_header_fields`                    | `u32` (≥ 1)     | per-connection setup | `128`                   | Materialized header fields per HEADERS/trailers block, cookie crumbs included (RFC 9113 §8.2.3); also the H1 chunked request trailer bound. `0` refuses every request. |
-| `h2_stream_idle_timeout_seconds`          | `u32`           | per-connection setup | `max(30, back_timeout)` | Per-stream idle timeout (slow-multiplex Slowloris defence). When unset, inherits `back_timeout` floored at 30 s; set explicitly to cap below `back_timeout`. |
+| `h2_stream_idle_timeout_seconds`          | `u32`           | per-connection setup | `max(30, back_timeout)` | Per-stream idle timeout (slow-multiplex Slowloris defence). When unset, inherits `back_timeout` floored at 30 s, and a silent stream has the time of its backend connections on top (46.5 s with the defaults, see "The default stream idle timeout"); set explicitly to cap below `back_timeout`. |
 | `h2_graceful_shutdown_deadline_seconds`   | `u32`           | per-connection setup | `5`                     | Forced-close deadline after `GOAWAY(NO_ERROR)` on soft-stop. `0` = wait forever.                                                                             |
 | `drain_timeout_seconds`                   | `u32` (seconds) | at soft stop         | `0`                     | How long a WebSocket session keeps forwarding after a soft stop; `0` closes it at once. Read when the soft stop runs, so it applies to sessions already open (see "Draining TCP and WebSocket sessions on soft stop") |
 
@@ -6254,8 +6293,8 @@ side was late without reading the HTTP status:
 | `client_timeout_during_response` | Frontend timer while the request waits on a backend that has sent no response byte, including while the connections to the backends fail over; or while part of the response waits for a client that takes none of it | `504 Gateway Timeout`, or a cut response once it has started |
 | `backend_timeout`                | Backend timer on an established backend connection before any response byte arrived (a connection still being established fails over to another backend instead, see `max_connection_attempts`) | `504 Gateway Timeout` |
 | `backend_response_timeout`       | Backend timer after the response started. No answer can replace a response under way: HTTP/2 resets the stream with `RST_STREAM(INTERNAL_ERROR)`, HTTP/1.1 closes the connection | a cut response |
-| `H2::IdleTimeout`                | An HTTP/2 stream moved no byte in either direction for `h2_stream_idle_timeout_seconds` | `RST_STREAM(CANCEL)` |
-| `H2::WindowStall`                | An HTTP/2 client kept its receive window closed on a response for `h2_stream_idle_timeout_seconds` | `RST_STREAM(CANCEL)` |
+| `H2::IdleTimeout`                | An HTTP/2 stream moved no byte in either direction for `h2_stream_idle_timeout_seconds`, or for the longer default ("The default stream idle timeout") | `RST_STREAM(CANCEL)` |
+| `H2::WindowStall`                | An HTTP/2 client kept its receive window closed on a response for `h2_stream_idle_timeout_seconds`, `max(30, back_timeout)` when it is unset | `RST_STREAM(CANCEL)` |
 
 Every other HTTP request has a message too, which says how it ended:
 

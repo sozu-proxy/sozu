@@ -1072,8 +1072,20 @@ pub trait L7ListenerHandler {
     /// slow-multiplex mitigation when `back_timeout` is shorter. Set the knob
     /// explicitly to cap the per-stream deadline below `back_timeout` (useful
     /// when under a slow-multiplex attack).
+    ///
+    /// That default is for a response that waits for the window of its client.
+    /// A silent stream has more, see [`Self::h2_stream_idle_timeout_is_default`].
     fn get_h2_stream_idle_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(30)
+    }
+
+    /// Whether the operator left [`Self::get_h2_stream_idle_timeout`] to its
+    /// default. A silent stream then has the time of the dials of its request
+    /// on top of it, `max_connection_attempts` times `connect_timeout` and
+    /// `front_timeout` at most, so that its backend has all of `back_timeout`
+    /// to answer. A deadline that is set is the one of every stream.
+    fn h2_stream_idle_timeout_is_default(&self) -> bool {
+        false
     }
 
     /// Wall-clock budget granted to in-flight H2 streams after soft-stop sent

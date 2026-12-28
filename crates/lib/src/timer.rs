@@ -358,10 +358,13 @@ impl Builder {
     }
 }
 
+/// The tick of a wheel that is given none: that of the event loop.
+pub(crate) const DEFAULT_TICK: Duration = Duration::from_millis(100);
+
 impl Default for Builder {
     fn default() -> Builder {
         Builder {
-            tick: Duration::from_millis(100),
+            tick: DEFAULT_TICK,
             num_slots: 1 << 8,
             capacity: 1 << 16,
         }

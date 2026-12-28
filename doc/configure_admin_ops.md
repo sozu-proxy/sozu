@@ -41,7 +41,7 @@ reference, including defaults, mutability class, and metric impact:
 | `strict_sni_binding`                   | https          | yes               | `:authority` covered by served cert SANs (CWE-346 / CWE-444) |
 | `sozu_id_header`                       | http, https    | yes               | Rebranding the per-request correlation header               |
 | H2 flood thresholds (`h2_max_*`)       | http, https    | yes               | Per-connection setup; new connections only                  |
-| `h2_stream_idle_timeout_seconds`       | http, https    | yes               | Slow-multiplex Slowloris defence                            |
+| `h2_stream_idle_timeout_seconds`       | http, https    | yes               | Slow-multiplex Slowloris defence. New connections only; cannot be unset again |
 | `h2_max_header_table_size`             | http, https    | yes               | HPACK dynamic-table cap                                     |
 | `h2_stream_shrink_ratio`               | http, https    | yes               | Per-connection scratch-Vec shrink threshold                 |
 | `expect_proxy`                         | http, https, tcp | yes             | PROXY-v2 ingress; new connections only                      |
