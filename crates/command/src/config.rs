@@ -2771,6 +2771,11 @@ pub struct FileClusterFrontendConfig {
     /// [`FRONTEND_ANSWER_STATUSES`] (sozu-proxy/sozu#1962). Required by that
     /// policy and refused with any other, and on a TCP frontend.
     pub answer_status: Option<u32>,
+    /// Priority of this frontend among those it overlaps, on an HTTP or an
+    /// HTTPS listener (sozu-proxy/sozu#1963): the matching frontend of the
+    /// highest one answers. Absent means 0, and a negative value ranks after
+    /// it. Refused on a TCP or a UDP frontend.
+    pub priority: Option<i32>,
 }
 
 /// The position of a frontend that names none, wherever one is deserialized
@@ -2972,6 +2977,13 @@ impl FileClusterFrontendConfig {
             return Err(ConfigError::InvalidFrontendConfig(
                 "answer_status".to_string(),
             ));
+        }
+
+        // A byte stream or a datagram is routed without any overlap to rank
+        // (sozu-proxy/sozu#1963). An explicit 0 is refused too: the key itself
+        // has no meaning here.
+        if self.priority.is_some() {
+            return Err(ConfigError::InvalidFrontendConfig("priority".to_string()));
         }
 
         if !self.tls_versions.is_empty() {
@@ -3202,6 +3214,9 @@ impl FileClusterFrontendConfig {
             hsts,
             header_predicates,
             answer_status: self.answer_status,
+            // An explicit 0 ranks like an absent priority, so the two are one
+            // frontend, in the upgrade payload as in the state.
+            priority: self.priority.filter(|priority| *priority != 0),
         })
     }
 }
@@ -4952,6 +4967,12 @@ pub struct HttpFrontendConfig {
     /// not answer serializes as it did before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_status: Option<u32>,
+    /// Priority among the frontends this one overlaps (sozu-proxy/sozu#1963),
+    /// never `Some(0)`. Left out of the upgrade payload when absent: this
+    /// struct denies unknown fields, so an older release refuses a payload
+    /// that names the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
 }
 
 impl fmt::Debug for HttpFrontendConfig {
@@ -5003,6 +5024,7 @@ impl fmt::Debug for HttpFrontendConfig {
             .field("hsts", &self.hsts)
             .field("header_predicates_count", &self.header_predicates.len())
             .field("answer_status", &self.answer_status)
+            .field("priority", &self.priority)
             .finish()
     }
 }
@@ -5053,7 +5075,7 @@ impl HttpFrontendConfig {
                     hsts: self.hsts,
                     header_predicates: self.header_predicates.clone(),
                     answer_status: self.answer_status,
-                    priority: None,
+                    priority: self.priority,
                 })
                 .into(),
             );
@@ -5078,7 +5100,7 @@ impl HttpFrontendConfig {
                     hsts: self.hsts,
                     header_predicates: self.header_predicates.clone(),
                     answer_status: self.answer_status,
-                    priority: None,
+                    priority: self.priority,
                 })
                 .into(),
             );
@@ -7072,8 +7094,8 @@ impl Config {
 
         // In cluster id order, not `HashMap` order: the frontends of one
         // hostname may be spread over several clusters, a worker appends them
-        // in the order they come, and that order decides which path rule
-        // answers. Inside a cluster they keep the order of its `frontends`.
+        // in the order they come, and that order decides which path rule of
+        // one priority answers. Inside a cluster they keep the order of its `frontends`.
         let mut clusters: Vec<(&String, &ClusterConfig)> = self.clusters.iter().collect();
         clusters.sort_unstable_by_key(|(id, _)| *id);
         for (_, cluster) in clusters {
@@ -7847,6 +7869,7 @@ mod tests {
             hsts: None,
             header_predicates: Vec::new(),
             answer_status: None,
+            priority: None,
         };
 
         let output = format!("{frontend:?}");
@@ -8176,6 +8199,7 @@ mod tests {
             }),
             header_predicates: None,
             answer_status: None,
+            priority: None,
         };
         match frontend.to_http_front("api").unwrap_err() {
             ConfigError::HstsOnPlainHttp(scope) => {
@@ -10115,6 +10139,173 @@ mod tests {
         match file.to_cluster_config("tcp", &HashSet::new()) {
             Err(ConfigError::InvalidFrontendConfig(field)) => assert_eq!(field, "answer_status"),
             other => panic!("answer_status on a TCP frontend must be refused, got {other:?}"),
+        }
+    }
+
+    /// sozu-proxy/sozu#1963: `priority` travels from the TOML file to the order
+    /// that a worker without the field cannot decode, on HTTP and on HTTPS, and
+    /// next to the fields that call for another verb. An explicit 0 ranks like
+    /// an absent priority: it is sent as absent, on the historical verb.
+    ///
+    /// To SEE THIS RED: in `HttpFrontendConfig::generate_requests`, send
+    /// `priority: None` on either protocol. Or in
+    /// `FileClusterFrontendConfig::to_http_front`, keep `self.priority` as it is
+    /// written, and an explicit 0 reaches the order.
+    #[test]
+    fn a_frontend_priority_reaches_the_priority_order() {
+        let assets = concat!(env!("CARGO_MANIFEST_DIR"), "/../lib/assets");
+        let certificate = format!(
+            r#", certificate = "{assets}/certificate.pem", key = "{assets}/key.pem",
+                certificate_chain = "{assets}/certificate_chain.pem""#
+        );
+        let added = |https: bool, fields: &str| {
+            let certificate = if https { certificate.as_str() } else { "" };
+            let file: FileClusterConfig = toml::from_str(&format!(
+                r#"
+                protocol = "http"
+                frontends = [
+                  {{ address = "0.0.0.0:80", hostname = "api.example.com",
+                    path = "/admin"{certificate}{fields} }},
+                ]
+                backends = []
+                "#
+            ))
+            .unwrap_or_else(|error| panic!("{fields}: the cluster must parse: {error}"));
+            let ClusterConfig::Http(http) = file
+                .to_cluster_config("route", &HashSet::new())
+                .unwrap_or_else(|error| panic!("{fields}: the cluster must build: {error}"))
+            else {
+                panic!("an http cluster must build as one");
+            };
+            http.generate_requests()
+                .expect("the orders must build")
+                .into_iter()
+                .filter_map(|order| order.request_type)
+                .find(|order| {
+                    !matches!(
+                        order,
+                        RequestType::AddCluster(_) | RequestType::AddCertificate(_)
+                    )
+                })
+                .expect("the orders must add the frontend")
+        };
+
+        for extra in [
+            "",
+            r#", redirect = "answer", answer_status = 403"#,
+            r#", header_predicates = [{ name = "X-Canary", match = "present" }]"#,
+        ] {
+            for priority in [10, -5, i32::MIN, i32::MAX] {
+                let fields = format!("{extra}, priority = {priority}");
+                match added(false, &fields) {
+                    RequestType::AddHttpFrontendWithPriority(front) => {
+                        assert_eq!(front.priority, Some(priority), "{fields}")
+                    }
+                    other => panic!("HTTP{fields}: expected the priority verb, got {other:?}"),
+                }
+                match added(true, &fields) {
+                    RequestType::AddHttpsFrontendWithPriority(front) => {
+                        assert_eq!(front.priority, Some(priority), "HTTPS{fields}")
+                    }
+                    other => panic!("HTTPS{fields}: expected the priority verb, got {other:?}"),
+                }
+            }
+        }
+        for fields in ["", ", priority = 0"] {
+            match added(false, fields) {
+                RequestType::AddHttpFrontend(front) => {
+                    assert_eq!(front.priority, None, "HTTP{fields}")
+                }
+                other => panic!("HTTP{fields}: expected the historical verb, got {other:?}"),
+            }
+            match added(true, fields) {
+                RequestType::AddHttpsFrontend(front) => {
+                    assert_eq!(front.priority, None, "HTTPS{fields}")
+                }
+                other => panic!("HTTPS{fields}: expected the historical verb, got {other:?}"),
+            }
+        }
+    }
+
+    /// sozu-proxy/sozu#1963: a priority ranks HTTP requests, so the file is
+    /// refused when a TCP frontend sets one, or a UDP frontend, which is a
+    /// frontend of a TCP cluster on a UDP listener.
+    ///
+    /// To SEE THIS RED: remove the `priority` check from
+    /// `FileClusterFrontendConfig::to_tcp_front`.
+    #[test]
+    fn a_priority_on_a_tcp_or_udp_frontend_is_refused_at_config_load() {
+        for protocol in ["tcp", "udp"] {
+            for priority in ["10", "-5", "0"] {
+                let loaded = build_toml(&format!(
+                    "[[listeners]]\nprotocol = \"{protocol}\"\naddress = \"127.0.0.1:5353\"\n\
+                     [clusters.relay]\nprotocol = \"tcp\"\nbackends = []\n\
+                     [[clusters.relay.frontends]]\naddress = \"127.0.0.1:5353\"\n\
+                     priority = {priority}"
+                ));
+                let error = match loaded {
+                    Err(error) => error,
+                    Ok(_) => panic!("priority = {priority} on a {protocol} frontend loads"),
+                };
+                assert!(
+                    matches!(&error, ConfigError::InvalidFrontendConfig(field) if field == "priority"),
+                    "{protocol}, priority = {priority}: {error:?}"
+                );
+                assert!(error.to_string().contains("'priority'"), "{error}");
+            }
+        }
+    }
+
+    /// sozu-proxy/sozu#1963: the configuration is part of what a main process
+    /// hands to the next one in a hot upgrade, and an older release refuses a
+    /// key it does not know. A frontend without a priority must therefore
+    /// serialize without the key, as before the field existed.
+    ///
+    /// To SEE THIS RED: remove `skip_serializing_if` from
+    /// `HttpFrontendConfig::priority`. Or drop the field from
+    /// the `Debug` of `HttpFrontendConfig`, which is written by hand.
+    #[test]
+    fn a_frontend_without_a_priority_serializes_without_the_key() {
+        for (fields, expected) in [
+            ("", None),
+            (", priority = 0", None),
+            (", priority = 10", Some(10)),
+            (", priority = -5", Some(-5)),
+        ] {
+            let file: FileClusterConfig = toml::from_str(&format!(
+                r#"
+                protocol = "http"
+                frontends = [
+                  {{ address = "0.0.0.0:80", hostname = "api.example.com"{fields} }},
+                ]
+                backends = []
+                "#
+            ))
+            .expect("the cluster must parse");
+            let cluster = file
+                .to_cluster_config("route", &HashSet::new())
+                .expect("the cluster must build");
+            let json = cluster_json(&cluster);
+            let written = json["frontends"][0]
+                .as_object()
+                .expect("a frontend is an object");
+            assert_eq!(
+                written.get("priority"),
+                expected.map(serde_json::Value::from).as_ref(),
+                "{fields:?}"
+            );
+
+            let ClusterConfig::Http(http) = cluster else {
+                panic!("an http cluster must build as one");
+            };
+            let read: HttpFrontendConfig =
+                serde_json::from_value(json["frontends"][0].clone()).expect("deserialize");
+            assert_eq!(read, http.frontends[0], "{fields:?}");
+            assert_eq!(read.priority, expected, "{fields:?}");
+            assert!(
+                format!("{read:?}").contains(&format!("priority: {expected:?}")),
+                "the priority must be in the logs: {read:?}"
+            );
         }
     }
 
@@ -13051,6 +13242,7 @@ mod tests {
                 hsts: None,
                 header_predicates: None,
                 answer_status: None,
+                priority: None,
             };
             match frontend.to_tcp_front() {
                 Err(ConfigError::InvalidSniPattern { sni }) => assert_eq!(sni, invalid),
@@ -13091,6 +13283,7 @@ mod tests {
                 hsts: None,
                 header_predicates: None,
                 answer_status: None,
+                priority: None,
             };
             match frontend.to_tcp_front() {
                 Err(ConfigError::NonAsciiSniPattern { sni }) => assert_eq!(sni, non_ascii),
@@ -13150,6 +13343,7 @@ mod tests {
             hsts: None,
             header_predicates: None,
             answer_status: None,
+            priority: None,
         };
         match frontend.to_http_front("api") {
             Err(ConfigError::InvalidFrontendConfig(field)) => assert_eq!(field, "alpn"),
@@ -13185,6 +13379,7 @@ mod tests {
             hsts: None,
             header_predicates: Some(vec![]),
             answer_status: None,
+            priority: None,
         };
         match frontend.to_tcp_front() {
             Err(ConfigError::InvalidFrontendConfig(field)) => {

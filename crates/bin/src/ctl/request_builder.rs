@@ -2053,6 +2053,7 @@ fn build_http_frontend_add(cmd: HttpFrontendCmd) -> Result<RequestHttpFrontend, 
         tags,
         redirect,
         answer_status,
+        priority,
         redirect_scheme,
         redirect_template,
         rewrite_host,
@@ -2215,7 +2216,7 @@ fn build_http_frontend_add(cmd: HttpFrontendCmd) -> Result<RequestHttpFrontend, 
         hsts: hsts_proto,
         header_predicates,
         answer_status,
-        priority: None,
+        priority,
     })
 }
 
@@ -3108,6 +3109,102 @@ mod match_header_cli_tests {
                 matches!(build(args), Err(CtlError::ArgsNeeded(..))),
                 "{args:?} must be refused"
             );
+        }
+    }
+
+    /// `frontend http add --priority <N>` and its HTTPS twin send the frontend
+    /// on the verb that a worker without the field cannot decode, whatever the
+    /// other flags call for. A negative value is a value, not an unknown flag,
+    /// and 0 keeps the verb of the other flags (sozu-proxy/sozu#1963).
+    ///
+    /// To SEE THIS RED: in `build_http_frontend_add`, build the frontend with
+    /// `priority: None`. Or remove `allow_negative_numbers` from the flag
+    /// (`crates/bin/src/cli.rs`): `--priority -5` is then refused.
+    #[test]
+    fn the_priority_flag_sends_the_frontend_on_the_priority_verb() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(subcommand)]
+            cmd: HttpFrontendCmd,
+        }
+        let parse = |args: &[&str]| {
+            let mut argv = vec![
+                "frontend",
+                "add",
+                "--address",
+                "127.0.0.1:8080",
+                "--hostname",
+                "example.com",
+            ];
+            argv.extend_from_slice(args);
+            argv.push("deny");
+            Wrapper::try_parse_from(argv)
+        };
+        let build = |args: &[&str]| {
+            let Wrapper { cmd } =
+                parse(args).unwrap_or_else(|error| panic!("{args:?} must parse: {error}"));
+            build_http_frontend_add(cmd)
+                .unwrap_or_else(|error| panic!("{args:?} must build: {error}"))
+        };
+
+        for (flags, http_verb, https_verb) in [
+            (
+                &[][..],
+                RequestType::AddHttpFrontend as fn(RequestHttpFrontend) -> RequestType,
+                RequestType::AddHttpsFrontend as fn(RequestHttpFrontend) -> RequestType,
+            ),
+            (
+                &["--redirect", "silent_close"],
+                RequestType::AddHttpFrontendWithSilentClose,
+                RequestType::AddHttpsFrontendWithSilentClose,
+            ),
+            (
+                &["--match-header", "present=X-Canary"],
+                RequestType::AddHttpFrontendWithHeaderPredicates,
+                RequestType::AddHttpsFrontendWithHeaderPredicates,
+            ),
+            (
+                &["--redirect", "answer", "--answer-status", "403"],
+                RequestType::AddHttpFrontendWithAnswer,
+                RequestType::AddHttpsFrontendWithAnswer,
+            ),
+        ] {
+            let without = build(flags);
+            assert_eq!(without.priority, None, "{flags:?}");
+            for (given, priority) in [("10", 10), ("-5", -5), ("-2147483648", i32::MIN)] {
+                let front = build(&[flags, &["--priority", given]].concat());
+                let expected = RequestHttpFrontend {
+                    priority: Some(priority),
+                    ..without.to_owned()
+                };
+                assert_eq!(
+                    RequestType::add_http_frontend(front.to_owned()),
+                    RequestType::AddHttpFrontendWithPriority(expected.to_owned()),
+                    "{flags:?} --priority {given}"
+                );
+                assert_eq!(
+                    RequestType::add_https_frontend(front),
+                    RequestType::AddHttpsFrontendWithPriority(expected),
+                    "HTTPS, {flags:?} --priority {given}"
+                );
+            }
+            for front in [without, build(&[flags, &["--priority", "0"]].concat())] {
+                assert_eq!(
+                    RequestType::add_http_frontend(front.to_owned()),
+                    http_verb(front.to_owned()),
+                    "{flags:?}"
+                );
+                assert_eq!(
+                    RequestType::add_https_frontend(front.to_owned()),
+                    https_verb(front),
+                    "HTTPS, {flags:?}"
+                );
+            }
+        }
+        for refused in ["high", "1.5", "2147483648"] {
+            assert!(parse(&["--priority", refused]).is_err(), "{refused}");
         }
     }
 

@@ -1161,6 +1161,12 @@ pub enum HttpFrontendCmd {
         )]
         answer_status: Option<u32>,
         #[clap(
+            long = "priority",
+            allow_negative_numbers = true,
+            help = "Priority of this frontend among the frontends it overlaps, a signed integer: of those that match a request, the one with the highest priority answers. Default: 0; a negative value ranks after it. Not part of the frontend identity: to change it, remove the frontend and add it again. Every worker must know this option: an older one fails the request."
+        )]
+        priority: Option<i32>,
+        #[clap(
             long = "redirect-scheme",
             help = "Scheme of the Location of a 301, 302 or 308 redirect. Possible values: 'use-same' (default), 'use-http', 'use-https'"
         )]

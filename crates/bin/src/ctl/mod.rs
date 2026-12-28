@@ -822,6 +822,7 @@ mod tests {
                 hsts: None,
                 header_predicates: Vec::new(),
                 answer_status: None,
+                priority: None,
             };
             redirect_page(&frontend).map(|(status, page)| (status, page.to_owned()))
         };
