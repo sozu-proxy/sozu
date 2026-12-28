@@ -245,6 +245,12 @@
 
 - `sozu-pki-connector` keeps a certificate loaded as long as one directory of the pki holds it. Sōzu knows a certificate by its fingerprint, and the connector by its directory: renaming a directory loaded its certificate, already there, then removed it, and deleting or renewing one of two copies removed the other. The names of that certificate were served the default one until the connector was restarted or the certificate renewed. No release of Sōzu contains the connector yet; the standalone `sozu-pki-connector` 0.3.0 has the defect.
 
+<!-- changelog-slot:secret-in-a-configuration-error -->
+
+### Fixed
+
+- `sozu-client`, and the connectors, no longer repeat the text of a configuration of Sōzu that they cannot read. The error of a syntax error quoted its line, and the one of a wrong type or an unknown word the value, which can be a credential, as a header of a health check. The connectors printed that error on their standard error, which the journal of systemd keeps, and the PKI connector, `sozu-pki-connector` as well as `sozu connector pki`, wrote it to its log too, and to Sentry when it is configured. The error now gives the file, the key, the expected type, and the line and the column of a syntax error. If a journal or a log has such a line, change the credential that it holds.
+
 <!-- changelog-slot:pulsar-connector-acknowledgement -->
 
 ### Fixed
