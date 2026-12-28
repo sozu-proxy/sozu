@@ -183,9 +183,18 @@ pub const DEFAULT_SIGNATURE_ALGORITHMS: [&str; 9] = [
 /// set, not a preference: rustls negotiates the common group it ranks highest
 /// (post-quantum hybrids, then P-384, then X25519 and P-256), the client's order
 /// breaking ties only.
-/// `SecP256r1MLKEM768` is left out: only the aws-lc-rs and `fips` providers implement
-/// it, so `crypto-ring` and `crypto-openssl` builds would skip it with a warning.
-pub const DEFAULT_GROUPS_LIST: [&str; 4] = ["X25519MLKEM768", "x25519", "P-256", "P-384"];
+/// The list is the same for every crypto provider: it travels by name to the workers
+/// and into saved states, and `sozu-lib` skips the names the compiled provider lacks.
+/// `SecP256r1MLKEM768` is left out: it carries the same ML-KEM 768 as
+/// `X25519MLKEM768`, so it makes the default no stronger. A listener whose clients
+/// need it can list it.
+pub const DEFAULT_GROUPS_LIST: [&str; 5] = [
+    "X25519MLKEM768",
+    "SecP384r1MLKEM1024",
+    "x25519",
+    "P-256",
+    "P-384",
+];
 
 /// Default ALPN protocols advertised by HTTPS listeners.
 /// Both HTTP/2 and HTTP/1.1 are enabled, allowing clients to negotiate either.
