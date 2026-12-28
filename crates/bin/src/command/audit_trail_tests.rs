@@ -35,7 +35,7 @@ use sozu_command_lib::{
 use sozu_lib::metrics::METRICS;
 
 use super::{
-    requests::{begin_stop, load_static_config},
+    requests::{begin_stop, is_mutating_verb, load_static_config},
     server::{CommandHub, ServerState},
     sessions::AUDIT_COLUMNS,
     tasks::{TaskRestoreTiming, TaskSnapshot},
@@ -518,6 +518,69 @@ fn the_trail_of_an_order_is_the_same_whether_its_author_waits_or_leaves() {
         assert_eq!(outcomes(lines), expected);
         assert_eq!(events.len(), expected.len(), "one event for one line");
         assert_eq!(left, waited);
+    }
+}
+
+/// An add with a priority leaves the trail of any other add of its protocol: the
+/// verb, the target, the cluster and the event are the same, whichever verb of the
+/// command socket carried it. It changes the configuration, so systemd is told of it
+/// (sozu-proxy/sozu#1963).
+///
+/// TO SEE THIS RED: in `crates/bin/src/command/requests.rs`, take one of the two
+/// priority verbs out of `is_mutating_verb`, or move it to the arm of the other
+/// protocol in `audit_entry_for`.
+#[test]
+fn an_add_with_a_priority_has_the_trail_of_an_add() {
+    let front = |priority: Option<i32>| RequestHttpFrontend {
+        cluster_id: Some(SERVED.to_owned()),
+        address: SocketAddress::new_v4(127, 0, 0, 1, 8080),
+        hostname: "example.com".to_owned(),
+        priority,
+        ..RequestHttpFrontend::default()
+    };
+    let (plain, first) = (front(None), front(Some(10)));
+    for (prioritised, historical, verb) in [
+        (
+            RequestType::AddHttpFrontendWithPriority(first.to_owned()),
+            RequestType::AddHttpFrontend(plain.to_owned()),
+            "http_frontend_added",
+        ),
+        (
+            RequestType::AddHttpsFrontendWithPriority(first),
+            RequestType::AddHttpsFrontend(plain),
+            "https_frontend_added",
+        ),
+    ] {
+        assert!(is_mutating_verb(&prioritised), "{verb}");
+        for (answer, end) in [
+            (Some(ResponseStatus::Ok), "ok"),
+            (
+                Some(ResponseStatus::Failure),
+                "err worker_failure 0: no? result?ok",
+            ),
+            (None, "err worker_timeout"),
+        ] {
+            let trail = |order: &RequestType| {
+                let (lines, events) = trail_of(order, answer, true);
+                // Another request has another fingerprint.
+                let lines: Vec<Value> = lines
+                    .into_iter()
+                    .map(|mut line| {
+                        let extras = line["extras"].as_object_mut().expect("the extras");
+                        assert!(extras.remove("request_sha256").is_some());
+                        line
+                    })
+                    .collect();
+                (lines, events)
+            };
+            let (lines, events) = trail(&prioritised);
+            assert_eq!(
+                outcomes(&lines),
+                [format!("{verb} ok"), format!("{verb} {end}")]
+            );
+            assert_eq!(events.len(), 2, "one event for one line");
+            assert_eq!((lines, events), trail(&historical));
+        }
     }
 }
 

@@ -5053,6 +5053,7 @@ impl HttpFrontendConfig {
                     hsts: self.hsts,
                     header_predicates: self.header_predicates.clone(),
                     answer_status: self.answer_status,
+                    priority: None,
                 })
                 .into(),
             );
@@ -5077,6 +5078,7 @@ impl HttpFrontendConfig {
                     hsts: self.hsts,
                     header_predicates: self.header_predicates.clone(),
                     answer_status: self.answer_status,
+                    priority: None,
                 })
                 .into(),
             );

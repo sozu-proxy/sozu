@@ -52,6 +52,7 @@ impl Request {
             RequestType::AddHttpFrontend(_)
             | RequestType::AddHttpFrontendWithSilentClose(_)
             | RequestType::AddHttpFrontendWithAnswer(_)
+            | RequestType::AddHttpFrontendWithPriority(_)
             | RequestType::RemoveHttpFrontend(_)
             | RequestType::AddHttpFrontendWithHeaderPredicates(_)
             | RequestType::RemoveHttpFrontendWithHeaderPredicates(_) => {
@@ -61,6 +62,7 @@ impl Request {
             RequestType::AddHttpsFrontend(_)
             | RequestType::AddHttpsFrontendWithSilentClose(_)
             | RequestType::AddHttpsFrontendWithAnswer(_)
+            | RequestType::AddHttpsFrontendWithPriority(_)
             | RequestType::RemoveHttpsFrontend(_)
             | RequestType::AddHttpsFrontendWithHeaderPredicates(_)
             | RequestType::RemoveHttpsFrontendWithHeaderPredicates(_)
@@ -300,12 +302,14 @@ impl RequestType {
             | RequestType::AddHttpFrontend(_)
             | RequestType::AddHttpFrontendWithSilentClose(_)
             | RequestType::AddHttpFrontendWithAnswer(_)
+            | RequestType::AddHttpFrontendWithPriority(_)
             | RequestType::AddHttpFrontendWithHeaderPredicates(_)
             | RequestType::RemoveHttpFrontend(_)
             | RequestType::RemoveHttpFrontendWithHeaderPredicates(_)
             | RequestType::AddHttpsFrontend(_)
             | RequestType::AddHttpsFrontendWithSilentClose(_)
             | RequestType::AddHttpsFrontendWithAnswer(_)
+            | RequestType::AddHttpsFrontendWithPriority(_)
             | RequestType::AddHttpsFrontendWithHeaderPredicates(_)
             | RequestType::RemoveHttpsFrontend(_)
             | RequestType::RemoveHttpsFrontendWithHeaderPredicates(_)
@@ -417,6 +421,7 @@ impl RequestType {
             RequestType::AddHttpFrontend(front)
             | RequestType::AddHttpFrontendWithSilentClose(front)
             | RequestType::AddHttpFrontendWithAnswer(front)
+            | RequestType::AddHttpFrontendWithPriority(front)
             | RequestType::AddHttpFrontendWithHeaderPredicates(front) => {
                 RequestType::add_http_frontend(front)
             }
@@ -427,6 +432,7 @@ impl RequestType {
             RequestType::AddHttpsFrontend(front)
             | RequestType::AddHttpsFrontendWithSilentClose(front)
             | RequestType::AddHttpsFrontendWithAnswer(front)
+            | RequestType::AddHttpsFrontendWithPriority(front)
             | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => {
                 RequestType::add_https_frontend(front)
             }
@@ -440,7 +446,14 @@ impl RequestType {
 
     /// The request that adds this HTTP frontend, on the verb it calls for.
     ///
-    /// A frontend whose redirect policy is `ANSWER` goes out as
+    /// A frontend with a priority other than 0 goes out as
+    /// `AddHttpFrontendWithPriority`, whatever else it carries: a worker that
+    /// predates the field skips it on every other verb and ranks the route as
+    /// if it had none, so an open rule can answer for the protected one it
+    /// overlaps. It cannot decode this verb, so it fails the request instead
+    /// (sozu-proxy/sozu#1963).
+    ///
+    /// Otherwise a frontend whose redirect policy is `ANSWER` goes out as
     /// `AddHttpFrontendWithAnswer`, with or without header predicates: a
     /// worker that predates the policy cannot decode it, so it fails the
     /// request instead of resolving the unknown policy to `FORWARD`, and a
@@ -456,7 +469,9 @@ impl RequestType {
     /// unknown policy to `FORWARD` and forwarding the traffic. Any other
     /// frontend keeps `AddHttpFrontend`, which every version understands.
     pub fn add_http_frontend(front: RequestHttpFrontend) -> Self {
-        if front.redirect == Some(RedirectPolicy::Answer as i32) {
+        if front.has_priority() {
+            RequestType::AddHttpFrontendWithPriority(front)
+        } else if front.redirect == Some(RedirectPolicy::Answer as i32) {
             RequestType::AddHttpFrontendWithAnswer(front)
         } else if !front.header_predicates.is_empty() {
             RequestType::AddHttpFrontendWithHeaderPredicates(front)
@@ -479,7 +494,9 @@ impl RequestType {
 
     /// As [`RequestType::add_http_frontend`], for an HTTPS frontend.
     pub fn add_https_frontend(front: RequestHttpFrontend) -> Self {
-        if front.redirect == Some(RedirectPolicy::Answer as i32) {
+        if front.has_priority() {
+            RequestType::AddHttpsFrontendWithPriority(front)
+        } else if front.redirect == Some(RedirectPolicy::Answer as i32) {
             RequestType::AddHttpsFrontendWithAnswer(front)
         } else if !front.header_predicates.is_empty() {
             RequestType::AddHttpsFrontendWithHeaderPredicates(front)
@@ -538,10 +555,20 @@ pub struct ProxyDestinations {
 }
 
 impl RequestHttpFrontend {
+    /// Whether this frontend asks for a priority other than the default, 0.
+    /// An explicit 0 ranks like an absent priority, so it keeps the verb and
+    /// the state every version understands (sozu-proxy/sozu#1963).
+    fn has_priority(&self) -> bool {
+        self.priority.unwrap_or_default() != 0
+    }
+
     /// convert a requested frontend to a usable one by parsing its address
     pub fn to_frontend(self) -> Result<HttpFrontend, RequestError> {
         let requested_hostname = self.hostname.clone();
         let requested_cluster_id = self.cluster_id.clone();
+        // An explicit 0 is stored as absent: the two spellings are one
+        // frontend, equal in a diff and in the hash of the state.
+        let priority = self.priority.filter(|priority| *priority != 0);
         let frontend = HttpFrontend {
             address: self.address.into(),
             cluster_id: self.cluster_id.map(ClusterId::from),
@@ -566,6 +593,7 @@ impl RequestHttpFrontend {
             hsts: self.hsts,
             header_predicates: self.header_predicates,
             answer_status: self.answer_status,
+            priority,
         };
 
         // POST: routing identity (hostname + cluster_id) is carried through
@@ -580,6 +608,11 @@ impl RequestHttpFrontend {
             frontend.cluster_id.as_deref(),
             requested_cluster_id.as_deref(),
             "cluster_id must survive the frontend conversion"
+        );
+        debug_assert_ne!(
+            frontend.priority,
+            Some(0),
+            "a stored frontend spells the default priority one way"
         );
         Ok(frontend)
     }
@@ -1187,6 +1220,364 @@ mod tests {
             decode_on_a_predicate_aware_worker(RequestType::add_http_frontend(guarded)),
             Some(PredicateAwareRequestType::AddHttpFrontendWithHeaderPredicates(_))
         ));
+    }
+
+    /// A frontend with `priority`, and with the predicates, the redirect
+    /// policy and the answer status that call for the other add verbs.
+    fn prioritised(
+        priority: Option<i32>,
+        predicates: bool,
+        redirect: Option<RedirectPolicy>,
+    ) -> RequestHttpFrontend {
+        RequestHttpFrontend {
+            address: SocketAddress::new_v4(127, 0, 0, 1, 8080),
+            hostname: "example.com".to_owned(),
+            redirect: redirect.map(|policy| policy as i32),
+            answer_status: (redirect == Some(RedirectPolicy::Answer)).then_some(500),
+            header_predicates: if predicates {
+                vec![HeaderPredicate {
+                    name: "x-canary".to_owned(),
+                    kind: HeaderMatchKind::Present as i32,
+                    value: None,
+                }]
+            } else {
+                Vec::new()
+            },
+            priority,
+            ..Default::default()
+        }
+    }
+
+    /// Every combination of predicates and redirect policy that chooses an add
+    /// verb: predicates or none, then no policy, silent close or answer.
+    const OTHER_VERB_CHOICES: [(bool, Option<RedirectPolicy>); 6] = [
+        (false, None),
+        (false, Some(RedirectPolicy::SilentClose)),
+        (false, Some(RedirectPolicy::Answer)),
+        (true, None),
+        (true, Some(RedirectPolicy::SilentClose)),
+        (true, Some(RedirectPolicy::Answer)),
+    ];
+
+    /// `front` on each verb that adds an HTTP frontend.
+    fn http_adds(front: &RequestHttpFrontend) -> [RequestType; 5] {
+        [
+            RequestType::AddHttpFrontend(front.clone()),
+            RequestType::AddHttpFrontendWithSilentClose(front.clone()),
+            RequestType::AddHttpFrontendWithHeaderPredicates(front.clone()),
+            RequestType::AddHttpFrontendWithAnswer(front.clone()),
+            RequestType::AddHttpFrontendWithPriority(front.clone()),
+        ]
+    }
+
+    /// `front` on each verb that adds an HTTPS frontend.
+    fn https_adds(front: &RequestHttpFrontend) -> [RequestType; 5] {
+        [
+            RequestType::AddHttpsFrontend(front.clone()),
+            RequestType::AddHttpsFrontendWithSilentClose(front.clone()),
+            RequestType::AddHttpsFrontendWithHeaderPredicates(front.clone()),
+            RequestType::AddHttpsFrontendWithAnswer(front.clone()),
+            RequestType::AddHttpsFrontendWithPriority(front.clone()),
+        ]
+    }
+
+    /// A worker that predates `priority` skips the field and ranks the route as
+    /// if it had none, so a frontend with a priority leaves on a verb such a
+    /// worker cannot decode, whatever else it carries and whichever verb the
+    /// client chose (sozu-proxy/sozu#1963).
+    ///
+    /// To SEE THIS RED: in `RequestType::add_http_frontend` or
+    /// `RequestType::add_https_frontend`, test the priority after the answer
+    /// policy or after the header predicates. Or take a historical verb out of
+    /// its arm of `RequestType::into_canonical`.
+    #[test]
+    fn a_frontend_with_a_priority_travels_on_its_own_verb_whatever_else_it_carries() {
+        for priority in [10, 1, -5, i32::MIN, i32::MAX] {
+            for (predicates, redirect) in OTHER_VERB_CHOICES {
+                let front = prioritised(Some(priority), predicates, redirect);
+                for sent in http_adds(&front) {
+                    assert_eq!(
+                        sent.into_canonical(),
+                        RequestType::AddHttpFrontendWithPriority(front.clone()),
+                        "priority {priority}, predicates {predicates}, {redirect:?}"
+                    );
+                }
+                for sent in https_adds(&front) {
+                    assert_eq!(
+                        sent.into_canonical(),
+                        RequestType::AddHttpsFrontendWithPriority(front.clone()),
+                        "HTTPS, priority {priority}, predicates {predicates}, {redirect:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Without a priority, or with an explicit 0, a frontend keeps the verb its
+    /// other fields call for, which older workers understand, and it leaves the
+    /// priority verb if a client chose it (sozu-proxy/sozu#1963).
+    ///
+    /// To SEE THIS RED: in `RequestHttpFrontend::has_priority`, answer
+    /// `self.priority.is_some()`. Or take the priority verb out of its arm of
+    /// `RequestType::into_canonical`.
+    #[test]
+    fn a_frontend_without_a_priority_keeps_the_verb_its_other_fields_call_for() {
+        for priority in [None, Some(0)] {
+            for (predicates, redirect) in OTHER_VERB_CHOICES {
+                let front = prioritised(priority, predicates, redirect);
+                let (http, https) = match (predicates, redirect) {
+                    (_, Some(RedirectPolicy::Answer)) => (
+                        RequestType::AddHttpFrontendWithAnswer(front.clone()),
+                        RequestType::AddHttpsFrontendWithAnswer(front.clone()),
+                    ),
+                    (true, _) => (
+                        RequestType::AddHttpFrontendWithHeaderPredicates(front.clone()),
+                        RequestType::AddHttpsFrontendWithHeaderPredicates(front.clone()),
+                    ),
+                    (false, Some(RedirectPolicy::SilentClose)) => (
+                        RequestType::AddHttpFrontendWithSilentClose(front.clone()),
+                        RequestType::AddHttpsFrontendWithSilentClose(front.clone()),
+                    ),
+                    (false, _) => (
+                        RequestType::AddHttpFrontend(front.clone()),
+                        RequestType::AddHttpsFrontend(front.clone()),
+                    ),
+                };
+                for sent in http_adds(&front) {
+                    assert_eq!(
+                        sent.into_canonical(),
+                        http,
+                        "{priority:?}, predicates {predicates}, {redirect:?}"
+                    );
+                }
+                for sent in https_adds(&front) {
+                    assert_eq!(
+                        sent.into_canonical(),
+                        https,
+                        "HTTPS, {priority:?}, predicates {predicates}, {redirect:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A removal names a frontend by its route key, which holds no priority: it
+    /// stays on the verbs an older worker reads (sozu-proxy/sozu#1963).
+    ///
+    /// To SEE THIS RED: in `RequestType::remove_http_frontend` or
+    /// `RequestType::remove_https_frontend`, send a frontend with a priority on
+    /// the header-predicate verb.
+    #[test]
+    fn the_removal_of_a_frontend_with_a_priority_keeps_its_verb() {
+        let front = prioritised(Some(10), false, None);
+        assert_eq!(
+            RequestType::RemoveHttpFrontend(front.clone()).into_canonical(),
+            RequestType::RemoveHttpFrontend(front.clone()),
+        );
+        assert_eq!(
+            RequestType::RemoveHttpsFrontend(front.clone()).into_canonical(),
+            RequestType::RemoveHttpsFrontend(front),
+        );
+    }
+
+    /// The priority verbs sit on tags 81 and 82, and `priority` on tag 19, as a
+    /// `sint32` that keeps a negative value (sozu-proxy/sozu#1963).
+    ///
+    /// To SEE THIS RED: exchange 81 and 82 in
+    /// `crates/command/src/command.proto`, or declare `priority` an `int32`.
+    #[test]
+    fn priority_verbs_and_field_use_their_allocated_wire_tags() {
+        let front = prioritised(Some(-5), false, None);
+        let encode = |request_type| {
+            Request {
+                request_type: Some(request_type),
+            }
+            .encode_to_vec()
+        };
+        // key = (tag << 3) | length-delimited(2), as a varint
+        for (request_type, key, tag) in [
+            (
+                RequestType::AddHttpFrontendWithPriority(front.clone()),
+                [0x8A, 0x05],
+                81,
+            ),
+            (
+                RequestType::AddHttpsFrontendWithPriority(front.clone()),
+                [0x92, 0x05],
+                82,
+            ),
+        ] {
+            let bytes = encode(request_type.clone());
+            assert_eq!(&bytes[..2], &key, "tag {tag}");
+            assert_eq!(
+                Request::decode(bytes.as_slice()).expect("the request decodes"),
+                Request::from(request_type),
+                "tag {tag} keeps the frontend, its priority included"
+            );
+        }
+
+        // The last field of the message: key = (19 << 3) | varint(0), then -5
+        // in zigzag.
+        let bytes = front.encode_to_vec();
+        assert_eq!(&bytes[bytes.len() - 3..], &[0x98, 0x01, 0x09], "tag 19");
+    }
+
+    /// The `Request` schema of a worker that also knows `RedirectPolicy::Answer`
+    /// but predates `priority`: the verbs of [`PredicateAwareRequestType`], and
+    /// 77 and 78.
+    #[derive(Clone, PartialEq, Message)]
+    struct AnswerAwareWorkerRequest {
+        #[prost(string, tag = "1")]
+        id: String,
+        #[prost(message, optional, tag = "2")]
+        content: Option<AnswerAwareRequest>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct AnswerAwareRequest {
+        #[prost(
+            oneof = "AnswerAwareRequestType",
+            tags = "15, 17, 66, 68, 70, 71, 77, 78"
+        )]
+        request_type: Option<AnswerAwareRequestType>,
+    }
+
+    // The variants mirror the names of the real verbs they decode.
+    #[allow(clippy::enum_variant_names)]
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    enum AnswerAwareRequestType {
+        #[prost(message, tag = "15")]
+        AddHttpFrontend(RequestHttpFrontend),
+        #[prost(message, tag = "17")]
+        AddHttpsFrontend(RequestHttpFrontend),
+        #[prost(message, tag = "66")]
+        AddHttpFrontendWithHeaderPredicates(RequestHttpFrontend),
+        #[prost(message, tag = "68")]
+        AddHttpsFrontendWithHeaderPredicates(RequestHttpFrontend),
+        #[prost(message, tag = "70")]
+        AddHttpFrontendWithSilentClose(RequestHttpFrontend),
+        #[prost(message, tag = "71")]
+        AddHttpsFrontendWithSilentClose(RequestHttpFrontend),
+        #[prost(message, tag = "77")]
+        AddHttpFrontendWithAnswer(RequestHttpFrontend),
+        #[prost(message, tag = "78")]
+        AddHttpsFrontendWithAnswer(RequestHttpFrontend),
+    }
+
+    fn decode_on_an_answer_aware_worker(request: RequestType) -> Option<AnswerAwareRequestType> {
+        let bytes = WorkerRequest::new("ID-3".to_owned(), request.into()).encode_to_vec();
+        AnswerAwareWorkerRequest::decode(bytes.as_slice())
+            .expect("the worker decodes the envelope of every request")
+            .content
+            .expect("the envelope always carries a request")
+            .request_type
+    }
+
+    /// Neither a 2.3.8 worker, whose add verbs are those of
+    /// [`PredicateAwareRequestType`], nor one that also knows the answer verbs
+    /// can install a frontend with a priority: on any verb it decodes, it would
+    /// rank the route without it. A frontend without a priority stays readable
+    /// (sozu-proxy/sozu#1963).
+    ///
+    /// To SEE THIS RED: in `RequestType::add_http_frontend` or
+    /// `RequestType::add_https_frontend`, test the priority after the answer
+    /// policy.
+    #[test]
+    fn a_worker_that_predates_priority_cannot_decode_a_frontend_that_has_one() {
+        for (predicates, redirect) in OTHER_VERB_CHOICES {
+            let front = prioritised(Some(10), predicates, redirect);
+            for request in [
+                RequestType::add_http_frontend(front.clone()),
+                RequestType::add_https_frontend(front.clone()),
+            ] {
+                assert_eq!(
+                    decode_on_a_predicate_aware_worker(request.clone()),
+                    None,
+                    "a 2.3.8 worker, predicates {predicates}, {redirect:?}"
+                );
+                assert_eq!(
+                    decode_on_an_answer_aware_worker(request),
+                    None,
+                    "a worker that knows the answer verbs, predicates {predicates}, {redirect:?}"
+                );
+            }
+
+            // What the verbs exist for: the same frontend decodes on the verb
+            // that its other fields call for.
+            let plain = prioritised(None, predicates, redirect);
+            for request in [
+                RequestType::add_http_frontend(plain.clone()),
+                RequestType::add_https_frontend(plain.clone()),
+            ] {
+                assert!(
+                    decode_on_an_answer_aware_worker(request.clone()).is_some(),
+                    "the worker reads a frontend without a priority: {request:?}"
+                );
+                assert_eq!(
+                    decode_on_a_predicate_aware_worker(request).is_some(),
+                    redirect != Some(RedirectPolicy::Answer),
+                    "a 2.3.8 worker reads all of them but the answer ones"
+                );
+            }
+        }
+    }
+
+    /// The priority crosses the conversions between the wire and the state both
+    /// ways, and an explicit 0 is stored as absent, so that two spellings of
+    /// one frontend are equal (sozu-proxy/sozu#1963).
+    ///
+    /// To SEE THIS RED: in `RequestHttpFrontend::to_frontend`, store
+    /// `self.priority` as it is, or `None`. Or give `priority: None` in
+    /// `RequestHttpFrontend::from` (`crates/command/src/response.rs`).
+    #[test]
+    fn the_priority_survives_the_conversions_and_zero_is_the_absent_one() {
+        for (given, stored) in [
+            (None, None),
+            (Some(0), None),
+            (Some(10), Some(10)),
+            (Some(-5), Some(-5)),
+            (Some(i32::MIN), Some(i32::MIN)),
+        ] {
+            let front = prioritised(given, true, None)
+                .to_frontend()
+                .expect("the frontend converts");
+            assert_eq!(front.priority, stored, "{given:?}");
+            assert_eq!(
+                RequestHttpFrontend::from(front),
+                prioritised(stored, true, None),
+                "{given:?}"
+            );
+        }
+    }
+
+    /// A frontend with a priority goes to the proxy of its protocol and to no
+    /// other: a request that reaches none is acknowledged by nobody
+    /// (sozu-proxy/sozu#1963).
+    ///
+    /// To SEE THIS RED: in `Request::get_destinations`, move one of the two
+    /// verbs to the arm of the other protocol, or to one that sets no
+    /// destination.
+    #[test]
+    fn a_frontend_with_a_priority_reaches_the_proxy_of_its_protocol() {
+        let front = prioritised(Some(10), false, None);
+        for (prioritised, historical) in [
+            (
+                RequestType::AddHttpFrontendWithPriority(front.clone()),
+                RequestType::AddHttpFrontend(front.clone()),
+            ),
+            (
+                RequestType::AddHttpsFrontendWithPriority(front.clone()),
+                RequestType::AddHttpsFrontend(front),
+            ),
+        ] {
+            let destinations = Request::from(prioritised).get_destinations();
+            assert_eq!(
+                destinations,
+                Request::from(historical).get_destinations(),
+                "the verb changes nothing to who gets the request"
+            );
+            assert_ne!(destinations.to_http_proxy, destinations.to_https_proxy);
+        }
     }
 
     #[test]

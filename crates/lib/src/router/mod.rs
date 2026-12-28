@@ -3879,6 +3879,7 @@ mod tests {
             hsts: None,
             header_predicates: Vec::new(),
             answer_status: None,
+            priority: None,
         }
     }
 

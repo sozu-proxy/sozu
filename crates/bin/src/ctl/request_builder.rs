@@ -2215,6 +2215,7 @@ fn build_http_frontend_add(cmd: HttpFrontendCmd) -> Result<RequestHttpFrontend, 
         hsts: hsts_proto,
         header_predicates,
         answer_status,
+        priority: None,
     })
 }
 

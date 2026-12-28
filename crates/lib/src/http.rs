@@ -2865,6 +2865,7 @@ mod tests {
                 hsts: None,
                 header_predicates: Vec::new(),
                 answer_status: None,
+                priority: None,
             })
             .expect("Could not add http frontend");
         fronts
@@ -2887,6 +2888,7 @@ mod tests {
                 hsts: None,
                 header_predicates: Vec::new(),
                 answer_status: None,
+                priority: None,
             })
             .expect("Could not add http frontend");
         fronts
@@ -2909,6 +2911,7 @@ mod tests {
                 hsts: None,
                 header_predicates: Vec::new(),
                 answer_status: None,
+                priority: None,
             })
             .expect("Could not add http frontend");
         fronts
@@ -2931,6 +2934,7 @@ mod tests {
                 hsts: None,
                 header_predicates: Vec::new(),
                 answer_status: None,
+                priority: None,
             })
             .expect("Could not add http frontend");
 
