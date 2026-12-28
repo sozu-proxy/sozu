@@ -75,11 +75,11 @@ use crate::{
 /// Upper bound for the counters to reach their target. Probes run every
 /// second with a one-second timeout, so a blackholed backend is judged within
 /// about two seconds; the margin absorbs a loaded CI host.
-const VERDICT_BUDGET: Duration = Duration::from_secs(15);
+pub(super) const VERDICT_BUDGET: Duration = Duration::from_secs(15);
 
 /// One-second cycles, one-second timeout, one result per transition: the
 /// fastest configuration the validation accepts.
-fn fast_health_check(mode: HealthCheckMode) -> HealthCheckConfig {
+pub(super) fn fast_health_check(mode: HealthCheckMode) -> HealthCheckConfig {
     HealthCheckConfig {
         uri: "/livez".to_owned(),
         interval: 1,
@@ -92,6 +92,8 @@ fn fast_health_check(mode: HealthCheckMode) -> HealthCheckConfig {
         port: None,
         headers: Vec::new(),
         method: None,
+        tls: None,
+        alpn: None,
     }
 }
 
@@ -240,7 +242,7 @@ fn query_counters(worker: &mut Worker) -> (i64, i64, i64) {
 /// events on the command channel as soon as a backend goes down, so the
 /// responses are read up to the one answering this query rather than
 /// trusting the next message to be it.
-fn query_health_counters(worker: &mut Worker) -> [i64; 4] {
+pub(super) fn query_health_counters(worker: &mut Worker) -> [i64; 4] {
     worker.send_proxy_request_type(RequestType::QueryMetrics(QueryMetricsOptions {
         list: false,
         cluster_ids: vec![],
@@ -291,7 +293,7 @@ fn wait_for_counters(
 }
 
 /// Like [`wait_for_counters`], over `[success, failure, down, up]`.
-fn wait_for_health_counters(
+pub(super) fn wait_for_health_counters(
     worker: &mut Worker,
     mut done: impl FnMut([i64; 4]) -> bool,
 ) -> [i64; 4] {
@@ -305,7 +307,7 @@ fn wait_for_health_counters(
     }
 }
 
-fn set_health_check(worker: &mut Worker, config: HealthCheckConfig) -> WorkerResponse {
+pub(super) fn set_health_check(worker: &mut Worker, config: HealthCheckConfig) -> WorkerResponse {
     worker.send_proxy_request_type(RequestType::SetHealthCheck(SetHealthCheck {
         cluster_id: "cluster_0".to_owned(),
         config,
@@ -320,7 +322,7 @@ fn set_health_check(worker: &mut Worker, config: HealthCheckConfig) -> WorkerRes
     }
 }
 
-fn add_backend(worker: &mut Worker, backend_id: &str, address: SocketAddr) {
+pub(super) fn add_backend(worker: &mut Worker, backend_id: &str, address: SocketAddr) {
     worker.send_proxy_request_type(RequestType::AddBackend(Worker::default_backend(
         "cluster_0",
         backend_id,
@@ -349,7 +351,7 @@ fn worker_from_file(name: &str, configuration: &str) -> Worker {
     worker
 }
 
-fn stop(mut worker: Worker) {
+pub(super) fn stop(mut worker: Worker) {
     worker.soft_stop();
     worker.wait_for_server_stop();
 }
@@ -1030,7 +1032,7 @@ fn spawn_body_backend(
 }
 
 /// The body of one request through the frontend, if any.
-fn request_through(front_address: SocketAddr) -> Option<String> {
+pub(super) fn request_through(front_address: SocketAddr) -> Option<String> {
     let mut client = Client::new(
         "client",
         front_address,
@@ -1306,7 +1308,7 @@ fn test_health_check_http_mode_probe_port_answering_keeps_backend_up() {
 
 /// Synthetic credentials: the exact value the probe backend demands, and a
 /// wrong one.
-const PROBE_AUTHORIZATION: &str = "Bearer SYNTHETIC-HC-PROBE-TOKEN-5a2c";
+pub(super) const PROBE_AUTHORIZATION: &str = "Bearer SYNTHETIC-HC-PROBE-TOKEN-5a2c";
 const WRONG_AUTHORIZATION: &str = "Bearer SYNTHETIC-HC-WRONG-TOKEN-77d0";
 
 /// The key every protected order of this process is fingerprinted under: one
@@ -1450,7 +1452,7 @@ fn set_protected_health_check(
 /// Set `config` on the worker with `headers` as its ordered `(name, value)`
 /// probe headers: a protected transaction when there is any, the ordinary
 /// `SetHealthCheck` when there is none.
-fn set_health_check_with_headers(
+pub(super) fn set_health_check_with_headers(
     worker: &mut Worker,
     config: HealthCheckConfig,
     headers: &[(&str, &str)],
@@ -1902,10 +1904,10 @@ fn read_h2c_probe_block(stream: &mut TcpStream) -> Vec<u8> {
     block
 }
 
-/// Answer a probe with `status` and the length of a body that never comes, and
-/// leave the connection open, as a backend does for a HEAD on keep-alive.
-fn answer_without_body(stream: &mut TcpStream, h2c: bool, status: &str) {
-    let response = if h2c {
+/// A response with `status` and the length of a body that never comes, as a
+/// backend gives to a HEAD, over HTTP/2 when `h2c`.
+pub(super) fn response_without_body(h2c: bool, status: &str) -> Vec<u8> {
+    if h2c {
         let mut block = Vec::new();
         let fields = [
             (b":status".as_slice(), status.as_bytes()),
@@ -1920,9 +1922,14 @@ fn answer_without_body(stream: &mut TcpStream, h2c: bool, status: &str) {
         frames
     } else {
         format!("HTTP/1.1 {status} Status\r\nContent-Length: 1234\r\n\r\n").into_bytes()
-    };
+    }
+}
+
+/// Answer a probe with [`response_without_body`], and leave the connection open, as a
+/// backend does for a HEAD on keep-alive.
+fn answer_without_body(stream: &mut TcpStream, h2c: bool, status: &str) {
     stream
-        .write_all(&response)
+        .write_all(&response_without_body(h2c, status))
         .expect("could not answer the probe");
 }
 

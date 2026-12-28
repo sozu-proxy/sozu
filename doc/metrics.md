@@ -12,8 +12,9 @@ Sōzu exposes the following metrics for monitoring:
 | `sozu.slab.entries` | gauge | Slab allocator usage (session slots), listener slots included |
 | `sozu.slab.listener_entries` | gauge | Slab slots held by listeners; not charged to the accept gate, so subtract them from `sozu.slab.entries` before comparing it with connections |
 | `sozu.zombies` | counter | Zombie sessions detected and removed (indicates bugs: should not grow) |
-| `health_check.success` | counter | Passed health-check probes: an accepted HTTP status, or an established connection in `TCP` mode. Not labelled by cluster or backend. |
-| `health_check.failure` | counter | Failed health-check probes (connect error, timeout, HTTP status not accepted). |
+| `health_check.success` | counter | Passed health-check probes: an accepted HTTP status, or an established connection in `TCP` mode, with its TLS handshake when `tls = true`. Not labelled by cluster or backend. |
+| `health_check.failure` | counter | Failed health-check probes (connect error, timeout, HTTP status not accepted, TLS handshake or certificate refused). |
+| `health_check.tls_client_error` | counter | Check cycles that sent no probe because the worker cannot build the TLS client of the health check. Neither a success nor a failure. |
 | `health_check.up` | counter | Backend transitions to healthy after `healthy_threshold` consecutive successes. |
 | `health_check.down` | counter | Backend transitions to unhealthy after `unhealthy_threshold` consecutive failures. |
 | `health_check.healthy_backends` | gauge | Healthy-backend count per cluster, emitted on every health-check result update for clusters with at least one configured backend — including `0` when all backends are unhealthy. Pair with `backends.fail_open` to detect universal-outage / fail-open routing on dashboards. |

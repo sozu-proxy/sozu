@@ -1384,7 +1384,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     use crate::util::open_pidfd;
     use sozu_command_lib::{
-        proto::command::{HealthCheckHeader, HealthCheckHeaderValue},
+        proto::command::{HealthCheckConfig, HealthCheckHeader, HealthCheckHeaderValue},
         secret::{
             FingerprintKey, PROTECTED_TRANSFER_MAX_BYTES, ProtectedHeader, ProtectedHeaderChange,
             ProtectedHeaderJournal, ProtectedHeaderSet, ProtectedTransfer, SecretValue,
@@ -1504,7 +1504,7 @@ mod tests {
     /// Synthetic secret: it must never appear in an error or a wiped buffer.
     const HANDOFF_SENTINEL: &str = "Bearer SYNTHETIC-V3-HANDOFF-SECRET-5d2e";
 
-    type Metadata = HashMap<String, Vec<HealthCheckHeader>>;
+    type Metadata = HashMap<String, HealthCheckConfig>;
 
     struct Handoff {
         transfer: ProtectedTransfer,
@@ -1524,38 +1524,38 @@ mod tests {
         cluster: &str,
         headers: Vec<(String, Vec<u8>)>,
     ) {
-        let set = ProtectedHeaderSet::new(
-            headers
-                .into_iter()
-                .map(|(name, value)| {
-                    let mut carrier = HealthCheckHeaderValue {
-                        name: name.to_owned(),
-                        value,
-                    };
-                    let value = SecretValue::take_from_ingress(&mut carrier)
-                        .expect("a valid synthetic value");
-                    ProtectedHeader::new(key, name, value)
-                })
-                .collect(),
-        );
-        metadata.insert(
-            cluster.to_owned(),
-            set.headers()
+        let headers: Vec<ProtectedHeader> = headers
+            .into_iter()
+            .map(|(name, value)| {
+                let mut carrier = HealthCheckHeaderValue {
+                    name: name.to_owned(),
+                    value,
+                };
+                let value =
+                    SecretValue::take_from_ingress(&mut carrier).expect("a valid synthetic value");
+                ProtectedHeader::new(key, name, value)
+            })
+            .collect();
+        let config = HealthCheckConfig {
+            headers: headers
                 .iter()
                 .map(|header| HealthCheckHeader {
                     name: header.name().to_owned(),
                     fingerprint: header.fingerprint().to_string(),
                 })
                 .collect(),
-        );
+            ..Default::default()
+        };
+        let set = ProtectedHeaderSet::issued_for(headers, &config);
+        metadata.insert(cluster.to_owned(), config);
         let version = journal
             .propose(cluster, ProtectedHeaderChange::Replace(set))
             .expect("a free version");
         journal.accept(cluster, version);
     }
 
-    fn lookup<'m>(metadata: &'m Metadata) -> impl Fn(&str) -> Option<&'m [HealthCheckHeader]> {
-        |cluster| metadata.get(cluster).map(Vec::as_slice)
+    fn lookup<'m>(metadata: &'m Metadata) -> impl Fn(&str) -> Option<&'m HealthCheckConfig> {
+        |cluster| metadata.get(cluster)
     }
 
     /// Cluster `a` holds the ordered A/B pair, `empty` is an explicit empty

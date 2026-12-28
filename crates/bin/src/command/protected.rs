@@ -45,7 +45,7 @@ use sozu_command_lib::{
     },
     protected_transaction::{Order, Outcome, Step, Transaction},
     proto::command::{
-        HealthCheckConfig, HealthCheckHeader, HealthCheckHeaderValue, ProtectedHealthCheckOrder,
+        HealthCheckConfig, HealthCheckHeaderValue, ProtectedHealthCheckOrder,
         ProtectedHealthCheckPhase, ProtectedHealthCheckReply, QueryProtectedHealthCheckSupport,
         Request, ResponseContent, ResponseStatus, SetHealthCheck, SetProtectedHealthCheck,
         WorkerResponse, request::RequestType, response_content::ContentType,
@@ -57,9 +57,10 @@ use sozu_command_lib::{
     },
     state::ConfigState,
 };
+use sozu_lib::{clock, health_check::validate_tls_client, system_roots};
 
 use crate::command::{
-    requests::{AuditErrorCode, ReloadAudit, audit_protected_health_check},
+    requests::{AuditErrorCode, ReloadAudit, audit_protected_health_check, judge_tls_client},
     server::{MessageClient, Server, ServerState, UNCONFIRMED_WORKER_EXIT, WorkerId},
     sessions::{ClientIdentity, ClientSession, OptionalClient, sanitize_for_audit_kv},
     tasks::{
@@ -234,10 +235,14 @@ impl ProtectedRuntime {
         }
         match request {
             RequestType::AddCluster(cluster) => self.is_busy(&cluster.cluster_id),
-            // A unix backend may not share a cluster with a health check port:
+            // A unix backend may not share a cluster with a health check that has a port
+            // or verifies the IP address of its backends:
             // the workers validated that at prepare time, so it cannot change
             // before the commit.
             RequestType::AddUnixBackend(backend) => self.is_busy(&backend.cluster_id),
+            RequestType::AddBackend(backend) if backend.unix_path.is_some() => {
+                self.is_busy(&backend.cluster_id)
+            }
             RequestType::SetHealthCheck(set) => self.is_busy(&set.cluster_id),
             RequestType::SetProtectedHealthCheck(set) => self.is_busy(&set.cluster_id),
             RequestType::RemoveHealthCheck(cluster) | RequestType::RemoveCluster(cluster) => {
@@ -251,13 +256,13 @@ impl ProtectedRuntime {
     }
 
     /// An ordinary (non-protected) order rewrote the health check of `cluster`
-    /// with `headers`: the held values survive only when `headers` names
-    /// exactly the headers they were issued for.
-    pub(crate) fn ordinary_change(&mut self, cluster: &str, headers: &[HealthCheckHeader]) {
+    /// with `config`, or removed it: the held values survive only when they
+    /// were issued for such a check (`ProtectedHeaderSet::authorizes`).
+    pub(crate) fn ordinary_change(&mut self, cluster: &str, config: Option<&HealthCheckConfig>) {
         let Some(held) = self.journal.effective(cluster) else {
             return;
         };
-        if !headers.is_empty() && held.satisfies(headers) {
+        if config.is_some_and(|config| !config.headers.is_empty() && held.authorizes(config)) {
             return;
         }
         match self.journal.propose(cluster, ProtectedHeaderChange::Remove) {
@@ -282,23 +287,42 @@ impl ProtectedRuntime {
         if !self.active.is_empty() || !self.cold_start_settled() {
             return Err(TransferError::Pending);
         }
-        ProtectedTransfer::export(&self.journal, self.key.as_ref(), cluster_headers(state))
+        ProtectedTransfer::export(&self.journal, self.key.as_ref(), cluster_checks(state))
     }
 
     /// The runtime a new main process builds from a transfer, once `state`
     /// names exactly what it carries. No fence survives a hand-over.
+    ///
+    /// The process that hands over may predate the bound that
+    /// `ProtectedHeaderSet::authorizes` puts on a request. A worker started from now
+    /// on refuses values that exceed it, so they are dropped here: that is no reason to
+    /// refuse the hand-over. The workers of the former process keep what they hold.
     pub(crate) fn import_from_upgrade(
         transfer: ProtectedTransfer,
         state: &ConfigState,
     ) -> Result<Self, TransferError> {
-        let (key, journal) = transfer.restore(cluster_headers(state))?;
-        Ok(Self {
+        let (key, journal) = transfer.restore(cluster_checks(state))?;
+        let mut runtime = Self {
             journal,
             key,
             active: HashMap::new(),
             exit_fences: HashMap::new(),
             cold: ColdStart::Settled,
-        })
+        };
+        for (cluster, config) in &state.clusters {
+            let Some(config) = &config.health_check else {
+                continue;
+            };
+            let held = runtime.journal.effective(cluster);
+            if held.is_some_and(|held| held.is_for(config) && !held.authorizes(config)) {
+                warn!(
+                    "the health check of cluster {} no longer fits in one HTTP/2 frame with the values of its headers: they are dropped",
+                    cluster
+                );
+                runtime.ordinary_change(cluster, Some(config));
+            }
+        }
+        Ok(runtime)
     }
 
     /// What a fresh worker must be given before it may answer `Status`: the
@@ -313,7 +337,7 @@ impl ProtectedRuntime {
         if !self.active.is_empty() {
             return Err(TransferError::Pending);
         }
-        self.journal.confirmed_bootstrap(cluster_headers(state))
+        self.journal.confirmed_bootstrap(cluster_checks(state))
     }
 
     /// Whether a main upgrade can hand this runtime over exactly.
@@ -340,36 +364,31 @@ impl ProtectedRuntime {
     }
 }
 
-/// The header metadata `state` holds for each cluster: the authority a
+/// The health check `state` holds for each cluster: the authority a
 /// transferred set is checked against.
-fn cluster_headers<'a>(
+fn cluster_checks<'a>(
     state: &'a ConfigState,
-) -> impl Fn(&str) -> Option<&'a [HealthCheckHeader]> + 'a {
+) -> impl Fn(&str) -> Option<&'a HealthCheckConfig> + 'a {
     |cluster| {
         state
             .clusters
             .get(cluster)
             .and_then(|cluster| cluster.health_check.as_ref())
-            .map(|config| config.headers.as_slice())
     }
 }
 
-/// The cluster and header metadata an ordinary order rewrites, for
+/// The cluster an ordinary order rewrites and its new health check, for
 /// [`ProtectedRuntime::ordinary_change`].
 pub(crate) fn ordinary_health_check_change(
     request: &RequestType,
-) -> Option<(&str, &[HealthCheckHeader])> {
+) -> Option<(&str, Option<&HealthCheckConfig>)> {
     match request {
-        RequestType::AddCluster(cluster) => Some((
-            &cluster.cluster_id,
-            cluster
-                .health_check
-                .as_ref()
-                .map_or(&[][..], |config| &config.headers),
-        )),
-        RequestType::SetHealthCheck(set) => Some((&set.cluster_id, &set.config.headers)),
+        RequestType::AddCluster(cluster) => {
+            Some((&cluster.cluster_id, cluster.health_check.as_ref()))
+        }
+        RequestType::SetHealthCheck(set) => Some((&set.cluster_id, Some(&set.config))),
         RequestType::RemoveHealthCheck(cluster) | RequestType::RemoveCluster(cluster) => {
-            Some((cluster, &[]))
+            Some((cluster, None))
         }
         _ => None,
     }
@@ -1178,6 +1197,15 @@ fn begin_change(
         conclude_err(server, client, origin, reason);
         return;
     }
+    // A configuration file says more than this check: a system without roots does not
+    // end its reload, nor the start.
+    let needs_roots = matches!(origin, Origin::Order(_));
+    let verdict = validate_tls_client(&order.config, clock::tls_time(), system_roots::shared);
+    if let Err(reason) = judge_tls_client(&cluster, verdict, needs_roots) {
+        origin.blame(AuditErrorCode::InvalidInput);
+        conclude_err(server, client, origin, reason);
+        return;
+    }
     if server.protected.key.is_none() {
         match FingerprintKey::generate() {
             Ok(key) => server.protected.key = Some(key),
@@ -1881,8 +1909,9 @@ mod tests {
         channel::{Channel, delimiter_size},
         config::Config,
         proto::command::{
-            AddBackend, Cluster, HealthCheckHeader, HealthCheckHeaderValue,
-            ProtectedHealthCheckReply, Response, ResponseContent, RunState, WorkerRequest,
+            AddBackend, BackendTlsConfig, BackendTlsVerification, Cluster, HealthCheckHeader,
+            HealthCheckHeaderValue, HealthCheckMode, ProtectedHealthCheckReply, Response,
+            ResponseContent, RunState, WorkerRequest,
         },
         ready::Ready,
         scm_socket::ScmSocket,
@@ -2337,6 +2366,13 @@ mod tests {
                 .unwrap_or_default()
         }
 
+        fn main_config(&self) -> HealthCheckConfig {
+            let check = self.hub.server.state.clusters[CLUSTER]
+                .health_check
+                .as_ref();
+            check.cloned().expect("a health check")
+        }
+
         /// Everything an observer of the main process can read, as one string.
         fn observable(&mut self) -> String {
             let responses = format!("{:?}", self.responses());
@@ -2752,6 +2788,32 @@ mod tests {
         assert!(!rig.hub.server.protected.is_active(CLUSTER));
     }
 
+    /// `AddBackend` can carry a `unix_path` too: it must wait for the change in flight,
+    /// whose check may need the address or the port of every backend.
+    ///
+    /// TO SEE THIS RED: leave the arm of `AddBackend` out of `ProtectedRuntime::blocks`.
+    #[test]
+    fn a_unix_backend_waits_for_the_change_in_flight_whichever_order_adds_it() {
+        let mut rig = rig(1);
+        rig.workers[0].holds = Some(ProtectedHealthCheckPhase::ProtectedHealthCheckCommit);
+        rig.begin(order(&[("Authorization", SECRET)]));
+        rig.pump();
+        let protected = &rig.hub.server.protected;
+        assert!(protected.is_active(CLUSTER));
+        let backend = |cluster: &str, unix_path: Option<&str>| AddBackend {
+            cluster_id: cluster.to_owned(),
+            unix_path: unix_path.map(ToOwned::to_owned),
+            ..Default::default()
+        };
+        let path = Some("/run/app.sock");
+        assert!(protected.blocks(&RequestType::AddUnixBackend(backend(CLUSTER, path))));
+        assert!(protected.blocks(&RequestType::AddBackend(backend(CLUSTER, path))));
+        assert!(!protected.blocks(&RequestType::AddBackend(backend(CLUSTER, None))));
+        assert!(!protected.blocks(&RequestType::AddBackend(backend("other", path))));
+        rig.workers[0].release_held();
+        rig.pump();
+    }
+
     /// The message of the last answer the client received that is not a
     /// progress report.
     fn final_message(rig: &mut Rig) -> Option<String> {
@@ -3161,15 +3223,129 @@ mod tests {
         rig.begin(order(&[("Authorization", SECRET)]));
         rig.pump();
         assert_eq!(rig.final_status(), Some(ResponseStatus::Ok));
-        let kept = rig.main_headers();
+        let kept = rig.main_config();
 
-        rig.hub.server.protected.ordinary_change(CLUSTER, &kept);
+        rig.hub
+            .server
+            .protected
+            .ordinary_change(CLUSTER, Some(&kept));
         assert!(rig.hub.server.protected.held_values(CLUSTER).is_some());
 
         let mut renamed = kept.to_owned();
-        renamed[0].name = "X-Other".to_owned();
-        rig.hub.server.protected.ordinary_change(CLUSTER, &renamed);
+        renamed.headers[0].name = "X-Other".to_owned();
+        rig.hub
+            .server
+            .protected
+            .ordinary_change(CLUSTER, Some(&renamed));
         assert!(rig.hub.server.protected.held_values(CLUSTER).is_none());
+    }
+
+    /// An order for a backend verified by name, over HTTPS.
+    fn https_order() -> SetProtectedHealthCheck {
+        let mut order = order(&[("Authorization", SECRET)]);
+        order.config.mode = HealthCheckMode::Https as i32;
+        order.config.tls = Some(BackendTlsConfig {
+            server_name: Some("app.internal".to_owned()),
+            verification: Some(BackendTlsVerification::CaCertificates as i32),
+            ca_certificates: vec![include_str!("../../../lib/assets/mtls/ca-cert.pem").to_owned()],
+        });
+        order
+    }
+
+    /// The main process builds the TLS client before it asks any worker to.
+    ///
+    /// TO SEE THIS RED: leave `validate_tls_client` out of `begin_protected_health_check`.
+    #[test]
+    fn a_tls_client_that_no_worker_can_build_is_refused_before_any_is_asked() {
+        let mut rig = rig(1);
+        let mut order = https_order();
+        order.config.tls.as_mut().unwrap().ca_certificates = vec![
+            include_str!("../../../lib/assets/tests/certificate-two-signature-algorithms.pem")
+                .to_owned(),
+        ];
+        rig.begin(order);
+        rig.pump();
+        assert_eq!(rig.final_status(), Some(ResponseStatus::Failure));
+        let message = final_message(&mut rig).expect("a reason");
+        assert!(message.contains("cannot be a trust anchor"), "{message}");
+        assert!(rig.workers[0].sequence.is_empty(), "no worker was asked");
+        assert!(!rig.hub.server.protected.is_active(CLUSTER));
+    }
+
+    /// An ordinary order that keeps the headers of a check, and reaches the backends
+    /// another way, loses the values in the main process and in the workers alike.
+    ///
+    /// TO SEE THIS RED: ask `ProtectedHeaderSet::satisfies` in
+    /// `ProtectedRuntime::ordinary_change`, or in `BackendMap::set_health_check_config`.
+    #[test]
+    fn an_ordinary_rewrite_keeps_the_values_only_for_the_same_backends() {
+        type Edit = fn(&mut HealthCheckConfig);
+        let rewrites: [(&str, bool, Edit); 6] = [
+            ("thresholds", true, |config| config.unhealthy_threshold = 1),
+            ("cleartext", false, |config| {
+                config.mode = HealthCheckMode::Http as i32;
+                config.tls = None;
+            }),
+            ("no name", false, |config| {
+                config.tls.as_mut().unwrap().server_name = None
+            }),
+            ("another name", false, |config| {
+                config.tls.as_mut().unwrap().server_name = Some("other.internal".to_owned())
+            }),
+            ("other authorities", false, |config| {
+                let pem = &mut config.tls.as_mut().unwrap().ca_certificates[0];
+                *pem = pem.repeat(2);
+            }),
+            ("a path that leaves them no room", false, |config| {
+                config.uri = format!("/{}", "a".repeat(16_384 - 60))
+            }),
+        ];
+        for (what, is_kept, edit) in rewrites {
+            let mut rig = rig(1);
+            rig.begin(https_order());
+            rig.pump();
+            assert_eq!(rig.final_status(), Some(ResponseStatus::Ok));
+            assert!(rig.workers[0].held_values().is_some());
+
+            let mut config = rig.main_config();
+            edit(&mut config);
+            rig.workers[0]
+                .backends
+                .set_health_check_config(CLUSTER, Some(config.to_owned()));
+            rig.hub
+                .server
+                .protected
+                .ordinary_change(CLUSTER, Some(&config));
+            let in_main = rig.hub.server.protected.held_values(CLUSTER).is_some();
+            let in_worker = rig.workers[0].held_values().is_some();
+            assert_eq!((in_main, in_worker), (is_kept, is_kept), "{what}");
+        }
+    }
+
+    /// An older main process may hold values that no longer fit beside the `uri`. The
+    /// new one takes the hand-over without them, and can start its workers.
+    ///
+    /// TO SEE THIS RED: keep them in `ProtectedRuntime::import_from_upgrade`.
+    #[test]
+    fn a_hand_over_leaves_behind_only_the_values_that_no_longer_fit() {
+        for (uri_len, is_kept) in [(1, true), (16_384 - 60, false)] {
+            let mut rig = rig(1);
+            rig.begin(https_order());
+            rig.pump();
+            assert_eq!(rig.final_status(), Some(ResponseStatus::Ok));
+            let state = &mut rig.hub.server.state;
+            let cluster = state.clusters.get_mut(CLUSTER).expect("the cluster");
+            cluster.health_check.as_mut().expect("its check").uri = "/".repeat(uri_len);
+
+            let state = &rig.hub.server.state;
+            let transfer = rig.hub.server.protected.export_for_upgrade(state);
+            let transfer = transfer.expect("what is held is handed over");
+            let runtime = ProtectedRuntime::import_from_upgrade(transfer, state)
+                .expect("the new process starts");
+            assert_eq!(runtime.held_values(CLUSTER).is_some(), is_kept);
+            let plan = runtime.bootstrap_plan(state).expect("workers can start");
+            assert_eq!(plan.is_some(), is_kept);
+        }
     }
 
     #[test]
@@ -3767,7 +3943,7 @@ mod tests {
         assert_eq!(snapshot_refusal(&rig), None);
 
         // An ordinary rewrite drops the values: nothing is held any more.
-        rig.hub.server.protected.ordinary_change(CLUSTER, &[]);
+        rig.hub.server.protected.ordinary_change(CLUSTER, None);
         assert!(rig.hub.server.protected.held_values(CLUSTER).is_none());
     }
 

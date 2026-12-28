@@ -191,9 +191,9 @@ fn a_drawing_and_a_value_of_the_reader_are_accepted() {
 /// Each connector and each exporter is left out of the builds without its own
 /// feature, and checked in the others.
 ///
-/// TO SEE THIS RED: give `connector-pki` without `connector-pulsar` to Cargo, or
-/// `exporter-prometheus` without `exporter-pulsar`, and remove `SERVICES` from
-/// `needs_a_feature`.
+/// TO SEE THIS RED: with `--no-default-features --features crypto-aws-lc-rs`, give
+/// `connector-pki` without `connector-pulsar` to Cargo, or `exporter-prometheus`
+/// without `exporter-pulsar`, and remove `SERVICES` from `needs_a_feature`.
 #[test]
 fn a_service_needs_its_own_feature() {
     let needs = |command: &str| needs_a_feature(&words(command).expect("the words"));

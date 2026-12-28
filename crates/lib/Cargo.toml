@@ -50,6 +50,7 @@ rcgen = { workspace = true }
 regex = { workspace = true }
 ring = { workspace = true, optional = true }
 rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
 rustls-openssl = { workspace = true, optional = true }
 rustls-webpki = { workspace = true }
 rusty_ulid = { workspace = true }
@@ -109,8 +110,8 @@ harness = false
 [features]
 # `crypto-aws-lc-rs` is enabled by default so `cargo {build,test} -p
 # sozu-lib` (no explicit features) compiles out of the box, with the same
-# provider as the `sozu` binary's own `default = ["jemallocator",
-# "crypto-aws-lc-rs", "simd"]` in `crates/bin/Cargo.toml`. Both must name the same one:
+# provider as the `sozu` binary's own `default`, which has `crypto-aws-lc-rs`
+# too, in `crates/bin/Cargo.toml`. Both must name the same one:
 # a workspace-wide `cargo build` or `cargo test --workspace` unifies this
 # crate's features across every member, and a ring default here would
 # join the binary's aws-lc-rs and win the chain below. CI matrix jobs pass

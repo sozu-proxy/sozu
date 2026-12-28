@@ -50,10 +50,14 @@ BuildRoot:	%{_tmppath}/%{name}-%{version}-%{release}-root
 # rather than a system AWS-LC that OPENSSL_DIR or pkg-config would expose.
 export AWS_LC_SYS_USE_SYSTEM=0
 export AWS_LC_FIPS_SYS_USE_SYSTEM=0
+# The same for the zlib of the locked libz-sys, which the Pulsar commands need.
+export LIBZ_SYS_STATIC=1
 # `-p sozu`: built with the other default members, `sozu-lib` would carry the
 # test hooks that `sozu-e2e` turns on.
+# The connector and exporter commands link aws-lc-rs, so only the package that
+# has it as its provider gets them.
 %if %{with crypto_aws_lc_rs}
-cargo build -p sozu --release --no-default-features --features jemallocator,simd,crypto-aws-lc-rs
+cargo build -p sozu --release --no-default-features --features jemallocator,simd,crypto-aws-lc-rs,connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar
 %endif
 %if %{with crypto_ring}
 cargo build -p sozu --release --no-default-features --features jemallocator,simd,crypto-ring

@@ -2000,6 +2000,57 @@ enum HealthCheckMode {
     // non-empty `accepted_statuses` is refused. A peer that predates this
     // field ignores it and runs the HTTP probe instead.
     HEALTH_CHECK_MODE_TCP = 1;
+    // The HTTP probe inside TLS, set up as `HealthCheckConfig.tls` says.
+    // A value of its own, not HTTP beside `tls`, so that a peer that predates
+    // it cannot downgrade the probe: such a peer skips the unknown `tls` field
+    // and, in HTTP mode, would send the request and its headers in cleartext.
+    // It refuses a mode number it does not know, and sends nothing.
+    HEALTH_CHECK_MODE_HTTPS = 2;
+    // Healthy iff a TLS handshake, set up as `HealthCheckConfig.tls` says,
+    // completes within `timeout`. No request is sent. The same fields as in
+    // TCP mode are refused. A value of its own for the reason given on HTTPS:
+    // a peer that predates it refuses the check instead of testing only TCP.
+    HEALTH_CHECK_MODE_TLS = 3;
+}
+
+// What the TLS client of a probe holds the backend's certificate against.
+enum BackendTlsVerification {
+    // The trust store of the system each worker runs on, read when it starts.
+    // An absent value means the same.
+    BACKEND_TLS_VERIFICATION_SYSTEM_ROOTS = 0;
+    // `ca_certificates`, and nothing else.
+    BACKEND_TLS_VERIFICATION_CA_CERTIFICATES = 1;
+    // Nothing: any certificate passes, so the probe does not say who answered.
+    // Refused beside custom `headers`, which it would give to anyone.
+    BACKEND_TLS_VERIFICATION_NONE = 2;
+}
+
+// The TLS client of a probe.
+//
+// A peer that predates a field of this message skips it, and modes HTTPS and
+// TLS only protect against the peers that predate the message itself. A later
+// field that makes the verification stricter needs its own guard: a new mode,
+// a new `verification` value, or anything else such a peer refuses.
+message BackendTlsConfig {
+    // Name the certificate must be valid for, also sent as SNI and as the
+    // `Host` or `:authority` of the request. A DNS name without a wildcard, a
+    // trailing dot nor an IP address. Absent: the certificate must be valid
+    // for the IP address the probe dials (an `iPAddress` subject alternative
+    // name) and no SNI is sent; refused beside a backend with a `unix_path`,
+    // which has none, unless `verification` is NONE.
+    optional string server_name = 1;
+    // An unknown value is refused, never read as another one.
+    optional BackendTlsVerification verification = 2;
+    // PEM certificates of the authorities to trust, 64 KiB at most in total.
+    // Set if and only if `verification` is CA_CERTIFICATES. Holds nothing but
+    // certificates: a private key is refused.
+    repeated string ca_certificates = 3;
+}
+
+// What the TLS client of an HTTPS probe offers with ALPN, and speaks.
+enum HealthCheckAlpn {
+    HEALTH_CHECK_ALPN_HTTP_1_1 = 0;
+    HEALTH_CHECK_ALPN_H2 = 1;
 }
 
 // An inclusive range of HTTP status codes, `start <= end`, both within
@@ -2041,7 +2092,7 @@ enum HealthCheckMethod {
 
 message HealthCheckConfig {
     // Request target of the HTTP probe; must start with `/`. Ignored in
-    // `TCP` mode. Kept `required` on the wire for compatibility with
+    // `TCP` and `TLS` modes. Kept `required` on the wire for compatibility with
     // peers that predate `mode`.
     required string uri = 1;
     required uint32 interval = 2 [default = 10];
@@ -2054,7 +2105,7 @@ message HealthCheckConfig {
     // Probe mode. Absent decodes as `HTTP`, the behaviour of peers that
     // predate this field.
     required HealthCheckMode mode = 7 [default = HEALTH_CHECK_MODE_HTTP];
-    // HTTP mode: the response statuses that count as healthy. When
+    // HTTP and HTTPS modes: the response statuses that count as healthy. When
     // non-empty it replaces `expected_status`, which must then be `0`.
     repeated HttpStatusRange accepted_statuses = 8;
     // Port the probe dials, in `1..=65535`; unset = the backend's data
@@ -2064,7 +2115,8 @@ message HealthCheckConfig {
     // data port.
     optional uint32 port = 9;
     // Extra request header fields of the HTTP probe (typically
-    // `Authorization`), in the order they are sent. Refused in `TCP` mode, with
+    // `Authorization`), in the order they are sent. Refused in `TCP` and `TLS`
+    // modes, beside a `tls.verification` of NONE, with
     // more than 32 entries, with a duplicate name (compared case-insensitively),
     // with a name that is not an RFC 9110 `token` or that begins with `:` or is
     // one of `host`, `connection`, `keep-alive`, `proxy-connection`,
@@ -2081,10 +2133,15 @@ message HealthCheckConfig {
     // A peer that predates this field ignores it, probes without the headers,
     // and drops them when it re-emits the state.
     repeated HealthCheckHeader headers = 10;
-    // HTTP mode: method of the probe's request. Absent = `GET`. Refused in
-    // `TCP` mode, which sends no request. A peer that predates this field
+    // HTTP and HTTPS modes: method of the probe's request. Absent = `GET`.
+    // Refused in `TCP` and `TLS` modes, which send no request. A peer that predates this field
     // ignores it and sends `GET`.
     optional HealthCheckMethod method = 12;
+    // The TLS client of the probe: set if and only if `mode` is HTTPS or TLS.
+    optional BackendTlsConfig tls = 11;
+    // HTTPS mode: the HTTP version of the probe. Absent follows
+    // `Cluster.http2`, like a cleartext probe. Refused in the other modes.
+    optional HealthCheckAlpn alpn = 13;
     // The probe wire format is derived from `Cluster.http2` (the same
     // backend-capability hint the mux router reads). When the cluster
     // sets `http2 = true`, the probe sends the HTTP/2 connection

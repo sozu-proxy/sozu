@@ -190,7 +190,10 @@ jobs:
           echo "epoch=${SDE}" >> "${GITHUB_OUTPUT}"
 
       - name: Build sozu (release)
+        id: build
         env:
+          TARGET: ${{ matrix.target }}
+          PROVIDER: ${{ matrix.provider }}
           SOURCE_DATE_EPOCH: ${{ steps.sde.outputs.epoch }}
           # aws-lc-sys and aws-lc-fips-sys link a system AWS-LC instead of
           # the vendored one when `OPENSSL_DIR` or pkg-config exposes one
@@ -200,10 +203,22 @@ jobs:
           # is in the ring or openssl graphs, where the variables are inert.
           AWS_LC_SYS_USE_SYSTEM: '0'
           AWS_LC_FIPS_SYS_USE_SYSTEM: '0'
+          # The same for zlib, which the Pulsar commands need: the binary has
+          # that of the locked libz-sys and does not load `libz.so.1`.
+          LIBZ_SYS_STATIC: '1'
         run: |
-          cargo build --locked --release -p sozu \
-            --no-default-features --features jemallocator,simd,${{ matrix.provider }} \
-            --target ${{ matrix.target }}
+          set -euo pipefail
+          # The connector and exporter commands link aws-lc-rs, so only the
+          # artefacts that have it as their provider get them.
+          case "${PROVIDER}" in
+            crypto-aws-lc-rs | fips) commands=,connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar ;;
+            crypto-ring | crypto-openssl) commands= ;;
+            *) echo "::error::unknown provider: ${PROVIDER}"; exit 1 ;;
+          esac
+          cargo build --locked --release -p sozu --no-default-features \
+            --features "jemallocator,simd,${PROVIDER}${commands}" \
+            --target "${TARGET}"
+          echo "commands=${commands}" >> "${GITHUB_OUTPUT}"
 
       - name: Strip binary
         run: strip target/${{ matrix.target }}/release/sozu
@@ -213,6 +228,7 @@ jobs:
           VERSION: ${{ needs.preflight.outputs.version }}
           TARGET: ${{ matrix.target }}
           PROVIDER: ${{ matrix.provider }}
+          COMMANDS: ${{ steps.build.outputs.commands }}
           SOURCE_DATE_EPOCH: ${{ steps.sde.outputs.epoch }}
         run: |
           set -euo pipefail
@@ -233,6 +249,10 @@ jobs:
           # Corresponding-source pointer for downstream redistributors who
           # mirror only the tarball (AGPL §6, LGPL §4). The GitHub Release
           # auto-attaches a source archive; this pointer survives mirror.
+          connectors=''
+          if [ -n "${COMMANDS}" ]; then
+            connectors=$'\n  - sozu-client (crates/client/) and the connectors (crates/connectors/) — Apache-2.0'
+          fi
           cat > "${STAGE}/SOURCE.txt" <<EOF
           Sōzu source code corresponding to this binary tarball is available at:
 
@@ -242,14 +262,17 @@ jobs:
           The 'sozu' binary contains:
             - sozu-lib (crates/lib/) and sozu (crates/bin/) — AGPL-3.0-or-later
             - sozu-command-lib (crates/command/) — LGPL-3.0-or-later
+            - kawa (crates/kawa/) — Apache-2.0
+            - poule (crates/poule/) — MIT${connectors}
 
           The full AGPL-3.0 license text is in this archive as LICENSE-AGPL3.
           The full LGPL-3.0 license text is in this archive as LICENSE-LGPL3.
+          The other license texts are in the source code, in the directory of each crate.
 
           Build configuration:
             - target: ${TARGET}
             - crypto provider feature: ${PROVIDER}
-            - cargo features: jemallocator,simd,${PROVIDER}
+            - cargo features: jemallocator,simd,${PROVIDER}${COMMANDS}
           EOF
           # Reproducibility best-effort: pin tar mtimes to
           # SOURCE_DATE_EPOCH and use a stable owner/sort.

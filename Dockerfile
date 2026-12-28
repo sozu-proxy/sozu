@@ -45,9 +45,11 @@ RUN case "${CRYPTO_PROVIDER}" in \
 # aws-lc-sys and aws-lc-fips-sys link a system AWS-LC instead of building the
 # vendored one whenever `OPENSSL_DIR` or pkg-config points at an install that
 # passes their probe; `0` skips that detection, so the image always carries
-# the AWS-LC of the locked crate version.
+# the AWS-LC of the locked crate version. `LIBZ_SYS_STATIC=1` does the same for
+# zlib, which the Pulsar commands need.
 ENV AWS_LC_SYS_USE_SYSTEM=0 \
-  AWS_LC_FIPS_SYS_USE_SYSTEM=0
+  AWS_LC_FIPS_SYS_USE_SYSTEM=0 \
+  LIBZ_SYS_STATIC=1
 
 COPY . /usr/src/sozu
 WORKDIR /usr/src/sozu
@@ -69,7 +71,16 @@ ARG CARGO_PROFILE_RELEASE_CODEGEN_UNITS
 
 # `-p sozu`: Cargo unifies features over the packages it builds together, and
 # `sozu-e2e`, another default member, turns on the test hooks of `sozu-lib`.
-RUN cargo build -p sozu --release --frozen --no-default-features --features jemallocator,simd,${CRYPTO_PROVIDER}
+#
+# The connector and exporter commands link aws-lc-rs, so only the images that
+# have it as their provider get them.
+RUN case "${CRYPTO_PROVIDER}" in \
+  crypto-aws-lc-rs | fips) commands=,connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar ;; \
+  crypto-ring | crypto-openssl) commands= ;; \
+  *) echo "unknown CRYPTO_PROVIDER: ${CRYPTO_PROVIDER}" >&2; exit 1 ;; \
+  esac; \
+  cargo build -p sozu --release --frozen --no-default-features \
+    --features "jemallocator,simd,${CRYPTO_PROVIDER}${commands}"
 
 FROM alpine:${ALPINE_VERSION} AS bin
 

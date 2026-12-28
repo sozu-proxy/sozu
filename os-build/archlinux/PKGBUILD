@@ -33,9 +33,20 @@ build() {
   cd "$srcdir/$_gitname"
 
   # Build the vendored AWS-LC of the locked aws-lc-sys (or aws-lc-fips-sys)
-  # rather than a system AWS-LC that OPENSSL_DIR or pkg-config would expose.
-  export AWS_LC_SYS_USE_SYSTEM=0 AWS_LC_FIPS_SYS_USE_SYSTEM=0
-  cargo build --release -p sozu --locked --no-default-features --features "jemallocator,simd,${_crypto_provider}"
+  # rather than a system AWS-LC that OPENSSL_DIR or pkg-config would expose, and
+  # the zlib of the locked libz-sys, which the Pulsar commands need.
+  export AWS_LC_SYS_USE_SYSTEM=0 AWS_LC_FIPS_SYS_USE_SYSTEM=0 LIBZ_SYS_STATIC=1
+
+  # The connector and exporter commands link aws-lc-rs, so only the packages
+  # that have it as their provider get them.
+  local commands
+  case "${_crypto_provider}" in
+    crypto-aws-lc-rs | fips) commands=,connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar ;;
+    crypto-ring | crypto-openssl) commands= ;;
+    *) echo "unknown _crypto_provider: ${_crypto_provider}" >&2; exit 1 ;;
+  esac
+  cargo build --release -p sozu --locked --no-default-features \
+    --features "jemallocator,simd,${_crypto_provider}${commands}"
 }
 
 package() {

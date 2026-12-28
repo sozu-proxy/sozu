@@ -13,7 +13,8 @@ use sozu_command_lib::{
     },
     config::{
         DEFAULT_BACKEND_WEIGHT, ForwardedHeadersMode, HEALTH_CHECK_MAX_HEADER_BYTES,
-        ListenerBuilder, parse_http_status_range, parse_redirect_policy, parse_redirect_scheme,
+        HealthCheckTlsOptions, ListenerBuilder, health_check_tls_notice, parse_http_status_range,
+        parse_redirect_policy, parse_redirect_scheme, read_health_check_ca_file,
         validate_health_check_config, validate_health_check_header_values,
     },
     logging::eprint_line,
@@ -122,6 +123,11 @@ impl TryFrom<HealthCheckCmd> for HealthCheckSet {
             port,
             method,
             header_files,
+            tls,
+            sni,
+            ca_file,
+            verify,
+            alpn,
         } = cmd
         else {
             return Err(CtlError::Failure(
@@ -137,7 +143,7 @@ impl TryFrom<HealthCheckCmd> for HealthCheckSet {
             .iter()
             .map(|spec| parse_header_file(spec))
             .collect::<Result<Vec<_>, _>>()?;
-        let config = HealthCheckConfig {
+        let mut config = HealthCheckConfig {
             uri,
             interval,
             timeout,
@@ -155,10 +161,20 @@ impl TryFrom<HealthCheckCmd> for HealthCheckSet {
                 })
                 .collect(),
             method: method.map(|method| HealthCheckMethod::from(method) as i32),
+            tls: None,
+            alpn: None,
         };
-        if let Err(reason) = validate_health_check_config(&config) {
-            return Err(CtlError::Failure(reason.to_owned()));
-        }
+        let options = HealthCheckTlsOptions {
+            tls,
+            sni,
+            ca_certificates: ca_file.as_deref().map(read_ca_file).transpose()?,
+            verify: verify.map(Into::into),
+            alpn: alpn.map(Into::into),
+        };
+        options
+            .apply_to(&mut config)
+            .and_then(|()| validate_health_check_config(&config))
+            .map_err(|reason| CtlError::Failure(reason.to_owned()))?;
         let from_stdin = header_files
             .iter()
             .filter(|(_, source)| matches!(source, HeaderSource::Stdin))
@@ -174,6 +190,13 @@ impl TryFrom<HealthCheckCmd> for HealthCheckSet {
             header_files,
         })
     }
+}
+
+/// Read the authorities of `--ca-file`. A diagnostic never quotes the contents: the
+/// file may be a private key given by mistake.
+fn read_ca_file(path: &Path) -> Result<String, CtlError> {
+    read_health_check_ca_file(path)
+        .map_err(|error| CtlError::Failure(format!("could not read --ca-file: {error}")))
 }
 
 /// Split a `--header-file NAME=PATH` at its first `=`, which a header name
@@ -782,6 +805,9 @@ impl CommandManager {
                 "health check timeout ({}s) >= interval ({}s), checks may overlap",
                 config.timeout, config.interval
             );
+        }
+        if let Some(notice) = health_check_tls_notice(&config) {
+            warn!("{}", notice);
         }
         if header_files.is_empty() {
             return self.send_request(
@@ -2657,6 +2683,109 @@ mod tests {
         let refused = method(&["--mode", "tcp", "--method", "HEAD"])
             .expect_err("a TCP probe sends no request");
         assert!(refused.contains("HTTP mode only"), "{refused}");
+    }
+
+    /// The flags of a probe inside TLS, and what they become. No diagnostic quotes the
+    /// file that `--ca-file` names.
+    ///
+    /// TO SEE THIS RED: give `HealthCheckTlsOptions` the defaults in
+    /// `HealthCheckSet::try_from`, or do not bound `read_ca_file`.
+    #[test]
+    fn health_check_set_carries_the_tls_client() {
+        use clap::Parser;
+        use sozu_command_lib::proto::command::{BackendTlsVerification, HealthCheckAlpn};
+
+        use crate::cli::{Args, ClusterCmd, SubCmd};
+
+        let set = |extra: &[&str]| {
+            let mut argv = vec!["sozu", "cluster", "health-check", "set", "--id", "app"];
+            argv.extend_from_slice(extra);
+            let args = Args::try_parse_from(argv).expect("clap accepts the flags");
+            let SubCmd::Cluster {
+                cmd: ClusterCmd::HealthCheck { cmd },
+            } = args.cmd
+            else {
+                panic!("expected cluster health-check");
+            };
+            HealthCheckSet::try_from(cmd)
+                .map(|set| set.config)
+                .map_err(|error| error.to_string())
+        };
+        let assets = concat!(env!("CARGO_MANIFEST_DIR"), "/../lib/assets");
+        let ca = format!("{assets}/mtls/ca-cert.pem");
+        let key = format!("{assets}/tests/key-1y.pem");
+
+        let https = set(&[
+            "--tls",
+            "--sni",
+            "app.internal",
+            "--ca-file",
+            &ca,
+            "--alpn",
+            "h2",
+        ])
+        .expect("a check");
+        assert_eq!(https.mode(), HealthCheckMode::Https);
+        assert_eq!(https.alpn, Some(HealthCheckAlpn::H2 as i32));
+        let tls = https.tls.expect("a client");
+        assert_eq!(tls.server_name.as_deref(), Some("app.internal"));
+        assert_eq!(tls.verification(), BackendTlsVerification::CaCertificates);
+        assert_eq!(tls.ca_certificates, [std::fs::read_to_string(&ca).unwrap()]);
+
+        let handshake = set(&["--mode", "tcp", "--tls", "--verify", "none"]).expect("a check");
+        assert_eq!(handshake.mode(), HealthCheckMode::Tls);
+        let tls = handshake.tls.expect("a client");
+        assert_eq!(tls.verification(), BackendTlsVerification::None);
+        assert!(tls.server_name.is_none() && tls.ca_certificates.is_empty());
+
+        for extra in [&["--tls"][..], &["--tls", "--verify", "required"]] {
+            let tls = set(extra).expect("a check").tls.expect("a client");
+            assert_eq!(tls.verification(), BackendTlsVerification::SystemRoots);
+            assert!(tls.ca_certificates.is_empty(), "{extra:?}");
+        }
+
+        let directory = tempfile::tempdir().expect("a directory");
+        let large = directory.path().join("large.pem");
+        let bundle = tls_bundle_over_the_bound(&ca);
+        std::fs::write(&large, bundle).expect("writable");
+        let large = large.to_str().expect("a path");
+        for (extra, reason) in [
+            (&["--sni", "app.internal"][..], "--tls"),
+            (&["--ca-file", &ca], "--tls"),
+            (&["--mode", "https"], "--tls"),
+            (&["--mode", "tls"], "--tls"),
+            (&["--tls", "--verify", "none", "--ca-file", &ca], "no use"),
+            (
+                &["--mode", "tcp", "--tls", "--ca-file", &ca, "--alpn", "h2"],
+                "alpn",
+            ),
+            (&["--tls", "--ca-file", &key], "must hold PEM certificates"),
+            (&["--tls", "--ca-file", large], "exceeds 65536 bytes"),
+            (
+                &["--tls", "--ca-file", "/nonexistent"],
+                "could not read --ca-file",
+            ),
+            (
+                &[
+                    "--tls",
+                    "--verify",
+                    "none",
+                    "--header-file",
+                    "Authorization=/nonexistent",
+                ],
+                "headers",
+            ),
+        ] {
+            let refused = set(extra).expect_err(reason);
+            assert!(refused.contains(reason), "{extra:?}: {refused}");
+            assert!(!refused.contains("BEGIN"), "{refused}");
+        }
+    }
+
+    /// The certificate of `ca`, over and over, past what a health check may hold.
+    fn tls_bundle_over_the_bound(ca: &str) -> String {
+        let pem = std::fs::read_to_string(ca).expect("a certificate");
+        pem.repeat(sozu_command_lib::config::HEALTH_CHECK_MAX_CA_BYTES / pem.len() + 2)
     }
 
     #[test]
