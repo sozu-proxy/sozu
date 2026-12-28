@@ -704,7 +704,9 @@ impl Exchange {
 /// worker writes waits until the peer receives it.
 #[derive(Default)]
 struct Work {
-    /// How long the worker has neither read nor written a byte there.
+    /// How long the worker has neither read nor written a byte there. What an HTTP/1.1
+    /// client sends behind its request says nothing of the answer ([`World::reads_ahead`]),
+    /// and does not count.
     quiet: Duration,
     /// How long it has written none.
     mute: Duration,
@@ -731,7 +733,7 @@ struct Words {
 }
 
 impl Work {
-    fn turn(&mut self, before: Option<&ConnectionView>, after: &ConnectionView) {
+    fn turn(&mut self, before: Option<&ConnectionView>, after: &ConnectionView, ahead: bool) {
         let (read, written) = before.map_or((0, 0), |it| (it.read, it.written));
         if let Some(before) = before.filter(|it| it.held) {
             self.known = std::mem::replace(&mut self.come, before.read + before.unread);
@@ -739,7 +741,7 @@ impl Work {
         // What the worker writes once there is room may have waited for it all along.
         let choked = std::mem::replace(&mut self.choked, after.waits_for_room);
         let age = if choked { self.mute } else { Duration::ZERO };
-        if (read, written) != (after.read, after.written) {
+        if after.written > written || (after.read > read && !ahead) {
             self.quiet = Duration::ZERO;
         }
         if after.written > written {
@@ -2729,6 +2731,24 @@ impl World {
         );
     }
 
+    /// Whether all that comes from a client behind what the worker had read of it when this
+    /// turn began starts another request than the one that it owes an answer to. Over
+    /// HTTP/1.1, that gives the client no more time to take the answer. The worker is done
+    /// with an answer that it read whole, unless there is no room for the rest of it.
+    fn reads_ahead(&self, client: &Client) -> bool {
+        let Some((stream, id)) = client.streams.first_key_value() else {
+            return false;
+        };
+        let end = self.exchanges[*id].whole_at(client.peer.end_of(*stream));
+        let (known, full) = self
+            .before
+            .get(&client.id)
+            .map_or((0, false), |view| (view.read, view.waits_for_room));
+        client.version == Version::Http1
+            && end.is_some_and(|end| end <= known)
+            && (full || !self.is_read(*id))
+    }
+
     /// Whether a backend began to answer.
     fn is_begun(&self, id: usize) -> bool {
         self.exchanges[id].attempts.iter().any(|attempt| {
@@ -2760,13 +2780,17 @@ impl World {
     /// comes before it.
     fn is_in_hand(&self, id: usize) -> bool {
         let exchange = &self.exchanges[id];
-        let mut attempts = exchange.attempts.iter();
-        exchange.got.interim == exchange.answer.interim.len()
-            && attempts.any(|Attempt { link, stream, .. }| {
-                let read = self.network.connection(*link).read;
-                let end = self.links[link].peer.end_of(*stream);
-                end.is_some_and(|end| read >= end)
-            })
+        exchange.got.interim == exchange.answer.interim.len() && self.is_read(id)
+    }
+
+    /// Whether the worker read the whole answer of a backend.
+    fn is_read(&self, id: usize) -> bool {
+        let mut attempts = self.exchanges[id].attempts.iter();
+        attempts.any(|Attempt { link, stream, .. }| {
+            let read = self.network.connection(*link).read;
+            let end = self.links[link].peer.end_of(*stream);
+            end.is_some_and(|end| read >= end)
+        })
     }
 
     /// The backend ends the connection.
@@ -3837,10 +3861,14 @@ impl Harness {
                 };
             }
         }
-        let clients = world.clients.iter_mut().map(|it| (it.id, &mut it.work));
-        let links = world.links.iter_mut().map(|(id, it)| (*id, &mut it.work));
-        for (id, work) in clients.chain(links) {
-            work.turn(before.get(&id), &world.network.connection(id));
+        let clients = world.clients.iter();
+        let ahead: Vec<bool> = clients.map(|client| world.reads_ahead(client)).collect();
+        let clients = world.clients.iter_mut().zip(ahead);
+        let clients = clients.map(|(it, ahead)| (it.id, &mut it.work, ahead));
+        let links = world.links.iter_mut();
+        let links = links.map(|(id, it)| (*id, &mut it.work, false));
+        for (id, work, ahead) in clients.chain(links) {
+            work.turn(before.get(&id), &world.network.connection(id), ahead);
         }
         for (id, before) in spent {
             let written = written(world, id);
@@ -4208,4 +4236,27 @@ fn a_seed_always_does_the_same() {
     let logs = logs.lock().expect("no run panics with the lock");
     let (first, second) = logs.split_at(8);
     assert_eq!(first, second);
+}
+
+/// Reads that are ahead of the answer give an HTTP/1.1 client no more time. All the rest
+/// that the worker does there still gives some.
+#[test]
+fn a_request_behind_another_one_does_not_end_the_silence() {
+    let network = SimNetwork::new(1024, 1024);
+    let client = SocketAddr::new(CLIENT, 1);
+    let (id, _stream) = network.accept(client, client);
+    let before = network.connection(id);
+    let turn = |read, written, ahead| {
+        let mut after = before.clone();
+        (after.read, after.written) = (read, written);
+        let mut work = Work::default();
+        work.time_passes(TICK);
+        work.turn(Some(&before), &after, ahead);
+        work.quiet
+    };
+    assert_eq!(turn(0, 0, false), TICK, "nothing happened");
+    assert_eq!(turn(9, 0, true), TICK, "it read another request");
+    assert_eq!(turn(9, 0, false), Duration::ZERO, "it read this request");
+    assert_eq!(turn(0, 9, true), Duration::ZERO, "it wrote the answer");
+    assert_eq!(turn(9, 9, true), Duration::ZERO, "it did both");
 }
