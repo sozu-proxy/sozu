@@ -96,6 +96,8 @@ pub fn format_request_type(request_type: &RequestType) -> &str {
         RequestType::AddHttpsFrontendWithSilentClose(_) => "AddHttpsFrontendWithSilentClose",
         RequestType::AddHttpFrontendWithAnswer(_) => "AddHttpFrontendWithAnswer",
         RequestType::AddHttpsFrontendWithAnswer(_) => "AddHttpsFrontendWithAnswer",
+        RequestType::AddHttpFrontendWithPriority(_) => "AddHttpFrontendWithPriority",
+        RequestType::AddHttpsFrontendWithPriority(_) => "AddHttpsFrontendWithPriority",
         RequestType::RemoveHttpsFrontend(_) => "RemoveHttpsFrontend",
         RequestType::AddHttpFrontendWithHeaderPredicates(_) => {
             "AddHttpFrontendWithHeaderPredicates"
@@ -614,6 +616,7 @@ fn http_frontends_table(title: &str, frontends: &[RequestHttpFrontend]) -> Table
         "path",
         "method",
         "position",
+        "priority",
         "header_predicates",
         "tags"
     ]);
@@ -625,6 +628,8 @@ fn http_frontends_table(title: &str, frontends: &[RequestHttpFrontend]) -> Table
             frontend.path,
             frontend.method.as_deref().unwrap_or("-"),
             RulePosition::try_from(frontend.position).map_or("-", |p| p.as_str_name()),
+            // The value the router ranks by: an absent priority is 0.
+            frontend.priority.unwrap_or_default(),
             frontend.header_predicates.len(),
             format_tags_to_string(&frontend.tags)
         ));
@@ -2311,6 +2316,29 @@ mod tests {
             assert!(!rendered.contains(VALUE_SENTINEL), "{rendered}");
             assert!(!rendered.to_lowercase().contains("x-other"), "{rendered}");
         }
+    }
+
+    /// The listing shows the priority that a worker ranks each frontend by:
+    /// an operator who reads why a rule answers sees 0 for one that has none.
+    ///
+    /// To SEE THIS RED: in `http_frontends_table`, write 0 on every row, or
+    /// give a frontend without a priority another value.
+    #[test]
+    fn the_frontend_listing_shows_the_priority_of_each_frontend() {
+        let front = |priority| RequestHttpFrontend {
+            priority,
+            ..Default::default()
+        };
+        let fronts = [front(Some(10)), front(Some(-5)), front(None)];
+
+        let table = cells(&http_frontends_table("HTTP frontends", &fronts));
+
+        let column = table[0]
+            .iter()
+            .position(|title| title == "priority")
+            .expect("the listing has a priority column");
+        let listed: Vec<&str> = table[1..].iter().map(|row| row[column].as_str()).collect();
+        assert_eq!(listed, ["10", "-5", "0"]);
     }
 
     /// The cells of each row of `table`, without its header.

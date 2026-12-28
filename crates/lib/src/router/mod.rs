@@ -171,18 +171,134 @@ impl fmt::Debug for RouterError {
     }
 }
 
-/// One rule of a [`Router`] trie leaf, with the readings of its path pattern
-/// (`crates/lib/src/router/canonical_path.rs`) and the [`HostnameForm`] its hostname
-/// was declared with. Its identity is the path, method, header predicates and
-/// form: the readings follow from the path.
-pub type TreeRule = (
-    PathRule,
-    MethodRule,
-    HeaderRules,
-    Route,
-    PatternForms,
-    HostnameForm,
-);
+/// One rule of a [`Router`] trie leaf. Its identity is the path, method,
+/// header predicates and form: the readings follow from the path, and two rules
+/// that differ only by their priority or their route are one rule, added once.
+#[derive(Clone, Debug)]
+pub struct TreeRule {
+    pub path: PathRule,
+    pub method: MethodRule,
+    pub headers: HeaderRules,
+    pub route: Route,
+    /// The readings of the path pattern
+    /// (`crates/lib/src/router/canonical_path.rs`).
+    pub forms: PatternForms,
+    /// How the hostname was spelled when the rule was declared.
+    pub form: HostnameForm,
+    /// The rules of a leaf are sorted by it, the highest first
+    /// (`insert_by_priority`): see [`Router::tree`].
+    pub priority: i32,
+}
+
+impl TreeRule {
+    fn has_identity(
+        &self,
+        path: &PathRule,
+        method: &MethodRule,
+        headers: &HeaderRules,
+        form: HostnameForm,
+    ) -> bool {
+        self.path == *path
+            && self.method == *method
+            && self.headers == *headers
+            && self.form == form
+    }
+}
+
+/// One rule of the `PRE` or `POST` list of a [`Router`]. Its identity is the
+/// domain, path, method and header predicates, never its priority, as for a
+/// [`TreeRule`].
+#[derive(Clone, Debug)]
+struct ListedRule {
+    domain: DomainRule,
+    path: PathRule,
+    method: MethodRule,
+    headers: HeaderRules,
+    route: Route,
+    /// The readings of the path pattern
+    /// (`crates/lib/src/router/canonical_path.rs`).
+    forms: PatternForms,
+    /// Each list is sorted by it, the highest first ([`insert_by_priority`]).
+    priority: i32,
+}
+
+impl ListedRule {
+    fn has_identity(
+        &self,
+        domain: &DomainRule,
+        path: &PathRule,
+        method: &MethodRule,
+        headers: &HeaderRules,
+    ) -> bool {
+        self.domain == *domain
+            && self.path == *path
+            && self.method == *method
+            && self.headers == *headers
+    }
+}
+
+/// A rule of a list that [`insert_by_priority`] keeps sorted and
+/// [`select_by_priority`] reads: a trie leaf, or the `PRE` or `POST` list.
+trait Prioritized {
+    fn priority(&self) -> i32;
+}
+
+impl Prioritized for TreeRule {
+    #[inline]
+    fn priority(&self) -> i32 {
+        self.priority
+    }
+}
+
+impl Prioritized for ListedRule {
+    #[inline]
+    fn priority(&self) -> i32 {
+        self.priority
+    }
+}
+
+/// Insert `rule` after the rules of its priority and of the higher ones, which
+/// keeps `rules` sorted from the highest priority to the lowest and, within one
+/// priority, in the order the rules were added.
+fn insert_by_priority<T: Prioritized>(rules: &mut Vec<T>, rule: T) {
+    let at = rules.partition_point(|held| held.priority() >= rule.priority());
+    rules.insert(at, rule);
+    debug_assert!(
+        is_sorted_by_priority(rules),
+        "a rule must be inserted before every rule of a lower priority and after the others",
+    );
+}
+
+/// Whether [`select_by_priority`] can read `rules`.
+fn is_sorted_by_priority<T: Prioritized>(rules: &[T]) -> bool {
+    rules.is_sorted_by(|held, next| held.priority() >= next.priority())
+}
+
+/// Hand `select` the rules of the highest priority, then those of the next one
+/// while it selects none. What `select` weighs (the path, the method, the header
+/// predicates, the spelling of the hostname, the order of addition) therefore
+/// only decides between rules of one priority.
+///
+/// `rules` is sorted ([`insert_by_priority`]), so its two ends tell whether it
+/// holds one priority only. A list that no frontend gave a priority to costs
+/// that one comparison and is read whole, as it always was.
+#[inline]
+fn select_by_priority<'a, T: Prioritized, S>(
+    rules: &'a [T],
+    mut select: impl FnMut(&'a [T]) -> Option<S>,
+) -> Option<S> {
+    debug_assert!(
+        is_sorted_by_priority(rules),
+        "a list must be sorted by priority, the highest first",
+    );
+    let (first, last) = (rules.first()?, rules.last()?);
+    if first.priority() == last.priority() {
+        return select(rules);
+    }
+    rules
+        .chunk_by(|held, next| held.priority() == next.priority())
+        .find_map(select)
+}
 
 /// `Clone` lets a listener added next to a sibling on the same address take
 /// over its routes (`HttpProxy::add_listener`, `crates/lib/src/http.rs`).
@@ -194,25 +310,18 @@ pub type TreeRule = (
 /// rules that are added and removed independently.
 #[derive(Clone)]
 pub struct Router {
-    /// Each rule carries the readings of its pattern, computed when it is
-    /// added (`crates/lib/src/router/canonical_path.rs`).
-    pre: Vec<(
-        DomainRule,
-        PathRule,
-        MethodRule,
-        HeaderRules,
-        Route,
-        PatternForms,
-    )>,
+    /// Sorted like a leaf of [`Self::tree`], and so is `post`. Each rule
+    /// carries the readings of its pattern, computed when it is added
+    /// (`crates/lib/src/router/canonical_path.rs`).
+    pre: Vec<ListedRule>,
+    /// The rules of a leaf are sorted by `TreeRule::priority`, the highest
+    /// first, and rules of one priority stay in the order they were added. A
+    /// lookup relies on it: it selects among the rules of the highest priority
+    /// first, and reads those of the next one only when they have nothing for the
+    /// request. The add methods keep the order; a leaf that is changed in place
+    /// must keep it too.
     pub tree: TrieNode<Vec<TreeRule>>,
-    post: Vec<(
-        DomainRule,
-        PathRule,
-        MethodRule,
-        HeaderRules,
-        Route,
-        PatternForms,
-    )>,
+    post: Vec<ListedRule>,
     /// What the installed patterns ask of the divergence check: while one of
     /// them is rewritten by a reading, every lookup runs it. Kept by the add
     /// and remove methods; a rule pushed into `tree` directly is not counted.
@@ -240,16 +349,7 @@ enum Patterns {
 /// The rule a lookup selected, borrowed from the router.
 enum Selected<'r> {
     /// A pre or post rule.
-    Listed(
-        &'r (
-            DomainRule,
-            PathRule,
-            MethodRule,
-            HeaderRules,
-            Route,
-            PatternForms,
-        ),
-    ),
+    Listed(&'r ListedRule),
     /// A rule of the trie leaf serving the hostname.
     Tree(&'r PathRule, &'r Route),
 }
@@ -259,7 +359,7 @@ impl<'r> Selected<'r> {
     /// rule owns its own.
     fn rule(&self) -> &'r PathRule {
         match self {
-            Selected::Listed((_, path_rule, _, _, _, _)) => path_rule,
+            Selected::Listed(rule) => &rule.path,
             Selected::Tree(path_rule, _) => path_rule,
         }
     }
@@ -298,14 +398,21 @@ impl Router {
     /// [`Self::lookup`], with the request's headers for the frontends that
     /// carry header predicates (sozu-proxy/sozu#1253).
     ///
-    /// Within each of the pre list, one trie leaf and the post list, a rule
-    /// whose predicates all hold outranks every rule without predicates;
-    /// among rules of one class the historical precedence applies
+    /// Within each of the pre list, one trie leaf and the post list, the
+    /// matching rule of the highest priority answers
+    /// (sozu-proxy/sozu#1963), and a frontend without a priority has the
+    /// priority 0. Everything below only decides between rules of one
+    /// priority, and a priority never crosses from one of these lists to
+    /// another, nor from one hostname of the trie to another.
+    ///
+    /// A rule whose predicates all hold outranks every rule without
+    /// predicates; among rules of one class the historical precedence applies
     /// unchanged — declaration order for pre/post, the path/method order of
     /// the private `select_tree_rule` for the tree. A rule whose predicates do not all
     /// hold is skipped, exactly like a rule whose method does not match. A
-    /// route table without predicates therefore resolves every request as
-    /// it did before, and `headers` is never read.
+    /// route table without predicates nor priorities therefore resolves every
+    /// request as it did before, and without predicates `headers` is never
+    /// read.
     pub fn lookup_with_headers(
         &self,
         hostname: &str,
@@ -402,9 +509,13 @@ impl Router {
         }
 
         match selected {
-            Some(Selected::Listed((domain_rule, path_rule, _, _, route, _))) => Ok(
-                RouteResult::new_no_trie(hostname_b, domain_rule, path_b, path_rule, route),
-            ),
+            Some(Selected::Listed(rule)) => Ok(RouteResult::new_no_trie(
+                hostname_b,
+                &rule.domain,
+                path_b,
+                &rule.path,
+                &rule.route,
+            )),
             Some(Selected::Tree(path_rule, route)) => Ok(RouteResult::new_with_trie(
                 hostname_b,
                 &trie_matches,
@@ -421,8 +532,9 @@ impl Router {
     }
 
     /// The rule serving `(hostname, path, method, headers)`, with `PREFIX` and
-    /// `EQUALS` patterns read as `patterns` says: the pre list in declaration
-    /// order, then the trie, then the post list. `hostname` is already
+    /// `EQUALS` patterns read as `patterns` says: the pre list, then the trie,
+    /// then the post list, each list and each trie leaf from its highest priority
+    /// to its lowest ([`select_by_priority`]). `hostname` is already
     /// normalised; `trie_matches` receives the segments the trie walk matched.
     fn select<'r, 'h>(
         &'r self,
@@ -433,15 +545,19 @@ impl Router {
         patterns: Patterns,
         trie_matches: &mut InlineTrieMatches<'h, 'r>,
     ) -> Option<Selected<'r>> {
-        if let Some(entry) =
-            select_listed_rule(&self.pre, hostname, path, method, headers, patterns)
-        {
-            return Some(Selected::Listed(entry));
+        let select_listed = |rules: &'r [ListedRule]| {
+            select_by_priority(rules, |rules| {
+                select_listed_rule(rules, hostname, path, method, headers, patterns)
+            })
+            .map(Selected::Listed)
+        };
+        if let Some(selected) = select_listed(&self.pre) {
+            return Some(selected);
         }
 
         // The hostname candidates the trie holds are tried
         // most-specific-first — exact name, then regex segments in
-        // declaration order, then the `*` wildcard — and `select_tree_rule`
+        // declaration order, then the `*` wildcard — and `select_leaf_rule`
         // is what decides whether a candidate serves THIS request. Handing
         // it to the trie as the acceptance predicate is what makes the
         // order a search rather than a filter: a hostname whose rules all
@@ -453,10 +569,10 @@ impl Router {
         if let Some((_, path_rules)) =
             self.tree
                 .lookup_with_inline_path(hostname, true, trie_matches, &mut |(_, path_rules)| {
-                    select_tree_rule(path_rules, path, method, headers, patterns).is_some()
+                    select_leaf_rule(path_rules, path, method, headers, patterns).is_some()
                 })
             && let Some((path_rule, route)) =
-                select_tree_rule(path_rules, path, method, headers, patterns)
+                select_leaf_rule(path_rules, path, method, headers, patterns)
         {
             // The second call cannot disagree with the predicate: same
             // pure function, same leaf, same request. Re-running it is how
@@ -474,8 +590,7 @@ impl Router {
             return Some(Selected::Tree(path_rule, route));
         }
 
-        select_listed_rule(&self.post, hostname, path, method, headers, patterns)
-            .map(Selected::Listed)
+        select_listed(&self.post)
     }
 
     /// Add an HTTP/HTTPS frontend whose `hsts` field (if any) came from
@@ -494,6 +609,10 @@ impl Router {
     /// later `UpdateHttpsListenerConfig.hsts` patch can reflow the new
     /// default onto inheriting entries without disturbing explicit
     /// per-frontend overrides.
+    ///
+    /// The rule takes `front.priority`, 0 when it is absent. The priority is
+    /// not part of the rule's identity: a frontend that differs from one in
+    /// place by its priority alone is refused like any other duplicate.
     pub fn add_http_front_with_hsts_origin(
         &mut self,
         front: &HttpFrontend,
@@ -588,27 +707,31 @@ impl Router {
             }
         };
 
+        let priority = front.priority.unwrap_or(0);
         let success = match front.position {
-            RulePosition::Pre => self.add_pre_rule_with_headers(
+            RulePosition::Pre => self.add_pre_rule_with_priority(
                 &domain,
                 &path_rule,
                 &method_rule,
                 &header_rules,
                 &route,
+                priority,
             ),
-            RulePosition::Post => self.add_post_rule_with_headers(
+            RulePosition::Post => self.add_post_rule_with_priority(
                 &domain,
                 &path_rule,
                 &method_rule,
                 &header_rules,
                 &route,
+                priority,
             ),
-            RulePosition::Tree => self.add_tree_rule_with_headers(
+            RulePosition::Tree => self.add_tree_rule_with_priority(
                 front.hostname.as_bytes(),
                 &path_rule,
                 &method_rule,
                 &header_rules,
                 &route,
+                priority,
             ),
         };
         if !success {
@@ -687,10 +810,10 @@ impl Router {
         self.add_tree_rule_with_headers(hostname, path, method, &HeaderRules::default(), cluster)
     }
 
-    /// Add a tree rule. Its identity in the leaf is `(path, method,
-    /// headers, form)`: rules that differ only by their header predicates
-    /// coexist, and so do `x.example.net` and `x.example.net.` — one node,
-    /// keyed by the hostname without its absolute-form trailing dot
+    /// Add a tree rule of priority 0. Its identity in the leaf is `(path,
+    /// method, headers, form)`: rules that differ only by their header
+    /// predicates coexist, and so do `x.example.net` and `x.example.net.` —
+    /// one node, keyed by the hostname without its absolute-form trailing dot
     /// (`tree_rule_key`), holding one rule per spelling.
     pub fn add_tree_rule_with_headers(
         &mut self,
@@ -699,6 +822,20 @@ impl Router {
         method: &MethodRule,
         headers: &HeaderRules,
         cluster: &Route,
+    ) -> bool {
+        self.add_tree_rule_with_priority(hostname, path, method, headers, cluster, 0)
+    }
+
+    /// [`Self::add_tree_rule_with_headers`] for a rule of any `priority`,
+    /// which is not part of its identity.
+    fn add_tree_rule_with_priority(
+        &mut self,
+        hostname: &[u8],
+        path: &PathRule,
+        method: &MethodRule,
+        headers: &HeaderRules,
+        cluster: &Route,
+        priority: i32,
     ) -> bool {
         let hostname = match from_utf8(hostname) {
             Err(_) => return false,
@@ -711,34 +848,38 @@ impl Router {
                 if let Some((_, paths)) = self.tree.domain_lookup_mut(hostname.as_bytes(), false) {
                     empty = false;
                     let before = paths.len();
-                    if !paths.iter().any(|(p, m, h, _, _, f)| {
-                        p == path && m == method && h == headers && *f == form
-                    }) {
+                    if !paths
+                        .iter()
+                        .any(|rule| rule.has_identity(path, method, headers, form))
+                    {
                         // The other spelling's twin is another rule, counted
                         // on its own: removing one twin uncounts only it.
                         let forms = PatternForms::of(path);
                         count_added_pattern(&mut self.patterns, path, &forms);
-                        paths.push((
-                            path.to_owned(),
-                            method.to_owned(),
-                            headers.to_owned(),
-                            cluster.to_owned(),
-                            forms,
-                            form,
-                        ));
-                        // Append must add exactly one (path, method) leaf
-                        // and the new rule must now be present.
+                        insert_by_priority(
+                            paths,
+                            TreeRule {
+                                path: path.to_owned(),
+                                method: method.to_owned(),
+                                headers: headers.to_owned(),
+                                route: cluster.to_owned(),
+                                forms,
+                                form,
+                                priority,
+                            },
+                        );
+                        // The insertion must add exactly one rule to the
+                        // leaf, and that rule must now be present.
                         debug_assert_eq!(
                             paths.len(),
                             before + 1,
-                            "appending a tree rule must grow the leaf's rule list by exactly one",
+                            "inserting a tree rule must grow the leaf's rule list by exactly one",
                         );
                         debug_assert!(
-                            paths.iter().any(|(p, m, h, _, _, f)| p == path
-                                && m == method
-                                && h == headers
-                                && *f == form),
-                            "the freshly appended (path, method, headers, form) rule must be present after insert",
+                            paths
+                                .iter()
+                                .any(|rule| rule.has_identity(path, method, headers, form)),
+                            "the freshly inserted (path, method, headers, form) rule must be present after insert",
                         );
                         return true;
                     }
@@ -754,14 +895,15 @@ impl Router {
                     let counted = forms.clone();
                     let insert_result = self.tree.domain_insert(
                         hostname.into_bytes(),
-                        vec![(
-                            path.to_owned(),
-                            method.to_owned(),
-                            headers.to_owned(),
-                            cluster.to_owned(),
+                        vec![TreeRule {
+                            path: path.to_owned(),
+                            method: method.to_owned(),
+                            headers: headers.to_owned(),
+                            route: cluster.to_owned(),
                             forms,
                             form,
-                        )],
+                            priority,
+                        }],
                     );
                     // A malformed hostname reaches us straight from the
                     // control plane (`AddHttpFrontend` over the command
@@ -800,11 +942,9 @@ impl Router {
                     debug_assert!(
                         self.tree
                             .domain_lookup_mut(&inserted_host, false)
-                            .is_some_and(|(_, paths)| paths.iter().any(|(p, m, h, _, _, f)| p
-                                == path
-                                && m == method
-                                && h == headers
-                                && *f == form)),
+                            .is_some_and(|(_, paths)| paths
+                                .iter()
+                                .any(|rule| rule.has_identity(path, method, headers, form))),
                         "a freshly inserted tree domain must resolve to its inserted rule",
                     );
                     // `Existing` stored nothing, so there is nothing to count.
@@ -856,20 +996,19 @@ impl Router {
                         // Only the evicted rule is uncounted: the twin of the
                         // other spelling stays, and so does its count.
                         let census = &mut self.patterns;
-                        paths.retain(|(p, m, h, _, forms, f)| {
-                            let kept = p != path || m != method || h != headers || *f != form;
+                        paths.retain(|rule| {
+                            let kept = !rule.has_identity(path, method, headers, form);
                             if !kept {
-                                census.remove(forms);
+                                census.remove(&rule.forms);
                             }
                             kept
                         });
                         // `retain` evicts every matching (path, method,
                         // headers, form) rule; none may survive the filter.
                         debug_assert!(
-                            !paths.iter().any(|(p, m, h, _, _, f)| p == path
-                                && m == method
-                                && h == headers
-                                && *f == form),
+                            !paths
+                                .iter()
+                                .any(|rule| rule.has_identity(path, method, headers, form)),
                             "remove must evict every matching (path, method, headers, form) rule from the leaf",
                         );
                     }
@@ -990,16 +1129,16 @@ impl Router {
             }
         };
 
-        for (_, _, _, _, route, _) in self.pre.iter_mut() {
-            visit(route);
+        for rule in self.pre.iter_mut() {
+            visit(&mut rule.route);
         }
         self.tree.for_each_value_mut(&mut |paths| {
-            for (_, _, _, route, _, _) in paths.iter_mut() {
-                visit(route);
+            for rule in paths.iter_mut() {
+                visit(&mut rule.route);
             }
         });
-        for (_, _, _, _, route, _) in self.post.iter_mut() {
-            visit(route);
+        for rule in self.post.iter_mut() {
+            visit(&mut rule.route);
         }
         refreshed
     }
@@ -1016,7 +1155,7 @@ impl Router {
         self.add_pre_rule_with_headers(domain, path, method, &HeaderRules::default(), cluster_id)
     }
 
-    /// Add a pre-rule. Its identity is `(domain, path, method,
+    /// Add a pre-rule of priority 0. Its identity is `(domain, path, method,
     /// headers)`: rules that differ only by their header predicates coexist.
     pub fn add_pre_rule_with_headers(
         &mut self,
@@ -1026,35 +1165,52 @@ impl Router {
         headers: &HeaderRules,
         cluster_id: &Route,
     ) -> bool {
+        self.add_pre_rule_with_priority(domain, path, method, headers, cluster_id, 0)
+    }
+
+    /// [`Self::add_pre_rule_with_headers`] for a rule of any `priority`,
+    /// which is not part of its identity.
+    fn add_pre_rule_with_priority(
+        &mut self,
+        domain: &DomainRule,
+        path: &PathRule,
+        method: &MethodRule,
+        headers: &HeaderRules,
+        cluster_id: &Route,
+        priority: i32,
+    ) -> bool {
         let before = self.pre.len();
         if !self
             .pre
             .iter()
-            .any(|(d, p, m, h, _, _)| d == domain && p == path && m == method && h == headers)
+            .any(|rule| rule.has_identity(domain, path, method, headers))
         {
             let forms = PatternForms::of(path);
             count_added_pattern(&mut self.patterns, path, &forms);
-            self.pre.push((
-                domain.to_owned(),
-                path.to_owned(),
-                method.to_owned(),
-                headers.to_owned(),
-                cluster_id.to_owned(),
-                forms,
-            ));
+            insert_by_priority(
+                &mut self.pre,
+                ListedRule {
+                    domain: domain.to_owned(),
+                    path: path.to_owned(),
+                    method: method.to_owned(),
+                    headers: headers.to_owned(),
+                    route: cluster_id.to_owned(),
+                    forms,
+                    priority,
+                },
+            );
             // A new pre-rule grows the list by exactly one and is now
             // present (dedup of the same triple is the caller's `false`
             // path, not this one).
             debug_assert_eq!(
                 self.pre.len(),
                 before + 1,
-                "adding a unique pre-rule must push exactly one entry",
+                "adding a unique pre-rule must insert exactly one entry",
             );
             debug_assert!(
-                self.pre.iter().any(|(d, p, m, h, _, _)| d == domain
-                    && p == path
-                    && m == method
-                    && h == headers),
+                self.pre
+                    .iter()
+                    .any(|rule| rule.has_identity(domain, path, method, headers)),
                 "the freshly added pre-rule must be present",
             );
             true
@@ -1080,7 +1236,7 @@ impl Router {
         self.add_post_rule_with_headers(domain, path, method, &HeaderRules::default(), cluster_id)
     }
 
-    /// Add a post-rule. Its identity is `(domain, path, method,
+    /// Add a post-rule of priority 0. Its identity is `(domain, path, method,
     /// headers)`: rules that differ only by their header predicates coexist.
     pub fn add_post_rule_with_headers(
         &mut self,
@@ -1090,32 +1246,49 @@ impl Router {
         headers: &HeaderRules,
         cluster_id: &Route,
     ) -> bool {
+        self.add_post_rule_with_priority(domain, path, method, headers, cluster_id, 0)
+    }
+
+    /// [`Self::add_post_rule_with_headers`] for a rule of any `priority`,
+    /// which is not part of its identity.
+    fn add_post_rule_with_priority(
+        &mut self,
+        domain: &DomainRule,
+        path: &PathRule,
+        method: &MethodRule,
+        headers: &HeaderRules,
+        cluster_id: &Route,
+        priority: i32,
+    ) -> bool {
         let before = self.post.len();
         if !self
             .post
             .iter()
-            .any(|(d, p, m, h, _, _)| d == domain && p == path && m == method && h == headers)
+            .any(|rule| rule.has_identity(domain, path, method, headers))
         {
             let forms = PatternForms::of(path);
             count_added_pattern(&mut self.patterns, path, &forms);
-            self.post.push((
-                domain.to_owned(),
-                path.to_owned(),
-                method.to_owned(),
-                headers.to_owned(),
-                cluster_id.to_owned(),
-                forms,
-            ));
+            insert_by_priority(
+                &mut self.post,
+                ListedRule {
+                    domain: domain.to_owned(),
+                    path: path.to_owned(),
+                    method: method.to_owned(),
+                    headers: headers.to_owned(),
+                    route: cluster_id.to_owned(),
+                    forms,
+                    priority,
+                },
+            );
             debug_assert_eq!(
                 self.post.len(),
                 before + 1,
-                "adding a unique post-rule must push exactly one entry",
+                "adding a unique post-rule must insert exactly one entry",
             );
             debug_assert!(
-                self.post.iter().any(|(d, p, m, h, _, _)| d == domain
-                    && p == path
-                    && m == method
-                    && h == headers),
+                self.post
+                    .iter()
+                    .any(|rule| rule.has_identity(domain, path, method, headers)),
                 "the freshly added post-rule must be present",
             );
             true
@@ -1153,7 +1326,7 @@ impl Router {
         match self
             .pre
             .iter()
-            .position(|(d, p, m, h, _, _)| d == domain && p == path && m == method && h == headers)
+            .position(|rule| rule.has_identity(domain, path, method, headers))
         {
             None => {
                 debug_assert_eq!(
@@ -1165,8 +1338,8 @@ impl Router {
             }
             Some(index) => {
                 debug_assert!(index < self.pre.len(), "found index must be in bounds");
-                let (.., forms) = self.pre.remove(index);
-                self.patterns.remove(&forms);
+                let removed = self.pre.remove(index);
+                self.patterns.remove(&removed.forms);
                 // Exactly one entry left, and the triple is now gone.
                 debug_assert_eq!(
                     self.pre.len() + 1,
@@ -1174,10 +1347,10 @@ impl Router {
                     "removing a pre-rule must drop exactly one entry",
                 );
                 debug_assert!(
-                    !self.pre.iter().any(|(d, p, m, h, _, _)| d == domain
-                        && p == path
-                        && m == method
-                        && h == headers),
+                    !self
+                        .pre
+                        .iter()
+                        .any(|rule| rule.has_identity(domain, path, method, headers)),
                     "the removed pre-rule must no longer be present",
                 );
                 true
@@ -1209,7 +1382,7 @@ impl Router {
         match self
             .post
             .iter()
-            .position(|(d, p, m, h, _, _)| d == domain && p == path && m == method && h == headers)
+            .position(|rule| rule.has_identity(domain, path, method, headers))
         {
             None => {
                 debug_assert_eq!(
@@ -1221,18 +1394,18 @@ impl Router {
             }
             Some(index) => {
                 debug_assert!(index < self.post.len(), "found index must be in bounds");
-                let (.., forms) = self.post.remove(index);
-                self.patterns.remove(&forms);
+                let removed = self.post.remove(index);
+                self.patterns.remove(&removed.forms);
                 debug_assert_eq!(
                     self.post.len() + 1,
                     before,
                     "removing a post-rule must drop exactly one entry",
                 );
                 debug_assert!(
-                    !self.post.iter().any(|(d, p, m, h, _, _)| d == domain
-                        && p == path
-                        && m == method
-                        && h == headers),
+                    !self
+                        .post
+                        .iter()
+                        .any(|rule| rule.has_identity(domain, path, method, headers)),
                     "the removed post-rule must no longer be present",
                 );
                 true
@@ -1263,8 +1436,8 @@ impl Router {
         let hostname_b = hostname.as_bytes();
 
         // Check pre rules
-        for (domain_rule, _, _, _, _, _) in &self.pre {
-            if domain_rule.form() == form && domain_rule.matches(hostname_b) {
+        for rule in &self.pre {
+            if rule.domain.form() == form && rule.domain.matches(hostname_b) {
                 return true;
             }
         }
@@ -1277,14 +1450,14 @@ impl Router {
             && self
                 .tree
                 .domain_lookup(key.as_bytes(), false)
-                .is_some_and(|(_, rules)| rules.iter().any(|rule| rule.5 == tree_form))
+                .is_some_and(|(_, rules)| rules.iter().any(|rule| rule.form == tree_form))
         {
             return true;
         }
 
         // Check post rules
-        for (domain_rule, _, _, _, _, _) in &self.post {
-            if domain_rule.form() == form && domain_rule.matches(hostname_b) {
+        for rule in &self.post {
+            if rule.domain.form() == form && rule.domain.matches(hostname_b) {
                 return true;
             }
         }
@@ -1294,7 +1467,32 @@ impl Router {
 }
 
 /// Pick the rule a trie leaf serves `path`, `method` and `headers` with, or
-/// `None` when the leaf carries nothing for this request.
+/// `None` when the leaf carries nothing for this request: the one
+/// [`select_tree_rule`] picks among the rules of the highest priority that has
+/// one.
+///
+/// A function of its own so that [`Router::select`] can call it twice, as the
+/// acceptance predicate of the trie walk and to take the rule of the leaf that
+/// was accepted: a hostname candidate that selects nothing must not end the
+/// lookup (sozu#1351). Two copies of this would drift, and the drift would be a
+/// route that the trie accepted and the router then refused to serve.
+#[inline]
+fn select_leaf_rule<'a>(
+    path_rules: &'a [TreeRule],
+    path: &[u8],
+    method: &Method,
+    headers: &dyn RequestHeaders,
+    patterns: Patterns,
+) -> Option<(&'a PathRule, &'a Route)> {
+    select_by_priority(path_rules, |path_rules| {
+        select_tree_rule(path_rules, path, method, headers, patterns)
+    })
+}
+
+/// Pick the rule that serves `path`, `method` and `headers` among
+/// `path_rules`, the rules of one trie leaf within one priority
+/// ([`select_by_priority`]), or `None` when they carry nothing for this
+/// request.
 ///
 /// An `EQUALS`/`REGEX`/`REGEX_PATH` rule whose `method` matches exactly wins
 /// immediately; otherwise the longest matching `PREFIX` wins, with a
@@ -1303,31 +1501,26 @@ impl Router {
 /// prefix can lose to a shorter one (`doc/configure.md`, "Path matching
 /// precedence within a frontend").
 ///
-/// Header predicates (sozu-proxy/sozu#1253) split the leaf into two
-/// classes, each selected by the rule above: a rule whose predicates all
-/// hold outranks every rule without predicates, and a rule whose
+/// Header predicates (sozu-proxy/sozu#1253) split the rules of one priority
+/// into two classes, each selected by the rule above: a rule whose predicates
+/// all hold outranks every rule without predicates, and a rule whose
 /// predicates do not all hold is skipped like a rule whose method does not
-/// match. A leaf without predicates selects exactly as it always did, and
+/// match. Rules without predicates select exactly as they always did, and
 /// declaration order never decides between a canary and its base.
 ///
 /// The two spellings of a hostname share one leaf, `x.example.net` and
-/// `x.example.net.` naming one host. The rules declared without the dot
-/// are selected first, by the rule above; the rules declared with it only
-/// answer a request that none of them matches. Within the leaf, a request
-/// the relative spelling has a rule for is therefore answered by that
-/// rule, and the answer does not depend on the order the two spellings
+/// `x.example.net.` naming one host. Within one priority, the rules declared
+/// without the dot are selected first, by the rule above; the rules declared
+/// with it only answer a request that none of them matches. A request the
+/// relative spelling has a rule for is therefore answered by that rule,
+/// unless a rule of the absolute spelling has a higher priority, and the
+/// answer does not depend on the order the two spellings
 /// were added in, which a state replay does not keep (it replays the two
 /// spellings as two hostnames, in key order, where `x.example.net.;` sorts
 /// before `x.example.net;`). The leaf as a whole now answers both
 /// spellings, so a leaf holding only dotted rules outranks a wildcard or
 /// regex leaf that used to answer the spelling without the dot
 /// (`doc/configure.md`, "Hostname case").
-///
-/// Lifted out of [`Router::lookup_with_headers`] so the trie walk can use
-/// the very same selection as its acceptance predicate: a hostname
-/// candidate that selects nothing must not end the lookup (sozu#1351). Two
-/// copies of this would drift, and the drift would be a route that the trie
-/// accepted and the router then refused to serve.
 fn select_tree_rule<'a>(
     path_rules: &'a [TreeRule],
     path: &[u8],
@@ -1353,32 +1546,29 @@ fn select_tree_rule<'a>(
             patterns,
         )
     });
-    // Pair: the selected rule is one of this leaf's, declared in the
+    // Pair: the selected rule is one of those given, declared in the
     // relative form whenever a relative rule answered, in the absolute
     // form otherwise.
     debug_assert!(
-        selected.is_none_or(|(selected_rule, _)| path_rules.iter().any(
-            |(rule, _, _, _, _, form)| {
-                std::ptr::eq(rule, selected_rule)
-                    && *form
-                        == if relative.is_some() {
-                            HostnameForm::Relative
-                        } else {
-                            HostnameForm::Absolute
-                        }
-            }
-        )),
-        "a rule declared with the dot must never answer a request a rule declared without it matches",
+        selected.is_none_or(|(selected_rule, _)| path_rules.iter().any(|rule| {
+            std::ptr::eq(&rule.path, selected_rule)
+                && rule.form
+                    == if relative.is_some() {
+                        HostnameForm::Relative
+                    } else {
+                        HostnameForm::Absolute
+                    }
+        })),
+        "within one priority, a rule declared with the dot must never answer a request a rule declared without it matches",
     );
     debug_assert!(
         relative.is_none() || selected == relative,
-        "a relative-form answer must never be replaced",
+        "within one priority, a relative-form answer must never be replaced",
     );
     selected
 }
 
-/// [`select_tree_rule`] over the rules of the leaf declared in `wanted`
-/// form only.
+/// [`select_tree_rule`] over the rules declared in `wanted` form only.
 fn select_tree_rule_of_form<'a>(
     path_rules: &'a [TreeRule],
     wanted: HostnameForm,
@@ -1390,7 +1580,16 @@ fn select_tree_rule_of_form<'a>(
     let mut predicated = TreeSelection::default();
     let mut unpredicated = TreeSelection::default();
 
-    for (rule, method_rule, header_rules, route, forms, form) in path_rules {
+    for TreeRule {
+        path: rule,
+        method: method_rule,
+        headers: header_rules,
+        route,
+        forms,
+        form,
+        priority: _,
+    } in path_rules
+    {
         if *form != wanted {
             continue;
         }
@@ -1490,43 +1689,38 @@ impl<'a> TreeSelection<'a> {
     }
 }
 
-/// Pick the rule an ordered pre or post list serves the request with.
+/// Pick the rule that serves the request among `rules`, the rules of the pre
+/// or post list within one priority ([`select_by_priority`]), or `None` when
+/// none of them matches it.
 ///
 /// The first rule in declaration order whose domain, path and method match
 /// wins — except that a rule whose header predicates all hold outranks
 /// every rule without predicates (sozu-proxy/sozu#1253), the same class
 /// precedence [`select_tree_rule`] applies to a trie leaf. A rule whose
 /// predicates do not all hold is skipped, and so is a rule whose domain is
-/// declared in absolute form (`x.example.net.`) when a rule of the list
-/// declared in relative form for the same domain (`x.example.net`) matches
-/// the request too, as [`select_tree_rule`] does: the relative spelling
-/// answers wherever it has a rule, whatever the order of the two in the
-/// list.
+/// declared in absolute form (`x.example.net.`) when a rule of the same
+/// priority declared in relative form for the same domain (`x.example.net`)
+/// matches the request too, as [`select_tree_rule`] does: within one
+/// priority, the relative spelling answers wherever it has a rule, whatever
+/// the order of the two in the list.
 fn select_listed_rule<'a>(
-    rules: &'a [(
-        DomainRule,
-        PathRule,
-        MethodRule,
-        HeaderRules,
-        Route,
-        PatternForms,
-    )],
+    rules: &'a [ListedRule],
     hostname: &[u8],
     path: &[u8],
     method: &Method,
     headers: &dyn RequestHeaders,
     patterns: Patterns,
-) -> Option<&'a (
-    DomainRule,
-    PathRule,
-    MethodRule,
-    HeaderRules,
-    Route,
-    PatternForms,
-)> {
+) -> Option<&'a ListedRule> {
     let mut unpredicated = None;
     for entry in rules {
-        let (domain_rule, path_rule, method_rule, header_rules, _, forms) = entry;
+        let ListedRule {
+            domain: domain_rule,
+            path: path_rule,
+            method: method_rule,
+            headers: header_rules,
+            forms,
+            ..
+        } = entry;
         // Once a predicate-free rule is held, only a predicated one can
         // still change the answer.
         if unpredicated.is_some() && header_rules.is_empty() {
@@ -1548,7 +1742,7 @@ fn select_listed_rule<'a>(
         }
     }
     debug_assert!(
-        unpredicated.is_none_or(|(_, _, _, header_rules, _, _)| header_rules.is_empty()),
+        unpredicated.is_none_or(|rule: &ListedRule| rule.headers.is_empty()),
         "the fallback of a listed selection must be a predicate-free rule",
     );
     unpredicated
@@ -2164,11 +2358,14 @@ impl DomainRule {
     }
 
     /// Whether this rule, declared in absolute form, must leave the request
-    /// to a rule of `rules` declared in relative form for the same domain
+    /// to a rule of `rules`, those of its own priority, declared in relative
+    /// form for the same domain
     /// that matches it as well: its `path` and `method`, and its header
     /// predicates when it has any. [`select_listed_rule`] then skips it, so
-    /// the relative spelling answers wherever it has a rule, whatever the
-    /// declaration or replay order. Always false for a relative-form rule,
+    /// within one priority the relative spelling answers wherever it has a
+    /// rule, whatever the declaration or replay order. A relative rule of a
+    /// lower priority is not in `rules` and does not hold the request back.
+    /// Always false for a relative-form rule,
     /// [`DomainRule::Any`] and [`DomainRule::Regex`].
     ///
     /// The twin's path pattern is read as `patterns` says, as the twin's own
@@ -2180,14 +2377,7 @@ impl DomainRule {
         path: &[u8],
         method: &Method,
         headers: &dyn RequestHeaders,
-        rules: &[(
-            DomainRule,
-            PathRule,
-            MethodRule,
-            HeaderRules,
-            Route,
-            PatternForms,
-        )],
+        rules: &[ListedRule],
         patterns: Patterns,
     ) -> bool {
         let absolute = match self {
@@ -2197,20 +2387,20 @@ impl DomainRule {
         let (host, HostnameForm::Absolute) = split_absolute_form(absolute) else {
             return false;
         };
-        let yields = rules.iter().any(|(d, p, m, h, _, forms)| {
-            let relative = match (self, d) {
+        let yields = rules.iter().any(|rule| {
+            let relative = match (self, &rule.domain) {
                 (DomainRule::Exact(_), DomainRule::Exact(r))
                 | (DomainRule::Wildcard(_), DomainRule::Wildcard(r)) => r,
                 _ => return false,
             };
             relative == host
-                && p.matches_as(forms, path, patterns) != PathRuleResult::None
-                && m.matches(method) != MethodRuleResult::None
-                && (h.is_empty() || h.matches(headers))
+                && rule.path.matches_as(&rule.forms, path, patterns) != PathRuleResult::None
+                && rule.method.matches(method) != MethodRuleResult::None
+                && (rule.headers.is_empty() || rule.headers.matches(headers))
         });
         debug_assert!(
             absolute.ends_with('.') && !host.ends_with('.'),
-            "only a rule declared in absolute form can yield to a relative twin",
+            "only a rule declared in absolute form can yield to a relative twin of its priority",
         );
         debug_assert_eq!(
             host.len() + 1,
@@ -3879,6 +4069,7 @@ mod tests {
             hsts: None,
             header_predicates: Vec::new(),
             answer_status: None,
+            priority: None,
         }
     }
 
@@ -4354,22 +4545,24 @@ mod tests {
             inherits_listener_hsts: false,
             answer_status: None,
         };
-        router.pre.push((
-            DomainRule::Any,
-            PathRule::Prefix("/api".to_owned()),
-            MethodRule::new(None),
-            HeaderRules::default(),
-            Route::Frontend(Rc::new(inheriting)),
-            PatternForms::default(),
-        ));
-        router.post.push((
-            DomainRule::Any,
-            PathRule::Prefix("/legacy".to_owned()),
-            MethodRule::new(None),
-            HeaderRules::default(),
-            Route::Frontend(Rc::new(explicit)),
-            PatternForms::default(),
-        ));
+        router.pre.push(ListedRule {
+            domain: DomainRule::Any,
+            path: PathRule::Prefix("/api".to_owned()),
+            method: MethodRule::new(None),
+            headers: HeaderRules::default(),
+            route: Route::Frontend(Rc::new(inheriting)),
+            forms: PatternForms::default(),
+            priority: 0,
+        });
+        router.post.push(ListedRule {
+            domain: DomainRule::Any,
+            path: PathRule::Prefix("/legacy".to_owned()),
+            method: MethodRule::new(None),
+            headers: HeaderRules::default(),
+            route: Route::Frontend(Rc::new(explicit)),
+            forms: PatternForms::default(),
+            priority: 0,
+        });
 
         let new_hsts = HstsConfig {
             enabled: Some(true),
@@ -4381,7 +4574,7 @@ mod tests {
         let count = router.refresh_inheriting_hsts(Some(&new_hsts));
         assert_eq!(count, 1, "only the inheriting frontend should refresh");
 
-        if let Route::Frontend(rc) = &router.pre[0].4 {
+        if let Route::Frontend(rc) = &router.pre[0].route {
             let response: Vec<_> = rc.headers_response.iter().collect();
             assert_eq!(
                 &*response.last().unwrap().val,
@@ -4391,7 +4584,7 @@ mod tests {
         } else {
             panic!("pre[0] should be Route::Frontend");
         }
-        if let Route::Frontend(rc) = &router.post[0].4 {
+        if let Route::Frontend(rc) = &router.post[0].route {
             let response: Vec<_> = rc.headers_response.iter().collect();
             assert_eq!(
                 &*response.last().unwrap().val,
@@ -4418,14 +4611,15 @@ mod tests {
         let mut router = Router {
             pre: Vec::new(),
             tree: TrieNode::root(),
-            post: vec![(
-                DomainRule::Any,
-                PathRule::Prefix("/".to_owned()),
-                MethodRule::new(None),
-                HeaderRules::default(),
-                Route::ClusterId("api".into()),
-                PatternForms::default(),
-            )],
+            post: vec![ListedRule {
+                domain: DomainRule::Any,
+                path: PathRule::Prefix("/".to_owned()),
+                method: MethodRule::new(None),
+                headers: HeaderRules::default(),
+                route: Route::ClusterId("api".into()),
+                forms: PatternForms::default(),
+                priority: 0,
+            }],
             patterns: PatternCensus::default(),
         };
 
@@ -4439,7 +4633,7 @@ mod tests {
         let count = router.refresh_inheriting_hsts(Some(&new_hsts));
         assert_eq!(count, 1, "the ClusterId entry must be promoted + counted");
 
-        let Route::Frontend(rc) = &router.post[0].4 else {
+        let Route::Frontend(rc) = &router.post[0].route else {
             panic!("post[0] should now be Route::Frontend, not the original Route::ClusterId");
         };
         assert_eq!(rc.cluster_id.as_deref(), Some("api"));
@@ -4476,14 +4670,15 @@ mod tests {
         let mut router = Router {
             pre: Vec::new(),
             tree: TrieNode::root(),
-            post: vec![(
-                DomainRule::Any,
-                PathRule::Prefix("/forbidden".to_owned()),
-                MethodRule::new(None),
-                HeaderRules::default(),
-                Route::Deny,
-                PatternForms::default(),
-            )],
+            post: vec![ListedRule {
+                domain: DomainRule::Any,
+                path: PathRule::Prefix("/forbidden".to_owned()),
+                method: MethodRule::new(None),
+                headers: HeaderRules::default(),
+                route: Route::Deny,
+                forms: PatternForms::default(),
+                priority: 0,
+            }],
             patterns: PatternCensus::default(),
         };
 
@@ -4497,7 +4692,7 @@ mod tests {
         let count = router.refresh_inheriting_hsts(Some(&new_hsts));
         assert_eq!(count, 1);
 
-        let Route::Frontend(rc) = &router.post[0].4 else {
+        let Route::Frontend(rc) = &router.post[0].route else {
             panic!("post[0] should now be Route::Frontend, not the original Route::Deny");
         };
         assert_eq!(rc.cluster_id, None, "promoted Deny stays clusterless");
@@ -4526,23 +4721,25 @@ mod tests {
         //     enable — render_hsts returns None, defense-in-depth gate).
         use crate::router::pattern_trie::TrieNode;
         let make_router = || Router {
-            pre: vec![(
-                DomainRule::Any,
-                PathRule::Prefix("/".to_owned()),
-                MethodRule::new(None),
-                HeaderRules::default(),
-                Route::ClusterId("api".into()),
-                PatternForms::default(),
-            )],
+            pre: vec![ListedRule {
+                domain: DomainRule::Any,
+                path: PathRule::Prefix("/".to_owned()),
+                method: MethodRule::new(None),
+                headers: HeaderRules::default(),
+                route: Route::ClusterId("api".into()),
+                forms: PatternForms::default(),
+                priority: 0,
+            }],
             tree: TrieNode::root(),
-            post: vec![(
-                DomainRule::Any,
-                PathRule::Prefix("/forbidden".to_owned()),
-                MethodRule::new(None),
-                HeaderRules::default(),
-                Route::Deny,
-                PatternForms::default(),
-            )],
+            post: vec![ListedRule {
+                domain: DomainRule::Any,
+                path: PathRule::Prefix("/forbidden".to_owned()),
+                method: MethodRule::new(None),
+                headers: HeaderRules::default(),
+                route: Route::Deny,
+                forms: PatternForms::default(),
+                priority: 0,
+            }],
             patterns: PatternCensus::default(),
         };
 
@@ -4573,11 +4770,11 @@ mod tests {
             let count = router.refresh_inheriting_hsts(hsts.as_ref());
             assert_eq!(count, 0, "no promotion expected for {label}");
             assert!(
-                matches!(router.pre[0].4, Route::ClusterId(_)),
+                matches!(router.pre[0].route, Route::ClusterId(_)),
                 "{label}: ClusterId must stay lightweight"
             );
             assert!(
-                matches!(router.post[0].4, Route::Deny),
+                matches!(router.post[0].route, Route::Deny),
                 "{label}: Deny must stay lightweight"
             );
         }
@@ -4593,14 +4790,15 @@ mod tests {
         let mut router = Router {
             pre: Vec::new(),
             tree: TrieNode::root(),
-            post: vec![(
-                DomainRule::Any,
-                PathRule::Prefix("/".to_owned()),
-                MethodRule::new(None),
-                HeaderRules::default(),
-                Route::ClusterId("api".into()),
-                PatternForms::default(),
-            )],
+            post: vec![ListedRule {
+                domain: DomainRule::Any,
+                path: PathRule::Prefix("/".to_owned()),
+                method: MethodRule::new(None),
+                headers: HeaderRules::default(),
+                route: Route::ClusterId("api".into()),
+                forms: PatternForms::default(),
+                priority: 0,
+            }],
             patterns: PatternCensus::default(),
         };
 
@@ -4626,7 +4824,7 @@ mod tests {
             "the previously promoted entry must be re-counted via the path-1 branch"
         );
 
-        let Route::Frontend(rc) = &router.post[0].4 else {
+        let Route::Frontend(rc) = &router.post[0].route else {
             panic!("post[0] should still be Route::Frontend after the second patch");
         };
         let response: Vec<_> = rc.headers_response.iter().collect();
@@ -4651,14 +4849,15 @@ mod tests {
         // require carrying additional state).
         use crate::router::pattern_trie::TrieNode;
         let mut router = Router {
-            pre: vec![(
-                DomainRule::Any,
-                PathRule::Prefix("/".to_owned()),
-                MethodRule::new(None),
-                HeaderRules::default(),
-                Route::ClusterId("api".into()),
-                PatternForms::default(),
-            )],
+            pre: vec![ListedRule {
+                domain: DomainRule::Any,
+                path: PathRule::Prefix("/".to_owned()),
+                method: MethodRule::new(None),
+                headers: HeaderRules::default(),
+                route: Route::ClusterId("api".into()),
+                forms: PatternForms::default(),
+                priority: 0,
+            }],
             tree: TrieNode::root(),
             post: Vec::new(),
             patterns: PatternCensus::default(),
@@ -4686,7 +4885,7 @@ mod tests {
             "the promoted entry must still be touched on disable to strip its STS edit"
         );
 
-        let Route::Frontend(rc) = &router.pre[0].4 else {
+        let Route::Frontend(rc) = &router.pre[0].route else {
             panic!("pre[0] should still be Route::Frontend (no demotion)");
         };
         assert_eq!(rc.cluster_id.as_deref(), Some("api"));
@@ -4739,7 +4938,7 @@ mod tests {
             .domain_lookup_mut(b"example.com", false)
             .expect("trie leaf still present after refresh");
         assert_eq!(paths.len(), 1);
-        let Route::Frontend(rc) = &paths[0].3 else {
+        let Route::Frontend(rc) = &paths[0].route else {
             panic!("trie leaf should now be Route::Frontend, not Route::ClusterId");
         };
         assert_eq!(rc.cluster_id.as_deref(), Some("api"));
@@ -10344,7 +10543,7 @@ mod tests {
                         .tree
                         .domain_lookup_mut(b"x.example.net", false)
                         .expect(&case);
-                    let mut forms: Vec<_> = rules.iter().map(|rule| rule.5).collect();
+                    let mut forms: Vec<_> = rules.iter().map(|rule| rule.form).collect();
                     forms.sort_by_key(|form| *form == HostnameForm::Absolute);
                     assert_eq!(
                         forms,
@@ -12139,6 +12338,910 @@ mod tests {
     quickcheck! {
         fn qc_router_hostname_resolution_matches_the_documented_semantics(scenario: Scenario) -> TestResult {
             oracle_matches_router(scenario)
+        }
+    }
+
+    // ── Explicit priorities (sozu-proxy/sozu#1963) ──────────────────────
+    //
+    // The documented rule is short: within the PRE list, one trie leaf or the
+    // POST list, the matching rule of the highest priority answers, and all
+    // that decided before decides between rules of one priority.
+
+    const POSITIONS: [RulePosition; 3] =
+        [RulePosition::Pre, RulePosition::Tree, RulePosition::Post];
+
+    /// A frontend of `example.com` that forwards to `cluster`.
+    fn front_with_priority(
+        cluster: &str,
+        priority: Option<i32>,
+        path: CommandPathRule,
+        method: Option<&str>,
+    ) -> HttpFrontend {
+        HttpFrontend {
+            cluster_id: Some(cluster.into()),
+            path,
+            method: method.map(str::to_owned),
+            priority,
+            ..test_http_frontend()
+        }
+    }
+
+    /// A router holding `fronts` at `position`, added in that order.
+    fn router_at<'f>(
+        position: RulePosition,
+        fronts: impl IntoIterator<Item = &'f HttpFrontend>,
+    ) -> Router {
+        let mut router = Router::new();
+        for front in fronts {
+            router
+                .add_http_front(&HttpFrontend {
+                    position,
+                    ..front.clone()
+                })
+                .unwrap_or_else(|error| panic!("{position:?} {front:?} must install: {error}"));
+        }
+        router
+    }
+
+    /// `winner` and `loser` both match a `GET` for `/ab` with these headers:
+    /// `winner` answers in every position and whichever was added first.
+    fn assert_wins_in_either_order(
+        winner: &HttpFrontend,
+        loser: &HttpFrontend,
+        headers: &[(&str, &str)],
+        case: &str,
+    ) {
+        for position in POSITIONS {
+            for alone in [winner, loser] {
+                assert_eq!(
+                    routed_by_headers(&router_at(position, [alone]), "/ab", headers).as_deref(),
+                    alone.cluster_id.as_deref(),
+                    "{case}, {position:?}: each rule must match the request by itself",
+                );
+            }
+            for order in [[winner, loser], [loser, winner]] {
+                assert_eq!(
+                    routed_by_headers(&router_at(position, order), "/ab", headers).as_deref(),
+                    winner.cluster_id.as_deref(),
+                    "{case}, {position:?}, {:?} added first",
+                    order[0].cluster_id,
+                );
+            }
+        }
+    }
+
+    /// Two overlapping rules that only the order of addition told apart are
+    /// told apart by their priority, whichever was added first: two `REGEX`,
+    /// two exact paths, two prefixes of one length, with and without a method.
+    ///
+    /// To SEE THIS RED: in `insert_by_priority`, push the rule at the end of
+    /// the list (and drop its assertion and the one of `select_by_priority`):
+    /// `LOW` answers from `PRE` when it was added first. Or let
+    /// `select_by_priority` hand the whole list to `select`: `LOW` answers from
+    /// the trie, where the last of two rules without a method wins.
+    #[test]
+    fn a_priority_beats_the_order_of_addition() {
+        let regex = |value: &str| CommandPathRule::regex(value.to_owned());
+        let equals = || CommandPathRule::equals("/ab".to_owned());
+        let prefix = || CommandPathRule::prefix("/ab".to_owned());
+        for (case, high, low) in [
+            ("two regexes", (regex("/a.*"), None), (regex("/.*"), None)),
+            (
+                "two regexes with the method",
+                (regex("/a.*"), Some("GET")),
+                (regex("/.*"), Some("GET")),
+            ),
+            (
+                "an exact path and a regex",
+                (equals(), None),
+                (regex("/.*"), None),
+            ),
+            (
+                "a regex and an exact path",
+                (regex("/.*"), None),
+                (equals(), None),
+            ),
+            (
+                "two exact paths",
+                (equals(), None),
+                (CommandPathRule::equals_path("/ab".to_owned()), None),
+            ),
+            (
+                "one prefix, the method on the first",
+                (prefix(), Some("GET")),
+                (prefix(), None),
+            ),
+            (
+                "one prefix, the method on the second",
+                (prefix(), None),
+                (prefix(), Some("GET")),
+            ),
+        ] {
+            for priority in [1, 10, i32::MAX] {
+                assert_wins_in_either_order(
+                    &front_with_priority("HIGH", Some(priority), high.0.clone(), high.1),
+                    &front_with_priority("LOW", None, low.0.clone(), low.1),
+                    &[],
+                    case,
+                );
+            }
+        }
+    }
+
+    /// What outranks another rule of the same priority does not outrank one of
+    /// a higher priority: satisfied header predicates, a longer prefix, an
+    /// exact path with an exact method.
+    ///
+    /// To SEE THIS RED: let `select_by_priority` hand the whole list to
+    /// `select`. The rule with predicates answers in the three positions, the
+    /// longer prefix and the exact method in the trie.
+    #[test]
+    fn a_priority_beats_predicates_a_longer_prefix_and_an_exact_method() {
+        let high = front_with_priority(
+            "HIGH",
+            Some(1),
+            CommandPathRule::prefix("/".to_owned()),
+            None,
+        );
+        let predicated = HttpFrontend {
+            header_predicates: vec![predicate("x-canary", HeaderMatchKind::Present, None)],
+            ..front_with_priority("LOW", None, CommandPathRule::prefix("/".to_owned()), None)
+        };
+        assert_wins_in_either_order(&high, &predicated, &[("x-canary", "")], "predicates");
+        let longer =
+            front_with_priority("LOW", None, CommandPathRule::prefix("/ab".to_owned()), None);
+        assert_wins_in_either_order(&high, &longer, &[], "a longer prefix");
+        let exact = front_with_priority(
+            "LOW",
+            None,
+            CommandPathRule::equals("/ab".to_owned()),
+            Some("GET"),
+        );
+        assert_wins_in_either_order(&high, &exact, &[], "an exact path and method");
+    }
+
+    /// A rule without a priority has the priority 0, so a negative one yields
+    /// to it whatever it matches with, and the whole range is ordered.
+    ///
+    /// To SEE THIS RED: in `add_http_front_with_hsts_origin`, read the
+    /// priority as `front.priority.unwrap_or(i32::MIN)`, or as
+    /// `front.priority.unwrap_or(0).max(0)`.
+    #[test]
+    fn a_negative_priority_loses_to_a_frontend_without_one() {
+        let broad = |cluster, priority| {
+            front_with_priority(
+                cluster,
+                priority,
+                CommandPathRule::prefix("/".to_owned()),
+                None,
+            )
+        };
+        let exact = |cluster, priority| {
+            let path = CommandPathRule::equals("/ab".to_owned());
+            front_with_priority(cluster, priority, path, Some("GET"))
+        };
+        for (high, low) in [
+            (None, Some(-1)),
+            (None, Some(i32::MIN)),
+            (Some(-1), Some(-2)),
+            (Some(i32::MIN + 1), Some(i32::MIN)),
+            (Some(i32::MAX), Some(i32::MAX - 1)),
+        ] {
+            assert_wins_in_either_order(
+                &broad("HIGH", high),
+                &exact("LOW", low),
+                &[],
+                &format!("{high:?} against {low:?}"),
+            );
+        }
+    }
+
+    /// The two spellings of a hostname are two rules of one list: the priority
+    /// decides before the spelling does, so a rule declared with the dot and a
+    /// higher priority answers both spellings. Within one priority the
+    /// relative spelling still answers first, even beside a third rule.
+    ///
+    /// To SEE THIS RED: let `select_by_priority` hand the whole list to
+    /// `select`: the relative spelling answers in every position. Or give
+    /// `yields_to_relative_twin` the whole list from `select_listed_rule`, and
+    /// the dotted rule of `PRE` yields to a twin of a lower priority.
+    #[test]
+    fn a_priority_beats_the_spelling_of_the_hostname() {
+        let resolves = |position, order: &[&HttpFrontend], expected: &str| {
+            let router = router_at(position, order.iter().copied());
+            for host in ["x.example.net", "x.example.net."] {
+                assert_eq!(
+                    router
+                        .lookup(host, "/", &Method::Get)
+                        .ok()
+                        .and_then(|route| route.cluster_id)
+                        .as_deref(),
+                    Some(expected),
+                    "{position:?} {host}, {order:?}",
+                );
+            }
+        };
+        for (relative, absolute) in [
+            ("x.example.net", "x.example.net."),
+            ("*.example.net", "*.example.net."),
+        ] {
+            let at = |hostname, cluster, priority| HttpFrontend {
+                priority,
+                ..twin(hostname, cluster)
+            };
+            let base = at(relative, "REL", None);
+            let dotted = at(absolute, "ABS", Some(1));
+            // A second relative rule, of the priority of the dotted one.
+            let equal = HttpFrontend {
+                method: Some("GET".to_owned()),
+                ..at(relative, "EQUAL", Some(1))
+            };
+            for position in POSITIONS {
+                for order in [[&base, &dotted], [&dotted, &base]] {
+                    resolves(position, &order, "ABS");
+                }
+                for order in [
+                    [&base, &dotted, &equal],
+                    [&dotted, &equal, &base],
+                    [&equal, &base, &dotted],
+                ] {
+                    resolves(position, &order, "EQUAL");
+                }
+            }
+        }
+    }
+
+    /// Every order in which `items` can be taken.
+    fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+        if items.is_empty() {
+            return vec![Vec::new()];
+        }
+        let mut orders = Vec::new();
+        for (at, first) in items.iter().enumerate() {
+            let mut others = items.to_vec();
+            others.remove(at);
+            for mut order in permutations(&others) {
+                order.insert(0, first.clone());
+                orders.push(order);
+            }
+        }
+        orders
+    }
+
+    /// The case that asked for priorities: rules on one path, each with a
+    /// predicate on its own header. A request can carry several of these
+    /// headers, and the priority tells which rule answers, whatever the order
+    /// the rules were added in: every order, every set of headers, every list.
+    ///
+    /// To SEE THIS RED: either mutation of `a_priority_beats_the_order_of_addition`.
+    #[test]
+    fn priorities_rank_rules_whose_predicates_hold_together() {
+        const NAMES: [&str; 4] = ["x-a", "x-b", "x-c", "x-d"];
+        // The priorities do not follow the names, and two of them are negative.
+        const PRIORITIES: [i32; 4] = [-2, 30, -1, 10];
+        let fronts: Vec<HttpFrontend> = NAMES
+            .iter()
+            .zip(PRIORITIES)
+            .map(|(name, priority)| HttpFrontend {
+                header_predicates: vec![predicate(name, HeaderMatchKind::Present, None)],
+                ..front_with_priority(
+                    name,
+                    Some(priority),
+                    CommandPathRule::prefix("/".to_owned()),
+                    None,
+                )
+            })
+            .collect();
+        let orders = permutations(&fronts);
+        assert_eq!(orders.len(), 24);
+        for position in POSITIONS {
+            for order in &orders {
+                let router = router_at(position, order);
+                for carried in 0..1_usize << NAMES.len() {
+                    let carried: Vec<usize> = (0..NAMES.len())
+                        .filter(|name| carried & (1 << name) != 0)
+                        .collect();
+                    let headers: Vec<_> = carried.iter().map(|&name| (NAMES[name], "")).collect();
+                    let expected = carried.iter().max_by_key(|&&name| PRIORITIES[name]);
+                    assert_eq!(
+                        routed_by_headers(&router, "/", &headers).as_deref(),
+                        expected.map(|&name| NAMES[name]),
+                        "{position:?} {headers:?}, added in the order {:?}",
+                        order.iter().map(|f| &f.cluster_id).collect::<Vec<_>>(),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Rules that all have different priorities answer every request the same
+    /// whatever the order they were added in, and the answer is the rule of
+    /// the highest priority among those that match the request alone. Each
+    /// drawn tuple picks a rule from small sets of paths, methods, predicates
+    /// and spellings, and the key that places it in the second order.
+    fn distinct_priorities_ignore_the_order(rules: Vec<(u8, u8, u8, u8, u8)>) -> TestResult {
+        let paths = [
+            CommandPathRule::prefix("/".to_owned()),
+            CommandPathRule::prefix("/a".to_owned()),
+            CommandPathRule::prefix("/ab".to_owned()),
+            CommandPathRule::equals("/ab".to_owned()),
+            CommandPathRule::equals_path("/ab".to_owned()),
+            CommandPathRule::regex("/a.*".to_owned()),
+            CommandPathRule::regex("/.*".to_owned()),
+        ];
+        let methods = [None, Some("GET"), Some("POST")];
+        let headers = [None, Some("x-a"), Some("x-b")];
+        let mut seen = Vec::new();
+        let mut drawn: Vec<(u8, HttpFrontend)> = Vec::new();
+        for (path, method, header, dotted, key) in rules {
+            let identity = (
+                usize::from(path) % paths.len(),
+                usize::from(method) % methods.len(),
+                usize::from(header) % headers.len(),
+                dotted % 2 == 0,
+            );
+            // One identity is one rule: a second one would be refused, and
+            // which of the two is depends on the order.
+            if seen.contains(&identity) {
+                continue;
+            }
+            seen.push(identity);
+            let (path, method, header, dotted) = identity;
+            // Distinct, on both sides of 0, and in no order.
+            let rank = drawn.len() as i32;
+            let priority = if rank % 2 == 0 { rank } else { -rank };
+            drawn.push((
+                key,
+                HttpFrontend {
+                    hostname: if dotted {
+                        "example.com."
+                    } else {
+                        "example.com"
+                    }
+                    .to_owned(),
+                    header_predicates: headers[header]
+                        .map(|name| predicate(name, HeaderMatchKind::Present, None))
+                        .into_iter()
+                        .collect(),
+                    ..front_with_priority(
+                        &priority.to_string(),
+                        Some(priority),
+                        paths[path].clone(),
+                        methods[method],
+                    )
+                },
+            ));
+        }
+        if drawn.len() < 2 {
+            return TestResult::discard();
+        }
+        let mut moved = drawn.clone();
+        moved.sort_by_key(|(key, _)| *key);
+        for position in POSITIONS {
+            let first = router_at(position, drawn.iter().map(|(_, front)| front));
+            let second = router_at(position, moved.iter().map(|(_, front)| front));
+            let alone: Vec<_> = drawn
+                .iter()
+                .map(|(_, front)| (front.priority, router_at(position, [front])))
+                .collect();
+            for path in ["/", "/a", "/ab", "/abc", "/ab?x"] {
+                for method in [Method::Get, Method::Post, Method::Put] {
+                    for headers in [
+                        &[][..],
+                        &[("x-a", "")],
+                        &[("x-b", "")],
+                        &[("x-a", ""), ("x-b", "")],
+                    ] {
+                        let answer = |router: &Router| {
+                            router
+                                .lookup_with_headers(
+                                    "example.com",
+                                    path,
+                                    &method,
+                                    &TestHeaders(headers),
+                                )
+                                .ok()
+                                .and_then(|route| route.cluster_id)
+                                .map(|id| id.to_string())
+                        };
+                        let expected = alone
+                            .iter()
+                            .filter(|(_, router)| answer(router).is_some())
+                            .filter_map(|(priority, _)| *priority)
+                            .max()
+                            .map(|priority| priority.to_string());
+                        if answer(&first) != expected || answer(&second) != expected {
+                            return TestResult::error(format!(
+                                "{position:?} {method:?} {path} {headers:?}: expected {expected:?}, got {:?} then {:?}, from {drawn:?}",
+                                answer(&first),
+                                answer(&second),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        TestResult::passed()
+    }
+
+    /// Within one priority, the rule that comes back after it was removed is
+    /// the youngest one, as before priorities: it goes behind the rules of its
+    /// priority and stays ahead of the lower ones.
+    ///
+    /// To SEE THIS RED: in `insert_by_priority`, compare with `>` instead of
+    /// `>=`, which puts a rule ahead of those of its priority.
+    #[test]
+    fn a_rule_added_again_goes_behind_the_rules_of_its_priority() {
+        let regex = |cluster: &str, value: &str, priority| {
+            let path = CommandPathRule::regex(value.to_owned());
+            front_with_priority(cluster, priority, path, Some("GET"))
+        };
+        for priority in [None, Some(5), Some(-5)] {
+            let lower = Some(priority.unwrap_or(0) - 1);
+            let fronts = [
+                regex("LOWER", "/ab.*", lower),
+                regex("A", "/a.*", priority),
+                regex("B", "/.*", priority),
+                regex("C", "/a|/ab", priority),
+            ];
+            // With the method, the first of the matching regexes answers in
+            // every position.
+            for position in POSITIONS {
+                let mut router = router_at(position, &fronts);
+                let mut winners = Vec::new();
+                for front in &fronts[1..] {
+                    winners.push(routed_by_headers(&router, "/ab", &[]));
+                    let front = HttpFrontend {
+                        position,
+                        ..front.clone()
+                    };
+                    router.remove_http_front(&front).expect("it is in place");
+                    router.add_http_front(&front).expect("it was removed");
+                }
+                winners.push(routed_by_headers(&router, "/ab", &[]));
+                let winners: Vec<_> = winners.iter().map(Option::as_deref).collect();
+                assert_eq!(
+                    winners,
+                    [Some("A"), Some("B"), Some("C"), Some("A")],
+                    "{position:?} {priority:?}",
+                );
+            }
+        }
+    }
+
+    /// The path divergence check selects by priority too, so it refuses a
+    /// spelling exactly when the rule of the highest priority differs between
+    /// two of its readings: an open rule cannot be reached through a spelling
+    /// of a protected path, and a rule of a higher priority that takes every
+    /// spelling leaves nothing to refuse.
+    ///
+    /// To SEE THIS RED: let `select_by_priority` hand the whole list to
+    /// `select`. In the trie, the protected prefix never answers beside a regex,
+    /// so nothing is refused; and the longer `/admin` answers beside the
+    /// catch-all, so its spellings are refused.
+    #[test]
+    fn the_divergence_check_selects_by_priority() {
+        let admin = |priority| {
+            let path = CommandPathRule::prefix("/admin".to_owned());
+            front_with_priority("ADMIN", priority, path, None)
+        };
+        let regex = |priority| {
+            let path = CommandPathRule::regex("/.*".to_owned());
+            front_with_priority("OPEN", priority, path, None)
+        };
+        let root = |priority| {
+            let path = CommandPathRule::prefix("/".to_owned());
+            front_with_priority("OPEN", priority, path, None)
+        };
+        let spellings = ["/x/../admin", "//admin", "/%61dmin"];
+        let answer =
+            |router: &Router, path: &str| match router.lookup("example.com", path, &Method::Get) {
+                Ok(route) => route.cluster_id.map(|id| id.to_string()),
+                Err(RouterError::PathDivergence { .. }) => None,
+                Err(error) => panic!("{path}: unexpected {error}"),
+            };
+        for position in POSITIONS {
+            for open_first in [false, true] {
+                let build = |admin: HttpFrontend, open: HttpFrontend| {
+                    let mut order = [admin, open];
+                    if open_first {
+                        order.reverse();
+                    }
+                    router_at(position, &order)
+                };
+                let case = format!("{position:?}, the open rule first: {open_first}");
+                let protected = build(admin(Some(1)), regex(None));
+                assert_eq!(
+                    answer(&protected, "/admin").as_deref(),
+                    Some("ADMIN"),
+                    "{case}"
+                );
+                assert_eq!(answer(&protected, "/x").as_deref(), Some("OPEN"), "{case}");
+                let covered = build(admin(None), root(Some(1)));
+                assert_eq!(
+                    answer(&covered, "/admin").as_deref(),
+                    Some("OPEN"),
+                    "{case}"
+                );
+                for path in spellings {
+                    assert_eq!(answer(&protected, path), None, "{case}: {path}");
+                    assert_eq!(
+                        answer(&covered, path).as_deref(),
+                        Some("OPEN"),
+                        "{case}: {path}",
+                    );
+                }
+            }
+        }
+    }
+
+    /// `PRE` and `POST` are flat lists: a priority ranks their rules whatever
+    /// their hostnames.
+    ///
+    /// To SEE THIS RED: the insertion mutation of
+    /// `a_priority_beats_the_order_of_addition`.
+    #[test]
+    fn a_priority_ranks_the_hostnames_of_pre_and_post() {
+        let exact = twin("www.example.com", "EXACT");
+        let any = HttpFrontend {
+            priority: Some(1),
+            ..twin("*", "ANY")
+        };
+        for position in [RulePosition::Pre, RulePosition::Post] {
+            for order in [[&exact, &any], [&any, &exact]] {
+                assert_eq!(
+                    resolve(&router_at(position, order), "www.example.com").as_deref(),
+                    Some("ANY"),
+                    "{position:?}",
+                );
+            }
+        }
+    }
+
+    /// A priority never crosses the positions (`PRE`, then the trie, then
+    /// `POST`), nor the hostnames of the trie (the exact name, then a regex
+    /// label, then the wildcard).
+    ///
+    /// To SEE THIS RED: in `Router::select`, read `self.post` first and
+    /// `self.pre` last. Or accept, in the trie walk, only a leaf whose first rule
+    /// has a priority of 0 or more, and the exact name is passed over.
+    #[test]
+    fn a_priority_does_not_cross_positions_nor_the_hostnames_of_the_trie() {
+        let at = |hostname: &str, cluster: &str, priority, position| HttpFrontend {
+            priority: Some(priority),
+            position,
+            ..twin(hostname, cluster)
+        };
+        for order in permutations(&[
+            at("www.example.com", "PRE", -10, RulePosition::Pre),
+            at("www.example.com", "EXACT", -5, RulePosition::Tree),
+            at("/w+/.example.com", "REGEX", 5, RulePosition::Tree),
+            at("*.example.com", "WILDCARD", 10, RulePosition::Tree),
+            at("www.example.com", "POST", 20, RulePosition::Post),
+        ]) {
+            let mut router = Router::new();
+            for front in &order {
+                router.add_http_front(front).expect("each must install");
+            }
+            for expected in ["PRE", "EXACT", "REGEX", "WILDCARD", "POST"] {
+                assert_eq!(
+                    resolve(&router, "www.example.com").as_deref(),
+                    Some(expected),
+                    "{order:?}",
+                );
+                let answered = order
+                    .iter()
+                    .find(|front| front.cluster_id.as_deref() == Some(expected))
+                    .expect("one of them");
+                router.remove_http_front(answered).expect("it is in place");
+            }
+            assert_eq!(resolve(&router, "www.example.com"), None);
+        }
+    }
+
+    /// The rules of the highest priority that do not match the request, by
+    /// their path, method, predicates or hostname, leave it to the next
+    /// priority, then to the next hostname of the trie.
+    ///
+    /// To SEE THIS RED: in `select_by_priority`, only read the first run
+    /// (`.next().and_then(select)` instead of `.find_map(select)`).
+    #[test]
+    fn a_priority_that_matches_nothing_hands_the_request_over() {
+        let root = || CommandPathRule::prefix("/".to_owned());
+        let high = [
+            front_with_priority(
+                "PATH",
+                Some(4),
+                CommandPathRule::prefix("/other".to_owned()),
+                None,
+            ),
+            front_with_priority("METHOD", Some(3), root(), Some("POST")),
+            HttpFrontend {
+                header_predicates: vec![predicate("x-a", HeaderMatchKind::Present, None)],
+                ..front_with_priority("HEADER", Some(2), root(), None)
+            },
+        ];
+        let base = front_with_priority("BASE", None, root(), None);
+        for position in POSITIONS {
+            let mut router = router_at(position, high.iter().chain([&base]));
+            assert_eq!(
+                routed_by_headers(&router, "/", &[]).as_deref(),
+                Some("BASE")
+            );
+            assert_eq!(
+                routed_by_headers(&router, "/", &[("x-a", "")]).as_deref(),
+                Some("HEADER"),
+            );
+            assert_eq!(
+                routed_by_headers(&router, "/other", &[]).as_deref(),
+                Some("PATH"),
+            );
+            // Without a base, the request goes on to a wildcard of the trie.
+            let base = HttpFrontend {
+                position,
+                ..base.clone()
+            };
+            router.remove_http_front(&base).expect("it is in place");
+            router
+                .add_http_front(&HttpFrontend {
+                    position: RulePosition::Tree,
+                    ..twin("*.com", "WILDCARD")
+                })
+                .expect("the wildcard must install");
+            assert_eq!(
+                routed_by_headers(&router, "/", &[]).as_deref(),
+                Some("WILDCARD"),
+                "{position:?}",
+            );
+        }
+        // In a flat list, the hostname is one of the things to match.
+        for position in [RulePosition::Pre, RulePosition::Post] {
+            let other = HttpFrontend {
+                priority: Some(5),
+                ..twin("other.example.com", "OTHER")
+            };
+            let router = router_at(position, [&other, &base]);
+            assert_eq!(
+                routed_by_headers(&router, "/", &[]).as_deref(),
+                Some("BASE")
+            );
+        }
+    }
+
+    /// One priority on every rule, whichever it is, routes as no priority at
+    /// all: each case names the rule that has always answered.
+    ///
+    /// To SEE THIS RED: in `select_by_priority`, make every rule a run of its
+    /// own (drop the comparison of the two ends, and split with `|_, _| false`).
+    #[test]
+    fn rules_of_one_priority_keep_their_historical_precedence() {
+        let equals = |cluster, method| {
+            let path = CommandPathRule::equals("/ab".to_owned());
+            front_with_priority(cluster, None, path, method)
+        };
+        let regex = |cluster, method| {
+            let path = CommandPathRule::regex("/.*".to_owned());
+            front_with_priority(cluster, None, path, method)
+        };
+        let prefix = |cluster, value: &str, method| {
+            let path = CommandPathRule::prefix(value.to_owned());
+            front_with_priority(cluster, None, path, method)
+        };
+        let dotted = |front: HttpFrontend| HttpFrontend {
+            hostname: "example.com.".to_owned(),
+            ..front
+        };
+        let predicated = |front: HttpFrontend| HttpFrontend {
+            header_predicates: vec![predicate("x-a", HeaderMatchKind::Present, None)],
+            ..front
+        };
+        // Two rules in the order they are added, then who answers from the trie
+        // and who answers from a list.
+        let cases = [
+            (
+                "first exact method",
+                equals("1", Some("GET")),
+                regex("2", Some("GET")),
+                "1",
+                "1",
+            ),
+            (
+                "last exact path",
+                equals("1", None),
+                regex("2", None),
+                "2",
+                "1",
+            ),
+            (
+                "exact method last",
+                regex("1", None),
+                equals("2", Some("GET")),
+                "2",
+                "1",
+            ),
+            (
+                "exact method first",
+                equals("1", Some("GET")),
+                regex("2", None),
+                "1",
+                "1",
+            ),
+            (
+                "longer prefix last",
+                prefix("1", "/", None),
+                prefix("2", "/a", None),
+                "2",
+                "1",
+            ),
+            (
+                "longer prefix first",
+                prefix("1", "/a", None),
+                prefix("2", "/", None),
+                "1",
+                "1",
+            ),
+            (
+                "one prefix",
+                prefix("1", "/a", Some("GET")),
+                prefix("2", "/a", None),
+                "2",
+                "1",
+            ),
+            (
+                "predicates last",
+                equals("1", Some("GET")),
+                predicated(prefix("2", "/", None)),
+                "2",
+                "2",
+            ),
+            (
+                "twin last",
+                dotted(equals("1", Some("GET"))),
+                prefix("2", "/", None),
+                "2",
+                "2",
+            ),
+            (
+                "twin first",
+                prefix("1", "/", None),
+                dotted(equals("2", Some("GET"))),
+                "1",
+                "1",
+            ),
+        ];
+        for (case, first, second, in_the_trie, in_a_list) in cases {
+            for priority in [None, Some(0), Some(7), Some(-7)] {
+                let fronts = [&first, &second].map(|front| HttpFrontend {
+                    priority,
+                    ..front.clone()
+                });
+                for position in POSITIONS {
+                    let expected = match position {
+                        RulePosition::Tree => in_the_trie,
+                        RulePosition::Pre | RulePosition::Post => in_a_list,
+                    };
+                    assert_eq!(
+                        routed_by_headers(&router_at(position, &fronts), "/ab", &[("x-a", "")])
+                            .as_deref(),
+                        Some(expected),
+                        "{case}, {position:?}, {priority:?}",
+                    );
+                }
+            }
+        }
+        // An absent priority and 0 are one priority.
+        for priorities in [[None, Some(0)], [Some(0), None]] {
+            let mut fronts = [equals("1", Some("GET")), regex("2", Some("GET"))];
+            for (front, priority) in fronts.iter_mut().zip(priorities) {
+                front.priority = priority;
+            }
+            for position in POSITIONS {
+                assert_eq!(
+                    routed_by_headers(&router_at(position, &fronts), "/ab", &[]).as_deref(),
+                    Some("1"),
+                    "{position:?} {priorities:?}",
+                );
+            }
+        }
+    }
+
+    /// The priority is not part of what names a rule: a frontend that only
+    /// changes the priority of one in place is refused and changes nothing,
+    /// and a frontend is removed without telling its priority.
+    ///
+    /// To SEE THIS RED: in the three `add_*_rule_with_priority`, let a rule
+    /// of another priority through (`&& rule.priority == priority` beside
+    /// `has_identity`).
+    #[test]
+    fn a_rule_in_place_is_refused_whatever_its_priority() {
+        let root = || CommandPathRule::prefix("/".to_owned());
+        for position in POSITIONS {
+            let at = |cluster, priority, method| HttpFrontend {
+                position,
+                ..front_with_priority(cluster, priority, root(), method)
+            };
+            let mut router = Router::new();
+            for front in [at("KEPT", Some(3), None), at("OTHER", Some(2), Some("GET"))] {
+                router.add_http_front(&front).expect("a new rule");
+            }
+            for priority in [Some(3), Some(9), Some(1), Some(-1), None] {
+                assert!(
+                    matches!(
+                        router.add_http_front(&at("AGAIN", priority, None)),
+                        Err(RouterError::AddRoute(_))
+                    ),
+                    "{position:?} {priority:?}",
+                );
+                assert_eq!(
+                    routed_by_headers(&router, "/", &[]).as_deref(),
+                    Some("KEPT")
+                );
+            }
+            router
+                .remove_http_front(&at("KEPT", None, None))
+                .expect("the priority is not needed to remove it");
+            assert_eq!(
+                routed_by_headers(&router, "/", &[]).as_deref(),
+                Some("OTHER")
+            );
+            router
+                .add_http_front(&at("AGAIN", Some(1), None))
+                .expect("it was removed");
+            assert_eq!(
+                routed_by_headers(&router, "/", &[]).as_deref(),
+                Some("OTHER"),
+                "{position:?}: it comes back with the priority it is added with",
+            );
+        }
+    }
+
+    /// Reading a list priority by priority allocates nothing: a lookup among
+    /// rules of many priorities only builds its [`RouteResult`], as
+    /// `a_tree_lookup_allocates_nothing_past_its_route_result` holds for a list
+    /// of one.
+    ///
+    /// To SEE THIS RED: collect the runs of `select_by_priority` in a `Vec`
+    /// before reading them.
+    #[test]
+    fn a_lookup_among_priorities_allocates_nothing_past_its_route_result() {
+        use std::hint::black_box;
+
+        use crate::test_allocations::allocations;
+
+        let cluster = ClusterId::from("31");
+        let control = {
+            let before = allocations();
+            drop(black_box(RouteResult::forward(black_box(&cluster).clone())));
+            allocations() - before
+        };
+        let fronts: Vec<HttpFrontend> = (0..32)
+            .map(|rank| {
+                let path = CommandPathRule::equals(format!("/{rank}"));
+                front_with_priority(&rank.to_string(), Some(-rank), path, None)
+            })
+            .collect();
+        for position in POSITIONS {
+            let router = router_at(position, &fronts);
+            drop(router.lookup("example.com", "/31", &Method::Get));
+            let before = allocations();
+            let result = router.lookup(black_box("example.com"), black_box("/31"), &Method::Get);
+            let allocated = allocations() - before;
+            assert_eq!(
+                result.ok().and_then(|result| result.cluster_id).as_deref(),
+                Some("31"),
+                "{position:?}: the rule of the lowest priority must answer",
+            );
+            assert_eq!(allocated, control, "{position:?}");
+        }
+    }
+
+    quickcheck! {
+        /// To SEE THIS RED: either mutation of
+        /// `a_priority_beats_the_order_of_addition`.
+        fn qc_distinct_priorities_ignore_the_order_of_addition(
+            rules: Vec<(u8, u8, u8, u8, u8)>
+        ) -> TestResult {
+            distinct_priorities_ignore_the_order(rules)
         }
     }
 }

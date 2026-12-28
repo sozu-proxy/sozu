@@ -644,17 +644,23 @@ cipher_list = [
 #                                 Only available with crypto-aws-lc-rs or fips (rustls-openssl 0.4.2
 #                                 does not provide it). Not in the default list.
 #                                 Skipped with a warning if the compiled provider does not support it.
-#   "SecP384r1MLKEM1024" is not available with any provider: rustls 0.23 does not implement it.
+#   - "SecP384r1MLKEM1024" / "secp384r1MLKEM1024"
+#                               — Post-quantum hybrid (NIST P-384 + ML-KEM 1024)
+#                                 Only available with crypto-aws-lc-rs or fips (rustls-openssl 0.4.2
+#                                 does not provide it).
+#                                 Skipped with a warning if the compiled provider does not support it.
 #
 # To require post-quantum key exchange, list only hybrid groups: clients
 # without one, and every TLS 1.2 client (the hybrids are TLS 1.3 only), are
 # then refused. With tls_versions lacking "TLS_V13", such a list still builds
 # but refuses every client. This fails open: if the compiled provider resolves
 # none of the listed hybrids (crypto-ring, crypto-openssl before OpenSSL 3.5,
-# or crypto-openssl for a list holding only "SecP256r1MLKEM768", which
-# rustls-openssl 0.4.2 lacks), the listener falls back to its classical
+# or crypto-openssl for a list without "X25519MLKEM768", the only hybrid
+# rustls-openssl 0.4.2 has), the listener falls back to its classical
 # default groups, as described below, and only logs a warning containing
-# "falling back to its default groups". Check with `openssl s_client -connect
+# "falling back to its default groups". A listener left with hybrid groups only
+# logs a warning containing "this configuration leaves only hybrid key exchange
+# groups", which names it and says which clients are refused. Check with `openssl s_client -connect
 # <address>:<port> -servername <hostname> -tls1_3 -groups X25519:P-256`, where
 # <hostname> is a name the listener has a certificate for: it must end with
 # "SSL alert number 40" (no common group). Without SNI Sōzu refuses every
@@ -673,12 +679,23 @@ cipher_list = [
 # offered and only classical groups are served. These are warn-level lines:
 # they need log_level = "warn" or more verbose ("info", "debug", "trace").
 #
-# Defaults to ["X25519MLKEM768", "x25519", "P-256", "P-384"]: a client that
-# offers X25519MLKEM768 negotiates it when the provider supports it, whatever
-# its order; any other client negotiates P-384 if it offers it, else the first
-# of x25519 and P-256 in its own order.
+# Defaults to ["X25519MLKEM768", "SecP384r1MLKEM1024", "x25519", "P-256", "P-384"]:
+# a client that offers one of the two hybrids negotiates it when the provider
+# supports it, the first in its own order if it offers both; any other client
+# negotiates P-384 if it offers it, else the first of x25519 and P-256 in its
+# own order. The names of this default list that the provider lacks are skipped
+# without a warning as long as the listener still offers a hybrid. An empty list
+# is not the default list: it selects the provider's own default groups, which do
+# not include SecP384r1MLKEM1024.
 #
+# groups_list = ["X25519MLKEM768", "SecP384r1MLKEM1024", "x25519", "P-256", "P-384"]
+#
+# To leave SecP384r1MLKEM1024 out:
 # groups_list = ["X25519MLKEM768", "x25519", "P-256", "P-384"]
+#
+# groups_list is fixed when a listener is created: reload, upgrade and a saved
+# state keep the groups of a listener that already runs. Remove it and add it
+# again to change them.
 #
 # Without P-384, a client that offers it but sends an x25519 key share only
 # (OpenSSL before 3.5, Go before 1.24, Java) keeps x25519 instead of negotiating
@@ -686,7 +703,7 @@ cipher_list = [
 # groups_list = ["X25519MLKEM768", "x25519", "P-256"]
 #
 # To also accept the P-256 hybrid (crypto-aws-lc-rs or fips):
-# groups_list = ["X25519MLKEM768", "SecP256r1MLKEM768", "x25519", "P-256", "P-384"]
+# groups_list = ["X25519MLKEM768", "SecP384r1MLKEM1024", "SecP256r1MLKEM768", "x25519", "P-256", "P-384"]
 #
 # For a fips build (--features fips) with classical groups only, which under
 # fips are the NIST curves (X25519 is not allowed). rustls counts ML-KEM as
@@ -921,16 +938,22 @@ load_balancing = "ROUND_ROBIN"
 # - position = TREE | PRE | POST # defaults to TREE, upper case only. PRE rules are tried before the
 #   routing tree, POST rules after it. `hostname = "*"` with `position = "POST"` is a catch-all
 #   that answers every request no other frontend matched (IP literals and single-label hosts included)
-#   Within PRE or POST the first matching rule wins, whatever its hostname, in the order the worker
-#   received the rules; a reload never re-applies an existing frontend, a new worker receives the
-#   rules in the order they were added, and at start the clusters come sorted by cluster id, each
-#   with its frontends in file order. The ids sort bytewise ("10-web" before "20-static", "10-x"
-#   before "9-x"), so name the clusters of rules whose order matters accordingly, and keep
-#   overlapping PRE (or POST) rules mutually exclusive. TREE rules follow hostname specificity,
+#   Within PRE or POST, and without a `priority` (below), the first matching rule wins, whatever its
+#   hostname, in the order the worker received the rules; a reload never re-applies an existing
+#   frontend, a new worker receives the rules in the order they were added, and at start the clusters
+#   come sorted by cluster id, each with its frontends in file order. The ids sort bytewise
+#   ("10-web" before "20-static", "10-x" before "9-x"), so name the clusters of rules whose order
+#   matters accordingly, and keep overlapping PRE (or POST) rules mutually exclusive. TREE rules follow hostname specificity,
 #   where the same order decides between two regex hostnames that overlap, then the path rules
 #   of one hostname, where it decides between method-less
 #   EQUALS / REGEX / REGEX_PATH rules. See "Rule order within `PRE` and `POST`" in
 #   doc/configure.md
+# - priority = 10 # defaults to 0, HTTP and HTTPS frontends only. When several frontends match a
+#   request, the highest value answers, before any other rule (predicates, method, path, order).
+#   It ranks the PRE rules, the POST rules, or the TREE rules of one hostname, never one position
+#   against another. Raise the frontend that protects a path, never the open one. A reload does not
+#   apply a changed priority. Upgrade the main process and every worker before you set one. See
+#   "Explicit priority" in doc/configure.md
 # - sticky_session = false # activates sticky sessions for this cluster
 # - https_redirect = false #  activates automatic redirection to HTTPS for this cluster
 # - custom_tag: a tag to retrieve a frontend with the CLI or in the logs

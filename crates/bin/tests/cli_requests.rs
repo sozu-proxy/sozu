@@ -21,9 +21,9 @@ use nix::pty::openpty;
 use sozu_command_lib::{
     channel::Channel,
     proto::command::{
-        CertificateAndKey, CertificatesWithFingerprints, HttpsListenerConfig, ListenersList,
-        Request, Response, ResponseStatus, SocketAddress, TlsVersion, request::RequestType,
-        response_content::ContentType,
+        CertificateAndKey, CertificatesWithFingerprints, HttpsListenerConfig, ListedFrontends,
+        ListenersList, Request, RequestHttpFrontend, Response, ResponseStatus, SocketAddress,
+        TlsVersion, request::RequestType, response_content::ContentType,
     },
 };
 
@@ -282,6 +282,79 @@ fn no_list_prints_a_private_key() {
             says_that_it_has_one,
             "{arguments:?}: {printed}"
         );
+    }
+}
+
+/// `sozu frontend http add --priority` and its HTTPS twin each send the verb of
+/// their protocol, with the priority (sozu-proxy/sozu#1963).
+///
+/// To SEE THIS RED: in `CommandManager::https_frontend_command`
+/// (`crates/bin/src/ctl/request_builder.rs`), send the frontend with
+/// `RequestType::AddHttpsFrontend`. The main process would still move it to its
+/// verb, but one that predates the field would drop the priority in silence.
+#[test]
+fn a_frontend_added_with_a_priority_is_sent_on_the_priority_verb() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let sent = |protocol: &str| {
+        let add = [
+            "frontend",
+            protocol,
+            "add",
+            "--address",
+            "127.0.0.1:8080",
+            "--hostname",
+            "example.com",
+            "--priority",
+            "-5",
+            "id",
+            "app",
+        ];
+        sozu(directory.path(), &add).0
+    };
+
+    match sent("http") {
+        RequestType::AddHttpFrontendWithPriority(front) => assert_eq!(front.priority, Some(-5)),
+        other => panic!("the HTTP frontend went out as {other:?}"),
+    }
+    match sent("https") {
+        RequestType::AddHttpsFrontendWithPriority(front) => assert_eq!(front.priority, Some(-5)),
+        other => panic!("the HTTPS frontend went out as {other:?}"),
+    }
+}
+
+/// `sozu frontend list` shows the priority of a frontend, in the table and in
+/// JSON (sozu-proxy/sozu#1963).
+///
+/// To SEE THIS RED: remove the priority column from `http_frontends_table`
+/// (`crates/command/src/proto/display.rs`).
+#[test]
+fn the_list_of_the_frontends_gives_their_priority() {
+    let front = |priority| RequestHttpFrontend {
+        address: SocketAddress::new_v4(127, 0, 0, 1, 8080),
+        hostname: "example.com".to_owned(),
+        priority: Some(priority),
+        ..Default::default()
+    };
+    let frontends = ContentType::FrontendList(ListedFrontends {
+        http_frontends: vec![front(1234)],
+        https_frontends: vec![front(-5678)],
+        ..Default::default()
+    });
+    let directory = tempfile::tempdir().expect("tempdir");
+    let printed = |arguments: &[&str]| {
+        let content = Some(frontends.to_owned().into());
+        let answer = Response::new(ResponseStatus::Ok, "done".into(), content);
+        let (_, output) = sozu_answered(directory.path(), arguments, answer);
+        String::from_utf8(output.stdout).expect("text")
+    };
+
+    let table = printed(&["frontend", "list"]);
+    for shown in ["priority", " 1234 ", " -5678 "] {
+        assert!(table.contains(shown), "{shown:?} is not in\n{table}");
+    }
+    let json = printed(&["--json", "frontend", "list"]);
+    for shown in [r#""priority": 1234"#, r#""priority": -5678"#] {
+        assert!(json.contains(shown), "{shown:?} is not in\n{json}");
     }
 }
 

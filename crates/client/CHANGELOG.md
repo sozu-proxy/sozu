@@ -13,6 +13,15 @@
 - `sozu-command-lib` adds the method of the active health check:
   `HealthCheckConfig.method`, `GET` or `HEAD`. Code that builds a
   `HealthCheckConfig` without `..Default::default()` must name the new field.
+- The `Display` and the `Debug` of `config::Error::Build` and
+  `config::Error::Deserialize` no longer quote the configuration file, which can
+  hold a credential: they give the file, the key, the expected type, and the line
+  and the column of a syntax error. The two variants are the same, and their
+  content still has the whole error. `Deserialize` now holds it in a
+  `ConfigError::At` whose `origin` is the path of the file, which not every error
+  of `config` names: code that matches the content has to look inside.
+- Add `config::WithoutText`, which shows a `config::ConfigError` in this way, for a
+  program that loads a file of its own.
 
 ## 0.7.2 - 2026-12-05
 

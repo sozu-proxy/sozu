@@ -142,8 +142,8 @@ systemd-analyze security sozu.service
   or by log rotation, stops Sōzu from starting (`could not open log file`,
   `Permission denied`): give it to `sozu` (`chown sozu:sozu`), and have log
   rotation recreate it with that owner. `sozu connector pki`,
-  `sozu connector pulsar` and `sozu exporter pulsar` are services and do open the
-  targets: run them as `sozu` too.
+  `sozu connector pulsar`, `sozu exporter prometheus` and `sozu exporter pulsar`
+  are services and do open the targets: run them as `sozu` too.
 - **A listener `interface` on a kernel before 5.7** needs `CAP_NET_RAW`: add it to
   `AmbientCapabilities=` and `CapabilityBoundingSet=` in the drop-in (see
   [configure.md](./configure.md)).

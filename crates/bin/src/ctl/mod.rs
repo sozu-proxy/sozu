@@ -52,6 +52,9 @@ pub enum CtlError {
     #[cfg(feature = "connector-pki")]
     #[error("the pki connector failed: {0}")]
     PkiConnector(sozu_pki_connector::Error),
+    #[cfg(feature = "exporter-prometheus")]
+    #[error("the prometheus exporter failed: {0}")]
+    PrometheusExporter(sozu_prometheus_connector::Error),
     #[error("failed to load config: {0}")]
     LoadConfig(ConfigError),
     #[error("could not create channel to Sōzu. Are you sure the proxy is up?: {0}")]
@@ -220,22 +223,28 @@ pub fn ctl(args: cli::Args) -> Result<(), CtlError> {
         std::process::exit(0);
     }
 
-    // An exporter reads the dedicated events socket and never speaks to the
-    // command socket, so it must run WITHOUT one — `CommandManager::new`
-    // connects eagerly and would refuse to start whenever the proxy is down.
-    // The exporter is supposed to outlive that: it waits for the events socket
-    // to appear and reconnects across a main upgrade.
+    // A connector and an exporter must run WITHOUT the command socket of
+    // `CommandManager::new`, which connects eagerly and would refuse to start
+    // whenever the proxy is down. They are supposed to outlive that, and each
+    // one has its own way to Sōzu: the Pulsar exporter waits for the dedicated
+    // events socket and reconnects across a main upgrade, the others talk to
+    // the command socket through a client of their own.
     #[cfg(any(feature = "connector-pulsar", feature = "connector-pki"))]
     if let SubCmd::Connector { cmd } = args.cmd {
-        // Same reasoning as the exporter below: a connector talks to Sōzu
-        // through its own pooled client, not through this channel, so it must
-        // not be gated on `CommandManager::new` reaching the command socket.
         return run_connector(cmd);
     }
 
-    #[cfg(feature = "exporter-pulsar")]
+    // Matched here because the Pulsar exporter alone reads `config`.
+    #[cfg(any(feature = "exporter-pulsar", feature = "exporter-prometheus"))]
     if let SubCmd::Exporter { cmd } = args.cmd {
-        return run_exporter(&config, cmd);
+        return match cmd {
+            #[cfg(feature = "exporter-pulsar")]
+            ExporterCmd::Pulsar { exporter_config } => {
+                run_pulsar_exporter(&config, exporter_config)
+            }
+            #[cfg(feature = "exporter-prometheus")]
+            ExporterCmd::Prometheus { exporter_config } => run_prometheus_exporter(exporter_config),
+        };
     }
 
     // A `--header-file` the CLI can refuse by itself is refused before it
@@ -376,7 +385,7 @@ fn runs_as_a_service(command: &SubCmd) -> bool {
     match command {
         #[cfg(any(feature = "connector-pulsar", feature = "connector-pki"))]
         SubCmd::Connector { .. } => true,
-        #[cfg(feature = "exporter-pulsar")]
+        #[cfg(any(feature = "exporter-pulsar", feature = "exporter-prometheus"))]
         SubCmd::Exporter { .. } => true,
         _ => false,
     }
@@ -597,18 +606,27 @@ fn run_connector(cmd: cli::ConnectorCmd) -> Result<(), CtlError> {
 }
 
 #[cfg(feature = "exporter-pulsar")]
-/// Run an exporter in the foreground until it is interrupted.
+/// Run the Pulsar exporter in the foreground until it is interrupted.
 ///
 /// `crates/bin/` only resolves configuration and calls a blocking entry point:
 /// every `async fn` lives in `sozu-pulsar-connector`, which owns its tokio
 /// runtime, so the no-`async fn`-in-`crates/bin/` rule is not bent here.
-fn run_exporter(config: &Config, cmd: cli::ExporterCmd) -> Result<(), CtlError> {
-    match cmd {
-        cli::ExporterCmd::Pulsar { exporter_config } => {
-            sozu_pulsar_connector::exporter::run(exporter_configuration(config, exporter_config)?)
-                .map_err(CtlError::Exporter)
-        }
-    }
+fn run_pulsar_exporter(
+    config: &Config,
+    exporter_config: std::path::PathBuf,
+) -> Result<(), CtlError> {
+    sozu_pulsar_connector::exporter::run(exporter_configuration(config, exporter_config)?)
+        .map_err(CtlError::Exporter)
+}
+
+#[cfg(feature = "exporter-prometheus")]
+/// Run the Prometheus exporter in the foreground until it is interrupted, as a
+/// connector.
+fn run_prometheus_exporter(exporter_config: Option<std::path::PathBuf>) -> Result<(), CtlError> {
+    use sozu_prometheus_connector::svc::logging::Output;
+
+    sozu_prometheus_connector::run(exporter_config, Output::Host)
+        .map_err(CtlError::PrometheusExporter)
 }
 
 #[cfg(feature = "exporter-pulsar")]
@@ -674,7 +692,8 @@ mod tests {
     #[cfg(any(
         feature = "connector-pulsar",
         feature = "connector-pki",
-        feature = "exporter-pulsar"
+        feature = "exporter-pulsar",
+        feature = "exporter-prometheus"
     ))]
     #[test]
     fn a_service_logs_to_the_configured_targets_even_with_json() {
@@ -693,6 +712,14 @@ mod tests {
             (
                 cfg!(feature = "exporter-pulsar"),
                 "sozu --json exporter pulsar --exporter-config exporter.toml",
+            ),
+            (
+                cfg!(feature = "exporter-prometheus"),
+                "sozu exporter prometheus",
+            ),
+            (
+                cfg!(feature = "exporter-prometheus"),
+                "sozu --json exporter prometheus",
             ),
         ] {
             if !built {
@@ -795,6 +822,7 @@ mod tests {
                 hsts: None,
                 header_predicates: Vec::new(),
                 answer_status: None,
+                priority: None,
             };
             redirect_page(&frontend).map(|(status, page)| (status, page.to_owned()))
         };

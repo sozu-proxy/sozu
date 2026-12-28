@@ -2300,11 +2300,8 @@ impl Model for Proxy {
     }
 
     fn describe(&self) -> String {
-        let mode = match *TOLERANT {
-            true => "tolerant: replay it with `--features tolerant-http1-parser`",
-            false => "strict",
-        };
-        let mut text = format!("the HTTP/1.1 parser is {mode}\n");
+        let mut text = http1::parser(*TOLERANT, h1::selected_scanner());
+        text.push('\n');
         for stream in &self.streams {
             let kawa = &stream.kawa;
             text += &format!(

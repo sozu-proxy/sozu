@@ -12,6 +12,7 @@ use nom::{
     AsChar, Err as NomError, IResult, Parser,
 };
 
+use super::scanner::{Detected, Scanner};
 use crate::{
     compile_lookup, make_char_table,
     protocol::field::compare_no_case,
@@ -24,9 +25,9 @@ fn error_position<I, E: ParseError<I>>(i: I, kind: NomErrorKind) -> NomError<E> 
 
 /// A set of rules to decide if a character is valid or not
 pub struct CharLookup {
-    ranges: CharRanges,
-    table: CharTable,
-    len: i32,
+    pub(super) ranges: CharRanges,
+    pub(super) table: CharTable,
+    pub(super) len: i32,
 }
 
 /// Character lookup table, it indicates for each character if it passes or not
@@ -243,10 +244,19 @@ fn at_least_one(token: &[u8]) -> Result<(), NomError<nom::error::Error<&[u8]>>> 
 #[inline]
 #[allow(clippy::type_complexity)]
 pub fn parse_request_line(i: &[u8]) -> IResult<&[u8], (&[u8], &[u8], Version)> {
-    let (i, method) = tchar::take_while_fast(i)?;
+    parse_request_line_in(Detected, i)
+}
+
+#[inline(always)]
+#[allow(clippy::type_complexity)]
+pub(crate) fn parse_request_line_in<S: Scanner>(
+    scanner: S,
+    i: &[u8],
+) -> IResult<&[u8], (&[u8], &[u8], Version)> {
+    let (i, method) = scanner.take_while::<tchar::Class>(i)?;
     let (i, _) = space(i)?;
     at_least_one(method)?;
-    let (i, uri) = vchar::take_while_fast(i)?;
+    let (i, uri) = scanner.take_while::<vchar::Class>(i)?;
     let (i, _) = space(i)?;
     at_least_one(uri)?;
     let (i, version) = http_version(i)?;
@@ -260,11 +270,20 @@ pub fn parse_request_line(i: &[u8]) -> IResult<&[u8], (&[u8], &[u8], Version)> {
 #[inline]
 #[allow(clippy::type_complexity)]
 pub fn parse_response_line(i: &[u8]) -> IResult<&[u8], (Version, &[u8], u16, &[u8])> {
+    parse_response_line_in(Detected, i)
+}
+
+#[inline(always)]
+#[allow(clippy::type_complexity)]
+pub(crate) fn parse_response_line_in<S: Scanner>(
+    scanner: S,
+    i: &[u8],
+) -> IResult<&[u8], (Version, &[u8], u16, &[u8])> {
     let (i, version) = http_version(i)?;
     let (i, _) = space(i)?;
     let (i, (status, code)) = http_status(i)?;
     let (i, _) = space(i)?;
-    let (i, reason) = achar::take_while_fast(i)?;
+    let (i, reason) = scanner.take_while::<achar::Class>(i)?;
     let (i, _) = crlf(i)?;
     Ok((i, (version, status, code, reason)))
 }
@@ -289,7 +308,16 @@ pub fn trim_ows(mut data: &[u8]) -> &[u8] {
 #[inline]
 #[allow(clippy::type_complexity)]
 pub fn parse_header_or_cookie(i: &[u8]) -> IResult<&[u8], Option<(&[u8], &[u8])>> {
-    let (i, key) = name_char::take_while_fast(i)?;
+    parse_header_or_cookie_in(Detected, i)
+}
+
+#[inline(always)]
+#[allow(clippy::type_complexity)]
+pub(crate) fn parse_header_or_cookie_in<S: Scanner>(
+    scanner: S,
+    i: &[u8],
+) -> IResult<&[u8], Option<(&[u8], &[u8])>> {
+    let (i, key) = scanner.take_while::<name_char::Class>(i)?;
     let (i, _) = tag(&b":"[..]).parse(i)?;
     // `: value` is not a field line: a field name is a token.
     at_least_one(key)?;
@@ -297,7 +325,7 @@ pub fn parse_header_or_cookie(i: &[u8]) -> IResult<&[u8], Option<(&[u8], &[u8])>
     if compare_no_case(key, b"cookie") {
         return Ok((i, None));
     }
-    let (i, val) = achar::take_while_fast(i)?;
+    let (i, val) = scanner.take_while::<achar::Class>(i)?;
     let (i, _) = crlf(i)?;
     Ok((i, Some((key, trim_ows(val)))))
 }
@@ -308,12 +336,17 @@ pub fn parse_header_or_cookie(i: &[u8]) -> IResult<&[u8], Option<(&[u8], &[u8])>
 /// example: `Content-Length: 42\r\n`
 #[inline]
 pub fn parse_header(i: &[u8]) -> IResult<&[u8], (&[u8], &[u8])> {
-    let (i, key) = name_char::take_while_fast(i)?;
+    parse_header_in(Detected, i)
+}
+
+#[inline(always)]
+pub(crate) fn parse_header_in<S: Scanner>(scanner: S, i: &[u8]) -> IResult<&[u8], (&[u8], &[u8])> {
+    let (i, key) = scanner.take_while::<name_char::Class>(i)?;
     let (i, _) = tag(&b":"[..]).parse(i)?;
     // `: value` is not a field line: a field name is a token.
     at_least_one(key)?;
     let (i, _) = take_while(AsChar::is_space).parse(i)?;
-    let (i, val) = achar::take_while_fast(i)?;
+    let (i, val) = scanner.take_while::<achar::Class>(i)?;
     let (i, _) = crlf(i)?;
     Ok((i, (key, trim_ows(val))))
 }
@@ -328,19 +361,29 @@ pub fn parse_header(i: &[u8]) -> IResult<&[u8], (&[u8], &[u8])> {
 #[inline]
 #[allow(clippy::type_complexity)]
 pub fn parse_single_crumb(i: &[u8], first: bool) -> IResult<&[u8], (&[u8], &[u8])> {
+    parse_single_crumb_in(Detected, i, first)
+}
+
+#[inline(always)]
+#[allow(clippy::type_complexity)]
+pub(crate) fn parse_single_crumb_in<S: Scanner>(
+    scanner: S,
+    i: &[u8],
+    first: bool,
+) -> IResult<&[u8], (&[u8], &[u8])> {
     let i = if !first {
         let (i, _) = (tag(&b";"[..]), take_while(AsChar::is_space)).parse(i)?;
         i
     } else {
         i
     };
-    let (i, key) = ck_char::take_while_fast(i)?;
-    let (i, val) = opt((tag(&b"="[..]), cv_char::take_while_fast)).parse(i)?;
-
-    match val {
-        Some((_, val)) => Ok((i, (key, val))),
-        None => Ok((i, (&key[..0], key))),
-    }
+    let (i, key) = scanner.take_while::<ck_char::Class>(i)?;
+    // The crumb without `=`: `i` still holds the byte that ended the scan.
+    let Some(i) = i.strip_prefix(b"=") else {
+        return Ok((i, (&key[..0], key)));
+    };
+    let (i, val) = scanner.take_while::<cv_char::Class>(i)?;
+    Ok((i, (key, val)))
 }
 
 //////////////////////////////////////////////////
@@ -574,6 +617,7 @@ pub fn parse_url(buffer: &[u8], method: &[u8], i: &[u8]) -> Option<(Store, Store
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::h1::{parser::scanner::tests::expects_vector_scan, vector_blocks};
     use std::str::from_utf8_unchecked;
 
     fn test_url(method: &str, url: &str, expect: (&str, &str)) {
@@ -593,16 +637,16 @@ mod tests {
         );
     }
 
-    /// With SSE4.2 a class of characters is scanned 16 bytes at a time, by its
-    /// ranges, and byte by byte in its table without. Both scans stop at the same
+    /// With SSE4.2 or NEON a class of characters is scanned 16 bytes at a time, by
+    /// its ranges, and byte by byte in its table without. Both scans stop at the same
     /// byte, whichever it is and wherever it stands, or at the end of the input,
     /// even one that is empty and points nowhere.
     ///
     /// TO SEE THIS RED: in `make_char_lookup` (`crates/kawa/src/protocol/utils.rs`),
-    /// leave a range out of `len`, then run this test with
-    /// `RUSTFLAGS="-C target-feature=+sse4.2"` and the `simd` feature.
+    /// leave a range out of `len`, then run this test with the `simd` feature.
     #[test]
     fn both_scans_of_a_class_stop_at_the_same_byte() {
+        let blocks = vector_blocks();
         type Scan = fn(&[u8]) -> IResult<&[u8], &[u8]>;
         macro_rules! scans {
             ($($class:ident)*) => {
@@ -613,8 +657,8 @@ mod tests {
             };
         }
         let scans = scans![tchar name_char vchar ck_char cv_char achar];
-        // Two steps of 16 bytes, and what is left of a third one.
-        for len in 0..=36 {
+        // Up to three steps of 16 bytes, and what is left of each.
+        for len in 0..=48 {
             let mut input = vec![b'a'; len];
             for (name, fast, table) in scans {
                 assert_eq!(fast(&input), table(&input), "{name}: {len} times `a`");
@@ -633,6 +677,7 @@ mod tests {
                 input[at] = b'a';
             }
         }
+        assert_eq!(vector_blocks() > blocks, expects_vector_scan());
     }
 
     /// Two things that [`super::super::parse`] never asks for, but another caller

@@ -202,7 +202,7 @@ jobs:
           AWS_LC_FIPS_SYS_USE_SYSTEM: '0'
         run: |
           cargo build --locked --release -p sozu \
-            --no-default-features --features jemallocator,${{ matrix.provider }} \
+            --no-default-features --features jemallocator,simd,${{ matrix.provider }} \
             --target ${{ matrix.target }}
 
       - name: Strip binary
@@ -249,7 +249,7 @@ jobs:
           Build configuration:
             - target: ${TARGET}
             - crypto provider feature: ${PROVIDER}
-            - cargo features: jemallocator,${PROVIDER}
+            - cargo features: jemallocator,simd,${PROVIDER}
           EOF
           # Reproducibility best-effort: pin tar mtimes to
           # SOURCE_DATE_EPOCH and use a stable owner/sort.

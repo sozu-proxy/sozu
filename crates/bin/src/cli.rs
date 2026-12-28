@@ -9,6 +9,7 @@ use sozu_command_lib::{
     },
     trusted_sources::IpNetwork,
 };
+use sozu_lib::protocol::kawa_h1::parser::selected_scanner;
 
 #[derive(Parser, PartialEq, Eq, Clone, Debug)]
 #[clap(author, version, about)]
@@ -37,6 +38,23 @@ pub struct Args {
     #[clap(subcommand)]
     pub cmd: SubCmd,
 }
+
+/// What `sozu --version` prints behind the name: the version, the features in the
+/// binary, and what this processor makes of `simd`.
+fn long_version(features: &str) -> String {
+    format!(
+        "{} ({})\n{}\n{}{}",
+        env!("CARGO_PKG_VERSION"),
+        env!("SOZU_BUILD_GIT"),
+        features,
+        SCANNER_LABEL,
+        selected_scanner(),
+    )
+}
+
+/// The start of the line of `sozu --version` that names the scanner in use:
+/// `sse4.2`, `neon`, or `scalar`.
+const SCANNER_LABEL: &str = "HTTP/1 scan on this processor: ";
 
 impl paw::ParseArgs for Args {
     type Error = std::io::Error;
@@ -72,12 +90,7 @@ impl paw::ParseArgs for Args {
             plain_features.to_owned()
         };
 
-        let long_version = format!(
-            "{} ({})\n{}",
-            env!("CARGO_PKG_VERSION"),
-            env!("SOZU_BUILD_GIT"),
-            features,
-        );
+        let long_version = long_version(&features);
 
         // clap requires &'static str for long_version. This intentional leak occurs once
         // during argument parsing (~300 bytes) and lasts for the process lifetime.
@@ -290,13 +303,13 @@ pub enum SubCmd {
         #[clap(subcommand)]
         cmd: ConnectorCmd,
     },
-    /// Publish proxy events to an external system. Built behind a Cargo
-    /// feature per exporter so production binaries stay lean; without the
+    /// Give the events or the metrics of Sōzu to another system. Built behind a
+    /// Cargo feature per exporter so production binaries stay lean; without the
     /// feature the subcommand does not exist.
-    #[cfg(feature = "exporter-pulsar")]
+    #[cfg(any(feature = "exporter-pulsar", feature = "exporter-prometheus"))]
     #[clap(
         name = "exporter",
-        about = "publish proxy events to an external system"
+        about = "give the events or the metrics of Sōzu to another system"
     )]
     Exporter {
         #[clap(subcommand)]
@@ -1160,6 +1173,12 @@ pub enum HttpFrontendCmd {
             help = "Status answered by a '--redirect answer' frontend: 403, 404, 500 or 503. Required by that policy and refused with any other."
         )]
         answer_status: Option<u32>,
+        #[clap(
+            long = "priority",
+            allow_negative_numbers = true,
+            help = "Priority of this frontend among the frontends it overlaps, a signed integer: of those that match a request, the one with the highest priority answers. Default: 0; a negative value ranks after it. Not part of the frontend identity: to change it, remove the frontend and add it again. Every worker must know this option: an older one fails the request."
+        )]
+        priority: Option<i32>,
         #[clap(
             long = "redirect-scheme",
             help = "Scheme of the Location of a 301, 302 or 308 redirect. Possible values: 'use-same' (default), 'use-http', 'use-https'"
@@ -3613,6 +3632,50 @@ mod tests {
         }
     }
 
+    /// `simd` in the features says what is in the binary, and the last line of
+    /// `sozu --version` what this processor runs: the same package runs on
+    /// processors with SSE4.2 and on others.
+    ///
+    /// TO SEE THIS RED: write `"scalar"` in place of `selected_scanner()` in
+    /// `long_version`, on a processor with a vector scan. Measured on 2026-12-28:
+    /// `left: Some("scalar")`, `right: Some("sse4.2")`.
+    #[test]
+    fn the_version_names_the_scanner_of_this_processor() {
+        use super::{SCANNER_LABEL, long_version};
+
+        let features = env!("SOZU_BUILD_FEATURES");
+        let has_vector_scan = cfg!(any(
+            target_arch = "x86_64",
+            all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            )
+        ));
+        let is_reported = features.split(' ').any(|flag| flag == "+simd");
+        assert_eq!(is_reported, cfg!(feature = "simd") && has_vector_scan);
+
+        #[cfg(target_arch = "x86_64")]
+        let vector = std::is_x86_feature_detected!("sse4.2").then_some("sse4.2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let vector = has_vector_scan.then_some("neon");
+
+        let version = long_version(features);
+        let lines: Vec<&str> = version.lines().collect();
+        assert_eq!(lines.len(), 3, "{version}");
+        assert_eq!(lines[1], features);
+        let scanner = lines[2].strip_prefix(SCANNER_LABEL);
+        if is_reported {
+            assert_eq!(scanner, Some(vector.unwrap_or("scalar")));
+        } else {
+            // Another package of the same command may turn `kawa/simd` on.
+            assert!(
+                scanner == Some("scalar") || (scanner.is_some() && scanner == vector),
+                "{version}"
+            );
+        }
+    }
+
     /// `sozu backend add --max-connections` and `sozu cluster add
     /// --max-connections-per-backend` reach their parsed command, and both
     /// stay unset when not given, so a backend inherits the cluster default
@@ -3700,24 +3763,43 @@ mod tests {
         );
     }
 
-    /// A connector is a subcommand of the builds that have its feature, and of
-    /// no other.
+    /// A connector or an exporter is a subcommand of the builds that have its
+    /// feature, and of no other.
     #[test]
-    fn a_connector_exists_with_its_feature_only() {
+    fn a_service_exists_with_its_feature_only() {
         use clap::CommandFactory;
 
         let command = super::Args::command();
-        let connector = command.find_subcommand("connector");
-        let pulsar = cfg!(feature = "connector-pulsar");
-        let pki = cfg!(feature = "connector-pki");
+        for (group, services) in [
+            (
+                "connector",
+                [
+                    ("pulsar", cfg!(feature = "connector-pulsar")),
+                    ("pki", cfg!(feature = "connector-pki")),
+                ],
+            ),
+            (
+                "exporter",
+                [
+                    ("pulsar", cfg!(feature = "exporter-pulsar")),
+                    ("prometheus", cfg!(feature = "exporter-prometheus")),
+                ],
+            ),
+        ] {
+            let found = command.find_subcommand(group);
 
-        assert_eq!(connector.is_some(), pulsar || pki, "`sozu connector`");
-        for (name, built) in [("pulsar", pulsar), ("pki", pki)] {
             assert_eq!(
-                connector.is_some_and(|connector| connector.find_subcommand(name).is_some()),
-                built,
-                "`sozu connector {name}`"
+                found.is_some(),
+                services.iter().any(|(_, built)| *built),
+                "`sozu {group}`"
             );
+            for (name, built) in services {
+                assert_eq!(
+                    found.is_some_and(|group| group.find_subcommand(name).is_some()),
+                    built,
+                    "`sozu {group} {name}`"
+                );
+            }
         }
     }
 
@@ -3726,7 +3808,8 @@ mod tests {
     #[cfg(any(
         feature = "connector-pulsar",
         feature = "connector-pki",
-        feature = "exporter-pulsar"
+        feature = "exporter-pulsar",
+        feature = "exporter-prometheus"
     ))]
     #[test]
     fn the_help_of_a_service_names_the_option_of_its_file() {
@@ -3737,6 +3820,12 @@ mod tests {
                 cfg!(feature = "exporter-pulsar"),
                 "exporter",
                 "pulsar",
+                "--exporter-config",
+            ),
+            (
+                cfg!(feature = "exporter-prometheus"),
+                "exporter",
+                "prometheus",
                 "--exporter-config",
             ),
             (
@@ -3768,7 +3857,7 @@ mod tests {
 }
 
 /// Exporters available in this build. One variant per `exporter-*` feature.
-#[cfg(feature = "exporter-pulsar")]
+#[cfg(any(feature = "exporter-pulsar", feature = "exporter-prometheus"))]
 #[derive(Subcommand, PartialEq, Eq, Clone, Debug)]
 pub enum ExporterCmd {
     /// Read the dedicated events socket and publish every backend state
@@ -3778,6 +3867,7 @@ pub enum ExporterCmd {
     /// `-c` names. The file of `--exporter-config` (`-e`) says where to
     /// publish, in the same `[pulsar]` section as the one of
     /// `sozu-pulsar-connector`.
+    #[cfg(feature = "exporter-pulsar")]
     #[clap(name = "pulsar", about = "publish backend events to a Pulsar topic")]
     Pulsar {
         /// Path to the exporter's configuration file: a `[pulsar]` section
@@ -3794,6 +3884,26 @@ pub enum ExporterCmd {
         // with the global one whatever the flag is called.
         #[clap(short = 'e', long = "exporter-config")]
         exporter_config: PathBuf,
+    },
+    /// Serve the metrics of Sōzu over HTTP, on a `/metrics` route, for a
+    /// Prometheus server to read.
+    ///
+    /// The global `-c` names the configuration of Sōzu, whose `log_target` and
+    /// `log_level` this command follows. The file of `--exporter-config`
+    /// (`-e`) names it too, in `[sozu] configuration`, to find the command
+    /// socket.
+    #[cfg(feature = "exporter-prometheus")]
+    #[clap(
+        name = "prometheus",
+        about = "serve the metrics of Sōzu to a Prometheus server"
+    )]
+    Prometheus {
+        /// Path to the exporter's configuration file. Omitted, the exporter
+        /// searches the usual locations of `sozu-prometheus-connector`.
+        //
+        // The names of the option and of the field: see `Pulsar` above.
+        #[clap(short = 'e', long = "exporter-config")]
+        exporter_config: Option<PathBuf>,
     },
 }
 

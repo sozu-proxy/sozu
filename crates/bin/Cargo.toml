@@ -38,6 +38,11 @@ name = "connector_pki_log_target"
 path = "tests/connector_pki_log_target.rs"
 required-features = ["connector-pki"]
 
+[[test]]
+name = "exporter_prometheus_log_target"
+path = "tests/exporter_prometheus_log_target.rs"
+required-features = ["exporter-prometheus"]
+
 [dependencies]
 clap = { workspace = true, features = ["derive"] }
 libc = { workspace = true }
@@ -58,8 +63,9 @@ thiserror = { workspace = true }
 sozu-command-lib = { workspace = true }
 sozu-lib = { workspace = true }
 # Only for the `connector-*` and `exporter-*` features. Optional so a default
-# build links neither of them, nor tokio.
+# build links none of them, nor tokio.
 sozu-pki-connector = { workspace = true, optional = true }
+sozu-prometheus-connector = { workspace = true, optional = true }
 sozu-pulsar-connector = { workspace = true, optional = true }
 hostname = { workspace = true, optional = true }
 
@@ -109,10 +115,10 @@ jemallocator = { workspace = true, optional = true }
 # aws-lc-rs is the default provider: it carries the post-quantum hybrid
 # X25519MLKEM768 key exchange. For a ring build, replace the provider
 # rather than adding one: `--no-default-features --features
-# jemallocator,crypto-ring`. Adding `--features crypto-ring` on top of the
+# jemallocator,simd,crypto-ring`. Adding `--features crypto-ring` on top of the
 # default also selects ring (the precedence chain in `crates/lib/src/crypto.rs`
 # ranks ring above aws-lc-rs) but still compiles aws-lc-rs.
-default = ["jemallocator", "crypto-aws-lc-rs"]
+default = ["jemallocator", "crypto-aws-lc-rs", "simd"]
 crypto-ring = ["sozu-lib/crypto-ring"]
 crypto-aws-lc-rs = ["sozu-lib/crypto-aws-lc-rs"]
 crypto-openssl = ["sozu-lib/crypto-openssl"]
@@ -122,6 +128,9 @@ logs-debug = ["sozu-lib/logs-debug", "sozu-command-lib/logs-debug"]
 logs-trace = ["sozu-lib/logs-trace", "sozu-command-lib/logs-trace"]
 opentelemetry = ["sozu-lib/opentelemetry"]
 tolerant-http1-parser = ["sozu-lib/tolerant-http1-parser"]
+# Scan the heads of HTTP/1 16 bytes at a time: with SSE4.2 on an x86_64
+# processor that has it, which `kawa` asks when Sōzu runs, and with NEON on
+# aarch64. A build with `--no-default-features` has to name it.
 simd = ["sozu-lib/simd"]
 splice = ["sozu-lib/splice"]
 
@@ -163,3 +172,9 @@ connector-pulsar = ["dep:sozu-pulsar-connector"]
 # Same model as `connector-pulsar`. As every feature of this kind, it links
 # aws-lc-rs, for the TLS of its Sentry client, whatever `crypto-*` is chosen.
 connector-pki = ["dep:sozu-pki-connector"]
+
+# `sozu exporter prometheus` (#2002): serve the metrics of Sōzu over HTTP to a
+# Prometheus server. An exporter, as it gives something of Sōzu to another
+# system, where a connector changes the configuration of Sōzu. Same model as
+# `connector-pki`, aws-lc-rs included.
+exporter-prometheus = ["dep:sozu-prometheus-connector"]

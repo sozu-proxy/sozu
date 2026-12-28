@@ -128,6 +128,21 @@ sum(requests{worker_id=""})
 sum by (worker_id) (requests{worker_id!=""})
 ```
 
+## Run it from the `sozu` binary
+
+A `sozu` binary built with the feature `exporter-prometheus` runs the same program:
+
+```
+sozu -c /etc/sozu/config.toml exporter prometheus -e /etc/sozu/connector/prometheus.toml
+```
+
+There, `-c` is the configuration of Sōzu. It says where the exporter logs and from
+which level, with `log_target` and `log_level`: there is no `-v`, and debug and
+trace lines are never written, whatever `log_level` is. The command socket still
+comes from `configuration`, in the section `[sozu]` of the exporter's file: name the
+same configuration of Sōzu in both.
+See [`doc/configure_cli.md`](../../../doc/configure_cli.md#serve-the-metrics-to-prometheus).
+
 ## How to test
 
 1. Run Sōzu on your machine

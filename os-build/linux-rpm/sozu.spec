@@ -53,13 +53,13 @@ export AWS_LC_FIPS_SYS_USE_SYSTEM=0
 # `-p sozu`: built with the other default members, `sozu-lib` would carry the
 # test hooks that `sozu-e2e` turns on.
 %if %{with crypto_aws_lc_rs}
-cargo build -p sozu --release --no-default-features --features jemallocator,crypto-aws-lc-rs
+cargo build -p sozu --release --no-default-features --features jemallocator,simd,crypto-aws-lc-rs
 %endif
 %if %{with crypto_ring}
-cargo build -p sozu --release --no-default-features --features jemallocator,crypto-ring
+cargo build -p sozu --release --no-default-features --features jemallocator,simd,crypto-ring
 %endif
 %if %{with crypto_openssl}
-cargo build -p sozu --release --no-default-features --features jemallocator,crypto-openssl
+cargo build -p sozu --release --no-default-features --features jemallocator,simd,crypto-openssl
 %endif
 
 %install

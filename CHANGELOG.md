@@ -26,12 +26,20 @@
 
 - Sōzu no longer forwards `Proxy-Connection` to an HTTP/1.1 backend, as RFC 9110 §7.6.1 has a proxy do. Some servers read this field, which was never standard, as `Connection`. An HTTP/2 backend never received it.
 
+<!-- changelog-slot:runtime-simd -->
+
+### Changed
+
+- The published binaries of Sōzu (the archives, the Docker image, the RPM and Arch packages) and its default build scan the heads of HTTP/1 requests and responses 16 bytes at a time: with SSE4.2 when the processor has it, which Sōzu asks when it runs, and with NEON on aarch64. A processor without SSE4.2 runs the same binary and scans byte by byte, as every published binary did ([#2057](https://github.com/sozu-proxy/sozu/issues/2057)). No message is read in another way. The `simd` feature no longer needs `RUSTFLAGS`, and `sozu --version` has a new last line, which names the scan of this processor: `sse4.2`, `neon` or `scalar`.
+
+  **Upgrade note.** `simd` is now a default feature of `sozu`. A build with `--no-default-features` has to name it, as it does the allocator: `--no-default-features --features jemallocator,simd,crypto-ring`. `sozu --version` reports `-simd` on a target for which there is no vector scan.
+
 <!-- changelog-slot:short-http2-frames -->
 
 ### Fixed
 
 - An HTTP/2 DATA or HEADERS frame that is too short for the pad length or the priority that its flags announce ends the connection with `FRAME_SIZE_ERROR`, as RFC 9113 §4.2 wants. Sōzu closed it with `PROTOCOL_ERROR`, in its GOAWAY frame and in `h2.goaway.sent.<code>`.
-- `kawa` built with `simd` for a processor with SSE4.2 no longer reads outside its input when a function of `kawa::h1::parser::primitives` is called on an empty slice that points nowhere, such as `&[]`, which crashed the program. Sōzu never does: `kawa::h1::parse` stops before that.
+- `kawa` with its `simd` feature no longer reads outside its input when a function of `kawa::h1::parser::primitives` is called on an empty slice that points nowhere, such as `&[]`, which crashed a program compiled with `RUSTFLAGS="-C target-feature=+sse4.2"`. Sōzu never does: `kawa::h1::parse` stops before that.
 
 <!-- changelog-slot:head-that-fits-without-its-version -->
 
@@ -257,11 +265,28 @@
 
 - CI lints `sozu` with each of the features `connector-pki`, `connector-pulsar` and `exporter-pulsar` alone, then with the three together, and runs the tests that they change. It built the two Pulsar ones together only, which hides code that lacks one of them.
 
+<!-- changelog-slot:exporter-prometheus -->
+
+### Added
+
+- `sozu exporter prometheus` serves the metrics of Sōzu to a Prometheus server, on a `/metrics` route, from the `sozu` binary instead of a second artifact ([#2002](https://github.com/sozu-proxy/sozu/issues/2002)). It needs the Cargo feature `exporter-prometheus`, off by default: a default build links neither the exporter nor tokio, and does not have the subcommand. A build with the feature links tokio and aws-lc-rs, whatever its crypto provider. The command takes the configuration of Sōzu with `-c`, whose `log_target` and `log_level` it follows, and the file of the exporter with `-e`. It writes a line of information for each HTTP request. `sozu-prometheus-connector` runs the same code, and logs as before, with one more line: an error when it cannot load the configuration of Sōzu, which was on its standard error only. `doc/configure_cli.md` says how to build, configure and run it.
+
+### Changed
+
+- CI lints `sozu` with the feature `exporter-prometheus` too, alone then with the ones of the other connector and exporter commands, and runs the tests that it changes.
+
 <!-- changelog-slot:pki-connector-shared-certificate -->
 
 ### Fixed
 
 - `sozu-pki-connector` keeps a certificate loaded as long as one directory of the pki holds it. Sōzu knows a certificate by its fingerprint, and the connector by its directory: renaming a directory loaded its certificate, already there, then removed it, and deleting or renewing one of two copies removed the other. The names of that certificate were served the default one until the connector was restarted or the certificate renewed. No release of Sōzu contains the connector yet; the standalone `sozu-pki-connector` 0.3.0 has the defect.
+
+<!-- changelog-slot:secret-in-a-configuration-error -->
+
+### Fixed
+
+- `sozu-client`, and the connectors, no longer repeat the text of a configuration of Sōzu that they cannot read. The error of a syntax error quoted its line, and the one of a wrong type or an unknown word the value, which can be a credential, as a header of a health check. The connectors printed that error on their standard error, which the journal of systemd keeps, and the PKI connector, `sozu-pki-connector` as well as `sozu connector pki`, wrote it to its log too, and to Sentry when it is configured. The error now gives the file, the key, the expected type, and the line and the column of a syntax error. If a journal or a log has such a line, change the credential that it holds.
+- The same holds for the file of each connector and of the exporters, with the `token` of Pulsar and the `dsn` of Sentry: `sozu-pki-connector`, `sozu-prometheus-connector`, `sozu-pulsar-connector` and the commands of `sozu` that run them printed the line, or the value, that they could not read on their standard error.
 
 <!-- changelog-slot:pulsar-connector-acknowledgement -->
 
@@ -666,7 +691,7 @@
 
 ### Added
 
-- `kawa` documents its Cargo features and has an example, `cargo run -p kawa --example forward_request`, which reads an HTTP/1.1 request from a socket, edits its head and forwards it ([CleverCloud/kawa#10](https://github.com/CleverCloud/kawa/issues/10), [CleverCloud/kawa#14](https://github.com/CleverCloud/kawa/issues/14)). `doc/getting_started.md` says which `RUSTFLAGS` the `simd` feature of `sozu` needs to take effect.
+- `kawa` documents its Cargo features and has an example, `cargo run -p kawa --example forward_request`, which reads an HTTP/1.1 request from a socket, edits its head and forwards it ([CleverCloud/kawa#10](https://github.com/CleverCloud/kawa/issues/10), [CleverCloud/kawa#14](https://github.com/CleverCloud/kawa/issues/14)).
 
 ### Removed
 
@@ -1088,6 +1113,14 @@
 - Behaviour change: a listener `answers` template under `"403"` or `"500"` must now carry that status line, like every other built-in status; it was accepted with any status before, and never rendered. One whose status line differs is refused when the listener loads.
 
 - **BREAKING (library API).** In `sozu-command-lib`, `RedirectPolicy` gains `Answer`, `request::RequestType` gains `AddHttpFrontendWithAnswer` and `AddHttpsFrontendWithAnswer`, `config::ConfigError` gains `InvalidAnswerPolicy { frontend, reason }`, and `RequestHttpFrontend`, `response::HttpFrontend`, `config::HttpFrontendConfig` and `config::FileClusterFrontendConfig` gain `answer_status`, so a struct literal without `..Default::default()` no longer compiles; `config::validate_answer_policy` and `config::FRONTEND_ANSWER_STATUSES` are new. In `sozu-lib`, `RetrieveClusterError` gains `FrontendAnswer(u16)`, `router::RouterError` gains `InvalidAnswerPolicy`, `protocol::kawa_h1::DefaultAnswer` gains `Answer403` and `Answer500`, and `router::Frontend` and `router::RouteResult` gain `answer_status`. None of these enums is `#[non_exhaustive]`, so an exhaustive `match` on any of them must handle the new variants.
+
+<!-- changelog-slot:frontend-priority -->
+
+### Added
+
+- **`feat(router)`: `priority` says which frontend answers when several match a request** ([#1963](https://github.com/sozu-proxy/sozu/issues/1963)). It is a signed integer on an HTTP or HTTPS frontend (`RequestHttpFrontend` field 19, TOML `priority`, CLI `--priority` on `sozu frontend http add` and `sozu frontend https add`, and a column of `sozu frontend list`): the highest value answers, and a frontend without one has the priority 0, so nothing changes for a configuration that sets none. It ranks the `PRE` rules, the `POST` rules, or the `TREE` rules of one hostname, before the header predicates, the method, the path, the spelling of the hostname with or without its final dot, and the order in which the frontends were added; it never crosses the positions or the hostname precedence. Raise the frontend that protects a path, never the open one: an open frontend of a higher priority takes the requests of the protected one. The priority is not part of what names a frontend, so changing it takes a removal then an add, and the next matching frontend answers in between ([#2181](https://github.com/sozu-proxy/sozu/issues/2181)); a reload does not apply a changed priority. The main process sends such a frontend as `AddHttpFrontendWithPriority` (field 81) or `AddHttpsFrontendWithPriority` (field 82), and the others as before. Upgrade the main process and every worker before you set a priority: an older worker cannot read these orders, so it runs without the frontend and may serve its path through a broader open one. Before a downgrade, make the rules safe without priorities, then remove the frontends that have one: without its priority a protected path may be answered by a broader open frontend, and an older version stops loading a saved state at the first of them, and loses what follows. See "Explicit priority" in `doc/configure.md`.
+
+- **BREAKING (library API).** In `sozu-command-lib`, `request::RequestType` gains `AddHttpFrontendWithPriority` and `AddHttpsFrontendWithPriority`, which an exhaustive `match` has to handle, and `RequestHttpFrontend`, `response::HttpFrontend`, `config::HttpFrontendConfig` and `config::FileClusterFrontendConfig` gain `priority`, so a struct literal without `..Default::default()` no longer compiles. In `sozu-lib`, `router::TreeRule` is a struct with named fields, where it was a tuple, and gains `priority`; the rules of each leaf of the public `Router::tree` are sorted by priority, the highest first, and code that writes a leaf must keep them so.
 
 <!-- changelog-slot:state-save-private-file -->
 
@@ -1833,7 +1866,27 @@
 
 ### Upgrade notes
 
-- With the default `groups_list` (`X25519MLKEM768`, `x25519`, `P-256`, `P-384`), a TLS 1.3 client that offers P-384 but sends a key share for X25519 only now negotiates P-384 after a HelloRetryRequest, one more round trip on each full handshake, where it negotiated X25519 at once before. OpenSSL before 3.5 (curl and Python on Ubuntu 24.04, which ships OpenSSL 3.0), Go before 1.24 and Java behave this way by default; browsers and OpenSSL 3.5 or later offer X25519MLKEM768 with a key share and are not affected. To keep those clients on X25519, set `groups_list = ["X25519MLKEM768", "x25519", "P-256"]` on the HTTPS listener: P-256 is mandatory to implement in TLS 1.3, so every conforming client still shares a group with it. The default is unchanged.
+- With the default `groups_list`, which holds `P-384`, a TLS 1.3 client that offers P-384 but sends a key share for X25519 only now negotiates P-384 after a HelloRetryRequest, one more round trip on each full handshake, where it negotiated X25519 at once before. OpenSSL before 3.5 (curl and Python on Ubuntu 24.04, which ships OpenSSL 3.0), Go before 1.24 and Java behave this way by default; browsers and OpenSSL 3.5 or later offer X25519MLKEM768 with a key share and are not affected. To keep those clients on X25519, set `groups_list = ["X25519MLKEM768", "x25519", "P-256"]` on the HTTPS listener: P-256 is mandatory to implement in TLS 1.3, so every conforming client still shares a group with it.
+
+<!-- changelog-slot:secp384r1mlkem1024 -->
+
+### Added
+
+- An HTTPS listener can negotiate the post-quantum hybrid key exchange group `SecP384r1MLKEM1024` (NIST P-384 + ML-KEM 1024), on `crypto-aws-lc-rs` (the default provider) and `fips` builds ([#1964](https://github.com/sozu-proxy/sozu/issues/1964)). `groups_list` accepts it, also spelled `secp384r1MLKEM1024`. `crypto-ring` and `crypto-openssl` do not have this group and skip it.
+- Sōzu logs a warning when a listener is left with hybrid key exchange groups only. The line names the listener and its groups, and says that clients without one of them and every TLS 1.2 client are refused, or that every client is when TLS 1.3 is not enabled.
+
+### Changed
+
+- The default `groups_list` is now `["X25519MLKEM768", "SecP384r1MLKEM1024", "x25519", "P-256", "P-384"]`. `SecP384r1MLKEM1024` is new in it.
+- A listener with the default `groups_list` no longer logs a warning for the groups its provider lacks, as long as it still offers a hybrid. A `fips` build logged one for `x25519`. A `crypto-ring` build, or a `crypto-openssl` one with an OpenSSL older than 3.5, still warns that post-quantum key exchange is not offered. A list that differs from the default keeps every warning.
+- For users of `sozu-command-lib`: the type of `config::DEFAULT_GROUPS_LIST` goes from `[&str; 4]` to `[&str; 5]`.
+
+### Upgrade notes
+
+- If your `groups_list` already names `SecP384r1MLKEM1024`, a `crypto-aws-lc-rs` or `fips` build now uses it instead of skipping it. **A list that names only this group used to fall back to the default groups of the provider. It now refuses every client without `SecP384r1MLKEM1024` and every TLS 1.2 client.** Add `P-256`, or the other groups you need, to keep them.
+- With the default `groups_list`, a client that offers `SecP384r1MLKEM1024` can now negotiate it. Each side then sends a key share of 1665 bytes. A client that lists `X25519MLKEM768` before it, or that does not offer it, sees no change. Any other client that offers it without sending a key share for it, even one that lists `P-384` first, is asked for one with a HelloRetryRequest, which costs one more round trip.
+- To keep the previous default, set `groups_list = ["X25519MLKEM768", "x25519", "P-256", "P-384"]` on the HTTPS listener in the configuration file.
+- A running listener keeps its groups across `sozu upgrade` and `sozu reload`, and a saved state keeps those it recorded. To give a listener the new default, remove it and add it again, or stop Sōzu and start it from its configuration file. A program that compares states with `ConfigState::diff` sees a listener with the old default as different from one with the new default, and gets the requests that remove it and add it again.
 
 <!-- changelog-slot:tcp-load-metric-requests -->
 

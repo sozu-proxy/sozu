@@ -36,7 +36,7 @@ use rusty_ulid::Ulid;
 use socket2::SockRef;
 use sozu_command::{
     certificate::Fingerprint,
-    config::{DEFAULT_ALPN_PROTOCOLS, DEFAULT_CIPHER_LIST},
+    config::{DEFAULT_ALPN_PROTOCOLS, DEFAULT_CIPHER_LIST, DEFAULT_GROUPS_LIST},
     listener_key::ListenerKey,
     proto::command::{
         AddCertificate, CertificateSummary, CertificatesByAddress, ClientAuthMode,
@@ -187,10 +187,13 @@ thread_local! {
 /// Whether `summary` is a skip warning this thread has not logged yet.
 ///
 /// With the stock `DEFAULT_GROUPS_LIST`, `crypto-ring` skips
-/// `X25519MLKEM768` and `fips` skips `x25519` on every listener context
+/// `X25519MLKEM768` and `SecP384r1MLKEM1024` on every listener context
 /// build, so the same line would repeat per listener. Once
 /// [`KX_SKIP_LOG_MEMORY`] warnings are remembered, every further one is
 /// reported as new rather than growing the memory or dropping it.
+///
+/// Call it only for a warning about to be logged: a summary remembered
+/// without being logged would silence a later listener's.
 fn first_kx_skip_report(summary: &str) -> bool {
     LOGGED_KX_SKIPS.with(|logged| {
         let mut logged = logged.borrow_mut();
@@ -1824,7 +1827,9 @@ impl HttpsListener {
         // no supported name falls back to the provider's default groups
         // rather than leaving rustls with none, which refuses the listener.
         // Both are `warn!`, not `debug!`, which a release build compiles out:
-        // the listener then offers other groups than the operator listed.
+        // the listener then offers other groups than the operator listed. The
+        // one exception is the default list while a hybrid is left: its
+        // skipped names go to `debug!`.
         let mut kx_groups = Vec::new();
         let mut skipped_groups = Vec::new();
         for name in &config.groups_list {
@@ -1834,6 +1839,11 @@ impl HttpsListener {
             }
         }
         let fell_back = kx_groups.is_empty() && !config.groups_list.is_empty();
+        // Read before the fallback: it is about what the list itself leaves.
+        let only_hybrids = !kx_groups.is_empty()
+            && kx_groups
+                .iter()
+                .all(|group| is_post_quantum_group(group.name()));
         if kx_groups.is_empty() {
             kx_groups = default_provider().kx_groups;
         }
@@ -1845,9 +1855,32 @@ impl HttpsListener {
                 &skipped_groups,
                 !offers_post_quantum && skipped_groups.iter().any(|name| names_ml_kem(name)),
             );
-            if first_kx_skip_report(&summary) {
+            // Nobody asked by name for the groups of the default list, so
+            // those a provider lacks deserve no warning while a hybrid is left.
+            if offers_post_quantum && config.groups_list == DEFAULT_GROUPS_LIST {
+                debug!("{} {}", log_module_context!(), summary);
+            } else if first_kx_skip_report(&summary) {
                 warn!("{} {}", log_module_context!(), summary);
             }
+        }
+        if only_hybrids {
+            let mut names = Vec::new();
+            for group in &kx_groups {
+                if !names.contains(&group.name()) {
+                    names.push(group.name());
+                }
+            }
+            warn!(
+                "{} listener {}: this configuration leaves only hybrid key exchange groups {:?}: {}",
+                log_module_context!(),
+                config.address,
+                names,
+                if versions.contains(&&rustls::version::TLS13) {
+                    "clients without one of them and every TLS 1.2 client are refused"
+                } else {
+                    "they need TLS 1.3, and TLS 1.3 is not enabled, so every client is refused"
+                }
+            );
         }
         if fell_back {
             warn!(
@@ -3324,6 +3357,7 @@ impl ProxyConfiguration for HttpsProxy {
             RequestType::AddHttpsFrontend(front)
             | RequestType::AddHttpsFrontendWithSilentClose(front)
             | RequestType::AddHttpsFrontendWithAnswer(front)
+            | RequestType::AddHttpsFrontendWithPriority(front)
             | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => {
                 debug!(
                     "{} {} add https front {:?}",
@@ -4480,20 +4514,19 @@ mod tests {
 
     /// A skipped ML-KEM name whose listener is left with no ML-KEM group says
     /// plainly that post-quantum key exchange is not offered.
-    /// `SecP384r1MLKEM1024` resolves on no provider: rustls 0.23 has no such
-    /// group.
+    /// `SecP521r1MLKEM1024` resolves on no provider: no such group exists.
     #[test]
     fn a_skipped_ml_kem_name_says_post_quantum_is_not_offered() {
         let output = crate::capture_test_logs_at_level("warn", || {
             assert_eq!(
-                offered_kx_groups(&["SecP384r1MLKEM1024", "P-256"]),
+                offered_kx_groups(&["SecP521r1MLKEM1024", "P-256"]),
                 vec![rustls::NamedGroup::secp256r1]
             );
         });
         assert_eq!(
             log_lines_with(
                 &output,
-                &["\"SecP384r1MLKEM1024\"", POST_QUANTUM_NOT_OFFERED]
+                &["\"SecP521r1MLKEM1024\"", POST_QUANTUM_NOT_OFFERED]
             )
             .len(),
             1,
@@ -4511,14 +4544,14 @@ mod tests {
     fn a_skipped_ml_kem_name_beside_an_offered_one_keeps_post_quantum() {
         let output = crate::capture_test_logs_at_level("warn", || {
             assert_eq!(
-                offered_kx_groups(&["SecP384r1MLKEM1024", "X25519MLKEM768"]),
+                offered_kx_groups(&["SecP521r1MLKEM1024", "X25519MLKEM768"]),
                 vec![rustls::NamedGroup::X25519MLKEM768]
             );
         });
         assert_eq!(
             log_lines_with(
                 &output,
-                &["skipping 1 key exchange", "\"SecP384r1MLKEM1024\""]
+                &["skipping 1 key exchange", "\"SecP521r1MLKEM1024\""]
             )
             .len(),
             1,
@@ -4609,6 +4642,221 @@ mod tests {
         .expect("the skip memory assertions must hold");
     }
 
+    /// The default `groups_list` as each provider offers it. An OpenSSL older
+    /// than 3.5 has no ML-KEM, so the `crypto-openssl` arm asks the provider.
+    #[test]
+    fn the_default_key_exchange_groups_are_those_the_provider_implements() {
+        use rustls::NamedGroup;
+
+        let expected = if cfg!(feature = "fips") {
+            vec![
+                NamedGroup::X25519MLKEM768,
+                NamedGroup::secp384r1MLKEM1024,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1,
+            ]
+        } else if cfg!(feature = "crypto-ring") {
+            vec![
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1,
+            ]
+        } else if cfg!(feature = "crypto-aws-lc-rs") {
+            vec![
+                NamedGroup::X25519MLKEM768,
+                NamedGroup::secp384r1MLKEM1024,
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1,
+            ]
+        } else {
+            let mut groups = vec![
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1,
+            ];
+            if kx_group_by_name("X25519MLKEM768").is_some() {
+                groups.insert(0, NamedGroup::X25519MLKEM768);
+            }
+            groups
+        };
+        assert_eq!(offered_kx_groups(&DEFAULT_GROUPS_LIST), expected);
+    }
+
+    /// Nobody asked by name for the groups of the default `groups_list`, so
+    /// those a provider lacks deserve no warning while a hybrid is left. Losing
+    /// every hybrid deserves one, logged once.
+    ///
+    /// The quiet path must leave the skip memory alone: the custom list built
+    /// next skips the same names, whose warning would otherwise pass for a
+    /// repeat and be lost.
+    #[test]
+    fn the_default_key_exchange_groups_warn_only_when_no_hybrid_is_left() {
+        let offers_hybrid = kx_group_by_name("X25519MLKEM768").is_some();
+        let mut custom: Vec<&str> = DEFAULT_GROUPS_LIST
+            .into_iter()
+            .filter(|name| kx_group_by_name(name).is_none())
+            .collect();
+        if custom.is_empty() || !offers_hybrid {
+            custom = vec!["no-such-group"];
+        }
+        let custom_skip = format!("skipping {} key exchange", custom.len());
+        let custom_names = format!("{custom:?}");
+        custom.push(if offers_hybrid {
+            "X25519MLKEM768"
+        } else {
+            "P-256"
+        });
+
+        let output = crate::capture_test_logs_at_level("warn", move || {
+            offered_kx_groups(&DEFAULT_GROUPS_LIST);
+            LOGGED_KX_SKIPS.with(|logged| {
+                assert_eq!(
+                    logged.borrow().len(),
+                    usize::from(!offers_hybrid),
+                    "a default list that keeps a hybrid must not enter the skip memory"
+                );
+            });
+            offered_kx_groups(&custom);
+        });
+
+        let default_skips = log_lines_with(
+            &output,
+            &[
+                "skipping 2 key exchange",
+                "\"X25519MLKEM768\", \"SecP384r1MLKEM1024\"",
+                POST_QUANTUM_NOT_OFFERED,
+            ],
+        );
+        assert_eq!(default_skips.len(), usize::from(!offers_hybrid), "{output}");
+        assert_eq!(
+            log_lines_with(&output, &[&custom_skip, &custom_names]).len(),
+            1,
+            "the custom list built after the default one keeps its warning: {output}"
+        );
+        assert_eq!(
+            log_lines_with(&output, &["skipping"]).len(),
+            1 + usize::from(!offers_hybrid),
+            "{output}"
+        );
+    }
+
+    /// What the warning about a listener left with hybrids alone says.
+    const ONLY_HYBRID_GROUPS: &str = "this configuration leaves only hybrid key exchange groups";
+
+    /// A listener left with hybrids alone refuses every client without one of
+    /// them and every TLS 1.2 client, or every client when TLS 1.3 is off. It
+    /// says so on every build, and names itself and each group once. A build
+    /// that resolves no hybrid falls back to classical groups instead.
+    #[test]
+    fn a_hybrid_only_key_exchange_groups_list_warns_with_the_listener_and_its_groups() {
+        let builds = if kx_group_by_name("X25519MLKEM768").is_some() {
+            2
+        } else {
+            0
+        };
+
+        let output = crate::capture_test_logs_at_level("warn", || {
+            offered_kx_groups(&["X25519MLKEM768", "no-such-group", "X25519MLKEM768"]);
+        });
+        assert_eq!(
+            log_lines_with(
+                &output,
+                &[
+                    "listener 127.0.0.1:1044:",
+                    ONLY_HYBRID_GROUPS,
+                    "[X25519MLKEM768]",
+                    "clients without one of them and every TLS 1.2 client are refused",
+                ]
+            )
+            .len(),
+            builds,
+            "{output}"
+        );
+
+        let output = crate::capture_test_logs_at_level("warn", || {
+            let mut cfg = ListenerBuilder::new_https(SocketAddress::new_v4(127, 0, 0, 1, 1044))
+                .to_tls(None)
+                .expect("default HTTPS listener config");
+            cfg.groups_list = vec!["X25519MLKEM768".to_owned(), "no-such-group".to_owned()];
+            cfg.versions = vec![TlsVersion::TlsV12.into()];
+            for _ in 0..2 {
+                HttpsListener::create_rustls_context(
+                    &cfg,
+                    Arc::new(MutexCertificateResolver::default()),
+                )
+                .expect("the listener's rustls context must build");
+            }
+        });
+        assert_eq!(
+            log_lines_with(
+                &output,
+                &[
+                    "listener 127.0.0.1:1044:",
+                    ONLY_HYBRID_GROUPS,
+                    "[X25519MLKEM768]",
+                    "TLS 1.3 is not enabled, so every client is refused",
+                ]
+            )
+            .len(),
+            builds,
+            "{output}"
+        );
+        assert!(!output.contains("every TLS 1.2 client"), "{output}");
+    }
+
+    /// The groups the listener offers decide, not the names it was given: a
+    /// classical name the provider lacks (`x25519` under `fips`) or a mistyped
+    /// one is skipped, and the hybrid beside it is all that is left.
+    #[test]
+    fn a_hybrid_beside_skipped_key_exchange_group_names_is_all_that_is_left() {
+        let builds = if kx_group_by_name("X25519MLKEM768").is_some() {
+            2
+        } else {
+            0
+        };
+        let classical = if cfg!(feature = "fips") {
+            "x25519"
+        } else {
+            "P-521"
+        };
+
+        for skipped in [classical, "P256"] {
+            let output = crate::capture_test_logs_at_level("warn", move || {
+                offered_kx_groups(&["X25519MLKEM768", skipped]);
+            });
+            assert_eq!(
+                log_lines_with(&output, &["skipping", &format!("{skipped:?}")]).len(),
+                1,
+                "premise: {skipped:?} is skipped: {output}"
+            );
+            assert_eq!(
+                log_lines_with(&output, &[ONLY_HYBRID_GROUPS, "[X25519MLKEM768]"]).len(),
+                builds,
+                "{output}"
+            );
+        }
+    }
+
+    /// The pair of the tests above: a list that leaves a classical group, the
+    /// fallback and the provider defaults of an empty list raise no alarm.
+    #[test]
+    fn a_key_exchange_groups_list_with_a_classical_group_is_not_called_hybrid_only() {
+        let output = crate::capture_test_logs_at_level("warn", || {
+            offered_kx_groups(&DEFAULT_GROUPS_LIST);
+            offered_kx_groups(&["X25519MLKEM768", "P-256"]);
+            offered_kx_groups(&["P-256"]);
+            offered_kx_groups(&["no-such-group"]);
+            offered_kx_groups(&[]);
+        });
+        assert_eq!(
+            log_lines_with(&output, &["falling back"]).len(),
+            2,
+            "premise: the unknown name alone falls back: {output}"
+        );
+        assert!(!output.contains(ONLY_HYBRID_GROUPS), "{output}");
+    }
+
     /// sozu#1950: ring and rustls-openssl do not implement the P-256 hybrid,
     /// so it is skipped with the warning, and the listener, left with P-256
     /// alone, says that post-quantum key exchange is not offered.
@@ -4690,6 +4938,90 @@ mod tests {
                 .kx_groups
                 .iter()
                 .any(|group| group.name() == rustls::NamedGroup::secp256r1MLKEM768),
+            "premise: the hybrid is offered"
+        );
+        assert!(server_config.fips(), "the listener must stay FIPS");
+    }
+
+    /// sozu#1964: ring and rustls-openssl do not implement the P-384 hybrid,
+    /// so it is skipped with the warning, and the listener, left with P-384
+    /// alone, says that post-quantum key exchange is not offered.
+    #[cfg(not(any(
+        feature = "fips",
+        all(feature = "crypto-aws-lc-rs", not(feature = "crypto-ring"))
+    )))]
+    #[test]
+    fn secp384r1mlkem1024_is_skipped_with_a_warning_without_aws_lc_rs() {
+        let output = crate::capture_test_logs_at_level("warn", || {
+            assert_eq!(
+                offered_kx_groups(&["SecP384r1MLKEM1024", "P-384"]),
+                vec![rustls::NamedGroup::secp384r1]
+            );
+        });
+        assert_eq!(
+            log_lines_with(
+                &output,
+                &[
+                    "skipping 1 key exchange",
+                    "\"SecP384r1MLKEM1024\"",
+                    PROVIDER_FEATURE,
+                    POST_QUANTUM_NOT_OFFERED
+                ]
+            )
+            .len(),
+            1,
+            "{output}"
+        );
+    }
+
+    /// sozu#1964: on aws-lc-rs and `fips` the P-384 hybrid reaches rustls in
+    /// the listed position, is not skipped, and counts as post-quantum: the
+    /// skipped `MLKEM1024` beside it raises no alarm.
+    #[cfg(any(
+        feature = "fips",
+        all(feature = "crypto-aws-lc-rs", not(feature = "crypto-ring"))
+    ))]
+    #[test]
+    fn secp384r1mlkem1024_is_offered_on_aws_lc_rs_and_fips() {
+        let output = crate::capture_test_logs_at_level("warn", || {
+            assert_eq!(
+                offered_kx_groups(&["SecP384r1MLKEM1024", "MLKEM1024", "P-384"]),
+                vec![
+                    rustls::NamedGroup::secp384r1MLKEM1024,
+                    rustls::NamedGroup::secp384r1
+                ]
+            );
+        });
+        let skipped = log_lines_with(&output, &["skipping 1 key exchange", "\"MLKEM1024\""]);
+        assert_eq!(skipped.len(), 1, "{output}");
+        assert!(
+            !output.contains("SecP384r1MLKEM1024")
+                && !output.contains("post-quantum")
+                && !output.contains("falling back"),
+            "{output}"
+        );
+    }
+
+    /// A `fips` listener that lists the P-384 hybrid stays a FIPS
+    /// configuration, as with the P-256 one above.
+    #[cfg(feature = "fips")]
+    #[test]
+    fn a_fips_listener_with_secp384r1mlkem1024_stays_fips() {
+        let mut cfg = ListenerBuilder::new_https(SocketAddress::new_v4(127, 0, 0, 1, 1044))
+            .to_tls(None)
+            .expect("default HTTPS listener config");
+        cfg.groups_list = vec!["SecP384r1MLKEM1024".to_owned(), "P-384".to_owned()];
+        let server_config = HttpsListener::create_rustls_context(
+            &cfg,
+            Arc::new(MutexCertificateResolver::default()),
+        )
+        .expect("the listener's rustls context must build");
+        assert!(
+            server_config
+                .crypto_provider()
+                .kx_groups
+                .iter()
+                .any(|group| group.name() == rustls::NamedGroup::secp384r1MLKEM1024),
             "premise: the hybrid is offered"
         );
         assert!(server_config.fips(), "the listener must stay FIPS");
@@ -4887,6 +5219,144 @@ mod tests {
                 PeerIncompatible::NoKxGroupsInCommon
             )),
             "a hybrid is TLS 1.3 only: a hybrid-only listener refuses TLS 1.2"
+        );
+    }
+
+    /// sozu#1964: a listener whose `groups_list` names only
+    /// `SecP384r1MLKEM1024` negotiates it with a client that offers it, asks
+    /// for its key share when the client sent none, and refuses a client
+    /// without it.
+    ///
+    /// rustls 0.23.49's `NamedGroup::post_quantum_secure` leaves this group
+    /// out, so the test client takes it for a classical one when it chooses
+    /// its key shares. Every client list here, and in the test below, sends
+    /// the same decisive share whichever way the group is classified. One that
+    /// ranks a classical group before it, such as `[P-256, the hybrid]`, does
+    /// not: it sends no share for the hybrid until rustls classifies it.
+    #[cfg(any(
+        feature = "fips",
+        all(feature = "crypto-aws-lc-rs", not(feature = "crypto-ring"))
+    ))]
+    #[test]
+    fn a_listener_negotiates_secp384r1mlkem1024_with_a_client_offering_it() {
+        use rustls::{
+            HandshakeKind, NamedGroup, PeerIncompatible,
+            crypto::aws_lc_rs::kx_group::{
+                SECP256R1, SECP384R1, SECP384R1MLKEM1024, X25519MLKEM768,
+            },
+            version::{TLS12, TLS13},
+        };
+
+        assert_eq!(
+            negotiated_kx_group(&["SecP384r1MLKEM1024"], &[&TLS13], &[SECP384R1MLKEM1024]),
+            Ok((NamedGroup::secp384r1MLKEM1024, HandshakeKind::Full))
+        );
+        assert_eq!(
+            negotiated_kx_group(
+                &["SecP384r1MLKEM1024"],
+                &[&TLS13],
+                &[X25519MLKEM768, SECP256R1, SECP384R1MLKEM1024]
+            ),
+            Ok((
+                NamedGroup::secp384r1MLKEM1024,
+                HandshakeKind::FullWithHelloRetryRequest
+            )),
+            "the client sent shares for its first two groups only"
+        );
+        assert_eq!(
+            negotiated_kx_group(&["SecP384r1MLKEM1024"], &[&TLS13], &[SECP384R1, SECP256R1]),
+            Err(rustls::Error::PeerIncompatible(
+                PeerIncompatible::NoKxGroupsInCommon
+            )),
+            "a hybrid-only listener refuses a client without the hybrid"
+        );
+        assert_eq!(
+            negotiated_kx_group(
+                &["SecP384r1MLKEM1024"],
+                &[&TLS12],
+                &[SECP384R1MLKEM1024, SECP384R1]
+            ),
+            Err(rustls::Error::PeerIncompatible(
+                PeerIncompatible::NoKxGroupsInCommon
+            )),
+            "a hybrid is TLS 1.3 only: a hybrid-only listener refuses TLS 1.2"
+        );
+    }
+
+    /// `SecP384r1MLKEM1024` ranks with the other hybrids: above P-384,
+    /// whatever the order of `groups_list`, and level with `X25519MLKEM768`,
+    /// where the client's order decides and the listener's does not.
+    #[cfg(any(
+        feature = "fips",
+        all(feature = "crypto-aws-lc-rs", not(feature = "crypto-ring"))
+    ))]
+    #[test]
+    fn the_client_order_breaks_the_tie_between_secp384r1mlkem1024_and_x25519mlkem768() {
+        use rustls::{
+            HandshakeKind, NamedGroup,
+            crypto::aws_lc_rs::kx_group::{SECP384R1, SECP384R1MLKEM1024, X25519MLKEM768},
+            version::TLS13,
+        };
+
+        assert_eq!(
+            negotiated_kx_group(
+                &["P-384", "SecP384r1MLKEM1024"],
+                &[&TLS13],
+                &[SECP384R1MLKEM1024, SECP384R1]
+            ),
+            Ok((NamedGroup::secp384r1MLKEM1024, HandshakeKind::Full)),
+            "the listener lists P-384 first and still takes the hybrid"
+        );
+        for groups_list in [
+            ["X25519MLKEM768", "SecP384r1MLKEM1024"],
+            ["SecP384r1MLKEM1024", "X25519MLKEM768"],
+        ] {
+            assert_eq!(
+                negotiated_kx_group(
+                    &groups_list,
+                    &[&TLS13],
+                    &[SECP384R1MLKEM1024, X25519MLKEM768]
+                ),
+                Ok((NamedGroup::secp384r1MLKEM1024, HandshakeKind::Full)),
+                "the client ranks the P-384 hybrid first, listener: {groups_list:?}"
+            );
+            assert_eq!(
+                negotiated_kx_group(
+                    &groups_list,
+                    &[&TLS13],
+                    &[X25519MLKEM768, SECP384R1MLKEM1024]
+                ),
+                Ok((NamedGroup::X25519MLKEM768, HandshakeKind::Full)),
+                "the client ranks X25519MLKEM768 first, listener: {groups_list:?}"
+            );
+        }
+    }
+
+    /// The rank decides even when it costs a round trip: a client whose first
+    /// key shares are for P-384 and `X25519MLKEM768` is asked for one for the
+    /// P-384 hybrid, although the listener could take its P-384 share as sent.
+    #[cfg(any(
+        feature = "fips",
+        all(feature = "crypto-aws-lc-rs", not(feature = "crypto-ring"))
+    ))]
+    #[test]
+    fn secp384r1mlkem1024_wins_over_p384_even_when_it_needs_a_retry() {
+        use rustls::{
+            HandshakeKind, NamedGroup,
+            crypto::aws_lc_rs::kx_group::{SECP384R1, SECP384R1MLKEM1024, X25519MLKEM768},
+            version::TLS13,
+        };
+
+        assert_eq!(
+            negotiated_kx_group(
+                &["P-384", "SecP384r1MLKEM1024"],
+                &[&TLS13],
+                &[SECP384R1, X25519MLKEM768, SECP384R1MLKEM1024]
+            ),
+            Ok((
+                NamedGroup::secp384r1MLKEM1024,
+                HandshakeKind::FullWithHelloRetryRequest
+            ))
         );
     }
 
@@ -7170,6 +7640,84 @@ mod absolute_form_twin_tests {
                     );
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod priority_tests {
+    use sozu_command::{
+        config::ListenerBuilder,
+        proto::command::{PathRule, RequestHttpFrontend, ResponseStatus, SocketAddress},
+    };
+
+    use super::*;
+    use crate::testing::{ServerParts, prebuild_server, provide_port};
+
+    /// An HTTPS worker takes a frontend sent with the verb of the priorities
+    /// and routes with its priority: the protected `/admin` answers although a
+    /// regex added after it covers that path, which wins between two rules of one
+    /// priority.
+    ///
+    /// To SEE THIS RED: drop `AddHttpsFrontendWithPriority` from
+    /// `HttpsProxy::notify`: the order is answered with an error.
+    #[test]
+    fn an_https_worker_takes_a_frontend_with_a_priority() {
+        let ServerParts {
+            registry,
+            sessions,
+            pool,
+            backends,
+            ..
+        } = prebuild_server(16, 16384, false).expect("could not prebuild a test server");
+        let mut proxy = HttpsProxy::new(registry, sessions, pool, backends);
+        let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        let config = ListenerBuilder::new_https(address)
+            .to_tls(None)
+            .expect("could not build the listener config");
+        proxy
+            .add_listener(config, Token(0))
+            .expect("could not add the listener");
+        let front = |cluster: &str, path, priority| RequestHttpFrontend {
+            cluster_id: Some(cluster.to_owned()),
+            address,
+            hostname: "x.example.net".to_owned(),
+            path,
+            priority,
+            ..Default::default()
+        };
+        let admin = PathRule::prefix("/admin".to_owned());
+        let open = PathRule::regex("/.*".to_owned());
+        for front in [front("ADMIN", admin, Some(10)), front("OPEN", open, None)] {
+            let prioritized = front.priority.is_some();
+            let order = RequestType::AddHttpsFrontend(front).into_canonical();
+            assert_eq!(
+                matches!(order, RequestType::AddHttpsFrontendWithPriority(_)),
+                prioritized,
+                "{order:?}"
+            );
+            let response = proxy.notify(WorkerRequest {
+                id: "priority".to_owned(),
+                content: order.into(),
+            });
+            assert_eq!(
+                response.status,
+                ResponseStatus::Ok as i32,
+                "{}",
+                response.message
+            );
+        }
+        let listener = proxy.listeners[&Token(0)].borrow();
+        for (path, expected) in [("/admin", "ADMIN"), ("/other", "OPEN")] {
+            let route = listener
+                .frontend_from_request(
+                    "x.example.net",
+                    path,
+                    &Method::Get,
+                    &crate::router::NoHeaders,
+                )
+                .unwrap_or_else(|error| panic!("{path} must route: {error}"));
+            assert_eq!(route.cluster_id.as_deref(), Some(expected), "{path}");
         }
     }
 }

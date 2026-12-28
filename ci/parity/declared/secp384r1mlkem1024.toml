@@ -1,0 +1,31 @@
+# Two tests need the name of an ML-KEM group that no provider resolves. They used
+# `SecP384r1MLKEM1024`, which Sōzu now accepts. They keep their names and what
+# they check, with `SecP521r1MLKEM1024`, a group that does not exist.
+
+[[verdict]]
+was = "d44ca34827"
+text = "assert_eq!(offered_kx_groups(&[\"SecP384r1MLKEM1024\",\"P-256\"]), vec![NamedGroup::secp256r1])"
+now = "assert_eq!(offered_kx_groups(&[\"SecP521r1MLKEM1024\",\"P-256\"]), vec![NamedGroup::secp256r1])"
+reason = "aws-lc-rs and `fips` builds now resolve `SecP384r1MLKEM1024`, so the test needs another name that is skipped"
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-28)"
+
+[[verdict]]
+was = "401ecae3af"
+text = "assert_eq!(log_lines_with(&output,&[\"\\\"SecP384r1MLKEM1024\\\"\",POST_QUANTUM_NOT_OFFERED]).len(), 1)"
+now = "assert_eq!(log_lines_with(&output,&[\"\\\"SecP521r1MLKEM1024\\\"\",POST_QUANTUM_NOT_OFFERED]).len(), 1)"
+reason = "likewise"
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-28)"
+
+[[verdict]]
+was = "36f5b25ee5"
+text = "assert_eq!(offered_kx_groups(&[\"SecP384r1MLKEM1024\",\"X25519MLKEM768\"]), vec![NamedGroup::X25519MLKEM768])"
+now = "assert_eq!(offered_kx_groups(&[\"SecP521r1MLKEM1024\",\"X25519MLKEM768\"]), vec![NamedGroup::X25519MLKEM768])"
+reason = "likewise"
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-28)"
+
+[[verdict]]
+was = "d0bbbef9de"
+text = "assert_eq!(log_lines_with(&output,&[\"skipping 1 key exchange\",\"\\\"SecP384r1MLKEM1024\\\"\"]).len(), 1)"
+now = "assert_eq!(log_lines_with(&output,&[\"skipping 1 key exchange\",\"\\\"SecP521r1MLKEM1024\\\"\"]).len(), 1)"
+reason = "likewise"
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-28)"

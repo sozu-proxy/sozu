@@ -38,6 +38,20 @@ fn fuzz_prereqs_missing() -> Option<&'static str> {
     None
 }
 
+/// Whether `kawa` has a vector scan for this processor. The crate has it only with
+/// its feature `simd`, which this build may lack, so the processor is asked here.
+fn has_vector_scan() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    let has_one = std::is_x86_feature_detected!("sse4.2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let has_one = cfg!(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ));
+    has_one
+}
+
 /// Run a single fuzz target for `max_total_time=10` seconds. Skips
 /// gracefully (with a stderr notice) when prerequisites are missing.
 fn run_fuzz_target(target: &str) {
@@ -81,4 +95,15 @@ fn fuzz_udp_flow() {
 #[test]
 fn fuzz_tcp_clienthello() {
     run_fuzz_target("fuzz_tcp_clienthello");
+}
+
+#[test]
+fn fuzz_kawa_h1() {
+    if !has_vector_scan() {
+        eprintln!(
+            "fuzz_kawa_h1: skipping fuzz run — no SSE4.2 or NEON here, so no two scans to compare"
+        );
+        return;
+    }
+    run_fuzz_target("fuzz_kawa_h1");
 }

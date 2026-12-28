@@ -9,7 +9,7 @@ You can specify its path by adding to your `config.toml`:
 command_socket = "path/to/your/command_folder/sock"
 ```
 
-A command writes its own log lines to its standard output, at the `log_level` of the configuration. It never opens `log_target` or `access_logs_target`, which are where the proxy writes: a command typed by root creates no log file and follows no symbolic link there. Only [the companion connectors](#run-a-companion-connector) and [the exporter for Apache Pulsar](#publish-the-events-of-the-backends), which run as services, write there. `sozu config check` reads the two targets without opening them; what it can and cannot tell of them is in [`configure.md`](configure.md#privacy-note-on-logs-and-retention). It also writes on its standard error the warnings that the proxy logs about its configuration file when it starts, which no other command repeats.
+A command writes its own log lines to its standard output, at the `log_level` of the configuration. It never opens `log_target` or `access_logs_target`, which are where the proxy writes: a command typed by root creates no log file and follows no symbolic link there. Only [the companion connectors](#run-a-companion-connector), [the exporter for Prometheus](#serve-the-metrics-to-prometheus) and [the exporter for Apache Pulsar](#publish-the-events-of-the-backends), which run as services, write there. `sozu config check` reads the two targets without opening them; what it can and cannot tell of them is in [`configure.md`](configure.md#privacy-note-on-logs-and-retention). It also writes on its standard error the warnings that the proxy logs about its configuration file when it starts, which no other command repeats.
 
 ## Add a cluster with an http and https frontends
 
@@ -144,7 +144,7 @@ To route only the requests that carry a header to a cluster — a canary by
 header, for instance — add one `--match-header <match>=<name>[=<value>]` per
 predicate, where `<match>` is `exact`, `regex` (anchored at both ends) or
 `present` (no value). Every predicate must hold, and the frontend outranks the
-predicate-free ones of its hostname:
+predicate-free ones of its hostname that have the same priority:
 
 ```bash
 sozu --config /etc/sozu/config.toml frontend http add --address 0.0.0.0:80 --hostname <my_cluster_hostname> --match-header exact=X-Canary=always id <my_canary_cluster_id>
@@ -166,6 +166,21 @@ broken endpoint fenced off while the rest of the host keeps working — set
 ```bash
 sozu --config /etc/sozu/config.toml frontend http add --address 0.0.0.0:80 --hostname <my_cluster_hostname> --path-prefix /broken --redirect answer --answer-status 500 id <my_cluster_id>
 ```
+
+To say which frontend answers when several match a request, add
+`--priority <n>`. The highest value answers; a frontend without the option has
+the priority 0, and a negative value ranks after it. Raise the frontend that
+protects a path, never the open one:
+
+```bash
+sozu --config /etc/sozu/config.toml frontend http add --address 0.0.0.0:80 --hostname <my_cluster_hostname> --path-prefix /admin --priority 10 id <my_admin_cluster_id>
+```
+
+`frontend https add` takes it too. `frontend http remove` and
+`frontend https remove` do not need it. To change a priority, remove the frontend
+and add it again: in between, the next matching frontend answers its requests.
+Upgrade the main process and every worker before you use it. See "Explicit priority" in
+[`configure.md`](./configure.md).
 
 ### Add https frontend
 
@@ -535,6 +550,12 @@ same keys:
 
 ## Run a companion connector
 
+`sozu` has two kinds of commands that run as a service beside the proxy. A
+**connector** brings something into Sōzu: it changes its configuration. An
+**exporter** gives something of Sōzu to another system and changes nothing: see
+[the one for Prometheus](#serve-the-metrics-to-prometheus) and
+[the one for Apache Pulsar](#publish-the-events-of-the-backends).
+
 Two companion connectors change the configuration of a running Sōzu, over its
 command socket. Each one is a program of its own, and also a command of the
 `sozu` binary, when that binary was built with its feature:
@@ -574,7 +595,9 @@ configures another.
 This is the connector of `crates/connectors/pki`, in the binary of Sōzu.
 [Its README](../crates/connectors/pki/README.md) says when a certificate is
 loaded, replaced and removed; start from its
-[`example.config.toml`](../crates/connectors/pki/example.config.toml).
+[`example.config.toml`](../crates/connectors/pki/example.config.toml). Fill in its
+section `[sentry]` or remove it: the connector does not start with the `dsn` of the
+example.
 
 ```bash
 sozu --config /etc/sozu/config.toml connector pki --connector-config /etc/sozu/connector/pki.toml
@@ -582,6 +605,62 @@ sozu --config /etc/sozu/config.toml connector pki --connector-config /etc/sozu/c
 
 The account of the connector has to read the private keys of the directory and to
 use the command socket.
+
+## Serve the metrics to Prometheus
+
+`sozu exporter prometheus` answers `GET /metrics` with the metrics of Sōzu, in the
+format of Prometheus. This is `sozu-prometheus-connector`, the program of
+`crates/connectors/prometheus`, in the binary of Sōzu. A default build does not
+have it, and `sozu --version` says `+exporter-prometheus` when the binary does:
+
+```bash
+cargo build -p sozu --release --locked --features exporter-prometheus
+```
+
+As the features of the connectors, this one adds tokio and aws-lc-rs to the binary.
+The command also runs until it is stopped: give it a unit of its service manager,
+with `Restart=on-failure`. It takes two files, which name the same configuration of
+Sōzu:
+
+- `--config`, or `-c`, is that configuration. It says where the exporter logs,
+  `log_target`, and from which level, `log_level`.
+- `--exporter-config`, or `-e`, is the file of the exporter. Its key
+  `configuration`, in the section `[sozu]`, gives the command socket. Without this
+  option, the exporter looks for its file
+  [where `sozu-prometheus-connector` does](../crates/connectors/prometheus/README.md#configure).
+
+Start from
+[`example.config.toml`](../crates/connectors/prometheus/example.config.toml). It
+listens on `127.0.0.1:3000`, and the examples of the connectors use port 3000 too:
+give each service a port of its own when several run on one machine. Fill in its
+section `[sentry]` or remove it: the exporter does not start with the `dsn` of the
+example.
+
+```bash
+sozu --config /etc/sozu/config.toml exporter prometheus --exporter-config /etc/sozu/connector/prometheus.toml
+```
+
+Whoever reaches `listening-address` reads the metrics, without authentication:
+[the README](../crates/connectors/prometheus/README.md#exposure) says what they
+hold and [how often Sōzu is asked](../crates/connectors/prometheus/README.md#scrape-cache).
+While Sōzu is stopped, the exporter keeps running: a request to `/metrics` waits 30
+seconds for the command socket, then gets an error in JSON and no metrics, with the
+status 200.
+
+Each request, a health check included, writes one line of information to
+`log_target`: about 6 000 a day for a server that reads the metrics every 15
+seconds. The line holds what the client sent: its method, URI, `Host`,
+`User-Agent`, `Origin`, `Referer` and `Forwarded`. To leave these lines out and
+keep the others, set a filter in the configuration of Sōzu, whose other lines do not
+change, or in the variable `RUST_LOG` of the exporter alone:
+
+```toml
+log_level = "info,sozu_prometheus_connector::svc::http::server::layer=warn"
+```
+
+When the exporter cannot read its own file, or when the `dsn` of `[sentry]` is not
+valid, it stops and says why on its standard error, and not in `log_target`. The
+journal of systemd has it.
 
 ## Exchange with Apache Pulsar
 

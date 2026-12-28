@@ -3849,4 +3849,26 @@ mod kx_group_negotiation {
             State::Success
         );
     }
+
+    /// sozu#1964: the P-384 hybrid is one of the default groups, and is taken
+    /// from a client that offers it above P-384. The client sends its
+    /// share whether or not its rustls counts the group as post-quantum
+    /// (0.23.49 does not), so no retry is needed.
+    #[test]
+    fn test_tls_default_listener_negotiates_secp384r1mlkem1024_with_a_client_offering_it() {
+        assert_eq!(
+            repeat_until_error_or(
+                3,
+                "TLS: the default listener negotiates SecP384r1MLKEM1024 with a client that offers it",
+                || try_negotiated_group(
+                    "TLS-KX-P384-HYBRID",
+                    None,
+                    vec![kx_group::SECP384R1MLKEM1024, kx_group::SECP384R1],
+                    NamedGroup::secp384r1MLKEM1024,
+                    HandshakeKind::Full,
+                ),
+            ),
+            State::Success
+        );
+    }
 }

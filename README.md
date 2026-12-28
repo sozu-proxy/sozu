@@ -69,7 +69,7 @@ To get started check out our [documentation](./doc/README.md) !
 
 | Build | Default | ring instead |
 |---|---|---|
-| Source (`cargo build -p sozu`, `cargo install sozu`) | `crypto-aws-lc-rs` | `--no-default-features --features jemallocator,crypto-ring` |
+| Source (`cargo build -p sozu`, `cargo install sozu`) | `crypto-aws-lc-rs` | `--no-default-features --features jemallocator,simd,crypto-ring` |
 | Prebuilt tarballs | the `-crypto-aws-lc-rs` tarball is the recommended one; all four providers are published | download the `-crypto-ring` tarball |
 | Docker image (`Dockerfile`, `clevercloud/sozu`) | `CRYPTO_PROVIDER=crypto-aws-lc-rs` | `docker build --build-arg CRYPTO_PROVIDER=crypto-ring .` |
 | RPM (`os-build/linux-rpm/sozu.spec`) | `%bcond crypto_aws_lc_rs 1` | `rpmbuild --without crypto_aws_lc_rs --with crypto_ring` |
@@ -94,7 +94,7 @@ The Cargo workspace keeps every crate under `crates/` (Rust 2024 edition, MSRV 1
 - `crates/bin/`: the `sozu` binary wraps the library in a master/worker supervisor, exposes the unix command socket, orchestrates hot reconfiguration and zero-downtime upgrades, and ships the optional `sozu top` TUI behind the `tui` feature.
 - `crates/command/`: the `sozu-command-lib` ships the protobuf IPC schema, configuration parser, replicated state, length-prefixed channels, and SCM FD-passing helpers used by both `lib` and `bin`.
 - `crates/client/`: `sozu-client`, an async client for the command socket, which the connectors are built on.
-- `crates/connectors/{pki,prometheus,pulsar}/`: the companion connectors, for filesystem certificate loading, metrics over HTTP and Pulsar-driven hot reload. The features `connector-pki` and `connector-pulsar` of `crates/bin/` run two of them [from the `sozu` binary](doc/configure_cli.md#run-a-companion-connector).
+- `crates/connectors/{pki,prometheus,pulsar}/`: the companion connectors, for filesystem certificate loading, metrics over HTTP and Pulsar-driven hot reload. The features `connector-pki` and `connector-pulsar` of `crates/bin/` run the first and the last [from the `sozu` binary](doc/configure_cli.md#run-a-companion-connector), and `exporter-prometheus` [the one for the metrics](doc/configure_cli.md#serve-the-metrics-to-prometheus).
 - `crates/kawa/`: `kawa`, the zero-copy representation of HTTP messages, with the HTTP/1.1 parser, that `sozu-lib` parses and forwards with.
 - `crates/poule/`: `poule`, the buffer pool `sozu-lib` wraps.
 - `crates/testing/e2e/`: the `sozu-e2e` integration harness spawns real workers plus mock clients and backends to exercise the H1, H2, TLS, PROXY-protocol, command-channel hardening, and listener/upgrade hot-reconfig paths.

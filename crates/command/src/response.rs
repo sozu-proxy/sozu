@@ -88,6 +88,15 @@ pub struct HttpFrontend {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer_status: Option<u32>,
+    /// Explicit priority among the overlapping frontends of one list of the
+    /// router (sozu-proxy/sozu#1963): the higher one is tried first, `None`
+    /// means 0 and a negative value ranks after it. Not part of the route
+    /// key, but part of the frontend's equality and hash, so a change of
+    /// priority alone is a diff. [`RequestHttpFrontend::to_frontend`] stores
+    /// an explicit 0 as `None`, so the two spellings are one frontend.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
 }
 
 impl fmt::Debug for HttpFrontend {
@@ -135,6 +144,7 @@ impl fmt::Debug for HttpFrontend {
             .field("hsts", &self.hsts)
             .field("header_predicates_count", &self.header_predicates.len())
             .field("answer_status", &self.answer_status)
+            .field("priority", &self.priority)
             .finish_non_exhaustive()
     }
 }
@@ -162,6 +172,7 @@ impl From<HttpFrontend> for RequestHttpFrontend {
             hsts: val.hsts,
             header_predicates: val.header_predicates,
             answer_status: val.answer_status,
+            priority: val.priority,
         };
 
         // POST: the proto-encoded address decodes back to the source SocketAddr

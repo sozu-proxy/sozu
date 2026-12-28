@@ -11,6 +11,9 @@ cargo-fuzz = true
 libfuzzer-sys = "^0.4.13"
 sozu-lib = { path = "../../lib", default-features = false, features = ["crypto-ring"] }
 sozu-command-lib = { path = "../../command" }
+# For `fuzz_kawa_h1`. The features that `sozu-lib` picks, with the `simd` of the
+# `sozu` binary. Its own defaults would relax the HTTP/1 parser of every target.
+kawa = { path = "../../kawa", default-features = false, features = ["rc-alloc", "simd"] }
 
 # Prevent this from joining the workspace
 [workspace]
@@ -43,4 +46,9 @@ doc = false
 [[bin]]
 name = "fuzz_command_channel"
 path = "fuzz_targets/fuzz_command_channel.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_kawa_h1"
+path = "fuzz_targets/fuzz_kawa_h1.rs"
 doc = false

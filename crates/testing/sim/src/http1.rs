@@ -173,6 +173,23 @@ pub fn read(kind: Kind, wire: &[u8], tolerant: bool) -> (Option<Message>, End) {
     }
 }
 
+/// Which HTTP/1.1 parser of `kawa` a run had, and how to build it again: for the
+/// log of a failed seed. `scanner` is what `kawa::h1::selected_scanner` says.
+pub fn parser(tolerant: bool, scanner: &str) -> String {
+    let mode = if tolerant { "tolerant" } else { "strict" };
+    let features: &[&str] = match (tolerant, scanner) {
+        (false, "scalar") => &[],
+        (true, "scalar") => &["tolerant-http1-parser"],
+        (false, _) => &["simd"],
+        (true, _) => &["simd", "tolerant-http1-parser"],
+    };
+    let hint = match features {
+        [] => "without a feature".to_owned(),
+        _ => format!("with `--features {}`", features.join(",")),
+    };
+    format!("the HTTP/1.1 parser is {mode}, its scan is {scanner}: replay it {hint}")
+}
+
 /// Why the reading of an element stops before its end.
 enum Stop {
     /// The bytes do.
@@ -826,5 +843,28 @@ mod tests {
         refused(wire, false, Why::Method);
         refused(b"GET /\x9F", true, Why::Target);
         refused(b"GET / HTTP/1.1\r\nA\xE9", true, Why::Name);
+    }
+
+    /// The nightly sweep runs three builds, and a seed fails in one of them.
+    #[test]
+    fn a_failed_seed_names_the_features_of_its_parser() {
+        for (tolerant, scanner, hint) in [
+            (false, "scalar", "replay it without a feature"),
+            (false, "sse4.2", "replay it with `--features simd`"),
+            (
+                true,
+                "scalar",
+                "replay it with `--features tolerant-http1-parser`",
+            ),
+            (
+                true,
+                "neon",
+                "replay it with `--features simd,tolerant-http1-parser`",
+            ),
+        ] {
+            let text = parser(tolerant, scanner);
+            assert!(text.ends_with(hint), "{text}");
+            assert!(text.contains(scanner), "{text}");
+        }
     }
 }

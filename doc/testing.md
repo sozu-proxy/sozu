@@ -72,8 +72,8 @@ catching.
 | Category | Where it lives | Needs | Gating | Per-PR? |
 |---|---|---|---|---|
 | **Unit** | `#[cfg(test)] mod tests` beside each module in `crates/lib/src/**`, `crates/command/src/**` | nothing beyond `protoc` + toolchain | run by `cargo test -p sozu-lib` | yes |
-| **Vendored crates** | `#[cfg(test)] mod tests` in `crates/client/src/**` and the three connectors' `src/**`, the `tests/` of the Pulsar and PKI ones, plus the unit tests in `crates/poule/src/`, the integration tests `crates/poule/test/{test,buffer,refused_growth}.rs` and `crates/kawa/{src,tests,examples}/**` | `protoc`, and `cmake` for `aws-lc-sys` (every connector reaches it) | `vendored-crates` CI job: `cargo clippy --all-targets -- -D warnings` and `cargo test`, over `sozu-client`, the three connectors, `poule` and `kawa`, in a default cell and an `--all-features` one. The job also lints `sozu` with the features `connector-pki`, `connector-pulsar` and `exporter-pulsar`, each alone and then the three together, and runs its unit tests and `documented_commands` with `connector-pki` alone, then with the three, `connector_pki_log_target` beside them: no other job builds the commands that run a connector. `default-members` leaves the first four out of a bare `cargo test`, so reach them with `-p` locally; reach `kawa` in a command of its own, with `cargo test -p kawa --release`, and with `cargo test -p kawa --lib` for the unit tests that need the debug assertions | yes |
-| **Unit (connector)** | `#[cfg(test)] mod tests` in `crates/connectors/prometheus/src/**`; the route-level ones of `svc/http/server/handler.rs` run `/metrics` against a stand-in for Sōzu on a unix socket | nothing beyond `protoc` + toolchain; the crate is outside `default-members`, so name it with `-p` | `connectors` CI job (`cargo test -p sozu-prometheus-connector`) | yes |
+| **Vendored crates** | `#[cfg(test)] mod tests` in `crates/client/src/**` and the three connectors' `src/**`, their `tests/`, plus the unit tests in `crates/poule/src/`, the integration tests `crates/poule/test/{test,buffer,refused_growth}.rs` and `crates/kawa/{src,tests,examples}/**` | `protoc`, and `cmake` for `aws-lc-sys` (every connector reaches it) | `vendored-crates` CI job: `cargo clippy --all-targets -- -D warnings` and `cargo test`, over `sozu-client`, the three connectors, `poule` and `kawa`, in a default cell and an `--all-features` one. The job also lints `sozu` with the features `connector-pki`, `connector-pulsar`, `exporter-prometheus` and `exporter-pulsar`, each alone and then the four together, and runs its unit tests and `documented_commands` with `connector-pki,exporter-prometheus`, then with the four, `connector_pki_log_target` and `exporter_prometheus_log_target` beside them: no other job builds the commands that run a connector or an exporter. `default-members` leaves the first four out of a bare `cargo test`, so reach them with `-p` locally; reach `kawa` in a command of its own, with `cargo test -p kawa --release`, and with `cargo test -p kawa --lib` for the unit tests that need the debug assertions. `kawa` is also tested without `simd`, and in the `kawa-aarch64` job, on an ARM machine, for its NEON scan. Both jobs set `KAWA_REQUIRE_SIMD` where `simd` is on: the tests that compare the vector scan with the scalar one then fail on a processor that has no vector one, instead of comparing the scalar scan with itself | yes |
+| **Unit (connector)** | `#[cfg(test)] mod tests` in `crates/connectors/prometheus/src/**`; the route-level ones of `svc/http/server/handler.rs` run `/metrics` against a stand-in for Sōzu on a unix socket; and its `tests/`, on where its log goes | nothing beyond `protoc` + toolchain; the crate is outside `default-members`, so name it with `-p` | `connectors` CI job (`cargo test -p sozu-prometheus-connector`) | yes |
 | **Integration / e2e** | `crates/testing/e2e/src/tests/*` (registered in `crates/testing/e2e/src/tests/mod.rs`), mocks in `crates/testing/e2e/src/mock/*` | spawns real workers + mock clients/backends; `h2spec` for one conformance test | `cargo test -p sozu-e2e` | yes |
 | **Real gRPC e2e** | `crates/testing/e2e/src/tests/grpc_tests.rs` + `crates/testing/e2e/proto/lifecycle_grpc.proto` | Tonic client/server; HTTPS frontend negotiates ALPN `h2` to an h2c cluster, or raw TCP carries h2c unchanged; real Tonic deadline and cancellation release their stream resources | dedicated `gRPC E2E` workflow; `grpc-e2e` feature | yes |
 | **Fuzz** | `crates/testing/fuzz/fuzz_targets/*` (out-of-workspace `sozu-fuzz` crate) | nightly toolchain + `cargo-fuzz` | `fuzz` CI job (nightly toolchain, 300 s/target in every full run, see §3); `#[ignore]`-style runtime skip when prereqs absent | no: in the merge queue (300 s/target); daily 900 s sweep in `simulation-sweep.yml` |
@@ -262,12 +262,13 @@ Notes:
   LIFECYCLE.md invariant 26. Each test carries a `TO SEE THIS RED` recipe
   naming the statement to mutate and the panic it produces.
 - `crates/testing/e2e/src/tests/fuzz_tests.rs` is a thin integration wrapper that shells out to
-  the four fuzz targets for 10 s each. It *skips gracefully* (prints a notice,
-  returns clean) when the nightly toolchain or `cargo-fuzz` is missing, so the
+  five fuzz targets for 10 s each. It *skips gracefully* (prints a notice,
+  returns clean) when the nightly toolchain or `cargo-fuzz` is missing, and
+  `fuzz_kawa_h1` also does on a processor without SSE4.2 or NEON, so the
   rest of the e2e suite still runs. CI skips it in the per-cell pipeline (`--skip
   tests::fuzz_tests::`) and runs real fuzzing in the dedicated `fuzz` job
   (nightly toolchain, 300 s per target in every full run, §3), which runs the
-  four targets at the same time, `fuzz_tcp_clienthello` included (see §6). A fifth
+  same five at the same time, `fuzz_tcp_clienthello` included (see §6). Another
   target, `fuzz_command_channel` (the command-channel IPC framing, see §6), is
   not yet wired into either the wrapper or the CI job -- that wiring is
   proposed, not added, alongside this target's introduction.
@@ -301,7 +302,7 @@ The whole matrix costs about four hours of machines, so CI runs it once per chan
 
 | Event | Run | Left out |
 |---|---|---|
-| Pull request | `short`: the `msrv-full` cell (build, tests), `lint` (fmt, clippy, doc), two of the nine `proc-observer` cells, the simulations, the in-tree crates, `cargo audit`, both `Parity` checks, the systemd unit | the eight other cells, seven `proc-observer` cells, `fuzz`, the release builds, the Docker image |
+| Pull request | `short`: the `msrv-full` cell (build, tests), `lint` (fmt, clippy, doc), two of the nine `proc-observer` cells, the simulations, the in-tree crates, `kawa` on aarch64, `cargo audit`, both `Parity` checks, the systemd unit | the eight other cells, seven `proc-observer` cells, `fuzz`, the release builds, the Docker image |
 | Merge queue | `full` | nothing; the Docker image is built without link-time optimisation |
 | Push to `main` that the queue tested | `none`: the Docker image, and the jobs a pull request has beside its cell and `lint` | the nine cells, `lint`, seven `proc-observer` cells, `fuzz`, the release builds, `Parity (tests)` |
 | Push to `main` that the queue did not test | `full` | nothing |
@@ -345,7 +346,8 @@ cargo test -p sozu-e2e --lib tests::udp_tests::test_udp_remove_readd_preserves_o
 # Deterministic simulations (§5): every harness, then one of them.
 cargo test -p sozu-sim
 cargo test -p sozu-sim --test udp_simulation
-cargo test -p sozu-sim --features tolerant-http1-parser --test kawa_h1_walk --test kawa_h2_walk
+cargo test -p sozu-sim --features simd --test kawa_h1_walk --test kawa_h2_walk
+cargo test -p sozu-sim --features simd,tolerant-http1-parser --test kawa_h1_walk --test kawa_h2_walk
 ```
 
 The focused lifecycle tests above deliberately separate three contracts:
@@ -402,6 +404,7 @@ cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_hpack_roundtrip
 cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_udp_flow
 cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_tcp_clienthello
 cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_command_channel
+cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_kawa_h1
 
 # Bounded run (what the e2e wrapper and CI do):
 cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_frame_parser -- -max_total_time=300
@@ -532,11 +535,17 @@ unknown transport outcome: `main_process_simulation` does, with workers that hol
 `ConfigState` and no traffic. What a real worker makes of an order requires the
 process-level e2e suites.
 
-`kawa_h1_walk` and `kawa_h2_walk`, whose messages may come on HTTP/1.1, run twice,
-in the PR job and every night, because the HTTP/1.1 parser is chosen when `kawa`
-is compiled: once over the one that Sōzu ships, and once with
-`--features tolerant-http1-parser`, which that feature of `sozu-sim` passes on.
-A seed that fails says which of the two it ran.
+`kawa_h1_walk` and `kawa_h2_walk`, whose messages may come on HTTP/1.1, run several
+times, in the PR job and every night, because the HTTP/1.1 parser is chosen in part
+when `kawa` is compiled. The default run has the strict parser with its scalar scan,
+that of a processor without SSE4.2. Both run again with `--features simd`, the parser
+that Sōzu ships, and once more with `--features simd,tolerant-http1-parser`. The PR job
+also walks the tolerant parser with its scalar scan. It sets `KAWA_REQUIRE_SIMD` on the
+runs with `simd`, so a machine without a vector scan fails instead of walking the scalar
+one again.
+These features of `sozu-sim` pass on those of `sozu-lib`. A seed that fails says which
+parser and which scan it ran, and the features that build them again. A `--workspace`
+command also builds `sozu`, whose default features turn `simd` on for everyone.
 
 Beyond its sweep, `h2_simulation` carries five properties that a unit test cannot
 state: byte-identical replay of one seed plus divergence across seeds; the
@@ -896,7 +905,7 @@ Replay one seed and print its trace with
 
 ## 6. Fuzzing
 
-The out-of-workspace `sozu-fuzz` crate (`crates/testing/fuzz/`) has five cargo-fuzz targets
+The out-of-workspace `sozu-fuzz` crate (`crates/testing/fuzz/`) has seven cargo-fuzz targets
 (`crates/testing/fuzz/fuzz_targets/`), each defending a network-facing parser or state machine:
 
 | Target | Surface | Defends against |
@@ -907,6 +916,7 @@ The out-of-workspace `sozu-fuzz` crate (`crates/testing/fuzz/`) has five cargo-f
 | `fuzz_udp_flow` | the sans-io UDP core + flow-key extraction + PPv2 DGRAM framing | flow-count overrun, gauge underflow, fd/slab leak; reuses the same invariants the simulator asserts |
 | `fuzz_tcp_clienthello` | the sans-io TCP SNI-preread core (`protocol::tcp_preread`, [#1279](https://github.com/sozu-proxy/sozu/issues/1279)) — TLS record/ClientHello parsing, PROXY-v2 stripping, SNI/ALPN routing | the core mutating the fed byte window, a latched terminal verdict (`Routed`/`Reject`) changing on a later call, `NeedMore` reappearing after a terminal, `content_offset` exceeding the fed window, a `NeedMore` deadline regressing across calls |
 | `fuzz_command_channel` | the command channel's length-delimited IPC framing (`sozu_command_lib::channel::Channel`, `crates/command/src/channel.rs`) — `try_read_delimited_message` (reached via the public, purely in-memory `read_message()`) and `write_delimited_message`, against truncated frames, an under-delimiter/zero/oversize/split-across-boundary declared length, and valid frames followed by garbage | a `read_message()` call increasing pending data; a successful decode not consuming exactly the declared frame length; `MessageLengthUnderDelimiter` not dropping exactly the delimiter to resync; `MessageTooLarge` consuming bytes or growing the buffer before rejecting; byte-conservation drift between fed and consumed bytes; a write/read round trip losing the encoded `id` |
+| `fuzz_kawa_h1` | the HTTP/1.1 parser of `kawa` (`kawa::h1::parse`), a request or a response cut in two reads, and its six classes of characters | the vector scan (SSE4.2, NEON) ending a token at another byte than the scalar one; a parser that ran the same scan on both sides |
 
 Run a target locally (from the repository root, nightly + `cargo-fuzz` required):
 
@@ -914,17 +924,20 @@ Run a target locally (from the repository root, nightly + `cargo-fuzz` required)
 cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_udp_flow
 cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_tcp_clienthello
 cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_command_channel
+cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_kawa_h1
 ```
 
 **CI.** The dedicated `fuzz` job (`.github/workflows/ci.yml`; nightly
-toolchain — cargo-fuzz requires it) installs `cargo-fuzz` and runs all four
-*originally-wired* targets — `fuzz_frame_parser`, `fuzz_hpack_decoder`,
-`fuzz_udp_flow`, and `fuzz_tcp_clienthello` — at the same time, for 300 s each, in every full run (§3),
-uploading any crash artefacts from `crates/testing/fuzz/artifacts/`. The per-cell pipeline
+toolchain — cargo-fuzz requires it) installs `cargo-fuzz` and runs the five
+wired targets — `fuzz_frame_parser`, `fuzz_hpack_decoder`,
+`fuzz_udp_flow`, `fuzz_tcp_clienthello`, and `fuzz_kawa_h1` — at the same time, for 300 s each, in every full run (§3),
+uploading any crash artefacts from `crates/testing/fuzz/artifacts/`. Its machine is an `x86_64`
+one, so `fuzz_kawa_h1` fuzzes the SSE4.2 scan only, there and in the nightly sweep below:
+the tests of `kawa` in the `kawa-aarch64` job cover the NEON scan. The per-cell pipeline
 skips the e2e `fuzz_tests` wrapper to avoid rebuilding the fuzz crate under
 every crypto-provider cache; the wrapper's 10 s smoke runs (§2),
 `fuzz_tcp_clienthello` included, still cover local `cargo test -p sozu-e2e`
-invocations. The daily-scheduled `simulation-sweep.yml` widens all four
+invocations. The daily-scheduled `simulation-sweep.yml` widens all five
 targets to `fuzz_seconds` (default 900 s) via its `extended-fuzz` job matrix.
 `fuzz_command_channel` is **not yet wired** into either the `fuzz` CI job, the
 `extended-fuzz` sweep, or the `crates/testing/e2e/src/tests/fuzz_tests.rs` wrapper — adding a
@@ -935,7 +948,7 @@ then run it manually with the commands above when touching
 the same decision: run it with `fuzz_hpack_decoder` when touching
 `crates/kawa/src/protocol/h2/hpack/`.
 
-**When to run fuzzers.** Any H2 parser, HPACK, UDP-core, TCP SNI-preread, or
+**When to run fuzzers.** Any H1 scan, H2 parser, HPACK, UDP-core, TCP SNI-preread, or
 command-channel-framing change must run the focused unit/e2e tests *and* the
 relevant cargo-fuzz target before pushing (`CLAUDE.md > Testing`).
 

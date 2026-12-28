@@ -110,7 +110,7 @@ harness = false
 # `crypto-aws-lc-rs` is enabled by default so `cargo {build,test} -p
 # sozu-lib` (no explicit features) compiles out of the box, with the same
 # provider as the `sozu` binary's own `default = ["jemallocator",
-# "crypto-aws-lc-rs"]` in `crates/bin/Cargo.toml`. The two defaults must agree:
+# "crypto-aws-lc-rs", "simd"]` in `crates/bin/Cargo.toml`. Both must name the same one:
 # a workspace-wide `cargo build` or `cargo test --workspace` unifies this
 # crate's features across every member, and a ring default here would
 # join the binary's aws-lc-rs and win the chain below. CI matrix jobs pass

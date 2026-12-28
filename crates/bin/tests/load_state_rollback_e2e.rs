@@ -313,6 +313,7 @@ fn frontend(cluster_id: &str, hostname: &str, address: SocketAddr) -> RequestHtt
         hsts: None,
         header_predicates: Vec::new(),
         answer_status: None,
+        priority: None,
     }
 }
 

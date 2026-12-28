@@ -1207,6 +1207,7 @@ dependencies = [
 name = "sozu-fuzz"
 version = "2.3.8"
 dependencies = [
+ "kawa",
  "libfuzzer-sys",
  "sozu-command-lib",
  "sozu-lib",

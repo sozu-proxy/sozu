@@ -21,6 +21,8 @@ authors = ["Emmanuel Bosquet <emmanuel.bosquet@clever-cloud.com>", "Florentin Du
 axum = { workspace = true, features = ["tokio"] }
 config = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
+# The logger of the process that runs the library, Sōzu's in `crates/bin/`.
+log = { workspace = true }
 mime = { workspace = true }
 paw = { workspace = true }
 prometheus = { workspace = true }

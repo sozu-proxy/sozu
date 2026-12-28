@@ -57,11 +57,12 @@ fn main() {
         // polish crates were linked in (it materially changes the binary
         // size and dep graph).
         ("TUI", "tui"),
-        // `sozu exporter pulsar`, `sozu connector pulsar` and `sozu connector
-        // pki`.
+        // `sozu exporter pulsar`, `sozu connector pulsar`, `sozu connector
+        // pki` and `sozu exporter prometheus`.
         ("EXPORTER_PULSAR", "exporter-pulsar"),
         ("CONNECTOR_PULSAR", "connector-pulsar"),
         ("CONNECTOR_PKI", "connector-pki"),
+        ("EXPORTER_PROMETHEUS", "exporter-prometheus"),
     ];
 
     // Crypto-provider features follow the runtime precedence chain
@@ -107,12 +108,28 @@ fn main() {
         println!("cargo::rustc-cfg=libc_jemalloc");
     }
 
+    // `kawa` has a vector scan for x86_64 and for a little-endian aarch64 with
+    // NEON. On another target its `simd` feature changes nothing, so report
+    // `-simd`. Which scan runs is another question: `cli.rs` asks the processor.
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target_endian = env::var("CARGO_CFG_TARGET_ENDIAN").unwrap_or_default();
+    let target_features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    let vector_scan = match target_arch.as_str() {
+        "x86_64" => true,
+        "aarch64" => {
+            target_endian == "little" && target_features.split(',').any(|name| name == "neon")
+        }
+        _ => false,
+    };
+
     let flags: Vec<String> = features
         .iter()
         .map(|(env_suffix, display)| {
             let on = if CRYPTO_PROVIDER_SUFFIXES.contains(env_suffix) {
                 crypto_effective.contains(env_suffix)
-            } else if env_suffix == &"JEMALLOCATOR" && libc_jemalloc {
+            } else if (env_suffix == &"JEMALLOCATOR" && libc_jemalloc)
+                || (env_suffix == &"SIMD" && !vector_scan)
+            {
                 false
             } else {
                 active(env_suffix)

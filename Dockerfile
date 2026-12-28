@@ -69,7 +69,7 @@ ARG CARGO_PROFILE_RELEASE_CODEGEN_UNITS
 
 # `-p sozu`: Cargo unifies features over the packages it builds together, and
 # `sozu-e2e`, another default member, turns on the test hooks of `sozu-lib`.
-RUN cargo build -p sozu --release --frozen --no-default-features --features jemallocator,${CRYPTO_PROVIDER}
+RUN cargo build -p sozu --release --frozen --no-default-features --features jemallocator,simd,${CRYPTO_PROVIDER}
 
 FROM alpine:${ALPINE_VERSION} AS bin
 

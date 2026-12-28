@@ -655,10 +655,12 @@ pub(crate) fn is_mutating_verb(req: &RequestType) -> bool {
             | RequestType::RemoveHttpsFrontendWithHeaderPredicates(_)
             | RequestType::AddHttpFrontendWithSilentClose(_)
             | RequestType::AddHttpFrontendWithAnswer(_)
+            | RequestType::AddHttpFrontendWithPriority(_)
             | RequestType::AddHttpListener(_)
             | RequestType::AddHttpsFrontend(_)
             | RequestType::AddHttpsFrontendWithSilentClose(_)
             | RequestType::AddHttpsFrontendWithAnswer(_)
+            | RequestType::AddHttpsFrontendWithPriority(_)
             | RequestType::AddHttpsListener(_)
             | RequestType::AddHttpsListenerWithClientAuth(_)
             | RequestType::AddTcpFrontend(_)
@@ -858,10 +860,12 @@ impl Server {
             | RequestType::RemoveHttpsFrontendWithHeaderPredicates(_)
             | RequestType::AddHttpFrontendWithSilentClose(_)
             | RequestType::AddHttpFrontendWithAnswer(_)
+            | RequestType::AddHttpFrontendWithPriority(_)
             | RequestType::AddHttpListener(_)
             | RequestType::AddHttpsFrontend(_)
             | RequestType::AddHttpsFrontendWithSilentClose(_)
             | RequestType::AddHttpsFrontendWithAnswer(_)
+            | RequestType::AddHttpsFrontendWithPriority(_)
             | RequestType::AddHttpsListener(_)
             | RequestType::AddHttpsListenerWithClientAuth(_)
             | RequestType::AddTcpFrontend(_)
@@ -3243,6 +3247,7 @@ fn audit_entry_for(
         RequestType::AddHttpFrontend(frontend)
         | RequestType::AddHttpFrontendWithSilentClose(frontend)
         | RequestType::AddHttpFrontendWithAnswer(frontend)
+        | RequestType::AddHttpFrontendWithPriority(frontend)
         | RequestType::AddHttpFrontendWithHeaderPredicates(frontend) => {
             let (verb, counter) = audit_verb!("http_frontend_added");
             Some(AuditEntry {
@@ -3259,6 +3264,7 @@ fn audit_entry_for(
         RequestType::AddHttpsFrontend(frontend)
         | RequestType::AddHttpsFrontendWithSilentClose(frontend)
         | RequestType::AddHttpsFrontendWithAnswer(frontend)
+        | RequestType::AddHttpsFrontendWithPriority(frontend)
         | RequestType::AddHttpsFrontendWithHeaderPredicates(frontend) => {
             let (verb, counter) = audit_verb!("https_frontend_added");
             Some(AuditEntry {
@@ -4304,10 +4310,12 @@ fn validate_frontend_request(request: &RequestType) -> Result<(), String> {
         RequestType::AddHttpFrontend(front)
         | RequestType::AddHttpFrontendWithSilentClose(front)
         | RequestType::AddHttpFrontendWithAnswer(front)
+        | RequestType::AddHttpFrontendWithPriority(front)
         | RequestType::AddHttpFrontendWithHeaderPredicates(front)
         | RequestType::AddHttpsFrontend(front)
         | RequestType::AddHttpsFrontendWithSilentClose(front)
         | RequestType::AddHttpsFrontendWithAnswer(front)
+        | RequestType::AddHttpsFrontendWithPriority(front)
         | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => front,
         _ => return Ok(()),
     };
@@ -9126,6 +9134,7 @@ mod frontend_validation_tests {
             hsts: None,
             header_predicates: Vec::new(),
             answer_status: None,
+            priority: None,
         }
     }
 
@@ -9270,6 +9279,8 @@ mod frontend_validation_tests {
                 RequestType::AddHttpFrontend(front.clone()),
                 RequestType::AddHttpFrontendWithAnswer(front.clone()),
                 RequestType::AddHttpsFrontendWithAnswer(front.clone()),
+                RequestType::AddHttpFrontendWithPriority(front.clone()),
+                RequestType::AddHttpsFrontendWithPriority(front.clone()),
                 RequestType::add_https_frontend(front.clone()),
             ] {
                 for origin in [RequestOrigin::Authored, RequestOrigin::Replayed] {
@@ -9292,6 +9303,44 @@ mod frontend_validation_tests {
                     validate_request(&request, RequestOrigin::Authored).is_ok(),
                     "an answer frontend with status {status} must pass"
                 );
+            }
+        }
+    }
+
+    /// The main process holds a frontend with a priority to the rules of any
+    /// other one before it changes anything, and takes it whatever its priority
+    /// (sozu-proxy/sozu#1963).
+    ///
+    /// To SEE THIS RED: take one of the two priority verbs out of
+    /// `validate_frontend_request`.
+    #[test]
+    fn a_malformed_frontend_with_a_priority_is_rejected_before_commit() {
+        let with = |hostname: &str, priority: i32| RequestHttpFrontend {
+            priority: Some(priority),
+            ..frontend(hostname)
+        };
+        for priority in [10, -5, i32::MIN, i32::MAX] {
+            for origin in [RequestOrigin::Authored, RequestOrigin::Replayed] {
+                for (build, name) in [
+                    (
+                        RequestType::AddHttpFrontendWithPriority
+                            as fn(RequestHttpFrontend) -> RequestType,
+                        "HTTP",
+                    ),
+                    (RequestType::AddHttpsFrontendWithPriority, "HTTPS"),
+                ] {
+                    let reason =
+                        validate_request(&build(with(INCIDENT_HOSTNAME, priority)), origin)
+                            .expect_err(name);
+                    assert!(
+                        !reason.contains(INCIDENT_HOSTNAME),
+                        "the reason must not carry the hostname: {reason:?}"
+                    );
+                    assert!(
+                        validate_request(&build(with("example.com", priority)), origin).is_ok(),
+                        "{name}: priority {priority} must pass"
+                    );
+                }
             }
         }
     }
@@ -9541,6 +9590,7 @@ mod load_state_rollback_tests {
             hsts: None,
             header_predicates: Vec::new(),
             answer_status: None,
+            priority: None,
         }
     }
 

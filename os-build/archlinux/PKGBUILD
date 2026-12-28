@@ -35,7 +35,7 @@ build() {
   # Build the vendored AWS-LC of the locked aws-lc-sys (or aws-lc-fips-sys)
   # rather than a system AWS-LC that OPENSSL_DIR or pkg-config would expose.
   export AWS_LC_SYS_USE_SYSTEM=0 AWS_LC_FIPS_SYS_USE_SYSTEM=0
-  cargo build --release -p sozu --locked --no-default-features --features "jemallocator,${_crypto_provider}"
+  cargo build --release -p sozu --locked --no-default-features --features "jemallocator,simd,${_crypto_provider}"
 }
 
 package() {

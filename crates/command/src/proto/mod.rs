@@ -135,6 +135,14 @@ impl std::fmt::Debug for command::request::RequestType {
                 .debug_tuple("AddHttpsFrontendWithAnswer")
                 .field(value)
                 .finish(),
+            RequestType::AddHttpFrontendWithPriority(value) => f
+                .debug_tuple("AddHttpFrontendWithPriority")
+                .field(value)
+                .finish(),
+            RequestType::AddHttpsFrontendWithPriority(value) => f
+                .debug_tuple("AddHttpsFrontendWithPriority")
+                .field(value)
+                .finish(),
             RequestType::RemoveHttpFrontend(value) => {
                 f.debug_tuple("RemoveHttpFrontend").field(value).finish()
             }
@@ -438,6 +446,7 @@ impl std::fmt::Debug for command::RequestHttpFrontend {
             .field("hsts", &self.hsts)
             .field("header_predicates_count", &self.header_predicates.len())
             .field("answer_status", &self.answer_status)
+            .field("priority", &self.priority)
             .finish_non_exhaustive()
     }
 }
@@ -1636,6 +1645,7 @@ mod tests {
                 value: Some(long_value(PREDICATE_VALUE_SECRET)),
             }],
             answer_status: None,
+            priority: None,
         };
         let request_type = RequestType::AddHttpsFrontend(frontend.clone());
         let request = Request::from(request_type.clone());
@@ -1835,6 +1845,70 @@ mod tests {
                 !output.contains(HOSTNAME_SECRET),
                 "{name} Debug leaked the hostname: {output}"
             );
+        }
+    }
+
+    /// The priority verbs (sozu-proxy/sozu#1963) print their own name and the
+    /// redacted frontend, priority included, never the hostname nor the path.
+    /// The frontend that the state holds prints its priority too.
+    ///
+    /// To SEE THIS RED: delete the `priority` field of the `Debug` of
+    /// [`RequestHttpFrontend`] or of `HttpFrontend`
+    /// (`crates/command/src/response.rs`), or print the name of the answer verb
+    /// for a priority verb here or in `format_request_type`
+    /// (`crates/command/src/proto/display.rs`).
+    #[test]
+    fn priority_frontend_request_debug_keeps_redacted_payload() {
+        const HOSTNAME_SECRET: &str = "PRIORITY_HOSTNAME_SECRET_SENTINEL";
+        const PATH_SECRET: &str = "/PRIORITY_PATH_SECRET_SENTINEL";
+
+        let frontend = RequestHttpFrontend {
+            hostname: HOSTNAME_SECRET.to_owned(),
+            path: PathRule {
+                value: PATH_SECRET.to_owned(),
+                kind: PathRuleKind::Prefix as i32,
+            },
+            position: RulePosition::Tree as i32,
+            priority: Some(-5),
+            ..Default::default()
+        };
+
+        for (name, request_type) in [
+            (
+                "AddHttpFrontendWithPriority",
+                RequestType::AddHttpFrontendWithPriority(frontend.clone()),
+            ),
+            (
+                "AddHttpsFrontendWithPriority",
+                RequestType::AddHttpsFrontendWithPriority(frontend.clone()),
+            ),
+        ] {
+            let output = format!("{request_type:?}");
+            assert!(
+                output.starts_with(name),
+                "{name} Debug must name its own verb: {output}"
+            );
+            assert_eq!(super::display::format_request_type(&request_type), name);
+            assert!(
+                output.contains("priority: Some(-5)"),
+                "{name} Debug dropped the priority: {output}"
+            );
+            for secret in [HOSTNAME_SECRET, PATH_SECRET] {
+                assert!(
+                    !output.contains(secret),
+                    "{name} Debug leaked {secret}: {output}"
+                );
+            }
+        }
+
+        let stored = frontend.to_frontend().expect("the frontend converts");
+        let output = format!("{stored:?}");
+        assert!(
+            output.contains("priority: Some(-5)"),
+            "the Debug of a stored frontend dropped the priority: {output}"
+        );
+        for secret in [HOSTNAME_SECRET, PATH_SECRET] {
+            assert!(!output.contains(secret), "leaked {secret}: {output}");
         }
     }
 

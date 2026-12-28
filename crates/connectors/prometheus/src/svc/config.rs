@@ -4,26 +4,47 @@
 
 use std::{
     env::{self, VarError},
+    fmt,
     net::SocketAddr,
     path::PathBuf,
 };
 
 use config::{Config, ConfigError, File};
 use serde::{Deserialize, Serialize};
+use sozu_client::config::WithoutText;
 
 use crate::svc::logging::SentryContext;
 
 // -----------------------------------------------------------------------------
 // Error
 
-#[derive(thiserror::Error, Debug)]
+/// The file can hold a credential: neither the `Display` nor the `Debug` quotes
+/// it, see [`WithoutText`].
+#[derive(thiserror::Error)]
 pub enum Error {
-    #[error("failed to build configuration, {0}")]
+    #[error("failed to build configuration, {}", WithoutText(.0))]
     Build(ConfigError),
-    #[error("failed to serialize configuration, {0}")]
+    #[error("failed to serialize configuration, {}", WithoutText(.0))]
     Serialize(ConfigError),
     #[error("failed to retrieve environment variable '{0}', {1}")]
     EnvironmentVariable(&'static str, VarError),
+}
+
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Build(error) => f.debug_tuple("Build").field(&WithoutText(error)).finish(),
+            Self::Serialize(error) => f
+                .debug_tuple("Serialize")
+                .field(&WithoutText(error))
+                .finish(),
+            Self::EnvironmentVariable(name, error) => f
+                .debug_tuple("EnvironmentVariable")
+                .field(name)
+                .field(error)
+                .finish(),
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -76,7 +97,6 @@ pub struct ConnectorConfiguration {
 impl TryFrom<PathBuf> for ConnectorConfiguration {
     type Error = Error;
 
-    #[tracing::instrument]
     fn try_from(path: PathBuf) -> Result<Self, Self::Error> {
         Config::builder()
             .add_source(File::from(path).required(true))
@@ -88,7 +108,6 @@ impl TryFrom<PathBuf> for ConnectorConfiguration {
 }
 
 impl ConnectorConfiguration {
-    #[tracing::instrument]
     pub fn try_new() -> Result<Self, Error> {
         let homedir = env::var("HOME").map_err(|err| Error::EnvironmentVariable("HOME", err))?;
 
@@ -185,5 +204,46 @@ mod tests {
         let config = ConnectorConfiguration::try_from(example).expect("a file for the connector");
 
         assert!(config.sentry.is_some(), "it has a [sentry] section");
+    }
+
+    /// `main` prints the `Debug` of the error that it returns, and `sozu` its
+    /// `Display` too.
+    #[test]
+    fn an_error_does_not_hold_the_text_of_the_file() {
+        const SECRET: &str = "FAKE-S3CRET";
+        let directory = tempfile::tempdir().expect("a directory");
+        let file = directory.path().join("connector.toml");
+
+        for (content, place) in [
+            (
+                format!("[sentry]\ndsn = \"{SECRET}\" oops"),
+                "connector.toml",
+            ),
+            (
+                example().replace(
+                    "# metrics-cache-ttl-seconds = 5",
+                    &format!("metrics-cache-ttl-seconds = \"{SECRET}\""),
+                ),
+                "metrics-cache-ttl-seconds",
+            ),
+        ] {
+            std::fs::write(&file, content).expect("to write the file");
+
+            let error = ConnectorConfiguration::try_from(file.to_owned()).expect_err("a bad file");
+
+            let (Error::Build(detail) | Error::Serialize(detail)) = &error else {
+                panic!("an error of the file, got {error:?}");
+            };
+            assert!(detail.to_string().contains(SECRET), "got {detail}");
+            for shown in [error.to_string(), format!("{error:?}")] {
+                assert!(!shown.contains(SECRET), "got {shown}");
+                assert!(shown.contains(place), "got {shown}");
+            }
+        }
+    }
+
+    fn example() -> String {
+        let example = concat!(env!("CARGO_MANIFEST_DIR"), "/example.config.toml");
+        std::fs::read_to_string(example).expect("the example")
     }
 }

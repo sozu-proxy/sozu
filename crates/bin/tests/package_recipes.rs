@@ -1,5 +1,6 @@
 //! Regression guards on the package recipes: none installs a private key of
-//! the repository, and none builds more than the `sozu` package.
+//! the repository, none builds more than the `sozu` package, and each builds the
+//! vector scan of the HTTP/1 parser.
 //!
 //! # Private keys
 //!
@@ -27,6 +28,12 @@
 //! `sozu-lib`, so a `cargo build` that names no package puts those hooks in
 //! the `sozu` it builds. The Docker image and the RPM shipped them up to
 //! 2.3.8.
+//!
+//! # `simd`
+//!
+//! The recipes choose the crypto provider, so they build without the default
+//! features and name each one they want. None named `simd` up to 2.3.8: Sōzu
+//! scanned HTTP/1 heads byte by byte in every package (sozu-proxy/sozu#2057).
 
 use std::{
     collections::BTreeSet,
@@ -324,6 +331,111 @@ fn every_package_recipe_builds_the_sozu_package_alone() {
                 builds_sozu_alone(&arguments),
                 "{recipe} must build -p sozu alone, or the package ships the test hooks of \
                  `sozu-lib`: cargo build {}",
+                arguments.join(" ")
+            );
+        }
+    }
+}
+
+/// Whether a `cargo build` with these arguments has the feature `simd`: it is one of
+/// the default features, or it is named. Quotes may hold a list with spaces, which
+/// is several arguments here.
+fn builds_simd(arguments: &[String]) -> bool {
+    let has = |flag: &str| arguments.iter().any(|word| word == flag);
+    if has("--all-features") || !has("--no-default-features") {
+        return true;
+    }
+    let mut words = arguments.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        let first = match word {
+            "-F" | "--features" => words.next(),
+            _ => word.strip_prefix("--features="),
+        };
+        let Some(first) = first else { continue };
+        let mut list = first.to_owned();
+        if let Some(quote) = first.chars().next().filter(|c| ['"', '\''].contains(c)) {
+            while list.matches(quote).count() < 2 {
+                let Some(next) = words.next() else { break };
+                list.push(' ');
+                list.push_str(next);
+            }
+        }
+        if list.split([',', ' ', '"', '\'']).any(|name| name == "simd") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Every `cargo build` of a recipe has `simd`.
+///
+/// TO SEE THIS RED: take `simd` out of any of the four recipes, as they were up to
+/// 2.3.8. The RPM spec has three builds, and each counts. Measured on 2026-12-28 for
+/// the six builds: `Dockerfile must build with simd`, and the same for the others.
+#[test]
+fn every_package_recipe_builds_the_vector_scan() {
+    for (recipe, has_simd) in [
+        // `Dockerfile` and `os-build/archlinux/PKGBUILD` up to 2.3.8.
+        (
+            "RUN cargo build -p sozu --release --frozen --no-default-features --features jemallocator,${CRYPTO_PROVIDER}",
+            false,
+        ),
+        (
+            "cargo build --release -p sozu --locked --no-default-features --features \"jemallocator,${_crypto_provider}\"",
+            false,
+        ),
+        (
+            "cargo build --no-default-features --features simd-other",
+            false,
+        ),
+        ("cargo build --no-default-features -p simd", false),
+        (
+            "cargo build --no-default-features --features \"crypto-ring fips\" simd",
+            false,
+        ),
+        (
+            "cargo build --no-default-features --features \"jemallocator,simd\"",
+            true,
+        ),
+        (
+            "cargo build --no-default-features --features \"crypto-ring simd\" -p sozu",
+            true,
+        ),
+        (
+            "cargo build --no-default-features --features='crypto-ring simd'",
+            true,
+        ),
+        (
+            "cargo build --no-default-features \\\n  --features simd,${{ matrix.provider }} \\\n  --target x",
+            true,
+        ),
+        (
+            "cargo build --no-default-features --features=crypto-ring,simd",
+            true,
+        ),
+        (
+            "cargo build --no-default-features -F crypto-ring --features simd",
+            true,
+        ),
+        ("cargo build --no-default-features --all-features", true),
+        // By default.
+        ("cargo build -p sozu --features crypto-ring", true),
+    ] {
+        let builds = cargo_builds(recipe);
+        assert_eq!(builds.len(), 1, "{recipe} is one build");
+        assert_eq!(builds_simd(&builds[0]), has_simd, "{recipe}");
+    }
+
+    for recipe in RECIPES {
+        let text = fs::read_to_string(repository().join(recipe))
+            .unwrap_or_else(|error| panic!("read {recipe}: {error}"));
+        let builds = cargo_builds(&text);
+        assert!(!builds.is_empty(), "{recipe} must build Sōzu");
+        for arguments in builds {
+            assert!(
+                builds_simd(&arguments),
+                "{recipe} must build with `simd`, or the package scans HTTP/1 heads byte by \
+                 byte: cargo build {}",
                 arguments.join(" ")
             );
         }
