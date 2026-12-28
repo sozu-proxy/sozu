@@ -27,11 +27,11 @@ use sozu_command_lib::{
         ProxyProtocolTrustedSources, QueryCertificatesFilters, QueryClusterByDomain,
         QueryClustersHashes, QueryHealthChecks, QueryMaxConnectionsPerIp,
         QueryMaxConnectionsPerSubnet, RemoveBackend, RemoveCertificate, RemoveListener,
-        ReplaceCertificate, RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend,
-        ResponseContent, RulePosition, SetHealthCheck, SetProtectedHealthCheck, ShardMode,
-        SocketAddress, SoftStop, Status, SubscribeEvents, TlsVersion, UpdateHttpListenerConfig,
-        UpdateHttpsListenerConfig, UpdateTcpListenerConfig, UpdateUdpListenerConfig,
-        request::RequestType, response_content::ContentType,
+        ReplaceCertificate, ReplaceHttpFrontend, RequestHttpFrontend, RequestTcpFrontend,
+        RequestUdpFrontend, ResponseContent, RulePosition, SetHealthCheck, SetProtectedHealthCheck,
+        ShardMode, SocketAddress, SoftStop, Status, SubscribeEvents, TlsVersion,
+        UpdateHttpListenerConfig, UpdateHttpsListenerConfig, UpdateTcpListenerConfig,
+        UpdateUdpListenerConfig, request::RequestType, response_content::ContentType,
     },
     proto::display::print_json_response,
     secret::read_header_value,
@@ -42,9 +42,9 @@ use super::CtlError;
 use crate::{
     cli::{
         BackendCmd, ClusterCmd, ClusterConnectionAttemptsCmd, ClusterH2Cmd, ConnectionAttemptsCmd,
-        ConnectionLimitCmd, ForwardedHeadersArg, HealthCheckCmd, HttpFrontendCmd, HttpListenerCmd,
-        HttpsListenerCmd, MetricsCmd, SubnetConnectionLimitCmd, TcpFrontendCmd, TcpListenerCmd,
-        UdpFrontendCmd, UdpListenerCmd,
+        ConnectionLimitCmd, ForwardedHeadersArg, HealthCheckCmd, HttpFrontendArgs, HttpFrontendCmd,
+        HttpListenerCmd, HttpsListenerCmd, MetricsCmd, RulePositionArg, SubnetConnectionLimitCmd,
+        TcpFrontendCmd, TcpListenerCmd, UdpFrontendCmd, UdpListenerCmd,
     },
     ctl::CommandManager,
 };
@@ -891,9 +891,17 @@ impl CommandManager {
 
     pub fn http_frontend_command(&mut self, cmd: HttpFrontendCmd) -> Result<(), CtlError> {
         match cmd {
-            HttpFrontendCmd::Add { .. } => {
-                let frontend = build_http_frontend_add(cmd)?;
+            HttpFrontendCmd::Add(frontend) => {
+                let frontend = build_http_frontend_add(frontend)?;
                 self.send_request(RequestType::add_http_frontend(frontend).into())
+            }
+            HttpFrontendCmd::Replace {
+                frontend,
+                position,
+                current_cluster,
+            } => {
+                let replace = build_http_frontend_replace(frontend, position, current_cluster)?;
+                self.send_request(RequestType::ReplaceHttpFrontend(replace).into())
             }
             HttpFrontendCmd::Remove {
                 hostname,
@@ -932,9 +940,17 @@ impl CommandManager {
 
     pub fn https_frontend_command(&mut self, cmd: HttpFrontendCmd) -> Result<(), CtlError> {
         match cmd {
-            HttpFrontendCmd::Add { .. } => {
-                let frontend = build_http_frontend_add(cmd)?;
+            HttpFrontendCmd::Add(frontend) => {
+                let frontend = build_http_frontend_add(frontend)?;
                 self.send_request(RequestType::add_https_frontend(frontend).into())
+            }
+            HttpFrontendCmd::Replace {
+                frontend,
+                position,
+                current_cluster,
+            } => {
+                let replace = build_http_frontend_replace(frontend, position, current_cluster)?;
+                self.send_request(RequestType::ReplaceHttpsFrontend(replace).into())
             }
             HttpFrontendCmd::Remove {
                 hostname,
@@ -2059,14 +2075,14 @@ fn find_cluster_configuration(content_type: ContentType, cluster_id: &str) -> Op
 }
 
 /// Build a [`RequestHttpFrontend`] from the policy fields collected by
-/// `HttpFrontendCmd::Add`. The same builder feeds both
-/// `RequestType::AddHttpFrontend` and `RequestType::AddHttpsFrontend` so
-/// the two `frontend {http,https} add` paths stay in lock-step.
+/// `HttpFrontendCmd::Add` and `HttpFrontendCmd::Replace`. The same builder
+/// feeds the add and the replacement verbs of HTTP and HTTPS, so the four
+/// commands stay in lock-step.
 ///
 /// Validates each policy field up front and refuses a malformed input rather
 /// than letting a silent default reach the worker.
-fn build_http_frontend_add(cmd: HttpFrontendCmd) -> Result<RequestHttpFrontend, CtlError> {
-    let HttpFrontendCmd::Add {
+fn build_http_frontend_add(args: HttpFrontendArgs) -> Result<RequestHttpFrontend, CtlError> {
+    let HttpFrontendArgs {
         hostname,
         path_prefix,
         path_regex,
@@ -2093,13 +2109,7 @@ fn build_http_frontend_add(cmd: HttpFrontendCmd) -> Result<RequestHttpFrontend, 
         hsts_preload,
         hsts_disabled,
         hsts_force_replace_backend,
-    } = cmd
-    else {
-        return Err(CtlError::ArgsNeeded(
-            "HttpFrontendCmd::Add".to_owned(),
-            "got non-Add variant — should be unreachable".to_owned(),
-        ));
-    };
+    } = args;
 
     let redirect_proto = redirect
         .as_deref()
@@ -2246,8 +2256,24 @@ fn build_http_frontend_add(cmd: HttpFrontendCmd) -> Result<RequestHttpFrontend, 
     })
 }
 
+/// Build the order of `frontend {http,https} replace`: the frontend that `add`
+/// would send, at `position`.
+fn build_http_frontend_replace(
+    frontend: HttpFrontendArgs,
+    position: RulePositionArg,
+    current_cluster_id: Option<String>,
+) -> Result<ReplaceHttpFrontend, CtlError> {
+    Ok(ReplaceHttpFrontend {
+        frontend: RequestHttpFrontend {
+            position: RulePosition::from(position).into(),
+            ..build_http_frontend_add(frontend)?
+        },
+        current_cluster_id,
+    })
+}
+
 /// Parse the repeatable `--match-header <match>=<name>[=<value>]` flag of
-/// `frontend {http,https} {add,remove}` into header predicates
+/// `frontend {http,https} {add,replace,remove}` into header predicates
 /// (sozu-proxy/sozu#1253). The value is everything after the second `=`, so
 /// it may itself carry `=`. Each predicate is then held to
 /// `validate_header_predicate`, the rule the main process and the workers
@@ -3116,6 +3142,14 @@ mod match_header_cli_tests {
     use super::*;
     use sozu_command_lib::proto::command::{HeaderMatchKind, HeaderPredicate};
 
+    /// The frontend of an `add` command.
+    fn added(cmd: HttpFrontendCmd) -> HttpFrontendArgs {
+        match cmd {
+            HttpFrontendCmd::Add(frontend) => frontend,
+            other => panic!("not an add: {other:?}"),
+        }
+    }
+
     /// `frontend http add --path-equals-path <value>` builds an `EQUALS_PATH`
     /// frontend, and `--path-equals` still builds an `EQUALS` one.
     ///
@@ -3145,7 +3179,7 @@ mod match_header_cli_tests {
             argv.extend_from_slice(args);
             argv.push("deny");
             let Wrapper { cmd } = Wrapper::try_parse_from(argv).expect("the flags must parse");
-            build_http_frontend_add(cmd)
+            build_http_frontend_add(added(cmd))
                 .expect("the frontend must build")
                 .path
         };
@@ -3182,7 +3216,7 @@ mod match_header_cli_tests {
             ];
             argv.extend_from_slice(args);
             let Wrapper { cmd } = Wrapper::try_parse_from(argv).expect("the flags must parse");
-            build_http_frontend_add(cmd)
+            build_http_frontend_add(added(cmd))
         };
 
         for (args, cluster_id) in [
@@ -3274,7 +3308,7 @@ mod match_header_cli_tests {
         let build = |args: &[&str]| {
             let Wrapper { cmd } =
                 parse(args).unwrap_or_else(|error| panic!("{args:?} must parse: {error}"));
-            build_http_frontend_add(cmd)
+            build_http_frontend_add(added(cmd))
                 .unwrap_or_else(|error| panic!("{args:?} must build: {error}"))
         };
 
@@ -3368,7 +3402,7 @@ mod match_header_cli_tests {
                 "deny",
             ])
             .expect("the flags must parse");
-            build_http_frontend_add(cmd)
+            build_http_frontend_add(added(cmd))
         };
 
         for (value, policy) in [
