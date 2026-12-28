@@ -245,6 +245,10 @@
 
 - `sozu exporter prometheus` serves the metrics of Sōzu to a Prometheus server, on a `/metrics` route, from the `sozu` binary instead of a second artifact ([#2002](https://github.com/sozu-proxy/sozu/issues/2002)). It needs the Cargo feature `exporter-prometheus`, off by default: a default build links neither the exporter nor tokio, and does not have the subcommand. A build with the feature links tokio and aws-lc-rs, whatever its crypto provider. The command takes the configuration of Sōzu with `-c`, whose `log_target` and `log_level` it follows, and the file of the exporter with `-e`. It writes a line of information for each HTTP request. `sozu-prometheus-connector` runs the same code, and logs as before, with one more line: an error when it cannot load the configuration of Sōzu, which was on its standard error only. `doc/configure_cli.md` says how to build, configure and run it.
 
+### Changed
+
+- CI lints `sozu` with the feature `exporter-prometheus` too, alone then with the ones of the other connector and exporter commands, and runs the tests that it changes.
+
 <!-- changelog-slot:pki-connector-shared-certificate -->
 
 ### Fixed

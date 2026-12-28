@@ -947,26 +947,30 @@ jobs:
           cargo clippy --locked --all-targets --all-features ${{ env.PACKAGES }} -- -D warnings
           cargo test --locked --all-features ${{ env.PACKAGES }} --verbose
 
-      # `sozu connector pki`, `sozu connector pulsar` and `sozu exporter pulsar`
-      # run the code of these crates in the binary of the proxy. No cell of the
-      # matrix enables their features and `cargo doc` checks no function body,
-      # so this step alone sees a change of a connector break the binary. It
-      # also compiles `sozu-lib`, which the crates above do not reach.
+      # `sozu connector pki`, `sozu connector pulsar`, `sozu exporter prometheus`
+      # and `sozu exporter pulsar` run the code of these crates in the binary of
+      # the proxy. No cell of the matrix enables their features and `cargo doc`
+      # checks no function body, so this step alone sees a change of a connector
+      # break the binary. It also compiles `sozu-lib`, which the crates above do
+      # not reach.
       #
       # Each feature is linted alone too: with the others beside it, a `#[cfg]`
       # that forgets one of them still compiles. In `crates/bin/tests/`, the
-      # features change the two targets named here only: the cells of the matrix
+      # features change the three targets named here only: the cells of the matrix
       # run all of that directory without them.
       #
-      # The tests run with one feature too: `a_connector_needs_its_own_feature`
-      # can only fail in a build that has one connector and not the other.
+      # The tests run with one connector and one exporter too:
+      # `a_service_needs_its_own_feature` can only fail in a build that has one
+      # of a kind and not the other, and so can
+      # `a_service_logs_to_the_configured_targets_even_with_json` when a `#[cfg]`
+      # forgets a feature.
       - name: Lint and test the connector and exporter commands of sozu
         run: |
-          for features in connector-pki connector-pulsar exporter-pulsar connector-pki,connector-pulsar,exporter-pulsar; do
+          for features in connector-pki connector-pulsar exporter-prometheus exporter-pulsar connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar; do
             cargo clippy --locked --all-targets -p sozu --features $features -- -D warnings
           done
-          cargo test --locked -p sozu --features connector-pki --lib --test documented_commands --verbose
-          cargo test --locked -p sozu --features connector-pki,connector-pulsar,exporter-pulsar --lib --test documented_commands --test connector_pki_log_target --verbose
+          cargo test --locked -p sozu --features connector-pki,exporter-prometheus --lib --test documented_commands --verbose
+          cargo test --locked -p sozu --features connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar --lib --test documented_commands --test connector_pki_log_target --test exporter_prometheus_log_target --verbose
 
       - name: Lint kawa
         run: |
@@ -1334,10 +1338,8 @@ jobs:
   # Sōzu on a unix socket.
   #
   # A job of its own rather than a step of `pipeline`, whose cells have no
-  # disk to spare (see the top of this file). No clippy step: the connector
-  # was vendored with lints this workspace's `-D warnings` gate does not pass
-  # (two `clippy::result_large_err` on signatures older than the tests this
-  # job runs), and fixing them is a change of its own.
+  # disk to spare (see the top of this file). No clippy step: `vendored-crates`
+  # lints this connector.
   connectors:
     name: Connectors (tests)
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
