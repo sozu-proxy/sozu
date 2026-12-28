@@ -74,13 +74,13 @@ The crates published from this repository, in mandatory dependency order, are:
 2. `crates/kawa/` (`kawa`) — Apache-2.0. `sozu-lib` depends on it the same way, so it must exist on crates.io before step 6. Its 0.7.x line is abandoned: the first release after the move publishes it at the sozu version number.
 3. `crates/command/` (`sozu-command-lib`)
 4. `crates/client/` (`sozu-client`) — likewise abandoned its 0.7.x line; must precede the connectors, which carry a `^<version>` req on it.
-5. the connectors, in any order among themselves: `crates/connectors/prometheus/`, `crates/connectors/pulsar/`, `crates/connectors/pki/`. `sozu` has an optional dependency on `sozu-pulsar-connector` and on `sozu-pki-connector`, and cargo refuses to publish a crate while a dependency, even an optional one, has no matching version on crates.io.
+5. the connectors, in any order among themselves: `crates/connectors/prometheus/`, `crates/connectors/pulsar/`, `crates/connectors/pki/`. `sozu` has an optional dependency on each of them, and cargo refuses to publish a crate while a dependency, even an optional one, has no matching version on crates.io: none of the three can be left out.
 6. `crates/lib/` (`sozu-lib`)
 7. `crates/bin/` (`sozu`)
 
 `crates/testing/e2e/` (`sozu-e2e`), `crates/testing/sim/` (`sozu-sim`) and `crates/testing/fuzz/` (`sozu-fuzz`) all carry `publish = false` and are never published.
 
-> **Decide before the next release:** the Prometheus connector is an application, not a library. If it is not meant to go to crates.io from this repo, give it `publish = false` and remove it from step 5 — but leave it in the preflight version check, since its `sozu-client`/`sozu-command-lib` reqs still have to resolve for a workspace build. This choice lasts only as long as `sozu` does not depend on it. The Pulsar and PKI connectors must be published, because `sozu` depends on them.
+> **Before the next release:** the account that publishes must own every crate of this list, or be in a team that does: `cargo owner --list <crate>` tells. On 2026-12-28, `sozu-pki-connector`, `sozu-prometheus-connector` and `sozu-pulsar-connector` each had one owner on crates.io, a person, not the same for the three, and none of the teams that own `sozu`. `sozu` depends on the three, so it cannot be published when step 5 fails for one of them. The owner of each one has to add the releaser: `cargo owner --add <login> <crate>`.
 
 Refresh both lockfiles through Cargo after the version changes:
 

@@ -124,18 +124,30 @@ fn is_sozu(word: &str) -> bool {
 /// The subcommands that need a feature of the crate, and whether this build has it.
 const OPTIONAL_SUBCOMMANDS: [(&str, bool); 3] = [
     ("top", cfg!(feature = "tui")),
-    ("exporter", cfg!(feature = "exporter-pulsar")),
+    (
+        "exporter",
+        cfg!(any(
+            feature = "exporter-pulsar",
+            feature = "exporter-prometheus"
+        )),
+    ),
     (
         "connector",
         cfg!(any(feature = "connector-pulsar", feature = "connector-pki")),
     ),
 ];
 
-/// The connectors, which have a feature each: `sozu connector` alone says
-/// nothing of the ones this build has.
-const CONNECTORS: [(&str, bool); 2] = [
-    ("pulsar", cfg!(feature = "connector-pulsar")),
-    ("pki", cfg!(feature = "connector-pki")),
+/// The connectors and the exporters, which have a feature each: `sozu connector`
+/// alone says nothing of the ones this build has.
+const SERVICES: [(&str, &str, bool); 4] = [
+    ("connector", "pulsar", cfg!(feature = "connector-pulsar")),
+    ("connector", "pki", cfg!(feature = "connector-pki")),
+    ("exporter", "pulsar", cfg!(feature = "exporter-pulsar")),
+    (
+        "exporter",
+        "prometheus",
+        cfg!(feature = "exporter-prometheus"),
+    ),
 ];
 
 /// Whether this build lacks the feature of a subcommand of `words`.
@@ -143,11 +155,11 @@ fn needs_a_feature(words: &[String]) -> bool {
     OPTIONAL_SUBCOMMANDS
         .iter()
         .any(|(name, built)| !built && words.iter().any(|word| word == name))
-        || CONNECTORS.iter().any(|(name, built)| {
+        || SERVICES.iter().any(|(group, name, built)| {
             !built
                 && words
                     .windows(2)
-                    .any(|pair| pair[0] == "connector" && pair[1] == *name)
+                    .any(|pair| pair[0] == *group && pair[1] == *name)
         })
 }
 
@@ -176,13 +188,14 @@ fn a_drawing_and_a_value_of_the_reader_are_accepted() {
     assert!(parse(&format!("{add} <ip:port> --no-such-option")).is_some());
 }
 
-/// Each connector is left out of the builds without its own feature, and checked
-/// in the others.
+/// Each connector and each exporter is left out of the builds without its own
+/// feature, and checked in the others.
 ///
-/// TO SEE THIS RED: give `connector-pki` without `connector-pulsar` to Cargo, and
-/// remove `CONNECTORS` from `needs_a_feature`.
+/// TO SEE THIS RED: give `connector-pki` without `connector-pulsar` to Cargo, or
+/// `exporter-prometheus` without `exporter-pulsar`, and remove `SERVICES` from
+/// `needs_a_feature`.
 #[test]
-fn a_connector_needs_its_own_feature() {
+fn a_service_needs_its_own_feature() {
     let needs = |command: &str| needs_a_feature(&words(command).expect("the words"));
     let pulsar = cfg!(feature = "connector-pulsar");
     let pki = cfg!(feature = "connector-pki");
@@ -190,6 +203,13 @@ fn a_connector_needs_its_own_feature() {
     assert_eq!(needs("sozu -c sozu.toml connector pulsar"), !pulsar);
     assert_eq!(needs("sozu -c sozu.toml connector pki"), !pki);
     assert_eq!(needs("sozu connector"), !pulsar && !pki);
+
+    let pulsar = cfg!(feature = "exporter-pulsar");
+    let prometheus = cfg!(feature = "exporter-prometheus");
+
+    assert_eq!(needs("sozu -c sozu.toml exporter pulsar"), !pulsar);
+    assert_eq!(needs("sozu -c sozu.toml exporter prometheus"), !prometheus);
+    assert_eq!(needs("sozu exporter"), !pulsar && !prometheus);
 }
 
 #[test]

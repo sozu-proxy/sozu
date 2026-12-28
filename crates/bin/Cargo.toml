@@ -38,6 +38,11 @@ name = "connector_pki_log_target"
 path = "tests/connector_pki_log_target.rs"
 required-features = ["connector-pki"]
 
+[[test]]
+name = "exporter_prometheus_log_target"
+path = "tests/exporter_prometheus_log_target.rs"
+required-features = ["exporter-prometheus"]
+
 [dependencies]
 clap = { workspace = true, features = ["derive"] }
 libc = { workspace = true }
@@ -58,8 +63,9 @@ thiserror = { workspace = true }
 sozu-command-lib = { workspace = true }
 sozu-lib = { workspace = true }
 # Only for the `connector-*` and `exporter-*` features. Optional so a default
-# build links neither of them, nor tokio.
+# build links none of them, nor tokio.
 sozu-pki-connector = { workspace = true, optional = true }
+sozu-prometheus-connector = { workspace = true, optional = true }
 sozu-pulsar-connector = { workspace = true, optional = true }
 hostname = { workspace = true, optional = true }
 
@@ -163,3 +169,9 @@ connector-pulsar = ["dep:sozu-pulsar-connector"]
 # Same model as `connector-pulsar`. As every feature of this kind, it links
 # aws-lc-rs, for the TLS of its Sentry client, whatever `crypto-*` is chosen.
 connector-pki = ["dep:sozu-pki-connector"]
+
+# `sozu exporter prometheus` (#2002): serve the metrics of Sōzu over HTTP to a
+# Prometheus server. An exporter, as it gives something of Sōzu to another
+# system, where a connector changes the configuration of Sōzu. Same model as
+# `connector-pki`, aws-lc-rs included.
+exporter-prometheus = ["dep:sozu-prometheus-connector"]

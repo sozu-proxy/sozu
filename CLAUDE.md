@@ -72,6 +72,7 @@ CI does gate clippy and fmt — the `lint` job runs `cargo +nightly fmt --all --
 | `exporter-pulsar` | `bin` | `sozu exporter pulsar`: read the events socket (`events_socket`) and publish each backend state change to a Pulsar topic. Off by default. Links `sozu-pulsar-connector` and, through it, tokio — a default build links neither |
 | `connector-pulsar` | `bin` | `sozu connector pulsar`: run the companion connector (consume a topic, reconfigure Sōzu) from this binary instead of a second artifact. Off by default, same tokio note |
 | `connector-pki` | `bin` | `sozu connector pki`: run the companion connector (load the certificates of a directory into Sōzu) from this binary. Off by default, same tokio note. As the two above, it links aws-lc-rs even in a `crypto-ring` build |
+| `exporter-prometheus` | `bin` | `sozu exporter prometheus`: run `sozu-prometheus-connector` (serve the metrics of Sōzu on `/metrics`) from this binary. An exporter gives something of Sōzu to another system, a connector changes the configuration of Sōzu. Off by default, same tokio and aws-lc-rs notes |
 
 Crypto-provider features live in `crates/bin/Cargo.toml` + `crates/lib/Cargo.toml`; CI exercises all four cells (`crypto-ring`, `crypto-aws-lc-rs`, `crypto-openssl`, `fips`) plus the bare default-features baseline. Provider precedence at runtime is resolved in `crates/lib/src/crypto.rs::default_provider()`.
 
