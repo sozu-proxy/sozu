@@ -213,6 +213,20 @@
 
 - `sozu-pki-connector` sends every certificate again after a restart of Sōzu. It only sent what had changed on disk since its last check, so a Sōzu that restarted without a saved state served its default certificate for every name until the connector was restarted too. A certificate renewed in the meantime was not loaded either: Sōzu refuses to replace a certificate that it does not hold, and the connector asked for the same replacement at each check. The connector now keeps an idle connection to the command socket, which ends with the Sōzu that accepted it, and starts over at the next check, `interval` milliseconds later at most. It also removes the certificates that left the disk while Sōzu was down, from a Sōzu that loaded them back from its `saved_state`. No release of Sōzu contains the connector yet; the standalone `sozu-pki-connector` 0.3.0 has the defect.
 
+<!-- changelog-slot:connector-pki -->
+
+### Added
+
+- `sozu connector pki` runs the PKI connector, which loads the certificates of a directory into Sōzu, from the `sozu` binary instead of a second artifact ([#2002](https://github.com/sozu-proxy/sozu/issues/2002)). It needs the Cargo feature `connector-pki`, off by default: a default build links neither the connector nor tokio, and does not have the subcommand. A build with the feature links tokio and aws-lc-rs, whatever its crypto provider. The command takes the configuration of Sōzu with `-c`, whose `log_target` and `log_level` it follows, and the file of the connector with `-n`. `sozu-pki-connector` runs the same code, and logs as before. `doc/configure_cli.md` says how to build, configure and run it.
+
+### Fixed
+
+- The PKI connector refuses `interval = 0` with an error that names the key. It panicked at its start, in the timer it waits on.
+
+### Changed
+
+- CI lints `sozu` with each of the features `connector-pki`, `connector-pulsar` and `exporter-pulsar` alone, then with the three together, and runs the tests that they change. It built the two Pulsar ones together only, which hides code that lacks one of them.
+
 <!-- changelog-slot:pki-connector-shared-certificate -->
 
 ### Fixed

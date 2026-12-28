@@ -33,6 +33,11 @@ name = "sozu_top_e2e"
 path = "tests/sozu_top_e2e.rs"
 required-features = ["tui"]
 
+[[test]]
+name = "connector_pki_log_target"
+path = "tests/connector_pki_log_target.rs"
+required-features = ["connector-pki"]
+
 [dependencies]
 clap = { workspace = true, features = ["derive"] }
 libc = { workspace = true }
@@ -52,8 +57,9 @@ thiserror = { workspace = true }
 
 sozu-command-lib = { workspace = true }
 sozu-lib = { workspace = true }
-# Only for `sozu exporter pulsar`, behind `exporter-pulsar`. Optional so a
-# default build links neither it nor tokio.
+# Only for the `connector-*` and `exporter-*` features. Optional so a default
+# build links neither of them, nor tokio.
+sozu-pki-connector = { workspace = true, optional = true }
 sozu-pulsar-connector = { workspace = true, optional = true }
 hostname = { workspace = true, optional = true }
 
@@ -152,3 +158,8 @@ exporter-pulsar = ["dep:sozu-pulsar-connector", "dep:hostname"]
 # above — the connector crate owns every `async fn` behind a blocking entry
 # point — and off by default for the same reason.
 connector-pulsar = ["dep:sozu-pulsar-connector"]
+
+# `sozu connector pki` (#2002): load the certificates of a directory into Sōzu.
+# Same model as `connector-pulsar`. As every feature of this kind, it links
+# aws-lc-rs, for the TLS of its Sentry client, whatever `crypto-*` is chosen.
+connector-pki = ["dep:sozu-pki-connector"]

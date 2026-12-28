@@ -375,7 +375,7 @@ impl Watcher {
 pub async fn lookup_every(config: Arc<ConnectorConfiguration>) -> Result<(), Error> {
     // -------------------------------------------------------------------------
     // Start the watcher
-    let mut ticker = interval(Duration::from_millis(config.interval));
+    let mut ticker = interval(Duration::from_millis(config.interval.get()));
     let mut watcher = Watcher::try_new(config).await?;
 
     loop {
@@ -406,6 +406,7 @@ mod tests {
     use std::{
         fs,
         net::Shutdown,
+        num::NonZeroU64,
         os::unix::{fs::symlink, net::UnixListener},
         sync::{Mutex, MutexGuard},
         thread,
@@ -517,7 +518,7 @@ mod tests {
             let run = serve(directory.path(), ConfigState::new());
             let watcher = Watcher::try_new(Arc::new(ConnectorConfiguration {
                 listening_address: "127.0.0.1:0".parse().expect("an address"),
-                interval: 1_000,
+                interval: NonZeroU64::new(1_000).expect("not zero"),
                 sozu: Sozu {
                     pki: directory.path().join("pki"),
                     configuration,

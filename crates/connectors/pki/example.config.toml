@@ -1,6 +1,6 @@
 # Socket address on which to expose the metrics server
 listening-address = "0.0.0.0:3000"
-# Duration between two checks of pki directory in milliseconds
+# Duration between two checks of pki directory in milliseconds, at least 1
 interval = 30_000
 
 [sozu]

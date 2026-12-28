@@ -9,7 +9,7 @@ You can specify its path by adding to your `config.toml`:
 command_socket = "path/to/your/command_folder/sock"
 ```
 
-A command writes its own log lines to its standard output, at the `log_level` of the configuration. It never opens `log_target` or `access_logs_target`, which are where the proxy writes: a command typed by root creates no log file and follows no symbolic link there. Only [the two commands for Apache Pulsar](#exchange-with-apache-pulsar), which run as services, write there. `sozu config check` reads the two targets without opening them; what it can and cannot tell of them is in [`configure.md`](configure.md#privacy-note-on-logs-and-retention). It also writes on its standard error the warnings that the proxy logs about its configuration file when it starts, which no other command repeats.
+A command writes its own log lines to its standard output, at the `log_level` of the configuration. It never opens `log_target` or `access_logs_target`, which are where the proxy writes: a command typed by root creates no log file and follows no symbolic link there. Only [the companion connectors](#run-a-companion-connector) and [the exporter for Apache Pulsar](#publish-the-events-of-the-backends), which run as services, write there. `sozu config check` reads the two targets without opening them; what it can and cannot tell of them is in [`configure.md`](configure.md#privacy-note-on-logs-and-retention). It also writes on its standard error the warnings that the proxy logs about its configuration file when it starts, which no other command repeats.
 
 ## Add a cluster with an http and https frontends
 
@@ -531,6 +531,56 @@ same keys:
 
 `log_level` and `RUST_LOG` have no effect on the events.
 
+## Run a companion connector
+
+Two companion connectors change the configuration of a running Sōzu, over its
+command socket. Each one is a program of its own, and also a command of the
+`sozu` binary, when that binary was built with its feature:
+
+| Command | Feature | What it does |
+|---------|---------|--------------|
+| `sozu connector pki` | `connector-pki` | Loads the certificates of a directory, and follows its changes |
+| `sozu connector pulsar` | `connector-pulsar` | Applies the requests it reads from a Pulsar topic: see [below](#apply-requests-from-a-topic) |
+
+A default build has neither. `sozu --version` names each feature, with `+`
+when the binary has it:
+
+```bash
+cargo build -p sozu --release --locked --features connector-pki
+```
+
+Such a feature adds tokio and aws-lc-rs to the binary, also when it is built with
+another crypto provider, `crypto-ring` for instance.
+
+A connector runs until it is stopped: give it a unit of its service manager,
+beside the one of the proxy, with `Restart=on-failure`. It takes two files:
+
+- `--config`, or `-c`, is the configuration of Sōzu, as for every command. It
+  says where the connector logs, `log_target`, and from which level, `log_level`
+  (see [`doc/configure.md`](configure.md#privacy-note-on-logs-and-retention)).
+  There is no `-v`, which the programs of their own have, and debug and trace
+  lines are never written, whatever `log_level` is.
+- `--connector-config`, or `-n`, is the file of the connector. Its key
+  `configuration`, in the section `[sozu]`, is the path of Sōzu's configuration
+  too, and gives the command socket.
+
+Name the same configuration of Sōzu in both, or the connector logs as one Sōzu and
+configures another.
+
+### Load certificates from a directory
+
+This is the connector of `crates/connectors/pki`, in the binary of Sōzu.
+[Its README](../crates/connectors/pki/README.md) says when a certificate is
+loaded, replaced and removed; start from its
+[`example.config.toml`](../crates/connectors/pki/example.config.toml).
+
+```bash
+sozu --config /etc/sozu/config.toml connector pki --connector-config /etc/sozu/connector/pki.toml
+```
+
+The account of the connector has to read the private keys of the directory and to
+use the command socket.
+
 ## Exchange with Apache Pulsar
 
 Two commands link Sōzu and a Pulsar topic. `sozu exporter pulsar` publishes the
@@ -539,6 +589,8 @@ requests it reads from a topic to Sōzu. Both run until they are stopped: give
 each one a unit of its service manager, beside the one of the proxy, with
 `Restart=on-failure`. Both write to the `log_target` of Sōzu's configuration (see
 [`doc/configure.md`](configure.md#privacy-note-on-logs-and-retention)).
+[Run a companion connector](#run-a-companion-connector) says what the second one
+shares with the other connectors.
 
 A default build has neither. Ask for the ones you need:
 

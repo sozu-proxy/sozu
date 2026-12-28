@@ -94,7 +94,7 @@ The Cargo workspace keeps every crate under `crates/` (Rust 2024 edition, MSRV 1
 - `crates/bin/`: the `sozu` binary wraps the library in a master/worker supervisor, exposes the unix command socket, orchestrates hot reconfiguration and zero-downtime upgrades, and ships the optional `sozu top` TUI behind the `tui` feature.
 - `crates/command/`: the `sozu-command-lib` ships the protobuf IPC schema, configuration parser, replicated state, length-prefixed channels, and SCM FD-passing helpers used by both `lib` and `bin`.
 - `crates/client/`: `sozu-client`, an async client for the command socket, which the connectors are built on.
-- `crates/connectors/{pki,prometheus,pulsar}/`: the companion connectors, for filesystem certificate loading, metrics over HTTP and Pulsar-driven hot reload.
+- `crates/connectors/{pki,prometheus,pulsar}/`: the companion connectors, for filesystem certificate loading, metrics over HTTP and Pulsar-driven hot reload. The features `connector-pki` and `connector-pulsar` of `crates/bin/` run two of them [from the `sozu` binary](doc/configure_cli.md#run-a-companion-connector).
 - `crates/kawa/`: `kawa`, the zero-copy representation of HTTP messages, with the HTTP/1.1 parser, that `sozu-lib` parses and forwards with.
 - `crates/poule/`: `poule`, the buffer pool `sozu-lib` wraps.
 - `crates/testing/e2e/`: the `sozu-e2e` integration harness spawns real workers plus mock clients and backends to exercise the H1, H2, TLS, PROXY-protocol, command-channel hardening, and listener/upgrade hot-reconfig paths.

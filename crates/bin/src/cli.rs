@@ -278,7 +278,7 @@ pub enum SubCmd {
     /// Run a companion connector from this binary. Built behind a Cargo
     /// feature per connector so production binaries stay lean; without the
     /// feature the subcommand does not exist.
-    #[cfg(feature = "connector-pulsar")]
+    #[cfg(any(feature = "connector-pulsar", feature = "connector-pki"))]
     #[clap(
         name = "connector",
         about = "run a companion connector from this binary"
@@ -3638,18 +3638,62 @@ mod tests {
         );
     }
 
+    /// A connector is a subcommand of the builds that have its feature, and of
+    /// no other.
+    #[test]
+    fn a_connector_exists_with_its_feature_only() {
+        use clap::CommandFactory;
+
+        let command = super::Args::command();
+        let connector = command.find_subcommand("connector");
+        let pulsar = cfg!(feature = "connector-pulsar");
+        let pki = cfg!(feature = "connector-pki");
+
+        assert_eq!(connector.is_some(), pulsar || pki, "`sozu connector`");
+        for (name, built) in [("pulsar", pulsar), ("pki", pki)] {
+            assert_eq!(
+                connector.is_some_and(|connector| connector.find_subcommand(name).is_some()),
+                built,
+                "`sozu connector {name}`"
+            );
+        }
+    }
+
     /// `--config` is the file of Sōzu: the help of the exporter named it for
     /// the exporter's own.
-    #[cfg(all(feature = "connector-pulsar", feature = "exporter-pulsar"))]
+    #[cfg(any(
+        feature = "connector-pulsar",
+        feature = "connector-pki",
+        feature = "exporter-pulsar"
+    ))]
     #[test]
     fn the_help_of_a_service_names_the_option_of_its_file() {
         use clap::Parser;
 
-        for (service, option) in [
-            ("exporter", "--exporter-config"),
-            ("connector", "--connector-config"),
+        for (built, service, name, option) in [
+            (
+                cfg!(feature = "exporter-pulsar"),
+                "exporter",
+                "pulsar",
+                "--exporter-config",
+            ),
+            (
+                cfg!(feature = "connector-pulsar"),
+                "connector",
+                "pulsar",
+                "--connector-config",
+            ),
+            (
+                cfg!(feature = "connector-pki"),
+                "connector",
+                "pki",
+                "--connector-config",
+            ),
         ] {
-            let help = super::Args::try_parse_from(["sozu", service, "pulsar", "--help"])
+            if !built {
+                continue;
+            }
+            let help = super::Args::try_parse_from(["sozu", service, name, "--help"])
                 .expect_err("a help text")
                 .to_string();
 
@@ -3692,13 +3736,14 @@ pub enum ExporterCmd {
 }
 
 /// Connectors available in this build. One variant per `connector-*` feature.
-#[cfg(feature = "connector-pulsar")]
+#[cfg(any(feature = "connector-pulsar", feature = "connector-pki"))]
 #[derive(Subcommand, PartialEq, Eq, Clone, Debug)]
 pub enum ConnectorCmd {
     /// Consume a Pulsar topic and apply the requests it carries to Sōzu.
     ///
     /// The reverse direction to `sozu exporter pulsar`, which publishes
     /// Sōzu's own events to a topic.
+    #[cfg(feature = "connector-pulsar")]
     #[clap(name = "pulsar", about = "apply requests from a Pulsar topic to Sōzu")]
     Pulsar {
         /// Path to the connector's configuration file. Omitted, the connector
@@ -3707,6 +3752,22 @@ pub enum ConnectorCmd {
         // Named `--connector-config`, not `--config`: clap identifies an
         // argument by its field id, and `sozu` already has a global
         // `-c/--config` of a different type.
+        #[clap(short = 'n', long = "connector-config")]
+        connector_config: Option<PathBuf>,
+    },
+    /// Watch a directory of certificates and load them into Sōzu.
+    ///
+    /// The global `-c` names the configuration of Sōzu, whose `log_target` and
+    /// `log_level` this command follows. The file of `--connector-config`
+    /// (`-n`) names it too, in `[sozu] configuration`, to find the command
+    /// socket.
+    #[cfg(feature = "connector-pki")]
+    #[clap(name = "pki", about = "load the certificates of a directory into Sōzu")]
+    Pki {
+        /// Path to the connector's configuration file. Omitted, the connector
+        /// searches its usual locations, as the standalone binary does.
+        //
+        // The names of the option and of the field: see `Pulsar` above.
         #[clap(short = 'n', long = "connector-config")]
         connector_config: Option<PathBuf>,
     },
