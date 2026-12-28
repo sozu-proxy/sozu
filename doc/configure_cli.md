@@ -565,18 +565,21 @@ command socket. Each one is a program of its own, and also a command of the
 | `sozu connector pki` | `connector-pki` | Loads the certificates of a directory, and follows its changes |
 | `sozu connector pulsar` | `connector-pulsar` | Applies the requests it reads from a Pulsar topic: see [below](#apply-requests-from-a-topic) |
 
-A default build from source has both. The published packages (the archives, the
-Docker image, the RPM and Arch packages) have neither: build `sozu` from source, or
-run the program of the connector. `sozu --version` names each feature, with `+`
-when the binary has it. A build with `--no-default-features` has to name those it
-wants:
+A default build from source has both. So do the published packages with aws-lc-rs:
+the `-crypto-aws-lc-rs` and `-fips` archives, the Docker image, and the RPM and Arch
+packages as their recipes build them by default. The `-crypto-ring` and
+`-crypto-openssl` archives have neither, nor does an image or a package built with
+ring or OpenSSL: take another one, or run the program of the connector.
+`sozu --version` names each feature, with `+` when the binary has it. A build with
+`--no-default-features` has to name those it wants:
 
 ```bash
 cargo build -p sozu --release --locked --no-default-features --features jemallocator,simd,crypto-aws-lc-rs,connector-pki
 ```
 
 Such a feature adds tokio and aws-lc-rs to the binary, also when it is built with
-another crypto provider, `crypto-ring` for instance.
+another crypto provider, `crypto-ring` for instance. In a `fips` build, the TLS of
+these commands uses the FIPS module of AWS-LC, as that of Sōzu does.
 
 A connector runs until it is stopped: give it a unit of its service manager,
 beside the one of the proxy, with `Restart=on-failure`. It takes two files:
@@ -614,9 +617,9 @@ use the command socket.
 `sozu exporter prometheus` answers `GET /metrics` with the metrics of Sōzu, in the
 format of Prometheus. This is `sozu-prometheus-connector`, the program of
 `crates/connectors/prometheus`, in the binary of Sōzu. A default build from source
-has it, and the published packages do not: `sozu --version` says
-`+exporter-prometheus` when the binary does. A build with `--no-default-features`
-has to name the feature:
+has it, and so do [the published packages with aws-lc-rs](#run-a-companion-connector):
+`sozu --version` says `+exporter-prometheus` when the binary does. A build with
+`--no-default-features` has to name the feature:
 
 ```bash
 cargo build -p sozu --release --locked --no-default-features --features jemallocator,simd,crypto-aws-lc-rs,exporter-prometheus
@@ -678,8 +681,9 @@ each one a unit of its service manager, beside the one of the proxy, with
 [Run a companion connector](#run-a-companion-connector) says what the second one
 shares with the other connectors.
 
-A default build from source has both, and the published packages have neither. A
-build with `--no-default-features` has to name the ones you need:
+A default build from source has both, and so do
+[the published packages with aws-lc-rs](#run-a-companion-connector). A build with
+`--no-default-features` has to name the ones you need:
 
 ```bash
 cargo build -p sozu --release --locked --no-default-features --features jemallocator,simd,crypto-aws-lc-rs,exporter-pulsar,connector-pulsar

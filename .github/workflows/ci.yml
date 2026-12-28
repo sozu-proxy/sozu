@@ -382,7 +382,8 @@ jobs:
           # `jemallocator` (the binary feature) because the lib-only
           # test runs do not link the bin crate. It also leaves out the
           # connector and exporter commands of `sozu`, which the release
-          # artefacts do not have either.
+          # artefacts with aws-lc-rs or FIPS have: `build-sozu` links those,
+          # and `vendored-crates` tests the commands.
           - &crypto-ring
             cell: crypto-ring
             toolchain: '1.98.0'
@@ -964,8 +965,8 @@ jobs:
       #
       # Each feature is linted alone: with the others beside it, a `#[cfg]`
       # that forgets one of them still compiles. The first iteration has none of
-      # the four, as the published packages: no other job of a pull request
-      # lints `sozu` that way. In `crates/bin/tests/`, the features change the
+      # the four, as the packages with ring or OpenSSL: no other job of a pull
+      # request lints `sozu` that way. In `crates/bin/tests/`, the features change the
       # three targets named here only: the cells of the matrix run all of that
       # directory with the four, or with none.
       #
@@ -1539,6 +1540,12 @@ jobs:
           - crypto-aws-lc-rs
           - crypto-openssl
           - fips
+        # The packages with these two have the connector and exporter commands.
+        include:
+          - provider: crypto-aws-lc-rs
+            commands: ',connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar'
+          - provider: fips
+            commands: ',connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar'
     steps:
       - name: Install system dependencies
         if: runner.environment == 'github-hosted'
@@ -1568,7 +1575,7 @@ jobs:
           prefix-key: ci-release-${{ matrix.provider }}-${{ runner.environment }}
 
       - name: Build sozu (release, ${{ matrix.provider }})
-        run: cargo build --release -p sozu --no-default-features --features jemallocator,simd,${{ matrix.provider }}
+        run: cargo build --release -p sozu --no-default-features --features jemallocator,simd,${{ matrix.provider }}${{ matrix.commands }}
 
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group D′ — the packaged unit, hardened, under a real systemd  │
@@ -1587,8 +1594,8 @@ jobs:
   # against another libc.
   #
   # Release profile and default features, with link-time optimisation off to
-  # shorten the build: it changes no system call. The published packages lack the
-  # connector and exporter commands of this build, which the job does not start.
+  # shorten the build: it changes no system call. The job does not start the
+  # connector and exporter commands of this build.
   systemd-hardening:
     name: systemd hardening drop-in
     runs-on: ubuntu-latest

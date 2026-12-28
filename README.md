@@ -75,7 +75,7 @@ To get started check out our [documentation](./doc/README.md) !
 | RPM (`os-build/linux-rpm/sozu.spec`) | `%bcond crypto_aws_lc_rs 1` | `rpmbuild --without crypto_aws_lc_rs --with crypto_ring` |
 | Arch (`os-build/archlinux/PKGBUILD`) | `_crypto_provider='crypto-aws-lc-rs'` | set `_crypto_provider='crypto-ring'` |
 
-**Connector and exporter commands.** A default source build has `sozu connector pki`, `sozu connector pulsar`, `sozu exporter prometheus` and `sozu exporter pulsar`. The published packages (tarballs, Docker image, RPM, Arch) do not have them, nor does the ring build above: see [`doc/configure_cli.md`](doc/configure_cli.md#run-a-companion-connector).
+**Connector and exporter commands.** `sozu connector pki`, `sozu connector pulsar`, `sozu exporter prometheus` and `sozu exporter pulsar` are in every default build of this table, and in the `-crypto-aws-lc-rs` and `-fips` tarballs. The ring and OpenSSL builds do not have them: see [`doc/configure_cli.md`](doc/configure_cli.md#run-a-companion-connector).
 
 ## Quickstart
 

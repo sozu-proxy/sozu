@@ -161,9 +161,10 @@ cd crates/bin && cargo build --release --locked --no-default-features --features
 > keeps both, the OpenSSL and FIPS ones keep `simd` alone and use the allocator of the
 > system.
 >
-> It leaves out the connector and exporter commands too, as the published packages
-> do. Add those you want, `connector-pki` for example: each one links AWS-LC, also
-> beside ring or OpenSSL.
+> It leaves out the connector and exporter commands too. Add those you want,
+> `connector-pki` for example: each one links AWS-LC, also beside ring or OpenSSL.
+> The published packages with `crypto-aws-lc-rs` or `fips` have the four, and those
+> with ring or OpenSSL have none.
 >
 > `--features crypto-ring` without `--no-default-features` also yields a ring
 > binary, because the precedence chain ranks ring above the default aws-lc-rs,
@@ -174,7 +175,8 @@ cd crates/bin && cargo build --release --locked --no-default-features --features
 > `OPENSSL_LIB_DIR` or pkg-config expose an install that passes its probe. For a
 > build that always carries the AWS-LC of the locked crate version, as the
 > release workflow, the Dockerfile and the RPM and Arch packages do, set
-> `AWS_LC_SYS_USE_SYSTEM=0` (`AWS_LC_FIPS_SYS_USE_SYSTEM=0` for `fips`).
+> `AWS_LC_SYS_USE_SYSTEM=0` (`AWS_LC_FIPS_SYS_USE_SYSTEM=0` for `fips`). They also
+> set `LIBZ_SYS_STATIC=1`, which does the same for the zlib of the Pulsar commands.
 >
 > CI builds and tests Sōzu on Linux only. The code has branches for FreeBSD,
 > NetBSD, OpenBSD and macOS, which nobody runs for the project. On 2026-12-24,

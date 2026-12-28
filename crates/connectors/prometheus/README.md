@@ -131,7 +131,8 @@ sum by (worker_id) (requests{worker_id!=""})
 ## Run it from the `sozu` binary
 
 A `sozu` binary with the feature `exporter-prometheus` runs the same program. A
-default build from source has it, and the published packages of Sōzu do not:
+default build from source has it, and so do the published packages of Sōzu with
+aws-lc-rs, the Docker image for example:
 
 ```
 sozu -c /etc/sozu/config.toml exporter prometheus -e /etc/sozu/connector/prometheus.toml
