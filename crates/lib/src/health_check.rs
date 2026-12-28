@@ -7,7 +7,10 @@
 //! - `HealthCheckMode::Http`: send a minimal HTTP/1.1 (or h2c) GET or HEAD
 //!   request, parse the response status and judge it against the accepted statuses;
 //! - `HealthCheckMode::Tcp`: send nothing and count the probe as passed once the
-//!   connection is established, then close it.
+//!   connection is established, then close it;
+//! - `HealthCheckMode::Https` and `HealthCheckMode::Tls`: the same two inside TLS
+//!   (`crates/lib/src/health_check/tls.rs`). The first sends its request once the
+//!   backend is verified, the second passes there.
 //!
 //! The result updates the backend's health state accordingly.
 //!
@@ -17,19 +20,23 @@
 
 use std::{
     cell::RefCell,
-    collections::{HashSet, hash_map::DefaultHasher},
+    collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher},
+    fmt,
     hash::{Hash, Hasher},
     io,
     net::SocketAddr,
     rc::{Rc, Weak},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
+use rustls::{RootCertStore, time_provider::TimeProvider};
 use sozu_command::{
     config::HEALTH_CHECK_MAX_HPACK_BLOCK,
     proto::command::{
-        Event, EventKind, HealthCheckConfig, HealthCheckMethod, HealthCheckMode,
-        ProtectedHealthCheckPhase, WorkerResponse, request::RequestType,
+        BackendTlsConfig, BackendTlsVerification, Event, EventKind, HealthCheckAlpn,
+        HealthCheckConfig, HealthCheckMethod, HealthCheckMode, ProtectedHealthCheckPhase,
+        WorkerResponse, request::RequestType,
     },
     secret::{ProtectedHeader, ProtectedHeaderSet, Zeroizing},
     state::{ClusterId, ConfigState},
@@ -72,6 +79,11 @@ macro_rules! log_context {
     };
 }
 
+mod tls;
+
+use tls::{TlsClient, TlsProbe, TlsRequest};
+pub use tls::{TlsClientError, validate_tls_client};
+
 /// Base of the dedicated mio token namespace used for health-check
 /// sockets. Tokens are allocated in the range
 /// `[HEALTH_CHECK_TOKEN_BASE, HEALTH_CHECK_TOKEN_BASE + HEALTH_CHECK_TOKEN_CAPACITY)`
@@ -85,22 +97,121 @@ const HEALTH_CHECK_TOKEN_BASE: usize = 1 << 24;
 /// programmer error and emits an `error!` rather than silently colliding.
 const HEALTH_CHECK_TOKEN_CAPACITY: usize = 1 << 16;
 
-/// Each pending entry is `(cluster_id, config, headers, h2c, backends_to_check)`,
-/// where `headers` is the immutable set of header values the probes launched
-/// from this entry send: later updates replace the set in the `BackendMap`
-/// and leave this snapshot as it is.
-/// `h2c` mirrors `cluster.http2` (the same backend-capability hint the
-/// mux router uses) so the probe wire format matches what the proxy
-/// will actually use to reach those backends. Each backend to check is
-/// `(backend_id, address, incarnation)`, where `address` is the one the
-/// probe dials ([`probe_address`]).
-type PendingChecks = Vec<(
-    ClusterId,
-    HealthCheckConfig,
-    ProtectedHeaderSet,
-    bool,
-    Vec<(String, SocketAddr, Weak<RefCell<Backend>>)>,
-)>;
+/// How much of a response a probe reads before it gives up on it.
+const MAX_HEALTH_RESPONSE_SIZE: usize = 4096;
+
+/// How many TLS probes are launched in one turn of the event loop. A handshake costs
+/// the worker a key exchange and the verification of a chain, some hundreds of
+/// microseconds, and its sessions wait meanwhile (measured by
+/// `crates/lib/benches/health_check_turn.rs`). The others wait in
+/// `HealthChecker::launches` for the next turns.
+const MAX_TLS_LAUNCHES_PER_TURN: usize = 32;
+
+/// What the probes launched in one cycle of a cluster share, as the cycle found it:
+/// a later change of the cluster applies from the next one on.
+struct Cycle {
+    cluster_id: ClusterId,
+    /// Without its `tls`, which became [`Self::tls`]: each probe holds a copy of this.
+    config: HealthCheckConfig,
+    kind: ProbeKind,
+    /// The immutable set of header values the probes send: later updates replace the
+    /// set in the `BackendMap` and leave this one as it is.
+    headers: ProtectedHeaderSet,
+    /// Whether the probes speak HTTP/2: `alpn` when it is set, otherwise
+    /// `cluster.http2`, the same backend-capability hint the mux router uses, so the
+    /// probe wire format matches what the proxy will actually use to reach those
+    /// backends. It chooses what TLS offers, the request and the parser together.
+    h2c: bool,
+    /// The TLS client of modes `HTTPS` and `TLS`.
+    tls: Option<TlsClient>,
+}
+
+/// A backend to probe.
+struct Target {
+    backend_id: String,
+    /// The address the probe dials ([`probe_address`]).
+    address: SocketAddr,
+    /// See [`InFlightCheck::backend`].
+    backend: Weak<RefCell<Backend>>,
+}
+
+/// The TLS client of a cluster, as its check describes it.
+#[derive(Debug)]
+struct ClusterTls {
+    built_from: BackendTlsConfig,
+    /// `None` when it cannot be built: no probe is sent.
+    client: Option<TlsClient>,
+}
+
+/// How far a probe went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeStage {
+    Connect,
+    Handshake,
+    Response,
+}
+
+impl fmt::Display for ProbeStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ProbeStage::Connect => "connection",
+            ProbeStage::Handshake => "TLS handshake",
+            ProbeStage::Response => "response",
+        })
+    }
+}
+
+/// Why a probe failed, for the log line of a backend that goes DOWN. Fixed texts:
+/// nothing that the backend sent, nor anything of the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeFailure {
+    /// Refused, unreachable or reset.
+    Connect,
+    Timeout(ProbeStage),
+    /// Expired, or signed by nobody the check trusts.
+    Certificate,
+    /// A good certificate, for another name or address.
+    Name,
+    /// The backend did not agree on the HTTP version of the request.
+    Alpn,
+    /// Anything else that `rustls` refuses, and the alerts of the backend.
+    Tls,
+    /// The backend left before the probe was over.
+    Eof,
+    /// It said more than a probe reads.
+    TooLarge,
+    /// A response whose status is not accepted, or that is not one.
+    Status,
+    /// This worker could not send it.
+    Local,
+}
+
+impl fmt::Display for ProbeFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ProbeFailure::Connect => "connection failed",
+            ProbeFailure::Timeout(stage) => return write!(f, "timeout during the {stage}"),
+            ProbeFailure::Certificate => "certificate not trusted",
+            ProbeFailure::Name => "certificate for another name",
+            ProbeFailure::Alpn => "HTTP version not agreed on",
+            ProbeFailure::Tls => "TLS error",
+            ProbeFailure::Eof => "connection closed early",
+            ProbeFailure::TooLarge => "response too large",
+            ProbeFailure::Status => "response not accepted",
+            ProbeFailure::Local => "probe not sent",
+        })
+    }
+}
+
+/// The verdict on a response: `None` until enough of it arrived.
+fn verdict(response: Option<bool>) -> Option<Result<(), ProbeFailure>> {
+    let passes = response?;
+    Some(if passes {
+        Ok(())
+    } else {
+        Err(ProbeFailure::Status)
+    })
+}
 
 /// Tracks an in-flight health check connection
 struct InFlightCheck<S> {
@@ -122,7 +233,7 @@ struct InFlightCheck<S> {
     write_offset: usize,
     response_buf: Vec<u8>,
     config: HealthCheckConfig,
-    /// Captured at probe-creation time from `BackendMap.cluster_http2`.
+    /// Captured at probe-creation time ([`Cycle::h2c`]).
     /// The response parser needs to know whether to walk H2 frames or
     /// parse an HTTP/1.1 status line; storing it on the in-flight
     /// record avoids racing the cluster's `http2` flag if the
@@ -132,6 +243,21 @@ struct InFlightCheck<S> {
     /// established; nothing is written or read. Captured at probe-creation
     /// time for the same reason as `h2c`.
     tcp_connect_only: bool,
+    /// `HealthCheckMode::Https` and `HealthCheckMode::Tls`: the connection is this
+    /// one's, `request_bytes` included.
+    tls: Option<TlsProbe>,
+}
+
+impl<S> InFlightCheck<S> {
+    /// How far the probe went.
+    fn stage(&self) -> ProbeStage {
+        match &self.tls {
+            Some(tls) => tls.stage(),
+            // The request leaves once the connection is established.
+            None if self.tcp_connect_only || self.write_offset == 0 => ProbeStage::Connect,
+            None => ProbeStage::Response,
+        }
+    }
 }
 
 /// Metadata only: `request_bytes` and `config` carry configured header values
@@ -153,12 +279,12 @@ impl<S> std::fmt::Debug for InFlightCheck<S> {
             .field("header_count", &self.config.headers.len())
             .field("h2c", &self.h2c)
             .field("tcp_connect_only", &self.tcp_connect_only)
+            .field("tls", &self.tls)
             .finish_non_exhaustive()
     }
 }
 
 /// Manages health checks across all clusters and backends, over the network `N`
-#[derive(Debug)]
 pub struct HealthChecker<N: Network> {
     in_flight: Vec<InFlightCheck<N::Stream>>,
     /// The clusters of `BackendMap::health_check_configs`, as of the last poll.
@@ -166,22 +292,54 @@ pub struct HealthChecker<N: Network> {
     /// The tokens of `in_flight`.
     tokens: ProbeTokens,
     ready_tokens: HashSet<Token>,
+    /// The TLS probes that wait for a turn ([`MAX_TLS_LAUNCHES_PER_TURN`]), first
+    /// come first served.
+    launches: VecDeque<(Rc<Cycle>, Target)>,
+    /// The TLS clients of the clusters whose check has one.
+    tls: HashMap<ClusterId, ClusterTls>,
+    /// The date that the certificates of the backends are judged at.
+    tls_time: Arc<dyn TimeProvider>,
+    /// The authorities of the checks that name none, empty when the system has none.
+    system_roots: Arc<RootCertStore>,
 }
 
-impl<N: Network> Default for HealthChecker<N> {
-    fn default() -> Self {
-        Self::new()
+impl<N: Network> fmt::Debug for HealthChecker<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HealthChecker")
+            .field("in_flight", &self.in_flight)
+            .field("schedule", &self.schedule)
+            .field("tokens", &self.tokens)
+            .field("ready_tokens", &self.ready_tokens)
+            .field("launches", &self.launches.len())
+            .field("tls", &self.tls)
+            .finish_non_exhaustive()
     }
 }
 
 impl<N: Network> HealthChecker<N> {
-    pub fn new() -> Self {
+    /// A checker that probes nothing yet. `tls_time` is the date that it judges the
+    /// certificates of the backends at, `clock::tls_time` in a worker. `system_roots` are
+    /// the authorities of the checks that name none, `system_roots::shared` in a worker.
+    pub fn new(tls_time: Arc<dyn TimeProvider>, system_roots: Arc<RootCertStore>) -> Self {
         HealthChecker {
             in_flight: Vec::new(),
             schedule: ProbeSchedule::default(),
             tokens: ProbeTokens::new(HEALTH_CHECK_TOKEN_BASE, HEALTH_CHECK_TOKEN_CAPACITY),
             ready_tokens: HashSet::new(),
+            launches: VecDeque::new(),
+            tls: HashMap::new(),
+            tls_time,
+            system_roots,
         }
+    }
+
+    /// Trust these authorities instead of the ones the system has, for a test that
+    /// cannot choose what its system trusts. No probe may have been sent.
+    #[cfg(any(test, feature = "e2e-hooks"))]
+    pub(crate) fn replace_system_roots(&mut self, system_roots: Arc<RootCertStore>) {
+        debug_assert!(self.tls.is_empty(), "no TLS client was built yet");
+        debug_assert!(self.in_flight.is_empty(), "no probe was sent yet");
+        self.system_roots = system_roots;
     }
 
     /// Lend a token to a new probe. Returns `None` when the entire capacity is
@@ -250,12 +408,20 @@ impl<N: Network> HealthChecker<N> {
         );
     }
 
+    /// Whether TLS probes wait for the next turn of the event loop. No event will
+    /// announce them: the worker must not sleep on them.
+    pub fn has_launches_left(&self) -> bool {
+        !self.launches.is_empty()
+    }
+
     /// Whether [`Self::poll`] has nothing to do: no cluster has a health check
-    /// and no probe is in flight. Most workers are in that case on every turn
+    /// and no probe is in flight, or waits to be. Most workers are in that case on every turn
     /// of their event loop, which asks first and reads the clock only when
     /// there is something to give it to.
     pub fn is_idle(&self, backends: &Rc<RefCell<BackendMap>>) -> bool {
-        self.in_flight.is_empty() && backends.borrow().health_check_configs.is_empty()
+        self.in_flight.is_empty()
+            && self.launches.is_empty()
+            && backends.borrow().health_check_configs.is_empty()
     }
 
     /// Called on each event loop iteration. Initiates new health checks when intervals
@@ -272,8 +438,8 @@ impl<N: Network> HealthChecker<N> {
             .check_held(self.in_flight.iter().map(|check| check.token));
     }
 
-    /// Whether a probe can be sent to `backend` now. One is in flight at a time per
-    /// backend incarnation: a probe still draining for a removed incarnation does not
+    /// Whether a probe can be sent to `backend` now. One is in flight, or waits to be,
+    /// at a time per backend incarnation: a probe still draining for a removed incarnation does not
     /// delay the first probe of its replacement.
     fn can_probe(&self, backend: &Rc<RefCell<Backend>>) -> bool {
         backend.borrow().status == BackendStatus::Normal
@@ -281,6 +447,68 @@ impl<N: Network> HealthChecker<N> {
                 .in_flight
                 .iter()
                 .any(|check| std::ptr::eq(check.backend.as_ptr(), Rc::as_ptr(backend)))
+            && !self
+                .launches
+                .iter()
+                .any(|(_, target)| std::ptr::eq(target.backend.as_ptr(), Rc::as_ptr(backend)))
+    }
+
+    /// Keep the TLS client of a cluster in step with its check. It is built again only
+    /// when `tls` changed; the probes in flight keep the one they began with.
+    fn update_tls(&mut self, cluster_id: &ClusterId, config: &HealthCheckConfig) {
+        let Some(tls) = &config.tls else {
+            self.tls.remove(cluster_id);
+            return;
+        };
+        let held = self.tls.get(cluster_id);
+        if held.is_some_and(|held| held.built_from == *tls) {
+            return;
+        }
+        let had_name = held.is_some_and(|held| held.built_from.server_name.is_some());
+        let had_ca_file = held.is_some_and(|held| {
+            held.built_from.verification() == BackendTlsVerification::CaCertificates
+        });
+        let system_roots = || Arc::clone(&self.system_roots);
+        let client = match TlsClient::build(tls, Arc::clone(&self.tls_time), system_roots) {
+            Ok(client) => Some(client),
+            Err(error) => {
+                error!(
+                    "{} no probe is sent to cluster {}: {}",
+                    log_context!(),
+                    cluster_id,
+                    error
+                );
+                None
+            }
+        };
+        debug_assert!(
+            client
+                .as_ref()
+                .is_none_or(|client| client.has_name() == tls.server_name.is_some()),
+            "the client verifies the name that the check gives"
+        );
+        if had_name && tls.server_name.is_none() {
+            warn!(
+                "{} the backends of cluster {} are now verified by their addresses: its health check lost its server name",
+                log_context!(),
+                cluster_id
+            );
+        }
+        // Without a client nothing is verified: the error above says so.
+        if had_ca_file
+            && client.is_some()
+            && tls.verification() == BackendTlsVerification::SystemRoots
+        {
+            warn!(
+                "{} the backends of cluster {} are now verified with the root certificates of the system: its health check lost its ca_file, and any authority that the system trusts can vouch for them",
+                log_context!(),
+                cluster_id
+            );
+        }
+        let built_from = tls.to_owned();
+        self.tls
+            .insert(cluster_id.to_owned(), ClusterTls { built_from, client });
+        debug_assert!(self.tls.contains_key(cluster_id));
     }
 
     fn initiate_checks(&mut self, backends: &Rc<RefCell<BackendMap>>, network: &N, now: Instant) {
@@ -288,17 +516,50 @@ impl<N: Network> HealthChecker<N> {
         let backend_map = backends.borrow();
         for cluster_id in changed {
             if let Some(config) = backend_map.health_check_configs.get(&cluster_id) {
+                self.update_tls(&cluster_id, config);
                 let interval = jittered_interval(&cluster_id, config);
                 self.schedule.set_interval(cluster_id, interval);
             }
         }
 
-        let mut to_check: PendingChecks = Vec::new();
+        let mut to_check: Vec<(Cycle, Vec<Target>)> = Vec::new();
 
         for cluster_id in self.schedule.take_due(now) {
             let Some(config) = backend_map.health_check_configs.get(&cluster_id) else {
                 self.schedule.forget(&cluster_id);
+                self.tls.remove(&cluster_id);
                 continue;
+            };
+
+            let Some(kind) = probe_kind(config.mode) else {
+                self.schedule.begin(&cluster_id, now);
+                error!(
+                    "{} cluster {} has a health check of an unknown mode: no probe sent",
+                    log_context!(),
+                    cluster_id
+                );
+                continue;
+            };
+
+            // Without its TLS client a check cannot verify anything, and it never
+            // falls back to cleartext: no request is built, and the backends keep the
+            // health they have.
+            let tls = match self.tls.get(&cluster_id) {
+                None if !kind.is_tls => None,
+                Some(ClusterTls {
+                    client: Some(client),
+                    ..
+                }) if kind.is_tls => Some(client.to_owned()),
+                _ => {
+                    self.schedule.begin(&cluster_id, now);
+                    count!(names::health_check::TLS_CLIENT_ERROR, 1);
+                    debug!(
+                        "{} cluster {} has no usable TLS client: no probe sent",
+                        log_context!(),
+                        cluster_id
+                    );
+                    continue;
+                }
             };
 
             // A configuration that names headers is probed only with the values
@@ -312,7 +573,7 @@ impl<N: Network> HealthChecker<N> {
                 match backend_map
                     .protected_health_check_headers
                     .get(&cluster_id)
-                    .filter(|held| held.satisfies(&config.headers))
+                    .filter(|held| held.is_for(config))
                 {
                     Some(held) => held.to_owned(),
                     None => {
@@ -329,199 +590,265 @@ impl<N: Network> HealthChecker<N> {
             };
 
             if let Some(backend_list) = backend_map.backends.get(&cluster_id) {
-                let backends_to_check: Vec<(String, SocketAddr, Weak<RefCell<Backend>>)> =
-                    backend_list
-                        .backends
-                        .iter()
-                        .filter(|b| self.can_probe(b))
-                        .map(|b| {
-                            let backend = b.borrow();
-                            (
-                                backend.backend_id.to_owned(),
-                                // The dial, the HTTP `Host` and the logs
-                                // all name the probed address.
-                                probe_address(backend.address, config.port),
-                                Rc::downgrade(b),
-                            )
-                        })
-                        .collect();
+                let targets: Vec<Target> = backend_list
+                    .backends
+                    .iter()
+                    .filter(|b| self.can_probe(b))
+                    .map(|b| {
+                        let backend = b.borrow();
+                        Target {
+                            backend_id: backend.backend_id.to_owned(),
+                            // The dial, the HTTP `Host` and the logs
+                            // all name the probed address.
+                            address: probe_address(backend.address, config.port),
+                            backend: Rc::downgrade(b),
+                        }
+                    })
+                    .collect();
 
-                if !backends_to_check.is_empty() {
-                    let h2c = backend_map
-                        .cluster_http2
-                        .get(&cluster_id)
-                        .copied()
-                        .unwrap_or(false);
-                    to_check.push((
+                if !targets.is_empty() {
+                    let cluster_http2 = backend_map.cluster_http2.get(&cluster_id);
+                    let h2c = match config.alpn {
+                        Some(alpn) => alpn == HealthCheckAlpn::H2 as i32,
+                        None => cluster_http2.copied().unwrap_or(false),
+                    };
+                    let mut config = config.to_owned();
+                    config.tls = None;
+                    let cycle = Cycle {
                         cluster_id,
-                        config.to_owned(),
+                        config,
+                        kind,
                         headers,
                         h2c,
-                        backends_to_check,
-                    ));
+                        tls,
+                    };
+                    to_check.push((cycle, targets));
                 }
             }
         }
 
         drop(backend_map);
 
-        for (cluster_id, config, headers, h2c, backends_to_check) in to_check {
-            self.schedule.begin(&cluster_id, now);
-
-            // The URI was validated at the worker `SetHealthCheck`
-            // boundary by `sozu_command::config::validate_health_check_config`
-            // (CR/LF/NUL/C0 rejected, leading `/` enforced). The probe
-            // runtime trusts that contract — no second silent strip
-            // here, no defense-in-depth divergence between what the
-            // operator typed and what hits the wire.
-            let probe_uri = config.uri.as_str();
-            // Validated there too: an unset method is a GET.
-            let method = config.method();
-            let tcp_connect_only = config.mode == HealthCheckMode::Tcp as i32;
-            // A connect-only probe never writes or reads: it waits for the
-            // writability that signals the end of the handshake.
-            let interest = if tcp_connect_only {
-                Interest::WRITABLE
-            } else {
-                Interest::READABLE | Interest::WRITABLE
-            };
-
-            for (backend_id, address, incarnation) in backends_to_check {
-                // Dialed like traffic is, so a `unix_path` backend is probed
-                // over its UNIX socket; `address` is the probed one, whose port
-                // `health_check.port` can set. A backend removed since the list
-                // was taken is not probed.
-                // `health_check.port` and `unix_path` never meet in a cluster
-                // (`HEALTH_CHECK_PORT_UNIX_REFUSED`).
-                let dialed = match incarnation.upgrade() {
-                    Some(backend) => network.dial(address, backend.borrow().unix_path.as_deref()),
-                    None => Err(io::ErrorKind::NotFound.into()),
-                };
-                match dialed {
-                    Ok(mut stream) => {
-                        let Some(token) = self.allocate_token() else {
-                            // Token table exhausted — record the probe as failed
-                            // so threshold logic can still fire, then move on.
-                            // The allocator already logged at error level.
-                            Self::record_check_result(
-                                backends,
-                                &cluster_id,
-                                &incarnation,
-                                false,
-                                &config,
-                                now,
-                            );
-                            continue;
-                        };
-                        if let Err(e) = network.register(&mut stream, token, interest) {
-                            self.tokens.give_back(token);
-                            debug!(
-                                "{} failed to register socket for {} ({}) in cluster {}: {}",
-                                log_context!(),
-                                backend_id,
-                                address,
-                                cluster_id,
-                                e
-                            );
-                            Self::record_check_result(
-                                backends,
-                                &cluster_id,
-                                &incarnation,
-                                false,
-                                &config,
-                                now,
-                            );
-                            continue;
-                        }
-                        trace!(
-                            "{} initiated connection to {} ({}) for cluster {}",
-                            log_context!(),
-                            backend_id,
-                            address,
-                            cluster_id
-                        );
-                        let request_bytes = if tcp_connect_only {
-                            None
-                        } else if h2c {
-                            let Some(bytes) =
-                                build_h2c_probe(method, probe_uri, address, headers.headers())
-                            else {
-                                // Validation bounds the block; reaching this
-                                // is an invariant break. The probe fails
-                                // rather than send a truncated request.
-                                error!(
-                                    "{} h2c probe request for cluster {} exceeds the HEADERS frame limit",
-                                    log_context!(),
-                                    cluster_id
-                                );
-                                let _ = network.deregister(&mut stream);
-                                self.tokens.give_back(token);
-                                Self::record_check_result(
-                                    backends,
-                                    &cluster_id,
-                                    &incarnation,
-                                    false,
-                                    &config,
-                                    now,
-                                );
-                                continue;
-                            };
-                            Some(bytes)
-                        } else {
-                            Some(build_h1_probe(
-                                method,
-                                probe_uri,
-                                address,
-                                headers.headers(),
-                            ))
-                        };
-                        // A connect-only probe carries no request; every
-                        // HTTP probe carries one.
-                        debug_assert_eq!(
-                            request_bytes.is_none(),
-                            tcp_connect_only,
-                            "only a TCP-mode probe may skip the HTTP request"
-                        );
-                        self.in_flight.push(InFlightCheck {
-                            stream,
-                            token,
-                            cluster_id: cluster_id.to_owned(),
-                            backend_id,
-                            address,
-                            backend: incarnation,
-                            started_at: now,
-                            timeout: Duration::from_secs(u64::from(config.timeout)),
-                            request_bytes,
-                            write_offset: 0,
-                            response_buf: Vec::with_capacity(256),
-                            config: config.to_owned(),
-                            h2c,
-                            tcp_connect_only,
-                        });
-                    }
-                    Err(e) => {
-                        debug!(
-                            "{} failed to connect to {} ({}) for cluster {}: {}",
-                            log_context!(),
-                            backend_id,
-                            address,
-                            cluster_id,
-                            e
-                        );
-                        Self::record_check_result(
-                            backends,
-                            &cluster_id,
-                            &incarnation,
-                            false,
-                            &config,
-                            now,
-                        );
-                    }
-                }
+        for (cycle, targets) in to_check {
+            self.schedule.begin(&cycle.cluster_id, now);
+            let cycle = Rc::new(cycle);
+            if cycle.tls.is_some() {
+                let launches = targets
+                    .into_iter()
+                    .map(|target| (Rc::clone(&cycle), target));
+                self.launches.extend(launches);
+                continue;
+            }
+            for target in targets {
+                self.launch(&cycle, target, backends, network, now);
             }
         }
+        // Before the queue: a probe that it drops, or fails to launch, leaves a backend to
+        // probe, and wakes its cluster for the next turn. That one checks it here.
         #[cfg(debug_assertions)]
         self.check_nothing_missed(&backends.borrow(), now);
+        self.launch_queued(backends, network, now);
+    }
+
+    /// Launch the TLS probes that have waited the longest, as many as a turn may.
+    fn launch_queued(&mut self, backends: &Rc<RefCell<BackendMap>>, network: &N, now: Instant) {
+        let waiting = self.launches.len();
+        let mut launched = 0;
+        while launched < MAX_TLS_LAUNCHES_PER_TURN
+            && let Some((cycle, target)) = self.launches.pop_front()
+        {
+            // Its backend may have left the cluster while it waited.
+            let is_there = backends
+                .borrow()
+                .backends
+                .get(&cycle.cluster_id)
+                .is_some_and(|list| list.find_incarnation(&target.backend).is_some());
+            if !is_there {
+                continue;
+            }
+            // Its header values may have been replaced or withdrawn, and are not sent
+            // then. The next cycle has the new ones, if there are any.
+            let is_current = cycle.headers.is_empty()
+                || backends
+                    .borrow()
+                    .protected_health_check_headers
+                    .get(&cycle.cluster_id)
+                    .is_some_and(|held| held.ptr_eq(&cycle.headers));
+            if !is_current {
+                self.schedule.wake(&cycle.cluster_id);
+                continue;
+            }
+            self.launch(&cycle, target, backends, network, now);
+            // The cluster may have come due while this one waited. If the launch failed,
+            // nothing else will say that the backend can be probed again.
+            self.schedule.wake(&cycle.cluster_id);
+            launched += 1;
+        }
+        debug_assert!(
+            waiting == 0 || self.launches.len() < waiting,
+            "a turn always takes some of the queue"
+        );
+        debug_assert!(
+            launched == MAX_TLS_LAUNCHES_PER_TURN || self.launches.is_empty(),
+            "a turn leaves a probe only when it launched all it may"
+        );
+    }
+
+    /// Send a probe to `target`. One that cannot be sent has failed: that counts
+    /// towards the threshold like any other failure.
+    fn launch(
+        &mut self,
+        cycle: &Cycle,
+        target: Target,
+        backends: &Rc<RefCell<BackendMap>>,
+        network: &N,
+        now: Instant,
+    ) {
+        let incarnation = Weak::clone(&target.backend);
+        if let Err(failure) = self.begin_probe(cycle, target, network, now) {
+            Self::record_check_result(
+                backends,
+                &cycle.cluster_id,
+                &incarnation,
+                Err(failure),
+                &cycle.config,
+                now,
+            );
+        }
+    }
+
+    fn begin_probe(
+        &mut self,
+        cycle: &Cycle,
+        target: Target,
+        network: &N,
+        now: Instant,
+    ) -> Result<(), ProbeFailure> {
+        let Cycle {
+            cluster_id,
+            config,
+            kind,
+            ..
+        } = cycle;
+        let Target {
+            backend_id,
+            address,
+            backend,
+        } = target;
+        // Dialed like traffic is, so a `unix_path` backend is probed
+        // over its UNIX socket; `address` is the probed one, whose port
+        // `health_check.port` can set. A backend removed since the list
+        // was taken is not probed.
+        // `health_check.port` and `unix_path` never meet in a cluster
+        // (`HEALTH_CHECK_PORT_UNIX_REFUSED`), nor does the verification of an
+        // address (`HEALTH_CHECK_TLS_IP_UNIX_REFUSED`).
+        let dialed = match backend.upgrade() {
+            Some(backend) => network.dial(address, backend.borrow().unix_path.as_deref()),
+            None => Err(io::ErrorKind::NotFound.into()),
+        };
+        let mut stream = dialed.map_err(|e| {
+            debug!(
+                "{} failed to connect to {} ({}) for cluster {}: {}",
+                log_context!(),
+                backend_id,
+                address,
+                cluster_id,
+                e
+            );
+            ProbeFailure::Connect
+        })?;
+        // The allocator already logged at error level when it has none left: the
+        // probe fails so that the threshold logic can still fire.
+        let token = self.allocate_token().ok_or(ProbeFailure::Local)?;
+
+        // A connect-only probe never writes or reads: it waits for the
+        // writability that signals the end of the handshake of TCP. TLS does both,
+        // even when it asks for nothing.
+        let tcp_connect_only = !kind.is_tls && !kind.sends_request;
+        let interest = if tcp_connect_only {
+            Interest::WRITABLE
+        } else {
+            Interest::READABLE | Interest::WRITABLE
+        };
+        if let Err(e) = network.register(&mut stream, token, interest) {
+            self.tokens.give_back(token);
+            debug!(
+                "{} failed to register socket for {} ({}) in cluster {}: {}",
+                log_context!(),
+                backend_id,
+                address,
+                cluster_id,
+                e
+            );
+            return Err(ProbeFailure::Local);
+        }
+        trace!(
+            "{} initiated connection to {} ({}) for cluster {}",
+            log_context!(),
+            backend_id,
+            address,
+            cluster_id
+        );
+        let request_bytes = if kind.sends_request {
+            let Some(bytes) = build_probe(cycle, address) else {
+                // Validation bounds the block; reaching this
+                // is an invariant break. The probe fails
+                // rather than send a truncated request.
+                error!(
+                    "{} h2c probe request for cluster {} exceeds the HEADERS frame limit",
+                    log_context!(),
+                    cluster_id
+                );
+                let _ = network.deregister(&mut stream);
+                self.tokens.give_back(token);
+                return Err(ProbeFailure::Local);
+            };
+            Some(bytes)
+        } else {
+            None
+        };
+        // A probe that ends with a connection or a handshake carries no request;
+        // every HTTP probe carries one.
+        debug_assert_eq!(
+            request_bytes.is_none(),
+            !kind.sends_request,
+            "only a probe of mode TCP or TLS may skip the HTTP request"
+        );
+        // Inside TLS, the request stays with the session until the backend is verified.
+        let (request_bytes, tls) = match &cycle.tls {
+            None => (request_bytes, None),
+            Some(client) => {
+                let request = request_bytes.map(|bytes| TlsRequest {
+                    bytes,
+                    http2: cycle.h2c,
+                });
+                let probe = TlsProbe::new(client.to_owned(), address.ip(), request);
+                (None, Some(probe))
+            }
+        };
+        debug_assert_eq!(
+            tls.is_some(),
+            kind.is_tls,
+            "a probe goes in cleartext exactly when its check says so"
+        );
+        self.in_flight.push(InFlightCheck {
+            stream,
+            token,
+            cluster_id: cluster_id.to_owned(),
+            backend_id,
+            address,
+            backend,
+            started_at: now,
+            timeout: Duration::from_secs(u64::from(config.timeout)),
+            request_bytes,
+            write_offset: 0,
+            response_buf: Vec::with_capacity(256),
+            config: config.to_owned(),
+            h2c: cycle.h2c,
+            tcp_connect_only,
+            tls,
+        });
+        Ok(())
     }
 
     /// The schedule left out no cluster that is due and has a backend to probe. This
@@ -542,9 +869,7 @@ impl<N: Network> HealthChecker<N> {
     }
 
     fn progress_checks(&mut self, backends: &Rc<RefCell<BackendMap>>, network: &N, now: Instant) {
-        const MAX_HEALTH_RESPONSE_SIZE: usize = 4096;
-
-        let mut completed = Vec::new();
+        let mut completed: Vec<(usize, Result<(), ProbeFailure>)> = Vec::new();
         let ready = std::mem::take(&mut self.ready_tokens);
         // Post-condition of the wholesale take: the live readiness set is now
         // empty, so a token re-armed during this pass is handled next loop.
@@ -579,12 +904,20 @@ impl<N: Network> HealthChecker<N> {
                     check.address,
                     check.cluster_id
                 );
-                completed.push((idx, false));
+                completed.push((idx, Err(ProbeFailure::Timeout(check.stage()))));
                 continue;
             }
 
             // Skip I/O if the socket has not been reported ready by the network
             if !ready.contains(&check.token) {
+                continue;
+            }
+
+            if let Some(tls) = &mut check.tls {
+                let (config, h2c) = (&check.config, check.h2c);
+                let judge = |response: &[u8]| parse_probe_response(response, config, h2c);
+                let outcome = tls.advance(&mut check.stream, &mut check.response_buf, judge);
+                completed.extend(outcome.map(|outcome| (idx, outcome)));
                 continue;
             }
 
@@ -597,7 +930,12 @@ impl<N: Network> HealthChecker<N> {
                 // makes the kernel answer the close with an RST instead;
                 // the probe never reads them, and the verdict is the same.
                 if let Some(success) = tcp_connect_outcome(&check.stream) {
-                    completed.push((idx, success));
+                    let outcome = if success {
+                        Ok(())
+                    } else {
+                        Err(ProbeFailure::Connect)
+                    };
+                    completed.push((idx, outcome));
                 }
                 continue;
             }
@@ -615,8 +953,13 @@ impl<N: Network> HealthChecker<N> {
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                         continue;
                     }
-                    Err(_e) => {
-                        completed.push((idx, false));
+                    // Nothing left yet: the connection was refused, most often.
+                    Err(_) if check.write_offset == 0 => {
+                        completed.push((idx, Err(ProbeFailure::Connect)));
+                        continue;
+                    }
+                    Err(_) => {
+                        completed.push((idx, Err(ProbeFailure::Eof)));
                         continue;
                     }
                 }
@@ -637,16 +980,15 @@ impl<N: Network> HealthChecker<N> {
                 // past it would refuse a status that ends before it.
                 let room = MAX_HEALTH_RESPONSE_SIZE - check.response_buf.len();
                 if room == 0 {
-                    completed.push((idx, false));
+                    completed.push((idx, Err(ProbeFailure::TooLarge)));
                     break;
                 }
                 let room = room.min(buf.len());
                 match check.stream.raw_read(&mut buf[..room]) {
                     Ok(0) => {
-                        let success =
-                            parse_probe_response(&check.response_buf, &check.config, check.h2c)
-                                .unwrap_or(false);
-                        completed.push((idx, success));
+                        let response =
+                            parse_probe_response(&check.response_buf, &check.config, check.h2c);
+                        completed.push((idx, verdict(response).unwrap_or(Err(ProbeFailure::Eof))));
                         break;
                     }
                     Ok(n) => {
@@ -662,17 +1004,17 @@ impl<N: Network> HealthChecker<N> {
                             check.response_buf.len() <= MAX_HEALTH_RESPONSE_SIZE,
                             "response buffer must stay within the max health response size"
                         );
-                        if let Some(success) =
-                            parse_probe_response(&check.response_buf, &check.config, check.h2c)
-                        {
-                            completed.push((idx, success));
+                        let response =
+                            parse_probe_response(&check.response_buf, &check.config, check.h2c);
+                        if let Some(outcome) = verdict(response) {
+                            completed.push((idx, outcome));
                             break;
                         }
                     }
                     // The queue is drained: wait for the next readiness edge.
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(_e) => {
-                        completed.push((idx, false));
+                        completed.push((idx, Err(ProbeFailure::Eof)));
                         break;
                     }
                 }
@@ -694,7 +1036,7 @@ impl<N: Network> HealthChecker<N> {
             completed.windows(2).all(|w| w[0].0 > w[1].0),
             "completed indices must be strictly descending and unique for swap_remove safety"
         );
-        for (idx, success) in completed {
+        for (idx, outcome) in completed {
             let len_before = self.in_flight.len();
             let mut check = self.in_flight.swap_remove(idx);
             // swap_remove drops exactly one in-flight slot.
@@ -709,7 +1051,7 @@ impl<N: Network> HealthChecker<N> {
                 backends,
                 &check.cluster_id,
                 &check.backend,
-                success,
+                outcome,
                 &check.config,
                 now,
             );
@@ -725,7 +1067,7 @@ impl<N: Network> HealthChecker<N> {
         backends: &Rc<RefCell<BackendMap>>,
         cluster_id: &str,
         incarnation: &Weak<RefCell<Backend>>,
-        success: bool,
+        outcome: Result<(), ProbeFailure>,
         config: &HealthCheckConfig,
         now: Instant,
     ) {
@@ -748,7 +1090,7 @@ impl<N: Network> HealthChecker<N> {
         let backend_id = backend_id.as_str();
         let address = backend.address;
 
-        if success {
+        if outcome.is_ok() {
             // Snapshot the hysteresis status before the counter mutation so we
             // can assert the flip happens exactly at the threshold. Read only
             // inside debug_assert! → dead in release, but must compile.
@@ -851,13 +1193,14 @@ impl<N: Network> HealthChecker<N> {
                 !transitioned || !backend.health.is_healthy(),
                 "after a DOWN transition the backend must report unhealthy"
             );
-            if transitioned {
+            if transitioned && let Err(failure) = outcome {
                 warn!(
-                    "{} backend {} at {} marked DOWN (health check failed {} consecutive times) for cluster {}",
+                    "{} backend {} at {} marked DOWN (health check failed {} consecutive times, the last one: {}) for cluster {}",
                     log_context!(),
                     backend_id,
                     address,
                     config.unhealthy_threshold,
+                    failure,
                     cluster_id
                 );
                 incr!(names::health_check::DOWN);
@@ -967,23 +1310,79 @@ impl<N: Network> HealthChecker<N> {
         backends.set_health_check_config(cluster_id, None);
     }
 
-    /// Drop the probes in flight for `cluster_id`, and forget when it was last
-    /// probed.
+    /// Drop the probes of `cluster_id` that are in flight or wait to be, and forget
+    /// its TLS client and when it was last probed.
     pub fn remove_cluster(&mut self, cluster_id: &str) {
         self.schedule.restart(cluster_id);
         let dropped = |check: &mut InFlightCheck<_>| *check.cluster_id == *cluster_id;
         for check in self.in_flight.extract_if(.., dropped) {
             self.tokens.give_back(check.token);
         }
+        self.launches
+            .retain(|(cycle, _)| *cycle.cluster_id != *cluster_id);
+        self.tls.remove(cluster_id);
         // Post-condition: no in-flight probe references the removed cluster.
         debug_assert!(
             self.in_flight.iter().all(|c| *c.cluster_id != *cluster_id),
             "remove_cluster must drop every in-flight check for the cluster"
         );
         debug_assert!(
+            self.launches
+                .iter()
+                .all(|(cycle, _)| *cycle.cluster_id != *cluster_id),
+            "remove_cluster must drop every probe that waits for the cluster"
+        );
+        debug_assert!(
             self.schedule.last(cluster_id).is_none(),
             "remove_cluster must forget the cluster's last-check timestamp"
         );
+    }
+}
+
+/// What the probes of a mode do once connected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProbeKind {
+    is_tls: bool,
+    /// Whether they send an HTTP request, inside TLS or not.
+    sends_request: bool,
+}
+
+/// `None` for a mode that this worker does not know: no probe is sent, least of all in
+/// cleartext.
+fn probe_kind(mode: i32) -> Option<ProbeKind> {
+    let (is_tls, sends_request) = match HealthCheckMode::try_from(mode).ok()? {
+        HealthCheckMode::Http => (false, true),
+        HealthCheckMode::Tcp => (false, false),
+        HealthCheckMode::Https => (true, true),
+        HealthCheckMode::Tls => (true, false),
+    };
+    Some(ProbeKind {
+        is_tls,
+        sends_request,
+    })
+}
+
+/// The request of a probe sent to `address`. `None` when it does not fit
+/// ([`build_h2_probe`]).
+fn build_probe(cycle: &Cycle, address: SocketAddr) -> Option<Zeroizing<Vec<u8>>> {
+    // The URI was validated at the worker `SetHealthCheck`
+    // boundary by `sozu_command::config::validate_health_check_config`
+    // (CR/LF/NUL/C0 rejected, leading `/` enforced). The probe
+    // runtime trusts that contract — no second silent strip
+    // here, no defense-in-depth divergence between what the
+    // operator typed and what hits the wire.
+    let uri = cycle.config.uri.as_str();
+    // Validated there too: an unset method is a GET.
+    let method = cycle.config.method();
+    let headers = cycle.headers.headers();
+    let (scheme, authority) = match &cycle.tls {
+        Some(client) => ("https", client.authority(address)),
+        None => ("http", address.to_string()),
+    };
+    if cycle.h2c {
+        build_h2_probe(scheme, method, uri, &authority, headers)
+    } else {
+        Some(build_h1_probe(method, uri, authority, headers))
     }
 }
 
@@ -1148,17 +1547,18 @@ fn method_token(method: HealthCheckMethod) -> &'static str {
 /// impl emits `ip:port` (with brackets for IPv6), which is unambiguous against
 /// any non-default backend port. Backends that demand a specific virtual-host
 /// name should expose a non-vhost health endpoint (the same pattern
-/// nginx/apache document). The configured `headers`, validated by
+/// nginx/apache document), or be probed inside TLS with its server name
+/// ([`TlsClient::authority`]). The configured `headers`, validated by
 /// `sozu_command::config::validate_health_check_config`, follow in order.
 fn build_h1_probe(
     method: HealthCheckMethod,
     uri: &str,
-    address: SocketAddr,
+    authority: impl fmt::Display,
     headers: &[ProtectedHeader],
 ) -> Zeroizing<Vec<u8>> {
     let mut request = Zeroizing::new(
         format!(
-            "{} {uri} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n",
+            "{} {uri} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n",
             method_token(method)
         )
         .into_bytes(),
@@ -1180,8 +1580,8 @@ fn build_h1_probe(
     request
 }
 
-/// Compose a bare-minimum h2c (HTTP/2 over cleartext, prior-knowledge)
-/// probe: the 24-byte connection preface, an empty client SETTINGS
+/// Compose a bare-minimum HTTP/2 probe, sent in cleartext with prior knowledge
+/// (h2c) or inside TLS once ALPN chose `h2`, as `scheme` says: the 24-byte connection preface, an empty client SETTINGS
 /// frame (acknowledging the spec-mandated handshake), and a single
 /// HEADERS frame on stream 1 carrying `<method> <path>` with
 /// END_STREAM | END_HEADERS.
@@ -1198,14 +1598,13 @@ fn build_h1_probe(
 /// table. `None` when `headers` is not empty and the block exceeds one
 /// frame ([`HEALTH_CHECK_MAX_HPACK_BLOCK`]): nothing is truncated or dropped.
 /// A headerless probe is never refused, as before.
-fn build_h2c_probe(
+fn build_h2_probe(
+    scheme: &str,
     method: HealthCheckMethod,
     uri: &str,
-    address: SocketAddr,
+    authority: &str,
     headers: &[ProtectedHeader],
 ) -> Option<Zeroizing<Vec<u8>>> {
-    let authority = address.to_string();
-
     // Build the HPACK header block first so we know its length for the
     // HEADERS frame header. A fresh encoder per probe keeps things
     // stateless — we never reuse the dynamic table across probes.
@@ -1219,7 +1618,7 @@ fn build_h2c_probe(
     }));
     let pseudo_headers: [(&[u8], &[u8]); 4] = [
         (b":method", method_token(method).as_bytes()),
-        (b":scheme", b"http"),
+        (b":scheme", scheme.as_bytes()),
         (b":path", uri.as_bytes()),
         (b":authority", authority.as_bytes()),
     ];
@@ -1260,7 +1659,7 @@ fn build_h2c_probe(
     // preface and carries exactly preface + 2 frame headers + the HPACK block.
     debug_assert!(
         out.starts_with(H2_PRI.as_bytes()),
-        "an h2c probe must begin with the connection preface"
+        "an HTTP/2 probe must begin with the connection preface"
     );
     debug_assert_eq!(
         out.len(),
@@ -1789,6 +2188,8 @@ mod tests {
             port: None,
             headers: Vec::new(),
             method: None,
+            tls: None,
+            alpn: None,
         };
 
         let buf = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
@@ -1867,7 +2268,7 @@ mod tests {
             &backends,
             CLUSTER,
             &stale,
-            false,
+            Err(ProbeFailure::Connect),
             &config,
             Instant::now(),
         );
@@ -1882,7 +2283,7 @@ mod tests {
             &backends,
             CLUSTER,
             &current,
-            false,
+            Err(ProbeFailure::Connect),
             &config,
             Instant::now(),
         );
@@ -1908,7 +2309,8 @@ mod tests {
             .health_check_configs
             .insert(CLUSTER.into(), h2c_config(0));
         let backends = Rc::new(RefCell::new(backend_map));
-        let mut checker = HealthChecker::new();
+        let mut checker =
+            HealthChecker::new(crate::clock::tls_time(), Arc::new(RootCertStore::empty()));
 
         checker.initiate_checks(&backends, poll.registry(), Instant::now());
         assert_eq!(
@@ -1981,7 +2383,8 @@ mod tests {
             left.map(|left| (left - start).as_secs())
                 .collect::<Vec<_>>()
         };
-        let mut checker = HealthChecker::new();
+        let mut checker =
+            HealthChecker::new(crate::clock::tls_time(), Arc::new(RootCertStore::empty()));
         assert!(
             turn(&mut checker, 0).is_empty(),
             "there is no backend to probe"
@@ -2056,7 +2459,8 @@ mod tests {
             },
         );
         let backends = Rc::new(RefCell::new(backend_map));
-        let mut checker = HealthChecker::new();
+        let mut checker =
+            HealthChecker::new(crate::clock::tls_time(), Arc::new(RootCertStore::empty()));
 
         checker.initiate_checks(&backends, poll.registry(), Instant::now());
 
@@ -2146,7 +2550,8 @@ mod tests {
             backend_map.cluster_http2.insert(CLUSTER.into(), true);
         }
         let backends = Rc::new(RefCell::new(backend_map));
-        let mut checker = HealthChecker::new();
+        let mut checker =
+            HealthChecker::new(crate::clock::tls_time(), Arc::new(RootCertStore::empty()));
 
         checker.initiate_checks(&backends, poll.registry(), Instant::now());
         assert_eq!(checker.in_flight.len(), 1, "one probe is launched");
@@ -2312,7 +2717,8 @@ mod tests {
             let configs = &mut backend_map.health_check_configs;
             configs.insert(CLUSTER.into(), config);
             let backends = Rc::new(RefCell::new(backend_map));
-            let mut checker = HealthChecker::new();
+            let mut checker =
+                HealthChecker::new(crate::clock::tls_time(), Arc::new(RootCertStore::empty()));
             checker.initiate_checks(&backends, poll.registry(), Instant::now());
             let (mut accepted, _) = listener.accept().expect("the probe dialed the listener");
 
@@ -2370,7 +2776,8 @@ mod tests {
             },
         );
         let backends = Rc::new(RefCell::new(backend_map));
-        let mut checker = HealthChecker::new();
+        let mut checker =
+            HealthChecker::new(crate::clock::tls_time(), Arc::new(RootCertStore::empty()));
 
         checker.initiate_checks(&backends, poll.registry(), Instant::now());
 
@@ -2415,7 +2822,7 @@ mod tests {
             &backends,
             CLUSTER,
             &probed,
-            false,
+            Err(ProbeFailure::Connect),
             &config,
             Instant::now(),
         );
@@ -2442,6 +2849,8 @@ mod tests {
             port: None,
             headers: Vec::new(),
             method: None,
+            tls: None,
+            alpn: None,
         }
     }
 
@@ -2536,7 +2945,8 @@ mod tests {
         address: SocketAddr,
         headers: &[ProtectedHeader],
     ) -> Option<Zeroizing<Vec<u8>>> {
-        build_h2c_probe(h2c_config(0).method(), uri, address, headers)
+        let authority = address.to_string();
+        build_h2_probe("http", h2c_config(0).method(), uri, &authority, headers)
     }
 
     fn header(name: &str, value: &str) -> ProtectedHeader {
@@ -2733,6 +3143,7 @@ mod tests {
             unhealthy_threshold: 1,
             ..h2c_config(0)
         };
+        let held = ProtectedHeaderSet::issued_for(headers, &config);
         let mut backend_map = BackendMap::new();
         backend_map.add_backend(CLUSTER, Backend::new("b", address, None, None, None));
         backend_map.cluster_http2.insert(CLUSTER.into(), true);
@@ -2741,10 +3152,11 @@ mod tests {
             .insert(CLUSTER.into(), config);
         backend_map
             .protected_health_check_headers
-            .insert(CLUSTER.into(), ProtectedHeaderSet::new(headers));
+            .insert(CLUSTER.into(), held);
         let backends = Rc::new(RefCell::new(backend_map));
         let poll = mio::Poll::new().unwrap();
-        let mut checker = HealthChecker::new();
+        let mut checker =
+            HealthChecker::new(crate::clock::tls_time(), Arc::new(RootCertStore::empty()));
 
         checker.poll(&backends, poll.registry(), Instant::now());
 
@@ -2752,6 +3164,43 @@ mod tests {
         let backends = backends.borrow();
         let backend = backends.backends[CLUSTER].backends[0].borrow();
         assert!(!backend.health.is_healthy(), "the probe failed");
+    }
+
+    /// The last word before a probe: values that were given for a verified backend never
+    /// leave in cleartext, though the configuration names them and was put in place
+    /// without [`BackendMap::set_health_check_config`], which drops them.
+    ///
+    /// TO SEE THIS RED: ask `ProtectedHeaderSet::satisfies` in `initiate_checks`.
+    #[test]
+    fn values_given_for_a_tls_probe_never_leave_in_cleartext() {
+        const CLUSTER: &str = "downgraded-cluster";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        for (given_for, probes) in [(HealthCheckMode::Http, 1), (HealthCheckMode::Https, 0)] {
+            let headers = vec![header("Authorization", "Bearer Exact-Value")];
+            let config = HealthCheckConfig {
+                headers: metadata(&headers),
+                ..h2c_config(0)
+            };
+            let issued = HealthCheckConfig {
+                mode: given_for as i32,
+                ..config.to_owned()
+            };
+            let held = ProtectedHeaderSet::issued_for(headers, &issued);
+            let mut map = BackendMap::new();
+            map.add_backend(CLUSTER, Backend::new("b", address, None, None, None));
+            map.health_check_configs.insert(CLUSTER.into(), config);
+            map.protected_health_check_headers
+                .insert(CLUSTER.into(), held);
+            let backends = Rc::new(RefCell::new(map));
+            let poll = mio::Poll::new().unwrap();
+            let mut checker =
+                HealthChecker::new(crate::clock::tls_time(), Arc::new(RootCertStore::empty()));
+            checker.poll(&backends, poll.registry(), Instant::now());
+            assert_eq!(checker.in_flight_len(), probes, "{given_for:?}");
+            let backend = backends.borrow().backends[CLUSTER].backends[0].to_owned();
+            assert!(backend.borrow().health.is_healthy(), "no verdict yet");
+        }
     }
 
     #[test]
@@ -2795,7 +3244,8 @@ mod tests {
 
     /// The HPACK block of a HEAD probe sent to `address`.
     fn h2c_head_block(uri: &str, address: SocketAddr, headers: &[ProtectedHeader]) -> Vec<u8> {
-        let bytes = build_h2c_probe(HealthCheckMethod::Head, uri, address, headers)
+        let authority = address.to_string();
+        let bytes = build_h2_probe("http", HealthCheckMethod::Head, uri, &authority, headers)
             .expect("the probe is built");
         bytes[H2_PRI.len() + FRAME_HEADER_SIZE * 2..].to_vec()
     }
@@ -2930,6 +3380,7 @@ mod tests {
             },
             h2c: false,
             tcp_connect_only: false,
+            tls: None,
         };
 
         for rendered in [format!("{check:?}"), format!("{check:#?}")] {

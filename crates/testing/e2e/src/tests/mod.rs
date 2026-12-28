@@ -75,6 +75,7 @@ mod h2c_prior_knowledge_tests;
 mod header_routing_tests;
 mod header_value_whitespace_tests;
 mod health_check_mode_tests;
+mod health_check_tls_tests;
 mod hsts_tests;
 mod http10_client_tests;
 mod interim_response_tests;

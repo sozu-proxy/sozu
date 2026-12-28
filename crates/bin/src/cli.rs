@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, io::IsTerminal, net::SocketAddr, path::PathBuf}
 
 use clap::{ArgAction, CommandFactory, FromArgMatches, Parser, Subcommand};
 use sozu_command_lib::{
-    config::ForwardedHeadersMode,
+    config::{ForwardedHeadersMode, HealthCheckAlpnName, HealthCheckVerify},
     proto::command::{
         HealthCheckMethod, HealthCheckMode, LoadBalancingAlgorithms, ObserveMode, OnError,
         TlsVersion,
@@ -418,8 +418,15 @@ pub enum HealthCheckModeArg {
     /// HTTP `GET <uri>`, or `HEAD <uri>` with `--method`; healthy iff the
     /// response status is accepted.
     Http,
-    /// Healthy iff the TCP connection is established within the timeout.
+    /// Healthy iff the TCP connection is established within the timeout, and the
+    /// TLS handshake too with `--tls`.
     Tcp,
+    /// Refused, with a hint: it is spelled `--mode http --tls`.
+    #[value(hide = true)]
+    Https,
+    /// Refused, with a hint: it is spelled `--mode tcp --tls`.
+    #[value(hide = true)]
+    Tls,
 }
 
 impl From<HealthCheckModeArg> for HealthCheckMode {
@@ -427,6 +434,46 @@ impl From<HealthCheckModeArg> for HealthCheckMode {
         match arg {
             HealthCheckModeArg::Http => HealthCheckMode::Http,
             HealthCheckModeArg::Tcp => HealthCheckMode::Tcp,
+            HealthCheckModeArg::Https => HealthCheckMode::Https,
+            HealthCheckModeArg::Tls => HealthCheckMode::Tls,
+        }
+    }
+}
+
+/// `--verify` clap value enum for `sozu cluster health-check set`, spelled as in
+/// the configuration file.
+#[derive(clap::ValueEnum, PartialEq, Eq, Clone, Copy, Debug)]
+pub enum HealthCheckVerifyArg {
+    /// The certificate must come from an authority of `--ca-file`, or of the system
+    /// without one (the default).
+    Required,
+    /// Any certificate passes. Refused with `--header-file`.
+    None,
+}
+
+impl From<HealthCheckVerifyArg> for HealthCheckVerify {
+    fn from(arg: HealthCheckVerifyArg) -> Self {
+        match arg {
+            HealthCheckVerifyArg::Required => HealthCheckVerify::Required,
+            HealthCheckVerifyArg::None => HealthCheckVerify::None,
+        }
+    }
+}
+
+/// `--alpn` clap value enum for `sozu cluster health-check set`, spelled as on
+/// the wire and in the configuration file.
+#[derive(clap::ValueEnum, PartialEq, Eq, Clone, Copy, Debug)]
+pub enum HealthCheckAlpnArg {
+    #[value(name = "http/1.1")]
+    Http11,
+    H2,
+}
+
+impl From<HealthCheckAlpnArg> for HealthCheckAlpnName {
+    fn from(arg: HealthCheckAlpnArg) -> Self {
+        match arg {
+            HealthCheckAlpnArg::Http11 => HealthCheckAlpnName::Http11,
+            HealthCheckAlpnArg::H2 => HealthCheckAlpnName::H2,
         }
     }
 }
@@ -911,7 +958,7 @@ pub enum HealthCheckCmd {
             long = "mode",
             value_enum,
             default_value = "http",
-            help = "probe mode: http (request <uri>, judge the status) or tcp (healthy iff the TCP connection is established)"
+            help = "probe mode: http (request <uri>, judge the status) or tcp (healthy iff the TCP connection is established); --tls puts either inside TLS"
         )]
         mode: HealthCheckModeArg,
         #[clap(
@@ -978,6 +1025,34 @@ pub enum HealthCheckCmd {
             help = "send the header NAME on every HTTP probe, with its value read from the file PATH (`-` reads standard input, at most once); one final line ending is removed. Repeatable, up to 32. Needs a main process that supports protected health check headers"
         )]
         header_files: Vec<String>,
+        #[clap(
+            long = "tls",
+            help = "probe inside TLS: HTTPS in http mode; in tcp mode, healthy iff the TLS handshake completes"
+        )]
+        tls: bool,
+        #[clap(
+            long = "sni",
+            help = "with --tls: the DNS name the certificate must be valid for, also sent as SNI and Host (default: verify the IP address of each backend)"
+        )]
+        sni: Option<String>,
+        #[clap(
+            long = "ca-file",
+            value_name = "PATH",
+            help = "with --tls: PEM file of the certificate authorities to trust instead of the ones of the system; its contents are sent, 64 KiB at most"
+        )]
+        ca_file: Option<PathBuf>,
+        #[clap(
+            long = "verify",
+            value_enum,
+            help = "with --tls: verify the backend certificate (default: required)"
+        )]
+        verify: Option<HealthCheckVerifyArg>,
+        #[clap(
+            long = "alpn",
+            value_enum,
+            help = "with --tls in http mode: the HTTP version of the probe (default: the one of the cluster's backends)"
+        )]
+        alpn: Option<HealthCheckAlpnArg>,
     },
     #[clap(name = "remove", about = "Remove the health check from a cluster")]
     Remove {

@@ -6299,7 +6299,8 @@ probe (the default) or a TCP connect probe. See
 process and every worker, and use the new `sozu` CLI, before setting
 `mode = "TCP"` or `accepted_statuses`: an older Sōzu ignores both and probes
 `GET <uri>` accepting only 2xx. The same holds for `port`, and for `method`: an
-older Sōzu ignores them, probes the backend's data port and sends a `GET`. An
+older Sōzu ignores them, probes the backend's data port and sends a `GET`. An older
+Sōzu refuses an order with `tls = true`. An
 older `sozu` refuses a configuration file that has a key it does not know.
 
 ```toml
@@ -6315,6 +6316,16 @@ expected_status = 0       # 0 = any 2xx; exclusive with accepted_statuses
 # accepted_statuses = ["200-399", "404"]  # codes, ranges, "2xx" classes or "any"
 # port = 9090             # probe this port on the backend's IP (default: the data port);
 #                         # refused when a backend of the cluster has a `unix_path`
+
+# Both modes: probe inside TLS. "HTTP" then sends an HTTPS request, and "TCP" needs
+# the TLS handshake to complete.
+# tls = true
+# sni = "app.internal"    # the DNS name the certificate must be valid for, also sent as
+#                         # SNI and Host (default: verify the IP address of each backend)
+# ca_file = "/etc/sozu/backends-ca.pem"   # authorities to trust (default: the ones of
+#                         # the system, see health_checks.md)
+# verify = "none"         # accept any certificate; refused with ca_file and headers
+# alpn = "h2"             # HTTP mode: "h2" or "http/1.1" (default: as `http2` says)
 
 # HTTP mode: custom request headers, sent in this order. The configuration holds
 # a reference to the value, never the value: parsing it does not open
@@ -6335,10 +6346,13 @@ refused. The headers are sent in declaration order; the rules are:
   case-insensitively; names starting with `:` and `Host`, `Connection`,
   `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `Content-Length`, `TE`,
   `Trailer`, `Upgrade` and `Expect` are reserved and refused;
-- `HTTP` mode only: the headers of a `TCP` health check are refused;
+- `HTTP` mode only: the headers of a `TCP` health check are refused, and those of a
+  check with `verify = "none"`;
 - two distinct size limits: the headers (name + value + 4 bytes each) sum to at
   most 8192 bytes, and the HTTP/2 header block of the h2c probe (pseudo-headers,
   URI and headers) fits in 16384 bytes;
+- the request is sent in clear, unless the health check has `tls = true`
+  ([Probes inside TLS](./health_checks.md#probes-inside-tls));
 - the file is read as is, except for one final `LF` and the `CR` right before
   it; no other whitespace is trimmed, and a value that begins or ends with a
   space or a tab, or holds a control byte, is refused.

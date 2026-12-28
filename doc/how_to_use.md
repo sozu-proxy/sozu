@@ -222,7 +222,9 @@ sozu -c config.toml cluster health-check set --id my-cluster --uri /health \
 
 Include this step in the restart procedure of any cluster whose restored health
 check sends headers, and check `sozu cluster health-check list` afterwards: the
-epoch in the fingerprints must be the new one. See
+epoch in the fingerprints must be the new one. For a health check inside TLS, give the
+same `--tls`, `--sni`, `--ca-file` and `--verify` too: `health-check set` replaces the
+whole check. See
 [health_checks.md § After a cold restart](./health_checks.md#after-a-cold-restart).
 
 ## Run it with Docker

@@ -95,6 +95,7 @@ pub fn main() {
         .field_attribute("RequestTcpFrontend.alpn", "#[serde(default)]")
         .field_attribute("HealthCheckConfig.accepted_statuses", "#[serde(default)]")
         .field_attribute("HealthCheckConfig.headers", "#[serde(default)]")
+        .field_attribute("BackendTlsConfig.ca_certificates", "#[serde(default)]")
         // The ingress carrier holds a secret, and prost's generated decode
         // replaces a populated `bytes` field with `clear`, `reserve`, `put`: a
         // reallocation frees the old buffer before any `Drop` can wipe it.
@@ -137,6 +138,7 @@ pub fn main() {
             "#[serde(default)]",
         )
         .skip_debug([
+            "BackendTlsConfig",
             "CertificateAndKey",
             "CertificateSummary",
             "CertificatesByAddress",

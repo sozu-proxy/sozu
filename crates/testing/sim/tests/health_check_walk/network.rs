@@ -9,13 +9,18 @@ use std::{
     io::{self, ErrorKind},
     net::SocketAddr,
     rc::Rc,
+    sync::Arc,
 };
 
 use moonpool_walk::Rng;
+use rustls::ServerConfig;
 use sozu_lib::{Interest, Token, transport, udp::UdpProbeNetwork};
 use sozu_sim::net::{ConnectionId, SimNetwork, SimStream};
 
-use crate::exchange::{Answer, Reply, Request, Truth};
+use crate::{
+    exchange::{Answer, Reply, Request, Truth},
+    secure::{Front, HANDSHAKE, Session, Shown},
+};
 
 /// How many bytes can wait on a connection, in each direction: more than an
 /// answer has. What arrives together is cut by the backend, not by the buffers.
@@ -112,6 +117,8 @@ struct Plan {
     /// How many bytes of the request fit on the connection, each time that the
     /// backend takes them, and then all of them do.
     rooms: VecDeque<usize>,
+    /// How many fit once the backend began to answer a handshake.
+    last_room: Option<usize>,
     reply: Option<Reply>,
     /// The backend takes a break when this many packets are left to send: the
     /// probe reads what it has, and its next reads start anywhere.
@@ -120,10 +127,15 @@ struct Plan {
     farewells: VecDeque<Farewell>,
     /// It leaves without even waiting for the request.
     hasty: bool,
+    /// What it shows to a probe that begins a handshake. `None` when it knows nothing of
+    /// TLS.
+    server: Option<Arc<ServerConfig>>,
+    /// It stops in the middle of its handshake.
+    falters: bool,
 }
 
 impl Plan {
-    fn draw(behaviour: Behaviour, rng: &mut Rng) -> Self {
+    fn draw(behaviour: Behaviour, server: &Arc<ServerConfig>, rng: &mut Rng) -> Self {
         let farewells: [&[Farewell]; 5] = [
             &[],
             &[],
@@ -137,20 +149,30 @@ impl Plan {
             rooms: (0..rng.below(3))
                 .map(|_| 1 + rng.below(60) as usize)
                 .collect(),
+            last_room: rng.chance(1, 3).then(|| 1 + rng.below(60) as usize),
             reply: None,
             pause: rng.below(4) as usize,
             farewells: farewells.iter().copied().collect(),
             hasty: false,
+            server: Some(Arc::clone(server)),
+            falters: false,
         };
         match behaviour {
             Behaviour::Answers(status) => plan.reply = Some(Reply::Response(status)),
             Behaviour::Rambles => plan.reply = Some(Reply::LateResponse(200)),
-            Behaviour::Babbles => plan.reply = Some(Reply::Noise),
+            Behaviour::Babbles => {
+                plan.reply = Some(Reply::Noise);
+                plan.server.take_if(|_| rng.chance(1, 2));
+            }
             Behaviour::Leaves => {
                 plan.reply = Some(Reply::Fragment);
                 plan.hasty = !plan.farewells.is_empty() && rng.chance(1, 4);
+                plan.falters = rng.chance(1, 3);
             }
-            Behaviour::Mute => plan.farewells.clear(),
+            Behaviour::Mute => {
+                plan.farewells.clear();
+                plan.server = None;
+            }
             Behaviour::Refuses => plan.opening = Opening::Refused,
             Behaviour::Unreachable => plan.opening = Opening::Ignored,
             Behaviour::NoRoute => {
@@ -159,7 +181,7 @@ impl Plan {
             }
             Behaviour::Erratic => {
                 let behaviour = *rng.pick(STEADY).expect("not empty");
-                return Plan::draw(behaviour, rng);
+                return Plan::draw(behaviour, server, rng);
             }
         }
         plan
@@ -192,11 +214,23 @@ pub struct Connection {
     /// Whether the backend accepted it, or replied to the datagram. `None` until
     /// that is known.
     pub accepted: Option<bool>,
-    /// The bytes that the backend took.
+    /// The bytes that the backend took. Those of TLS are in `wire`, and what they mean
+    /// is here.
     pub request: Vec<u8>,
+    pub wire: Vec<u8>,
+    /// Whether the probe began with a handshake, and the side of the backend, if it has
+    /// one.
+    pub secure: bool,
+    session: Option<Session>,
+    /// What the backend shows in a handshake.
+    pub front: Front,
+    /// How many bytes the probe can write before the backend takes some.
+    room: usize,
+    /// The backend takes a break.
+    rests: bool,
     /// What the backend answers, once it had the whole request.
     pub truth: Truth,
-    /// How many bytes of the answer have arrived.
+    /// How many bytes of the answer have arrived, decrypted.
     pub arrived: usize,
     /// How the backend left, once it has.
     pub farewell: Option<Farewell>,
@@ -206,12 +240,18 @@ pub struct Connection {
 }
 
 impl Connection {
-    fn new(endpoint: Endpoint, socket: Socket, plan: Plan) -> Self {
+    fn new(endpoint: Endpoint, socket: Socket, front: Front, plan: Plan) -> Self {
         Connection {
             endpoint,
             open: !matches!(socket, Socket::Missing),
             accepted: None,
             request: Vec::new(),
+            wire: Vec::new(),
+            secure: false,
+            session: None,
+            front,
+            room: ROOM,
+            rests: false,
             truth: Truth::Nothing,
             arrived: 0,
             farewell: None,
@@ -227,6 +267,22 @@ impl Connection {
             Socket::Stream(id) => network.connection(id).token,
             Socket::Datagram { token, .. } => token,
         }
+    }
+
+    /// How much of its handshake the backend sent.
+    pub fn shown(&self) -> Shown {
+        let session = self.session.as_ref();
+        session.map_or_else(Shown::default, |session| session.shown)
+    }
+
+    /// The name that the probe asked for in its ClientHello, once the backend read it.
+    pub fn asked_for(&self) -> Option<Option<&str>> {
+        self.session.as_ref()?.asked_for()
+    }
+
+    /// Whether the probe could write all it has to, whenever it wanted to.
+    pub fn has_room(&self) -> bool {
+        self.room == ROOM
     }
 
     /// The backend does the next thing it can. `false` when there is none, for
@@ -263,14 +319,56 @@ impl Connection {
         }
         if network.connection(id).unsent > 0 && !self.plan.hasty {
             self.receive(network, id);
-            let room = self.plan.rooms.pop_front().unwrap_or(ROOM);
+            let answers = self
+                .session
+                .as_mut()
+                .is_some_and(|session| session.next_length().is_some());
+            let room = match answers {
+                true => self.plan.last_room.take(),
+                false => self.plan.rooms.pop_front(),
+            };
+            let room = room.unwrap_or(ROOM);
             network.set_send_buffer(id, room);
-            let is_whole = Request::read(&self.request).is_some();
+            self.room = room;
+            if self.plan.falters
+                && let Some(session) = &mut self.session
+                && let Some(length) = session.next_length()
+            {
+                self.plan.falters = false;
+                self.plan.reply = None;
+                session.falter(rng.index(length).expect("a packet"));
+                self.packets = Some(VecDeque::new());
+            }
+            // Who knows nothing of TLS answers to a handshake as to anything else.
+            let is_whole = self.secure && self.session.is_none()
+                || Request::read(&self.request, self.secure).is_some();
             if let Some(reply) = self.plan.reply.take_if(|_| is_whole) {
                 let answer = Answer::new(reply, Request::is_http2(&self.request), rng);
                 self.truth = answer.truth;
                 self.packets = Some(answer.packets);
+                if let (Some(session), Some(packets)) = (&mut self.session, &mut self.packets) {
+                    packets.drain(..).for_each(|packet| session.say(&packet));
+                }
             }
+            return true;
+        }
+        if std::mem::take(&mut self.rests) {
+            return false;
+        }
+        if let Some(session) = &mut self.session
+            && let Some(length) = session.next_length()
+        {
+            let size = match rng.chance(1, 2) {
+                true => length,
+                false => 1 + rng.index(length).expect("a packet"),
+            };
+            if size < length && self.plan.pause > 0 {
+                self.plan.pause -= 1;
+                self.rests = true;
+            }
+            let (piece, brought) = session.send(size);
+            assert_eq!(network.send(id, &piece), size, "a record fits on it");
+            self.arrived += brought;
             return true;
         }
         if self.plan.pause > 0 && self.packets.as_ref().map(VecDeque::len) == Some(self.plan.pause)
@@ -293,6 +391,7 @@ impl Connection {
                 network.end(id);
                 // Its system still takes what the probe writes.
                 network.set_send_buffer(id, ROOM);
+                self.room = ROOM;
                 Some(Farewell::Close)
             }
             Some(Farewell::Reset) => {
@@ -305,14 +404,30 @@ impl Connection {
 
     /// The backend takes what the probe wrote.
     fn receive(&mut self, network: &SimNetwork, id: ConnectionId) {
-        self.request.extend(network.receive(id, usize::MAX));
+        let bytes = network.receive(id, usize::MAX);
+        if self.wire.is_empty() && self.request.is_empty() {
+            self.secure = bytes.first() == Some(&HANDSHAKE);
+        }
+        if !self.secure {
+            self.request.extend(bytes);
+            return;
+        }
+        self.wire.extend(&bytes);
+        if self.session.is_none() {
+            self.session = self.plan.server.take().as_ref().map(Session::new);
+        }
+        if let Some(session) = &mut self.session {
+            self.request.extend(session.hear(&bytes));
+        }
     }
 }
 
 struct State {
     rng: Rng,
     network: SimNetwork,
-    backends: BTreeMap<Endpoint, Behaviour>,
+    backends: BTreeMap<Endpoint, (Behaviour, Front)>,
+    /// Those that a backend had, which take a while to make.
+    servers: BTreeMap<Front, Arc<ServerConfig>>,
     connections: Vec<Connection>,
 }
 
@@ -326,17 +441,23 @@ impl Network {
             rng,
             network: SimNetwork::new(ROOM, ROOM),
             backends: BTreeMap::new(),
+            servers: BTreeMap::new(),
             connections: Vec::new(),
         })))
     }
 
     pub fn behaviour(&self, endpoint: &Endpoint) -> Option<Behaviour> {
+        self.backend(endpoint).map(|(behaviour, _)| behaviour)
+    }
+
+    pub fn backend(&self, endpoint: &Endpoint) -> Option<(Behaviour, Front)> {
         self.0.borrow().backends.get(endpoint).copied()
     }
 
     /// Change what the backend at `endpoint` does with the connections to come.
-    pub fn behave(&self, endpoint: Endpoint, behaviour: Behaviour) {
-        self.0.borrow_mut().backends.insert(endpoint, behaviour);
+    pub fn behave(&self, endpoint: Endpoint, behaviour: Behaviour, front: Front) {
+        let backends = &mut self.0.borrow_mut().backends;
+        backends.insert(endpoint, (behaviour, front));
     }
 
     /// Read something of the connections, in the order they were asked for.
@@ -403,10 +524,12 @@ impl Network {
 
     /// What the backend at `endpoint` will do with the connection that a probe
     /// asks for.
-    fn plan(&self, endpoint: &Endpoint) -> Plan {
+    fn plan(&self, endpoint: &Endpoint) -> (Front, Plan) {
         let state = &mut *self.0.borrow_mut();
-        let behaviour = state.backends.get(endpoint).copied();
-        Plan::draw(behaviour.unwrap_or(Behaviour::NoRoute), &mut state.rng)
+        let backend = state.backends.get(endpoint).copied();
+        let (behaviour, front) = backend.expect("the walk placed them all");
+        let server = state.servers.entry(front).or_insert_with(|| front.server());
+        (front, Plan::draw(behaviour, server, &mut state.rng))
     }
 
     /// Check that a token names no connection that a probe holds.
@@ -426,8 +549,9 @@ impl transport::Network for Network {
             Some(path) => Endpoint::Unix(path.to_owned()),
             None => Endpoint::Tcp(address),
         };
-        let mut plan = self.plan(&endpoint);
+        let (front, mut plan) = self.plan(&endpoint);
         let state = &mut *self.0.borrow_mut();
+        let mut room = ROOM;
         let dialed = match plan.opening {
             Opening::Impossible | Opening::Unsent => Err(ErrorKind::NetworkUnreachable.into()),
             // A UNIX socket answers at once.
@@ -435,7 +559,7 @@ impl transport::Network for Network {
                 Err(ErrorKind::ConnectionRefused.into())
             }
             _ => {
-                let room = plan.rooms.pop_front().unwrap_or(ROOM);
+                room = plan.rooms.pop_front().unwrap_or(ROOM);
                 state.network.set_buffers(room, ROOM);
                 state.network.dial(address, unix_path)
             }
@@ -445,7 +569,8 @@ impl transport::Network for Network {
             Ok(stream) => Socket::Stream(stream.id()),
             Err(_) => Socket::Missing,
         };
-        let mut connection = Connection::new(endpoint, socket, plan);
+        let mut connection = Connection::new(endpoint, socket, front, plan);
+        connection.room = room;
         if opening == Opening::Unwatched {
             state.network.fail_next_registration(ErrorKind::StorageFull);
         }
@@ -491,7 +616,7 @@ impl UdpProbeNetwork for Network {
 
     fn connect_datagram(&self, address: SocketAddr) -> io::Result<Datagram> {
         let endpoint = Endpoint::Udp(address);
-        let plan = self.plan(&endpoint);
+        let (front, plan) = self.plan(&endpoint);
         let connections = &mut self.0.borrow_mut().connections;
         let is_possible = plan.opening != Opening::Impossible;
         let socket = if is_possible {
@@ -507,7 +632,7 @@ impl UdpProbeNetwork for Network {
             plan.opening,
             Opening::Impossible | Opening::Unsent | Opening::Unwatched
         );
-        let mut connection = Connection::new(endpoint, socket, plan);
+        let mut connection = Connection::new(endpoint, socket, front, plan);
         connection.accepted = fails.then_some(false);
         connections.push(connection);
         if is_possible {

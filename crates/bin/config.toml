@@ -1001,6 +1001,19 @@ backends = [
 # port = 9090            # both modes: probe this port on the backend's IP
 #                        # address, 1-65535 (default: the backend's data port);
 #                        # refused for a cluster with a `unix_path` backend
+# tls = true             # both modes: probe inside TLS, an HTTPS request with
+#                        # "HTTP", a TLS handshake with "TCP" (default: false).
+#                        # The four keys below need it
+# sni = "app.internal"   # the DNS name the certificate must be valid for, also
+#                        # sent as SNI and Host (default: the certificate must
+#                        # be valid for the IP address of each backend)
+# ca_file = "/etc/sozu/backends-ca.pem" # PEM file of the authorities to trust,
+#                        # 64 KiB at most (default: the authorities that the
+#                        # system trusts, read when a worker starts)
+# verify = "required"    # or "none": accept any certificate; refused with
+#                        # ca_file and with headers (default: "required")
+# alpn = "h2"            # HTTP mode only: "h2" or "http/1.1" (default: the
+#                        # version that `http2` gives to the cluster)
 #
 # HTTP mode only (refused with mode = "TCP"): custom request headers, sent in
 # this order, at most 32. Each table takes `name` and `value_file` and nothing
@@ -1015,9 +1028,9 @@ backends = [
 # health check sends no probe until `sozu cluster health-check set ...
 # --header-file NAME=PATH` re-injects the same ordered headers. Release 2.3.1
 # refuses a configuration that holds these tables.
-# The probe is plain HTTP/1.1 or h2c, not encrypted: use a dedicated,
-# least-privilege, probe-only credential and a protected network path to the
-# backend. See doc/health_checks.md#custom-request-headers.
+# Without `tls = true` the probe is plain HTTP/1.1 or h2c, not encrypted: then
+# keep a protected network path to the backend. Use a dedicated,
+# least-privilege, probe-only credential in both cases. See doc/health_checks.md#custom-request-headers.
 # [[clusters.MyCluster.health_check.headers]]
 # name = "Authorization"
 # value_file = "/run/secrets/sozu-probe-authorization"

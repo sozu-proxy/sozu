@@ -381,6 +381,22 @@ impl std::fmt::Debug for command::HealthCheckHeader {
     }
 }
 
+/// `Debug` never prints the certificates: they are long, and a refused order
+/// may hold a private key given in their place.
+impl std::fmt::Debug for command::BackendTlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let server_name = self.server_name.as_deref();
+        f.debug_struct("BackendTlsConfig")
+            .field(
+                "server_name",
+                &server_name.map(|name| bounded_health_check_header_name(name).0),
+            )
+            .field("verification", &self.verification)
+            .field("ca_certificates_len", &self.ca_certificates.len())
+            .finish()
+    }
+}
+
 /// The ingress value is a secret: `Debug` prints a bounded name and a fixed
 /// placeholder, never the bytes and never their length.
 impl std::fmt::Debug for command::HealthCheckHeaderValue {

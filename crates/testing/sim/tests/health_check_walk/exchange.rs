@@ -47,14 +47,15 @@ impl Request {
         bytes.starts_with(PREFACE)
     }
 
-    /// Read a whole request, or `None` when some of it is missing.
+    /// Read a whole request, or `None` when some of it is missing. It is `secure` when
+    /// it came inside TLS.
     ///
     /// # Panics
     ///
     /// When it can no longer become the request of a probe.
-    pub fn read(bytes: &[u8]) -> Option<Self> {
+    pub fn read(bytes: &[u8], secure: bool) -> Option<Self> {
         if let Some(frames) = bytes.strip_prefix(PREFACE) {
-            Self::read_http2(frames)
+            Self::read_http2(frames, secure)
         } else if PREFACE.starts_with(bytes) {
             None
         } else {
@@ -85,7 +86,7 @@ impl Request {
         })
     }
 
-    fn read_http2(mut frames: &[u8]) -> Option<Self> {
+    fn read_http2(mut frames: &[u8], secure: bool) -> Option<Self> {
         let settings = read_frame(&mut frames)?;
         assert_eq!(
             settings,
@@ -109,7 +110,11 @@ impl Request {
             field.1
         };
         let method = pseudo(":method");
-        assert_eq!(pseudo(":scheme"), "http");
+        if secure {
+            assert_eq!(pseudo(":scheme"), "https");
+        } else {
+            assert_eq!(pseudo(":scheme"), "http");
+        }
         Some(Request {
             http2: true,
             method,

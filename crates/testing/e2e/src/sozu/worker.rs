@@ -1,10 +1,12 @@
 use std::{
     net::SocketAddr,
     os::unix::prelude::{AsRawFd, FromRawFd, IntoRawFd},
+    sync::Arc,
     thread::{self, JoinHandle},
 };
 
 use mio::net::UnixStream;
+use rustls::RootCertStore;
 use sozu::server::Server;
 use sozu_command::{
     channel::Channel,
@@ -145,7 +147,20 @@ impl Worker {
         listeners: &Listeners,
         state: ConfigState,
     ) -> Self {
-        Self::spawn_worker(name.into(), config, listeners, state, None)
+        Self::spawn_worker(name.into(), config, listeners, state, None, None)
+    }
+
+    /// [`Worker::start_new_worker`] on a system that trusts `system_roots`. The others
+    /// trust what the machine that runs the suite does.
+    pub fn start_new_worker_trusting<S: Into<String>>(
+        name: S,
+        config: ServerConfig,
+        listeners: &Listeners,
+        state: ConfigState,
+        system_roots: Arc<RootCertStore>,
+    ) -> Self {
+        let roots = Some(system_roots);
+        Self::spawn_worker(name.into(), config, listeners, state, None, roots)
     }
 
     /// [`Worker::start_new_worker`] with the worker thread's log target and
@@ -193,10 +208,12 @@ impl Worker {
             listeners,
             state,
             Some((log_target.to_owned(), log_spec.to_owned())),
+            None,
         )
     }
 
-    /// Shared body of [`Worker::start_new_worker`] and
+    /// Shared body of [`Worker::start_new_worker`],
+    /// [`Worker::start_new_worker_trusting`] and
     /// [`Worker::start_new_worker_with_logging`]. `logging` is `None` for the
     /// historical `setup_default_logging(false, "error", ...)` call and
     /// `Some((target, spec))` for an explicit override.
@@ -206,6 +223,7 @@ impl Worker {
         listeners: &Listeners,
         state: ConfigState,
         logging: Option<(String, String)>,
+        system_roots: Option<Arc<RootCertStore>>,
     ) -> Self {
         let (scm_main_to_worker, scm_worker_to_main) =
             UnixStream::pair().expect("could not create unix stream pair");
@@ -257,6 +275,9 @@ impl Worker {
                 false,
             )
             .expect("could not create sozu worker");
+            if let Some(roots) = system_roots {
+                server.replace_system_roots(roots);
+            }
             server.run();
             println!("{thread_name} STOPPED");
         });

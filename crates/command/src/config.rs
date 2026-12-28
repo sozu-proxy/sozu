@@ -65,17 +65,17 @@ use crate::{
     listener_key::{InterfaceError, ListenerKey, validate_listener_interface},
     logging::{AccessLogFormat, LogSpecParseError, read_logging_spec},
     proto::command::{
-        ActivateListener, AddBackend, AddCertificate, CertificateAndKey, ClientAuthMode, Cluster,
-        CustomHttpAnswers, ForwardedHeaders, Header, HeaderMatchKind, HeaderPosition,
-        HeaderPredicate, HealthCheckConfig, HealthCheckHeader, HealthCheckHeaderValue,
-        HealthCheckMethod, HealthCheckMode, HstsConfig, HttpListenerConfig, HttpStatusRange,
-        HttpsListenerConfig, ListenerType, LoadBalancingAlgorithms, LoadBalancingParams,
-        LoadMetric, MetricDetail, MetricsConfiguration, ObserveMode, OnError, PathRule,
-        ProtobufAccessLogFormat, ProxyProtocolConfig, RedirectPolicy, RedirectScheme, Request,
-        RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend, RulePosition, ServerConfig,
-        ServerMetricsConfig, ShardMode, SocketAddress, TcpListenerConfig, TlsVersion,
-        UdpAffinityKey, UdpClusterConfig, UdpHealthConfig, UdpHealthMode, UdpListenerConfig,
-        WorkerRequest, request::RequestType,
+        ActivateListener, AddBackend, AddCertificate, BackendTlsConfig, BackendTlsVerification,
+        CertificateAndKey, ClientAuthMode, Cluster, CustomHttpAnswers, ForwardedHeaders, Header,
+        HeaderMatchKind, HeaderPosition, HeaderPredicate, HealthCheckAlpn, HealthCheckConfig,
+        HealthCheckHeader, HealthCheckHeaderValue, HealthCheckMethod, HealthCheckMode, HstsConfig,
+        HttpListenerConfig, HttpStatusRange, HttpsListenerConfig, ListenerType,
+        LoadBalancingAlgorithms, LoadBalancingParams, LoadMetric, MetricDetail,
+        MetricsConfiguration, ObserveMode, OnError, PathRule, ProtobufAccessLogFormat,
+        ProxyProtocolConfig, RedirectPolicy, RedirectScheme, Request, RequestHttpFrontend,
+        RequestTcpFrontend, RequestUdpFrontend, RulePosition, ServerConfig, ServerMetricsConfig,
+        ShardMode, SocketAddress, TcpListenerConfig, TlsVersion, UdpAffinityKey, UdpClusterConfig,
+        UdpHealthConfig, UdpHealthMode, UdpListenerConfig, WorkerRequest, request::RequestType,
     },
     trusted_sources::{TrustedSourceError, TrustedSources},
 };
@@ -478,6 +478,11 @@ pub const HEALTH_CHECK_VALUE_FILE_UNSUPPORTED: &str = "health check header value
 /// one cluster: `port` names a TCP port on a backend IP, which a UNIX socket
 /// does not have, so the probe endpoint would be ambiguous.
 pub const HEALTH_CHECK_PORT_UNIX_REFUSED: &str = "health_check.port targets a backend IP address and cannot be combined with a unix_path backend; unset the probe port or the unix_path";
+
+/// Why a health check that verifies the IP address of its backends and a
+/// backend with a `unix_path` never meet in one cluster: a UNIX socket has no
+/// address for a certificate to name.
+pub const HEALTH_CHECK_TLS_IP_UNIX_REFUSED: &str = "health_check.tls without a server name verifies the backend IP address, which a unix_path backend does not have; set the server name (sni), or unset the unix_path";
 
 /// Why an `EQUALS_PATH` frontend may not hold a `?` in its `path`: the kind
 /// compares its value with the request path up to its first `?`
@@ -3602,7 +3607,8 @@ pub struct FileHealthCheckConfig {
     #[serde(default)]
     pub expected_status: u32,
     /// Probe mode, parsed in SCREAMING_SNAKE_CASE: `"HTTP"` (the default)
-    /// or `"TCP"`.
+    /// or `"TCP"`. The TLS modes are not written here: `tls = true` selects
+    /// the one that matches.
     #[serde(default)]
     pub mode: Option<HealthCheckMode>,
     /// HTTP mode: statuses that count as healthy, each one of `"200"`,
@@ -3623,6 +3629,151 @@ pub struct FileHealthCheckConfig {
     /// sends `GET`; refused in `TCP` mode, which sends no request.
     #[serde(default)]
     pub method: Option<HealthCheckMethod>,
+    /// Probe inside TLS: `"HTTP"` becomes HTTPS, and `"TCP"` a TLS handshake.
+    #[serde(default)]
+    pub tls: bool,
+    /// With `tls`: the name the certificate must be valid for, also the SNI
+    /// and the `Host`. Unset verifies the IP address the probe dials.
+    #[serde(default)]
+    pub sni: Option<String>,
+    /// With `tls`: PEM file of the certificate authorities to trust. Read when
+    /// the configuration is loaded, and its contents sent in the order.
+    #[serde(default)]
+    pub ca_file: Option<String>,
+    /// With `tls`: `"required"` (the default) or `"none"`.
+    #[serde(default)]
+    pub verify: Option<HealthCheckVerify>,
+    /// With `tls` in HTTP mode: `"http/1.1"` or `"h2"`. Unset follows the
+    /// `http2` of the cluster.
+    #[serde(default)]
+    pub alpn: Option<HealthCheckAlpnName>,
+}
+
+/// Whether the TLS client of a probe verifies the backend's certificate, as
+/// the configuration file and the CLI spell it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HealthCheckVerify {
+    Required,
+    None,
+}
+
+/// The HTTP version of a probe inside TLS, spelled like its ALPN protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HealthCheckAlpnName {
+    #[serde(rename = "http/1.1")]
+    Http11,
+    #[serde(rename = "h2")]
+    H2,
+}
+
+impl From<HealthCheckAlpnName> for HealthCheckAlpn {
+    fn from(name: HealthCheckAlpnName) -> Self {
+        match name {
+            HealthCheckAlpnName::Http11 => HealthCheckAlpn::Http11,
+            HealthCheckAlpnName::H2 => HealthCheckAlpn::H2,
+        }
+    }
+}
+
+/// The TLS options of a health check, as an operator gives them in the
+/// configuration file or on the command line.
+#[derive(Default)]
+pub struct HealthCheckTlsOptions {
+    pub tls: bool,
+    pub sni: Option<String>,
+    /// The contents of `ca_file`, once read ([`read_health_check_ca_file`]). Only
+    /// its certificates are kept.
+    pub ca_certificates: Option<String>,
+    pub verify: Option<HealthCheckVerify>,
+    pub alpn: Option<HealthCheckAlpnName>,
+}
+
+impl HealthCheckTlsOptions {
+    /// Set the mode and the TLS fields of `config`, whose mode is the one the
+    /// operator wrote. Shared by the loader and the CLI, so that both refuse
+    /// the same combinations; [`validate_health_check_config`] has the rest.
+    pub fn apply_to(self, config: &mut HealthCheckConfig) -> Result<(), &'static str> {
+        let written = HealthCheckMode::try_from(config.mode)
+            .map_err(|_| "health check mode must be HTTP or TCP")?;
+        if !self.tls {
+            if self.sni.is_some()
+                || self.ca_certificates.is_some()
+                || self.verify.is_some()
+                || self.alpn.is_some()
+            {
+                return Err(
+                    "health check sni, ca_file, verify and alpn apply to a probe inside TLS: \
+                     set tls = true (--tls)",
+                );
+            }
+            debug_assert!(config.tls.is_none() && config.alpn.is_none());
+        }
+        let mode = match written {
+            HealthCheckMode::Http if self.tls => HealthCheckMode::Https,
+            HealthCheckMode::Tcp if self.tls => HealthCheckMode::Tls,
+            HealthCheckMode::Http | HealthCheckMode::Tcp => return Ok(()),
+            HealthCheckMode::Https | HealthCheckMode::Tls => {
+                return Err(
+                    "health check mode is written HTTP or TCP: set tls = true (--tls) beside it \
+                     to probe inside TLS",
+                );
+            }
+        };
+        let verification = match (self.verify, &self.ca_certificates) {
+            (Some(HealthCheckVerify::None), Some(_)) => {
+                return Err("health check ca_file has no use with verify = \"none\": unset one");
+            }
+            (Some(HealthCheckVerify::None), None) => BackendTlsVerification::None,
+            (_, Some(_)) => BackendTlsVerification::CaCertificates,
+            (_, None) => BackendTlsVerification::SystemRoots,
+        };
+        let ca_certificates = self
+            .ca_certificates
+            .map(|contents| keep_ca_certificates(&contents))
+            .transpose()?;
+        config.mode = mode as i32;
+        config.alpn = self.alpn.map(|alpn| HealthCheckAlpn::from(alpn) as i32);
+        config.tls = Some(BackendTlsConfig {
+            server_name: self.sni,
+            verification: Some(verification as i32),
+            ca_certificates: ca_certificates.into_iter().collect(),
+        });
+        debug_assert!(config.mode != written as i32, "TLS has modes of its own");
+        Ok(())
+    }
+}
+
+/// What an operator should know of the identity a TLS probe verifies, when it
+/// is not a name they gave. `None` for every other health check.
+pub fn health_check_tls_notice(config: &HealthCheckConfig) -> Option<&'static str> {
+    let tls = config.tls.as_ref()?;
+    if tls.verification == Some(BackendTlsVerification::None as i32) {
+        return Some(
+            "the health check does not verify the backend certificate (verify = \"none\"): \
+             anyone who can answer in its place passes the probe",
+        );
+    }
+    if tls.server_name.is_some() {
+        return None;
+    }
+    Some(match (tls.verification(), config.headers.is_empty()) {
+        (BackendTlsVerification::SystemRoots, true) => {
+            "the health check has no sni and no ca_file, so it verifies the backend IP address \
+             with the authorities that the system trusts: any public authority can vouch for this \
+             address, which the certificate must have as an iPAddress subject alternative name"
+        }
+        (BackendTlsVerification::SystemRoots, false) => {
+            "the health check has no sni and no ca_file, so it verifies the backend IP address \
+             with the authorities that the system trusts, and sends header values to whoever \
+             answers there with a certificate for this address (an iPAddress subject alternative \
+             name) that any public authority vouches for: set sni, or ca_file"
+        }
+        _ => {
+            "the health check has no sni, so it verifies the backend IP address: the certificate \
+             must have it as an iPAddress subject alternative name"
+        }
+    })
 }
 
 /// One `[[clusters.<id>.health_check.headers]]` entry: a header name and the
@@ -3663,16 +3814,39 @@ impl FileHealthCheckConfig {
 
     /// The health check as metadata plus the ordered `value_file` references
     /// of its headers. The metadata names the headers and leaves every
-    /// fingerprint empty; names are validated, the files are not touched.
+    /// fingerprint empty; names are validated, the files of the values are not
+    /// touched. `ca_file` is read.
     pub fn to_parts(
         &self,
+    ) -> Result<(HealthCheckConfig, Vec<FileHealthCheckHeader>), &'static str> {
+        let ca_certificates = self
+            .load_ca_file()
+            .map_err(|_| "health check ca_file cannot be read")?;
+        self.to_parts_with(ca_certificates)
+    }
+
+    /// The contents of `ca_file`, if there is one.
+    fn load_ca_file(&self) -> Result<Option<String>, ConfigError> {
+        let read = |path: &String| {
+            read_health_check_ca_file(Path::new(path)).map_err(|io_error| ConfigError::FileRead {
+                path_to_read: path.to_owned(),
+                io_error,
+            })
+        };
+        self.ca_file.as_ref().map(read).transpose()
+    }
+
+    /// [`Self::to_parts`], with the contents of `ca_file` already read.
+    fn to_parts_with(
+        &self,
+        ca_certificates: Option<String>,
     ) -> Result<(HealthCheckConfig, Vec<FileHealthCheckHeader>), &'static str> {
         let accepted_statuses = self
             .accepted_statuses
             .iter()
             .map(|spec| parse_http_status_range(spec))
             .collect::<Result<Vec<_>, _>>()?;
-        let proto = HealthCheckConfig {
+        let mut proto = HealthCheckConfig {
             uri: self.uri.to_owned(),
             interval: self.interval,
             timeout: self.timeout,
@@ -3691,7 +3865,22 @@ impl FileHealthCheckConfig {
                 })
                 .collect(),
             method: self.method.map(|method| method as i32),
+            tls: None,
+            alpn: None,
         };
+        HealthCheckTlsOptions {
+            tls: self.tls,
+            sni: self.sni.to_owned(),
+            ca_certificates,
+            verify: self.verify,
+            alpn: self.alpn,
+        }
+        .apply_to(&mut proto)?;
+        debug_assert_eq!(
+            proto.tls.is_some(),
+            self.tls,
+            "a proto config has a TLS client iff the file asks for TLS"
+        );
         // POST: the proto mirrors the file config exactly — the URI and all
         // timing knobs are carried through verbatim (no clamping or defaulting
         // happens at this layer; defaults are applied by serde at parse time).
@@ -3916,12 +4105,46 @@ fn hpack_string_length_bytes(length: usize) -> usize {
     }
 }
 
-/// Upper bound of the HPACK block the h2c probe encodes for `cfg`: the
+/// Most bytes of PEM a health check may carry in `tls.ca_certificates`. The
+/// certificates travel in every order that holds the check, whose frames are
+/// bounded, and a private authority needs a few KiB.
+pub const HEALTH_CHECK_MAX_CA_BYTES: usize = 64 * 1024;
+
+/// Longest `:authority` the HTTP/2 probe of `cfg` can name: its server name
+/// with any port, or the address of a backend.
+fn health_check_max_authority_len(cfg: &HealthCheckConfig) -> usize {
+    cfg.tls
+        .as_ref()
+        .and_then(|tls| tls.server_name.as_ref())
+        .map_or(HEALTH_CHECK_MAX_AUTHORITY_LEN, |name| {
+            name.len() + ":65535".len()
+        })
+}
+
+/// Whether the probes of `cfg` hold the certificate of a backend against the
+/// IP address they dial, which a `unix_path` backend does not have.
+pub fn health_check_verifies_backend_ip(cfg: &HealthCheckConfig) -> bool {
+    cfg.tls.as_ref().is_some_and(|tls| {
+        tls.server_name.is_none() && tls.verification != Some(BackendTlsVerification::None as i32)
+    })
+}
+
+/// Why no backend of a cluster checked by `cfg` may have a `unix_path`, or
+/// `None` when they may.
+pub fn health_check_unix_refusal(cfg: &HealthCheckConfig) -> Option<&'static str> {
+    if cfg.port.is_some() {
+        return Some(HEALTH_CHECK_PORT_UNIX_REFUSED);
+    }
+    health_check_verifies_backend_ip(cfg).then_some(HEALTH_CHECK_TLS_IP_UNIX_REFUSED)
+}
+
+/// Upper bound of the HPACK block the HTTP/2 probe encodes for `cfg`: the
 /// four pseudo-headers with the longest possible `:authority`, then every
 /// custom field as a literal with a new name (flag byte, the two string
 /// lengths, name, value), none Huffman coded.
 pub fn health_check_hpack_upper_bound(cfg: &HealthCheckConfig, value_lens: &[usize]) -> usize {
-    // `:method GET` and `:scheme http` are static-table entries, one byte each.
+    // `:method GET`, `:scheme http` and `:scheme https` are static-table
+    // entries, one byte each.
     let mut bound = 2;
     // `:method HEAD` is not: an indexed name plus the literal value.
     if cfg.method() == HealthCheckMethod::Head {
@@ -3929,10 +4152,9 @@ pub fn health_check_hpack_upper_bound(cfg: &HealthCheckConfig, value_lens: &[usi
     }
     // `:path`: an indexed name, or the whole `/` entry, plus the literal URI.
     bound += 1 + hpack_string_length_bytes(cfg.uri.len()) + cfg.uri.len();
-    // `:authority`: an indexed name plus the literal address.
-    bound += 1
-        + hpack_string_length_bytes(HEALTH_CHECK_MAX_AUTHORITY_LEN)
-        + HEALTH_CHECK_MAX_AUTHORITY_LEN;
+    // `:authority`: an indexed name plus the literal address or server name.
+    let authority_len = health_check_max_authority_len(cfg);
+    bound += 1 + hpack_string_length_bytes(authority_len) + authority_len;
     for (header, value_len) in cfg.headers.iter().zip(value_lens) {
         bound += 1
             + hpack_string_length_bytes(header.name.len())
@@ -3972,8 +4194,29 @@ fn validate_health_check_headers(
     if cfg.headers.is_empty() {
         return Ok(());
     }
-    if mode == HealthCheckMode::Tcp {
-        return Err("health check headers apply to HTTP mode only: leave them unset with mode TCP");
+    match mode {
+        HealthCheckMode::Http | HealthCheckMode::Https => {}
+        HealthCheckMode::Tcp => {
+            return Err(
+                "health check headers apply to HTTP mode only: leave them unset with mode TCP",
+            );
+        }
+        HealthCheckMode::Tls => {
+            return Err(
+                "health check headers apply to HTTPS mode only: leave them unset with mode TLS",
+            );
+        }
+    }
+    // The values would go to whoever answers the probe.
+    if cfg
+        .tls
+        .as_ref()
+        .is_some_and(|tls| tls.verification == Some(BackendTlsVerification::None as i32))
+    {
+        return Err(
+            "health check headers need a verified backend certificate: they cannot be combined \
+             with verify = \"none\"",
+        );
     }
     if cfg.headers.len() > HEALTH_CHECK_MAX_HEADERS {
         return Err("health check carries more than 32 headers");
@@ -4046,15 +4289,250 @@ pub fn validate_health_check_header_values(
     Ok(())
 }
 
+/// Whether `name` is a DNS name a TLS client can verify a certificate against
+/// and send as SNI: labels of 1 to 63 letters, digits, `-` and `_`, neither
+/// beginning nor ending with `-`, 253 bytes at most. The last label is not a
+/// number, so no IPv4 address passes. Nothing here that rustls would refuse:
+/// `sozu-lib` holds this rule against its `DnsName`.
+fn is_dns_server_name(name: &str) -> bool {
+    let is_label = |label: &str| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    let last_is_number = name
+        .rsplit('.')
+        .next()
+        .is_none_or(|label| label.bytes().all(|b| b.is_ascii_digit()));
+    let is_name = name.len() <= 253 && name.split('.').all(is_label) && !last_is_number;
+    debug_assert!(!is_name || name.parse::<std::net::IpAddr>().is_err());
+    debug_assert!(!is_name || !name.is_empty() && !name.contains('*'));
+    is_name
+}
+
+/// Read the `ca_file` of a health check, up to one byte over what
+/// [`HealthCheckTlsOptions::apply_to`] accepts, whatever the size of the file.
+pub fn read_health_check_ca_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut contents = String::new();
+    std::fs::File::open(path)?
+        .take(HEALTH_CHECK_MAX_CA_BYTES as u64 + 1)
+        .read_to_string(&mut contents)?;
+    debug_assert!(contents.len() <= HEALTH_CHECK_MAX_CA_BYTES + 1);
+    Ok(contents)
+}
+
+const CA_FILE_TOO_LARGE: &str =
+    "health check ca_file exceeds 65536 bytes: keep the authorities it needs";
+const NOT_A_CA_CERTIFICATE: &str =
+    "health check ca_file must hold PEM certificates that parse, and no other PEM block";
+
+/// Split a PEM text in the certificates it holds, armour included, and whether
+/// there is anything but blanks around them. Refused: a block of another kind, or
+/// one with anything but lines of base64 between its markers. They are still to be
+/// decoded.
+fn split_ca_certificates(pem: &str) -> Result<(Vec<&str>, bool), &'static str> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut blocks = Vec::new();
+    let mut is_commented = false;
+    let mut rest = pem;
+    loop {
+        let start = rest.find(BEGIN);
+        let around = &rest[..start.unwrap_or(rest.len())];
+        if around.contains("-----BEGIN") || around.contains("-----END") {
+            return Err(NOT_A_CA_CERTIFICATE);
+        }
+        is_commented |= !around.trim().is_empty();
+        let Some(start) = start else {
+            break;
+        };
+        let body = &rest[start + BEGIN.len()..];
+        let size = body.find(END).ok_or(NOT_A_CA_CERTIFICATE)?;
+        let body = &body[..size];
+        // The PEM reader ignores the rest of the first line, even in base64, and what
+        // follows any other end marker. Another reader ends a line at a lone `\r`.
+        let first = body.lines().next().unwrap_or_default();
+        let is_base64 = |b: u8| {
+            b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b' ' | b'\t' | b'\n')
+        };
+        if !first.trim().is_empty() || !body.replace("\r\n", "\n").bytes().all(is_base64) {
+            return Err(NOT_A_CA_CERTIFICATE);
+        }
+        let end = start + BEGIN.len() + size + END.len();
+        blocks.push(&rest[start..end]);
+        rest = &rest[end..];
+    }
+    debug_assert!(blocks.iter().all(|block| block.starts_with(BEGIN)));
+    debug_assert!(blocks.iter().map(|block| block.len()).sum::<usize>() <= pem.len());
+    Ok((blocks, is_commented))
+}
+
+/// The certificates of a `ca_file`, without the comments that many bundles have
+/// around them. What is kept is sent, saved and shown to whoever asks for the
+/// cluster, so nothing else of the file may be in it.
+fn keep_ca_certificates(contents: &str) -> Result<String, &'static str> {
+    if contents.len() > HEALTH_CHECK_MAX_CA_BYTES {
+        return Err(CA_FILE_TOO_LARGE);
+    }
+    let (blocks, _) = split_ca_certificates(contents)?;
+    if blocks.is_empty() {
+        return Err(NOT_A_CA_CERTIFICATE);
+    }
+    let kept = blocks.join("\n") + "\n";
+    debug_assert!(!kept.is_empty(), "a block has its armour");
+    debug_assert!(kept.len() <= contents.len() + blocks.len());
+    Ok(kept)
+}
+
+/// Check that `certificates` are PEM certificates and nothing else, within
+/// [`HEALTH_CHECK_MAX_CA_BYTES`]. Diagnostics are static: what an operator
+/// gives by mistake may be a private key.
+fn validate_health_check_ca_certificates(certificates: &[String]) -> Result<(), &'static str> {
+    let size = certificates
+        .iter()
+        .fold(0usize, |sum, pem| sum.saturating_add(pem.len()));
+    if size > HEALTH_CHECK_MAX_CA_BYTES {
+        return Err(CA_FILE_TOO_LARGE);
+    }
+    for pem in certificates {
+        // The PEM reader skips what is around the blocks, and a block whose first line
+        // is indented: they would be stored, saved and shown unseen.
+        let (blocks, is_commented) = split_ca_certificates(pem)?;
+        if is_commented || blocks.is_empty() {
+            return Err(NOT_A_CA_CERTIFICATE);
+        }
+        let mut parsed = 0;
+        for block in x509_parser::pem::Pem::iter_from_buffer(pem.as_bytes()) {
+            let block = block.map_err(|_| NOT_A_CA_CERTIFICATE)?;
+            let parses = block.label == "CERTIFICATE"
+                && x509_parser::parse_x509_certificate(&block.contents)
+                    .is_ok_and(|(rest, _)| rest.is_empty());
+            if !parses {
+                return Err(NOT_A_CA_CERTIFICATE);
+            }
+            parsed += 1;
+        }
+        if parsed != blocks.len() {
+            return Err(NOT_A_CA_CERTIFICATE);
+        }
+    }
+    debug_assert!(size <= HEALTH_CHECK_MAX_CA_BYTES);
+    Ok(())
+}
+
+/// What stands for one certificate in an answer that leaves them out
+/// ([`redact_ca_certificates`]). It is no certificate: a check that holds it is
+/// refused, never applied without its authorities.
+const REDACTED_CA_CERTIFICATE: &str = "<redacted certificate>";
+
+/// Replace every certificate of `config` with a placeholder, for the answers
+/// that hold the check of many clusters or of many workers: 64 KiB each would
+/// overflow the largest frame of the command socket.
+pub fn redact_ca_certificates(config: &mut HealthCheckConfig) {
+    if let Some(tls) = &mut config.tls {
+        let count = count_ca_certificates(&tls.ca_certificates);
+        tls.ca_certificates = vec![REDACTED_CA_CERTIFICATE.to_owned(); count];
+        debug_assert_eq!(count_ca_certificates(&tls.ca_certificates), count);
+    }
+}
+
+/// How many certificates `ca_certificates` holds, redacted or not.
+pub(crate) fn count_ca_certificates(ca_certificates: &[String]) -> usize {
+    ca_certificates
+        .iter()
+        .map(|pem| match pem.as_str() {
+            REDACTED_CA_CERTIFICATE => 1,
+            pem => pem.matches("-----BEGIN CERTIFICATE-----").count(),
+        })
+        .sum()
+}
+
+/// Validate the `tls` and `alpn` fields of a health check in `mode`. Numbers
+/// are checked before use: a generated getter reads an unknown one as the
+/// default.
+fn validate_health_check_tls(
+    cfg: &HealthCheckConfig,
+    mode: HealthCheckMode,
+) -> Result<(), &'static str> {
+    let is_known_alpn = cfg
+        .alpn
+        .is_none_or(|alpn| HealthCheckAlpn::try_from(alpn).is_ok());
+    if !is_known_alpn {
+        return Err("health check alpn must be http/1.1 or h2");
+    }
+    let tls = match (mode, &cfg.tls) {
+        (HealthCheckMode::Http | HealthCheckMode::Tcp, None) => None,
+        (HealthCheckMode::Https | HealthCheckMode::Tls, Some(tls)) => Some(tls),
+        (HealthCheckMode::Http | HealthCheckMode::Tcp, Some(_)) => {
+            return Err("health check tls applies to modes HTTPS and TLS only");
+        }
+        (HealthCheckMode::Https | HealthCheckMode::Tls, None) => {
+            return Err("health check modes HTTPS and TLS need tls");
+        }
+    };
+    if cfg.alpn.is_some() && mode != HealthCheckMode::Https {
+        return Err("health check alpn applies to an HTTP probe inside TLS only: unset it");
+    }
+    let Some(tls) = tls else {
+        return Ok(());
+    };
+    if tls
+        .server_name
+        .as_ref()
+        .is_some_and(|name| !is_dns_server_name(name))
+    {
+        return Err(
+            "health check sni must be a DNS name, without a wildcard nor a trailing dot; leave it \
+             unset to verify the backend IP address",
+        );
+    }
+    let verification = match tls.verification {
+        None => BackendTlsVerification::SystemRoots,
+        Some(number) => BackendTlsVerification::try_from(number)
+            .map_err(|_| "health check TLS verification is unknown")?,
+    };
+    match verification {
+        BackendTlsVerification::SystemRoots => {
+            if !tls.ca_certificates.is_empty() {
+                return Err("health check ca_certificates need verification CA_CERTIFICATES");
+            }
+        }
+        BackendTlsVerification::CaCertificates => {
+            if tls.ca_certificates.is_empty() {
+                return Err("health check TLS verification needs ca_certificates");
+            }
+            validate_health_check_ca_certificates(&tls.ca_certificates)?;
+        }
+        BackendTlsVerification::None => {
+            if !tls.ca_certificates.is_empty() {
+                return Err("health check ca_file has no use with verify = \"none\": unset one");
+            }
+        }
+    }
+    debug_assert!(matches!(
+        mode,
+        HealthCheckMode::Https | HealthCheckMode::Tls
+    ));
+    debug_assert_eq!(
+        tls.ca_certificates.is_empty(),
+        verification != BackendTlsVerification::CaCertificates
+    );
+    Ok(())
+}
+
 /// Validate a [`HealthCheckConfig`] for the rules every layer relies on:
 /// a known probe mode, strict positive thresholds, a URI that cannot
 /// smuggle a second HTTP message on the wire (RFC 9110 §5.1 —
 /// request-target; the leading `/` is only required in HTTP mode, the
 /// only one that sends it), accepted status ranges within `100..=599`,
 /// at most one of `expected_status` / `accepted_statuses`, neither in
-/// TCP mode, which judges no status, a known `method`, unset in TCP mode,
-/// which sends no request, and a probe `port`, when set, within
-/// `1..=65535`. Used by
+/// TCP or TLS mode, which judge no status, a known `method`, unset in TCP and
+/// TLS modes, which send no request, a TLS client exactly in the modes that
+/// have one, and a probe `port`, when set, within `1..=65535`. Used by
 /// the CLI request builder and the worker `SetHealthCheck` handler so
 /// off-channel inputs (TOML reload, third-party clients) are
 /// constrained the same way as `sozu cluster health-check set`.
@@ -4064,7 +4542,11 @@ pub fn validate_health_check_header_values(
 /// CLI output / worker error responses where the message is the value.
 pub fn validate_health_check_config(cfg: &HealthCheckConfig) -> Result<(), &'static str> {
     let Ok(mode) = HealthCheckMode::try_from(cfg.mode) else {
-        return Err("health check mode must be HTTP or TCP");
+        return Err("health check mode must be HTTP, TCP, HTTPS or TLS");
+    };
+    let sends_request = match mode {
+        HealthCheckMode::Http | HealthCheckMode::Https => true,
+        HealthCheckMode::Tcp | HealthCheckMode::Tls => false,
     };
     if cfg.interval == 0 {
         return Err("health check interval must be > 0");
@@ -4078,11 +4560,11 @@ pub fn validate_health_check_config(cfg: &HealthCheckConfig) -> Result<(), &'sta
     if cfg.unhealthy_threshold == 0 {
         return Err("health check unhealthy_threshold must be > 0");
     }
-    // The URI only reaches the wire in HTTP mode; TCP mode ignores it and
-    // may leave it empty. The control-byte check below still applies, so a
+    // The URI only reaches the wire in a request; TCP and TLS modes ignore it
+    // and may leave it empty. The control-byte check below still applies, so a
     // stored config never carries a URI that would smuggle a second message
     // if displayed or later reused.
-    if mode == HealthCheckMode::Http && !cfg.uri.starts_with('/') {
+    if sends_request && !cfg.uri.starts_with('/') {
         return Err("health check URI must start with '/'");
     }
     if cfg
@@ -4101,27 +4583,45 @@ pub fn validate_health_check_config(cfg: &HealthCheckConfig) -> Result<(), &'sta
              set at most one",
         );
     }
-    // A TCP probe judges no status: a status field set beside it would read
-    // as a constraint the probe silently does not apply.
-    if mode == HealthCheckMode::Tcp
-        && (cfg.expected_status != 0 || !cfg.accepted_statuses.is_empty())
-    {
-        return Err(
-            "health check expected_status and accepted_statuses apply to HTTP mode only: \
-             leave them unset with mode TCP",
-        );
+    // A TCP or TLS probe judges no status: a status field set beside it would
+    // read as a constraint the probe silently does not apply.
+    if cfg.expected_status != 0 || !cfg.accepted_statuses.is_empty() {
+        match mode {
+            HealthCheckMode::Http | HealthCheckMode::Https => {}
+            HealthCheckMode::Tcp => {
+                return Err(
+                    "health check expected_status and accepted_statuses apply to HTTP mode only: \
+                     leave them unset with mode TCP",
+                );
+            }
+            HealthCheckMode::Tls => {
+                return Err(
+                    "health check expected_status and accepted_statuses apply to HTTPS mode only: \
+                     leave them unset with mode TLS",
+                );
+            }
+        }
     }
     // Checked on the number: the generated getter reads an unknown one as GET.
     if let Some(method) = cfg.method {
         if HealthCheckMethod::try_from(method).is_err() {
             return Err("health check method must be GET or HEAD");
         }
-        if mode == HealthCheckMode::Tcp {
-            return Err(
-                "health check method applies to HTTP mode only: leave it unset with mode TCP",
-            );
+        match mode {
+            HealthCheckMode::Http | HealthCheckMode::Https => {}
+            HealthCheckMode::Tcp => {
+                return Err(
+                    "health check method applies to HTTP mode only: leave it unset with mode TCP",
+                );
+            }
+            HealthCheckMode::Tls => {
+                return Err(
+                    "health check method applies to HTTPS mode only: leave it unset with mode TLS",
+                );
+            }
         }
     }
+    validate_health_check_tls(cfg, mode)?;
     // The probe dials `ip:port`: 0 names no port, and a TCP port is 16 bits.
     if cfg
         .port
@@ -4143,7 +4643,7 @@ pub fn validate_health_check_config(cfg: &HealthCheckConfig) -> Result<(), &'sta
         "validated health-check thresholds must all be strictly positive"
     );
     debug_assert!(
-        mode == HealthCheckMode::Tcp || cfg.uri.starts_with('/'),
+        !sends_request || cfg.uri.starts_with('/'),
         "a validated HTTP health-check URI must be an absolute path"
     );
     debug_assert!(
@@ -4151,20 +4651,23 @@ pub fn validate_health_check_config(cfg: &HealthCheckConfig) -> Result<(), &'sta
         "a validated health check sets at most one of expected_status and accepted_statuses"
     );
     debug_assert!(
-        mode == HealthCheckMode::Http
-            || (cfg.expected_status == 0 && cfg.accepted_statuses.is_empty()),
-        "a validated TCP health check sets no status field"
+        sends_request || (cfg.expected_status == 0 && cfg.accepted_statuses.is_empty()),
+        "a validated health check without a request sets no status field"
     );
     debug_assert!(
         cfg.method
-            .is_none_or(|method| mode == HealthCheckMode::Http
-                && HealthCheckMethod::try_from(method).is_ok()),
-        "a validated method is a known one, on an HTTP health check"
+            .is_none_or(|method| sends_request && HealthCheckMethod::try_from(method).is_ok()),
+        "a validated method is a known one, on a health check that sends a request"
     );
     debug_assert!(
         cfg.port
             .is_none_or(|port| port != 0 && u16::try_from(port).is_ok()),
         "a validated health-check probe port is a non-zero 16-bit port"
+    );
+    debug_assert_eq!(
+        cfg.tls.is_some(),
+        matches!(mode, HealthCheckMode::Https | HealthCheckMode::Tls),
+        "a validated health check has a TLS client iff its mode is a TLS one"
     );
     Ok(())
 }
@@ -4674,10 +5177,14 @@ impl FileClusterConfig {
         }
         // POST: every file entry yields at least one backend when resolving.
         debug_assert!(resolver.is_none() || backends.len() >= self.backends.len());
+        let ca_certificates = match &self.health_check {
+            Some(health_check) => health_check.load_ca_file()?,
+            None => None,
+        };
         let (health_check, health_check_header_files) = match self
             .health_check
             .as_ref()
-            .map(FileHealthCheckConfig::to_parts)
+            .map(|health_check| health_check.to_parts_with(ca_certificates))
             .transpose()
             .map_err(|reason| ConfigError::InvalidHealthCheck {
                 cluster_id: cluster_id.to_owned(),
@@ -4689,13 +5196,18 @@ impl FileClusterConfig {
         validate_backend_unix_paths(cluster_id, &backends)?;
         // The file entries, not only the expanded backends: an entry DNS did
         // not expand (no resolver) still names a `unix_path`.
-        if health_check.as_ref().is_some_and(|hc| hc.port.is_some())
-            && self.backends.iter().any(|b| b.unix_path.is_some())
+        if let Some(reason) = health_check
+            .as_ref()
+            .and_then(health_check_unix_refusal)
+            .filter(|_| self.backends.iter().any(|b| b.unix_path.is_some()))
         {
             return Err(ConfigError::InvalidHealthCheck {
                 cluster_id: cluster_id.to_owned(),
-                reason: HEALTH_CHECK_PORT_UNIX_REFUSED,
+                reason,
             });
+        }
+        if let Some(notice) = health_check.as_ref().and_then(health_check_tls_notice) {
+            warn!("cluster {}: {}", cluster_id, notice);
         }
         match self.protocol {
             FileClusterProtocolConfig::Tcp => {
@@ -10725,6 +11237,8 @@ mod tests {
             port: None,
             headers: Vec::new(),
             method: None,
+            tls: None,
+            alpn: None,
         };
         assert_eq!(validate_health_check_config(&http), Ok(()));
 
@@ -10955,6 +11469,8 @@ mod tests {
                 })
                 .collect(),
             method: None,
+            tls: None,
+            alpn: None,
         }
     }
 
@@ -15464,5 +15980,495 @@ client_auth = "require"
             "the listener requires HTTP/2"
         );
         assert!(warnings("").is_empty());
+    }
+
+    /// A certificate, and a private key that is none.
+    fn health_check_pem(name: &str) -> String {
+        let path = format!("{}/../lib/assets/mtls/{name}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::read_to_string(path).expect("a test asset")
+    }
+
+    fn tls_check(mode: HealthCheckMode) -> HealthCheckConfig {
+        HealthCheckConfig {
+            mode: mode as i32,
+            tls: Some(BackendTlsConfig {
+                server_name: Some("app.internal".to_owned()),
+                verification: Some(BackendTlsVerification::CaCertificates as i32),
+                ca_certificates: vec![health_check_pem("ca-cert.pem")],
+            }),
+            ..health_check_with_headers(&[])
+        }
+    }
+
+    /// TO SEE THIS RED: return `Ok(())` at the head of
+    /// `validate_health_check_tls`, or drop a `Tls` arm of
+    /// `validate_health_check_config`.
+    #[test]
+    fn health_check_validation_covers_the_tls_modes() {
+        use HealthCheckMode::{Http, Https, Tcp, Tls};
+        type Edit = fn(&mut HealthCheckConfig);
+        fn tls(config: &mut HealthCheckConfig) -> &mut BackendTlsConfig {
+            config.tls.as_mut().expect("a TLS client")
+        }
+        let accepted: [(HealthCheckMode, Edit); 14] = [
+            (Https, |_| {}),
+            (Tls, |_| {}),
+            (Tls, |c| c.uri.clear()),
+            (Https, |c| tls(c).server_name = None),
+            (Tls, |c| tls(c).server_name = None),
+            (Https, |c| c.method = Some(1)),
+            (Https, |c| c.expected_status = 204),
+            (Https, |c| c.alpn = Some(HealthCheckAlpn::Http11 as i32)),
+            (Https, |c| c.alpn = Some(HealthCheckAlpn::H2 as i32)),
+            (Https, |c| c.port = Some(8443)),
+            (Tls, |c| {
+                tls(c).verification = Some(BackendTlsVerification::None as i32);
+                tls(c).ca_certificates.clear();
+            }),
+            (Https, |c| {
+                tls(c).verification = Some(BackendTlsVerification::SystemRoots as i32);
+                tls(c).ca_certificates.clear();
+            }),
+            (Tls, |c| {
+                tls(c).verification = None;
+                tls(c).ca_certificates.clear();
+            }),
+            (Https, |c| {
+                *tls(c) = BackendTlsConfig::default();
+                c.headers = health_check_with_headers(&[("Authorization", "")]).headers;
+            }),
+        ];
+        for (index, (mode, edit)) in accepted.into_iter().enumerate() {
+            let mut config = tls_check(mode);
+            edit(&mut config);
+            assert_eq!(
+                validate_health_check_config(&config),
+                Ok(()),
+                "{mode:?} {index}"
+            );
+        }
+
+        let header = |config: &mut HealthCheckConfig| {
+            config.headers = health_check_with_headers(&[("Authorization", "")]).headers;
+        };
+        let mut verified = tls_check(Https);
+        header(&mut verified);
+        assert_eq!(validate_health_check_config(&verified), Ok(()));
+
+        let refused: [(HealthCheckMode, Edit, &str); 27] = [
+            (Http, |_| {}, "tls applies to modes"),
+            (Tcp, |_| {}, "tls applies to modes"),
+            (Https, |c| c.tls = None, "need tls"),
+            (Tls, |c| c.tls = None, "need tls"),
+            (Https, |c| c.uri = "health".to_owned(), "start with"),
+            (Tls, |c| c.expected_status = 200, "HTTPS mode only"),
+            (
+                Tls,
+                |c| {
+                    c.accepted_statuses = vec![HttpStatusRange {
+                        start: 200,
+                        end: 200,
+                    }]
+                },
+                "HTTPS mode only",
+            ),
+            (Tls, |c| c.method = Some(0), "HTTPS mode only"),
+            (
+                Tls,
+                |c| c.headers = vec![HealthCheckHeader::default()],
+                "HTTPS mode only",
+            ),
+            (Tls, |c| c.alpn = Some(0), "alpn applies"),
+            (Http, |c| (c.tls, c.alpn) = (None, Some(0)), "alpn applies"),
+            (Tcp, |c| (c.tls, c.alpn) = (None, Some(1)), "alpn applies"),
+            (Https, |c| c.alpn = Some(2), "http/1.1 or h2"),
+            (Https, |c| c.method = Some(2), "GET or HEAD"),
+            (Https, |c| tls(c).verification = Some(3), "unknown"),
+            (Https, |c| tls(c).verification = Some(-1), "unknown"),
+            (Https, |c| tls(c).verification = Some(0), "CA_CERTIFICATES"),
+            (Tls, |c| tls(c).verification = None, "CA_CERTIFICATES"),
+            (Https, |c| tls(c).ca_certificates.clear(), "needs ca"),
+            (Https, |c| tls(c).verification = Some(2), "no use with"),
+            (
+                Https,
+                |c| tls(c).server_name = Some(String::new()),
+                "DNS name",
+            ),
+            (
+                Tls,
+                |c| tls(c).server_name = Some("10.0.0.1".to_owned()),
+                "DNS name",
+            ),
+            (
+                Https,
+                |c| tls(c).ca_certificates.push(String::new()),
+                "PEM certificates",
+            ),
+            (
+                Https,
+                |c| tls(c).ca_certificates.push(health_check_pem("ca-key.pem")),
+                "PEM certificates",
+            ),
+            (
+                Https,
+                |c| tls(c).ca_certificates[0].push_str(&health_check_pem("ca-key.pem")),
+                "PEM certificates",
+            ),
+            (
+                Https,
+                |c| tls(c).ca_certificates[0].push_str("-----BEGIN "),
+                "PEM certificates",
+            ),
+            (
+                Https,
+                |c| {
+                    let bundle = health_check_pem("ca-cert.pem").repeat(200);
+                    tls(c).ca_certificates = vec![bundle];
+                },
+                "65536 bytes",
+            ),
+        ];
+        for (index, (mode, edit, expected)) in refused.into_iter().enumerate() {
+            let mut config = tls_check(mode);
+            edit(&mut config);
+            let error = validate_health_check_config(&config)
+                .expect_err(&format!("{mode:?} {index} must be refused"));
+            assert!(error.contains(expected), "{mode:?} {index}: {error}");
+        }
+
+        let mut unknown = tls_check(Https);
+        unknown.mode = 4;
+        assert!(validate_health_check_config(&unknown).is_err());
+
+        let mut unverified = tls_check(Https);
+        tls(&mut unverified).verification = Some(BackendTlsVerification::None as i32);
+        tls(&mut unverified).ca_certificates.clear();
+        assert_eq!(validate_health_check_config(&unverified), Ok(()));
+        header(&mut unverified);
+        let error = validate_health_check_config(&unverified).unwrap_err();
+        assert!(error.contains("verified backend"), "{error}");
+    }
+
+    /// A certificate that is the PEM of something else, and one cut short, are
+    /// refused, and 64 KiB of certificates are the most that is accepted.
+    #[test]
+    fn health_check_ca_certificates_parse_and_stay_within_their_bound() {
+        let pem = health_check_pem("ca-cert.pem");
+        let check = |pem: &str| validate_health_check_ca_certificates(&[pem.to_owned()]);
+        assert_eq!(check(&pem), Ok(()));
+        assert_eq!(check(&pem.repeat(3)), Ok(()));
+        assert_eq!(check(&pem.replace('\n', "\r\n")), Ok(()));
+        let padded = |size: usize| format!("{}{pem}", "\n".repeat(size - pem.len()));
+        assert_eq!(check(&padded(HEALTH_CHECK_MAX_CA_BYTES)), Ok(()));
+        assert!(check(&padded(HEALTH_CHECK_MAX_CA_BYTES + 1)).is_err());
+        let halves = [
+            padded(HEALTH_CHECK_MAX_CA_BYTES / 2),
+            padded(HEALTH_CHECK_MAX_CA_BYTES / 2 + 1),
+        ];
+        assert!(validate_health_check_ca_certificates(&halves).is_err());
+
+        for wrong in [
+            String::new(),
+            "no certificate".to_owned(),
+            pem[..pem.len() / 2].to_owned(),
+            pem.replacen("MII", "AAA", 1),
+            pem.replace("CERTIFICATE", "PRIVATE KEY"),
+            health_check_pem("crl-current.pem"),
+            // The reader skips a block whose first line is indented.
+            format!("{pem} {}", health_check_pem("ca-key.pem")),
+            format!("{pem} {pem}"),
+            // Text that the reader ignores would come back in the answer to a query.
+            format!("# Bearer 91ab\n{pem}"),
+            format!("{pem}MC4CAQAwBQYDK2VwBCIEIA\n"),
+            pem.replacen("-----\n", "-----\nComment: Bearer 91ab\n\n", 1),
+            pem.replacen("-----\n", "-----Bearer91ab\n", 1),
+            pem.replacen("-----END", "-----END x\rBearer 91ab\n-----END", 1),
+            pem.replacen("\n-----END", "\r\n-----END x\nBearer 91ab\n-----END", 1),
+            pem.replacen("\n-----END", "\r\r\n-----END", 1),
+        ] {
+            assert!(check(&wrong).is_err(), "{} bytes", wrong.len());
+        }
+    }
+
+    /// A bundle has comments around its certificates, which are not sent. Another PEM
+    /// block refuses the whole file, and so does a file over the bound, which is not
+    /// read further.
+    ///
+    /// TO SEE THIS RED: send the contents of `ca_file` as they are in
+    /// `HealthCheckTlsOptions::apply_to`, or read the whole file.
+    #[test]
+    fn a_ca_file_only_gives_its_certificates() {
+        let pem = health_check_pem("ca-cert.pem");
+        let apply = |contents: &str| {
+            let mut config = tls_check(HealthCheckMode::Https);
+            config.mode = HealthCheckMode::Http as i32;
+            config.tls = None;
+            config.alpn = None;
+            let options = HealthCheckTlsOptions {
+                tls: true,
+                ca_certificates: Some(contents.to_owned()),
+                ..Default::default()
+            };
+            options.apply_to(&mut config)?;
+            validate_health_check_config(&config)?;
+            Ok::<_, &str>(config.tls.expect("a TLS client").ca_certificates)
+        };
+        let bundle = format!("# Private authority, Bearer 91ab\n{pem}\nThe next one\n{pem}91ab");
+        let expected = pem.repeat(2);
+        assert_eq!(apply(&bundle), Ok(vec![expected]));
+        for wrong in [
+            format!("{pem}{}", health_check_pem("ca-key.pem")),
+            format!("{pem} {}", health_check_pem("ca-key.pem")),
+            "Bearer 91ab".to_owned(),
+            pem[..pem.len() / 2].to_owned(),
+        ] {
+            assert!(apply(&wrong).is_err(), "{} bytes", wrong.len());
+        }
+        let padded = format!("{pem}{}", "#".repeat(HEALTH_CHECK_MAX_CA_BYTES));
+        assert!(apply(&padded).unwrap_err().contains("65536 bytes"));
+
+        let endless = read_health_check_ca_file(Path::new("/dev/zero")).unwrap();
+        assert_eq!(endless.len(), HEALTH_CHECK_MAX_CA_BYTES + 1);
+    }
+
+    /// What an operator gives by mistake for a certificate never comes back.
+    #[test]
+    fn a_health_check_never_prints_the_pem_it_holds() {
+        let key = health_check_pem("ca-key.pem");
+        let mut config = tls_check(HealthCheckMode::Https);
+        config
+            .tls
+            .as_mut()
+            .unwrap()
+            .ca_certificates
+            .push(key.to_owned());
+        let error = validate_health_check_config(&config).unwrap_err();
+        let shown = format!(
+            "{error} {config:?} {:?}",
+            crate::proto::command::SetHealthCheck {
+                cluster_id: "app".to_owned(),
+                config: config.to_owned(),
+            }
+        );
+        assert!(shown.contains("app.internal"), "{shown}");
+        for pem in &config.tls.as_ref().unwrap().ca_certificates {
+            for line in pem.lines() {
+                assert!(!shown.contains(line), "a line of PEM is printed");
+            }
+        }
+    }
+
+    #[test]
+    fn a_health_check_server_name_is_a_plain_dns_name() {
+        let label = "a".repeat(63);
+        let longest = format!("{label}.{label}.{label}.{}", "a".repeat(61));
+        assert_eq!(longest.len(), 253);
+        for name in [
+            "a",
+            "app.internal",
+            "APP-1.Internal",
+            "_health.app",
+            "1.2.3.a4",
+            "a--b.c",
+            &longest,
+        ] {
+            assert!(is_dns_server_name(name), "{name}");
+        }
+        for name in [
+            "",
+            ".",
+            "app.",
+            ".app",
+            "a..b",
+            "*.app.internal",
+            "-a.b",
+            "a-.b",
+            "10.0.0.1",
+            "::1",
+            "[::1]",
+            "a.1",
+            "a b",
+            "a:443",
+            "a/b",
+            "é.app",
+            "a\r\nHost: b",
+            &format!("{label}a.b"),
+            &format!("{longest}a"),
+        ] {
+            assert!(!is_dns_server_name(name), "{name:?}");
+        }
+    }
+
+    /// The longest request that still fits with a server name, whose length
+    /// replaces the one of the longest address.
+    #[test]
+    fn health_check_hpack_bound_counts_the_server_name() {
+        let bound = |name: Option<&str>| {
+            let mut config = tls_check(HealthCheckMode::Https);
+            config.tls.as_mut().unwrap().server_name = name.map(ToOwned::to_owned);
+            health_check_hpack_upper_bound(&config, &[])
+        };
+        let by_address = bound(None);
+        let cleartext = health_check_with_headers(&[]);
+        assert_eq!(
+            by_address,
+            health_check_hpack_upper_bound(&cleartext, &[]),
+            "`:scheme https` costs what `:scheme http` does"
+        );
+        // `a.b:65535` in place of the longest address and its port.
+        assert_eq!(by_address - bound(Some("a.b")), 58 - 9);
+        // Past 126 bytes the length takes a second byte.
+        let long = format!("{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63));
+        assert_eq!(bound(Some(&long)) - by_address, long.len() + 6 - 58 + 1);
+
+        let mut config = tls_check(HealthCheckMode::Https);
+        config.tls.as_mut().unwrap().server_name = Some(long);
+        config.headers = health_check_with_headers(&[("x", "")]).headers;
+        config.uri = "/".to_owned();
+        let value = || HealthCheckHeaderValue {
+            name: "x".to_owned(),
+            value: b"v".to_vec(),
+        };
+        let spare = HEALTH_CHECK_MAX_HPACK_BLOCK - health_check_hpack_upper_bound(&config, &[1]);
+        config.uri = format!("/{}", "a".repeat(spare - 2));
+        assert_eq!(
+            validate_health_check_header_values(&config, &[value()]),
+            Ok(())
+        );
+        config.uri.push('a');
+        assert!(validate_health_check_header_values(&config, &[value()]).is_err());
+    }
+
+    fn file_health_check(toml: &str) -> Result<HealthCheckConfig, &'static str> {
+        toml::from_str::<FileHealthCheckConfig>(toml)
+            .expect("the health check must parse")
+            .to_proto()
+    }
+
+    #[test]
+    fn health_check_toml_tls_selects_the_tls_modes() {
+        let ca = format!(
+            "ca_file = \"{}/../lib/assets/mtls/ca-cert.pem\"\n",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let https = file_health_check(&format!(
+            "tls = true\nsni = \"app.internal\"\nalpn = \"h2\"\n{ca}"
+        ))
+        .unwrap();
+        assert_eq!(https.mode, HealthCheckMode::Https as i32);
+        assert_eq!(https.alpn, Some(HealthCheckAlpn::H2 as i32));
+        assert_eq!(https.tls, tls_check(HealthCheckMode::Https).tls);
+        assert_eq!(health_check_tls_notice(&https), None);
+
+        let by_address = file_health_check(&format!(
+            "mode = \"TCP\"\ntls = true\nverify = \"required\"\n{ca}"
+        ))
+        .unwrap();
+        assert_eq!(by_address.mode, HealthCheckMode::Tls as i32);
+        assert_eq!(by_address.alpn, None);
+        assert!(health_check_verifies_backend_ip(&by_address));
+        let notice = health_check_tls_notice(&by_address).unwrap();
+        assert!(
+            notice.contains("verifies the backend IP address"),
+            "{notice}"
+        );
+        assert!(!notice.contains("any public authority"), "{notice}");
+
+        let unverified =
+            file_health_check("tls = true\nverify = \"none\"\nalpn = \"http/1.1\"\n").unwrap();
+        assert_eq!(unverified.alpn, Some(HealthCheckAlpn::Http11 as i32));
+        assert!(!health_check_verifies_backend_ip(&unverified));
+        let notice = health_check_tls_notice(&unverified).unwrap();
+        assert!(notice.contains("does not verify"), "{notice}");
+
+        // Without a `ca_file` the authorities are the ones of the system.
+        for (toml, name) in [
+            ("tls = true\nsni = \"a.b\"\n", Some("a.b")),
+            ("tls = true\nverify = \"required\"\n", None),
+        ] {
+            let config = file_health_check(toml).expect(toml);
+            let tls = config.tls.as_ref().expect("a TLS client");
+            assert_eq!(tls.verification(), BackendTlsVerification::SystemRoots);
+            assert_eq!(tls.server_name.as_deref(), name);
+            assert!(tls.ca_certificates.is_empty());
+            assert_eq!(health_check_verifies_backend_ip(&config), name.is_none());
+            assert_eq!(health_check_tls_notice(&config).is_some(), name.is_none());
+        }
+
+        // Of an address, any of these authorities can vouch. With headers, more is at stake.
+        let mut by_any = file_health_check("tls = true\n").unwrap();
+        for has_headers in [false, true] {
+            if has_headers {
+                by_any.headers = health_check_with_headers(&[("Authorization", "")]).headers;
+            }
+            for verification in [None, Some(BackendTlsVerification::SystemRoots as i32)] {
+                by_any.tls.as_mut().unwrap().verification = verification;
+                let notice = health_check_tls_notice(&by_any).unwrap();
+                assert!(notice.contains("backend IP address"), "{notice}");
+                assert!(notice.contains("any public authority"), "{notice}");
+                assert_eq!(
+                    notice.contains("sends header values"),
+                    has_headers,
+                    "{notice}"
+                );
+            }
+        }
+
+        let cleartext = file_health_check("tls = false\n").unwrap();
+        assert_eq!(cleartext.tls, None);
+        assert_eq!(health_check_tls_notice(&cleartext), None);
+
+        for (toml, expected) in [
+            ("mode = \"HTTPS\"\n", "set tls = true"),
+            ("mode = \"TLS\"\n", "set tls = true"),
+            ("mode = \"HTTPS\"\ntls = true\n", "set tls = true"),
+            ("sni = \"a.b\"\n", "set tls = true"),
+            ("verify = \"none\"\n", "set tls = true"),
+            ("alpn = \"h2\"\n", "set tls = true"),
+            (ca.as_str(), "set tls = true"),
+            (&format!("tls = true\nverify = \"none\"\n{ca}"), "no use"),
+            ("tls = true\nca_file = \"/nonexistent\"\n", "cannot be read"),
+        ] {
+            let error = file_health_check(toml).expect_err(toml);
+            assert!(error.contains(expected), "{toml}: {error}");
+        }
+        for toml in ["verify = \"off\"", "alpn = \"h3\"", "tls = \"yes\""] {
+            assert!(toml::from_str::<FileHealthCheckConfig>(toml).is_err());
+        }
+    }
+
+    /// The loader names the file it cannot read, and refuses the IP address of
+    /// a backend that has none.
+    #[test]
+    fn a_file_cluster_refuses_an_unreadable_ca_and_an_ip_check_of_a_unix_backend() {
+        let build = |health_check: &str| {
+            toml::from_str::<FileClusterConfig>(&format!(
+                "protocol = \"http\"\nfrontends = []\nbackends = [\n\
+                 {{ address = \"127.0.0.1:1\", unix_path = \"/run/app.sock\" }},\n]\n\
+                 [health_check]\ntls = true\n{health_check}"
+            ))
+            .expect("the cluster must parse")
+            .to_cluster_config_with("app", &HashSet::new(), None)
+        };
+        let error = build("ca_file = \"/nonexistent/ca\"\n").unwrap_err();
+        assert!(error.to_string().contains("/nonexistent/ca"), "{error}");
+
+        let ca = format!(
+            "ca_file = \"{}/../lib/assets/mtls/ca-cert.pem\"\n",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        for mode in ["mode = \"HTTP\"\n", "mode = \"TCP\"\n"] {
+            let error = build(&format!("{mode}{ca}")).unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    ConfigError::InvalidHealthCheck { reason, .. }
+                        if *reason == HEALTH_CHECK_TLS_IP_UNIX_REFUSED
+                ),
+                "unexpected {error:?}"
+            );
+            build(&format!("{mode}{ca}sni = \"a.b\"\n")).expect("a name needs no address");
+            build(&format!("{mode}verify = \"none\"\n")).expect("nothing is verified");
+        }
     }
 }

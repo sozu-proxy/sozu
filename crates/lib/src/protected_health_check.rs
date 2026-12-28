@@ -181,8 +181,8 @@ impl ProtectedWorker {
             cluster_id: protected.cluster_id().to_owned(),
             config: protected.config().to_owned(),
         });
-        if state.health_check_port_unix_conflict(&metadata).is_some() {
-            return Err("a health check port and a unix backend cannot share a cluster");
+        if let Some(reason) = state.health_check_port_unix_conflict(&metadata) {
+            return Err(reason);
         }
         self.store
             .prepare(

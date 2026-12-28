@@ -250,6 +250,9 @@ pub mod health_check {
     /// Probes not sent because the configuration names headers whose values
     /// this worker does not hold. Neither a success nor a failure.
     pub const MISSING_SECRET: &str = "health_check.missing_secret";
+    /// Cycles of a cluster that sent no probe because this worker cannot build
+    /// the TLS client of its health check. Neither a success nor a failure.
+    pub const TLS_CLIENT_ERROR: &str = "health_check.tls_client_error";
 }
 
 /// H1 protocol counters.

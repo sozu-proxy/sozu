@@ -176,6 +176,8 @@ fn probe_on(probe_port: u16) -> HealthCheckConfig {
         port: Some(u32::from(probe_port)),
         headers: Vec::new(),
         method: None,
+        tls: None,
+        alpn: None,
     }
 }
 

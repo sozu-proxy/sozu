@@ -64,6 +64,8 @@ fn default_health_check_config() -> HealthCheckConfig {
         port: None,
         headers: Vec::new(),
         method: None,
+        tls: None,
+        alpn: None,
     }
 }
 

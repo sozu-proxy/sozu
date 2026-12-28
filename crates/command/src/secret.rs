@@ -13,6 +13,7 @@
 //! the allocator, the kernel, a socket buffer or swap may already have copied.
 
 use std::{
+    borrow::Borrow,
     collections::HashMap,
     fmt,
     io::{ErrorKind, Read},
@@ -35,11 +36,12 @@ pub use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     config::{
-        check_health_check_header_value, validate_health_check_config,
+        HEALTH_CHECK_MAX_HPACK_BLOCK, check_health_check_header_value,
+        health_check_hpack_upper_bound, validate_health_check_config,
         validate_health_check_header_values,
     },
     proto::command::{
-        HealthCheckConfig, HealthCheckHeader, Request, SetProtectedHealthCheck,
+        BackendTlsConfig, HealthCheckConfig, HealthCheckHeader, Request, SetProtectedHealthCheck,
         request::RequestType,
     },
 };
@@ -558,15 +560,39 @@ impl fmt::Debug for ProtectedHeader {
     }
 }
 
+/// How the probes that carry a set of values reach a backend, and what they
+/// verify of it: the operator who gave the values trusted this, not another
+/// transport.
+#[derive(PartialEq, Eq)]
+struct ProbeTransport {
+    mode: i32,
+    tls: Option<BackendTlsConfig>,
+}
+
 /// An immutable, ordered set of [`ProtectedHeader`]s behind one `Arc`. Cloning
 /// clones that handle; the headers and their values are shared.
 #[derive(Clone)]
-pub struct ProtectedHeaderSet(Arc<[ProtectedHeader]>);
+pub struct ProtectedHeaderSet(
+    Arc<[ProtectedHeader]>,
+    /// `None` for a set that no configuration may send.
+    Option<Arc<ProbeTransport>>,
+);
 
 impl ProtectedHeaderSet {
-    /// The headers, in the order given.
+    /// The headers, in the order given. No probe may send them: the set does
+    /// not know what they were given for ([`Self::issued_for`]).
     pub fn new(headers: Vec<ProtectedHeader>) -> Self {
-        Self(Arc::from(headers))
+        Self(Arc::from(headers), None)
+    }
+
+    /// The headers of `config`, in the order given, for its probes and for
+    /// those of a configuration that [`Self::authorizes`] accepts.
+    pub fn issued_for(headers: Vec<ProtectedHeader>, config: &HealthCheckConfig) -> Self {
+        let transport = ProbeTransport {
+            mode: config.mode,
+            tls: config.tls.to_owned(),
+        };
+        Self(Arc::from(headers), Some(Arc::new(transport)))
     }
 
     pub fn headers(&self) -> &[ProtectedHeader] {
@@ -582,13 +608,49 @@ impl ProtectedHeaderSet {
     }
 
     /// Whether this set holds the value behind every header of `metadata`, in
-    /// order: same count, same names, same fingerprints. A configuration that
-    /// names headers is only as good as the set that satisfies it.
+    /// order: same count, same names, same fingerprints. This does not allow a
+    /// probe to send them: [`Self::authorizes`] does.
     pub fn satisfies(&self, metadata: &[HealthCheckHeader]) -> bool {
         self.0.len() == metadata.len()
             && self.0.iter().zip(metadata).all(|(held, meta)| {
                 held.name == meta.name && held.fingerprint.to_string() == meta.fingerprint
             })
+    }
+
+    /// Whether these values were issued for the probes of `config`: they are the
+    /// ones its headers name ([`Self::satisfies`]), given for the same mode and the
+    /// same TLS client. A value given for a verified backend goes neither in
+    /// cleartext nor to another identity.
+    ///
+    /// The last word before a probe is sent. A change of configuration asks for
+    /// more ([`Self::authorizes`]).
+    pub fn is_for(&self, config: &HealthCheckConfig) -> bool {
+        let is_same_transport = self
+            .1
+            .as_ref()
+            .is_some_and(|issued| issued.mode == config.mode && issued.tls == config.tls);
+        self.satisfies(&config.headers) && (self.is_empty() || is_same_transport)
+    }
+
+    /// Whether `config` may replace the check these values are held for, and keep
+    /// them. They were issued for its probes ([`Self::is_for`]), and they fit in one
+    /// HTTP/2 frame with the rest of the request, which may have grown since.
+    ///
+    /// The one rule for every place that keeps held values through a change, in the
+    /// main process and in the workers. A [`ProtectedTransfer`] carries them by
+    /// [`Self::is_for`] alone, and the main process that receives it asks here.
+    pub fn authorizes(&self, config: &HealthCheckConfig) -> bool {
+        if !self.is_for(config) {
+            return false;
+        }
+        let value_lens: Vec<usize> = self
+            .0
+            .iter()
+            .map(|header| header.value.expose_secret_bytes().len())
+            .collect();
+        debug_assert_eq!(value_lens.len(), config.headers.len());
+        self.is_empty()
+            || health_check_hpack_upper_bound(config, &value_lens) <= HEALTH_CHECK_MAX_HPACK_BLOCK
     }
 
     /// Whether both handles share one allocation.
@@ -658,8 +720,8 @@ impl ProtectedHealthCheck {
         }
         Ok(Self {
             cluster_id: order.cluster_id.to_owned(),
+            headers: ProtectedHeaderSet::issued_for(headers, &config),
             config,
-            headers: ProtectedHeaderSet::new(headers),
         })
     }
 
@@ -681,8 +743,8 @@ impl ProtectedHealthCheck {
         }
         Ok(Self {
             cluster_id: order.cluster_id.to_owned(),
+            headers: ProtectedHeaderSet::issued_for(headers, &order.config),
             config: order.config.to_owned(),
-            headers: ProtectedHeaderSet::new(headers),
         })
     }
 
@@ -705,15 +767,16 @@ impl ProtectedHealthCheck {
 
     /// The order of a cluster from its parts: the main process's own
     /// configuration, every header of which carries the fingerprint it issued,
-    /// and the held values behind them. The set must satisfy the headers.
+    /// and the held values behind them. The set must authorize the
+    /// configuration ([`ProtectedHeaderSet::authorizes`]).
     pub fn from_parts(
         cluster_id: String,
         config: HealthCheckConfig,
         headers: ProtectedHeaderSet,
     ) -> Result<Self, ProtectedHealthCheckError> {
-        if !headers.satisfies(&config.headers) {
+        if !headers.authorizes(&config) {
             return Err(ProtectedHealthCheckError::Invalid(
-                "health check header values do not match the header metadata",
+                "health check header values do not match the health check",
             ));
         }
         Ok(Self {
@@ -933,9 +996,9 @@ impl ProtectedHeaderJournal {
     /// soon as a value was ever held, and no cluster was confirmed under a
     /// newer one. Refused while any proposal is unresolved, and when a
     /// confirmed set is not the one `metadata` names.
-    pub fn confirmed_bootstrap<'m>(
+    pub fn confirmed_bootstrap<C: Borrow<HealthCheckConfig>>(
         &self,
-        metadata: impl Fn(&str) -> Option<&'m [HealthCheckHeader]>,
+        metadata: impl Fn(&str) -> Option<C>,
     ) -> Result<Option<ConfirmedBootstrap>, TransferError> {
         if self
             .clusters
@@ -949,7 +1012,13 @@ impl ProtectedHeaderJournal {
             let Some(set) = &cluster.confirmed else {
                 continue;
             };
-            verify_set(set, metadata(id))?;
+            let config = metadata(id);
+            let config = config.as_ref().map(Borrow::borrow);
+            verify_set(set, config)?;
+            // A worker refuses values that do not fit beside the rest of the request.
+            if !set.is_empty() && !config.is_some_and(|config| set.authorizes(config)) {
+                return Err(TransferError::Mismatch);
+            }
             if !set.is_empty() {
                 clusters.push(id.to_owned());
             }
@@ -1111,17 +1180,18 @@ pub struct ProtectedTransfer {
     clusters: Vec<(String, Vec<TransferHeader>)>,
 }
 
-/// Whether `set` is the confirmed state the configuration metadata of its
-/// cluster names: an empty set needs no header named, a held one needs every
-/// name and full fingerprint, in order.
+/// Whether `set` is the confirmed state the health check of its cluster names:
+/// an empty set needs no header named, a held one needs the check it was issued
+/// for ([`ProtectedHeaderSet::is_for`]). What is held is carried as it is, whatever
+/// its size.
 fn verify_set(
     set: &ProtectedHeaderSet,
-    metadata: Option<&[HealthCheckHeader]>,
+    config: Option<&HealthCheckConfig>,
 ) -> Result<(), TransferError> {
     let matches = if set.is_empty() {
-        metadata.is_none_or(<[HealthCheckHeader]>::is_empty)
+        config.is_none_or(|config| config.headers.is_empty())
     } else {
-        metadata.is_some_and(|metadata| set.satisfies(metadata))
+        config.is_some_and(|config| set.is_for(config))
     };
     if matches {
         Ok(())
@@ -1134,10 +1204,10 @@ impl ProtectedTransfer {
     /// The confirmed state of `journal` and `key`, or why it cannot be handed
     /// over exactly: an unresolved proposal, a held value without a key, or a
     /// set the configuration metadata of its cluster does not name.
-    pub fn export<'m>(
+    pub fn export<C: Borrow<HealthCheckConfig>>(
         journal: &ProtectedHeaderJournal,
         key: Option<&FingerprintKey>,
-        metadata: impl Fn(&str) -> Option<&'m [HealthCheckHeader]>,
+        metadata: impl Fn(&str) -> Option<C>,
     ) -> Result<Self, TransferError> {
         if journal
             .clusters
@@ -1151,7 +1221,7 @@ impl ProtectedTransfer {
             let Some(set) = &cluster.confirmed else {
                 continue;
             };
-            verify_set(set, metadata(id))?;
+            verify_set(set, metadata(id).as_ref().map(Borrow::borrow))?;
             if !set.is_empty() {
                 let key = key.ok_or(TransferError::KeyMissing)?;
                 if !set
@@ -1193,9 +1263,13 @@ impl ProtectedTransfer {
     /// set only when `metadata`, the authoritative configuration, names it
     /// exactly: same names and full HMAC fingerprints under the transferred
     /// key, in the same order. An epoch alone is never acceptance.
-    pub fn restore<'m>(
+    ///
+    /// The transfer does not say which transport a set was issued for:
+    /// [`Self::export`] checked it against the configuration that travels
+    /// beside it, so the set is bound to that one again.
+    pub fn restore<C: Borrow<HealthCheckConfig>>(
         self,
-        metadata: impl Fn(&str) -> Option<&'m [HealthCheckHeader]>,
+        metadata: impl Fn(&str) -> Option<C>,
     ) -> Result<(Option<FingerprintKey>, ProtectedHeaderJournal), TransferError> {
         let Self {
             key,
@@ -1214,8 +1288,13 @@ impl ProtectedTransfer {
                     value: header.value,
                 });
             }
-            let set = ProtectedHeaderSet::new(protected);
-            verify_set(&set, metadata(&id))?;
+            let config = metadata(&id);
+            let config = config.as_ref().map(Borrow::borrow);
+            let set = match config {
+                Some(config) => ProtectedHeaderSet::issued_for(protected, config),
+                None => ProtectedHeaderSet::new(protected),
+            };
+            verify_set(&set, config)?;
             restored.insert(
                 id,
                 ClusterJournal {
@@ -2149,7 +2228,8 @@ mod tests {
     // ---- protected health-check orders -------------------------------------
 
     use crate::proto::command::{
-        HealthCheckConfig, HealthCheckHeader, HealthCheckMode, SetProtectedHealthCheck,
+        BackendTlsVerification, HealthCheckConfig, HealthCheckHeader, HealthCheckMode,
+        SetProtectedHealthCheck,
     };
 
     fn order(headers: &[(&str, &str)]) -> SetProtectedHealthCheck {
@@ -2642,6 +2722,126 @@ mod tests {
         journal.reject("b", pending);
     }
 
+    // ---- which probes may send held values ---------------------------------
+
+    /// The check that an HTTPS probe with a name was set up with, and the values
+    /// of its headers.
+    fn held_for_https() -> (HealthCheckConfig, ProtectedHeaderSet) {
+        let path = format!(
+            "{}/../lib/assets/mtls/ca-cert.pem",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let mut incoming = order(&[("Authorization", SENTINEL)]);
+        incoming.config.mode = HealthCheckMode::Https as i32;
+        incoming.config.tls = Some(BackendTlsConfig {
+            server_name: Some("app.internal".to_owned()),
+            verification: Some(BackendTlsVerification::CaCertificates as i32),
+            ca_certificates: vec![std::fs::read_to_string(path).expect("a test asset")],
+        });
+        let protected = ProtectedHealthCheck::from_ingress(&key(7, 8), &mut incoming).unwrap();
+        (
+            protected.config().to_owned(),
+            protected.headers().to_owned(),
+        )
+    }
+
+    /// TO SEE THIS RED: leave `is_same_transport` out of `ProtectedHeaderSet::is_for`, or
+    /// the HPACK bound out of `ProtectedHeaderSet::authorizes`.
+    #[test]
+    fn held_values_only_go_where_they_were_given_for() {
+        let (config, held) = held_for_https();
+        assert!(held.authorizes(&config));
+
+        type Edit = fn(&mut HealthCheckConfig);
+        fn tls(config: &mut HealthCheckConfig) -> &mut BackendTlsConfig {
+            config.tls.as_mut().expect("a TLS client")
+        }
+        let kept: [(&str, Edit); 3] = [
+            ("thresholds", |c| c.unhealthy_threshold = 1),
+            ("the path", |c| c.uri = "/ready".to_owned()),
+            ("the HTTP version", |c| c.alpn = Some(1)),
+        ];
+        for (what, edit) in kept {
+            let mut changed = config.to_owned();
+            edit(&mut changed);
+            assert!(held.authorizes(&changed), "{what}");
+        }
+        let dropped: [(&str, Edit); 7] = [
+            ("cleartext", |c| {
+                c.mode = HealthCheckMode::Http as i32;
+                c.tls = None;
+            }),
+            ("cleartext beside a TLS client", |c| {
+                c.mode = HealthCheckMode::Http as i32
+            }),
+            ("no name", |c| tls(c).server_name = None),
+            ("another name", |c| {
+                tls(c).server_name = Some("other.internal".to_owned())
+            }),
+            ("other authorities", |c| {
+                let repeated = tls(c).ca_certificates[0].repeat(2);
+                tls(c).ca_certificates = vec![repeated];
+            }),
+            ("no verification", |c| {
+                tls(c).verification = Some(BackendTlsVerification::None as i32)
+            }),
+            ("a path that leaves them no room", |c| {
+                c.uri = format!("/{}", "a".repeat(HEALTH_CHECK_MAX_HPACK_BLOCK - 40))
+            }),
+        ];
+        for (what, edit) in dropped {
+            let mut changed = config.to_owned();
+            edit(&mut changed);
+            assert!(held.satisfies(&changed.headers), "{what}: the same headers");
+            assert!(!held.authorizes(&changed), "{what}");
+            assert!(
+                ProtectedHealthCheck::from_parts("app".to_owned(), changed, held.to_owned())
+                    .is_err(),
+                "{what}"
+            );
+        }
+
+        let unbound = ProtectedHeaderSet::new(held.headers().to_vec());
+        assert!(!unbound.authorizes(&config), "nobody said where it may go");
+        let empty = ProtectedHeaderSet::new(Vec::new());
+        assert!(empty.authorizes(&order(&[]).config), "there is no value");
+        assert!(!empty.authorizes(&config), "a value is missing");
+    }
+
+    /// A main process hands its values over beside the check they were issued
+    /// for, and refuses to beside another one.
+    #[test]
+    fn a_transfer_checks_the_transport_of_the_values_and_binds_them_again() {
+        let (config, held) = held_for_https();
+        let key = key(7, 8);
+        let mut journal = ProtectedHeaderJournal::default();
+        let version = journal
+            .propose("app", ProtectedHeaderChange::Replace(held))
+            .unwrap();
+        journal.accept("app", version);
+        let mut cleartext = config.to_owned();
+        cleartext.mode = HealthCheckMode::Http as i32;
+        cleartext.tls = None;
+
+        let refused = ProtectedTransfer::export(&journal, Some(&key), |_| Some(&cleartext)).err();
+        assert_eq!(refused, Some(TransferError::Mismatch));
+        assert!(journal.confirmed_bootstrap(|_| Some(&cleartext)).is_err());
+        assert!(journal.confirmed_bootstrap(|_| Some(&config)).is_ok());
+
+        // Values that no longer fit are handed over, and given to no worker.
+        let mut grown = config.to_owned();
+        grown.uri = format!("/{}", "a".repeat(HEALTH_CHECK_MAX_HPACK_BLOCK - 40));
+        assert!(ProtectedTransfer::export(&journal, Some(&key), |_| Some(&grown)).is_ok());
+        assert!(journal.confirmed_bootstrap(|_| Some(&grown)).is_err());
+
+        let transfer = ProtectedTransfer::export(&journal, Some(&key), |_| Some(&config)).unwrap();
+        let decoded = ProtectedTransfer::decode(&encode(&transfer)).unwrap();
+        let (_, journal) = decoded.restore(|_| Some(&config)).unwrap();
+        let held = journal.effective("app").unwrap();
+        assert!(held.authorizes(&config));
+        assert!(!held.authorizes(&cleartext), "still not in cleartext");
+    }
+
     // ---- ProtectedTransfer ------------------------------------------------
 
     const TRANSFER_SENTINEL: &str = "Bearer SYNTHETIC-TRANSFER-SECRET-91ab";
@@ -2661,11 +2861,12 @@ mod tests {
         let mut journal = ProtectedHeaderJournal::default();
         let mut metadata = Metadata::new();
         for (cluster, headers) in clusters {
-            let set = ProtectedHeaderSet::new(
+            let set = ProtectedHeaderSet::issued_for(
                 headers
                     .iter()
                     .map(|(name, value)| named(name, value, key))
                     .collect(),
+                &check(&[]),
             );
             metadata.insert(
                 (*cluster).to_owned(),
@@ -2685,8 +2886,17 @@ mod tests {
         (journal, metadata)
     }
 
-    fn lookup<'m>(metadata: &'m Metadata) -> impl Fn(&str) -> Option<&'m [HealthCheckHeader]> {
-        |cluster| metadata.get(cluster).map(Vec::as_slice)
+    /// The HTTP health check with these headers.
+    fn check(headers: &[HealthCheckHeader]) -> HealthCheckConfig {
+        HealthCheckConfig {
+            uri: "/".to_owned(),
+            headers: headers.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    fn lookup(metadata: &Metadata) -> impl Fn(&str) -> Option<HealthCheckConfig> {
+        |cluster| metadata.get(cluster).map(|headers| check(headers))
     }
 
     fn encode(transfer: &ProtectedTransfer) -> Zeroizing<Vec<u8>> {

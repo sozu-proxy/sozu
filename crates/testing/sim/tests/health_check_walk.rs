@@ -19,6 +19,8 @@
 //!    left without a check, is probed no more, and all its backends are back.
 //! 6. A probe carries the headers of its cluster with the values that came with
 //!    them. None leaves while the worker lacks these values.
+//!    None leaves in cleartext, or for a backend that did not prove who it is, when the
+//!    check asks for TLS; and none is sent any other way than the one it was given for.
 //! 7. Traffic only goes to the backends that are up, unless there is none: it
 //!    then goes to all of them, or nowhere if the cluster wants it so.
 //! 8. The events, the counters and the gauges tell just that. A backend that
@@ -47,11 +49,11 @@ use std::{convert::Infallible, net::SocketAddr, time::Duration};
 
 use moonpool_walk::{Cx, Model as Walked, Phase, Rng, Walk};
 use sozu_command_lib::proto::command::{
-    AddBackend, Cluster, Event, EventKind, HealthCheckConfig, HealthCheckHeader,
-    HealthCheckHeaderValue, HealthCheckMethod, HealthCheckMode, HttpStatusRange, OnError,
-    ProtectedHealthCheckOrder, ProtectedHealthCheckPhase, RemoveBackend, SetHealthCheck,
-    SetProtectedHealthCheck, UdpClusterConfig, UdpHealthConfig, UdpHealthMode,
-    request::RequestType,
+    AddBackend, BackendTlsConfig, BackendTlsVerification, Cluster, Event, EventKind,
+    HealthCheckAlpn, HealthCheckConfig, HealthCheckHeader, HealthCheckHeaderValue,
+    HealthCheckMethod, HealthCheckMode, HttpStatusRange, OnError, ProtectedHealthCheckOrder,
+    ProtectedHealthCheckPhase, RemoveBackend, SetHealthCheck, SetProtectedHealthCheck,
+    UdpClusterConfig, UdpHealthConfig, UdpHealthMode, request::RequestType,
 };
 use sozu_lib::metrics::names::health_check::MISSING_SECRET;
 use sozu_sim::Campaign;
@@ -62,11 +64,14 @@ mod exchange;
 mod model;
 #[path = "health_check_walk/network.rs"]
 mod network;
+#[path = "health_check_walk/secure.rs"]
+mod secure;
 #[path = "health_check_walk/worker.rs"]
 mod worker;
 
 use model::{METRICS, Model, Prober, Secret};
 use network::{Behaviour, Endpoint, Network};
+use secure::{CA, Credential, Front, NAME, OTHER_CA, Protocols};
 use worker::{Choice, Worker};
 
 /// `SOZU_HEALTH_CHECK_SIM_SEED`, `SOZU_HEALTH_CHECK_SIM_SEEDS` and
@@ -144,7 +149,7 @@ struct Change {
 )]
 enum Entry {
     World(Vec<Site>),
-    Behaves(Endpoint, Behaviour),
+    Behaves(Endpoint, Behaviour, Front),
     Order { order: String, refused: bool },
     Now(Duration),
     Opened(Prober, Endpoint),
@@ -218,6 +223,50 @@ fn draw_behaviour(rng: &mut Rng) -> Behaviour {
     }
 }
 
+fn draw_front(rng: &mut Rng) -> Front {
+    use Credential::{Elsewhere, Named, Stranger, Whole};
+    let credentials = [Whole, Whole, Whole, Whole, Named, Elsewhere, Stranger];
+    let protocols = [
+        Protocols::Both,
+        Protocols::Both,
+        Protocols::Http1,
+        Protocols::Unsaid,
+    ];
+    Front {
+        credential: pick(rng, &credentials),
+        protocols: pick(rng, &protocols),
+        is_old: rng.chance(1, 4),
+    }
+}
+
+/// How a check verifies its backends.
+fn draw_tls(rng: &mut Rng) -> BackendTlsConfig {
+    use BackendTlsVerification::{CaCertificates, None as Nothing, SystemRoots};
+    let clients = [
+        (Some(CaCertificates), Some(CA)),
+        (Some(CaCertificates), Some(CA)),
+        (Some(CaCertificates), Some(OTHER_CA)),
+        (Some(SystemRoots), None),
+        (None, None),
+        (Some(Nothing), None),
+    ];
+    let (verification, authority) = pick(rng, &clients);
+    BackendTlsConfig {
+        server_name: pick(rng, &[Some(NAME), None]).map(ToOwned::to_owned),
+        verification: verification.map(Into::into),
+        ca_certificates: authority.map(ToOwned::to_owned).into_iter().collect(),
+    }
+}
+
+/// Whether a check needs every backend of its cluster to have an address: it has a port of
+/// its own, or it verifies the address.
+fn needs_address(check: &HealthCheckConfig) -> bool {
+    let verifies_address = |tls: &BackendTlsConfig| {
+        tls.server_name.is_none() && tls.verification != Some(BackendTlsVerification::None.into())
+    };
+    check.port.is_some() || check.tls.as_ref().is_some_and(verifies_address)
+}
+
 /// A check, without headers.
 fn draw_check(rng: &mut Rng) -> HealthCheckConfig {
     let mut check = HealthCheckConfig {
@@ -253,6 +302,20 @@ fn draw_check(rng: &mut Rng) -> HealthCheckConfig {
             Some(HealthCheckMethod::Head),
         ];
         check.method = pick(rng, &methods).map(Into::into);
+    }
+    if rng.chance(1, 3) {
+        check.tls = Some(draw_tls(rng));
+        if check.mode() == HealthCheckMode::Tcp {
+            check.set_mode(HealthCheckMode::Tls);
+        } else {
+            check.set_mode(HealthCheckMode::Https);
+            let versions = [
+                None,
+                Some(HealthCheckAlpn::Http11),
+                Some(HealthCheckAlpn::H2),
+            ];
+            check.alpn = pick(rng, &versions).map(Into::into);
+        }
     }
     check
 }
@@ -373,7 +436,14 @@ impl Checks {
         let mut check = draw_check(rng);
         let current = self.model.clusters.get(&site.id);
         let current = current.and_then(|cluster| cluster.check.as_ref());
-        if site.headers && check.mode() == HealthCheckMode::Http {
+        // Nobody gives a value to a backend that proves nothing.
+        let asks_whoever = check
+            .tls
+            .as_ref()
+            .is_some_and(|tls| tls.verification == Some(BackendTlsVerification::None.into()));
+        let mode = check.mode();
+        let asks = matches!(mode, HealthCheckMode::Http | HealthCheckMode::Https);
+        if site.headers && asks && !asks_whoever {
             check.headers = match (rng.below(6), current) {
                 (0..=2, Some(current)) => current.headers.to_owned(),
                 // The worker may not hold their values any more.
@@ -416,7 +486,7 @@ impl Checks {
     }
 
     /// Whether a cluster has a backend behind a UNIX socket, which has no other
-    /// port to probe.
+    /// port to probe, and no address to verify.
     fn has_unix_backend(&self, id: &str) -> bool {
         let cluster = self.model.clusters.get(id);
         cluster.is_some_and(|cluster| cluster.backends.iter().any(|one| one.unix_path.is_some()))
@@ -424,8 +494,8 @@ impl Checks {
 
     fn add_cluster(&mut self, site: usize, cx: &mut Cx<'_, Self>) {
         let cluster = self.draw_cluster(site, cx.rng());
-        let port = cluster.health_check.as_ref().and_then(|check| check.port);
-        let refused = port.is_some() && self.has_unix_backend(&cluster.cluster_id);
+        let is_pinned = cluster.health_check.as_ref().is_some_and(needs_address);
+        let refused = is_pinned && self.has_unix_backend(&cluster.cluster_id);
         if self.order(RequestType::AddCluster(cluster.to_owned()), refused, cx) {
             self.model.add_cluster(cluster);
         }
@@ -433,8 +503,8 @@ impl Checks {
 
     fn add_backend(&mut self, add: AddBackend, cx: &mut Cx<'_, Self>) {
         let cluster = self.model.clusters.get(&add.cluster_id);
-        let port = cluster.map(|cluster| cluster.check.as_ref().and_then(|check| check.port));
-        let refused = port.is_none_or(|port| port.is_some() && add.unix_path.is_some());
+        let is_pinned = cluster.map(|cluster| cluster.check.as_ref().is_some_and(needs_address));
+        let refused = is_pinned.is_none_or(|is_pinned| is_pinned && add.unix_path.is_some());
         let order = match add.unix_path {
             Some(_) => RequestType::AddUnixBackend(add.to_owned()),
             None => RequestType::AddBackend(add.to_owned()),
@@ -505,11 +575,20 @@ impl Checks {
         };
         let id = self.sites[site].id.to_owned();
         let (mut check, secrets) = (draw_check(cx.rng()), draw_secrets(cx.rng()));
-        if check.mode() == HealthCheckMode::Tcp {
-            check.set_mode(HealthCheckMode::Http);
+        match check.mode() {
+            HealthCheckMode::Tcp => check.set_mode(HealthCheckMode::Http),
+            HealthCheckMode::Tls => check.set_mode(HealthCheckMode::Https),
+            HealthCheckMode::Http | HealthCheckMode::Https => {}
+        }
+        if let Some(tls) = &mut check.tls {
+            tls.verification = Some(BackendTlsVerification::CaCertificates.into());
+            tls.ca_certificates = vec![CA.to_owned()];
         }
         if self.has_unix_backend(&id) {
             check.port = None;
+            if let Some(tls) = &mut check.tls {
+                tls.server_name = Some(NAME.to_owned());
+            }
         }
         check.headers = names(&secrets);
         self.headers = names(&secrets);
@@ -618,8 +697,9 @@ impl Checks {
     }
 
     fn behave(&mut self, behaviour: Behaviour, endpoint: Endpoint, cx: &mut Cx<'_, Self>) {
-        cx.record(Entry::Behaves(endpoint.to_owned(), behaviour));
-        self.network.behave(endpoint, behaviour);
+        let front = draw_front(cx.rng());
+        cx.record(Entry::Behaves(endpoint.to_owned(), behaviour, front));
+        self.network.behave(endpoint, behaviour, front);
     }
 }
 
@@ -814,7 +894,7 @@ impl Walked for Checks {
                 if let Some(site) = self.pick_cluster(cx.rng()) {
                     let check = self.draw_named_check(&self.sites[site], cx.rng());
                     let id = self.sites[site].id.to_owned();
-                    let refused = check.port.is_some() && self.has_unix_backend(&id);
+                    let refused = needs_address(&check) && self.has_unix_backend(&id);
                     let order = SetHealthCheck {
                         cluster_id: id.to_owned(),
                         config: check.to_owned(),
@@ -887,9 +967,9 @@ impl Walked for Checks {
     }
 
     fn converged(&self) -> Result<(), String> {
-        let behaviour = |endpoint: &Endpoint| self.network.behaviour(endpoint);
+        let backend = |endpoint: &Endpoint| self.network.backend(endpoint);
         self.model
-            .settled(|endpoint| behaviour(endpoint).expect("a behaviour"))
+            .settled(|endpoint| backend(endpoint).expect("a backend"))
     }
 
     fn sometimes_sites() -> &'static [&'static str] {

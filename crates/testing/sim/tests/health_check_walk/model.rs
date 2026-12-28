@@ -12,14 +12,15 @@ use std::{
 
 use moonpool_walk::sometimes;
 use sozu_command_lib::proto::command::{
-    self as proto, Event, EventKind, HealthCheckConfig, HealthCheckHeader, HealthCheckMode,
-    OnError, UdpHealthConfig, UdpHealthMode,
+    self as proto, BackendTlsConfig, Event, EventKind, HealthCheckAlpn, HealthCheckConfig,
+    HealthCheckHeader, HealthCheckMode, OnError, UdpHealthConfig, UdpHealthMode,
 };
 use sozu_lib::metrics::names::{backend, cluster, health_check, udp};
 
 use crate::{
     exchange::{LIMIT, Request, SEGMENT, Truth, sent},
     network::{Behaviour, Connection, Endpoint, Farewell},
+    secure::{Demand, Front},
     worker::{Choice, Held},
 };
 
@@ -60,6 +61,13 @@ pub const SITES: &[&str] = &[
     RECOVERED,
     FAIL_OPEN,
     FAIL_CLOSED,
+    SHAKEN,
+    SECURED,
+    OLD,
+    DISTRUSTED,
+    MISUNDERSTOOD,
+    CROWDED,
+    WITHDRAWN,
 ];
 const BACK: &str = "a backend that was down passes often enough to come back";
 const REPLIES: &str = "a backend comes back because it replies to datagrams";
@@ -80,6 +88,14 @@ const KEPT: &str = "a check goes away and the other prober keeps a backend down"
 const RECOVERED: &str = "a cluster without any available backend gets one back";
 const FAIL_OPEN: &str = "a request goes to a backend that is down";
 const FAIL_CLOSED: &str = "a request is refused because every backend is down";
+const SHAKEN: &str = "a probe passes on a handshake alone";
+const SECURED: &str = "a probe passes on an answer that came inside TLS";
+const OLD: &str = "a probe passes on a backend that only knows TLS 1.2";
+const DISTRUSTED: &str = "a probe leaves a backend that does not prove who it is";
+const MISUNDERSTOOD: &str = "a probe leaves a backend that speaks another version of HTTP";
+const CROWDED: &str = "the end of a handshake waits for room to leave";
+const WITHDRAWN: &str =
+    "the values of the headers are lost: their backends are reached another way";
 
 /// The two probers of a cluster, which judge the same backends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,9 +212,18 @@ pub struct Cluster {
     udp: Option<UdpHealthConfig>,
     /// The values that the worker holds for the headers of its probes.
     pub secrets: Vec<Secret>,
+    /// The way to reach the backends that they were given for.
+    secrets_for: Option<Way>,
     pub backends: Vec<Backend>,
     /// When each prober last began a cycle.
     cycles: [Option<Duration>; 2],
+}
+
+/// How a check reaches its backends: in cleartext or not, and whom it trusts.
+type Way = (i32, Option<BackendTlsConfig>);
+
+fn way(check: &HealthCheckConfig) -> Way {
+    (check.mode, check.tls.to_owned())
 }
 
 /// How a prober treats a cluster.
@@ -279,6 +304,7 @@ impl Cluster {
             || needed
                 .iter()
                 .eq(self.secrets.iter().map(|held| &held.header))
+                && self.secrets_for == check.map(way)
     }
 
     /// Where a probe of `backend` goes, and what it does there.
@@ -300,14 +326,33 @@ impl Cluster {
         let check = self.check.as_ref()?;
         let errand = match check.mode() {
             HealthCheckMode::Tcp => Errand::Connect,
-            HealthCheckMode::Http => Errand::Ask(self.request(check, backend), check.to_owned()),
+            HealthCheckMode::Tls => Errand::Shake,
+            HealthCheckMode::Http | HealthCheckMode::Https => {
+                Errand::Ask(self.request(check, backend), Box::new(check.to_owned()))
+            }
         };
         Some((backend.endpoint(port), errand))
     }
 
+    /// Whether the probes speak HTTP/2 (`doc/health_checks.md`).
+    fn speaks_http2(&self, check: &HealthCheckConfig) -> bool {
+        let own = check.alpn.map(|alpn| alpn == HealthCheckAlpn::H2 as i32);
+        own.unwrap_or(self.http2)
+    }
+
+    /// What the probes of `prober` ask of TLS. `None` when they go in cleartext.
+    fn demand(&self, prober: Prober) -> Option<Demand> {
+        let check = self.check.as_ref().filter(|_| prober == Prober::Check)?;
+        let asks = check.mode() == HealthCheckMode::Https;
+        Some(Demand {
+            tls: check.tls.to_owned()?,
+            http2: asks.then(|| self.speaks_http2(check)),
+        })
+    }
+
     /// The request that a probe sends to `backend`.
     fn request(&self, check: &HealthCheckConfig, backend: &Backend) -> Request {
-        let http2 = self.http2;
+        let http2 = self.speaks_http2(check);
         let mut headers = Vec::new();
         if !http2 {
             headers.push(("Connection".to_owned(), "close".to_owned()));
@@ -327,7 +372,10 @@ impl Cluster {
             }
             .to_owned(),
             uri: check.uri.to_owned(),
-            authority: backend.probed(check.port).to_string(),
+            authority: match check.tls.as_ref().and_then(|tls| tls.server_name.as_ref()) {
+                Some(name) => format!("{name}:{}", backend.probed(check.port).port()),
+                None => backend.probed(check.port).to_string(),
+            },
             headers,
         }
     }
@@ -338,8 +386,10 @@ impl Cluster {
 enum Errand {
     /// Connect, and nothing else.
     Connect,
+    /// Connect, and go through the handshake of TLS.
+    Shake,
     /// Send this request, and get a response that passes this check.
-    Ask(Request, HealthCheckConfig),
+    Ask(Request, Box<HealthCheckConfig>),
     /// Send this datagram, and get any reply.
     Ping(Vec<u8>),
 }
@@ -366,6 +416,7 @@ pub struct Probe {
     started: Duration,
     policy: Policy,
     errand: Errand,
+    demand: Option<Demand>,
     /// How much of the answer it had read after its last turn.
     seen: usize,
 }
@@ -376,6 +427,8 @@ enum Verdict {
     Passed,
     Failed,
     Running,
+    /// It may have passed already, or wait until its last bytes leave.
+    Passing,
     /// It may have failed already, or wait for its deadline.
     Doomed,
 }
@@ -396,6 +449,12 @@ impl Probe {
         }
         if connection.accepted.is_none() {
             return Verdict::Running;
+        }
+        if let Some(verdict) = self.demand.as_ref().and_then(|demand| {
+            let shakes = matches!(self.errand, Errand::Shake);
+            Self::handshake(demand, shakes, connection)
+        }) {
+            return verdict;
         }
         let Errand::Ask(_, check) = &self.errand else {
             return match connection.farewell {
@@ -418,12 +477,71 @@ impl Probe {
         }
     }
 
+    /// What must have become of a probe that asks this of TLS, `None` when the answer
+    /// decides.
+    fn handshake(demand: &Demand, shakes: bool, connection: &Connection) -> Option<Verdict> {
+        let (shown, front) = (connection.shown(), connection.front);
+        let trusts = demand.trusts(front.credential);
+        let is_refused = shown.refusal
+            || shown.proof && !trusts
+            || shown.ready && !demand.agrees(front.protocols);
+        let is_over = match connection.farewell {
+            Some(Farewell::Reset) => shakes || !shown.ready,
+            Some(Farewell::Close) => !shown.ready,
+            None => false,
+        };
+        if is_refused || is_over {
+            return Some(Verdict::Failed);
+        }
+        if shown.something && !demand.accepts(front) {
+            // It may see what is wrong before the last byte.
+            return Some(Verdict::Doomed);
+        }
+        if !shakes {
+            return None;
+        }
+        Some(match connection.truth {
+            Truth::Hopeless { at } if at <= connection.arrived => Verdict::Doomed,
+            _ if !shown.ready => Verdict::Running,
+            _ if connection.has_room() => Verdict::Passed,
+            _ => Verdict::Passing,
+        })
+    }
+
+    /// Check what the probe said of itself, in cleartext, and to whom it said the rest.
+    fn check_secrecy(&self, connection: &Connection) {
+        let Some(demand) = &self.demand else {
+            assert!(!connection.secure, "a probe in cleartext: {self:?}");
+            return;
+        };
+        if !connection.secure {
+            assert_eq!(connection.request, b"", "a probe that only speaks TLS");
+        }
+        if let Some(name) = connection.asked_for() {
+            // An address is no name (RFC 6066 §3).
+            assert_eq!(name, demand.tls.server_name.as_deref(), "the SNI");
+        }
+        if !demand.accepts(connection.front) {
+            assert_eq!(connection.request, b"", "what an impostor can read");
+        }
+        if let Errand::Ask(request, _) = &self.errand {
+            for (_, value) in &request.headers {
+                let mut windows = connection.wire.windows(value.len());
+                let leaks = value.len() > 5 && windows.any(|part| part == value.as_bytes());
+                assert!(!leaks, "a value of a header in cleartext");
+            }
+        }
+    }
+
     /// Check what the probe sent, once all of it is there.
     fn check_request(&self, connection: &Connection) {
+        self.check_secrecy(connection);
         match &self.errand {
-            Errand::Connect => assert_eq!(connection.request, b"", "a probe that only connects"),
+            Errand::Connect | Errand::Shake => {
+                assert_eq!(connection.request, b"", "a probe that only connects")
+            }
             Errand::Ask(expected, _) => {
-                if let Some(request) = Request::read(&connection.request) {
+                if let Some(request) = Request::read(&connection.request, connection.secure) {
                     assert_eq!(request, *expected, "the request of {self:?}");
                 }
             }
@@ -557,6 +675,16 @@ impl Model {
     fn set_check(&mut self, id: &str) {
         let cluster = self.clusters.get_mut(id).expect("a cluster");
         let check = cluster.check.as_ref();
+        if let Some(check) = check
+            && !check.headers.is_empty()
+            && cluster
+                .secrets
+                .iter()
+                .map(|held| &held.header)
+                .eq(&check.headers)
+        {
+            sometimes!(cluster.secrets_for != Some(way(check)), WITHDRAWN);
+        }
         if check.is_none_or(|check| check.headers.is_empty()) || !cluster.has_secrets() {
             cluster.secrets.clear();
         }
@@ -617,7 +745,8 @@ impl Model {
         check: Option<HealthCheckConfig>,
         secrets: Vec<Secret>,
     ) {
-        self.clusters.get_mut(id).expect("a cluster").secrets = secrets;
+        let cluster = self.clusters.get_mut(id).expect("a cluster");
+        (cluster.secrets, cluster.secrets_for) = (secrets, check.as_ref().map(way));
         self.replace_check(id, check);
     }
 
@@ -704,6 +833,7 @@ impl Model {
             probe.check_request(connection);
             let over = !connection.open;
             match verdict {
+                Verdict::Passing => sometimes!(!over, CROWDED),
                 Verdict::Running => assert!(!over, "it ends too early: {probe:?}, {connection:?}"),
                 Verdict::Doomed => {}
                 _ => assert!(
@@ -712,7 +842,19 @@ impl Model {
                 ),
             }
             if over {
-                let passed = verdict == Verdict::Passed;
+                let passed = matches!(verdict, Verdict::Passed | Verdict::Passing);
+                if let Some(demand) = &probe.demand {
+                    let (shown, front) = (connection.shown(), connection.front);
+                    let asks = demand.http2.is_some();
+                    sometimes!(passed && !asks, SHAKEN);
+                    sometimes!(passed && asks, SECURED);
+                    sometimes!(passed && front.is_old, OLD);
+                    let trusts = demand.trusts(front.credential);
+                    sometimes!(!passed && shown.proof && !trusts, DISTRUSTED);
+                    let agrees = demand.agrees(front.protocols);
+                    let is_told = shown.ready || shown.refusal;
+                    sometimes!(!passed && is_told && trusts && !agrees, MISUNDERSTOOD);
+                }
                 sometimes!(passed && connection.arrived > 512, LONG);
                 let end = match connection.truth {
                     Truth::Status { at, .. } => at,
@@ -745,7 +887,13 @@ impl Model {
     ) -> Vec<Probe> {
         let mut opened = opened.peekable();
         let (mut launched, mut skipped) = (Vec::new(), false);
-        for (id, cluster) in &mut self.clusters {
+        // Every probe in cleartext leaves before the first one of TLS.
+        let is_secure = |cluster: &Cluster| cluster.demand(prober).is_some();
+        let (secure, plain): (Vec<_>, Vec<_>) = self
+            .clusters
+            .iter_mut()
+            .partition(|(_, cluster)| is_secure(cluster));
+        for (id, cluster) in plain.into_iter().chain(secure) {
             let Some(policy) = cluster.policy(prober) else {
                 continue;
             };
@@ -795,6 +943,7 @@ impl Model {
                     started: now,
                     policy,
                     errand,
+                    demand: cluster.demand(prober),
                     seen: 0,
                 });
             }
@@ -1040,7 +1189,10 @@ impl Model {
 
     /// Whether every backend is where its probes must bring it, when all of
     /// them behave as `behaviour` says for long enough.
-    pub fn settled(&self, behaviour: impl Fn(&Endpoint) -> Behaviour) -> Result<(), String> {
+    pub fn settled(
+        &self,
+        backend_at: impl Fn(&Endpoint) -> (Behaviour, Front),
+    ) -> Result<(), String> {
         for (id, cluster) in &self.clusters {
             if !cluster.has_secrets() {
                 continue;
@@ -1048,8 +1200,14 @@ impl Model {
             for backend in &cluster.backends {
                 let passes = |prober| {
                     let (endpoint, errand) = cluster.errand(prober, backend)?;
-                    let behaviour = behaviour(&endpoint);
+                    let (behaviour, front) = backend_at(&endpoint);
+                    let demand = cluster.demand(prober);
+                    if demand.is_some_and(|demand| !demand.accepts(front)) {
+                        return Some(false);
+                    }
                     Some(match (errand, behaviour) {
+                        (Errand::Shake, Behaviour::Answers(_) | Behaviour::Rambles) => true,
+                        (Errand::Shake, _) => false,
                         (Errand::Connect, _) => behaviour.accepts(),
                         (Errand::Ping(_), _) => behaviour.replies(),
                         (Errand::Ask(request, check), Behaviour::Answers(status)) => {
