@@ -2,9 +2,9 @@
 //!
 //! Every request goes through one lookup, so this is the cost the path-rule
 //! divergence check (`crates/lib/src/router/canonical_path.rs`) adds on top of the
-//! historical raw match. Ten cases are measured, on a route table holding
-//! [`OTHER_HOSTS`] unrelated hostnames plus five path rules on the host under
-//! test:
+//! historical raw match, and of the scan of the rules of one host. Sixteen
+//! cases are measured. Ten of them take a route table holding [`OTHER_HOSTS`]
+//! unrelated hostnames plus five path rules on the host under test:
 //!
 //! - "canonical": a path the fast scan accepts as stable, the common case,
 //!   which must cost the scan alone;
@@ -35,11 +35,32 @@
 //!   which selects the raw path's rule: the most lookups the check takes, each
 //!   form computed over the whole path, so the time grows with its length.
 //!
+//! The six others take [`MANY_RULES`] rules on the host under test and no other
+//! host: method-less `EQUALS` rules of distinct paths of one length, so a
+//! request matches at most one of them and every rule that does not match is
+//! told apart at its last bytes. Their paths are stable, so the divergence
+//! check costs its scan alone:
+//!
+//! - "leaf_32_first", "leaf_32_last" and "leaf_32_none": the rules are one
+//!   trie leaf, and the request matches the first one added, the last one, or
+//!   none. A method-less `EQUALS` match does not end the scan of a leaf (the
+//!   last one wins), so all of its rules are read wherever the match is: twice
+//!   for a hit, which selects once to accept the leaf and once to take the
+//!   rule, and once for a miss;
+//! - "pre_32_first", "pre_32_last" and "pre_32_none": the rules are the `PRE`
+//!   list, where the first match wins. The rules after it are stepped over
+//!   without comparing their hostname or path, so the first rule costs less
+//!   than the last, and a miss goes on to an empty trie.
+//!
 //! It also prints the heap allocations per lookup, counted with a counting
-//! global allocator: a wall-clock number alone cannot show them. The unit test
+//! global allocator: a wall-clock number alone cannot show them. Those of a
+//! request that matches no rule are the hostname and the path its
+//! `RouterError::RouteNotFound` owns. The unit test
 //! `a_lookup_allocates_what_the_raw_lookup_did`
-//! (`crates/lib/src/router/canonical_path.rs`) holds the same route table to the
-//! raw lookup's count, which `cargo test` runs and a bench does not.
+//! (`crates/lib/src/router/canonical_path.rs`) holds the route table of the
+//! first ten cases to the raw lookup's count, which `cargo test` runs and a
+//! bench does not. Before it counts a case, the bench checks that the request
+//! selects the cluster the case names.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -53,7 +74,7 @@ use std::{
 use criterion::{Criterion, criterion_group, criterion_main};
 use sozu_lib::{
     protocol::http::parser::Method,
-    router::{MethodRule, PathRule, Route, Router},
+    router::{DomainRule, MethodRule, PathRule, Route, Router, RouterError},
 };
 
 struct CountingAllocator;
@@ -91,6 +112,12 @@ const EVERY_LOOKUP_DISTINCT: &str = "/\\h/%61//../b//./c/%40/q%2Fq/../x%2F%2F..%
 /// The unit "long_separators_and_dots" repeats: no reading of it climbs out of
 /// the segment it starts in.
 const LONG_UNIT: &str = "/a%2Fb%5Cc\\d/./e//..";
+/// Rules on the host under test in the "leaf_32_*" and "pre_32_*" cases.
+const MANY_RULES: usize = 32;
+/// The first and last of the [`many_rules`], and a path none of them matches.
+const FIRST_RULE: &str = "/service/route-00";
+const LAST_RULE: &str = "/service/route-31";
+const NO_RULE: &str = "/service/route-99";
 
 /// [`EVERY_LOOKUP_DISTINCT`] followed by as many [`LONG_UNIT`] as fit in
 /// 16 KiB.
@@ -142,49 +169,144 @@ fn route_table(with_non_canonical_pattern: bool) -> Router {
     router
 }
 
-fn cases() -> [(&'static str, Router, &'static str); 10] {
-    [
-        ("canonical", route_table(false), CANONICAL),
-        (
+/// The path of each of the [`MANY_RULES`], in the order they are added; the
+/// cluster of a rule is named after its path.
+fn many_rules() -> impl Iterator<Item = String> {
+    (0..MANY_RULES).map(|i| format!("/service/route-{i:02}"))
+}
+
+/// The [`many_rules`] in one trie leaf.
+fn leaf_table() -> Router {
+    let mut router = Router::new();
+    let any_method = MethodRule::new(None);
+    for path in many_rules() {
+        let route = Route::ClusterId(path.as_str().into());
+        assert!(router.add_tree_rule(
+            HOST.as_bytes(),
+            &PathRule::Equals(path),
+            &any_method,
+            &route,
+        ));
+    }
+    router
+}
+
+/// The [`many_rules`] in the `PRE` list, before an empty trie.
+fn pre_table() -> Router {
+    let mut router = Router::new();
+    let any_method = MethodRule::new(None);
+    let domain: DomainRule = HOST.parse().expect("the bench host must parse");
+    for path in many_rules() {
+        let route = Route::ClusterId(path.as_str().into());
+        assert!(router.add_pre_rule(&domain, &PathRule::Equals(path), &any_method, &route));
+    }
+    router
+}
+
+struct Case {
+    label: &'static str,
+    router: Router,
+    path: &'static str,
+    /// The cluster the request is routed to, `None` when no rule matches it.
+    cluster: Option<&'static str>,
+}
+
+fn cases() -> Vec<Case> {
+    let case = |label, router, path, cluster| Case {
+        label,
+        router,
+        path,
+        cluster,
+    };
+    vec![
+        case("canonical", route_table(false), CANONICAL, Some("static")),
+        case(
             "non_canonical_agreeing",
             route_table(false),
             NON_CANONICAL_AGREEING,
+            Some("static"),
         ),
-        (
+        case(
             "canonical_on_non_canonical_pattern_listener",
             route_table(true),
             CANONICAL,
+            Some("static"),
         ),
-        ("escaped_space", route_table(false), ESCAPED_SPACE),
-        ("escaped_non_ascii", route_table(false), ESCAPED_NON_ASCII),
-        ("raw_non_ascii", route_table(false), RAW_NON_ASCII),
-        ("raw_backslash", route_table(false), RAW_BACKSLASH),
-        (
+        case(
+            "escaped_space",
+            route_table(false),
+            ESCAPED_SPACE,
+            Some("public"),
+        ),
+        case(
+            "escaped_non_ascii",
+            route_table(false),
+            ESCAPED_NON_ASCII,
+            Some("public"),
+        ),
+        case(
+            "raw_non_ascii",
+            route_table(false),
+            RAW_NON_ASCII,
+            Some("public"),
+        ),
+        case(
+            "raw_backslash",
+            route_table(false),
+            RAW_BACKSLASH,
+            Some("public"),
+        ),
+        case(
             "twenty_readings_distinct",
             route_table(false),
             TWENTY_READINGS_DISTINCT,
+            Some("static"),
         ),
-        (
+        case(
             "every_lookup_distinct",
             route_table(false),
             EVERY_LOOKUP_DISTINCT,
+            Some("public"),
         ),
-        (
+        case(
             "long_separators_and_dots",
             route_table(false),
             long_separators_and_dots(),
+            Some("public"),
         ),
+        case("leaf_32_first", leaf_table(), FIRST_RULE, Some(FIRST_RULE)),
+        case("leaf_32_last", leaf_table(), LAST_RULE, Some(LAST_RULE)),
+        case("leaf_32_none", leaf_table(), NO_RULE, None),
+        case("pre_32_first", pre_table(), FIRST_RULE, Some(FIRST_RULE)),
+        case("pre_32_last", pre_table(), LAST_RULE, Some(LAST_RULE)),
+        case("pre_32_none", pre_table(), NO_RULE, None),
     ]
 }
 
 fn report_allocations() {
-    for (label, router, path) in cases() {
+    for Case {
+        label,
+        router,
+        path,
+        cluster,
+    } in cases()
+    {
+        // The rule the case names is the one selected, outside the count.
+        match (router.lookup(HOST, path, &Method::Get), cluster) {
+            (Ok(routed), Some(_)) => {
+                assert_eq!(routed.cluster_id.as_deref(), cluster, "{label}")
+            }
+            (Err(RouterError::RouteNotFound { .. }), None) => {}
+            (routed, _) => panic!("{label}: expected {cluster:?}, got {routed:?}"),
+        }
         // A long path costs milliseconds a lookup: fewer of them.
         let lookups = if path.len() > 1024 { 100 } else { 10_000 };
         let before = ALLOCATIONS.load(Ordering::Relaxed);
         for _ in 0..lookups {
             let routed = router.lookup(HOST, path, &Method::Get);
-            assert!(routed.is_ok(), "{label}: the bench path must route");
+            if cluster.is_some() {
+                assert!(routed.is_ok(), "{label}: the bench path must route");
+            }
             black_box(routed.ok());
         }
         let after = ALLOCATIONS.load(Ordering::Relaxed);
@@ -198,7 +320,13 @@ fn report_allocations() {
 fn bench_lookup(c: &mut Criterion) {
     report_allocations();
     let mut group = c.benchmark_group("router_lookup");
-    for (label, router, path) in cases() {
+    for Case {
+        label,
+        router,
+        path,
+        ..
+    } in cases()
+    {
         group.bench_function(label, |bencher| {
             bencher.iter(|| {
                 black_box(router.lookup(black_box(HOST), black_box(path), &Method::Get)).is_ok()
