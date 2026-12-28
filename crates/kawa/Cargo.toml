@@ -33,3 +33,7 @@ test = true
 
 [dev-dependencies]
 quickcheck = "^1.1.0"
+
+# cargo-fuzz sets `fuzzing`.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

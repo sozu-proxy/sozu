@@ -1,0 +1,6 @@
+R  HTTP/1.1 200 A reason longer than a block
+Content-Type: text/html; charset=utf-8
+Set-Cookie: session=0123456789abcdef; Path=/; HttpOnly
+Content-Length: 13
+
+Hello, World!

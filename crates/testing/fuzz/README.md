@@ -2,19 +2,19 @@
 
 `crates/testing/fuzz/` is an out-of-workspace `cargo-fuzz` crate hosting libFuzzer harnesses
 for the H2 wire surface, the sans-io UDP load-balancing core, the sans-io
-TCP SNI-preread core, and the command channel's length-delimited IPC
-framing. The crate is intentionally outside the main Cargo workspace (see
-`[workspace]` block at `crates/testing/fuzz/Cargo.toml:16`) so that nightly sanitizer
+TCP SNI-preread core, the command channel's length-delimited IPC
+framing, and the vector scans of the HTTP/1.1 parser. The crate is intentionally outside the main Cargo workspace (see
+`[workspace]` block at `crates/testing/fuzz/Cargo.toml:19`) so that nightly sanitizer
 builds do not pull the rest of the workspace through libFuzzer's build
 flags.
 
-This document covers the layout, the six harnesses, how to run them
+This document covers the layout, the seven harnesses, how to run them
 locally, how to triage findings, how CI's dedicated nightly fuzz job
 exercises them, and what would additionally be required to wire the
 project into ClusterFuzzLite / OSS-Fuzz.
 
 `fuzz_command_channel` and `fuzz_hpack_roundtrip` are new and, unlike the
-other four, are not yet wired into `.github/workflows/ci.yml`'s `fuzz` job or
+other five, are not yet wired into `.github/workflows/ci.yml`'s `fuzz` job or
 `crates/testing/e2e/src/tests/fuzz_tests.rs` -- that wiring is a separate,
 proposed-not-added decision (see §3 and §6).
 
@@ -32,7 +32,8 @@ crates/testing/fuzz/
 │   ├── fuzz_hpack_roundtrip.rs       # HPACK encoder → decoder round trip
 │   ├── fuzz_udp_flow.rs              # sans-io UDP load-balancing core fuzzer
 │   ├── fuzz_tcp_clienthello.rs       # sans-io TCP SNI-preread core fuzzer
-│   └── fuzz_command_channel.rs       # command-channel IPC framing fuzzer
+│   ├── fuzz_command_channel.rs       # command-channel IPC framing fuzzer
+│   └── fuzz_kawa_h1.rs               # HTTP/1.1 parser, vector scan against scalar
 ├── corpus/                           # tracked seed corpora
 │   ├── fuzz_frame_parser/
 │   │   ├── connection_preface
@@ -51,15 +52,20 @@ crates/testing/fuzz/
 │   │   ├── non_tls_junk
 │   │   ├── malformed_record_oversize
 │   │   └── ...
-│   └── fuzz_command_channel/
-│       └── crash-b7157bd6-message-len-zero-under-delimiter-regression
+│   ├── fuzz_command_channel/
+│   │   └── crash-b7157bd6-message-len-zero-under-delimiter-regression
+│   └── fuzz_kawa_h1/
+│       ├── request_of_a_browser
+│       ├── field_name_refused_past_a_block
+│       └── ...
 └── artifacts/                        # crash artifacts, not committed
     ├── fuzz_frame_parser/
     ├── fuzz_hpack_decoder/
     ├── fuzz_hpack_roundtrip/
     ├── fuzz_udp_flow/
     ├── fuzz_tcp_clienthello/
-    └── fuzz_command_channel/
+    ├── fuzz_command_channel/
+    └── fuzz_kawa_h1/
 ```
 
 The seed corpora under `crates/testing/fuzz/corpus/` are committed to the repository on
@@ -74,7 +80,7 @@ either reviewed for promotion or pruned with `git clean -f crates/testing/fuzz/c
 
 ---
 
-## 2. The Five Harnesses
+## 2. The Seven Harnesses
 
 ### 2.1 `fuzz_frame_parser`
 
@@ -334,6 +340,32 @@ being a direct wire encoding.
 |---|---|
 | `crash-b7157bd6-message-len-zero-under-delimiter-regression` | The `5af7daea` reintroduction test for this changeset: with the `MessageLengthUnderDelimiter` guard removed, this 6-byte input (`[0, 0, 0, 0, 5, 9]` — an 8-byte all-zero delimiter, i.e. a declared `message_len = 0`) makes `try_read_delimited_message` fall through to the decode branch and trip its own `debug_assert!("decode path requires a frame at least as large as its delimiter")` at `crates/command/src/channel.rs:589` (found at run #295, under a second). Replayed against the restored fix it decodes cleanly to `Err(MessageLengthUnderDelimiter { message_len: 0, .. })`. In a release build with debug assertions compiled out — `cargo fuzz` never runs one, since `cargo-fuzz` unconditionally injects `-Cdebug-assertions`, but a plain `cargo build --release`/`cargo test --release` does, and this workspace's root `[profile.release]` sets no `debug-assertions` override — the same missing check instead reaches the raw slice at `crates/command/src/channel.rs:607` (`Rx::decode(&buffer[delimiter_size()..message_len])`) and panics with the original 2026-05-20 report's own message, `slice index starts at 8 but ends at 0`: Rust's slice-range check is a language-level memory-safety invariant, not a debug-only gate, so this is a reachable-input DoS in every build profile — confirmed first-hand with a scratch `--release` test (reverted before commit), not merely inferred. See this changeset's report for the full red/green transcript. |
 
+### 2.6 `fuzz_kawa_h1`
+
+Source: `crates/testing/fuzz/fuzz_targets/fuzz_kawa_h1.rs`.
+
+`kawa` finds the end of a method, a target, a field or a cookie 16 bytes at a
+time on a processor with SSE4.2 or NEON, and byte by byte on any other
+(sozu-proxy/sozu#2057). The target runs both on the same input. The first byte
+says a request (`Q`) or a response (`R`), by its lowest bit; the next two say
+where the message is cut between two reads; the rest is the message.
+
+Invariants asserted beyond "never panic": for each of the six classes of
+characters, the vector scan returns what the table does, in the streaming and in
+the complete form; `h1::parse` and `h1::parse_scalar` leave the same phase,
+blocks, detached parts and buffer marks after each read; the scalar side scans no
+block of 16 bytes at once, and the other side does when it has one to scan.
+
+`h1::parse_scalar` and the counter of blocks only exist in a build of `cargo fuzz`,
+which sets `cfg(fuzzing)`. On a processor without a vector scan the target stops
+at once and says so, since it would compare one scan with itself.
+
+Bug class defended: a token that ends at another byte with one scan than with the
+other, so two Sōzu that read one message in two ways.
+
+Seed corpus: text, one message each, with a byte that is refused behind the first
+block in the two `*_refused_past_a_block`.
+
 ---
 
 ## 3. Running Locally
@@ -351,6 +383,7 @@ cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_hpack_decoder
 cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_udp_flow
 cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_tcp_clienthello
 cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_command_channel
+cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_kawa_h1
 ```
 
 `--fuzz-dir` is required: without it, `cargo fuzz` only looks for a `fuzz/`
@@ -365,11 +398,12 @@ cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_frame_parser -- -max
 Corpus growth is automatic — libFuzzer will append surviving inputs to
 `crates/testing/fuzz/corpus/fuzz_frame_parser/` while the run progresses.
 
-The in-tree smoke check `crates/testing/e2e/src/tests/fuzz_tests.rs` runs each of its four
+The in-tree smoke check `crates/testing/e2e/src/tests/fuzz_tests.rs` runs each of its five
 wired targets for ten seconds inside the standard `cargo test` flow when
 the nightly toolchain and `cargo-fuzz` are available; when they are not,
 the test logs a skip notice and returns cleanly so the rest of the e2e
-suite still runs. The four wrappers are ordinary `#[test]` functions — not
+suite still runs. `fuzz_kawa_h1` does too on a processor without a vector scan.
+The five wrappers are ordinary `#[test]` functions — not
 `#[ignore]`d — so they already run as part of a plain
 `cargo test -p sozu-e2e`. `fuzz_command_channel` is not yet one of them
 (see §2.5 / §6.1) — run it directly with the command above. To run the
@@ -431,9 +465,9 @@ directory at the repository root and no
 dedicated `fuzz` job (`.github/workflows/ci.yml`, nightly Rust toolchain,
 `timeout-minutes: 30`, one machine) in the merge queue, on a tag and on a push to `main` that the
 queue did not test, but not on a pull request (`doc/testing.md` §3): it installs
-`cargo-fuzz` and runs the four *originally-wired* targets at the same time, each for
+`cargo-fuzz` and runs the five wired targets at the same time, each for
 `-max_total_time=300` seconds, uploading `crates/testing/fuzz/artifacts/` on failure.
-Those four harnesses are therefore exercised in three places: that CI job,
+Those five harnesses are therefore exercised in three places: that CI job,
 local `cargo +nightly fuzz run` (§3), and the `crates/testing/e2e/src/tests/fuzz_tests.rs`
 ten-second smoke check documented above (skipped by test-name in the main
 pipeline's `Test sozu-e2e` step, to avoid rebuilding `crates/testing/fuzz/` under every
@@ -444,7 +478,7 @@ crypto-provider cache key — see the comment above that step in `ci.yml`).
 `crates/testing/e2e/src/tests/fuzz_tests.rs` wrapper. A
 `fuzz_command_channel` in the `TARGETS` of the `fuzz` job (`ci.yml`), a
 `fuzz_command_channel` entry in the `extended-fuzz` matrix
-(`simulation-sweep.yml`), and a fifth `#[test]` wrapper in
+(`simulation-sweep.yml`), and another `#[test]` wrapper in
 `fuzz_tests.rs` are proposed as this target's natural CI wiring — see the
 introducing changeset's report for the exact proposed diff. None of the
 three is added by this changeset; wiring CI is a separate decision.
@@ -461,7 +495,7 @@ the work is roughly:
      `CLAUDE.md`);
    - sets `WORKDIR /src/sozu`.
 2. **Add `.clusterfuzzlite/build.sh`** that runs
-   `cargo +nightly fuzz build --fuzz-dir crates/testing/fuzz` for all four targets and copies the produced
+   `cargo +nightly fuzz build --fuzz-dir crates/testing/fuzz` for the wired targets and copies the produced
    binaries into `$OUT/`.
 3. **Add `.github/workflows/clusterfuzzlite.yml`** that runs the
    `google/clusterfuzzlite/actions/run_fuzzers@v1` action on `pull_request`
@@ -475,23 +509,24 @@ the work is roughly:
 
 Until ClusterFuzzLite is added, the existing safety nets are:
 
-- CI's dedicated `fuzz` job (§6.1), running the four originally-wired
+- CI's dedicated `fuzz` job (§6.1), running the five wired
   targets for 300 s each before a merge, in the merge queue;
 - the local `cargo +nightly fuzz run` workflow documented in §3, run by
-  reviewers when touching `crates/kawa/src/protocol/h2/parser.rs`,
+  reviewers when touching `crates/kawa/src/protocol/h1/parser/`,
+  `crates/kawa/src/protocol/h2/parser.rs`,
   `crates/kawa/src/protocol/h2/headers.rs`, `crates/kawa/src/protocol/h2/serializer.rs`,
   `crates/lib/src/protocol/udp/`, `crates/lib/src/protocol/tcp_preread/`, or
   `crates/command/src/channel.rs` (`fuzz_command_channel`, not yet CI-wired — run
   it manually until it is, see §6.1);
-- the in-tree `crates/testing/e2e/src/tests/fuzz_tests.rs` ten-second smoke check (four of
-  the six targets).
+- the in-tree `crates/testing/e2e/src/tests/fuzz_tests.rs` ten-second smoke check (five of
+  the seven targets).
 
 ---
 
 ## 7. Cross-References
 
 - `crates/testing/e2e/src/tests/fuzz_tests.rs` — ordinary `#[test]` smoke wrappers (no
-  `#[ignore]`) that exercise all four targets for a bounded time during
+  `#[ignore]`) that exercise the five wired targets for a bounded time during
   `cargo test`, skipping gracefully when nightly / `cargo-fuzz` are absent.
 - `crates/kawa/src/protocol/h2/parser.rs` — the H2 frame parser the
   `fuzz_frame_parser` target drives.
@@ -508,9 +543,11 @@ Until ClusterFuzzLite is added, the existing safety nets are:
 - `crates/command/src/channel.rs` — the command channel's length-delimited IPC
   framing (`try_read_delimited_message` / `write_delimited_message`) the
   `fuzz_command_channel` target drives; see §2.5.
+- `crates/kawa/src/protocol/h1/parser/scanner.rs` — the scans the
+  `fuzz_kawa_h1` target compares.
 - `crates/testing/e2e/src/tests/command_channel_security_tests.rs` — the e2e regression
   tests reproducing the same `5af7daea` / `MessageLengthUnderDelimiter`
   defect class at the full worker level, from before this fuzz target
   existed.
 - `.github/workflows/ci.yml` — the dedicated `fuzz` job (nightly
-  toolchain) that runs the four originally-wired targets in CI; see §6.1.
+  toolchain) that runs the five wired targets in CI; see §6.1.

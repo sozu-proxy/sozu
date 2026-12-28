@@ -1,0 +1,11 @@
+Q  POST http://user@www.example.org:8001/upload HTTP/1.1
+Transfer-Encoding: chunked
+Trailer: X-Checksum
+
+5
+hello
+1a
+abcdefghijklmnopqrstuvwxyz
+0
+X-Checksum: 0123456789abcdef
+

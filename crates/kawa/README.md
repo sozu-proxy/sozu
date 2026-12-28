@@ -27,7 +27,7 @@ Every feature is on by default. To choose, depend on kawa with `default-features
 
 | Feature | Effect | Turn it off to |
 |---------|--------|----------------|
-| `simd` | Scans the head of a message 16 bytes at a time with SSE4.2, which takes about 30% less time on the request of `bench_long` (`tests/bench.rs`). It only applies to an `x86_64` target compiled with SSE4.2, for instance with `RUSTFLAGS="-C target-feature=+sse4.2"`. Any other build uses the scalar parser, which accepts the same messages. | Use the scalar parser everywhere |
+| `simd` | Scans the head of a message 16 bytes at a time: with SSE4.2 on an `x86_64` processor that has it, which `kawa::h1::parse` finds out when it runs, and with NEON on `aarch64`. On the request of `bench_long` (`tests/bench.rs`), the parser runs about 55% fewer instructions with SSE4.2. Anything else uses the scalar parser, which accepts the same messages. `kawa::h1::selected_scanner` tells which one runs. | Use the scalar parser everywhere |
 | `tolerant-parsing` | Accepts the bytes `0xA0` to `0xFF` in methods, URIs, header values, cookies and reason phrases. Without it, a message with such a byte is an error. With it, a parsed value is not always valid UTF-8, so check it with `str::from_utf8`. A header name is ASCII in both cases. | Refuse these bytes, as Sōzu does by default |
 | `rc-alloc` | Adds `Store::Shared`, an `Rc<[u8]>` that puts the same allocated value in several messages without copying it. | Get a `Kawa` that is `Send`, for instance to hold it across an `.await` in a task of a multi-threaded runtime |
 

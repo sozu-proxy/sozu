@@ -1,0 +1,6 @@
+Q  GET /organisations/orga_1/applications?limit=50 HTTP/1.1
+Host: www.example.org
+User-Agent: Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101
+Accept: text/html,application/xhtml+xml;q=0.9,*/*;q=0.8
+Cookie: theme=dark; session=0123456789abcdef0123456789abcdef; alone
+

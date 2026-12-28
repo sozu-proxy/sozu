@@ -1668,12 +1668,9 @@ impl Model for Proxy {
 
     fn describe(&self) -> String {
         let storage = &self.kawa.storage;
-        let mode = match *TOLERANT {
-            true => "tolerant: replay it with `--features tolerant-http1-parser`",
-            false => "strict",
-        };
+        let parser = http1::parser(*TOLERANT, h1::selected_scanner());
         format!(
-            "the parser is {mode}\n\
+            "{parser}\n\
             bytes {}..{} of {:?}\n{:?}, in a buffer of {} bytes: {}, {}, {}\n\
             {:?}\nblocks {:?}\nout {:?}\nwritten {:?}",
             self.from,
@@ -1692,7 +1689,9 @@ impl Model for Proxy {
     }
 }
 
-/// Writes what a peer sends.
+/// Writes what a peer sends. A piece "longer than a block" is one that a vector scan
+/// reads in several blocks of 16 bytes, and a byte that ends it stands behind the
+/// first of them.
 struct Peer<'a> {
     rng: &'a mut Rng,
     kind: Kind,
@@ -1826,6 +1825,7 @@ impl Peer<'_> {
                         "options http://a",
                         "CONNECT a:443",
                         "connect /",
+                        "BASELINE-CONTROL /a/target/longer/than/a/block",
                     ],
                     &[
                         " /",
@@ -1838,6 +1838,8 @@ impl Peer<'_> {
                         "GET http:/a",
                         "GÉT /é",
                         "GET /\u{7f}",
+                        "GET /a/target/longer/than/a/block\u{7f}",
+                        "A-METHOD-LONGER-THAN-A-BLOCK( /",
                     ],
                 );
                 self.put(&[" "], &["", "  ", "\t"]);
@@ -1856,6 +1858,7 @@ impl Peer<'_> {
                         "100 Continue",
                         "204 ",
                         "304 x",
+                        "200 A reason longer than a block",
                     ],
                     &[
                         "200",
@@ -1865,6 +1868,7 @@ impl Peer<'_> {
                         "2é",
                         "200 é",
                         "200 \u{7f}",
+                        "200 A reason longer than a block\u{7f}",
                     ],
                 );
             }
@@ -1939,15 +1943,35 @@ impl Peer<'_> {
             let mut line = String::new();
             for _ in 0..=self.rng.below(3) {
                 line += self.pick(
-                    &["a=1", "a=1", "b=2 3", "c", "=d", "e==", "", "a=\"f\""],
-                    &["a\t", "é=é", "\u{7f}", "a\r"],
+                    &[
+                        "a=1",
+                        "a=1",
+                        "b=2 3",
+                        "c",
+                        "=d",
+                        "e==",
+                        "",
+                        "a=\"f\"",
+                        "a-name-longer-than-a-block=a value longer than a block",
+                    ],
+                    &[
+                        "a\t",
+                        "é=é",
+                        "\u{7f}",
+                        "a\r",
+                        "a-name-longer-than-a-block\t=1",
+                        "a=a value longer than a block\u{7f}",
+                    ],
                 );
                 line += self.pick(&["; ", ";", ";\t ", ""], &[" ", "\t"]);
             }
             fields.push(("Cookie", line));
         }
         for _ in 0..self.rng.below(4) {
-            let name = self.pick(&["X-A", "x-a", "Via", "\"/\""], &["", "X A", "X@", "é"]);
+            let name = self.pick(
+                &["X-A", "x-a", "Via", "\"/\"", "X-A-Name-Longer-Than-A-Block"],
+                &["", "X A", "X@", "é", "X-A-Name-Longer-Than-A-Block@"],
+            );
             let value = self.pick(
                 &[
                     "",
@@ -1956,7 +1980,13 @@ impl Peer<'_> {
                     "j\tk  l",
                     "a long value, to widen the head",
                 ],
-                &["é", "\u{7f}", "m\rn", "o\np"],
+                &[
+                    "é",
+                    "\u{7f}",
+                    "m\rn",
+                    "o\np",
+                    "a value longer than a block\u{7f}",
+                ],
             );
             fields.push((name, value.to_owned()));
         }
@@ -2161,4 +2191,21 @@ fn the_parser_is_as_tolerant_as_asked() {
     if cfg!(feature = "tolerant-http1-parser") {
         assert!(*TOLERANT, "the parser refuses the bytes 0xA0 to 0xFF");
     }
+}
+
+/// So does the other one. A processor without SSE4.2 walks the scalar scan twice,
+/// which `KAWA_REQUIRE_SIMD` refuses: CI sets it, as for the tests of `kawa`.
+///
+/// TO SEE THIS RED: empty the list of the feature `simd` in the `Cargo.toml` of this
+/// crate, on a processor with SSE4.2. Measured on 2026-12-28: `left: false`,
+/// `right: true`.
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[test]
+fn the_parser_scans_as_asked() {
+    let has_sse42 = std::is_x86_feature_detected!("sse4.2");
+    assert_eq!(h1::selected_scanner() == "sse4.2", has_sse42);
+    assert!(
+        has_sse42 || std::env::var_os("KAWA_REQUIRE_SIMD").is_none(),
+        "KAWA_REQUIRE_SIMD is set, and there is no vector scan here"
+    );
 }

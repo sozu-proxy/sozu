@@ -69,7 +69,7 @@ To get started check out our [documentation](./doc/README.md) !
 
 | Build | Default | ring instead |
 |---|---|---|
-| Source (`cargo build -p sozu`, `cargo install sozu`) | `crypto-aws-lc-rs` | `--no-default-features --features jemallocator,crypto-ring` |
+| Source (`cargo build -p sozu`, `cargo install sozu`) | `crypto-aws-lc-rs` | `--no-default-features --features jemallocator,simd,crypto-ring` |
 | Prebuilt tarballs | the `-crypto-aws-lc-rs` tarball is the recommended one; all four providers are published | download the `-crypto-ring` tarball |
 | Docker image (`Dockerfile`, `clevercloud/sozu`) | `CRYPTO_PROVIDER=crypto-aws-lc-rs` | `docker build --build-arg CRYPTO_PROVIDER=crypto-ring .` |
 | RPM (`os-build/linux-rpm/sozu.spec`) | `%bcond crypto_aws_lc_rs 1` | `rpmbuild --without crypto_aws_lc_rs --with crypto_ring` |

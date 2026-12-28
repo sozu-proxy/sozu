@@ -73,7 +73,7 @@ mutually exclusive at runtime via the precedence chain in
 | Feature | Crate(s) | Effect |
 |---------|----------|--------|
 | `tolerant-http1-parser` | `lib`, `bin` | Relaxes H1 parsing via `kawa/tolerant-parsing`. |
-| `simd` | `lib`, `bin` | Enables `kawa/simd` SIMD acceleration of the H1 parser. It only takes effect on an `x86_64` target compiled with SSE4.2: build with `RUSTFLAGS="-C target-feature=+sse4.2"`, or the scalar parser is used. |
+| `simd` (default of `bin`) | `lib`, `bin` | Enables `kawa/simd`: the H1 parser scans a head 16 bytes at a time, with SSE4.2 on an `x86_64` processor that has it and with NEON on `aarch64`. Sōzu asks the processor when it runs, so it needs no `RUSTFLAGS`, and one binary runs on every `x86_64` processor: those without SSE4.2 scan byte by byte. On another architecture the feature changes nothing. `sozu --version` says [what is in the binary and what this processor runs](#what-is-in-a-binary). |
 | `splice` | `lib`, `bin` | Linux-only zero-copy TCP forwarding via `splice(2)`. Default 64 KiB kernel-pipe per session per direction; tunable via `splice_pipe_capacity_bytes` (clamped at `/proc/sys/fs/pipe-max-size`). Applies to `Protocol::TCP` listeners only. |
 | `opentelemetry` | `lib`, `bin` | Forwards the W3C `traceparent` header and writes the trace ids in the access log. It exports nothing: see [OpenTelemetry traceparent passthrough](configure.md#opentelemetry-traceparent-passthrough). |
 | `logs-debug` | all | Compiles in `DEBUG` logs (release strips them otherwise). |
@@ -146,17 +146,19 @@ Sōzu uses [Rustls](https://github.com/rustls/rustls) for TLS and supports multi
 cd crates/bin && cargo build --release --locked
 
 # ring instead of AWS-LC: replace the default provider, keep the allocator
-cd crates/bin && cargo build --release --locked --no-default-features --features jemallocator,crypto-ring
+cd crates/bin && cargo build --release --locked --no-default-features --features jemallocator,simd,crypto-ring
 
 # OpenSSL backend
-cd crates/bin && cargo build --release --locked --no-default-features --features crypto-openssl
+cd crates/bin && cargo build --release --locked --no-default-features --features simd,crypto-openssl
 
 # FIPS 140-3 compliance (aws-lc-rs in FIPS mode)
-cd crates/bin && cargo build --release --locked --no-default-features --features fips
+cd crates/bin && cargo build --release --locked --no-default-features --features simd,fips
 ```
 
-> When using `--no-default-features`, the `jemallocator` allocator is also disabled.
-> Add it back explicitly if desired: `--features jemallocator,crypto-ring`.
+> `--no-default-features` also leaves out the `jemallocator` allocator and `simd`,
+> the vector scan of HTTP/1 heads. Name again those you want: the ring command above
+> keeps both, the OpenSSL and FIPS ones keep `simd` alone and use the allocator of the
+> system.
 >
 > `--features crypto-ring` without `--no-default-features` also yields a ring
 > binary, because the precedence chain ranks ring above the default aws-lc-rs,
@@ -208,6 +210,21 @@ cd crates/bin && cargo build --release --locked --no-default-features --features
 > NetBSD honours the same option names as FreeBSD; both follow the upstream
 > jemalloc 5.x grammar (`man malloc.conf(5)` on FreeBSD, `man jemalloc(3)`
 > on NetBSD).
+
+### What is in a binary
+
+`sozu --version` prints the version, then two lines:
+
+```text
++jemallocator -crypto-ring +crypto-aws-lc-rs … +simd …
+HTTP/1 scan on this processor: sse4.2
+```
+
+The first one names every Cargo feature, `+` when it is in the binary and `-` when it is
+not. `simd` is `-` on a target for which Sōzu has no vector scan, and `jemallocator` on
+FreeBSD and NetBSD. The second one says what the processor that runs the command makes of
+`simd`: `sse4.2`, `neon`, or `scalar` for a scan byte by byte. `+simd` with `scalar` is a
+processor without SSE4.2, or a virtual machine that hides it.
 
 [ru]: https://rustup.rs
 [cr]: https://crates.io/

@@ -5,13 +5,21 @@ use std::mem;
 
 /// Primitives used to parse http using nom and simd optimization when applicable
 pub mod primitives;
+mod scanner;
+
+pub use scanner::selected_scanner;
+#[cfg(any(test, fuzzing))]
+pub use scanner::vector_blocks;
 
 use crate::{
     protocol::{
         field::{compare_no_case, trim_ows},
-        h1::parser::primitives::{
-            crlf, parse_chunk_header, parse_header, parse_header_or_cookie, parse_request_line,
-            parse_response_line, parse_single_crumb, parse_url,
+        h1::parser::{
+            primitives::{
+                crlf, parse_chunk_header, parse_header_in, parse_header_or_cookie_in,
+                parse_request_line_in, parse_response_line_in, parse_single_crumb_in, parse_url,
+            },
+            scanner::{Baseline, Scanner},
         },
         response::status_has_no_content,
     },
@@ -293,6 +301,42 @@ pub struct NoCallbacks;
 impl<T: AsBuffer> ParserCallbacks<T> for NoCallbacks {}
 
 pub fn parse<T: AsBuffer, C: ParserCallbacks<T>>(kawa: &mut Kawa<T>, callbacks: &mut C) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if let Some(scanner) = scanner::Sse42::detect() {
+        // SAFETY: the processor has SSE4.2, as `scanner` proves.
+        return unsafe { parse_sse42(scanner, kawa, callbacks) };
+    }
+    parse_in(Baseline, kawa, callbacks)
+}
+
+/// [`parse`] with the scans byte by byte, to compare the two.
+#[cfg(any(test, fuzzing))]
+pub fn parse_scalar<T: AsBuffer, C: ParserCallbacks<T>>(kawa: &mut Kawa<T>, callbacks: &mut C) {
+    parse_in(scanner::Table, kawa, callbacks)
+}
+
+/// The copy of [`parse_in`] whose scans are inlined: only a function that enables
+/// SSE4.2 takes them in.
+///
+/// # Safety
+///
+/// The processor has SSE4.2.
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.2")]
+unsafe fn parse_sse42<T: AsBuffer, C: ParserCallbacks<T>>(
+    scanner: scanner::Sse42,
+    kawa: &mut Kawa<T>,
+    callbacks: &mut C,
+) {
+    parse_in(scanner, kawa, callbacks)
+}
+
+#[inline(always)]
+fn parse_in<S: Scanner, T: AsBuffer, C: ParserCallbacks<T>>(
+    scanner: S,
+    kawa: &mut Kawa<T>,
+    callbacks: &mut C,
+) {
     let mut need_processing = false;
     loop {
         let buf = kawa.storage.buffer();
@@ -301,7 +345,7 @@ pub fn parse<T: AsBuffer, C: ParserCallbacks<T>>(kawa: &mut Kawa<T>, callbacks: 
             match kawa.parsing_phase {
                 ParsingPhase::StatusLine => {
                     match kawa.kind {
-                        Kind::Request => match parse_request_line(unparsed_buf) {
+                        Kind::Request => match parse_request_line_in(scanner, unparsed_buf) {
                             Ok((i, (method, uri, version))) => {
                                 kawa.detached.status_line = StatusLine::Request {
                                     version,
@@ -317,7 +361,7 @@ pub fn parse<T: AsBuffer, C: ParserCallbacks<T>>(kawa: &mut Kawa<T>, callbacks: 
                                 break;
                             }
                         },
-                        Kind::Response => match parse_response_line(unparsed_buf) {
+                        Kind::Response => match parse_response_line_in(scanner, unparsed_buf) {
                             Ok((i, (version, status, code, reason))) => {
                                 kawa.detached.status_line = StatusLine::Response {
                                     version,
@@ -336,7 +380,7 @@ pub fn parse<T: AsBuffer, C: ParserCallbacks<T>>(kawa: &mut Kawa<T>, callbacks: 
                     kawa.blocks.push_back(Block::StatusLine);
                     kawa.parsing_phase = ParsingPhase::Headers;
                 }
-                ParsingPhase::Headers => match parse_header_or_cookie(unparsed_buf) {
+                ParsingPhase::Headers => match parse_header_or_cookie_in(scanner, unparsed_buf) {
                     Ok((i, Some((key, val)))) => {
                         kawa.blocks.push_back(Block::Header(Pair {
                             key: Store::new_slice(buf, key),
@@ -368,7 +412,7 @@ pub fn parse<T: AsBuffer, C: ParserCallbacks<T>>(kawa: &mut Kawa<T>, callbacks: 
                     }
                 },
                 ParsingPhase::Cookies { ref mut first } => {
-                    match parse_single_crumb(unparsed_buf, *first) {
+                    match parse_single_crumb_in(scanner, unparsed_buf, *first) {
                         Ok((i, (key, val))) => {
                             *first = false;
                             kawa.detached.jar.push_back(Pair {
@@ -476,7 +520,7 @@ pub fn parse<T: AsBuffer, C: ParserCallbacks<T>>(kawa: &mut Kawa<T>, callbacks: 
                         unparsed_buf = &unparsed_buf[taken..];
                     }
                 }
-                ParsingPhase::Trailers => match parse_header(unparsed_buf) {
+                ParsingPhase::Trailers => match parse_header_in(scanner, unparsed_buf) {
                     Ok((i, (key, val))) => {
                         kawa.blocks.push_back(Block::Header(Pair {
                             key: Store::new_slice(buf, key),
