@@ -71,6 +71,12 @@ pub(super) const ERROR_GOAWAY_LINGER_TIMEOUT: Duration = Duration::from_secs(1);
 /// sending regardless of the GOAWAY, and the reset it then gets is its own.
 pub(super) const ERROR_GOAWAY_LINGER_MAX_BYTES: usize = 256 * 1024;
 
+/// Most bytes read and dropped at once from an HTTP/1.1 client whose session a
+/// drain closes (`H1Shell::discard_unread_input`). As for an error GOAWAY, it is
+/// what the receive buffer can already hold, twice over. The worker does nothing
+/// else meanwhile, and does it for each of its sessions.
+pub(super) const LAST_READ_MAX_BYTES: usize = 256 * 1024;
+
 const _: () = assert!(
     ERROR_GOAWAY_LINGER_MAX_BYTES <= LINGER_MAX_BYTES,
     "the error-GOAWAY linger reads no more than a graceful one"

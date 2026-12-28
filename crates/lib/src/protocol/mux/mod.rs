@@ -3078,6 +3078,10 @@ impl<
     /// every exit.
     fn shutting_down(&mut self) -> SessionIsToBeClosed {
         let result = self.shutting_down_inner();
+        // The session closes now: nothing reads its client after this.
+        if let (true, Connection::H1(h1)) = (result, &mut self.frontend) {
+            h1.discard_unread_input();
+        }
         self.apply_backend_deltas();
         self.reschedule();
         result
@@ -5618,7 +5622,7 @@ impl<
             //
             // An HTTP/1.1 client whose request came whole has nothing more to
             // send but requests that nobody will serve. Those that came are
-            // read by now, and a drain waits for no other.
+            // read before the close, and a drain waits for no other.
             let mut streams = self.context.streams.iter();
             return matches!(self.frontend, Connection::H1(_))
                 && streams.all(|stream| stream.front.is_terminated());
@@ -5704,10 +5708,6 @@ impl<
                         stream.back.is_completed()
                     );
                 }
-            }
-            // The session closes now: nothing reads its client after this.
-            if let Connection::H1(h1) = &mut self.frontend {
-                h1.discard_unread_input();
             }
         }
         can_stop
@@ -11975,7 +11975,7 @@ mod tests {
     /// lose, and is not read.
     ///
     /// TO SEE THIS RED: remove the call of `H1Shell::discard_unread_input` in
-    /// `Mux::shutting_down_inner`: the bytes stay. Read them with `Connection::readable`
+    /// `Mux::shutting_down`: the bytes stay. Read them with `Connection::readable`
     /// there: the ones past the buffer stay, and the whole request is counted.
     #[test]
     fn a_soft_stop_reads_what_no_event_has_announced_yet() {
@@ -12029,12 +12029,48 @@ mod tests {
         }
     }
 
+    /// The same for a session that writes the end of its response in the call that closes
+    /// it, whether it lingers behind that response or not. It lingers when an event
+    /// announced the next request, and read then no more than its buffer takes.
+    ///
+    /// TO SEE THIS RED: call `H1Shell::discard_unread_input` for an idle session alone,
+    /// where `Mux::shutting_down_inner` answers `can_stop`: the bytes stay in both cases.
+    #[test]
+    fn a_soft_stop_reads_its_client_behind_the_response_it_ends() {
+        let next = b"GET /next HTTP/1.1\r\nHost: example.com\r\n\r\n".repeat(1000);
+        let unread = [false, true].map(|announced| {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, _) = memory_exchange(&pool, false, false);
+            memory_backend(&mut mux).socket_handler_mut().arrived =
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
+            memory_pass(&mut mux, 10);
+            assert!(!mux.shutting_down(), "premise: the client has no room");
+
+            let client = mux.frontend.socket_handler_mut();
+            client.room = usize::MAX;
+            client.arrived = next.clone();
+            let read = if announced {
+                Ready::READABLE
+            } else {
+                Ready::EMPTY
+            };
+            mux.update_readiness(Token(0), read | Ready::WRITABLE);
+            assert!(mux.shutting_down(), "nobody will serve another request");
+
+            assert_eq!(mux.frontend.is_lingering(), announced, "premise");
+            let client = mux.frontend.socket_handler_mut();
+            assert!(client.sent.ends_with(b"\r\n\r\nok"), "premise");
+            client.arrived.len()
+        });
+        assert_eq!(unread, [0, 0]);
+    }
+
     /// The same over TLS, on real sockets. The bytes are dropped below TLS, where the
     /// kernel counts them, and the client has the response, the `close_notify` and the end
     /// of the stream, not a reset.
     ///
     /// TO SEE THIS RED: remove the call of `H1Shell::discard_unread_input` in
-    /// `Mux::shutting_down_inner`: the client reads `ConnectionReset`.
+    /// `Mux::shutting_down`: the client reads `ConnectionReset`.
     #[test]
     fn a_soft_stop_resets_no_client_over_tls() {
         use std::io::{Read, Write};

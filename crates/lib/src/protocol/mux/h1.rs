@@ -33,8 +33,9 @@ use crate::{
         parser::H2Error,
         remove_backend_stream, set_default_answer,
         shared::{
-            EndStreamAction, LingerRead, ShellEndpoint, drain_discard, drain_tls_close_notify,
-            end_stream_decision, is_head_over_buffer, record_close_notify, refuse_head_over_buffer,
+            EndStreamAction, LAST_READ_MAX_BYTES, LingerRead, ShellEndpoint, drain_discard,
+            drain_tls_close_notify, end_stream_decision, is_head_over_buffer, record_close_notify,
+            refuse_head_over_buffer,
         },
         shutdown_write, update_readiness_after_read, update_readiness_after_write,
     },
@@ -2781,8 +2782,8 @@ impl<Front: transport::Transport> H1Shell<Front> {
         result
     }
 
-    /// Read and drop what the client of an idle connection has sent, just
-    /// before a drain closes it.
+    /// Read and drop what the client has sent, just before a drain closes its
+    /// connection.
     ///
     /// The end of the last response may still be in the socket, and a close
     /// that leaves input unread resets the connection and takes it away. The
@@ -2791,22 +2792,20 @@ impl<Front: transport::Transport> H1Shell<Front> {
     /// and never parsed: no request starts here.
     ///
     /// The answer changes nothing, as the session closes anyway: nothing there,
-    /// the client's EOF, an error, or `LINGER_MAX_BYTES` read. A client that got
-    /// no response loses nothing to a reset, and costs no system call.
+    /// the client's EOF, an error, or `LAST_READ_MAX_BYTES` read. A client that
+    /// sent no request has no response to lose, and costs no system call.
     pub(super) fn discard_unread_input(&mut self) {
-        debug_assert!(
-            self.core.position.is_server() && !self.core.is_lingering(),
-            "a drain closes an idle frontend"
-        );
+        debug_assert!(self.core.position.is_server(), "a drain closes a frontend");
         if self.core.requests == 0 {
             return;
         }
         let position = &self.core.position;
-        let mut remaining = LINGER_MAX_BYTES;
+        let mut remaining = LAST_READ_MAX_BYTES;
         drain_discard(&mut self.socket, &mut remaining, |size| {
             crate::protocol::mux::h2::record_metric(position.bytes_in_event(size));
         });
-        // A session is asked once for each of its tokens before it closes.
+        // A session is asked once for each of its tokens before it closes: what
+        // is dropped here must not start a request at the next one.
         self.core.readiness.event.remove(Ready::READABLE);
     }
 
