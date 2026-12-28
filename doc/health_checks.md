@@ -940,7 +940,11 @@ happens to match, and that creates the key and epoch the fingerprints are made
 under. When the configuration file declares the headers, `sozu reload` does it for
 every cluster of the file: at the start, their `value_file` only applies to a
 cluster the saved state leaves alone, as described above, and the reload that
-follows reads them again. Neither way writes a value to the saved state.
+follows reads them again. That reload applies the values only once the rest of the file
+is applied: one order that fails, such as the replacement of a changed frontend, leaves
+them out. It also gives the frontends of the file the settings they have there (see
+[Frontends on a reload](configure.md#frontends-on-a-reload)). Neither way writes a value
+to the saved state.
 
 With `automatic_state_save = true`, the saved state exists as soon as something
 changed, so this step belongs to every restart of an instance whose health checks
