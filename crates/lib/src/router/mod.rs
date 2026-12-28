@@ -93,6 +93,21 @@ fn restricting_equals_rule(path: &PathRule, route: &Route) -> Option<usize> {
     (restricts && !value.contains('?')).then_some(value.len())
 }
 
+/// Warn when `path` and `route` are what [`restricting_equals_rule`] describes.
+/// Said once per added rule, in the main process (which probes the frontend
+/// through [`Router::add_http_front`]) and in each worker, and once per
+/// replacement, which can give such a rule a route that restricts.
+fn warn_restricting_equals_rule(path: &PathRule, route: &Route) {
+    if let Some(path_bytes) = restricting_equals_rule(path, route) {
+        // The length of the value only, never its bytes.
+        warn!(
+            "{} Frontend[path_kind=equals, path_bytes={}]: this frontend refuses the requests it matches or asks them for credentials, and an EQUALS rule compares the path together with its query string: the same path followed by `?` and a query does not match it and is routed by the other rules of the hostname. Use path_type EQUALS_PATH to match the path alone",
+            log_module_context!(),
+            path_bytes,
+        );
+    }
+}
+
 /// Count a rule being added in `census`, and warn when a reading rewrites its
 /// pattern: from then on every request of the listener runs the divergence
 /// check (`crates/lib/src/router/canonical_path.rs`), canonical targets included, and
@@ -141,6 +156,10 @@ pub enum RouterError {
     InvalidAnswerPolicy(&'static str),
     #[error("Could not remove route, route_bytes={}", .0.len())]
     RemoveRoute(String),
+    /// No rule in place has the identity of the replacement
+    /// (sozu-proxy/sozu#2181).
+    #[error("Could not replace route, route_bytes={}", .0.len())]
+    ReplaceRoute(String),
     #[error("route_not_found method={method:?} host_bytes={} path_bytes={}", .host.len(), .path.len())]
     RouteNotFound {
         host: String,
@@ -241,6 +260,9 @@ impl ListedRule {
 /// [`select_by_priority`] reads: a trie leaf, or the `PRE` or `POST` list.
 trait Prioritized {
     fn priority(&self) -> i32;
+    /// Change what the rule does and its priority, never its identity nor the
+    /// readings of its path.
+    fn set_route(&mut self, route: Route, priority: i32);
 }
 
 impl Prioritized for TreeRule {
@@ -248,12 +270,22 @@ impl Prioritized for TreeRule {
     fn priority(&self) -> i32 {
         self.priority
     }
+
+    fn set_route(&mut self, route: Route, priority: i32) {
+        self.route = route;
+        self.priority = priority;
+    }
 }
 
 impl Prioritized for ListedRule {
     #[inline]
     fn priority(&self) -> i32 {
         self.priority
+    }
+
+    fn set_route(&mut self, route: Route, priority: i32) {
+        self.route = route;
+        self.priority = priority;
     }
 }
 
@@ -267,6 +299,38 @@ fn insert_by_priority<T: Prioritized>(rules: &mut Vec<T>, rule: T) {
         is_sorted_by_priority(rules),
         "a rule must be inserted before every rule of a lower priority and after the others",
     );
+}
+
+/// Give the rule `is_replaced` designates another `route` and `priority`. The
+/// rule keeps its place when its priority does not change, and otherwise goes
+/// where [`insert_by_priority`] puts a new rule of that priority. `None` when
+/// `rules` does not hold it, and nothing changes.
+fn replace_rule<T: Prioritized>(
+    rules: &mut Vec<T>,
+    is_replaced: impl Fn(&T) -> bool,
+    route: Route,
+    priority: i32,
+) -> Option<()> {
+    let before = rules.len();
+    let at = rules.iter().position(&is_replaced)?;
+    if rules[at].priority() == priority {
+        rules[at].set_route(route, priority);
+    } else {
+        let mut rule = rules.remove(at);
+        rule.set_route(route, priority);
+        insert_by_priority(rules, rule);
+    }
+    debug_assert_eq!(rules.len(), before, "a replacement adds and drops no rule");
+    debug_assert_eq!(
+        rules.iter().filter(|rule| is_replaced(rule)).count(),
+        1,
+        "the replaced rule must be present once",
+    );
+    debug_assert!(
+        is_sorted_by_priority(rules),
+        "a replacement must keep the rules sorted by priority",
+    );
+    Some(())
 }
 
 /// Whether [`select_by_priority`] can read `rules`.
@@ -300,6 +364,32 @@ fn select_by_priority<'a, T: Prioritized, S>(
         .find_map(select)
 }
 
+/// A frontend checked and parsed, before anything of a [`Router`] changes.
+struct BuiltFront {
+    domain: DomainRule,
+    path: PathRule,
+    method: MethodRule,
+    headers: HeaderRules,
+    route: Route,
+    priority: i32,
+}
+
+/// A replacement that [`Router::prepare_replacement`] accepted, for
+/// [`Router::commit_replacement`] on the same router.
+#[must_use = "a prepared replacement changes nothing until it is committed"]
+pub struct PreparedReplacement {
+    place: ReplacedPlace,
+    front: BuiltFront,
+}
+
+/// The list that holds the rule to replace.
+enum ReplacedPlace {
+    Pre,
+    /// The trie leaf under this key, as [`tree_rule_key`] gives it.
+    Tree(String, HostnameForm),
+    Post,
+}
+
 /// `Clone` lets a listener added next to a sibling on the same address take
 /// over its routes (`HttpProxy::add_listener`, `crates/lib/src/http.rs`).
 ///
@@ -318,8 +408,8 @@ pub struct Router {
     /// first, and rules of one priority stay in the order they were added. A
     /// lookup relies on it: it selects among the rules of the highest priority
     /// first, and reads those of the next one only when they have nothing for the
-    /// request. The add methods keep the order; a leaf that is changed in place
-    /// must keep it too.
+    /// request. The add methods and [`Self::commit_replacement`] keep the order; a
+    /// leaf that is changed in place must keep it too.
     pub tree: TrieNode<Vec<TreeRule>>,
     post: Vec<ListedRule>,
     /// What the installed patterns ask of the divergence check: while one of
@@ -618,6 +708,55 @@ impl Router {
         front: &HttpFrontend,
         hsts_origin: HstsOrigin,
     ) -> Result<(), RouterError> {
+        let BuiltFront {
+            domain,
+            path: path_rule,
+            method: method_rule,
+            headers: header_rules,
+            route,
+            priority,
+        } = Self::build_http_front(front, hsts_origin)?;
+
+        let success = match front.position {
+            RulePosition::Pre => self.add_pre_rule_with_priority(
+                &domain,
+                &path_rule,
+                &method_rule,
+                &header_rules,
+                &route,
+                priority,
+            ),
+            RulePosition::Post => self.add_post_rule_with_priority(
+                &domain,
+                &path_rule,
+                &method_rule,
+                &header_rules,
+                &route,
+                priority,
+            ),
+            RulePosition::Tree => self.add_tree_rule_with_priority(
+                front.hostname.as_bytes(),
+                &path_rule,
+                &method_rule,
+                &header_rules,
+                &route,
+                priority,
+            ),
+        };
+        if !success {
+            return Err(RouterError::AddRoute(format!("{front:?}")));
+        }
+        warn_restricting_equals_rule(&path_rule, &route);
+        Ok(())
+    }
+
+    /// Check and parse `front` without touching any router: all that can
+    /// refuse it, but for the rules in place and the hostnames the trie
+    /// rejects.
+    fn build_http_front(
+        front: &HttpFrontend,
+        hsts_origin: HstsOrigin,
+    ) -> Result<BuiltFront, RouterError> {
         // Bounded BEFORE any parse: the `DomainRule` parse below compiles
         // control-plane-supplied regex segments, and the trie recurses
         // once per label (see `MAX_HOSTNAME_LENGTH`).
@@ -707,47 +846,100 @@ impl Router {
             }
         };
 
-        let priority = front.priority.unwrap_or(0);
-        let success = match front.position {
-            RulePosition::Pre => self.add_pre_rule_with_priority(
-                &domain,
-                &path_rule,
-                &method_rule,
-                &header_rules,
-                &route,
-                priority,
-            ),
-            RulePosition::Post => self.add_post_rule_with_priority(
-                &domain,
-                &path_rule,
-                &method_rule,
-                &header_rules,
-                &route,
-                priority,
-            ),
-            RulePosition::Tree => self.add_tree_rule_with_priority(
-                front.hostname.as_bytes(),
-                &path_rule,
-                &method_rule,
-                &header_rules,
-                &route,
-                priority,
-            ),
+        Ok(BuiltFront {
+            domain,
+            path: path_rule,
+            method: method_rule,
+            headers: header_rules,
+            route,
+            priority: front.priority.unwrap_or(0),
+        })
+    }
+
+    /// Check that `front` can replace the rule that has its identity: its
+    /// hostname, path, method, header predicates and position. The router does
+    /// not change, on success or on error; [`Self::commit_replacement`]
+    /// installs the result, so a caller can prepare one on each listener of an
+    /// address before it commits any. `hsts_origin` is that of
+    /// [`Self::add_http_front_with_hsts_origin`].
+    ///
+    /// Takes `&mut self` because only [`TrieNode::domain_lookup_mut`] finds a
+    /// leaf by the hostname as declared, wildcard and regex segments included.
+    pub fn prepare_replacement(
+        &mut self,
+        front: &HttpFrontend,
+        hsts_origin: HstsOrigin,
+    ) -> Result<PreparedReplacement, RouterError> {
+        let built = Self::build_http_front(front, hsts_origin)?;
+        let is_replaced = |rule: &ListedRule| {
+            rule.has_identity(&built.domain, &built.path, &built.method, &built.headers)
         };
-        if !success {
-            return Err(RouterError::AddRoute(format!("{front:?}")));
+        let place = match front.position {
+            RulePosition::Pre => self
+                .pre
+                .iter()
+                .any(is_replaced)
+                .then_some(ReplacedPlace::Pre),
+            RulePosition::Post => self
+                .post
+                .iter()
+                .any(is_replaced)
+                .then_some(ReplacedPlace::Post),
+            RulePosition::Tree => tree_rule_key(&front.hostname).and_then(|(key, form)| {
+                let (_, rules) = self.tree.domain_lookup_mut(key.as_bytes(), false)?;
+                rules
+                    .iter()
+                    .any(|rule| rule.has_identity(&built.path, &built.method, &built.headers, form))
+                    .then_some(ReplacedPlace::Tree(key, form))
+            }),
+        };
+        match place {
+            Some(place) => Ok(PreparedReplacement {
+                place,
+                front: built,
+            }),
+            None => Err(RouterError::ReplaceRoute(format!("{front:?}"))),
         }
-        if let Some(path_bytes) = restricting_equals_rule(&path_rule, &route) {
-            // Said once per added rule, in the main process (which probes the
-            // frontend through this method) and in each worker. The length
-            // of the value only, never its bytes.
-            warn!(
-                "{} Frontend[path_kind=equals, path_bytes={}]: this frontend refuses the requests it matches or asks them for credentials, and an EQUALS rule compares the path together with its query string: the same path followed by `?` and a query does not match it and is routed by the other rules of the hostname. Use path_type EQUALS_PATH to match the path alone",
-                log_module_context!(),
-                path_bytes,
-            );
-        }
-        Ok(())
+    }
+
+    /// Install a replacement prepared on this router, which nothing may have
+    /// changed since. It cannot fail.
+    ///
+    /// The rule keeps its place among those of its priority, or goes last of
+    /// its new priority. Its leaf stays, so a regex segment of the hostname
+    /// keeps its rank among its siblings even when this is its only rule, and
+    /// the pattern census does not change, since the path is the same.
+    pub fn commit_replacement(&mut self, replacement: PreparedReplacement) {
+        let PreparedReplacement { place, front } = replacement;
+        let BuiltFront {
+            domain,
+            path,
+            method,
+            headers,
+            route,
+            priority,
+        } = front;
+        warn_restricting_equals_rule(&path, &route);
+        let is_replaced = |rule: &ListedRule| rule.has_identity(&domain, &path, &method, &headers);
+        let replaced = match place {
+            ReplacedPlace::Pre => replace_rule(&mut self.pre, is_replaced, route, priority),
+            ReplacedPlace::Post => replace_rule(&mut self.post, is_replaced, route, priority),
+            ReplacedPlace::Tree(key, form) => self
+                .tree
+                .domain_lookup_mut(key.as_bytes(), false)
+                .and_then(|(_, rules)| {
+                    replace_rule(
+                        rules,
+                        |rule| rule.has_identity(&path, &method, &headers, form),
+                        route,
+                        priority,
+                    )
+                }),
+        };
+        debug_assert!(
+            replaced.is_some(),
+            "a prepared replacement must find its rule: the router changed in between",
+        );
     }
 
     pub fn remove_http_front(&mut self, front: &HttpFrontend) -> Result<(), RouterError> {
@@ -3429,7 +3621,7 @@ impl Frontend {
             _ => false,
         };
         // An `ANSWER` frontend answers its status itself (sozu-proxy/sozu#1962).
-        // Checked again here, not only in `Router::add_http_front_with_hsts_origin`,
+        // Checked again here, not only in `Router::build_http_front`,
         // because this constructor is public and takes the policy apart from
         // `front`.
         let answer_status = validate_answer_policy(Some(redirect as i32), front.answer_status)
@@ -12503,7 +12695,7 @@ mod tests {
     /// A rule without a priority has the priority 0, so a negative one yields
     /// to it whatever it matches with, and the whole range is ordered.
     ///
-    /// To SEE THIS RED: in `add_http_front_with_hsts_origin`, read the
+    /// To SEE THIS RED: in `build_http_front`, read the
     /// priority as `front.priority.unwrap_or(i32::MIN)`, or as
     /// `front.priority.unwrap_or(0).max(0)`.
     #[test]
@@ -13243,5 +13435,516 @@ mod tests {
         ) -> TestResult {
             distinct_priorities_ignore_the_order(rules)
         }
+    }
+
+    // ── Replacement in place (sozu-proxy/sozu#2181) ─────────────────────
+
+    /// A `GET` frontend of `/ab` that several rules can match at once: in every
+    /// position, the first added of those of one priority answers.
+    fn overlapping(cluster: &str, path: &str, priority: Option<i32>) -> HttpFrontend {
+        let path = CommandPathRule::regex(path.to_owned());
+        front_with_priority(cluster, priority, path, Some("GET"))
+    }
+
+    fn replace(router: &mut Router, front: &HttpFrontend) {
+        let prepared = router
+            .prepare_replacement(front, HstsOrigin::Explicit)
+            .unwrap_or_else(|error| panic!("{front:?} must be replaced: {error}"));
+        router.commit_replacement(prepared);
+    }
+
+    /// A rule replaced without a change of priority keeps its place among the
+    /// rules of that priority, and takes the whole content of the replacement.
+    /// An absent priority and 0 are one priority.
+    ///
+    /// TO SEE THIS RED: in `replace_rule`, always remove the rule and insert it
+    /// again: the replaced first rule goes behind the second one.
+    #[test]
+    fn a_replaced_rule_keeps_its_place() {
+        for position in POSITIONS {
+            for (held, new) in [(None, Some(0)), (Some(0), None), (Some(4), Some(4))] {
+                let at = |cluster, path, priority| HttpFrontend {
+                    position,
+                    ..overlapping(cluster, path, priority)
+                };
+                let fronts = [at("FIRST", "/a.*", held), at("SECOND", "/.*", held)];
+                let case = format!("{position:?} {held:?} {new:?}");
+
+                let mut router = router_at(position, &fronts);
+                replace(&mut router, &at("SECOND-NEW", "/.*", new));
+                assert_eq!(
+                    routed_by_headers(&router, "/ab", &[]).as_deref(),
+                    Some("FIRST"),
+                    "{case}: the second rule must stay second",
+                );
+                replace(
+                    &mut router,
+                    &HttpFrontend {
+                        required_auth: Some(true),
+                        ..at("FIRST-NEW", "/a.*", new)
+                    },
+                );
+                let route = router
+                    .lookup("example.com", "/ab", &Method::Get)
+                    .expect("both rules match");
+                assert_eq!(
+                    route.cluster_id.as_deref(),
+                    Some("FIRST-NEW"),
+                    "{case}: the first rule must stay first",
+                );
+                assert!(route.required_auth, "{case}");
+                assert_eq!(
+                    routed_by_headers(&router, "/b", &[]).as_deref(),
+                    Some("SECOND-NEW"),
+                    "{case}",
+                );
+            }
+        }
+    }
+
+    /// A replacement that changes the priority goes last of its new priority,
+    /// whether it rises or falls.
+    ///
+    /// TO SEE THIS RED: in `replace_rule`, change the rule in its slot whatever
+    /// its priority (and drop the assertions on the order), or insert it at the
+    /// head of its new priority (`held.priority() > rule.priority()` in
+    /// `insert_by_priority`).
+    #[test]
+    fn a_replacement_of_another_priority_goes_last_of_it() {
+        for position in POSITIONS {
+            let at = |cluster, path, priority| HttpFrontend {
+                position,
+                ..overlapping(cluster, path, Some(priority))
+            };
+            let winner = |router: &Router| routed_by_headers(router, "/ab", &[]);
+            let mut router = router_at(
+                position,
+                &[
+                    at("MOVED", "/a.*", 1),
+                    at("HIGH", "/.*", 5),
+                    at("LOW", "/.b", 0),
+                ],
+            );
+            for (priority, expected) in [(5, "HIGH"), (6, "MOVED"), (5, "HIGH"), (0, "HIGH")] {
+                replace(&mut router, &at("MOVED", "/a.*", priority));
+                assert_eq!(
+                    winner(&router).as_deref(),
+                    Some(expected),
+                    "{position:?} {priority}",
+                );
+            }
+            router
+                .remove_http_front(&at("HIGH", "/.*", 5))
+                .expect("it is in place");
+            assert_eq!(
+                winner(&router).as_deref(),
+                Some("LOW"),
+                "{position:?}: the fallen rule must be behind the one that was there",
+            );
+        }
+    }
+
+    /// Replacing the only rule of a regex hostname segment leaves the segment
+    /// where it is: a sibling segment declared later, which also matches the
+    /// host, does not take over, and still answers for its other hosts.
+    ///
+    /// TO SEE THIS RED: in `commit_replacement`, remove the tree rule with
+    /// `remove_tree_rule_with_headers` and add it with
+    /// `add_tree_rule_with_priority`: the segment comes back behind its sibling.
+    #[test]
+    fn replacing_the_only_rule_of_a_regex_segment_keeps_the_segment() {
+        let on = |hostname: &str, cluster: &str, priority| HttpFrontend {
+            hostname: hostname.to_owned(),
+            cluster_id: Some(cluster.into()),
+            priority,
+            ..test_http_frontend()
+        };
+        let (first, second) = ("/test[0-9]/.example.com", "/[a-z]+[0-9]/.example.com");
+        for priority in [None, Some(7)] {
+            let mut router = Router::new();
+            for front in [on(first, "FIRST", None), on(second, "SECOND", None)] {
+                router.add_http_front(&front).expect("a new rule");
+            }
+            replace(&mut router, &on(first, "FIRST-NEW", priority));
+            for (host, expected) in [
+                ("test4.example.com", "FIRST-NEW"),
+                ("other4.example.com", "SECOND"),
+            ] {
+                assert_eq!(
+                    resolve(&router, host).as_deref(),
+                    Some(expected),
+                    "{host} {priority:?}",
+                );
+            }
+        }
+    }
+
+    /// A rule is found by the hostname it was declared with, in every shape a
+    /// position takes.
+    ///
+    /// TO SEE THIS RED: in `prepare_replacement`, look the leaf up with
+    /// `domain_lookup`, which resolves a request and not a declared hostname.
+    #[test]
+    fn a_rule_is_replaced_under_every_shape_of_hostname() {
+        for position in POSITIONS {
+            for (hostname, host) in [
+                ("example.com", "example.com"),
+                ("example.com.", "example.com."),
+                ("*.example.com", "a.example.com"),
+                ("/a[0-9]/.example.com", "a1.example.com"),
+                ("www./a[0-9]/.example.com", "www.a1.example.com"),
+                ("Bücher.example.com", "xn--bcher-kva.example.com"),
+            ] {
+                let front = HttpFrontend {
+                    hostname: hostname.to_owned(),
+                    position,
+                    ..test_http_frontend()
+                };
+                let mut router = router_at(position, [&front]);
+                replace(
+                    &mut router,
+                    &HttpFrontend {
+                        cluster_id: Some("NEW".into()),
+                        ..front
+                    },
+                );
+                assert_eq!(
+                    resolve(&router, host).as_deref(),
+                    Some("NEW"),
+                    "{position:?} {hostname}",
+                );
+            }
+        }
+    }
+
+    /// The two spellings of one hostname share a trie leaf and are two rules:
+    /// a replacement changes the one it names, whichever was added first.
+    ///
+    /// TO SEE THIS RED: in `prepare_replacement`, give `ReplacedPlace::Tree`
+    /// the form `HostnameForm::Relative` whatever `tree_rule_key` found: the
+    /// replacement of the dotted rule changes the other one.
+    #[test]
+    fn a_replacement_changes_the_twin_it_names() {
+        let (relative, dotted) = ("example.com", "example.com.");
+        for order in [[relative, dotted], [dotted, relative]] {
+            for (replaced, kept) in [(relative, dotted), (dotted, relative)] {
+                for priority in [None, Some(3)] {
+                    let mut router = Router::new();
+                    for hostname in order {
+                        router
+                            .add_http_front(&twin(hostname, hostname))
+                            .expect("two spellings are two rules");
+                    }
+                    replace(
+                        &mut router,
+                        &HttpFrontend {
+                            priority,
+                            ..twin(replaced, "NEW")
+                        },
+                    );
+                    let case = format!("{order:?}, {replaced} replaced, {priority:?}");
+                    let mut other = router.clone();
+                    router
+                        .remove_http_front(&twin(kept, kept))
+                        .expect("it is in place");
+                    assert_eq!(resolve(&router, relative).as_deref(), Some("NEW"), "{case}");
+                    other
+                        .remove_http_front(&twin(replaced, replaced))
+                        .expect("it is in place");
+                    assert_eq!(resolve(&other, relative).as_deref(), Some(kept), "{case}");
+                }
+            }
+        }
+    }
+
+    /// A refused replacement, and one prepared but not committed, leave the
+    /// rule in place, so a caller can prepare several routers and commit none.
+    /// A rule that is not there is not added.
+    ///
+    /// TO SEE THIS RED: in `prepare_replacement`, remove the rule
+    /// (`self.remove_http_front(front)`) when `build_http_front` fails, or
+    /// before returning `Ok`.
+    #[test]
+    fn a_replacement_that_is_not_committed_leaves_the_rule_in_place() {
+        type IsExpected = fn(&RouterError) -> bool;
+        for position in POSITIONS {
+            let held = HttpFrontend {
+                position,
+                ..overlapping("HELD", "/a.*", None)
+            };
+            let new = HttpFrontend {
+                cluster_id: Some("NEW".into()),
+                ..held.clone()
+            };
+            let mut router = router_at(position, [&held]);
+            let prepared = router
+                .prepare_replacement(&new, HstsOrigin::Explicit)
+                .unwrap_or_else(|error| panic!("{position:?}: {error}"));
+            drop(prepared);
+            assert_eq!(
+                routed_by_headers(&router, "/ab", &[]).as_deref(),
+                Some("HELD"),
+                "{position:?}: preparing changes nothing",
+            );
+
+            let is_absent: IsExpected = |error| matches!(error, RouterError::ReplaceRoute(_));
+            let cases: [(&str, HttpFrontend, IsExpected); 11] = [
+                (
+                    "host rewrite",
+                    HttpFrontend {
+                        rewrite_host: Some("$HOST[9]".to_owned()),
+                        ..new.clone()
+                    },
+                    |error| matches!(error, RouterError::InvalidHostRewrite(_)),
+                ),
+                (
+                    "path rewrite",
+                    HttpFrontend {
+                        rewrite_path: Some("$PATH[9]".to_owned()),
+                        ..new.clone()
+                    },
+                    |error| matches!(error, RouterError::InvalidPathRewrite(_)),
+                ),
+                (
+                    "header predicate",
+                    HttpFrontend {
+                        header_predicates: vec![predicate("", HeaderMatchKind::Exact, None)],
+                        ..new.clone()
+                    },
+                    |error| matches!(error, RouterError::InvalidHeaderPredicate { .. }),
+                ),
+                (
+                    "answer policy",
+                    HttpFrontend {
+                        answer_status: Some(500),
+                        ..new.clone()
+                    },
+                    |error| matches!(error, RouterError::InvalidAnswerPolicy(_)),
+                ),
+                (
+                    "long hostname",
+                    HttpFrontend {
+                        hostname: "a".repeat(MAX_HOSTNAME_LENGTH + 1),
+                        ..new.clone()
+                    },
+                    |error| matches!(error, RouterError::InvalidDomain { .. }),
+                ),
+                (
+                    "another hostname",
+                    HttpFrontend {
+                        hostname: "www.example.com".to_owned(),
+                        ..new.clone()
+                    },
+                    is_absent,
+                ),
+                (
+                    "another path",
+                    HttpFrontend {
+                        path: CommandPathRule::regex("/ab".to_owned()),
+                        ..new.clone()
+                    },
+                    is_absent,
+                ),
+                (
+                    "another method",
+                    HttpFrontend {
+                        method: None,
+                        ..new.clone()
+                    },
+                    is_absent,
+                ),
+                (
+                    "another predicate",
+                    HttpFrontend {
+                        header_predicates: vec![predicate("x-a", HeaderMatchKind::Present, None)],
+                        ..new.clone()
+                    },
+                    is_absent,
+                ),
+                (
+                    "the other spelling",
+                    HttpFrontend {
+                        hostname: "example.com.".to_owned(),
+                        ..new.clone()
+                    },
+                    // A listed rule is told apart by its domain, dot included.
+                    is_absent,
+                ),
+                (
+                    "another position",
+                    HttpFrontend {
+                        position: match position {
+                            RulePosition::Pre => RulePosition::Tree,
+                            RulePosition::Tree => RulePosition::Post,
+                            RulePosition::Post => RulePosition::Pre,
+                        },
+                        ..new.clone()
+                    },
+                    is_absent,
+                ),
+            ];
+            for (case, front, is_expected) in &cases {
+                let error = router
+                    .prepare_replacement(front, HstsOrigin::Explicit)
+                    .err()
+                    .unwrap_or_else(|| panic!("{position:?}, {case}: must be refused"));
+                assert!(is_expected(&error), "{position:?}, {case}: {error}");
+                assert_eq!(
+                    routed_by_headers(&router, "/ab", &[]).as_deref(),
+                    Some("HELD"),
+                    "{position:?}, {case}",
+                );
+            }
+            router
+                .remove_http_front(&held)
+                .expect("the held rule is in place");
+            assert!(
+                router.pre.is_empty() && router.tree.is_empty() && router.post.is_empty(),
+                "{position:?}: a refused replacement must add nothing",
+            );
+        }
+    }
+
+    /// A replacement says anew whether the frontend follows the HSTS default of
+    /// its listener: a later patch of that default reaches the ones that do,
+    /// whatever the replaced frontend declared, and leaves the others.
+    ///
+    /// TO SEE THIS RED: in `prepare_replacement`, build with
+    /// `HstsOrigin::Explicit` whatever `hsts_origin` says, or with
+    /// `HstsOrigin::InheritedFromListenerDefault`.
+    #[test]
+    fn a_replacement_changes_whether_hsts_is_inherited() {
+        let inherited = HstsOrigin::InheritedFromListenerDefault;
+        let hsts = |max_age| HstsConfig {
+            enabled: Some(true),
+            max_age: Some(max_age),
+            include_subdomains: None,
+            preload: None,
+            force_replace_backend: None,
+        };
+        for position in POSITIONS {
+            for held in [HstsOrigin::Explicit, inherited] {
+                for (origin, expected) in [
+                    (HstsOrigin::Explicit, &b"max-age=2"[..]),
+                    (inherited, b"max-age=3"),
+                ] {
+                    let front = |max_age| HttpFrontend {
+                        position,
+                        hsts: Some(hsts(max_age)),
+                        ..test_http_frontend()
+                    };
+                    let mut router = Router::new();
+                    router
+                        .add_http_front_with_hsts_origin(&front(1), held)
+                        .expect("a new rule");
+                    let prepared = router
+                        .prepare_replacement(&front(2), origin)
+                        .unwrap_or_else(|error| panic!("{position:?}: {error}"));
+                    router.commit_replacement(prepared);
+                    router.refresh_inheriting_hsts(Some(&hsts(3)));
+                    let route = router
+                        .lookup("example.com", "/", &Method::Get)
+                        .expect("the rule matches");
+                    let sent: Vec<&[u8]> = route
+                        .headers_response
+                        .iter()
+                        .map(|edit| edit.val.as_ref())
+                        .collect();
+                    assert_eq!(sent, [expected], "{position:?}, {held:?} to {origin:?}");
+                }
+            }
+        }
+    }
+
+    /// The pattern census counts a replaced rule once: the divergence check
+    /// stays on while its pattern is in place, and stops once it is removed.
+    ///
+    /// TO SEE THIS RED: in `commit_replacement`, count the path again
+    /// (`self.patterns.add(&PatternForms::of(&path))`).
+    #[test]
+    fn a_replacement_leaves_the_pattern_census_alone() {
+        for position in POSITIONS {
+            for priority in [None, Some(2)] {
+                let front = HttpFrontend {
+                    position,
+                    ..front_with_priority(
+                        "NEW",
+                        priority,
+                        CommandPathRule::prefix("/a/../b".to_owned()),
+                        None,
+                    )
+                };
+                let mut router = router_at(
+                    position,
+                    [&HttpFrontend {
+                        priority: None,
+                        ..front.clone()
+                    }],
+                );
+                assert!(router.patterns.any_rewritten(), "{position:?}");
+                replace(&mut router, &front);
+                assert!(router.patterns.any_rewritten(), "{position:?}");
+                router.remove_http_front(&front).expect("it is in place");
+                assert!(
+                    !router.patterns.any_rewritten(),
+                    "{position:?} {priority:?}: the rule was counted twice",
+                );
+            }
+        }
+    }
+
+    /// A replacement that makes an `EQUALS` rule restrict its path warns, as
+    /// the addition of such a rule does, and only when it is committed.
+    ///
+    /// TO SEE THIS RED: in `commit_replacement`, drop the call of
+    /// `warn_restricting_equals_rule`, or move it to `prepare_replacement`.
+    #[test]
+    fn a_replacement_that_restricts_an_equals_rule_warns_once() {
+        const PATH_SECRET: &str = "/REPLACED_PATH_SECRET_SENTINEL";
+        let output = crate::capture_test_logs(|| {
+            let open = HttpFrontend {
+                path: CommandPathRule::equals(PATH_SECRET.to_owned()),
+                ..test_http_frontend()
+            };
+            let mut router = router_at(RulePosition::Tree, [&open]);
+            let protected = HttpFrontend {
+                required_auth: Some(true),
+                ..open
+            };
+            assert!(
+                router
+                    .prepare_replacement(&protected, HstsOrigin::Explicit)
+                    .is_ok()
+            );
+            replace(&mut router, &protected);
+        });
+        assert_eq!(
+            output.matches("path_kind=equals").count(),
+            1,
+            "one commit, one warning: {output}",
+        );
+        assert!(!output.contains(PATH_SECRET), "the warning leaks the path");
+    }
+
+    /// `RouterError::ReplaceRoute` prints the length of the frontend, never its
+    /// content.
+    ///
+    /// TO SEE THIS RED: print `{0}` in its `#[error]`.
+    #[test]
+    fn a_refused_replacement_prints_no_field_of_the_frontend() {
+        const SECRET: &str = "refused-replacement-secret-sentinel";
+        let front = HttpFrontend {
+            hostname: format!("{SECRET}.example.com"),
+            ..test_http_frontend()
+        };
+        let error = Router::new()
+            .prepare_replacement(&front, HstsOrigin::Explicit)
+            .err()
+            .expect("an empty router holds no rule to replace");
+        let expected = format!(
+            "Could not replace route, route_bytes={}",
+            format!("{front:?}").len()
+        );
+        assert_eq!([error.to_string(), format!("{error:?}")], [&*expected; 2]);
     }
 }
