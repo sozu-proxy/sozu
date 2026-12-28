@@ -104,11 +104,25 @@ impl Slots {
             return Err("cannot grow larger than the maximum number of entries");
         }
 
+        let before = self.capacity();
+
         // Slots above a lower capacity would still hold values, lent or free.
         if count > self.capacity() {
             grow()?;
             self.count.store(count, Ordering::Relaxed);
         }
+
+        debug_assert_eq!(
+            self.capacity(),
+            before.max(count),
+            "a growth from {before} to {count} slots gives the larger of the two"
+        );
+        debug_assert!(
+            self.initialized() <= self.capacity(),
+            "{} slots hold a value, but only {} have memory",
+            self.initialized(),
+            self.capacity()
+        );
         Ok(())
     }
 
@@ -116,7 +130,8 @@ impl Slots {
     /// gives a value to one that never had any, which is lent instead. Returns
     /// `None` when all the slots that have memory are lent.
     ///
-    /// Nothing changes when `write` panics.
+    /// Nothing changes when `write` panics. It must not lend from these slots:
+    /// debug builds panic when it does.
     pub fn checkout(&self, links: &impl Links, write: impl FnOnce(usize)) -> Option<usize> {
         let mut lent = self.pop(links);
         if lent.is_none() && self.initialize(links, write) {
@@ -214,6 +229,11 @@ impl Slots {
         // The slot is counted last, so that a `write` that panics changes
         // nothing.
         write(index);
+        debug_assert_eq!(
+            self.initialized(),
+            index,
+            "a slot was given a value while slot {index} was being written"
+        );
         links.set_next(index, index + 1);
         self.init.store(index + 1, Ordering::Relaxed);
         true
@@ -381,5 +401,15 @@ mod tests {
         slots.checkin(2, &interrupted);
         assert_eq!(slots.used(), 2);
         assert_eq!(lend_all(&slots, &table), [2, 3]);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a slot was given a value while slot 3 was being written")]
+    fn a_loan_while_a_slot_is_written_is_refused() {
+        let (slots, table) = three_lent();
+        slots.checkout(&table, |_| {
+            slots.checkout(&table, |_| ());
+        });
     }
 }

@@ -1,4 +1,6 @@
-//! # A store of pre-initialized values.
+//! # A store of reusable values.
+//!
+//! A value is built by the first loan that needs it, then reused.
 //!
 //! Values can be checked out when needed, operated on, and will automatically
 //! be returned to the pool when they go out of scope. It can be used when
@@ -101,8 +103,9 @@ impl<T: Reset> Pool<T> {
     /// Checkout a value from the pool. Returns `None` if the pool is currently
     /// at capacity.
     ///
-    /// The value returned from the pool has not been reset and contains the
-    /// state that it previously had when it was last released.
+    /// `init` builds the value when none is free and the capacity allows one
+    /// more. New or reused, the value is then reset with [`Reset::reset`]: a
+    /// [`Dirty`] one keeps the state that its last borrower left.
     pub fn checkout<F>(&mut self, init: F) -> Option<Checkout<T>>
     where
         F: Fn() -> T,
