@@ -62,8 +62,8 @@ thiserror = { workspace = true }
 
 sozu-command-lib = { workspace = true }
 sozu-lib = { workspace = true }
-# Only for the `connector-*` and `exporter-*` features. Optional so a default
-# build links none of them, nor tokio.
+# Only for the `connector-*` and `exporter-*` features, which are on by default.
+# Optional so a build with `--no-default-features` links none of them, nor tokio.
 sozu-pki-connector = { workspace = true, optional = true }
 sozu-prometheus-connector = { workspace = true, optional = true }
 sozu-pulsar-connector = { workspace = true, optional = true }
@@ -118,7 +118,19 @@ jemallocator = { workspace = true, optional = true }
 # jemallocator,simd,crypto-ring`. Adding `--features crypto-ring` on top of the
 # default also selects ring (the precedence chain in `crates/lib/src/crypto.rs`
 # ranks ring above aws-lc-rs) but still compiles aws-lc-rs.
-default = ["jemallocator", "crypto-aws-lc-rs", "simd"]
+#
+# `--no-default-features` also drops the four `connector-*` and `exporter-*`
+# commands. Name those to keep: each one links aws-lc-rs and tokio, in a ring
+# build too.
+default = [
+  "jemallocator",
+  "crypto-aws-lc-rs",
+  "simd",
+  "connector-pki",
+  "connector-pulsar",
+  "exporter-prometheus",
+  "exporter-pulsar",
+]
 crypto-ring = ["sozu-lib/crypto-ring"]
 crypto-aws-lc-rs = ["sozu-lib/crypto-aws-lc-rs"]
 crypto-openssl = ["sozu-lib/crypto-openssl"]
@@ -155,8 +167,8 @@ tui = [
 ]
 
 # `sozu exporter pulsar`: read the dedicated events socket (#2001) and publish
-# each backend state change to a Pulsar topic (#2004). Opt-in, like `tui`, so a
-# default build is byte-for-byte unchanged. Unlike `tui` this DOES link tokio —
+# each backend state change to a Pulsar topic (#2004). On by default, and nothing
+# of it runs unless the command is started. Unlike `tui` this DOES link tokio —
 # the exporter is an async application — but every `async fn` stays inside
 # `sozu-pulsar-connector`, behind a blocking entry point that owns its runtime,
 # so the no-`async fn`-in-`crates/bin/` rule still holds here.
@@ -165,7 +177,7 @@ exporter-pulsar = ["dep:sozu-pulsar-connector", "dep:hostname"]
 # `sozu connector pulsar` (#2002): run the companion connector from this
 # binary instead of shipping a second artifact. Same model as the exporter
 # above — the connector crate owns every `async fn` behind a blocking entry
-# point — and off by default for the same reason.
+# point — and on by default too.
 connector-pulsar = ["dep:sozu-pulsar-connector"]
 
 # `sozu connector pki` (#2002): load the certificates of a directory into Sōzu.

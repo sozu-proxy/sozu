@@ -76,7 +76,9 @@ you can start it with the following command.
 sozu-pki-connector -vvv -c /etc/sozu/connector/pki.toml
 ```
 
-A `sozu` binary built with the feature `connector-pki` runs the same connector:
+A `sozu` binary with the feature `connector-pki` runs the same connector. A default
+build from source has it, and so do the published packages of Sōzu with aws-lc-rs,
+the Docker image for example:
 
 ```
 sozu -c /etc/sozu/config.toml connector pki -n /etc/sozu/connector/pki.toml

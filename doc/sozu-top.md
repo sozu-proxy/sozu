@@ -203,7 +203,7 @@ even after a hard crash.
 ## Operational footguns
 
 - `--features tui` materially changes the binary size and dependency
-  graph. Default `sozu` builds stay lean; this is by design.
+  graph. Default `sozu` builds do not have it; this is by design.
 - The TUI's cardinality lease elevates the worker's keyspace while
   running; the `EventKind::METRIC_DETAIL_CHANGED` audit trail lets
   StatsD scrapers see the change. The configured floor is restored

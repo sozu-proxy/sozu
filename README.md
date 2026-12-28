@@ -75,6 +75,8 @@ To get started check out our [documentation](./doc/README.md) !
 | RPM (`os-build/linux-rpm/sozu.spec`) | `%bcond crypto_aws_lc_rs 1` | `rpmbuild --without crypto_aws_lc_rs --with crypto_ring` |
 | Arch (`os-build/archlinux/PKGBUILD`) | `_crypto_provider='crypto-aws-lc-rs'` | set `_crypto_provider='crypto-ring'` |
 
+**Connector and exporter commands.** `sozu connector pki`, `sozu connector pulsar`, `sozu exporter prometheus` and `sozu exporter pulsar` are in every default build of this table, and in the `-crypto-aws-lc-rs` and `-fips` tarballs. The ring and OpenSSL builds do not have them: see [`doc/configure_cli.md`](doc/configure_cli.md#run-a-companion-connector).
+
 ## Quickstart
 
 Once the prerequisites (`protoc`, Rust 1.98.0 via the pinned `rust-toolchain`) are installed, building and starting Sōzu takes two commands:
@@ -94,11 +96,11 @@ The Cargo workspace keeps every crate under `crates/` (Rust 2024 edition, MSRV 1
 - `crates/bin/`: the `sozu` binary wraps the library in a master/worker supervisor, exposes the unix command socket, orchestrates hot reconfiguration and zero-downtime upgrades, and ships the optional `sozu top` TUI behind the `tui` feature.
 - `crates/command/`: the `sozu-command-lib` ships the protobuf IPC schema, configuration parser, replicated state, length-prefixed channels, and SCM FD-passing helpers used by both `lib` and `bin`.
 - `crates/client/`: `sozu-client`, an async client for the command socket, which the connectors are built on.
-- `crates/connectors/{pki,prometheus,pulsar}/`: the companion connectors, for filesystem certificate loading, metrics over HTTP and Pulsar-driven hot reload. The features `connector-pki` and `connector-pulsar` of `crates/bin/` run the first and the last [from the `sozu` binary](doc/configure_cli.md#run-a-companion-connector), and `exporter-prometheus` [the one for the metrics](doc/configure_cli.md#serve-the-metrics-to-prometheus).
+- `crates/connectors/{pki,prometheus,pulsar}/`: the companion connectors, for filesystem certificate loading, metrics over HTTP and Pulsar-driven hot reload. The features `connector-pki` and `connector-pulsar` of `crates/bin/`, on by default, run the first and the last [from the `sozu` binary](doc/configure_cli.md#run-a-companion-connector), and `exporter-prometheus`, on by default too, [the one for the metrics](doc/configure_cli.md#serve-the-metrics-to-prometheus).
 - `crates/kawa/`: `kawa`, the zero-copy representation of HTTP messages, with the HTTP/1.1 parser, that `sozu-lib` parses and forwards with.
 - `crates/poule/`: `poule`, the buffer pool `sozu-lib` wraps.
 - `crates/testing/e2e/`: the `sozu-e2e` integration harness spawns real workers plus mock clients and backends to exercise the H1, H2, TLS, PROXY-protocol, command-channel hardening, and listener/upgrade hot-reconfig paths.
-- `crates/testing/sim/`: the `sozu-sim` test-only crate (`publish = false`) hosts the deterministic simulations, driven by moonpool. No other crate depends on it, so `lib` and `bin` stay async-free. `doc/testing.md` lists what they cover.
+- `crates/testing/sim/`: the `sozu-sim` test-only crate (`publish = false`) hosts the deterministic simulations, driven by moonpool. No other crate depends on it, so moonpool enters neither `lib` nor `bin`. `doc/testing.md` lists what they cover.
 
 The `crates/testing/fuzz/` crate (`fuzz_frame_parser`, `fuzz_hpack_decoder`) lives outside the Cargo workspace and is built from the repository root with `cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz <target>`.
 

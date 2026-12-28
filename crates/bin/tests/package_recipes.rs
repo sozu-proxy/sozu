@@ -1,6 +1,7 @@
 //! Regression guards on the package recipes: none installs a private key of
-//! the repository, none builds more than the `sozu` package, and each builds the
-//! vector scan of the HTTP/1 parser.
+//! the repository, none builds more than the `sozu` package, each builds the
+//! vector scan of the HTTP/1 parser, and those with aws-lc-rs build the connector
+//! and exporter commands.
 //!
 //! # Private keys
 //!
@@ -34,11 +35,18 @@
 //! The recipes choose the crypto provider, so they build without the default
 //! features and name each one they want. None named `simd` up to 2.3.8: Sōzu
 //! scanned HTTP/1 heads byte by byte in every package (sozu-proxy/sozu#2057).
+//!
+//! # Connector and exporter commands
+//!
+//! Their features link aws-lc-rs whatever the provider of Sōzu is. A package with
+//! aws-lc-rs, in FIPS mode or not, names the four. One with ring or OpenSSL names
+//! none, or it would carry a second provider.
 
 use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 /// Where the repository keeps its test certificates and keys.
@@ -337,10 +345,10 @@ fn every_package_recipe_builds_the_sozu_package_alone() {
     }
 }
 
-/// Whether a `cargo build` with these arguments has the feature `simd`: it is one of
-/// the default features, or it is named. Quotes may hold a list with spaces, which
+/// Whether a `cargo build` with these arguments has `feature`, one of the default
+/// features: they are on, or it is named. Quotes may hold a list with spaces, which
 /// is several arguments here.
-fn builds_simd(arguments: &[String]) -> bool {
+fn builds_feature(arguments: &[String], feature: &str) -> bool {
     let has = |flag: &str| arguments.iter().any(|word| word == flag);
     if has("--all-features") || !has("--no-default-features") {
         return true;
@@ -360,7 +368,10 @@ fn builds_simd(arguments: &[String]) -> bool {
                 list.push_str(next);
             }
         }
-        if list.split([',', ' ', '"', '\'']).any(|name| name == "simd") {
+        if list
+            .split([',', ' ', '"', '\''])
+            .any(|name| name == feature)
+        {
             return true;
         }
     }
@@ -423,7 +434,7 @@ fn every_package_recipe_builds_the_vector_scan() {
     ] {
         let builds = cargo_builds(recipe);
         assert_eq!(builds.len(), 1, "{recipe} is one build");
-        assert_eq!(builds_simd(&builds[0]), has_simd, "{recipe}");
+        assert_eq!(builds_feature(&builds[0], "simd"), has_simd, "{recipe}");
     }
 
     for recipe in RECIPES {
@@ -433,10 +444,216 @@ fn every_package_recipe_builds_the_vector_scan() {
         assert!(!builds.is_empty(), "{recipe} must build Sōzu");
         for arguments in builds {
             assert!(
-                builds_simd(&arguments),
+                builds_feature(&arguments, "simd"),
                 "{recipe} must build with `simd`, or the package scans HTTP/1 heads byte by \
                  byte: cargo build {}",
                 arguments.join(" ")
+            );
+        }
+    }
+}
+
+/// The features of the connector and exporter commands.
+const COMMANDS: [&str; 4] = [
+    "connector-pki",
+    "connector-pulsar",
+    "exporter-prometheus",
+    "exporter-pulsar",
+];
+
+/// The `cargo build` commands that a shell recipe runs for `provider`: its last
+/// `case` before the build, up to the end of the build, run by `sh` with a `cargo`
+/// that prints its arguments. `Err` when the recipe fails.
+fn shell_builds(recipe: &str, provider: &str) -> Result<Vec<Vec<String>>, String> {
+    let script = recipe
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("\\\n", " ");
+    let build = script.find("cargo build").expect("a recipe builds Sōzu");
+    let start = script[..build]
+        .rfind("case ")
+        .expect("a recipe chooses the features of its provider");
+    let end = script[build..]
+        .find('\n')
+        .map_or(script.len(), |length| build + length);
+    let output = Command::new("sh")
+        .arg("-euc")
+        .arg(format!(
+            "cargo() {{ echo \"cargo $*\"; }}\n{}",
+            &script[start..end]
+        ))
+        // The name of the provider in each recipe, then what else the build reads.
+        .env("CRYPTO_PROVIDER", provider)
+        .env("_crypto_provider", provider)
+        .env("PROVIDER", provider)
+        .env("TARGET", "x86_64-unknown-linux-gnu")
+        .output()
+        .expect("run sh");
+    if output.status.success() {
+        Ok(cargo_builds(&String::from_utf8_lossy(&output.stdout)))
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).into_owned())
+    }
+}
+
+/// The builds of the RPM spec, each with the provider of its `%if %{with …}`.
+fn spec_builds(spec: &str) -> Vec<(String, Vec<Vec<String>>)> {
+    spec.split("\n%if %{with ")
+        .skip(1)
+        .filter_map(|block| {
+            let (condition, rest) = block.split_once("}\n")?;
+            let (body, _) = rest.split_once("\n%endif")?;
+            let builds = cargo_builds(body);
+            (!builds.is_empty()).then(|| (condition.replace('_', "-"), builds))
+        })
+        .collect()
+}
+
+/// A recipe builds the connector and exporter commands with aws-lc-rs, in FIPS mode
+/// or not, and none of them with ring or OpenSSL. The shell recipes refuse a
+/// provider they do not know.
+///
+/// TO SEE THIS RED, each measured on 2026-12-28: take `connector-pki` out of any of
+/// the four recipes (`Dockerfile with crypto-aws-lc-rs: connector-pki`), or add it to
+/// the ring build of one (`os-build/linux-rpm/sozu.spec with crypto-ring:
+/// connector-pki`).
+#[test]
+fn the_aws_lc_rs_packages_alone_have_the_connector_and_exporter_commands() {
+    for recipe in RECIPES {
+        let text = fs::read_to_string(repository().join(recipe))
+            .unwrap_or_else(|error| panic!("read {recipe}: {error}"));
+        let builds = if recipe.ends_with(".spec") {
+            spec_builds(&text)
+        } else {
+            assert!(
+                shell_builds(&text, "crypto-unknown").is_err(),
+                "{recipe} must refuse a provider it does not know"
+            );
+            ["crypto-aws-lc-rs", "fips", "crypto-ring", "crypto-openssl"]
+                .map(|provider| {
+                    let builds = shell_builds(&text, provider)
+                        .unwrap_or_else(|error| panic!("{recipe} with {provider}: {error}"));
+                    (provider.to_owned(), builds)
+                })
+                .to_vec()
+        };
+        // The spec has no FIPS build.
+        assert!(builds.len() >= 3, "{recipe}: {builds:?}");
+        assert_eq!(
+            cargo_builds(&text).len(),
+            if recipe.ends_with(".spec") {
+                builds.len()
+            } else {
+                1
+            },
+            "{recipe} has a build that this test does not read"
+        );
+        for (provider, builds) in builds {
+            assert_eq!(builds.len(), 1, "{recipe} with {provider} is one build");
+            assert!(
+                builds_feature(&builds[0], &provider),
+                "{recipe} must build {provider}: {builds:?}"
+            );
+            let aws_lc_rs = ["crypto-aws-lc-rs", "fips"].contains(&provider.as_str());
+            for command in COMMANDS {
+                assert_eq!(
+                    builds_feature(&builds[0], command),
+                    aws_lc_rs,
+                    "{recipe} with {provider}: {command}"
+                );
+            }
+        }
+    }
+}
+
+/// What the test above cannot see, because it chooses the provider and replaces
+/// `cargo`, held as exact lines, each in its part of the recipe:
+///
+/// - the Docker image, the RPM and the Arch package have aws-lc-rs by default;
+/// - each recipe builds the zlib of the locked `libz-sys`, which the Pulsar commands
+///   need, and not the one of the build machine;
+/// - `release.yml` gives the provider of the cell to its build, and the commands that
+///   it built to the `SOURCE.txt` of the archive.
+///
+/// TO SEE THIS RED, each measured on 2026-12-28: change the default provider of the
+/// `Dockerfile`, the spec or the `PKGBUILD` to ring; write `LIBZ_SYS_STATIC=10`, or
+/// take `export` off its line in the spec or the `PKGBUILD`; in `release.yml`, take
+/// `id`, `PROVIDER` or `LIBZ_SYS_STATIC` out of the build step, or `COMMANDS` out of the
+/// next one, or do not write `commands` to `GITHUB_OUTPUT`. Each names the recipe and
+/// the line, the first one `ARG CRYPTO_PROVIDER=crypto-aws-lc-rs`.
+#[test]
+fn every_package_recipe_sets_its_provider_and_its_zlib() {
+    for (recipe, from, to, required) in [
+        (
+            "Dockerfile",
+            "",
+            "cargo build",
+            &[
+                "ARG CRYPTO_PROVIDER=crypto-aws-lc-rs",
+                "ENV AWS_LC_SYS_USE_SYSTEM=0 AWS_LC_FIPS_SYS_USE_SYSTEM=0 LIBZ_SYS_STATIC=1",
+            ][..],
+        ),
+        (
+            "os-build/archlinux/PKGBUILD",
+            "",
+            "cargo build",
+            &[
+                "_crypto_provider='crypto-aws-lc-rs'",
+                "export AWS_LC_SYS_USE_SYSTEM=0 AWS_LC_FIPS_SYS_USE_SYSTEM=0 LIBZ_SYS_STATIC=1",
+            ],
+        ),
+        (
+            "os-build/linux-rpm/sozu.spec",
+            "",
+            "cargo build",
+            &["%bcond crypto_aws_lc_rs 1", "export LIBZ_SYS_STATIC=1"],
+        ),
+        (
+            ".github/workflows/release.yml",
+            "- name: Build sozu (release)",
+            "cargo build",
+            &[
+                "id: build",
+                "PROVIDER: ${{ matrix.provider }}",
+                "LIBZ_SYS_STATIC: '1'",
+            ],
+        ),
+        (
+            ".github/workflows/release.yml",
+            "cargo build",
+            "- name: ",
+            &["echo \"commands=${commands}\" >> \"${GITHUB_OUTPUT}\""],
+        ),
+        (
+            ".github/workflows/release.yml",
+            "- name: Stage tarball contents",
+            "- name: ",
+            &["COMMANDS: ${{ steps.build.outputs.commands }}"],
+        ),
+    ] {
+        let text = fs::read_to_string(repository().join(recipe))
+            .unwrap_or_else(|error| panic!("read {recipe}: {error}"));
+        let script = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("\\\n", " ");
+        let part = script
+            .split_once(from)
+            .and_then(|(_, rest)| rest.split_once(to))
+            .unwrap_or_else(|| panic!("{recipe} must have `{from}`, then `{to}`"))
+            .0;
+        let lines: Vec<String> = part
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        for line in required {
+            assert!(
+                lines.iter().any(|found| found == line),
+                "{recipe} must have, between `{from}` and `{to}`: {line}"
             );
         }
     }
