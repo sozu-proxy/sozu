@@ -1932,16 +1932,20 @@ impl World {
         // The last response said that no other would come, or nobody knows which one it was:
         // it may answer a request that had yet to come whole.
         if surprised || (expected && exchange.got.head.is_none()) {
-            let client = &self.clients[number];
-            let mut waiting = waiting.iter();
+            let client = &mut self.clients[number];
             let answered = client.work.last_word();
-            let cut = waiting.any(|(stream, id)| {
+            let cut = waiting.iter().any(|(stream, id)| {
                 let Exchange { broken, head, .. } = &self.exchanges[*id];
                 let unread = client.peer.end_of(*stream).is_none_or(|end| end > answered);
                 *broken || (head.start < read && unread)
             });
             if !cut {
                 client.check_linger(number);
+            } else if let Some((stream, id)) = waiting.first_key_value()
+                && client.peer.end_of(*stream).is_none_or(|end| end > read)
+            {
+                // The worker may still wait for the rest of the request that it answered.
+                client.overtaken.insert(*stream, *id);
             }
             return;
         }
@@ -3465,7 +3469,13 @@ impl World {
                     !over(stopping, GRACE),
                     "client {number} stays when the worker stops"
                 ),
-                Version::Http1 if client.ended => client.check_linger(number),
+                Version::Http1 if client.ended => {
+                    client.check_linger(number);
+                    assert!(
+                        !over(client.lingered, request_timeout),
+                        "client {number} never ends its request, and the worker waits"
+                    );
+                }
                 Version::Http1 => {}
             }
         }

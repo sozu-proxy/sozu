@@ -60,3 +60,12 @@ moonpool = "0.9.0"
 commit = "4f3e776cd"
 issue = "https://github.com/sozu-proxy/sozu/issues/2179"
 note = "the model knew nothing of the time that a client may leave its HTTP/2 windows shut"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x218711afd"
+steps = 400
+moonpool = "0.9.0"
+commit = "4f3e776cd"
+issue = "https://github.com/sozu-proxy/sozu/issues/2179"
+note = "the model forgot that a worker that stops waits for the rest of a request it answered"
