@@ -5640,7 +5640,7 @@ impl ConnectionH2 {
     }
 
     /// Cancel streams that have been idle longer than [`Self::stream_idle_timeout`],
-    /// or than what [`Self::set_idle_deadline`] gave them.
+    /// or than what `Self::set_idle_deadline` gave them.
     ///
     /// A stream is considered idle when no meaningful application data (non-empty
     /// DATA frames or HEADERS) has been received since the last activity timestamp
