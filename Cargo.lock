@@ -5708,6 +5708,7 @@ dependencies = [
  "axum",
  "clap",
  "config",
+ "log",
  "mime",
  "mio",
  "paw",

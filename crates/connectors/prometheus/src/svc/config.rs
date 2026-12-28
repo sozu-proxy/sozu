@@ -97,7 +97,6 @@ pub struct ConnectorConfiguration {
 impl TryFrom<PathBuf> for ConnectorConfiguration {
     type Error = Error;
 
-    #[tracing::instrument]
     fn try_from(path: PathBuf) -> Result<Self, Self::Error> {
         Config::builder()
             .add_source(File::from(path).required(true))
@@ -109,7 +108,6 @@ impl TryFrom<PathBuf> for ConnectorConfiguration {
 }
 
 impl ConnectorConfiguration {
-    #[tracing::instrument]
     pub fn try_new() -> Result<Self, Error> {
         let homedir = env::var("HOME").map_err(|err| Error::EnvironmentVariable("HOME", err))?;
 
