@@ -140,7 +140,7 @@ Sōzu uses [Rustls](https://github.com/rustls/rustls) for TLS and supports multi
 | `crypto-aws-lc-rs` (default) | [AWS-LC](https://github.com/aws/aws-lc-rs) | Post-quantum hybrid key exchange (`X25519MLKEM768`). Needs a C compiler: `aws-lc-sys` builds a non-FIPS AWS-LC with the `cc` crate and pregenerated bindings, so neither `cmake` nor bindgen is required; `cmake` remains its fallback (for instance under `AWS_LC_SYS_CMAKE_BUILDER=1`) |
 | `crypto-ring` | [ring](https://github.com/briansmith/ring) | No post-quantum group. Needs a C compiler |
 | `crypto-openssl` | [OpenSSL](https://www.openssl.org/) (via rustls-openssl) | Uses the system OpenSSL. Requires OpenSSL dev headers |
-| `fips` | AWS-LC in FIPS mode | FIPS 140-3 compliance. Requires `cmake`, Go and Perl |
+| `fips` | AWS-LC in FIPS mode | FIPS 140-3 compliance. Requires `cmake`, Go and Perl. To build from source: no release after 2.3.8 publishes it ([#2195](https://github.com/sozu-proxy/sozu/issues/2195)) |
 
 ```bash
 # Default build (AWS-LC, post-quantum hybrid key exchange)
@@ -163,8 +163,8 @@ cd crates/bin && cargo build --release --locked --no-default-features --features
 >
 > It leaves out the connector and exporter commands too. Add those you want,
 > `connector-pki` for example: each one links AWS-LC, also beside ring or OpenSSL.
-> The published packages with `crypto-aws-lc-rs` or `fips` have the four, and those
-> with ring or OpenSSL have none.
+> The published packages with `crypto-aws-lc-rs` have the four, and those with ring
+> or OpenSSL have none.
 >
 > `--features crypto-ring` without `--no-default-features` also yields a ring
 > binary, because the precedence chain ranks ring above the default aws-lc-rs,

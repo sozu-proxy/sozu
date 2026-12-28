@@ -18,16 +18,17 @@ To get started check out our [documentation](./doc/README.md) !
 
 ## Installation
 
-- **Pre-built binaries** for Linux are attached to every tagged release on the [GitHub Releases page](https://github.com/sozu-proxy/sozu/releases). 10 tarballs cover the cross-product of:
+- **Pre-built binaries** for Linux are attached to every tagged release on the [GitHub Releases page](https://github.com/sozu-proxy/sozu/releases). 8 tarballs cover the cross-product of:
 
   - **target** (3 published, 4 supported from source): `x86_64-unknown-linux-{gnu,musl}` and `aarch64-unknown-linux-gnu`. `aarch64-unknown-linux-musl` builds from source but is **not** in the prebuilt matrix — `jemalloc-sys 0.5.4`'s cross-compile probe cannot link its atomics tests against the `musl-tools` wrapper on the arm64 runner; build from source against a real `aarch64-linux-musl-gcc` toolchain (Alpine, musl-cross-make, etc.) if you need that combination.
-  - **crypto provider feature** (2-4 per target):
+  - **crypto provider feature** (2-3 per target):
     - `crypto-aws-lc-rs` (default — post-quantum capable, AWS-LC backend, all 3 published targets)
     - `crypto-ring` (ring backend, all 3 published targets)
     - `crypto-openssl` (system OpenSSL backend, gnu targets only)
-    - `fips` (aws-lc-rs in FIPS-validated mode, no SLA per project policy, gnu targets only)
 
-  Tarball names follow `sozu-<VERSION>-<TARGET>-<PROVIDER>.tar.gz`. Each release also carries a `SHA256SUMS` file covering all 10 tarballs, a sigstore keyless signature pair (`SHA256SUMS.sig` + `SHA256SUMS.pem`), and SLSA build-provenance attestations.
+    `fips` (aws-lc-rs in FIPS mode, no SLA per project policy) is to [build from source](doc/getting_started.md#choosing-a-crypto-provider). Its archives, which the releases up to 2.3.8 have, are held pending a legal opinion on a licence: see [#2195](https://github.com/sozu-proxy/sozu/issues/2195).
+
+  Tarball names follow `sozu-<VERSION>-<TARGET>-<PROVIDER>.tar.gz`. Each release also carries a `SHA256SUMS` file covering all the tarballs, a sigstore keyless signature pair (`SHA256SUMS.sig` + `SHA256SUMS.pem`), and SLSA build-provenance attestations.
 
   ```sh
   # Pick the (target, provider) combination you need. The default for
@@ -57,6 +58,8 @@ To get started check out our [documentation](./doc/README.md) !
   tar -xzf sozu-<VERSION>-${TARGET}-${PROVIDER}.tar.gz
   ```
 
+  Each tarball has the licence texts of what its binary links in `THIRD-PARTY-LICENSES.txt`. The Docker image has them in `/usr/share/licenses/sozu/`.
+
   Build provenance can be inspected with `gh attestation verify sozu-<VERSION>-<TARGET>-<PROVIDER>.tar.gz --owner sozu-proxy`. Pre-release tags (`X.Y.Z-rc.N`) are published as GitHub pre-releases.
 
 - **Docker** images are published to [Docker Hub](https://hub.docker.com/r/clevercloud/sozu/) for every tagged release as `clevercloud/sozu:<VERSION>` and `clevercloud/sozu:latest` (stable tags only).
@@ -70,12 +73,12 @@ To get started check out our [documentation](./doc/README.md) !
 | Build | Default | ring instead |
 |---|---|---|
 | Source (`cargo build -p sozu`, `cargo install sozu`) | `crypto-aws-lc-rs` | `--no-default-features --features jemallocator,simd,crypto-ring` |
-| Prebuilt tarballs | the `-crypto-aws-lc-rs` tarball is the recommended one; all four providers are published | download the `-crypto-ring` tarball |
+| Prebuilt tarballs | the `-crypto-aws-lc-rs` tarball is the recommended one; ring and OpenSSL ones are published too | download the `-crypto-ring` tarball |
 | Docker image (`Dockerfile`, `clevercloud/sozu`) | `CRYPTO_PROVIDER=crypto-aws-lc-rs` | `docker build --build-arg CRYPTO_PROVIDER=crypto-ring .` |
 | RPM (`os-build/linux-rpm/sozu.spec`) | `%bcond crypto_aws_lc_rs 1` | `rpmbuild --without crypto_aws_lc_rs --with crypto_ring` |
 | Arch (`os-build/archlinux/PKGBUILD`) | `_crypto_provider='crypto-aws-lc-rs'` | set `_crypto_provider='crypto-ring'` |
 
-**Connector and exporter commands.** `sozu connector pki`, `sozu connector pulsar`, `sozu exporter prometheus` and `sozu exporter pulsar` are in every default build of this table, and in the `-crypto-aws-lc-rs` and `-fips` tarballs. The ring and OpenSSL builds do not have them: see [`doc/configure_cli.md`](doc/configure_cli.md#run-a-companion-connector).
+**Connector and exporter commands.** `sozu connector pki`, `sozu connector pulsar`, `sozu exporter prometheus` and `sozu exporter pulsar` are in every default build of this table, and in the `-crypto-aws-lc-rs` tarballs. The ring and OpenSSL builds do not have them: see [`doc/configure_cli.md`](doc/configure_cli.md#run-a-companion-connector).
 
 ## Quickstart
 

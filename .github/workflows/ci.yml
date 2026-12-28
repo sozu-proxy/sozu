@@ -379,11 +379,12 @@ jobs:
           # feature matrix (`<crypto>,opentelemetry,splice,simd`) so
           # the CI cells reflect what release artefacts ship with
           # (matches the feature flags the published Docker image is
-          # built with). `--no-default-features` explicitly excludes
+          # built with), but for `fips`, held out of the releases
+          # (sozu-proxy/sozu#2195). `--no-default-features` explicitly excludes
           # `jemallocator` (the binary feature) because the lib-only
           # test runs do not link the bin crate. It also leaves out the
           # connector and exporter commands of `sozu`, which the release
-          # artefacts with aws-lc-rs or FIPS have: `build-sozu` links those,
+          # artefacts with aws-lc-rs have: `build-sozu` links those,
           # and `vendored-crates` tests the commands.
           - &crypto-ring
             cell: crypto-ring
@@ -1151,7 +1152,8 @@ jobs:
   # │   tui-input, tui-big-text, …) outside the default build's    │
   # │   coverage. Treats every advisory as a warning; the job      │
   # │   fails only on `--deny warnings` so a maintainer can react  │
-  # │   before the next release lands.                              │
+  # │   before the next release lands. The licence texts of the     │
+  # │   packages are checked first: they come from the same crates. │
   # └──────────────────────────────────────────────────────────────┘
   cargo-audit:
     name: cargo audit
@@ -1177,6 +1179,21 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           prefix-key: ci-audit-${{ runner.environment }}
           workspaces: . -> target/
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # Every package carries the texts of what its binary links, written by this script
+      # when it is built. A dependency that brings a new licence, or a text that no row of
+      # its tables knows, stops it: here rather than on a tag. It compiles nothing. The
+      # crates it finds with `cargo tree` are compared with those of Cargo's build plan.
+      - name: Self-test the licence texts of the packages
+        run: python3 os-build/third_party_licenses.py --self-test
+
+      - name: Write the licence texts of every archive of a release
+        run: python3 os-build/third_party_licenses.py --check
 
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked

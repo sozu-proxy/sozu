@@ -41,6 +41,12 @@
 //! Their features link aws-lc-rs whatever the provider of Sōzu is. A package with
 //! aws-lc-rs, in FIPS mode or not, names the four. One with ring or OpenSSL names
 //! none, or it would carry a second provider.
+//!
+//! # Licence texts
+//!
+//! Each package ships the texts of what its binary links, which
+//! `os-build/third_party_licenses.py` writes from the features of the build. A build
+//! with `fips` has none (sozu-proxy/sozu#2195).
 
 use std::{
     collections::BTreeSet,
@@ -61,8 +67,11 @@ const RECIPES: [&str; 4] = [
     "os-build/linux-rpm/sozu.spec",
     "os-build/archlinux/PKGBUILD",
     "Dockerfile",
-    ".github/workflows/release.yml",
+    RELEASE_WORKFLOW,
 ];
+
+/// What builds the archives of a release.
+const RELEASE_WORKFLOW: &str = ".github/workflows/release.yml";
 
 /// What every PEM or OpenSSL private key carries, whatever its algorithm and
 /// whether it is encrypted.
@@ -461,10 +470,19 @@ const COMMANDS: [&str; 4] = [
     "exporter-pulsar",
 ];
 
-/// The `cargo build` commands that a shell recipe runs for `provider`: its last
-/// `case` before the build, up to the end of the build, run by `sh` with a `cargo`
-/// that prints its arguments. `Err` when the recipe fails.
+/// The `cargo build` commands that a shell recipe runs for `provider`. `Err` when the
+/// recipe fails.
 fn shell_builds(recipe: &str, provider: &str) -> Result<Vec<Vec<String>>, String> {
+    shell_commands(recipe, provider).map(|commands| cargo_builds(&commands))
+}
+
+/// What writes the licence texts of a package.
+const LICENCE_SCRIPT: &str = "python3 os-build/third_party_licenses.py";
+
+/// The commands that a shell recipe runs for `provider`, one per line: its last `case`
+/// before the build, up to the end of the build or of the call of [`LICENCE_SCRIPT`]
+/// after it, run by `sh` with a `cargo` and a `python3` that print their arguments.
+fn shell_commands(recipe: &str, provider: &str) -> Result<String, String> {
     let script = recipe
         .lines()
         .filter(|line| !line.trim_start().starts_with('#'))
@@ -475,13 +493,17 @@ fn shell_builds(recipe: &str, provider: &str) -> Result<Vec<Vec<String>>, String
     let start = script[..build]
         .rfind("case ")
         .expect("a recipe chooses the features of its provider");
-    let end = script[build..]
+    let last = script[build..]
+        .find(LICENCE_SCRIPT)
+        .map_or(build, |length| build + length);
+    let end = script[last..]
         .find('\n')
-        .map_or(script.len(), |length| build + length);
+        .map_or(script.len(), |length| last + length);
     let output = Command::new("sh")
         .arg("-euc")
         .arg(format!(
-            "cargo() {{ echo \"cargo $*\"; }}\n{}",
+            "cargo() {{ echo \"cargo $*\"; }}\npython3() {{ echo \"python3 $*\"; }}\n\
+             mkdir() {{ :; }}\ncp() {{ :; }}\n{}",
             &script[start..end]
         ))
         // The name of the provider in each recipe, then what else the build reads.
@@ -492,7 +514,7 @@ fn shell_builds(recipe: &str, provider: &str) -> Result<Vec<Vec<String>>, String
         .output()
         .expect("run sh");
     if output.status.success() {
-        Ok(cargo_builds(&String::from_utf8_lossy(&output.stdout)))
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
         Err(String::from_utf8_lossy(&output.stderr).into_owned())
     }
@@ -500,15 +522,85 @@ fn shell_builds(recipe: &str, provider: &str) -> Result<Vec<Vec<String>>, String
 
 /// The builds of the RPM spec, each with the provider of its `%if %{with …}`.
 fn spec_builds(spec: &str) -> Vec<(String, Vec<Vec<String>>)> {
+    spec_commands(spec)
+        .into_iter()
+        .map(|(provider, commands)| (provider, cargo_builds(&commands)))
+        .collect()
+}
+
+/// The commands of each `%if %{with …}` of the RPM spec that builds, with its provider.
+fn spec_commands(spec: &str) -> Vec<(String, String)> {
     spec.split("\n%if %{with ")
         .skip(1)
         .filter_map(|block| {
             let (condition, rest) = block.split_once("}\n")?;
             let (body, _) = rest.split_once("\n%endif")?;
-            let builds = cargo_builds(body);
-            (!builds.is_empty()).then(|| (condition.replace('_', "-"), builds))
+            (!cargo_builds(body).is_empty()).then(|| (condition.replace('_', "-"), body.to_owned()))
         })
         .collect()
+}
+
+/// The lines of a recipe, comments left out, continued lines joined, spaces reduced.
+fn recipe_lines(recipe: &str) -> Vec<String> {
+    recipe
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("\\\n", " ")
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// The value of each `provider:` key of a workflow, comments left out.
+fn matrix_providers(workflow: &str) -> Vec<&str> {
+    workflow
+        .lines()
+        .filter_map(|line| {
+            let key = line.trim_start().trim_start_matches("- ");
+            let value = key.strip_prefix("provider:")?;
+            value.split(" #").next().map(str::trim)
+        })
+        .collect()
+}
+
+/// No archive of a release is built with `fips`, whose publication is held:
+/// sozu-proxy/sozu#2195. The workflow has no cell with it, its build refuses it, and the
+/// number of archives it waits for is the number of its cells.
+///
+/// TO SEE THIS RED, each measured on 2026-12-28: put back a `provider: fips` cell (`a
+/// release must have no fips archive`), or `crypto-aws-lc-rs | fips)` in the build step
+/// (`the release build must refuse fips`), or `-ne 10` in the count
+/// (`the release must wait for its 8 archives`).
+#[test]
+fn no_release_archive_is_built_with_fips() {
+    let text = fs::read_to_string(repository().join(RELEASE_WORKFLOW))
+        .unwrap_or_else(|error| panic!("read {RELEASE_WORKFLOW}: {error}"));
+    assert_eq!(
+        matrix_providers("- provider: fips  # held\n  provider: crypto-ring\n# provider: x"),
+        ["fips", "crypto-ring"]
+    );
+    let providers = matrix_providers(&text);
+    for published in ["crypto-aws-lc-rs", "crypto-ring", "crypto-openssl"] {
+        assert!(
+            providers.contains(&published),
+            "a release must have {published} archives: {providers:?}"
+        );
+    }
+    assert!(
+        !providers.iter().any(|provider| provider.contains("fips")),
+        "a release must have no fips archive: {providers:?}"
+    );
+    assert!(
+        shell_builds(&text, "fips").is_err(),
+        "the release build must refuse fips"
+    );
+    let cells = providers.len();
+    assert!(
+        text.contains(&format!("[ \"${{count}}\" -ne {cells} ]")),
+        "the release must wait for its {cells} archives"
+    );
 }
 
 /// A recipe builds the connector and exporter commands with aws-lc-rs, in FIPS mode
@@ -531,16 +623,27 @@ fn the_aws_lc_rs_packages_alone_have_the_connector_and_exporter_commands() {
                 shell_builds(&text, "crypto-unknown").is_err(),
                 "{recipe} must refuse a provider it does not know"
             );
-            ["crypto-aws-lc-rs", "fips", "crypto-ring", "crypto-openssl"]
+            let mut providers = vec!["crypto-aws-lc-rs", "crypto-ring", "crypto-openssl"];
+            // `no_release_archive_is_built_with_fips` holds that one to refuse it.
+            if recipe != RELEASE_WORKFLOW {
+                providers.push("fips");
+            }
+            providers
+                .into_iter()
                 .map(|provider| {
                     let builds = shell_builds(&text, provider)
                         .unwrap_or_else(|error| panic!("{recipe} with {provider}: {error}"));
                     (provider.to_owned(), builds)
                 })
-                .to_vec()
+                .collect()
         };
-        // The spec has no FIPS build.
-        assert!(builds.len() >= 3, "{recipe}: {builds:?}");
+        // The spec and the release archives have no FIPS build.
+        let expected = if ["Dockerfile", "os-build/archlinux/PKGBUILD"].contains(&recipe) {
+            4
+        } else {
+            3
+        };
+        assert_eq!(builds.len(), expected, "{recipe}: {builds:?}");
         assert_eq!(
             cargo_builds(&text).len(),
             if recipe.ends_with(".spec") {
@@ -657,4 +760,140 @@ fn every_package_recipe_sets_its_provider_and_its_zlib() {
             );
         }
     }
+}
+
+/// Every package ships the licence texts of what its binary links, beside the AGPL and the
+/// LGPL. The script that writes them gets the features and the target of the build, in the
+/// recipe of each provider, and is not called for `fips`.
+///
+/// TO SEE THIS RED, each measured on 2026-12-28 and for each recipe: change the features of
+/// the script (`Dockerfile with crypto-ring must give the script the features of the
+/// build`), take its call out (`Dockerfile with crypto-aws-lc-rs must write the licence
+/// texts once`), take out the line that ships the file (`Dockerfile must have: COPY
+/// --from=builder …`), or take `--require-complete` out of the Dockerfile or `release.yml`
+/// (`--require-complete is for what the project publishes`).
+#[test]
+fn every_package_ships_the_licence_texts_of_what_it_links() {
+    for (recipe, output, shipped) in [
+        (
+            "Dockerfile",
+            "target/licenses/THIRD-PARTY-LICENSES.txt",
+            &["COPY --from=builder /usr/src/sozu/target/licenses/ /usr/share/licenses/sozu/"][..],
+        ),
+        (
+            "os-build/archlinux/PKGBUILD",
+            "target/THIRD-PARTY-LICENSES.txt",
+            &[
+                "install -Dm644 \"LICENSE\" \"$pkgdir/usr/share/licenses/${pkgname}/LICENSE\"",
+                "install -Dm644 \"crates/command/LICENSE-LGPL3\" \
+                 \"$pkgdir/usr/share/licenses/${pkgname}/LICENSE-LGPL3\"",
+                "[ \"${_crypto_provider}\" = fips ] || install -Dm644 \
+                 \"target/THIRD-PARTY-LICENSES.txt\" \
+                 \"$pkgdir/usr/share/licenses/${pkgname}/THIRD-PARTY-LICENSES.txt\"",
+            ],
+        ),
+        (
+            "os-build/linux-rpm/sozu.spec",
+            "target/THIRD-PARTY-LICENSES.txt",
+            &[
+                "install -m 644 crates/command/LICENSE-LGPL3 \
+                 %{buildroot}%{_licensedir}/%{name}/LICENSE-LGPL3",
+                "install -m 644 target/THIRD-PARTY-LICENSES.txt \
+                 %{buildroot}%{_licensedir}/%{name}/THIRD-PARTY-LICENSES.txt",
+                "%license %{_licensedir}/%{name}/LICENSE",
+                "%license %{_licensedir}/%{name}/LICENSE-LGPL3",
+                "%license %{_licensedir}/%{name}/THIRD-PARTY-LICENSES.txt",
+            ],
+        ),
+        (
+            RELEASE_WORKFLOW,
+            "THIRD-PARTY-LICENSES.txt",
+            &[
+                "cp LICENSE \"${STAGE}/LICENSE-AGPL3\"",
+                "cp crates/command/LICENSE-LGPL3 \"${STAGE}/LICENSE-LGPL3\"",
+                "cp THIRD-PARTY-LICENSES.txt \"${STAGE}/THIRD-PARTY-LICENSES.txt\"",
+            ],
+        ),
+    ] {
+        let text = fs::read_to_string(repository().join(recipe))
+            .unwrap_or_else(|error| panic!("read {recipe}: {error}"));
+        let lines = recipe_lines(&text);
+        for line in shipped {
+            assert!(
+                lines.iter().any(|found| found == line),
+                "{recipe} must have: {line}"
+            );
+        }
+        if recipe == "Dockerfile" {
+            let copy = "cp LICENSE crates/command/LICENSE-LGPL3 target/licenses/ &&";
+            assert!(
+                lines.iter().any(|line| line.contains(copy)),
+                "{recipe} must have: {copy}"
+            );
+        }
+
+        let commands = if recipe.ends_with(".spec") {
+            spec_commands(&text)
+        } else {
+            let mut providers = vec!["crypto-aws-lc-rs", "crypto-ring", "crypto-openssl"];
+            if recipe != RELEASE_WORKFLOW {
+                providers.push("fips");
+            }
+            providers
+                .into_iter()
+                .map(|provider| {
+                    let commands = shell_commands(&text, provider)
+                        .unwrap_or_else(|error| panic!("{recipe} with {provider}: {error}"));
+                    (provider.to_owned(), commands)
+                })
+                .collect()
+        };
+        assert!(commands.len() >= 3, "{recipe}: {commands:?}");
+        for (provider, commands) in commands {
+            let scripts: Vec<Vec<&str>> = commands
+                .lines()
+                .filter_map(|line| line.strip_prefix(LICENCE_SCRIPT))
+                .map(|arguments| arguments.split_whitespace().collect())
+                .collect();
+            if provider == "fips" {
+                assert!(
+                    scripts.is_empty(),
+                    "{recipe} with fips must not call the script, which refuses it"
+                );
+                continue;
+            }
+            assert_eq!(
+                scripts.len(),
+                1,
+                "{recipe} with {provider} must write the licence texts once: {commands}"
+            );
+            // The toolchain of a distribution can lack the document of its library: a warning
+            // there, and an error in what the project publishes.
+            assert_eq!(
+                scripts[0].contains(&"--require-complete"),
+                ["Dockerfile", RELEASE_WORKFLOW].contains(&recipe),
+                "{recipe} with {provider}: --require-complete is for what the project publishes"
+            );
+            let builds = cargo_builds(&commands);
+            let build: Vec<&str> = builds[0].iter().map(String::as_str).collect();
+            for (flag, name) in [("--features", "features"), ("--target", "target")] {
+                assert_eq!(
+                    value_of(&scripts[0], flag),
+                    value_of(&build, flag),
+                    "{recipe} with {provider} must give the script the {name} of the build"
+                );
+            }
+            assert_eq!(
+                value_of(&scripts[0], "--output"),
+                Some(output),
+                "{recipe} with {provider} must write the file that it ships"
+            );
+        }
+    }
+}
+
+/// The value of `flag` among the arguments of a command.
+fn value_of<'a>(arguments: &[&'a str], flag: &str) -> Option<&'a str> {
+    let at = arguments.iter().position(|word| *word == flag)?;
+    arguments.get(at + 1).copied()
 }

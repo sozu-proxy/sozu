@@ -19,6 +19,7 @@ BuildRequires: rust
 BuildRequires: cargo
 BuildRequires: protobuf-compiler
 BuildRequires: gcc
+BuildRequires: python3
 
 # Crypto provider for rustls. Exactly one must be enabled:
 #   crypto_aws_lc_rs - aws-lc-rs (spec default; C compiler: aws-lc-sys builds
@@ -56,14 +57,18 @@ export LIBZ_SYS_STATIC=1
 # test hooks that `sozu-e2e` turns on.
 # The connector and exporter commands link aws-lc-rs, so only the package that
 # has it as its provider gets them.
+# After each build, the texts of what the binary links, from the same features.
 %if %{with crypto_aws_lc_rs}
 cargo build -p sozu --release --no-default-features --features jemallocator,simd,crypto-aws-lc-rs,connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar
+python3 os-build/third_party_licenses.py --features jemallocator,simd,crypto-aws-lc-rs,connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar --output target/THIRD-PARTY-LICENSES.txt
 %endif
 %if %{with crypto_ring}
 cargo build -p sozu --release --no-default-features --features jemallocator,simd,crypto-ring
+python3 os-build/third_party_licenses.py --features jemallocator,simd,crypto-ring --output target/THIRD-PARTY-LICENSES.txt
 %endif
 %if %{with crypto_openssl}
 cargo build -p sozu --release --no-default-features --features jemallocator,simd,crypto-openssl
+python3 os-build/third_party_licenses.py --features jemallocator,simd,crypto-openssl --output target/THIRD-PARTY-LICENSES.txt
 %endif
 
 %install
@@ -103,6 +108,8 @@ mkdir -p %{buildroot}%{_rundir}/%{name}
 # Install license and documentation
 install -d %{buildroot}%{_licensedir}/%{name}
 install -m 644 LICENSE %{buildroot}%{_licensedir}/%{name}/LICENSE
+install -m 644 crates/command/LICENSE-LGPL3 %{buildroot}%{_licensedir}/%{name}/LICENSE-LGPL3
+install -m 644 target/THIRD-PARTY-LICENSES.txt %{buildroot}%{_licensedir}/%{name}/THIRD-PARTY-LICENSES.txt
 
 install -d %{buildroot}%{_docdir}/%{name}
 install -m 644 README.md %{buildroot}%{_docdir}/%{name}/
@@ -166,6 +173,8 @@ chcon -R -t %{name}_var_run_t %{_rundir}/%{name}/
 %doc %{_docdir}/%{name}/doc/why_you_should_use.md
 
 %license %{_licensedir}/%{name}/LICENSE
+%license %{_licensedir}/%{name}/LICENSE-LGPL3
+%license %{_licensedir}/%{name}/THIRD-PARTY-LICENSES.txt
 
 %changelog
 * Wed Oct 29 2025 Florentin Dubois <florentin.dubois@clever-cloud.com>

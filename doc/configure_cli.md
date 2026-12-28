@@ -571,7 +571,7 @@ command socket. Each one is a program of its own, and also a command of the
 | `sozu connector pulsar` | `connector-pulsar` | Applies the requests it reads from a Pulsar topic: see [below](#apply-requests-from-a-topic) |
 
 A default build from source has both. So do the published packages with aws-lc-rs:
-the `-crypto-aws-lc-rs` and `-fips` archives, the Docker image, and the RPM and Arch
+the `-crypto-aws-lc-rs` archives, the Docker image, and the RPM and Arch
 packages as their recipes build them by default. The `-crypto-ring` and
 `-crypto-openssl` archives have neither, nor does an image or a package built with
 ring or OpenSSL: take another one, or run the program of the connector.
