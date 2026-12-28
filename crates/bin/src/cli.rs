@@ -290,13 +290,13 @@ pub enum SubCmd {
         #[clap(subcommand)]
         cmd: ConnectorCmd,
     },
-    /// Publish proxy events to an external system. Built behind a Cargo
-    /// feature per exporter so production binaries stay lean; without the
+    /// Give the events or the metrics of Sōzu to another system. Built behind a
+    /// Cargo feature per exporter so production binaries stay lean; without the
     /// feature the subcommand does not exist.
-    #[cfg(feature = "exporter-pulsar")]
+    #[cfg(any(feature = "exporter-pulsar", feature = "exporter-prometheus"))]
     #[clap(
         name = "exporter",
-        about = "publish proxy events to an external system"
+        about = "give the events or the metrics of Sōzu to another system"
     )]
     Exporter {
         #[clap(subcommand)]
@@ -3700,24 +3700,43 @@ mod tests {
         );
     }
 
-    /// A connector is a subcommand of the builds that have its feature, and of
-    /// no other.
+    /// A connector or an exporter is a subcommand of the builds that have its
+    /// feature, and of no other.
     #[test]
-    fn a_connector_exists_with_its_feature_only() {
+    fn a_service_exists_with_its_feature_only() {
         use clap::CommandFactory;
 
         let command = super::Args::command();
-        let connector = command.find_subcommand("connector");
-        let pulsar = cfg!(feature = "connector-pulsar");
-        let pki = cfg!(feature = "connector-pki");
+        for (group, services) in [
+            (
+                "connector",
+                [
+                    ("pulsar", cfg!(feature = "connector-pulsar")),
+                    ("pki", cfg!(feature = "connector-pki")),
+                ],
+            ),
+            (
+                "exporter",
+                [
+                    ("pulsar", cfg!(feature = "exporter-pulsar")),
+                    ("prometheus", cfg!(feature = "exporter-prometheus")),
+                ],
+            ),
+        ] {
+            let found = command.find_subcommand(group);
 
-        assert_eq!(connector.is_some(), pulsar || pki, "`sozu connector`");
-        for (name, built) in [("pulsar", pulsar), ("pki", pki)] {
             assert_eq!(
-                connector.is_some_and(|connector| connector.find_subcommand(name).is_some()),
-                built,
-                "`sozu connector {name}`"
+                found.is_some(),
+                services.iter().any(|(_, built)| *built),
+                "`sozu {group}`"
             );
+            for (name, built) in services {
+                assert_eq!(
+                    found.is_some_and(|group| group.find_subcommand(name).is_some()),
+                    built,
+                    "`sozu {group} {name}`"
+                );
+            }
         }
     }
 
@@ -3726,7 +3745,8 @@ mod tests {
     #[cfg(any(
         feature = "connector-pulsar",
         feature = "connector-pki",
-        feature = "exporter-pulsar"
+        feature = "exporter-pulsar",
+        feature = "exporter-prometheus"
     ))]
     #[test]
     fn the_help_of_a_service_names_the_option_of_its_file() {
@@ -3737,6 +3757,12 @@ mod tests {
                 cfg!(feature = "exporter-pulsar"),
                 "exporter",
                 "pulsar",
+                "--exporter-config",
+            ),
+            (
+                cfg!(feature = "exporter-prometheus"),
+                "exporter",
+                "prometheus",
                 "--exporter-config",
             ),
             (
@@ -3768,7 +3794,7 @@ mod tests {
 }
 
 /// Exporters available in this build. One variant per `exporter-*` feature.
-#[cfg(feature = "exporter-pulsar")]
+#[cfg(any(feature = "exporter-pulsar", feature = "exporter-prometheus"))]
 #[derive(Subcommand, PartialEq, Eq, Clone, Debug)]
 pub enum ExporterCmd {
     /// Read the dedicated events socket and publish every backend state
@@ -3778,6 +3804,7 @@ pub enum ExporterCmd {
     /// `-c` names. The file of `--exporter-config` (`-e`) says where to
     /// publish, in the same `[pulsar]` section as the one of
     /// `sozu-pulsar-connector`.
+    #[cfg(feature = "exporter-pulsar")]
     #[clap(name = "pulsar", about = "publish backend events to a Pulsar topic")]
     Pulsar {
         /// Path to the exporter's configuration file: a `[pulsar]` section
@@ -3794,6 +3821,26 @@ pub enum ExporterCmd {
         // with the global one whatever the flag is called.
         #[clap(short = 'e', long = "exporter-config")]
         exporter_config: PathBuf,
+    },
+    /// Serve the metrics of Sōzu over HTTP, on a `/metrics` route, for a
+    /// Prometheus server to read.
+    ///
+    /// The global `-c` names the configuration of Sōzu, whose `log_target` and
+    /// `log_level` this command follows. The file of `--exporter-config`
+    /// (`-e`) names it too, in `[sozu] configuration`, to find the command
+    /// socket.
+    #[cfg(feature = "exporter-prometheus")]
+    #[clap(
+        name = "prometheus",
+        about = "serve the metrics of Sōzu to a Prometheus server"
+    )]
+    Prometheus {
+        /// Path to the exporter's configuration file. Omitted, the exporter
+        /// searches the usual locations of `sozu-prometheus-connector`.
+        //
+        // The names of the option and of the field: see `Pulsar` above.
+        #[clap(short = 'e', long = "exporter-config")]
+        exporter_config: Option<PathBuf>,
     },
 }
 

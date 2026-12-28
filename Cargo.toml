@@ -137,10 +137,11 @@ socket2 = "^0.6.7"
 # Library target of the main process, for its simulations in `crates/testing/sim/`.
 sozu = { version = "^2.3.8", path = "crates/bin", default-features = false }
 sozu-client = { version = "^2.3.8", path = "crates/client" }
-# Library targets of two companion connectors, so `crates/bin/` can run them
-# from a subcommand behind a feature (#2002/#2004) while staying free of
-# `async fn`: both expose blocking entry points that own their runtime.
+# Library targets of the three companion connectors, so `crates/bin/` can run
+# them from a subcommand behind a feature (#2002/#2004) while staying free of
+# `async fn`: they expose blocking entry points that own their runtime.
 sozu-pki-connector = { version = "^2.3.8", path = "crates/connectors/pki" }
+sozu-prometheus-connector = { version = "^2.3.8", path = "crates/connectors/prometheus" }
 sozu-pulsar-connector = { version = "^2.3.8", path = "crates/connectors/pulsar" }
 sozu-command-lib = { version = "^2.3.8", path = "crates/command" }
 sozu-lib = { version = "^2.3.8", path = "crates/lib", default-features = false }

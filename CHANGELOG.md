@@ -239,11 +239,28 @@
 
 - CI lints `sozu` with each of the features `connector-pki`, `connector-pulsar` and `exporter-pulsar` alone, then with the three together, and runs the tests that they change. It built the two Pulsar ones together only, which hides code that lacks one of them.
 
+<!-- changelog-slot:exporter-prometheus -->
+
+### Added
+
+- `sozu exporter prometheus` serves the metrics of Sōzu to a Prometheus server, on a `/metrics` route, from the `sozu` binary instead of a second artifact ([#2002](https://github.com/sozu-proxy/sozu/issues/2002)). It needs the Cargo feature `exporter-prometheus`, off by default: a default build links neither the exporter nor tokio, and does not have the subcommand. A build with the feature links tokio and aws-lc-rs, whatever its crypto provider. The command takes the configuration of Sōzu with `-c`, whose `log_target` and `log_level` it follows, and the file of the exporter with `-e`. It writes a line of information for each HTTP request. `sozu-prometheus-connector` runs the same code, and logs as before, with one more line: an error when it cannot load the configuration of Sōzu, which was on its standard error only. `doc/configure_cli.md` says how to build, configure and run it.
+
+### Changed
+
+- CI lints `sozu` with the feature `exporter-prometheus` too, alone then with the ones of the other connector and exporter commands, and runs the tests that it changes.
+
 <!-- changelog-slot:pki-connector-shared-certificate -->
 
 ### Fixed
 
 - `sozu-pki-connector` keeps a certificate loaded as long as one directory of the pki holds it. Sōzu knows a certificate by its fingerprint, and the connector by its directory: renaming a directory loaded its certificate, already there, then removed it, and deleting or renewing one of two copies removed the other. The names of that certificate were served the default one until the connector was restarted or the certificate renewed. No release of Sōzu contains the connector yet; the standalone `sozu-pki-connector` 0.3.0 has the defect.
+
+<!-- changelog-slot:secret-in-a-configuration-error -->
+
+### Fixed
+
+- `sozu-client`, and the connectors, no longer repeat the text of a configuration of Sōzu that they cannot read. The error of a syntax error quoted its line, and the one of a wrong type or an unknown word the value, which can be a credential, as a header of a health check. The connectors printed that error on their standard error, which the journal of systemd keeps, and the PKI connector, `sozu-pki-connector` as well as `sozu connector pki`, wrote it to its log too, and to Sentry when it is configured. The error now gives the file, the key, the expected type, and the line and the column of a syntax error. If a journal or a log has such a line, change the credential that it holds.
+- The same holds for the file of each connector and of the exporters, with the `token` of Pulsar and the `dsn` of Sentry: `sozu-pki-connector`, `sozu-prometheus-connector`, `sozu-pulsar-connector` and the commands of `sozu` that run them printed the line, or the value, that they could not read on their standard error.
 
 <!-- changelog-slot:pulsar-connector-acknowledgement -->
 

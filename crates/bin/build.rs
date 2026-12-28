@@ -57,11 +57,12 @@ fn main() {
         // polish crates were linked in (it materially changes the binary
         // size and dep graph).
         ("TUI", "tui"),
-        // `sozu exporter pulsar`, `sozu connector pulsar` and `sozu connector
-        // pki`.
+        // `sozu exporter pulsar`, `sozu connector pulsar`, `sozu connector
+        // pki` and `sozu exporter prometheus`.
         ("EXPORTER_PULSAR", "exporter-pulsar"),
         ("CONNECTOR_PULSAR", "connector-pulsar"),
         ("CONNECTOR_PKI", "connector-pki"),
+        ("EXPORTER_PROMETHEUS", "exporter-prometheus"),
     ];
 
     // Crypto-provider features follow the runtime precedence chain
