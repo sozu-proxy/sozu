@@ -1508,13 +1508,19 @@ impl L7ListenerHandler for HttpsListener {
         self.config.elide_client_forwarding_headers.unwrap_or(false)
     }
 
+    fn h2_stream_idle_timeout_is_default(&self) -> bool {
+        self.config.h2_stream_idle_timeout_seconds.is_none()
+    }
+
     fn get_h2_stream_idle_timeout(&self) -> std::time::Duration {
         // Inherit `back_timeout` when the knob is unset so listeners tuned for
         // long-running backends do not cancel streams at the 30 s security
-        // floor. The `max(30, …)` keeps the baseline slow-multiplex mitigation
-        // when `back_timeout` is shorter than 30 s. Explicit values (including
-        // ones below 30 s) win — operators under a slow-multiplex attack can
-        // lower the per-stream deadline to cap buffer pinning.
+        // floor. A silent stream then has the time of its dials on top
+        // (`h2_stream_idle_timeout_is_default`). The `max(30, …)` keeps the
+        // baseline slow-multiplex mitigation when `back_timeout` is shorter than
+        // 30 s. Explicit values (including ones below 30 s) win — operators
+        // under a slow-multiplex attack can lower the per-stream deadline to cap
+        // buffer pinning.
         let seconds = self
             .config
             .h2_stream_idle_timeout_seconds
@@ -5402,6 +5408,22 @@ mod tests {
         assert_eq!(flood.max_header_table_size(), 112);
         assert_eq!(flood.max_header_fields(), 113);
         assert_eq!(flood.stream_refusal_percent(), 114);
+    }
+
+    /// A deadline that is set is not the default, even when it is as long.
+    ///
+    /// TO SEE THIS RED: answer `false` in `HttpsListener::h2_stream_idle_timeout_is_default`.
+    #[test]
+    fn the_idle_timeout_is_the_default_until_it_is_set() {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, crate::testing::provide_port());
+        let config = ListenerBuilder::new_https(address).to_tls(None);
+        let mut config = config.expect("test listener config must build");
+        for (set, default) in [(None, true), (Some(30), false), (Some(0), false)] {
+            config.h2_stream_idle_timeout_seconds = set;
+            let listener = HttpsListener::try_new(config.clone(), Token(0));
+            let listener = listener.expect("test listener must build");
+            assert_eq!(listener.h2_stream_idle_timeout_is_default(), default);
+        }
     }
 
     #[test]

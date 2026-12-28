@@ -1056,13 +1056,19 @@ impl L7ListenerHandler for HttpListener {
         )
     }
 
+    fn h2_stream_idle_timeout_is_default(&self) -> bool {
+        self.config.h2_stream_idle_timeout_seconds.is_none()
+    }
+
     fn get_h2_stream_idle_timeout(&self) -> std::time::Duration {
         // Inherit `back_timeout` when the knob is unset so listeners tuned for
         // long-running backends do not cancel streams at the 30 s security
-        // floor. The `max(30, …)` keeps the baseline slow-multiplex mitigation
-        // when `back_timeout` is shorter than 30 s. Explicit values (including
-        // ones below 30 s) win — operators under a slow-multiplex attack can
-        // lower the per-stream deadline to cap buffer pinning.
+        // floor. A silent stream then has the time of its dials on top
+        // (`h2_stream_idle_timeout_is_default`). The `max(30, …)` keeps the
+        // baseline slow-multiplex mitigation when `back_timeout` is shorter than
+        // 30 s. Explicit values (including ones below 30 s) win — operators
+        // under a slow-multiplex attack can lower the per-stream deadline to cap
+        // buffer pinning.
         let seconds = self
             .config
             .h2_stream_idle_timeout_seconds
@@ -3035,6 +3041,22 @@ mod tests {
         assert_eq!(listener.get_forwarded_headers(), ForwardedHeaders::Rfc7239);
     }
 
+    /// A deadline that is set is not the default, even when it is as long.
+    ///
+    /// TO SEE THIS RED: answer `false` in `HttpListener::h2_stream_idle_timeout_is_default`.
+    #[test]
+    fn the_idle_timeout_is_the_default_until_it_is_set() {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, crate::testing::provide_port());
+        let config = ListenerBuilder::new_http(address).to_http(None);
+        let mut config = config.expect("test listener config must build");
+        for (set, default) in [(None, true), (Some(30), false), (Some(0), false)] {
+            config.h2_stream_idle_timeout_seconds = set;
+            let listener = HttpListener::new(config.clone(), Token(0));
+            let listener = listener.expect("test listener must build");
+            assert_eq!(listener.h2_stream_idle_timeout_is_default(), default);
+        }
+    }
+
     #[test]
     fn h2_stream_idle_timeout_inherits_back_timeout() {
         let address = SocketAddress::new_v4(127, 0, 0, 1, 1040);
@@ -3885,6 +3907,406 @@ mod tests {
         assert_eq!(heads(&memory.told()), [(7, OK[0])]);
 
         assert_eq!(memory.accounts(), (1, 0), "no request is left in flight");
+    }
+
+    /// How the request of an HTTP/2 client ends.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum End {
+        /// With this status.
+        Answered(String),
+        /// With this code, in a RST_STREAM.
+        Reset(u32),
+    }
+
+    /// The code CANCEL (RFC 9113 §7).
+    const CANCELLED: End = End::Reset(8);
+
+    /// An HTTP/2 client that waits for its responses, and the clock of its worker. Time
+    /// passes by the ticks of the timer wheel. The backends speak HTTP/1.1.
+    struct WaitingClient {
+        clock: clock::GivenClock,
+        memory: SessionInMemory,
+        since: Instant,
+        /// Whether it sends a PING every second, which moves no stream and has the session
+        /// look at them. Without it, only the timers do.
+        pings: bool,
+        told: Vec<u8>,
+    }
+
+    impl WaitingClient {
+        /// `change` is applied to the default configuration of the listener. The client
+        /// announces the `settings`, and has sent no request yet.
+        fn new(change: impl FnOnce(&mut HttpListenerConfig), settings: &[u8]) -> Self {
+            let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+            let memory = session_in_memory();
+            {
+                let mut session = memory.session.borrow_mut();
+                let listener = session.listener.clone();
+                let config = &mut listener.borrow_mut().config;
+                change(config);
+                // As the proxy does when it accepts a client.
+                let seconds = |timeout: u32| Duration::from_secs(timeout.into());
+                session.configured_backend_timeout = seconds(config.back_timeout);
+                session.configured_connect_timeout = seconds(config.connect_timeout);
+                session.configured_frontend_timeout = seconds(config.front_timeout);
+                session.state.front_socket().room = usize::MAX;
+            }
+            let client = WaitingClient {
+                since: clock::now(),
+                clock,
+                memory,
+                pings: true,
+                told: Vec::new(),
+            };
+            client.serve("memory", None);
+            let preface = [&CLIENT_OPENS[..24], &wire((4, 0, 0, settings))].concat();
+            let header = &client.memory.header;
+            assert!(client.memory.client_says(&[header, &preface[..]].concat()));
+            // It acknowledges the SETTINGS of the session.
+            assert!(client.memory.client_says(&wire((4, 1, 0, &[]))));
+            client
+        }
+
+        /// Have five backends for `cluster`, one per dial of a request, which may dial
+        /// `attempts` times. `None` leaves that to the worker, and it says five.
+        fn serve(&self, cluster: &str, attempts: Option<u32>) {
+            let session = self.memory.session.borrow();
+            let mut proxy = session.proxy.borrow_mut();
+            for id in 0..5 {
+                let address = SocketAddr::from(([192, 0, 2, 10 + id], 80));
+                let id = format!("{cluster}-{id}");
+                let backend = crate::backends::Backend::new(&id, address, None, None, None);
+                proxy.backends.borrow_mut().add_backend(cluster, backend);
+            }
+            let cluster = Cluster {
+                cluster_id: cluster.to_owned(),
+                max_connection_attempts: attempts,
+                ..Default::default()
+            };
+            proxy.add_cluster(cluster).expect("a valid cluster");
+        }
+
+        /// The connection that was dialed last.
+        fn dialed(&self) -> Token {
+            let dialed = self.memory.dialed();
+            *dialed.last().expect("a backend was dialed")
+        }
+
+        /// The connection to a backend that was dialed last is established, and the backend
+        /// says `bytes`.
+        fn connected(&self, bytes: &[u8]) -> Token {
+            let backend = self.dialed();
+            assert!(self.memory.backend_says(backend, b""));
+            let asked = self.memory.asked(backend);
+            assert!(asked.starts_with(b"GET / ") || asked.starts_with(b"PRI * "));
+            assert!(self.memory.backend_says(backend, bytes));
+            backend
+        }
+
+        /// Let a tick pass. A timer goes off as in a worker, a tick late.
+        fn tick(&mut self) {
+            self.clock.advance(Duration::from_millis(100));
+            let waited = self.waited();
+            if self.pings && waited.subsec_millis() == 0 {
+                assert!(self.memory.client_says(&wire((6, 0, 0, &[0; 8]))));
+            }
+            let front = self.memory.token;
+            let due: Vec<Token> = self.memory.mux(|mux| {
+                let due = |deadline: Option<Instant>| deadline.is_some_and(|at| at < clock::now());
+                let backends = mux.router.backends.iter();
+                backends
+                    .filter(|(_, backend)| due(backend.poll_timeout()))
+                    .map(|(token, _)| *token)
+                    .chain(due(mux.frontend.poll_timeout()).then_some(front))
+                    .collect()
+            });
+            let shared: turn::SharedSession = self.memory.session.clone();
+            for token in due {
+                if turn::expire(&shared, token) == AfterRun::Run {
+                    assert_eq!(turn::run(&shared), AfterRun::Wait);
+                }
+            }
+            self.told.extend(self.memory.told());
+        }
+
+        fn waited(&self) -> Duration {
+            clock::now() - self.since
+        }
+
+        fn wait(&mut self, time: Duration) {
+            let until = self.waited() + time;
+            while self.waited() < until {
+                self.tick();
+            }
+        }
+
+        /// How the request on `stream` ended, if it did.
+        fn end_of(&self, stream: u32) -> Option<End> {
+            let mut decoder = crate::protocol::mux::hpack::Decoder::new();
+            for (kind, _, id, payload) in frames(&self.told) {
+                let mut status = String::new();
+                if kind == 1 {
+                    let read = decoder.decode_with_cb(payload, |name, value| {
+                        if *name == b":status"[..] {
+                            status = String::from_utf8_lossy(&value).into_owned();
+                        }
+                    });
+                    read.expect("a valid field block");
+                }
+                match kind {
+                    1 if id == stream => return Some(End::Answered(status)),
+                    3 if id == stream => {
+                        let code = payload.try_into().expect("four octets");
+                        return Some(End::Reset(u32::from_be_bytes(code)));
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        /// Wait for the end of the request on `stream`: how it ended, and the second in which
+        /// it did.
+        fn ends(&mut self, stream: u32) -> (End, u64) {
+            loop {
+                if let Some(end) = self.end_of(stream) {
+                    return (end, self.waited().as_secs());
+                }
+                assert!(self.waited() < Duration::from_secs(200), "it never ends");
+                self.tick();
+            }
+        }
+    }
+
+    /// A backend has all of `back_timeout` to answer, whatever its connection took: the
+    /// client of one that never does gets a 504, and not the reset of a stream that nobody
+    /// moves. Unless the operator sets it, that deadline covers the dials too.
+    ///
+    /// It was `back_timeout`, and ran from the request, when the backend had yet to be
+    /// dialed. The first PING behind it had the stream reset. Without one, the timer of the
+    /// connection did, when `front_timeout` is as long as `back_timeout`.
+    ///
+    /// TO SEE THIS RED: in `MuxSetup::http2` (`crates/lib/src/protocol/mux/mod.rs`), do not
+    /// set `ConnectionH2::idle_covers_dials`.
+    #[test]
+    fn a_slow_dial_leaves_its_time_to_the_backend() {
+        // Whether the backend speaks HTTP/2, the dials that fail, the time of the last one,
+        // `back_timeout`, `front_timeout`, and whether the client sends PINGs.
+        for (http2, failed, dial, back, front, pings, second) in [
+            (false, 0, 2_900, 30, 60, true, 33),
+            (true, 0, 2_900, 30, 60, true, 33),
+            (false, 4, 2_900, 30, 60, true, 45),
+            (false, 0, 2_900, 30, 60, false, 33),
+            (false, 0, 0, 60, 60, false, 60),
+        ] {
+            let mut client = WaitingClient::new(
+                |config| {
+                    config.back_timeout = back;
+                    config.front_timeout = front;
+                },
+                &[],
+            );
+            client.pings = pings;
+            client.memory.configure(http2);
+            assert!(client.memory.client_says(&whole(1, GET)));
+            // `connect_timeout`, and the tick.
+            client.wait(failed * Duration::from_millis(3_100));
+            let attempts = client.memory.mux(|mux| mux.context.streams[0].attempts);
+            assert_eq!(u32::from(attempts), failed + 1, "premise");
+            client.wait(Duration::from_millis(dial));
+            let backend = client.connected(if http2 { BACKEND_OPENS } else { b"" });
+            let speaks = client.memory.mux(|mux| {
+                matches!(
+                    mux.router.backends.get(&backend),
+                    Some(mux::Connection::H2(_))
+                )
+            });
+            assert_eq!(speaks, http2, "premise");
+            let case = format!(
+                "HTTP/2 {http2}, {failed} dials failed, then {dial} ms; {back} s, {front} s"
+            );
+            let answered = End::Answered("504".to_owned());
+            assert_eq!(client.ends(1), (answered, second), "{case}");
+        }
+    }
+
+    /// An operator who sets `h2_stream_idle_timeout_seconds` has that deadline, even when it
+    /// is as long as the default one: the dials take from it.
+    ///
+    /// TO SEE THIS RED: in `MuxSetup::http2` (`crates/lib/src/protocol/mux/mod.rs`), set
+    /// `ConnectionH2::idle_covers_dials` without asking the listener.
+    #[test]
+    fn an_idle_timeout_that_is_set_does_not_cover_the_dials() {
+        for idle in [2, 30] {
+            let set = |config: &mut HttpListenerConfig| {
+                config.h2_stream_idle_timeout_seconds = Some(idle);
+            };
+            let mut client = WaitingClient::new(set, &[]);
+            assert!(client.memory.client_says(&whole(1, GET)));
+            client.wait(Duration::from_millis(1_900));
+            client.connected(b"");
+            // At the first PING behind the deadline.
+            assert_eq!(client.ends(1), (CANCELLED, u64::from(idle) + 1));
+        }
+    }
+
+    /// A listener that is given an `h2_stream_idle_timeout_seconds` applies it to its next
+    /// connections. One that was open keeps the deadline that it began with, dials included.
+    ///
+    /// TO SEE THIS RED: ask the listener in `Mux::ready_inner`
+    /// (`crates/lib/src/protocol/mux/mod.rs`), in place of `ConnectionH2::idle_covers_dials`.
+    #[test]
+    fn an_idle_timeout_set_at_runtime_is_for_the_next_connections() {
+        let mut client = WaitingClient::new(|_| {}, &[]);
+        let listener = client.memory.session.borrow().listener.clone();
+        let patch = UpdateHttpListenerConfig {
+            address: listener.borrow().config.address,
+            h2_stream_idle_timeout_seconds: Some(2),
+            ..Default::default()
+        };
+        let updated = listener.borrow_mut().update_config(&patch);
+        updated.expect("a valid patch");
+        assert!(client.memory.client_says(&whole(1, GET)));
+        client.wait(Duration::from_millis(2_900));
+        client.connected(b"");
+        assert_eq!(client.ends(1), (End::Answered("504".to_owned()), 33));
+    }
+
+    /// A client that keeps its window shut holds a response for `back_timeout`, as it did
+    /// before the other deadline covered the dials.
+    ///
+    /// TO SEE THIS RED: in `H2StreamTable::collect_timed_out`
+    /// (`crates/lib/src/protocol/mux/h2_stream_table.rs`), compare the stalls with the
+    /// deadline of the silent streams.
+    #[test]
+    fn a_shut_window_does_not_get_the_time_of_the_dials() {
+        // SETTINGS_INITIAL_WINDOW_SIZE: 0.
+        let mut client = WaitingClient::new(|_| {}, &[0, 4, 0, 0, 0, 0]);
+        assert!(client.memory.client_says(&whole(1, GET)));
+        client.connected(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong");
+        while !frames(&client.told).iter().any(|frame| frame.0 == 3) {
+            assert!(client.waited() < Duration::from_secs(200), "it never ends");
+            client.tick();
+        }
+        assert_eq!(client.waited().as_secs(), 31, "the first PING behind it");
+    }
+
+    /// What a client that wants to hold its streams gets of the default deadline: the dials
+    /// that its cluster allows, none of which happened here, on top of `back_timeout` and a
+    /// second. The dials are worth `front_timeout` at most. Nothing that the backend sends
+    /// makes it longer, as long as the client gets none of it. A client that sends no other
+    /// request is answered at `front_timeout`, if that comes before.
+    ///
+    /// TO SEE THIS RED: in `default_idle_deadline` (`crates/lib/src/protocol/mux/mod.rs`),
+    /// drop the `min` with `front_timeout`; or in `Mux::ready_inner`, ask for the attempts
+    /// of the worker and not for those of the cluster.
+    #[test]
+    fn the_time_of_the_dials_is_bounded() {
+        for (back, attempts, second) in [
+            (30, None, 47),
+            (30, Some(1), 35),
+            (30, Some(255), 92),
+            // 30 seconds at least, as before.
+            (5, None, 31),
+        ] {
+            let set = |config: &mut HttpListenerConfig| config.back_timeout = back;
+            let mut client = WaitingClient::new(set, &[]);
+            client.serve("memory", attempts);
+            assert!(client.memory.client_says(&whole(1, GET)));
+            let backend = client.connected(b"HTTP/1.1 200 OK\r\nX-Long: ");
+            // The head never ends, and each octet starts the timer of the backend again. So
+            // does each new request with `front_timeout`, which would end this one.
+            let end = loop {
+                if let Some(end) = client.end_of(1) {
+                    break end;
+                }
+                client.wait(Duration::from_secs(1));
+                if client.waited().as_secs() == 50 {
+                    assert!(client.memory.client_says(&whole(3, GET)));
+                }
+                if client.memory.dialed().contains(&backend) {
+                    client.memory.backend_says(backend, b"a");
+                }
+                assert!(client.waited() < Duration::from_secs(200), "it never ends");
+            };
+            let ended = (end, client.waited().as_secs());
+            assert_eq!(ended, (CANCELLED, second), "{back} s, {attempts:?} dials");
+        }
+    }
+
+    /// A client that takes nothing of a response that is whole holds it for the same time.
+    ///
+    /// TO SEE THIS RED: in `H2StreamTable::collect_timed_out`
+    /// (`crates/lib/src/protocol/mux/h2_stream_table.rs`), leave out the silent streams.
+    #[test]
+    fn a_response_that_is_never_read_is_dropped_at_the_idle_deadline() {
+        let mut client = WaitingClient::new(|_| {}, &[]);
+        client.memory.session.borrow_mut().state.front_socket().room = 0;
+        assert!(client.memory.client_says(&whole(1, GET)));
+        client.connected(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong");
+        let holds = |client: &WaitingClient| {
+            let open = |stream: &mux::Stream| stream.state.is_open();
+            client
+                .memory
+                .mux(|mux| mux.context.streams.iter().any(open))
+        };
+        assert!(holds(&client), "premise");
+        while holds(&client) {
+            assert!(client.waited() < Duration::from_secs(200), "it never ends");
+            client.tick();
+        }
+        assert_eq!(client.waited().as_secs(), 47);
+    }
+
+    /// Each stream has the dials of its own cluster: one that may dial at length does not
+    /// keep the streams of the others, on the same connection.
+    ///
+    /// TO SEE THIS RED: in `H2StreamTable::set_idle_grace`
+    /// (`crates/lib/src/protocol/mux/h2_stream_table.rs`), give the time to every stream.
+    #[test]
+    fn the_dials_of_a_cluster_do_not_keep_the_streams_of_another() {
+        let mut client = WaitingClient::new(|_| {}, &[]);
+        client.serve("memory", Some(1));
+        client.serve("patient", Some(255));
+        let session = client.memory.session.clone();
+        let added = session
+            .borrow()
+            .proxy
+            .borrow_mut()
+            .add_http_frontend(RequestHttpFrontend {
+                cluster_id: Some("patient".to_owned()),
+                address: SocketAddress::new_v4(192, 0, 2, 1, 80),
+                hostname: "patient.tst".to_owned(),
+                path: PathRule::prefix("/"),
+                ..Default::default()
+            });
+        added.expect("test frontend must register");
+        assert!(client.memory.client_says(&whole(1, GET)));
+        let one = client.connected(b"HTTP/1.1 200 OK\r\nX-Long: ");
+        let patient = b"\x82\x86\x84\x01\x0bpatient.tst";
+        assert!(client.memory.client_says(&whole(3, patient)));
+        let other = client.connected(b"HTTP/1.1 200 OK\r\nX-Long: ");
+        assert_ne!(one, other, "premise");
+        let mut ends = [None, None];
+        while ends.contains(&None) {
+            assert!(client.waited() < Duration::from_secs(200), "it never ends");
+            client.wait(Duration::from_secs(1));
+            if client.waited().as_secs() == 50 {
+                // It has `front_timeout` start again.
+                assert!(client.memory.client_says(&whole(5, GET)));
+            }
+            for backend in [one, other] {
+                if client.memory.dialed().contains(&backend) {
+                    client.memory.backend_says(backend, b"a");
+                }
+            }
+            for (stream, end) in [1, 3].into_iter().zip(&mut ends) {
+                if end.is_none() && client.end_of(stream) == Some(CANCELLED) {
+                    *end = Some(client.waited().as_secs());
+                }
+            }
+        }
+        assert_eq!(ends, [Some(35), Some(92)]);
     }
 
     /// The time given to the first request runs since its client connected, whatever a

@@ -3283,7 +3283,7 @@ impl World {
         Duration::from_secs(shortest.into()) - TICK
     }
 
-    /// How long the worker keeps an HTTP/2 stream that does not move
+    /// How long the worker keeps an HTTP/2 stream behind a shut window
     /// (`h2_stream_idle_timeout_seconds`).
     fn stream_timeout(&self) -> Duration {
         let own = self.config.h2_stream_idle_timeout_seconds;

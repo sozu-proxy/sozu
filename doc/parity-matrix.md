@@ -58,7 +58,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/2, scheduling and priorities](#http2-scheduling-and-priorities) | 38 | 65 | 17 |  | 2 |
 | [HTTP/2, streams](#http2-streams) | 38 | 41 | 26 | 3 | 1 |
 | [HTTP/2, GOAWAY and shutdown](#http2-goaway-and-shutdown) | 47 | 50 | 24 |  | 5 |
-| [HTTP/2, timeouts](#http2-timeouts) | 27 | 21 | 15 | 1 | 3 |
+| [HTTP/2, timeouts](#http2-timeouts) | 29 | 21 | 15 | 1 | 5 |
 | [HTTP/2, flood protection](#http2-flood-protection) | 65 | 81 | 19 |  | 4 |
 | [HTTP/2, backend connections](#http2-backend-connections) | 36 | 28 | 21 |  | 7 |
 | [HTTP/2, errors and default answers](#http2-errors-and-default-answers) | 15 | 12 | 10 |  |  |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1369 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1371 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -1296,6 +1296,8 @@ Deadlines of a stream and of its connection.
 | Behaviour | Unit | E2E | Simulation | Fuzz |
 |---|--:|--:|--:|--:|
 | A stream idle past the stream idle timeout is reset, and not before, even if the client keeps pinging: with CANCEL, or with NO_ERROR behind a whole response<br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_idle_stream_no_data_cancelled`</sub><br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_idle_stream_timeout_frees_slot`</sub><br><sub>`sozu_e2e::tests::h2_security_tests::e2e_h2_flow_per_stream_idle_timeout`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::per_stream_liveness_reaping_is_evaluated_against_the_connection_snapshot`</sub><br><sub>`sozu_lib::protocol::mux::h2_stream_table::tests::collect_timed_out_empty_when_all_fresh`</sub><br><sub>`sozu_lib::protocol::mux::h2_stream_table::tests::collect_timed_out_idle_takes_precedence_on_a_tie`</sub><br><sub>`sozu_lib::protocol::mux::h2_stream_table::tests::collect_timed_out_skips_untracked_and_already_rst_streams`</sub> | 4 | 3 |  |  |
+| Without a configured stream idle timeout, a backend that was slow to connect to has all of its timeout to answer, and its client gets a 504<br><sub>**Gap:** The initial state reset the stream, whose deadline ran from the request. `http::tests::a_slow_dial_leaves_its_time_to_the_backend` came with the fix, and the simulation `http_session_sim` after it.</sub> |  |  |  |  |
+| A configured stream idle timeout runs from the last byte, and the time to connect to the backend takes from it<br><sub>**Gap:** No test of the initial state dials slowly. `http::tests::an_idle_timeout_that_is_set_does_not_cover_the_dials` proves it since.</sub> |  |  |  |  |
 | A connection keeps serving new streams after one timed out<br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_idle_stream_timeout_frees_slot`</sub> |  | 1 |  |  |
 | A slow upload that keeps sending DATA outlives the stream idle timeout<br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_active_upload_survives_idle_timeout`</sub> |  | 1 |  |  |
 | A slow response that keeps sending DATA outlives the stream idle timeout<br><sub>`sozu_e2e::tests::h2_correctness_tests::test_h2_slow_backend_idle_timeout_cancels`</sub> |  | 1 |  |  |

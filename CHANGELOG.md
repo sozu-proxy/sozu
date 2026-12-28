@@ -180,6 +180,16 @@
 
 - An HTTP/1.1 client that sends its requests one behind the other gets an answer to the next one at once when a backend sends `100 Continue`, then a response, before it took the whole request. When the next request did not fit in the buffer with the first one, Sōzu stopped reading it, and the client got a 408 after `request_timeout`, 10 seconds by default.
 
+<!-- changelog-slot:stream-idle-timeout-and-dials -->
+
+### Changed
+
+- An HTTP/2 client gets the `504` of a backend that is slow to connect to and then never answers, and no longer the reset of its stream (`CANCEL`) while that backend still has time. When `h2_stream_idle_timeout_seconds` is unset, a stream on which nothing moves now ends after `back_timeout` plus the time that the connections to the backends may take: 46.5 seconds with the default settings, 30 before. A longer `back_timeout`, `connect_timeout` or `max_connection_attempts` makes it longer, and `front_timeout` bounds the part of the connections.
+
+  The trade-off: a client that sends nothing on a stream can hold it, with its buffers, for 16.5 seconds longer by default. Set `h2_stream_idle_timeout_seconds` to the larger of 30 and `back_timeout` to restore the former deadline. A value that is set, 30 included, works as before.
+
+  A client that keeps its window shut on a response still has the larger of 30 seconds and `back_timeout`, from the moment that the window holds the response back. When the setting is unset, such a stream that is also silent now ends as `H2::WindowStall` in the access log and counts in `h2.streams.reaped.window_stall`. It was `H2::IdleTimeout` and `h2.streams.reaped.idle_timeout`: adapt a dashboard or an alert that reads them.
+
 <!-- changelog-slot:length-of-a-204-over-h2 -->
 
 ### Fixed

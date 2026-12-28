@@ -251,6 +251,39 @@ fn response_waits_on_client(stream: &Stream, front_pending_write: bool) -> bool 
     queued || front_pending_write || holds_bytes_behind_interim_head(&stream.back)
 }
 
+/// How long a silent stream of a client lives when the listener does not say
+/// (`h2_stream_idle_timeout_seconds`): its backend has all of `back`, its
+/// `back_timeout`, after the slowest dials that its request may make.
+///
+/// Those are worth `front`, the `front_timeout`, at most. A client that sends
+/// nothing at all is answered by then, and 255 attempts would have one that
+/// sends PINGs hold a stream for more than 13 minutes.
+///
+/// `ConnectionH2::set_idle_deadline` (`crates/lib/src/protocol/mux/h2.rs`) gives
+/// no stream less than what the listener has for all of them.
+fn default_idle_deadline(
+    back: Duration,
+    connect: Duration,
+    attempts: u32,
+    front: Duration,
+) -> Duration {
+    /// For the timer of the backend to answer first.
+    const MARGIN: Duration = Duration::from_secs(1);
+
+    let dials = connect
+        // The timer wheel is late by a tick at most, at each dial.
+        .saturating_add(crate::timer::DEFAULT_TICK)
+        .saturating_mul(attempts)
+        .min(front);
+    let deadline = back.saturating_add(dials).saturating_add(MARGIN);
+    debug_assert!(deadline >= back, "the backend has all of its time");
+    debug_assert!(
+        deadline <= back.saturating_add(front).saturating_add(MARGIN),
+        "never over the dials that `front` allows"
+    );
+    deadline
+}
+
 /// Whether a `Mux::ready_inner` call that reached `MAX_LOOP_ITERATIONS`
 /// moved enough stream bytes to be a transfer whose peers keep up, which
 /// yields to the event loop, rather than a spin, which the loop budget
@@ -2185,7 +2218,7 @@ impl<L: ListenerHandler + L7ListenerHandler> MuxSetup<L> {
     {
         let listener = Rc::clone(&self.context.listener);
         let listener = listener.borrow();
-        let frontend = Connection::new_h2_server(
+        let mut frontend = Connection::new_h2_server(
             self.context.session_ulid,
             socket,
             &mut *self.context.buffers,
@@ -2195,6 +2228,11 @@ impl<L: ListenerHandler + L7ListenerHandler> MuxSetup<L> {
             listener.get_h2_stream_idle_timeout(),
             listener.get_h2_graceful_shutdown_deadline(),
         )?;
+        if let Connection::H2(h2) = &mut frontend {
+            // With the deadline itself: both are those of the listener when the
+            // connection begins, and a patch is for the next ones.
+            h2.core.idle_covers_dials = listener.h2_stream_idle_timeout_is_default();
+        }
         Some(self.build(frontend))
     }
 
@@ -4610,6 +4648,25 @@ impl<
                         ),
                     }) {
                     Ok(_) => {
+                        if let Connection::H2(h2) = &mut self.frontend
+                            && h2.core.idle_covers_dials
+                        {
+                            // The router has just found the cluster, which
+                            // may have its own budget of attempts.
+                            let cluster = context.streams[stream_id].context.cluster_id.as_deref();
+                            // `view` lends the registry that a dial changes.
+                            let attempts =
+                                router::RoutingView::new(proxy_ref.clusters(), proxy_ref.kind())
+                                    .with_max_connection_attempts(max_connection_attempts)
+                                    .max_connection_attempts(cluster);
+                            let idle = default_idle_deadline(
+                                self.router.configured_backend_timeout,
+                                self.router.configured_connect_timeout,
+                                attempts,
+                                self.configured_frontend_timeout,
+                            );
+                            h2.core.set_idle_deadline(stream_id, idle);
+                        }
                         let state = context.streams[stream_id].state;
                         context.debug.push(DebugEvent::CC(stream_id, state));
                     }
@@ -12259,6 +12316,39 @@ mod tests {
                 "with {behind:?} behind the request answered, the deadline must be {timeout:?} away"
             );
         }
+    }
+
+    /// The deadline of a silent stream covers the dials and the backend, and no
+    /// setting, zero included, makes it shorter than `back_timeout`. A timer set
+    /// to zero goes off at once, so it adds nothing.
+    ///
+    /// TO SEE THIS RED: in `default_idle_deadline`, drop the `min`, or one of the
+    /// terms of the sum.
+    #[test]
+    fn the_default_idle_deadline_covers_the_dials_and_the_backend() {
+        let seconds = |seconds: u32| Duration::from_secs(seconds.into());
+        // `back_timeout`, `connect_timeout`, the attempts, `front_timeout`, and
+        // the deadline in milliseconds.
+        for (back, connect, attempts, front, deadline) in [
+            (30, 3, 5, 60, 46_500),
+            (30, 3, 1, 60, 34_100),
+            (180, 3, 5, 60, 196_500),
+            (30, 3, 255, 60, 91_000),
+            (30, 3, 5, 10, 41_000),
+            (5, 3, 5, 60, 21_500),
+            (0, 3, 5, 60, 16_500),
+            (30, 0, 5, 60, 31_500),
+            (30, 3, 5, 0, 31_000),
+            (0, 0, 1, 0, 1_000),
+        ] {
+            let given =
+                default_idle_deadline(seconds(back), seconds(connect), attempts, seconds(front));
+            let case = format!("{back}, {connect}, {attempts}, {front}");
+            assert_eq!(given, Duration::from_millis(deadline), "{case}");
+        }
+        let longest = Duration::MAX;
+        let given = default_idle_deadline(longest, longest, u32::MAX, longest);
+        assert_eq!(given, longest, "it saturates");
     }
 
     /// `front_timeout` of the staged listener: shorter than its
