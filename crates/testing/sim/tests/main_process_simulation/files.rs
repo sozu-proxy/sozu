@@ -1,12 +1,13 @@
 //! What a seed puts in the files of the service, and the changes that it draws.
 
 use std::{
+    collections::BTreeSet,
     fmt::Write as _,
     fs,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
 };
 
-use moonpool_walk::Rng;
+use moonpool_walk::{Rng, sometimes};
 use sozu_command_lib::{
     config::Config,
     proto::command::{
@@ -16,9 +17,10 @@ use sozu_command_lib::{
         TcpListenerConfig, UdpListenerConfig, UpdateHttpListenerConfig, UpdateTcpListenerConfig,
         UpdateUdpListenerConfig, WorkerRequest, request::RequestType,
     },
+    state::ConfigState,
 };
 
-use crate::{machine::Machine, objects::object, trail::TRAIL};
+use crate::{HELD_FOR_A_SKIP, RELOADED, machine::Machine, objects::object, trail::TRAIL};
 
 /// The configuration that the main process starts with, and that a plain reload reads
 /// again.
@@ -115,8 +117,18 @@ pub fn write_configuration(machine: &Machine, name: &str, rng: &mut Rng, may_be_
         let (protocol, route) = match kind {
             ListenerType::Http => {
                 let hostname = rng.pick(&HOSTNAMES).expect("not empty");
-                let path = r#"path = "/", path_type = "PREFIX", position = "PRE""#;
-                ("http", format!(", hostname = {hostname:?}, {path}"))
+                let path = r#"path = "/", path_type = "PREFIX""#;
+                let position = if rng.chance(1, 3) { "POST" } else { "PRE" };
+                let mut route =
+                    format!(", hostname = {hostname:?}, {path}, position = {position:?}");
+                if rng.chance(1, 4) {
+                    route.push_str(", required_auth = true");
+                }
+                if rng.chance(1, 4) {
+                    let priority = rng.pick(&[-1, 1, 2]).expect("not empty");
+                    write!(route, ", priority = {priority}").expect("a string takes all");
+                }
+                ("http", route)
             }
             _ => ("tcp", String::new()),
         };
@@ -141,6 +153,79 @@ pub fn write_configuration(machine: &Machine, name: &str, rng: &mut Rng, may_be_
 pub fn orders_of(config: &Config) -> Vec<Request> {
     let orders = config.generate_config_messages().expect("the orders");
     orders.into_iter().map(|order| order.content).collect()
+}
+
+/// What the main process, whose configuration is `state`, makes of the `orders` of a
+/// configuration file, each with its place in the file. It adds the frontends that it
+/// does not have. Of those that it has, the first declaration counts: it replaces the
+/// ones that differ, after all the rest, but not the ones that change position. It
+/// makes the safe replacements first. The others may let a request in without
+/// credentials, and it makes none of them when a frontend changes position.
+pub fn reloaded(state: &ConfigState, orders: Vec<Request>) -> Vec<(usize, Request)> {
+    let mut kept = Vec::new();
+    let (mut safe, mut risky) = (Vec::new(), Vec::new());
+    let mut declared = BTreeSet::new();
+    let mut is_one_skipped = false;
+    for (place, order) in orders.into_iter().enumerate() {
+        let (Some(RequestType::AddHttpFrontend(front))
+        | Some(RequestType::AddHttpFrontendWithPriority(front))) = &order.request_type
+        else {
+            kept.push((place, order));
+            continue;
+        };
+        let key = front.to_string();
+        let Some(held) = state.http_fronts.get(&key) else {
+            kept.push((place, order));
+            continue;
+        };
+        if !declared.insert(key) {
+            continue;
+        }
+        if front.position != i32::from(held.position) {
+            is_one_skipped = true;
+            continue;
+        }
+        let what = |cluster: Option<&str>, auth: Option<bool>, priority: Option<i32>| {
+            (
+                cluster.map(str::to_owned),
+                auth == Some(true),
+                priority.unwrap_or(0),
+            )
+        };
+        let old = what(
+            held.cluster_id.as_deref(),
+            held.required_auth,
+            held.priority,
+        );
+        let new = what(
+            front.cluster_id.as_deref(),
+            front.required_auth,
+            front.priority,
+        );
+        if old == new {
+            continue;
+        }
+        let replace = RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend {
+            frontend: front.to_owned(),
+            current_cluster_id: old.0,
+        });
+        let (was_protected, is_protected, climbs) = (old.1, new.1, new.2 - old.2);
+        let turn = match (was_protected, is_protected) {
+            (true, true) if climbs < 0 => &mut risky,
+            (_, true) => &mut safe,
+            (false, false) if climbs <= 0 => &mut safe,
+            _ => &mut risky,
+        };
+        turn.push((place, replace.into()));
+    }
+    sometimes!(is_one_skipped && !risky.is_empty(), HELD_FOR_A_SKIP);
+    if is_one_skipped {
+        risky.clear();
+    }
+    sometimes!(!(safe.is_empty() && risky.is_empty()), RELOADED);
+    kept.extend(safe);
+    kept.extend(risky);
+    kept
 }
 
 /// Write a file of changes, whole or cut anywhere.

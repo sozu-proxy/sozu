@@ -307,8 +307,8 @@ pub fn assert_same(
     (expected, actual)
 }
 
-/// The HTTP frontends of `state`, in the order in which they answer: all of them are `PRE`
-/// rules (`files.rs`), and the first one that matches wins.
+/// The HTTP frontends of `state`, in the order of its replay. Those of one position
+/// (`files.rs`) answer in that order: the first one that matches wins.
 pub fn rules(state: &ConfigState) -> Vec<(SocketAddr, String)> {
     let fronts = state.http_fronts_in_replay_order(None);
     fronts

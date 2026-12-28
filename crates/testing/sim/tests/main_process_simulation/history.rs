@@ -16,6 +16,7 @@ use sozu_command_lib::{
 
 use crate::{
     BACK_IN_PLACE, EXPIRED, HELD_BACK, LEFT_UNANSWERED, MIXED, REFUSED_BY_ALL, SUPERSEDED,
+    files::reloaded,
     machine::{Event, Machine},
     objects::{Undo, are_alike, label, object, rules, subject, touched},
 };
@@ -222,7 +223,11 @@ impl History {
     ) -> usize {
         let first = self.entries.len();
         let total = requests.len();
-        for (position, request) in requests.into_iter().enumerate() {
+        let requests = match kind {
+            Kind::Configuration => reloaded(&self.state, requests),
+            _ => requests.into_iter().enumerate().collect(),
+        };
+        for (position, request) in requests {
             let verb = request.request_type.as_ref().expect("an order");
             let (label, mut subject) = (label(verb), subject(verb, kind.is_file()));
             let was = self.state.clone();

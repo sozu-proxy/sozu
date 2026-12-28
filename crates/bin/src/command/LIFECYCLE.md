@@ -516,9 +516,10 @@ scatter `request_id` embedded in every per-worker request id
 `tasks.rs::parse_scatter_request_id`). On completion each entry is
 judged on its own by `should_rollback_fanout`, the same predicate the live
 single-request path uses: an entry NO worker acknowledged is reverted from
-the master's `ConfigState` with the inverse `compute_rollback` captured at
-scatter time, so `SaveState` cannot re-persist it and the next replay
-cannot re-inject it (sozu#1313). `compute_rollback` covers the four listener
+the master's `ConfigState` with the inverse that `undo_of_entry`
+(`requests.rs`) took before the state accepted it, so `SaveState` cannot
+re-persist it and the next replay cannot re-inject it (sozu#1313).
+`compute_rollback` covers the four listener
 adds (inverted to `RemoveListener` on the same address, interface and proxy type) and all
 four frontend adds — HTTP, HTTPS, TCP and UDP — each inverted to its
 `Remove*Frontend` counterpart carrying the very request message the add
@@ -546,7 +547,7 @@ carries the tags the identity needs.
 Upsert verbs (`AddCluster`, `AddBackend`) stay deliberately uncovered: they keep
 the best-effort behaviour rather than risk a wrong revert. A file that Sōzu did not
 save can also remove a frontend. That entry is reverted as a live removal is:
-`apply_saved_entry` takes its inverse from `ConfigState::undo_for`
+`undo_of_entry` takes its inverse from `ConfigState::undo_for`
 (`crates/command/src/state.rs`) while the state still holds the frontend. A listener
 that no worker could open stays active in the state, so the workers that start later
 try again.
@@ -556,6 +557,36 @@ the old frontend back. The order does not carry it, so its inverse comes from
 `ConfigState::undo_for` too, on every path. Before the state takes the order,
 `validate_frontend_request` (`requests.rs`) holds the new frontend to the rules of an
 add, and refuses an `hsts` policy on plain HTTP, as every worker would.
+
+A reload replaces the HTTP and HTTPS frontends that the state holds and that differ in
+the file. `load_static_config` takes them out of the orders of the file first
+(`FrontendReplacements::take_from`, `requests.rs`), and sends nothing for those that are
+equal (`HttpFrontend::is_equivalent_to`, `crates/command/src/response.rs`). The
+replacements go after everything else, the clusters held back by `PortConflictDeferral`
+included, so that a route that moves finds the backends of its new cluster. The first
+declaration of a route key in the file decides. A frontend whose position changed is left
+as it is, with a `warn!` and a line to the client.
+
+The replacements that could open a path go last (`may_open`): a closed frontend, one that
+forwards nothing without credentials, that opens or whose priority falls, and an open one
+whose priority rises. Until then no closed frontend goes down and no open one goes up, so
+a closed rule that answered a request still has only closed rules above it. After that,
+every open rule is at most at its final place, and the closed rule that answers in the end
+is at least at its own. So a request refused before the reload and after it is refused
+after each replacement, at equal priorities too. Each of the two groups keeps the order of
+the file: frontends of one group that get a new priority arrive there as at a start, which
+decides at equal priorities (the first in `PRE` and `POST`, often the last in `TREE`,
+`TreeSelection::offer`, `crates/lib/src/router/mod.rs`). Across the groups the arrival can
+differ from that of a start, and `doc/configure.md` asks for different priorities. The
+proof needs the closed rule of the end: when the reload skips the first declaration of any
+route, for its position or because `validate_request` refuses it, `take_from` holds back
+all the replacements that could open a path, with a `warn!` and a line to the client for
+each. The frontends that the file adds go before the replacements and are neither ordered
+nor held back.
+
+The last answer to the client counts the replacements, the frontends skipped for their
+position and those held back (`ReloadedFrontends`). A TCP or UDP frontend that the state
+holds is still skipped.
 
 The place of an HTTP or HTTPS frontend among the others decides which rule answers a
 request, and an add puts it last. The inverse of a removal or of a replacement
