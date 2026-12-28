@@ -1322,8 +1322,8 @@ mod tests {
                 &mut InlineTrieMatches::new(),
             )
             .map(|selected| match selected {
-                super::super::Selected::Listed((_, _, _, _, route, _))
-                | super::super::Selected::Tree(_, route) => cluster_of(route),
+                super::super::Selected::Listed(rule) => cluster_of(&rule.route),
+                super::super::Selected::Tree(_, route) => cluster_of(route),
             })
     }
 

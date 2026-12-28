@@ -2,7 +2,7 @@
 //!
 //! Every request goes through one lookup, so this is the cost the path-rule
 //! divergence check (`crates/lib/src/router/canonical_path.rs`) adds on top of the
-//! historical raw match, and of the scan of the rules of one host. Sixteen
+//! historical raw match, and of the scan of the rules of one host. Twenty-eight
 //! cases are measured. Ten of them take a route table holding [`OTHER_HOSTS`]
 //! unrelated hostnames plus five path rules on the host under test:
 //!
@@ -35,7 +35,7 @@
 //!   which selects the raw path's rule: the most lookups the check takes, each
 //!   form computed over the whole path, so the time grows with its length.
 //!
-//! The six others take [`MANY_RULES`] rules on the host under test and no other
+//! The eighteen others take [`MANY_RULES`] rules on the host under test and no other
 //! host: method-less `EQUALS` rules of distinct paths of one length, so a
 //! request matches at most one of them and every rule that does not match is
 //! told apart at its last bytes. Their paths are stable, so the divergence
@@ -51,6 +51,16 @@
 //!   list, where the first match wins. The rules after it are stepped over
 //!   without comparing their hostname or path, so the first rule costs less
 //!   than the last, and a miss goes on to an empty trie.
+//!
+//! These six have one priority on every rule. The twelve last cases are the
+//! same requests on the same rules with several of them, the first rule having
+//! the highest. The rules of a priority are read before those of the next one,
+//! so a match ends the scan at the end of its own group:
+//!
+//! - "leaf_32_grouped_*" and "pre_32_grouped_*": four priorities of
+//!   [`GROUPED`] rules each;
+//! - "leaf_32_distinct_*" and "pre_32_distinct_*": a priority for each rule,
+//!   the most groups a list can hold.
 //!
 //! It also prints the heap allocations per lookup, counted with a counting
 //! global allocator: a wall-clock number alone cannot show them. Those of a
@@ -72,6 +82,9 @@ use std::{
 };
 
 use criterion::{Criterion, criterion_group, criterion_main};
+use sozu_command_lib::proto::command::{
+    PathRule as CommandPathRule, RequestHttpFrontend, RulePosition, SocketAddress,
+};
 use sozu_lib::{
     protocol::http::parser::Method,
     router::{DomainRule, MethodRule, PathRule, Route, Router, RouterError},
@@ -118,6 +131,8 @@ const MANY_RULES: usize = 32;
 const FIRST_RULE: &str = "/service/route-00";
 const LAST_RULE: &str = "/service/route-31";
 const NO_RULE: &str = "/service/route-99";
+/// Rules of each priority in the "*_grouped_*" cases.
+const GROUPED: usize = 8;
 
 /// [`EVERY_LOOKUP_DISTINCT`] followed by as many [`LONG_UNIT`] as fit in
 /// 16 KiB.
@@ -203,6 +218,28 @@ fn pre_table() -> Router {
     router
 }
 
+/// The [`many_rules`] at `position`, `per_priority` of them for each
+/// priority, from the highest to the lowest.
+fn prioritised_table(position: RulePosition, per_priority: usize) -> Router {
+    let mut router = Router::new();
+    for (rank, path) in many_rules().enumerate() {
+        let front = RequestHttpFrontend {
+            cluster_id: Some(path.clone()),
+            address: SocketAddress::new_v4(127, 0, 0, 1, 8080),
+            hostname: HOST.to_owned(),
+            path: CommandPathRule::equals(path),
+            position: position as i32,
+            priority: Some(((MANY_RULES - 1 - rank) / per_priority) as i32),
+            ..Default::default()
+        };
+        let front = front.to_frontend().expect("the position is known");
+        router
+            .add_http_front(&front)
+            .expect("the rules of the bench are distinct");
+    }
+    router
+}
+
 struct Case {
     label: &'static str,
     router: Router,
@@ -280,6 +317,78 @@ fn cases() -> Vec<Case> {
         case("pre_32_first", pre_table(), FIRST_RULE, Some(FIRST_RULE)),
         case("pre_32_last", pre_table(), LAST_RULE, Some(LAST_RULE)),
         case("pre_32_none", pre_table(), NO_RULE, None),
+        case(
+            "leaf_32_grouped_first",
+            prioritised_table(RulePosition::Tree, GROUPED),
+            FIRST_RULE,
+            Some(FIRST_RULE),
+        ),
+        case(
+            "leaf_32_grouped_last",
+            prioritised_table(RulePosition::Tree, GROUPED),
+            LAST_RULE,
+            Some(LAST_RULE),
+        ),
+        case(
+            "leaf_32_grouped_none",
+            prioritised_table(RulePosition::Tree, GROUPED),
+            NO_RULE,
+            None,
+        ),
+        case(
+            "leaf_32_distinct_first",
+            prioritised_table(RulePosition::Tree, 1),
+            FIRST_RULE,
+            Some(FIRST_RULE),
+        ),
+        case(
+            "leaf_32_distinct_last",
+            prioritised_table(RulePosition::Tree, 1),
+            LAST_RULE,
+            Some(LAST_RULE),
+        ),
+        case(
+            "leaf_32_distinct_none",
+            prioritised_table(RulePosition::Tree, 1),
+            NO_RULE,
+            None,
+        ),
+        case(
+            "pre_32_grouped_first",
+            prioritised_table(RulePosition::Pre, GROUPED),
+            FIRST_RULE,
+            Some(FIRST_RULE),
+        ),
+        case(
+            "pre_32_grouped_last",
+            prioritised_table(RulePosition::Pre, GROUPED),
+            LAST_RULE,
+            Some(LAST_RULE),
+        ),
+        case(
+            "pre_32_grouped_none",
+            prioritised_table(RulePosition::Pre, GROUPED),
+            NO_RULE,
+            None,
+        ),
+        case(
+            "pre_32_distinct_first",
+            prioritised_table(RulePosition::Pre, 1),
+            FIRST_RULE,
+            Some(FIRST_RULE),
+        ),
+        case(
+            "pre_32_distinct_last",
+            prioritised_table(RulePosition::Pre, 1),
+            LAST_RULE,
+            Some(LAST_RULE),
+        ),
+        case(
+            "pre_32_distinct_none",
+            prioritised_table(RulePosition::Pre, 1),
+            NO_RULE,
+            None,
+        ),
     ]
 }
 

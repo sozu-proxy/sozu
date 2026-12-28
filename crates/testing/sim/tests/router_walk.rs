@@ -8,8 +8,11 @@
 //! 1. A request gets, among the frontends in place, the one that
 //!    `doc/configure.md` gives it (from "Path matching precedence within a
 //!    frontend" to "Header predicates"), with the captures it announces for
-//!    `rewrite_host` and `rewrite_path`. What was added and removed before has no
-//!    say, but for the age of a regex label ([`Present::segments`]).
+//!    `rewrite_host` and `rewrite_path`. A priority comes before that
+//!    precedence: a frontend has no say against one of a higher priority that
+//!    matches in the same list, or on the same hostname of the trie
+//!    ([`highest`]). What was added and removed before has no say, but for the
+//!    age of a regex label ([`Present::segments`]).
 //! 2. A refused order changes nothing, whether the main process or its workers
 //!    refuse it.
 //! 3. The state holds the same frontends, in an order that routes the same. A
@@ -78,6 +81,12 @@ const REREAD: &str = "a canonical path is refused for the reading of a frontend"
 const ROLLED_BACK: &str = "a router refuses what the state took";
 const ABSENT: &str = "a frontend that is not in place is removed";
 const MALFORMED: &str = "a dot is added in front of a regex that the trie holds";
+const PRIORITISED: &str = "a priority gives a request to another frontend than the order would";
+const OVER_TWIN: &str = "a frontend declared with a dot outranks its twin by its priority";
+const OVER_HEADER: &str = "a priority outranks a header";
+const NEGATIVE: &str = "a frontend without a priority outranks a negative one added first";
+const CONFINED: &str = "a higher priority waits behind another position or hostname";
+const REPRIORITISED: &str = "a frontend in place is refused with another priority";
 
 /// A hostname as the router reads it, with one kind of dot and the labels in
 /// lower case and in ASCII, but for a regex; then written another way.
@@ -252,6 +261,22 @@ fn compared(predicates: &[Predicate]) -> Vec<(String, HeaderMatchKind, Option<&'
     predicates
 }
 
+/// The priorities that a seed plays with. An absent one is 0. The sets are
+/// small, so that many frontends share a priority and the rest still decides.
+const PRIORITIES: [&[Option<i32>]; 4] = [
+    &[None],
+    &[None, Some(1)],
+    &[None, Some(0), Some(-1), Some(10)],
+    &[
+        None,
+        Some(i32::MIN),
+        Some(-7),
+        Some(0),
+        Some(7),
+        Some(i32::MAX),
+    ],
+];
+
 /// The headers that the clients send.
 const HEADERS: [&[(&str, &str)]; 6] = [
     &[],
@@ -368,6 +393,7 @@ struct Front {
     path: &'static str,
     method: Option<&'static str>,
     predicates: &'static [Predicate],
+    priority: Option<i32>,
 }
 
 /// The labels of a hostname that is written as the router reads it, and whether
@@ -422,6 +448,7 @@ impl Front {
                 true => rng.pick(&PREDICATES).expect("not empty"),
                 false => &[],
             },
+            priority: *rng.pick(listeners.priorities).expect("not empty"),
         };
         if let Some(near) = near {
             front.listener = near.listener;
@@ -483,6 +510,7 @@ impl Front {
             tags: BTreeMap::from([("id".to_owned(), self.id.to_string())]),
             rewrite_host: Some(template("HOST", 1 + of_labels.sum::<usize>())),
             rewrite_path: Some(format!("/{}", template("PATH", 1 + of_path))),
+            priority: self.priority,
             ..self.selector()
         }
     }
@@ -491,11 +519,25 @@ impl Front {
         self.request().to_frontend().expect("a known position")
     }
 
+    /// The verb of a priority is the one that a worker without priorities does
+    /// not know: only a frontend that has one takes it.
     fn add(&self) -> RequestType {
-        match self.listener {
+        let order = match self.listener {
             HTTPS => RequestType::add_https_frontend(self.request()),
             _ => RequestType::add_http_frontend(self.request()),
-        }
+        };
+        let prioritised = matches!(
+            order,
+            RequestType::AddHttpFrontendWithPriority(_)
+                | RequestType::AddHttpsFrontendWithPriority(_)
+        );
+        assert_eq!(prioritised, self.priority() != 0, "{self:?}");
+        order
+    }
+
+    /// The higher answers first.
+    fn priority(&self) -> i32 {
+        self.priority.unwrap_or(0)
     }
 
     fn remove(&self) -> RequestType {
@@ -629,6 +671,9 @@ impl fmt::Debug for Front {
         if !self.predicates.is_empty() {
             write!(f, " {:?}", self.predicates)?;
         }
+        if let Some(priority) = self.priority {
+            write!(f, " with the priority {priority}")?;
+        }
         write!(
             f,
             ", on port {} for {}",
@@ -744,6 +789,12 @@ fn prefer(fronts: &mut Vec<&Front>, better: impl Fn(&Front) -> bool) {
     }
 }
 
+/// Keep those of the highest priority: the others have no say.
+fn highest(fronts: &mut Vec<&Front>) {
+    let highest = fronts.iter().map(|front| front.priority()).max();
+    fronts.retain(|front| Some(front.priority()) == highest);
+}
+
 impl Present {
     fn add(&mut self, front: Front) {
         for segment in segments(&front) {
@@ -786,9 +837,12 @@ impl Present {
         front.labels.iter().enumerate().rev().map(place).collect()
     }
 
+    /// The one that answers among the frontends of the trie that match: of one
+    /// hostname first, then of one priority.
     fn on_the_trie<'f>(&self, mut fronts: Vec<&'f Front>, asked: &Asked<'_>) -> Option<&'f Front> {
         let place = fronts.iter().map(|front| self.place(front)).min()?;
         fronts.retain(|front| self.place(front) == place);
+        highest(&mut fronts);
         prefer(&mut fronts, |front| !front.dotted);
         prefer(&mut fronts, |front| !front.predicates.is_empty());
         let decisive = fronts.iter().find(|front| front.is_decisive());
@@ -797,7 +851,10 @@ impl Present {
         decisive.or_else(longest).copied()
     }
 
-    fn in_a_list<'f>(&self, fronts: &[&'f Front]) -> Option<&'f Front> {
+    /// The one that answers among the frontends of `PRE`, or those of `POST`,
+    /// that match: of one priority first, whatever their hostnames.
+    fn in_a_list<'f>(&self, mut fronts: Vec<&'f Front>) -> Option<&'f Front> {
+        highest(&mut fronts);
         let yields = |front: &Front| {
             let twin =
                 |twin: &&Front| !twin.is_any() && !twin.dotted && twin.labels == front.labels;
@@ -819,9 +876,9 @@ impl Present {
                 fronts.filter(|front| front.position == position && front.matches(asked));
             matching.collect::<Vec<_>>()
         };
-        self.in_a_list(&matching(RulePosition::Pre))
+        self.in_a_list(matching(RulePosition::Pre))
             .or_else(|| self.on_the_trie(matching(RulePosition::Tree), asked))
-            .or_else(|| self.in_a_list(&matching(RulePosition::Post)))
+            .or_else(|| self.in_a_list(matching(RulePosition::Post)))
     }
 
     fn answers(&self, request: &Asking) -> Answer {
@@ -875,6 +932,12 @@ impl Present {
     /// Which of the rare cases an answer shows.
     fn witness(&self, chosen: &Front, asked: &Asked<'_>) {
         let on_the_trie = chosen.position == RulePosition::Tree;
+        let mut level = self.clone();
+        for front in &mut level.fronts {
+            front.priority = None;
+        }
+        let otherwise = level.chooses(asked).map(|front| front.id);
+        sometimes!(otherwise != Some(chosen.id), PRIORITISED);
         for front in &self.fronts {
             let same_list = front.listener == chosen.listener && front.position == chosen.position;
             if front.id == chosen.id || front.listener != chosen.listener {
@@ -894,7 +957,19 @@ impl Present {
                 let regexes = front.labels[0].starts_with('/') && chosen.labels[0].starts_with('/');
                 sometimes!(!before && matches && regexes && siblings, OLDER);
             }
-            if same_list && matches {
+            let higher = matches && front.priority() > chosen.priority();
+            sometimes!(higher && (!same_list || !same_labels), CONFINED);
+            let same_priority = front.priority() == chosen.priority();
+            if same_list && matches && !same_priority {
+                let undotted = chosen.dotted && !front.dotted;
+                sometimes!(same_labels && undotted, OVER_TWIN);
+                let bare = chosen.predicates.is_empty() && !front.predicates.is_empty();
+                sometimes!((!on_the_trie || same_labels) && bare, OVER_HEADER);
+                let negative = chosen.priority() == 0 && front.priority() < 0;
+                sometimes!(!on_the_trie && negative && front.id < chosen.id, NEGATIVE);
+            }
+            // What the rest decides, within one priority.
+            if same_list && matches && same_priority {
                 sometimes!(!on_the_trie && front.id > chosen.id, FIRST);
                 sometimes!(same_labels && front.dotted && !chosen.dotted, TWIN);
                 let outranked = !chosen.predicates.is_empty() && front.predicates.is_empty();
@@ -989,6 +1064,8 @@ fn frontend(order: &RequestType) -> Option<(HttpFrontend, bool)> {
     let (front, adds) = match order {
         RequestType::AddHttpFrontend(front)
         | RequestType::AddHttpFrontendWithHeaderPredicates(front)
+        | RequestType::AddHttpFrontendWithPriority(front)
+        | RequestType::AddHttpsFrontendWithPriority(front)
         | RequestType::AddHttpsFrontend(front)
         | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => (front, true),
         RequestType::RemoveHttpFrontend(front)
@@ -1085,6 +1162,8 @@ struct Listeners {
     /// the frontends are on one trie.
     ports: [u32; PORTS.len()],
     positions: [u32; 3],
+    /// The priorities that it gives to its frontends.
+    priorities: &'static [Option<i32>],
 }
 
 impl Listeners {
@@ -1120,6 +1199,11 @@ impl Listeners {
             Ok(())
         };
         sometimes!(expected == Err(Refusal::Worker), ROLLED_BACK);
+        let mut same = held.iter().filter(|held| held.is_recorded_as(&front));
+        sometimes!(
+            same.any(|held| held.priority() != front.priority()),
+            REPRIORITISED
+        );
         assert_eq!(self.order(front.add()), expected);
         if expected.is_ok() {
             self.present.add(front);
@@ -1287,6 +1371,7 @@ impl Model for Listeners {
                 .pick(&[[6, 1, 2], [1, 0, 0], [0, 0, 1]])
                 .expect("not empty"),
             positions: *rng.pick(&[[6, 2, 2], [1, 0, 0]]).expect("not empty"),
+            priorities: rng.pick(&PRIORITIES).expect("not empty"),
         };
         for id in 0..CLUSTERS {
             listeners.add_cluster(id);
@@ -1497,6 +1582,12 @@ impl Model for Listeners {
             ROLLED_BACK,
             ABSENT,
             MALFORMED,
+            PRIORITISED,
+            OVER_TWIN,
+            OVER_HEADER,
+            NEGATIVE,
+            CONFINED,
+            REPRIORITISED,
         ]
     }
 

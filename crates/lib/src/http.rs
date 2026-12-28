@@ -2032,6 +2032,7 @@ impl ProxyConfiguration for HttpProxy {
                 RequestType::AddHttpFrontend(front)
                 | RequestType::AddHttpFrontendWithSilentClose(front)
                 | RequestType::AddHttpFrontendWithAnswer(front)
+                | RequestType::AddHttpFrontendWithPriority(front)
                 | RequestType::AddHttpFrontendWithHeaderPredicates(front),
             ) => {
                 debug!(
@@ -4867,6 +4868,7 @@ mod absolute_form_twin_tests {
                 RequestType::AddHttpFrontend(front)
                 | RequestType::AddHttpFrontendWithSilentClose(front)
                 | RequestType::AddHttpFrontendWithAnswer(front)
+                | RequestType::AddHttpFrontendWithPriority(front)
                 | RequestType::AddHttpFrontendWithHeaderPredicates(front),
             ) = request.content.request_type
             {
@@ -5131,6 +5133,117 @@ mod absolute_form_twin_tests {
                                 answer(&replayed, host),
                                 live_answer,
                                 "{case}: {host} on the replayed worker"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Overlapping rules with priorities, sent to a live worker with the verb
+    /// an order carries them with, answer every request as they do on a worker
+    /// that was started from the state: whatever order they were added in,
+    /// before and after one of them is removed and added again. Two rules of one
+    /// priority are told apart by their order, so the state must keep it.
+    ///
+    /// To SEE THIS RED: drop `AddHttpFrontendWithPriority` from
+    /// `HttpProxy::notify`, and the live worker refuses the order. Or compare
+    /// with `>` in `insert_by_priority` (`crates/lib/src/router/mod.rs`), which
+    /// puts a rule ahead of those of its priority: the younger regex answers `/ab`.
+    #[test]
+    fn a_worker_started_from_the_state_keeps_the_priorities() {
+        fn orders<'f>(fronts: &[&'f RequestHttpFrontend]) -> Vec<Vec<&'f RequestHttpFrontend>> {
+            let [first, others @ ..] = fronts else {
+                return vec![Vec::new()];
+            };
+            let mut all = Vec::new();
+            for order in orders(others) {
+                for at in 0..=order.len() {
+                    let mut order = order.clone();
+                    order.insert(at, first);
+                    all.push(order);
+                }
+            }
+            all
+        }
+
+        let ok = sozu_command::proto::command::ResponseStatus::Ok as i32;
+        let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        for position in [RulePosition::Tree, RulePosition::Pre, RulePosition::Post] {
+            let front = |hostname: &str, cluster: &str, path, method: Option<&str>, priority| {
+                RequestHttpFrontend {
+                    cluster_id: Some(cluster.to_owned()),
+                    address,
+                    hostname: hostname.to_owned(),
+                    path,
+                    method: method.map(str::to_owned),
+                    position: position.into(),
+                    priority,
+                    ..Default::default()
+                }
+            };
+            let root = || PathRule::prefix("/".to_owned());
+            let regex = |value: &str| PathRule::regex(value.to_owned());
+            let base = front("x.example.net", "BASE", root(), None, None);
+            let dotted = front("x.example.net.", "DOTTED", root(), None, Some(3));
+            let start = front(
+                "x.example.net",
+                "START",
+                regex("/a.*"),
+                Some("GET"),
+                Some(5),
+            );
+            let end = front("x.example.net", "END", regex("/.*b"), Some("GET"), Some(5));
+            for order in orders(&[&base, &dotted, &start, &end]) {
+                let mut state = ConfigState::new();
+                let mut live = proxy_on(address);
+                let mut send = |order: RequestType| {
+                    let order = order.into_canonical();
+                    state
+                        .dispatch(&order.clone().into())
+                        .unwrap_or_else(|error| panic!("{order:?}: the state: {error}"));
+                    let response = live.notify(WorkerRequest {
+                        id: "priority".to_owned(),
+                        content: order.clone().into(),
+                    });
+                    assert_eq!(response.status, ok, "{order:?}: {}", response.message);
+                };
+                for &front in &order {
+                    send(RequestType::AddHttpFrontend(front.clone()));
+                }
+                let first = if order.iter().position(|front| **front == start)
+                    < order.iter().position(|front| **front == end)
+                {
+                    [&start, &end]
+                } else {
+                    [&end, &start]
+                };
+                send(RequestType::RemoveHttpFrontend(first[0].clone()));
+                send(RequestType::AddHttpFrontend(first[0].clone()));
+                let (replayed, _) = replay(&state, address);
+
+                for (path, method, expected) in [
+                    // The one that did not leave is now the older one.
+                    ("/ab", &Method::Get, first[1].cluster_id.as_deref()),
+                    ("/a", &Method::Get, Some("START")),
+                    ("/b", &Method::Get, Some("END")),
+                    ("/", &Method::Get, Some("DOTTED")),
+                    ("/ab", &Method::Post, Some("DOTTED")),
+                ] {
+                    for host in ["x.example.net", "x.example.net."] {
+                        for (whose, proxy) in [("live", &live), ("started", &replayed)] {
+                            let route = proxy.listeners[&Token(0)].borrow().frontend_from_request(
+                                host,
+                                path,
+                                method,
+                                &crate::router::NoHeaders,
+                            );
+                            assert_eq!(
+                                route.ok().and_then(|route| route.cluster_id).as_deref(),
+                                expected,
+                                "{position:?}, {whose} worker: {method:?} {host}{path}, added in the order {:?}",
+                                order.iter().map(|f| &f.cluster_id).collect::<Vec<_>>(),
                             );
                         }
                     }

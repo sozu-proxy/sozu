@@ -750,11 +750,11 @@ impl ConfigState {
     /// the order they were added (`fronts_in_replay_order`,
     /// `crates/command/src/state.rs`).
     ///
-    /// A router appends the rules it receives. Its `PRE` list and its `POST`
-    /// list each answer with their first match, whatever the hostname, in the
-    /// trie a hostname's later rule can win over an earlier one, and a trie
-    /// node tries its regex segments in the order they were created
-    /// (`Router::add_pre_rule`, `Router::add_tree_rule`,
+    /// A router appends the rules it receives to those of their priority. Within
+    /// one priority, its `PRE` list and its `POST` list each answer with their
+    /// first match, whatever the hostname, and in the trie a hostname's later
+    /// rule can win over an earlier one. A trie node tries its regex segments in
+    /// the order they were created (`Router::add_pre_rule`, `Router::add_tree_rule`,
     /// `crates/lib/src/router/mod.rs`; `TrieNode::lookup_recursive`,
     /// `crates/lib/src/router/pattern_trie.rs`). Every replay of the frontends into a
     /// router goes through this or [`Self::https_fronts_in_replay_order`],
