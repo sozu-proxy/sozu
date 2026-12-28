@@ -21,6 +21,10 @@ Two probe modes exist (`mode`):
   application answering 3xx, 401, 404 or even 500 on a fixed path is still
   serving.
 
+With `tls = true`, either probe runs inside TLS: `HTTP` becomes an HTTPS request, and
+`TCP` also needs the TLS handshake to complete. The certificate of the backend is
+verified; see [Probes inside TLS](#probes-inside-tls).
+
 Both modes dial each backend's address, unless `port` is set: the probe then
 connects to the backend's IP address on that port, for a backend whose health
 endpoint or companion listener lives beside its data port. `port` is refused in a
@@ -59,6 +63,14 @@ would be ambiguous. Without `port`, a `unix_path` backend is probed through its 
 > refuses a configuration file that has the key: remove `method` from the file
 > before a downgrade.
 
+> **Before setting `tls = true`, upgrade the main process and every worker, and
+> use the new `sozu` CLI.** The probes inside TLS are two new modes, `HTTPS` and
+> `TLS`, which an older main process or worker refuses in an order. A refused
+> order changes nothing: the health check that was there stays. An older binary
+> that loads a saved state with such a check refuses the cluster that has it, and
+> refuses a configuration file that has one of the keys. Remove the check, or set
+> it again without TLS, before a downgrade.
+
 > **Custom request headers** (`headers`, 2.3.2) carry credentials and follow
 > their own rules: values come from files or standard input, never from the
 > configuration, and they stay in memory. Read
@@ -77,14 +89,16 @@ every check cycle:
    address, or to its IP address on `port` when that is set. In `TCP`
    mode the check ends here: it passes once the connection is established
    (the socket becomes writable with no pending error) and fails on a
-   connection error or when `timeout` elapses first
+   connection error or when `timeout` elapses first. With `tls = true`, it goes
+   on to the TLS handshake, which verifies the backend; in `TCP` mode the check
+   ends there
 2. Sends a probe whose wire format follows the cluster's `http2` flag: HTTP/1.1
    (`<method> <uri> HTTP/1.1` with `Connection: close`) when `cluster.http2 = false`
    (the default), or HTTP/2 prior-knowledge (connection preface + empty
    SETTINGS + HEADERS frame on stream 1 carrying `<method> <uri>`) when
    `cluster.http2 = true`. The method is `GET` unless `method` says `HEAD`.
    Its `Host` (h2c `:authority`) is the `ip:port` dialed, so it names the
-   probe port when `port` is set. The custom
+   probe port when `port` is set; inside TLS it is `sni`, when that is set. The custom
    [request headers](#custom-request-headers) of the health check, if any, follow
    in their declared order
 3. Reads the response: HTTP/1.1 status line for the default path, or HTTP/2
@@ -106,7 +120,9 @@ Each backend maintains a `HealthState` with counters for consecutive successes
 and failures:
 
 - **Healthy → Unhealthy**: After `unhealthy_threshold` consecutive failed
-  checks, the backend is marked DOWN. Sōzu logs a warning, increments the
+  checks, the backend is marked DOWN. Sōzu logs a warning that gives the reason
+  of the last failure (`connection failed`, `timeout during the TLS handshake`,
+  `certificate not trusted`, `response not accepted`…), increments the
   `health_check.down` metric, and emits a `HealthCheckUnhealthy` event.
 - **Unhealthy → Healthy**: After `healthy_threshold` consecutive successful
   checks, the backend is marked UP. Sōzu logs an info message, increments the
@@ -143,6 +159,9 @@ A check fails when:
 - The TCP connection cannot be established
 - The check times out (`TCP` mode: the connection is not established within
   `timeout` seconds; `HTTP` mode: no response within `timeout` seconds)
+- With `tls = true`: the TLS handshake fails, or the certificate of the backend is
+  not valid for the authorities, the name or the address of the check. `timeout`
+  covers the connection, the handshake and the response together
 - `HTTP` mode only: the response status code is not accepted
 - `HTTP` mode only: the status line of an HTTP/1.1 response is not valid UTF-8,
   because its reason phrase is in Latin-1 for instance. The proxy refuses such a
@@ -347,6 +366,16 @@ uri = "/status"
 method = "HEAD"
 ```
 
+An HTTPS probe, whose certificate must be valid for `app.internal`:
+
+```toml
+[clusters.my-cluster.health_check]
+uri = "/health"
+tls = true
+sni = "app.internal"
+ca_file = "/etc/sozu/backends-ca.pem"
+```
+
 A probe that sends an `Authorization` header whose value is read from a file
 (see [Custom request headers](#custom-request-headers)):
 
@@ -373,6 +402,11 @@ value_file = "/run/secrets/sozu-probe-authorization"
 | `expected_status`     | u32      | `0`      | `HTTP` mode, when `accepted_statuses` is empty: `0` accepts any 2xx, any other value exactly that status. Must stay `0` in `TCP` mode. |
 | `accepted_statuses`   | [string] | `[]`     | `HTTP` mode: the accepted statuses (see below). Exclusive with a non-zero `expected_status`; refused in `TCP` mode. |
 | `port`                | u32      | —        | Port the probe dials on the backend's IP address, in `1-65535`, in both modes. Unset = the backend's data port. Refused with a `unix_path` backend in the cluster. |
+| `tls`                 | bool     | `false`  | Probe inside TLS: an HTTPS request in `HTTP` mode, a TLS handshake in `TCP` mode (see [Probes inside TLS](#probes-inside-tls)). The four keys below are refused without it. |
+| `sni`                 | string   | —        | The DNS name the certificate must be valid for, also sent as SNI and as `Host` (`:authority`). Not an IP address, and no wildcard. Unset = the certificate must be valid for the IP address of each backend. |
+| `ca_file`             | string   | —        | PEM file of the certificate authorities to trust, at most 64 KiB. Required unless `verify = "none"`, and refused with it. |
+| `verify`              | string   | `"required"` | `"required"` or `"none"`, which accepts any certificate and is refused with `headers`. |
+| `alpn`                | string   | —        | `HTTP` mode: `"http/1.1"` or `"h2"`, the HTTP version of the probe. Unset = the one that the `http2` flag of the cluster gives. |
 | `headers`             | [table]  | `[]`     | `HTTP` mode: extra request headers, each `{ name, value_file }`, sent in order (see [Custom request headers](#custom-request-headers)). Refused in `TCP` mode. |
 
 Each `accepted_statuses` entry is one of:
@@ -393,7 +427,10 @@ message without field 7 decodes as `HTTP`, so configurations written before
 the modes existed keep their meaning. `headers` is field 10, a list of
 `HealthCheckHeader { name, fingerprint }`: names and fingerprints only, never a
 value. `method` is the optional field 12 (`HealthCheckMethod`), absent when
-unset, which means `GET`; a number that names no method is refused.
+unset, which means `GET`; a number that names no method is refused. `tls` is not a
+field of its own: `mode` is then `HTTPS` or `TLS`, `tls` (field 11,
+`BackendTlsConfig`) holds the name, the kind of verification and the certificates of
+the authorities, and `alpn` is the optional field 13.
 
 In TOML, `mode` is written in upper case, `"HTTP"` or `"TCP"`, and the
 spelling is case-sensitive like every other protocol enum key (`shard_mode`,
@@ -405,10 +442,82 @@ For the example and the effect on UDP flows, see
 [UDP clusters](./configure.md#udp-clusters). The `[clusters.<id>.udp.health]`
 block takes `"TCP_PROBE"`, `"UDP_PROBE"` or `"HEALTH_OFF"` for its `mode`.
 
-In `HTTP` mode the probe wire format follows the cluster's `http2` flag. Setting
+In `HTTP` mode the probe wire format follows the cluster's `http2` flag, unless
+`alpn` says otherwise for a probe inside TLS. Setting
 `[clusters.<id>] http2 = true` switches both the data-plane backend connection
 and the health-check probe to HTTP/2 prior-knowledge in lockstep, so an h2c-only
 backend is never probed with HTTP/1.1 (and vice versa).
+
+### Probes inside TLS
+
+`tls = true` runs the probe of either mode inside TLS 1.2 or 1.3, for a backend, or a
+health endpoint on `port`, that accepts nothing else. It changes the health check
+only: Sōzu still sends the traffic of an HTTP cluster to its backends in cleartext.
+
+| `mode`   | The backend passes when |
+| -------- | ----------------------- |
+| `"HTTP"` | its certificate is verified, it agrees on the HTTP version, and the status of its response is accepted |
+| `"TCP"`  | its certificate is verified and the handshake is over; no request is sent, and no protocol offered with ALPN |
+
+**Which name is verified.** With `sni`, the certificate must be valid for that DNS
+name. The probe sends it as SNI, and as `Host` with the port that it dials, unless that
+is 443. Without `sni`, the certificate of each backend must have the IP address that
+the probe dials among its subject alternative names, as an `iPAddress` entry: a
+`dNSName` or a common name that spells the address does not count. No SNI is sent then,
+and `Host` is `ip:port`. Sōzu logs a warning when it loads such a check, because few
+certificates name an address. A `unix_path` backend has none, so a check that verifies
+one needs an `sni`: the two are refused together, in either order.
+
+**Whom to trust.** `ca_file` holds the certificates of the authorities, in PEM. Only
+these are kept, without the comments around them, and a file that has another PEM block,
+such as a private key, is refused. The intermediate certificates must come from the
+backend. For a self-signed backend, give its own certificate, which must not be marked
+as an authority: `openssl req -x509` marks it `CA:TRUE` by default, and the probe
+refuses it. There is no default: the authorities of the system are not supported, and a
+check that verifies without `ca_file` is refused. The file is read when the
+configuration is loaded or the command is run, and only its certificates go to the
+workers, which never open it. Write an absolute path: a relative one starts from the
+working directory of the process that reads it, not from the directory of the
+configuration file. Every `sozu` command that loads the configuration file reads it too.
+Run `sozu reload`, or `health-check set` again, after you replaced it.
+
+> A systemd unit with `ProtectHome=yes` hides `/home`, `/root` and `/run/user` from
+> Sōzu: put the `ca_file` of the configuration file elsewhere, such as in `/etc/sozu`.
+> The `--ca-file` of the command line is read by the `sozu` command itself.
+
+**`verify = "none"`** accepts any certificate, valid or not. Anyone who can answer in
+place of the backend passes the probe, so Sōzu logs a warning, and refuses it beside
+custom request headers.
+
+**What leaves before the backend is verified.** The ClientHello, with the SNI. The
+request, with its path and its headers, leaves once the certificate is verified and the
+HTTP version agreed on, and only encrypted. Each probe makes a whole handshake: no
+session is resumed, so that a certificate that expired or was replaced is seen by the
+next probe.
+
+**HTTP/2.** The probe offers one protocol with ALPN: `h2` when `alpn = "h2"`, or when
+`alpn` is unset and the cluster has `http2 = true`, and `http/1.1` otherwise. A backend
+that does not select `h2` when it is offered fails the probe. One that selects nothing
+passes over HTTP/1.1.
+
+**What such a probe does not tell:**
+
+- **Client certificates.** A probe presents none. With TLS 1.3, a backend that requires
+  one refuses the connection after the probe saw the end of the handshake: with
+  `mode = "TCP"` it passes all the same. Use `mode = "HTTP"`, which fails, or a `port`
+  that asks for no certificate.
+- **PROXY protocol.** A probe never sends a PROXY header. A backend that waits for one
+  in front of the ClientHello fails: probe a `port` that expects none.
+- **Whether traffic stops.** When every backend of a cluster fails its checks, because of
+  a wrong `ca_file` for instance, Sōzu still sends traffic to them unless the cluster has
+  `fail_open = false` (see [Design considerations](#design-considerations)).
+
+A handshake costs a worker a fraction of a millisecond (0.3 to 0.9 ms with an RSA
+certificate of 2048 bits, measured on a busy machine by
+`crates/lib/benches/health_check_turn.rs`), on the same thread as the traffic. A worker
+begins 32 of them at most in a turn of its event loop, and the rest in the following
+ones. Only the beginnings are limited: backends that answer at the same moment are all
+verified in the same turn.
 
 ### Command line
 
@@ -437,6 +546,14 @@ sozu cluster health-check set --id my-cluster --mode tcp --port 9090
 
 # HTTP probe sending HEAD instead of GET
 sozu cluster health-check set --id my-cluster --uri /status --method HEAD
+
+# HTTPS probe of a certificate valid for app.internal
+sozu cluster health-check set --id my-cluster --uri /health \
+    --tls --sni app.internal --ca-file /etc/sozu/backends-ca.pem
+
+# TLS handshake alone, with a certificate valid for the IP address of each backend
+sozu cluster health-check set --id my-cluster --mode tcp \
+    --tls --ca-file /etc/sozu/backends-ca.pem
 
 # HTTP probe sending an Authorization header whose value is read from a file
 sozu cluster health-check set --id my-cluster --uri /health \
@@ -481,6 +598,11 @@ the two flags collided and every `health-check set` invocation panicked.
 | `--expected-status`     | no       | `0`     | Expected HTTP status code (`0` = any 2xx). Exclusive with `--accepted-statuses`.           |
 | `--accepted-statuses`   | no       | —       | Comma-separated accepted statuses: codes, ranges, classes or `any` (e.g. `200-399,404`).   |
 | `--port`                | no       | —       | Port the probe dials on the backend's IP address, `1-65535`. Unset = the data port. Refused with `unix_path`. |
+| `--tls`                 | no       | —       | Probe inside TLS, in either mode. See [Probes inside TLS](#probes-inside-tls). The four flags below need it. |
+| `--sni`                 | no       | —       | The DNS name the certificate must be valid for, also sent as SNI and `Host`. Unset = the IP address of each backend. |
+| `--ca-file`             | no       | —       | PEM file of the certificate authorities to trust, at most 64 KiB. Required unless `--verify none`. With `--header-file` it is read twice, so it cannot be a pipe. |
+| `--verify`              | no       | `required` | `required`, or `none` to accept any certificate. |
+| `--alpn`                | no       | —       | `http/1.1` or `h2`. Unset = as the backends of the cluster. Refused in `tcp` mode. |
 | `--header-file`         | no       | —       | `NAME=PATH`: send the header `NAME` on every HTTP probe, its value read from the file `PATH` (`-` reads standard input, at most once). Repeatable, up to 32. See [Custom request headers](#custom-request-headers). |
 
 #### List health check configurations
@@ -496,15 +618,15 @@ sozu cluster health-check list --id my-cluster
 Example output:
 
 ```
-┌────────────┬──────┬──────┬────────┬─────────┬──────────┬─────────┬───────────────────┬─────────────────────┬───────────────────┬───────────────────────────────────────────────────┐
-│ cluster    │ mode │ port │ method │ uri     │ interval │ timeout │ healthy threshold │ unhealthy threshold │ accepted statuses │ headers                                           │
-├────────────┼──────┼──────┼────────┼─────────┼──────────┼─────────┼───────────────────┼─────────────────────┼───────────────────┼───────────────────────────────────────────────────┤
-│ api        │ http │ data │ GET    │ /ready  │ 5s       │ 3s      │ 2                 │ 5                   │ 200               │ Authorization: sozu-hc-hmac-sha256:v1:3f9a…:c41e… │
-│            │      │      │        │         │          │         │                   │                     │                   │ X-Probe-Token: sozu-hc-hmac-sha256:v1:3f9a…:08d7… │
-│ apps       │ tcp  │ 9090 │ -      │ -       │ 10s      │ 5s      │ 3                 │ 3                   │ -                 │ -                                                 │
-│ my-cluster │ http │ data │ GET    │ /health │ 10s      │ 5s      │ 3                 │ 3                   │ 2xx               │ -                                                 │
-│ web        │ http │ data │ HEAD   │ /livez  │ 10s      │ 5s      │ 3                 │ 3                   │ 200-399,404       │ -                                                 │
-└────────────┴──────┴──────┴────────┴─────────┴──────────┴─────────┴───────────────────┴─────────────────────┴───────────────────┴───────────────────────────────────────────────────┘
+┌────────────┬───────┬──────┬────────┬─────────┬──────────┬─────────┬───────────────────┬─────────────────────┬───────────────────┬───────────────────────────────────────────────────┬────────────────────────────────────┐
+│ cluster    │ mode  │ port │ method │ uri     │ interval │ timeout │ healthy threshold │ unhealthy threshold │ accepted statuses │ headers                                           │ tls                                │
+├────────────┼───────┼──────┼────────┼─────────┼──────────┼─────────┼───────────────────┼─────────────────────┼───────────────────┼───────────────────────────────────────────────────┼────────────────────────────────────┤
+│ api        │ http  │ data │ GET    │ /ready  │ 5s       │ 3s      │ 2                 │ 5                   │ 200               │ Authorization: sozu-hc-hmac-sha256:v1:3f9a…:c41e… │ -                                  │
+│            │       │      │        │         │          │         │                   │                     │                   │ X-Probe-Token: sozu-hc-hmac-sha256:v1:3f9a…:08d7… │                                    │
+│ apps       │ tcp   │ 9090 │ -      │ -       │ 10s      │ 5s      │ 3                 │ 3                   │ -                 │ -                                                 │ -                                  │
+│ my-cluster │ http  │ data │ GET    │ /health │ 10s      │ 5s      │ 3                 │ 3                   │ 2xx               │ -                                                 │ -                                  │
+│ web        │ https │ data │ HEAD   │ /livez  │ 10s      │ 5s      │ 3                 │ 3                   │ 200-399,404       │ -                                                 │ app.internal, 1 CA certificate(s)  │
+└────────────┴───────┴──────┴────────┴─────────┴──────────┴─────────┴───────────────────┴─────────────────────┴───────────────────┴───────────────────────────────────────────────────┴────────────────────────────────────┘
 ```
 
 The `port` column shows the probe `port`, or `data` when the probe dials each
@@ -516,7 +638,10 @@ header name with the fingerprint of its value, or `-` when there is none; a
 header named without any fingerprint, for example by the configuration file
 before its value was provided, shows as `<name>: (no fingerprint)`. It never
 shows a value (see
-[Custom request headers](#custom-request-headers)).
+[Custom request headers](#custom-request-headers)). The `mode` column shows `https` or
+`tls` for a probe inside TLS, and the `tls` column what it verifies: the `sni`, or
+`backend ip`, with the number of certificates of `ca_file`, or `not verified`. The
+answer never holds these certificates, not even in JSON.
 
 When `--id` is provided, only the health check for that cluster is shown. When
 omitted, all clusters with a health check are listed. Clusters without a health
@@ -555,8 +680,9 @@ backend health.
 
 An `HTTP` health check can send extra request headers on every probe, typically
 an `Authorization` header for a health endpoint that requires one. They apply to
-the HTTP/1.1 probe and to the h2c probe alike. `TCP` mode sends nothing, so a
-header is refused there.
+the HTTP/1.1 probe and to the HTTP/2 probe alike, inside TLS or not. `TCP` mode sends
+nothing, so a header is refused there, and so it is with `verify = "none"`: a value
+only goes to a backend that proved who it is.
 
 A header value is a credential. It is never written in the configuration, the
 saved state, a query result or a log: the configuration names the header and
@@ -622,7 +748,7 @@ keep each file readable only by the account that runs the command.
 | Order | Headers are sent in declaration order: the order of the TOML tables, or of the `--header-file` flags. The order is kept in the state and in queries. |
 | Count | At most 32 headers. |
 | Names | A non-empty RFC 9110 token. Names are unique, compared case-insensitively. Refused: names that begin with `:` and `Host`, `Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `Content-Length`, `TE`, `Trailer`, `Upgrade`, `Expect`, which the probe owns or which change the framing. |
-| Mode | `HTTP` only. Headers in a `TCP` health check are refused. |
+| Mode | `HTTP` only, with or without `tls`. Headers in a `TCP` health check are refused, and beside `verify = "none"`. |
 | Values | Valid UTF-8, with no control byte (a horizontal tab inside the value is allowed), and no leading or trailing space or tab. |
 | Line ending | The reader removes one final `LF` and the `CR` right before it, when present, as an editor or `echo` adds them. It trims nothing else, and a lone final `CR` is not a line ending. A value that then starts or ends with a space or a tab, or holds a control byte, is refused, not rewritten. |
 
@@ -700,6 +826,14 @@ the library types do not add that orchestration automatically (see
 A plain `set` never carries a value. To change or renew protected headers, run
 `set` again with the complete `--header-file` list.
 
+A value is held for the backend it was given for. A change of the cluster or of its
+health check keeps it, as long as the names, the fingerprints, `mode`, `tls`, `sni`,
+`ca_file` and `verify` are the same: another interval, for instance. A change of any of
+these, or a `uri` so long that the request no longer fits in one HTTP/2 frame, drops the
+values from the main process and from the workers, and the check sends no probe until
+they are given again. A value given for an HTTPS probe is so never sent in cleartext, nor
+to a backend that another authority vouches for.
+
 ### What is stored, shown and logged
 
 | Where | What it holds |
@@ -709,7 +843,7 @@ A plain `set` never carries a value. To change or renew protected headers, run
 | Saved state, `sozu cluster health-check list`, other queries | The ordered header names and, for each, the fingerprint `sozu-hc-hmac-sha256:v1:<epoch>:<tag>`: the full HMAC-SHA256 of the header name and value under a key that only the main process holds, and the epoch (key identifier) it was made under. Never a value, never a source path. |
 | Logs, `Debug` output, error messages | Static text. A diagnostic can name a header, never a value or what a file contained. |
 | Memory of the main process, of the workers and of the CLI while it reads | The value, in carriers and buffers that refuse to be serialized or printed and that Sōzu zeroes when it releases them. |
-| The wire | The value, in clear, on the probe request itself. |
+| The wire | The value, on the probe request itself: in clear, unless the probe runs inside TLS. |
 
 The fingerprint lets you check that two health checks hold the same value, or
 that a value changed, without revealing it. Zeroing covers the buffers Sōzu owns;
@@ -725,12 +859,12 @@ access is refused without `CAP_SYS_PTRACE`. These are per-process hardenings,
 not host-wide isolation: root, swap and the hypervisor stay outside what Sōzu
 can promise.
 
-**The probe is not encrypted.** Protecting the control plane and the state does
-not protect the request that carries the header: the health check speaks plain
-HTTP/1.1 or h2c to the backend, and HTTPS probes are not implemented. Use a
-dedicated, least-privilege credential that is valid for the health endpoint
-only, and keep the probe on a private or otherwise protected network path to the
-backend.
+**The probe is not encrypted by default.** Protecting the control plane and the
+state does not protect the request that carries the header: without `tls = true`,
+the health check speaks plain HTTP/1.1 or h2c to the backend. Use
+[TLS](#probes-inside-tls), or keep the probe on a private or otherwise protected
+network path to the backend. In both cases, use a dedicated, least-privilege
+credential that is valid for the health endpoint only.
 
 ### After a cold restart
 
@@ -833,6 +967,7 @@ Sōzu exposes the following health check metrics:
 | `health_check.success`          | counter | Total number of successful health check responses.                                                                                                                                                                                                                                                                                                  |
 | `health_check.failure`          | counter | Total number of failed health check attempts.                                                                                                                                                                                                                                                                                                       |
 | `health_check.missing_secret`   | counter | Check cycles that sent no probe because the health check names [custom headers](#custom-request-headers) whose values this worker does not hold. Neither a success nor a failure.                                                                                                                                                                   |
+| `health_check.tls_client_error` | counter | Check cycles that sent no probe because this worker cannot build the TLS client of the health check. The worker logs an error, and the health of the backends does not change. The main process refuses such a check first, so this counts a worker that differs from it. |
 | `health_check.up`               | counter | Number of healthy transitions (unhealthy → healthy).                                                                                                                                                                                                                                                                                                |
 | `health_check.down`             | counter | Number of unhealthy transitions (healthy → unhealthy).                                                                                                                                                                                                                                                                                              |
 | `health_check.healthy_backends` | gauge   | Healthy backends per cluster — labelled with `cluster_id`. Updated after every probe-result update for clusters with at least one configured backend (including `0` when all backends are unhealthy, so dashboards can detect universal-outage / fail-open), and once more when the health check is removed. The label was missing in earlier releases and per-cluster values overwrote each other. |
@@ -991,10 +1126,9 @@ the bus — is diagrammed in [architecture.md](architecture.md#events).
   frames looking for a HEADERS frame on stream 1 and decodes the `:status`
   pseudo-header to determine probe outcome; a GOAWAY frame on the connection is
   treated as a probe failure. The probe and the data-plane backend connection
-  share the same `cluster.http2` switch so they cannot diverge. HTTPS probes (h2
-  over TLS) are still not implemented; backends that only accept TLS connections
-  need either a co-located HTTP/1.1 health endpoint or no `health_check`
-  configuration today.
+  share the same `cluster.http2` switch so they cannot diverge. Only a probe inside TLS
+  can have its own version, with `alpn`, because its endpoint may be another server
+  than the one that takes the traffic.
 - **No persistent state**: Health check state is held in memory. On worker
   restart, all backends start as healthy and must fail enough consecutive checks
   to be marked down. Protected header values are never saved either; see

@@ -701,7 +701,7 @@ impl Server {
             channel,
             config_state: ConfigState::new(),
             current_poll_errors: 0,
-            health_checker: HealthChecker::new(),
+            health_checker: HealthChecker::new(clock::tls_time()),
             http,
             https,
             last_sessions_len: 0, // to be reset on server run
@@ -1159,7 +1159,7 @@ impl Server {
             self.should_poll_at,
             self.poll_timeout,
             self.shutting_down.is_some() || !self.closing_sessions.is_empty(),
-            !self.yielded_sessions.is_empty(),
+            !self.yielded_sessions.is_empty() || self.health_checker.has_launches_left(),
         );
         // A connection that waits for room may need the next turn sooner than
         // any event comes.

@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use sozu_command_lib::{
     basic_auth::salt_authorized_hashes,
     certificate::{Fingerprint, parse_pem, parse_x509},
-    config::{Config, ConfigError},
+    config::{Config, ConfigError, validate_health_check_config},
     logging,
     proto::command::{
         AddCertificate, AggregatedMetrics, AvailableMetrics, CertificateAndKey, CertificateSummary,
@@ -42,7 +42,8 @@ use sozu_command_lib::{
     state::{ConfigState, Undo},
 };
 use sozu_lib::{
-    ListenerError,
+    ListenerError, clock,
+    health_check::validate_tls_client,
     metrics::METRICS,
     protocol::kawa_h1::answers::{HttpAnswers, merge_legacy_into_map},
     router::{MAX_HOSTNAME_LENGTH, pattern_trie::TrieNode, render_hsts},
@@ -986,7 +987,11 @@ impl Server {
         match request {
             RequestType::QueryClusterById(cluster_id) => Some(
                 ContentType::Clusters(ClusterInformations {
-                    vec: self.state.cluster_state(&cluster_id).into_iter().collect(),
+                    vec: self
+                        .state
+                        .cluster_state_with_certificates(&cluster_id)
+                        .into_iter()
+                        .collect(),
                 })
                 .into(),
             ),
@@ -4425,9 +4430,20 @@ fn validate_certificate_request(request: &RequestType) -> Result<(), String> {
 /// [`HttpAnswers`] builder. Otherwise a rejected cluster upsert has already
 /// replaced the cluster in main and worker configuration state when the
 /// runtime discovers the malformed template.
+///
+/// The health check of a cluster, set with it or by itself, may need a TLS
+/// client: a worker has to be able to build it, or the cluster would lose the
+/// probes it had.
 fn validate_cluster_request(request: &RequestType) -> Result<(), String> {
-    if !matches!(request, RequestType::AddCluster(_)) {
-        return Ok(());
+    let health_check = match request {
+        RequestType::AddCluster(cluster) => cluster.health_check.as_ref(),
+        RequestType::SetHealthCheck(set) => Some(&set.config),
+        _ => return Ok(()),
+    };
+    if let Some(health_check) = health_check.filter(|check| check.tls.is_some()) {
+        // Its shape first, whose errors say what to change. The state checks it again.
+        validate_health_check_config(health_check)?;
+        validate_tls_client(health_check, clock::tls_time()).map_err(|error| error.to_string())?;
     }
 
     HttpAnswers::templates(&answer_pages(request))
@@ -6441,15 +6457,15 @@ fn load_state_from(
 
 /// Align the protected journal with a request the main state has just
 /// accepted (or an inverse it has just applied): the held values survive an
-/// ordinary rewrite of a cluster's health check only for the exact headers
-/// they were issued for. Requests that touch no health check change nothing.
+/// ordinary rewrite of a cluster's health check only for a check they were
+/// issued for. Requests that touch no health check change nothing.
 fn align_protected_journal(server: &mut Server, request: &Request) {
-    if let Some((cluster, headers)) = request
+    if let Some((cluster, config)) = request
         .request_type
         .as_ref()
         .and_then(super::protected::ordinary_health_check_change)
     {
-        server.protected.ordinary_change(cluster, headers);
+        server.protected.ordinary_change(cluster, config);
     }
 }
 
@@ -11262,6 +11278,117 @@ mod refused_verb_tests {
             );
             assert_eq!(hub.live_task_count(), 0, "{request:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod health_check_tls_tests {
+    use sozu_command_lib::proto::command::{
+        BackendTlsConfig, BackendTlsVerification, Cluster, HealthCheckConfig, HealthCheckMode,
+        SetHealthCheck, request::RequestType, response_content::ContentType,
+    };
+
+    use super::{
+        RequestOrigin, load_state_rollback_tests::create_test_hub, validate_request,
+        validate_tls_client,
+    };
+
+    const AUTHORITY: &str = include_str!("../../../lib/assets/mtls/ca-cert.pem");
+    /// It parses, and `rustls` cannot trust it: `mtls/ca-cert.pem`, whose signature names
+    /// another algorithm (its last OID) than the one inside what it signs.
+    const ODD_AUTHORITY: &str =
+        include_str!("../../../lib/assets/tests/certificate-two-signature-algorithms.pem");
+
+    fn trusting(authority: &str) -> HealthCheckConfig {
+        HealthCheckConfig {
+            uri: "/health".to_owned(),
+            interval: 10,
+            timeout: 5,
+            healthy_threshold: 3,
+            unhealthy_threshold: 3,
+            mode: HealthCheckMode::Https as i32,
+            tls: Some(BackendTlsConfig {
+                server_name: Some("app.internal".to_owned()),
+                verification: Some(BackendTlsVerification::CaCertificates as i32),
+                ca_certificates: vec![authority.to_owned()],
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn cluster(health_check: HealthCheckConfig) -> Cluster {
+        Cluster {
+            cluster_id: "app".to_owned(),
+            health_check: Some(health_check),
+            ..Default::default()
+        }
+    }
+
+    /// A check that no worker could probe with never reaches one, whichever order
+    /// brings it, live or saved.
+    ///
+    /// TO SEE THIS RED: leave `validate_tls_client` out of `validate_cluster_request`.
+    #[test]
+    fn a_tls_client_that_no_worker_can_build_is_refused() {
+        use sozu_command_lib::config::validate_health_check_config;
+        assert_eq!(
+            validate_health_check_config(&trusting(ODD_AUTHORITY)),
+            Ok(())
+        );
+        for (authority, is_usable) in [(AUTHORITY, true), (ODD_AUTHORITY, false)] {
+            let set = SetHealthCheck {
+                cluster_id: "app".to_owned(),
+                config: trusting(authority),
+            };
+            for order in [
+                RequestType::SetHealthCheck(set),
+                RequestType::AddCluster(cluster(trusting(authority))),
+            ] {
+                for origin in [RequestOrigin::Authored, RequestOrigin::Replayed] {
+                    let verdict = validate_request(&order, origin);
+                    assert_eq!(verdict.is_ok(), is_usable, "{origin:?} {verdict:?}");
+                    assert!(!format!("{verdict:?}").contains("BEGIN"));
+                }
+            }
+        }
+        let time = sozu_lib::clock::tls_time();
+        assert!(validate_tls_client(&HealthCheckConfig::default(), time).is_ok());
+
+        // A client that leaves `verification` out reads what to set.
+        let mut unsaid = trusting(AUTHORITY);
+        let tls = unsaid.tls.as_mut().unwrap();
+        tls.verification = None;
+        tls.ca_certificates.clear();
+        let order = RequestType::AddCluster(cluster(unsaid));
+        let error = validate_request(&order, RequestOrigin::Authored).unwrap_err();
+        assert!(error.to_string().contains("set ca_file"), "{error}");
+    }
+
+    /// `sozu cluster h2` and `sozu cluster connection-attempts` ask for a cluster,
+    /// change one field and send it back: the health check goes through whole.
+    ///
+    /// TO SEE THIS RED: answer with `ConfigState::cluster_state` in `query_main`.
+    #[test]
+    fn a_cluster_read_back_from_the_main_process_can_be_sent_again() {
+        let (mut hub, _directory) = create_test_hub();
+        let order = RequestType::AddCluster(cluster(trusting(AUTHORITY)));
+        hub.server.state.dispatch(&order.into()).expect("a cluster");
+        let answer = hub
+            .server
+            .query_main(RequestType::QueryClusterById("app".to_owned()));
+        let Some(ContentType::Clusters(mut clusters)) = answer.expect("an answer").content_type
+        else {
+            panic!("the main process answers with clusters");
+        };
+        let read = clusters.vec.remove(0).configuration.expect("a cluster");
+        assert_eq!(read, hub.server.state.clusters["app"]);
+        let changed = RequestType::AddCluster(Cluster {
+            http2: Some(true),
+            ..read
+        });
+        assert_eq!(validate_request(&changed, RequestOrigin::Authored), Ok(()));
+        let sent = hub.server.state.dispatch(&changed.into());
+        sent.expect("the same cluster, but for one field");
     }
 }
 

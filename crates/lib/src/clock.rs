@@ -14,10 +14,12 @@
 use std::{
     cell::Cell,
     marker::PhantomData,
+    sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
 
 use rand::{SeedableRng, rngs::StdRng};
+use rustls::{pki_types::UnixTime, time_provider::TimeProvider};
 use rusty_ulid::Ulid;
 
 #[derive(Clone, Copy)]
@@ -57,6 +59,22 @@ pub fn unix_millis() -> u64 {
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+/// [`system_time`], for `rustls` to judge the dates of certificates with.
+#[derive(Debug)]
+struct TlsTime;
+
+impl TimeProvider for TlsTime {
+    fn current_time(&self) -> Option<UnixTime> {
+        let since_epoch = system_time().duration_since(SystemTime::UNIX_EPOCH);
+        since_epoch.ok().map(UnixTime::since_unix_epoch)
+    }
+}
+
+/// The date of this clock, for a TLS session to check certificates against.
+pub fn tls_time() -> Arc<dyn TimeProvider> {
+    Arc::new(TlsTime)
 }
 
 /// Where the random bits of the identifiers of one session come from: the system, or
@@ -167,5 +185,18 @@ mod tests {
         assert_eq!(names(), first);
         assert!(first[0] != first[1] && first[1] != first[2], "{first:?}");
         assert_ne!(ulid(), ulid(), "the system names them otherwise");
+    }
+
+    /// TO SEE THIS RED: answer `UnixTime::now()` from `TlsTime`.
+    #[test]
+    fn a_given_clock_dates_the_certificates_too() {
+        let date = SystemTime::UNIX_EPOCH + Duration::from_secs(42);
+        let clock = GivenClock::new(Instant::now(), date);
+        let seconds = || tls_time().current_time().map(|time| time.as_secs());
+        assert_eq!(seconds(), Some(42));
+        clock.advance(Duration::from_secs(8));
+        assert_eq!(seconds(), Some(50));
+        drop(clock);
+        assert!(seconds() > Some(1_700_000_000), "the system's date");
     }
 }

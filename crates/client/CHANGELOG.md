@@ -22,6 +22,16 @@
   of `config` names: code that matches the content has to look inside.
 - Add `config::WithoutText`, which shows a `config::ConfigError` in this way, for a
   program that loads a file of its own.
+- `sozu-command-lib` adds the health checks inside TLS: `HealthCheckConfig.tls`
+  (`BackendTlsConfig`) and `alpn`, and the modes `HTTPS` and `TLS` of
+  `HealthCheckMode`, which a `match` must name.
+- In `sozu-command-lib`, a set of protected header values is bound to the health
+  check it was given for: `ProtectedHeaderSet::issued_for` replaces `new` for the
+  values that a probe sends, `ProtectedHealthCheck::from_parts` checks it, and the
+  closure of `ProtectedHeaderJournal::confirmed_bootstrap`,
+  `ProtectedTransfer::export` and `ProtectedTransfer::restore` gives a
+  `HealthCheckConfig`. `ConfigState::cluster_state` and `list_health_checks` hold a
+  placeholder for each certificate of a `ca_file`.
 
 ## 0.7.2 - 2026-12-05
 

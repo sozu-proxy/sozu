@@ -14,17 +14,17 @@ use crate::{
     proto::{
         DisplayError,
         command::{
-            AggregatedMetrics, AvailableMetrics, CertificateAndKey, CertificateSummary,
-            CertificatesWithFingerprints, ClientAuthMode, Cluster, ClusterMetrics,
-            CustomHttpAnswers, Event, EventKind, FilteredMetrics, ForwardedHeaders,
-            HealthCheckConfig, HealthCheckMethod, HealthCheckMode, HealthChecksList, HttpEndpoint,
-            HttpListenerConfig, HttpStatusRange, HttpsListenerConfig, ListOfCertificatesByAddress,
-            ListedFrontends, ListenersList, MetricDetailStatus, ProtobufEndpoint,
-            QueryCertificatesFilters, RequestCounts, RequestHttpFrontend, Response,
-            ResponseContent, ResponseStatus, RulePosition, RunState, SocketAddress,
-            TcpListenerConfig, TlsVersion, UdpListenerConfig, WorkerInfos, WorkerMetrics,
-            WorkerResponses, filtered_metrics, protobuf_endpoint, request::RequestType,
-            response_content::ContentType,
+            AggregatedMetrics, AvailableMetrics, BackendTlsVerification, CertificateAndKey,
+            CertificateSummary, CertificatesWithFingerprints, ClientAuthMode, Cluster,
+            ClusterMetrics, CustomHttpAnswers, Event, EventKind, FilteredMetrics, ForwardedHeaders,
+            HealthCheckAlpn, HealthCheckConfig, HealthCheckMethod, HealthCheckMode,
+            HealthChecksList, HttpEndpoint, HttpListenerConfig, HttpStatusRange,
+            HttpsListenerConfig, ListOfCertificatesByAddress, ListedFrontends, ListenersList,
+            MetricDetailStatus, ProtobufEndpoint, QueryCertificatesFilters, RequestCounts,
+            RequestHttpFrontend, Response, ResponseContent, ResponseStatus, RulePosition, RunState,
+            SocketAddress, TcpListenerConfig, TlsVersion, UdpListenerConfig, WorkerInfos,
+            WorkerMetrics, WorkerResponses, filtered_metrics, protobuf_endpoint,
+            request::RequestType, response_content::ContentType,
         },
     },
 };
@@ -1209,7 +1209,8 @@ fn print_health_checks(list: &HealthChecksList) -> Result<(), DisplayError> {
         "healthy threshold",
         "unhealthy threshold",
         "accepted statuses",
-        "headers"
+        "headers",
+        "tls"
     ]);
 
     let mut entries: Vec<_> = list.map.iter().collect();
@@ -1218,7 +1219,9 @@ fn print_health_checks(list: &HealthChecksList) -> Result<(), DisplayError> {
     for (cluster_id, config) in entries {
         let (mode, uri, accepted) = match HealthCheckMode::try_from(config.mode) {
             Ok(HealthCheckMode::Http) => ("http", config.uri.as_str(), accepted_statuses(config)),
+            Ok(HealthCheckMode::Https) => ("https", config.uri.as_str(), accepted_statuses(config)),
             Ok(HealthCheckMode::Tcp) => ("tcp", "-", "-".to_owned()),
+            Ok(HealthCheckMode::Tls) => ("tls", "-", "-".to_owned()),
             Err(_) => ("unknown", config.uri.as_str(), "-".to_owned()),
         };
         // Unset probes the backend's own data port.
@@ -1237,17 +1240,49 @@ fn print_health_checks(list: &HealthChecksList) -> Result<(), DisplayError> {
             config.healthy_threshold,
             config.unhealthy_threshold,
             accepted,
-            header_names(config)
+            header_names(config),
+            tls_client(config)
         ]);
     }
     table.printstd();
     Ok(())
 }
 
-/// The method of an HTTP-mode probe, `GET` when unset; a TCP probe sends no
-/// request.
+/// What the TLS client of a probe verifies, and offers with ALPN when that is
+/// configured. The certificates are counted, never printed.
+fn tls_client(config: &HealthCheckConfig) -> String {
+    let Some(tls) = &config.tls else {
+        return "-".to_owned();
+    };
+    let name = tls.server_name.as_deref();
+    let mut shown = match tls.verification.map(BackendTlsVerification::try_from) {
+        Some(Ok(BackendTlsVerification::None)) => match name {
+            Some(name) => format!("not verified (sni {name})"),
+            None => "not verified".to_owned(),
+        },
+        Some(Ok(BackendTlsVerification::CaCertificates)) => format!(
+            "{}, {} CA certificate(s)",
+            name.unwrap_or("backend ip"),
+            crate::config::count_ca_certificates(&tls.ca_certificates)
+        ),
+        None | Some(Ok(BackendTlsVerification::SystemRoots)) => {
+            format!("{}, system roots", name.unwrap_or("backend ip"))
+        }
+        Some(Err(_)) => "unknown verification".to_owned(),
+    };
+    match config.alpn.map(HealthCheckAlpn::try_from) {
+        None => {}
+        Some(Ok(HealthCheckAlpn::Http11)) => shown.push_str(", http/1.1"),
+        Some(Ok(HealthCheckAlpn::H2)) => shown.push_str(", h2"),
+        Some(Err(_)) => shown.push_str(", unknown alpn"),
+    }
+    shown
+}
+
+/// The method of a probe that sends a request, `GET` when unset; a TCP or a
+/// TLS probe sends none.
 fn probe_method(config: &HealthCheckConfig) -> &'static str {
-    if config.mode == HealthCheckMode::Tcp as i32 {
+    if config.mode == HealthCheckMode::Tcp as i32 || config.mode == HealthCheckMode::Tls as i32 {
         return "-";
     }
     match config.method.map(HealthCheckMethod::try_from) {
@@ -1943,6 +1978,55 @@ mod tests {
         cluster_hashes_table, cluster_http_frontends_table, event_line, http_frontends_table,
         tcp_listeners_table, tls_version_label, udp_listeners_table, worker_has_metrics,
     };
+
+    /// The certificates are counted, whole or redacted, and never printed.
+    #[test]
+    fn a_health_check_listing_says_what_the_tls_client_verifies() {
+        use super::{probe_method, tls_client};
+        use crate::proto::command::{BackendTlsConfig, HealthCheckConfig, HealthCheckMode};
+        let pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        let check = |name: Option<&str>, verification, certificates: usize, alpn| {
+            let mut config = HealthCheckConfig {
+                mode: HealthCheckMode::Https as i32,
+                tls: Some(BackendTlsConfig {
+                    server_name: name.map(ToOwned::to_owned),
+                    verification,
+                    ca_certificates: vec![pem.repeat(certificates)],
+                }),
+                alpn,
+                ..Default::default()
+            };
+            let whole = tls_client(&config);
+            crate::config::redact_ca_certificates(&mut config);
+            assert_eq!(tls_client(&config), whole, "redacted");
+            assert!(!whole.contains("MIIB"), "{whole}");
+            whole
+        };
+        assert_eq!(tls_client(&HealthCheckConfig::default()), "-");
+        assert_eq!(
+            check(Some("app.internal"), Some(1), 2, None),
+            "app.internal, 2 CA certificate(s)"
+        );
+        assert_eq!(
+            check(None, Some(1), 1, Some(1)),
+            "backend ip, 1 CA certificate(s), h2"
+        );
+        assert_eq!(
+            check(Some("a.b"), Some(2), 0, Some(0)),
+            "not verified (sni a.b), http/1.1"
+        );
+        assert_eq!(check(None, Some(2), 0, None), "not verified");
+        assert_eq!(check(None, None, 0, None), "backend ip, system roots");
+        assert_eq!(
+            check(None, Some(9), 0, Some(9)),
+            "unknown verification, unknown alpn"
+        );
+        let handshake = HealthCheckConfig {
+            mode: HealthCheckMode::Tls as i32,
+            ..Default::default()
+        };
+        assert_eq!(probe_method(&handshake), "-", "it sends no request");
+    }
 
     /// The listing shows the method that the probe sends, and none for a TCP
     /// probe.

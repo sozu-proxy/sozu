@@ -1188,10 +1188,12 @@ impl ConfigState {
         self.increment_request_count(request);
 
         if let Some(reason) = self.health_check_port_unix_conflict(request_type) {
-            return Err(StateError::InvalidValue {
-                field: "health_check.port",
-                reason,
-            });
+            let field = if reason == crate::config::HEALTH_CHECK_PORT_UNIX_REFUSED {
+                "health_check.port"
+            } else {
+                "health_check.tls"
+            };
+            return Err(StateError::InvalidValue { field, reason });
         }
 
         let result = match request_type {
@@ -2005,16 +2007,19 @@ impl ConfigState {
         }
     }
 
+    /// The health checks, without the certificates they trust
+    /// (`sozu_command::config::redact_ca_certificates`).
     pub fn list_health_checks(&self, cluster_id: Option<&str>) -> HealthChecksList {
         let map = self
             .clusters
             .iter()
             .filter(|(id, _)| cluster_id.is_none_or(|filter| filter == &id[..]))
             .filter_map(|(id, cluster)| {
-                cluster
-                    .health_check
-                    .as_ref()
-                    .map(|hc| (id.to_string(), hc.to_owned()))
+                cluster.health_check.as_ref().map(|hc| {
+                    let mut shown = hc.to_owned();
+                    crate::config::redact_ca_certificates(&mut shown);
+                    (id.to_string(), shown)
+                })
             })
             .collect();
         HealthChecksList { map }
@@ -3629,11 +3634,13 @@ impl ConfigState {
         Ok(())
     }
 
-    /// Why `request` would put a health check `port` next to a backend with a
-    /// `unix_path` in one cluster, which
-    /// `sozu_command::config::HEALTH_CHECK_PORT_UNIX_REFUSED` forbids, in either order of arrival: the port set on a cluster that
-    /// holds a unix backend (`AddCluster`, `SetHealthCheck`), or a unix backend
-    /// added to a cluster whose health check sets a port.
+    /// Why `request` would put a backend with a `unix_path` in one cluster with
+    /// a health check that needs the IP address of every backend, because it
+    /// sets a `port` or verifies that address in a certificate
+    /// (`sozu_command::config::health_check_unix_refusal`), in either order of
+    /// arrival: the check set on a cluster that holds a unix backend
+    /// (`AddCluster`, `SetHealthCheck`), or a unix backend added to a cluster
+    /// that has such a check.
     ///
     /// `None` for every other request, and for one a more specific refusal
     /// already covers (an unknown cluster, an invalid health check, a UDP
@@ -3646,42 +3653,40 @@ impl ConfigState {
                 .get(cluster_id)
                 .is_some_and(|backends| backends.iter().any(|b| b.unix_path.is_some()))
         };
-        let port_conflicts = |config: &crate::proto::command::HealthCheckConfig,
-                              cluster_id: &str| {
-            config.port.is_some()
-                && crate::config::validate_health_check_config(config).is_ok()
-                && holds_unix_backend(cluster_id)
+        let refusal = |config: &crate::proto::command::HealthCheckConfig, cluster_id: &str| {
+            crate::config::health_check_unix_refusal(config).filter(|_| {
+                holds_unix_backend(cluster_id)
+                    && crate::config::validate_health_check_config(config).is_ok()
+            })
         };
-        let conflict = match request {
-            RequestType::AddCluster(cluster) => {
-                cluster.udp.is_none()
-                    && cluster
-                        .health_check
-                        .as_ref()
-                        .is_some_and(|config| port_conflicts(config, &cluster.cluster_id))
+        match request {
+            RequestType::AddCluster(cluster) if cluster.udp.is_none() => cluster
+                .health_check
+                .as_ref()
+                .and_then(|config| refusal(config, &cluster.cluster_id)),
+            RequestType::SetHealthCheck(set)
+                if self.clusters.contains_key(set.cluster_id.as_str()) =>
+            {
+                refusal(&set.config, &set.cluster_id)
             }
-            RequestType::SetHealthCheck(set) => {
-                self.clusters.contains_key(set.cluster_id.as_str())
-                    && port_conflicts(&set.config, &set.cluster_id)
-            }
-            RequestType::SetProtectedHealthCheck(set) => {
-                self.clusters.contains_key(set.cluster_id.as_str())
-                    && port_conflicts(&set.config, &set.cluster_id)
+            RequestType::SetProtectedHealthCheck(set)
+                if self.clusters.contains_key(set.cluster_id.as_str()) =>
+            {
+                refusal(&set.config, &set.cluster_id)
             }
             RequestType::AddBackend(add) | RequestType::AddUnixBackend(add) => {
-                add.unix_path.as_deref().is_some_and(|unix_path| {
+                let is_admissible = add.unix_path.as_deref().is_some_and(|unix_path| {
                     crate::config::parse_backend_unix_path(unix_path).is_ok()
                         && !self.is_udp_cluster(&add.cluster_id)
-                        && self
-                            .clusters
-                            .get(add.cluster_id.as_str())
-                            .and_then(|cluster| cluster.health_check.as_ref())
-                            .is_some_and(|config| config.port.is_some())
-                })
+                });
+                self.clusters
+                    .get(add.cluster_id.as_str())
+                    .and_then(|cluster| cluster.health_check.as_ref())
+                    .and_then(crate::config::health_check_unix_refusal)
+                    .filter(|_| is_admissible)
             }
-            _ => false,
-        };
-        conflict.then_some(crate::config::HEALTH_CHECK_PORT_UNIX_REFUSED)
+            _ => None,
+        }
     }
 
     /// Why `request` would have a cluster that serves a TCP frontend read
@@ -5081,7 +5086,25 @@ impl ConfigState {
         fold.finish(cluster_id.to_owned())
     }
 
+    /// The cluster and everything attached to it, without the certificates its
+    /// health check trusts (`sozu_command::config::redact_ca_certificates`):
+    /// an answer may hold this for many clusters, from every worker.
     pub fn cluster_state(&self, cluster_id: &str) -> Option<ClusterInformation> {
+        let mut information = self.cluster_state_with_certificates(cluster_id)?;
+        if let Some(health_check) = information
+            .configuration
+            .as_mut()
+            .and_then(|cluster| cluster.health_check.as_mut())
+        {
+            crate::config::redact_ca_certificates(health_check);
+        }
+        Some(information)
+    }
+
+    /// [`Self::cluster_state`], with the certificates: for the one answer of
+    /// the main process about one cluster, which a client may change and send
+    /// back (`sozu cluster h2`).
+    pub fn cluster_state_with_certificates(&self, cluster_id: &str) -> Option<ClusterInformation> {
         let configuration = self.clusters.get(cluster_id).cloned()?;
         info!("{:?}", configuration);
 
@@ -14421,6 +14444,206 @@ pub(crate) mod tests {
     /// A probe `port` targets a backend IP, a `unix_path` backend has none:
     /// whichever arrives second is refused, and the cluster, its health check
     /// and its backends stay as they were.
+    /// A health check that verifies the IP address of its backends, in either TLS
+    /// mode, next to a unix backend. With a name, or without verification, the
+    /// address is not needed.
+    #[test]
+    fn a_verified_backend_ip_and_a_unix_backend_never_share_a_cluster() {
+        use crate::proto::command::{
+            BackendTlsConfig, BackendTlsVerification, HealthCheckConfig, HealthCheckMode,
+            SetHealthCheck, SetProtectedHealthCheck,
+        };
+
+        let probe = |mode: HealthCheckMode, name: Option<&str>, verified: bool| {
+            let path = format!(
+                "{}/../lib/assets/mtls/ca-cert.pem",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let ca = std::fs::read_to_string(path).expect("a test asset");
+            let verification = if verified {
+                BackendTlsVerification::CaCertificates
+            } else {
+                BackendTlsVerification::None
+            };
+            HealthCheckConfig {
+                uri: String::from("/"),
+                interval: 10,
+                timeout: 5,
+                healthy_threshold: 3,
+                unhealthy_threshold: 3,
+                mode: mode as i32,
+                tls: Some(BackendTlsConfig {
+                    server_name: name.map(ToOwned::to_owned),
+                    verification: Some(verification as i32),
+                    ca_certificates: verified.then_some(ca).into_iter().collect(),
+                }),
+                ..Default::default()
+            }
+        };
+        let app = || String::from("app");
+        let cluster = |health_check| -> Request {
+            RequestType::AddCluster(Cluster {
+                cluster_id: app(),
+                health_check,
+                ..Default::default()
+            })
+            .into()
+        };
+        let set = |config| -> Request {
+            RequestType::SetHealthCheck(SetHealthCheck {
+                cluster_id: app(),
+                config,
+            })
+            .into()
+        };
+        let backend = || AddBackend {
+            cluster_id: app(),
+            backend_id: String::from("app-0"),
+            address: SocketAddress::new_v4(127, 0, 0, 1, 1),
+            unix_path: Some(String::from("/run/app.sock")),
+            ..Default::default()
+        };
+        let refused = |state: &mut ConfigState, request: &Request| {
+            let before = (state.clusters.clone(), state.backends.clone());
+            let error = state.dispatch(request).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    StateError::InvalidValue {
+                        field: "health_check.tls",
+                        reason: crate::config::HEALTH_CHECK_TLS_IP_UNIX_REFUSED,
+                    }
+                ),
+                "unexpected refusal: {error}"
+            );
+            assert_eq!(before, (state.clusters.clone(), state.backends.clone()));
+        };
+
+        for mode in [HealthCheckMode::Https, HealthCheckMode::Tls] {
+            // The check is there first, whichever verb adds the backend.
+            let mut state = ConfigState::new();
+            state
+                .dispatch(&cluster(Some(probe(mode, None, true))))
+                .unwrap();
+            refused(&mut state, &RequestType::AddUnixBackend(backend()).into());
+            refused(&mut state, &RequestType::AddBackend(backend()).into());
+
+            // The backend is there first.
+            let mut state = ConfigState::new();
+            state.dispatch(&cluster(None)).unwrap();
+            state
+                .dispatch(&RequestType::AddUnixBackend(backend()).into())
+                .unwrap();
+            refused(&mut state, &set(probe(mode, None, true)));
+            refused(&mut state, &cluster(Some(probe(mode, None, true))));
+            let protected = RequestType::SetProtectedHealthCheck(SetProtectedHealthCheck {
+                cluster_id: app(),
+                config: probe(mode, None, true),
+                values: Vec::new(),
+            });
+            assert_eq!(
+                state.health_check_port_unix_conflict(&protected),
+                Some(crate::config::HEALTH_CHECK_TLS_IP_UNIX_REFUSED)
+            );
+
+            state
+                .dispatch(&set(probe(mode, Some("app.internal"), true)))
+                .expect("a name needs no address");
+            state
+                .dispatch(&set(probe(mode, None, false)))
+                .expect("nothing is verified");
+        }
+    }
+
+    /// The certificates of a TLS health check are saved with the state, and come
+    /// back from it. No listing holds them, and a client that sends back what a
+    /// listing showed is refused: the check is neither changed nor dropped.
+    #[test]
+    fn a_tls_health_check_survives_a_saved_state_and_no_listing_holds_its_certificates() {
+        use crate::proto::command::{
+            BackendTlsConfig, BackendTlsVerification, HealthCheckConfig, HealthCheckMode,
+        };
+
+        let path = format!(
+            "{}/../lib/assets/mtls/ca-cert.pem",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let ca = std::fs::read_to_string(path).expect("a test asset");
+        let config = HealthCheckConfig {
+            uri: String::from("/"),
+            interval: 10,
+            timeout: 5,
+            healthy_threshold: 3,
+            unhealthy_threshold: 3,
+            mode: HealthCheckMode::Https as i32,
+            tls: Some(BackendTlsConfig {
+                server_name: Some(String::from("app.internal")),
+                verification: Some(BackendTlsVerification::CaCertificates as i32),
+                // Three certificates in two items.
+                ca_certificates: vec![ca.repeat(2), ca],
+            }),
+            alpn: Some(1),
+            ..Default::default()
+        };
+        let mut state = ConfigState::new();
+        state
+            .dispatch(
+                &RequestType::AddCluster(Cluster {
+                    cluster_id: String::from("app"),
+                    health_check: Some(config.to_owned()),
+                    ..Default::default()
+                })
+                .into(),
+            )
+            .unwrap();
+
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let saved = directory.path().join("tls.state");
+        let mut file = File::create(&saved).expect("creatable");
+        state.write_requests_to_file(&mut file).expect("saves");
+        let saved = std::fs::read(&saved).expect("readable");
+        let (_, requests) =
+            crate::parser::parse_several_requests::<WorkerRequest>(&saved).expect("parses");
+        let mut loaded = ConfigState::new();
+        for request in requests {
+            loaded.dispatch(&request.content).expect("replays");
+        }
+        assert_eq!(loaded.clusters["app"].health_check, Some(config.to_owned()));
+        let json = serde_json::to_string(&BackendTlsConfig::default()).unwrap();
+        let without = json.replace(",\"ca_certificates\":[]", "");
+        assert_ne!(json, without);
+        assert_eq!(
+            serde_json::from_str::<BackendTlsConfig>(&without).unwrap(),
+            BackendTlsConfig::default()
+        );
+
+        let shown = |information: Option<crate::proto::command::ClusterInformation>| {
+            let cluster = information.unwrap().configuration.unwrap();
+            (cluster.health_check.to_owned().unwrap(), cluster)
+        };
+        let listed = state.list_health_checks(None).map["app"].to_owned();
+        let (queried, resent) = shown(state.cluster_state("app"));
+        for redacted in [listed, queried] {
+            let tls = redacted.tls.as_ref().unwrap();
+            assert_eq!(tls.server_name.as_deref(), Some("app.internal"));
+            assert_eq!(tls.ca_certificates.len(), 3, "the certificates are counted");
+            assert!(!serde_json::to_string(&redacted).unwrap().contains("BEGIN"));
+        }
+        assert!(
+            state
+                .dispatch(&RequestType::AddCluster(resent).into())
+                .is_err()
+        );
+        assert_eq!(state.clusters["app"].health_check, Some(config.to_owned()));
+
+        // What `sozu cluster h2` reads and sends back.
+        let (complete, resent) = shown(state.cluster_state_with_certificates("app"));
+        assert_eq!(complete, config);
+        state
+            .dispatch(&RequestType::AddCluster(resent).into())
+            .expect("the same cluster");
+    }
+
     #[test]
     fn a_health_check_port_and_a_unix_backend_never_share_a_cluster() {
         use crate::proto::command::{HealthCheckConfig, HealthCheckMode, SetHealthCheck};

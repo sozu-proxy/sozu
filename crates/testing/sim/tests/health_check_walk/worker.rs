@@ -9,6 +9,7 @@ use std::{
     net::SocketAddr,
     ops::Range,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -32,7 +33,7 @@ use sozu_lib::{
     udp::{UdpHealthChecker, udp_health_settings},
 };
 
-use crate::network::Network;
+use crate::{network::Network, secure::Date};
 
 /// What a worker holds of a backend.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,7 +74,7 @@ impl Worker {
             state: ConfigState::new(),
             protected: ProtectedWorker::default(),
             backends: Rc::new(RefCell::new(BackendMap::with_seed(seed))),
-            http: HealthChecker::new(),
+            http: HealthChecker::new(Arc::new(Date)),
             udp: UdpHealthChecker::new(),
         }
     }

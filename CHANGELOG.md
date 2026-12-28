@@ -10,6 +10,23 @@
 
   **Upgrade note.** 2.3.8 has none of these commands. A default build from source (`cargo build -p sozu`, `cargo install sozu`) and the packages above now have the four, and link tokio beside aws-lc-rs, which they already linked. The Pulsar commands also need zlib. The packages have it in the binary and need nothing more on the machine. In a build from source, when the build machine has its development files, the binary loads the `libz` of the system, `libz.so.1` on Linux, so the machine that runs it needs that library too. `LIBZ_SYS_STATIC=1` in the environment of the build puts zlib in the binary instead, as the packages do. Nothing of these commands runs unless one of the commands is started. To leave them out: `--no-default-features --features jemallocator,simd,crypto-aws-lc-rs`. For ring, `--no-default-features --features jemallocator,simd,crypto-ring` has neither the commands nor aws-lc-rs, and `--features crypto-ring` on top of the default has the commands and links both providers.
 
+<!-- changelog-slot:health-check-tls -->
+
+### Added
+
+- The active health check of a cluster can probe inside TLS ([#1981](https://github.com/sozu-proxy/sozu/issues/1981)): `tls = true` in `[clusters.<id>.health_check]`, or `sozu cluster health-check set --tls`. `mode = "HTTP"` then sends an HTTPS request, over HTTP/1.1 or HTTP/2, and `mode = "TCP"` needs the TLS handshake to complete. The certificate of the backend must come from an authority of `ca_file` (`--ca-file`) and be valid for the name `sni` (`--sni`), or without it for the IP address of the backend. `verify = "none"` (`--verify none`) accepts any certificate. `alpn` (`--alpn`) chooses `h2` or `http/1.1`, which otherwise follows the `http2` of the cluster. The request leaves once the backend is verified, and custom headers are refused with `verify = "none"`. `sozu cluster health-check list` has a `tls` column. The traffic to the backends does not change.
+
+  Upgrade the main process, every worker and the `sozu` command before you set it: an older version refuses an order, a cluster of a saved state and a configuration file that has it. Before a downgrade, remove such a check or set it again without TLS (`doc/health_checks.md`).
+- `health_check.tls_client_error` counts the check cycles that sent no probe because a worker cannot build the TLS client of the health check.
+
+### Changed
+
+- The warning of a backend that its health check marks down gives the reason of the last failure: `marked DOWN (health check failed 3 consecutive times, the last one: connection failed) for cluster …`.
+- A worker and the main process hold the value of a custom health check header for the mode and the TLS settings it was given for. A change of these, or a `uri` with which the request no longer fits in one HTTP/2 frame, drops the value, and the check sends no probe until it is given again. Another change of the health check keeps it, as before.
+- **BREAKING (library API).** In `sozu-command-lib`, `HealthCheckMode` gains `Https` and `Tls`, `HealthCheckConfig` the optional `tls` (proto field 11, `BackendTlsConfig`) and `alpn` (13, `HealthCheckAlpn`), and `FileHealthCheckConfig` the public fields `tls`, `sni`, `ca_file`, `verify` and `alpn`: a `match` or a struct literal must name them, or end with `..Default::default()` for the protobuf messages. In `sozu-lib`, `HealthChecker::new` takes the clock that certificates are judged at (`rustls::time_provider::TimeProvider`), and `HealthChecker` has no `Default`. In `sozu`, `HealthCheckCmd::Set` gains `tls`, `sni`, `ca_file`, `verify` and `alpn`.
+- **BREAKING (library API).** In `sozu-command-lib`, a set of protected header values knows the health check it was given for. `ProtectedHeaderSet::new` makes a set that no probe may send: use the new `ProtectedHeaderSet::issued_for`. `ProtectedHealthCheck::from_parts` refuses a set that was issued for another mode or `tls`, or that no longer fits. The closure of `ProtectedHeaderJournal::confirmed_bootstrap`, `ProtectedTransfer::export` and `ProtectedTransfer::restore` gives the `HealthCheckConfig` of a cluster in place of its headers.
+- **BREAKING (library API).** `ConfigState::cluster_state` and `ConfigState::list_health_checks` replace each certificate of a `ca_file` with a placeholder, which no order accepts. The new `ConfigState::cluster_state_with_certificates` gives them, for a caller that sends the cluster back.
+
 <!-- changelog-slot:health-check-method -->
 
 ### Added

@@ -1584,17 +1584,18 @@ impl BackendMap {
 
     pub fn set_health_check_config(&mut self, cluster_id: &str, config: Option<HealthCheckConfig>) {
         // The values kept for the previous configuration survive only when the
-        // new one names exactly the same headers: same count, order, names and
-        // full fingerprints (`ProtectedHeaderSet::satisfies`). A threshold or
-        // load-balancing update therefore keeps its probes; a cleared, reordered,
-        // foreign-epoch, malformed or merely same-named list drops the values, so
-        // a stale credential is never sent under new metadata.
+        // new one names exactly the same headers, reaches the backends the same
+        // way and still fits them (`ProtectedHeaderSet::authorizes`). A threshold
+        // or load-balancing update therefore keeps its probes; a cleared,
+        // reordered, foreign-epoch, malformed or merely same-named list, or
+        // another TLS client, drops the values, so a credential is never sent
+        // under new metadata nor to a backend it was not given for.
         let keeps_values = config.as_ref().is_some_and(|new| {
             !new.headers.is_empty()
                 && self
                     .protected_health_check_headers
                     .get(cluster_id)
-                    .is_some_and(|held| held.satisfies(&new.headers))
+                    .is_some_and(|held| held.authorizes(new))
         });
         if !keeps_values {
             self.protected_health_check_headers.remove(cluster_id);
@@ -5045,7 +5046,8 @@ mod backends_test {
                 .collect(),
             ..Default::default()
         };
-        (config, ProtectedHeaderSet::new(headers))
+        let held = ProtectedHeaderSet::issued_for(headers, &config);
+        (config, held)
     }
 
     fn test_key(byte: u8, epoch: u8) -> sozu_command::secret::FingerprintKey {

@@ -311,7 +311,9 @@
 //! names the headers with a keyed fingerprint, and a health check that names
 //! headers whose values the worker does not hold sends no probe. Each skipped
 //! probe is counted by the `health_check.missing_secret` metric; it is neither a
-//! success nor a failure and does not change the health of a backend.
+//! success nor a failure and does not change the health of a backend. A value is
+//! held for the transport it was given for: a check that then changes its mode,
+//! or the `tls` it verifies the backend with, loses it.
 //!
 //! The values reach a worker only through the protected transaction of
 //! [`protected_health_check`]: a `Prepare` order, the single carrier of the clear
