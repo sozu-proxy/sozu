@@ -71,16 +71,16 @@ Bump the version that the READMEs of the companion crates name: `crates/client/R
 The crates published from this repository, in mandatory dependency order, are:
 
 1. `crates/poule/` (`poule`) — MIT, vendored third party. **New since the crates moved in-tree.** `sozu-command-lib` and `sozu-lib` now depend on it by path *and* by `^<version>` req, so the version aligned to this release train must exist on crates.io before step 3 resolves. Publishing `poule` at a sozu version number is a deliberate consequence of that alignment: the crate's own 0.3.x line is abandoned.
-2. `crates/kawa/` (`kawa`) — Apache-2.0. `sozu-lib` depends on it the same way, so it must exist on crates.io before step 5. Its 0.7.x line is abandoned: the first release after the move publishes it at the sozu version number.
+2. `crates/kawa/` (`kawa`) — Apache-2.0. `sozu-lib` depends on it the same way, so it must exist on crates.io before step 6. Its 0.7.x line is abandoned: the first release after the move publishes it at the sozu version number.
 3. `crates/command/` (`sozu-command-lib`)
 4. `crates/client/` (`sozu-client`) — likewise abandoned its 0.7.x line; must precede the connectors, which carry a `^<version>` req on it.
-5. `crates/lib/` (`sozu-lib`)
-6. `crates/bin/` (`sozu`)
-7. the connectors, in any order among themselves: `crates/connectors/prometheus/`, `crates/connectors/pulsar/`, `crates/connectors/pki/`
+5. the connectors, in any order among themselves: `crates/connectors/prometheus/`, `crates/connectors/pulsar/`, `crates/connectors/pki/`. `sozu` has an optional dependency on `sozu-pulsar-connector`, and cargo refuses to publish a crate while a dependency, even an optional one, has no matching version on crates.io.
+6. `crates/lib/` (`sozu-lib`)
+7. `crates/bin/` (`sozu`)
 
 `crates/testing/e2e/` (`sozu-e2e`), `crates/testing/sim/` (`sozu-sim`) and `crates/testing/fuzz/` (`sozu-fuzz`) all carry `publish = false` and are never published.
 
-> **Decide before the next release:** the three connectors are applications, not libraries. If they are not meant to go to crates.io from this repo, give each `publish = false` and drop step 7 — but leave them in the preflight version check, since their `sozu-client`/`sozu-command-lib` reqs still have to resolve for a workspace build.
+> **Decide before the next release:** the Prometheus and PKI connectors are applications, not libraries. If they are not meant to go to crates.io from this repo, give each `publish = false` and remove it from step 5 — but leave them in the preflight version check, since their `sozu-client`/`sozu-command-lib` reqs still have to resolve for a workspace build. This choice lasts only as long as `sozu` does not depend on them. The Pulsar connector must be published, because `sozu` depends on it.
 
 Refresh both lockfiles through Cargo after the version changes:
 
