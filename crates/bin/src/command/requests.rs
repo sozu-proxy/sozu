@@ -31,11 +31,11 @@ use sozu_command_lib::{
         CertificatesByAddress, CertificatesWithFingerprints, CloseSessions, ClusterHashes,
         ClusterInformations, CustomHttpAnswers, Event, EventKind, FilteredMetrics, FrontendFilters,
         HardStop, HstsConfig, MetricDetail, MetricDetailStatus, MetricsConfiguration,
-        QueryCertificatesFilters, QueryHealthChecks, QueryMetricsOptions, Request, ResponseContent,
-        ResponseStatus, RunState, SetMetricDetail, SoftStop, Status, UpdateHttpListenerConfig,
-        UpdateHttpsListenerConfig, UpdateTcpListenerConfig, UpdateUdpListenerConfig, WorkerInfo,
-        WorkerInfos, WorkerMetrics, WorkerResponse, WorkerResponses, request::RequestType,
-        response_content::ContentType,
+        QueryCertificatesFilters, QueryHealthChecks, QueryMetricsOptions, ReplaceHttpFrontend,
+        Request, ResponseContent, ResponseStatus, RunState, SetMetricDetail, SoftStop, Status,
+        UpdateHttpListenerConfig, UpdateHttpsListenerConfig, UpdateTcpListenerConfig,
+        UpdateUdpListenerConfig, WorkerInfo, WorkerInfos, WorkerMetrics, WorkerResponse,
+        WorkerResponses, request::RequestType, response_content::ContentType,
     },
     proto::display::{format_request_type, forwarded_headers_label},
     sd_notify,
@@ -114,6 +114,8 @@ task_audit_tags! {
     TcpFrontendRemoved => "tcp_frontend_removed",
     UdpFrontendAdded => "udp_frontend_added",
     UdpFrontendRemoved => "udp_frontend_removed",
+    HttpFrontendReplaced => "http_frontend_replaced",
+    HttpsFrontendReplaced => "https_frontend_replaced",
     CertificateAdded => "certificate_added",
     CertificateRemoved => "certificate_removed",
     CertificateReplaced => "certificate_replaced",
@@ -680,6 +682,8 @@ pub(crate) fn is_mutating_verb(req: &RequestType) -> bool {
             | RequestType::RemoveTcpFrontend(_)
             | RequestType::RemoveUdpFrontend(_)
             | RequestType::ReplaceCertificate(_)
+            | RequestType::ReplaceHttpFrontend(_)
+            | RequestType::ReplaceHttpsFrontend(_)
             | RequestType::UpdateHttpListener(_)
             | RequestType::UpdateHttpsListener(_)
             | RequestType::UpdateHttpsListenerWithClientAuth(_)
@@ -885,6 +889,8 @@ impl Server {
             | RequestType::RemoveTcpFrontend(_)
             | RequestType::RemoveUdpFrontend(_)
             | RequestType::ReplaceCertificate(_)
+            | RequestType::ReplaceHttpFrontend(_)
+            | RequestType::ReplaceHttpsFrontend(_)
             | RequestType::UpdateHttpListener(_)
             | RequestType::UpdateHttpsListener(_)
             | RequestType::UpdateHttpsListenerWithClientAuth(_)
@@ -940,10 +946,6 @@ impl Server {
 
             RequestType::LaunchWorker(_) => {
                 client.finish_failure("LaunchWorker is not implemented");
-            }
-            // The proxies of the workers do not apply these orders yet.
-            RequestType::ReplaceHttpFrontend(_) | RequestType::ReplaceHttpsFrontend(_) => {
-                client.finish_failure("the replacement of a frontend is not implemented");
             }
             RequestType::ReturnListenSockets(_) => {
                 client.finish_failure("ReturnListenSockets is an internal worker upgrade request");
@@ -3329,6 +3331,32 @@ fn audit_entry_for(
                 extras: AuditExtras::default(),
             })
         }
+        RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend { frontend, .. }) => {
+            let (verb, counter) = audit_verb!("http_frontend_replaced");
+            Some(AuditEntry {
+                kind: Some(EventKind::FrontendReplaced),
+                verb,
+                counter,
+                target: format!("frontend:http:{}:{}", frontend.hostname, frontend.address),
+                cluster_id: frontend.cluster_id.clone(),
+                backend_id: None,
+                address: Some(frontend.address),
+                extras: AuditExtras::default(),
+            })
+        }
+        RequestType::ReplaceHttpsFrontend(ReplaceHttpFrontend { frontend, .. }) => {
+            let (verb, counter) = audit_verb!("https_frontend_replaced");
+            Some(AuditEntry {
+                kind: Some(EventKind::FrontendReplaced),
+                verb,
+                counter,
+                target: format!("frontend:https:{}:{}", frontend.hostname, frontend.address),
+                cluster_id: frontend.cluster_id.clone(),
+                backend_id: None,
+                address: Some(frontend.address),
+                extras: AuditExtras::default(),
+            })
+        }
         RequestType::RemoveTcpFrontend(frontend) => {
             let (verb, counter) = audit_verb!("tcp_frontend_removed");
             Some(AuditEntry {
@@ -3703,8 +3731,6 @@ fn audit_entry_for(
         | RequestType::QueryProtectedHealthCheckSupport(_) => None,
         // The main process does nothing for a client that sends these.
         RequestType::LaunchWorker(_)
-        | RequestType::ReplaceHttpFrontend(_)
-        | RequestType::ReplaceHttpsFrontend(_)
         | RequestType::ReturnListenSockets(_)
         | RequestType::ListenerHandoff(_)
         | RequestType::ProtectedHealthCheckOrder(_) => None,
@@ -4289,7 +4315,8 @@ fn validate_listener_request(request: &RequestType) -> Result<(), String> {
     .map_err(|listener_error| listener_error.to_string())
 }
 
-/// Master-side pre-validation for HTTP/HTTPS frontend-add requests (sozu#1313).
+/// Master-side pre-validation for the requests that add or replace an HTTP or
+/// HTTPS frontend (sozu#1313).
 ///
 /// `ConfigState` has no route-grammar check: `add_http_frontend` only converts
 /// the request (the sole failure being an out-of-range `position`), so a
@@ -4304,8 +4331,13 @@ fn validate_listener_request(request: &RequestType) -> Result<(), String> {
 ///
 /// The probe costs a `Router::new()` — two empty `Vec`s and a `TrieNode::root()`
 /// — plus exactly the work each worker would have done anyway, bounded by
-/// `MAX_HOSTNAME_LENGTH`. One probe per `Add{Http,Https}Frontend` on the
-/// control plane buys back N rejected fan-outs and N audit lines.
+/// `MAX_HOSTNAME_LENGTH`. One probe per `{Add,Replace}{Http,Https}Frontend` on
+/// the control plane buys back N rejected fan-outs and N audit lines.
+///
+/// A replacement is probed as an add: an empty router has no rule to replace,
+/// and whether the state holds the frontend is for `ConfigState::dispatch` to
+/// say. An `hsts` policy on a plain-HTTP replacement, which the probe does not
+/// look at and which every worker refuses, is refused here too.
 ///
 /// It covers, in the worker's own order: the hostname length bound before any
 /// parse, the path rule, the `DomainRule` parse, the route-table trie grammar
@@ -4329,6 +4361,12 @@ fn validate_frontend_request(request: &RequestType) -> Result<(), String> {
         | RequestType::AddHttpsFrontendWithAnswer(front)
         | RequestType::AddHttpsFrontendWithPriority(front)
         | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => front,
+        RequestType::ReplaceHttpFrontend(replace) if replace.frontend.hsts.is_some() => {
+            return Err("HSTS is only valid on HTTPS frontends (RFC 6797 §7.2)".to_owned());
+        }
+        RequestType::ReplaceHttpFrontend(replace) | RequestType::ReplaceHttpsFrontend(replace) => {
+            &replace.frontend
+        }
         _ => return Ok(()),
     };
     let front = front
@@ -9173,8 +9211,8 @@ mod frontend_validation_tests {
     use sozu_command_lib::{
         config::ListenerBuilder,
         proto::command::{
-            PathRule, PathRuleKind, RequestHttpFrontend, RulePosition, SocketAddress,
-            request::RequestType,
+            HstsConfig, PathRule, PathRuleKind, ReplaceHttpFrontend, RequestHttpFrontend,
+            RulePosition, SocketAddress, request::RequestType,
         },
         state::ConfigState,
     };
@@ -9416,6 +9454,49 @@ mod frontend_validation_tests {
                         "{name}: priority {priority} must pass"
                     );
                 }
+            }
+        }
+    }
+
+    /// The new frontend of a replacement is held to the rules of an add, and to those of
+    /// the workers on HSTS, before anything changes: whatever the policy says, a worker
+    /// refuses it on plain HTTP (sozu-proxy/sozu#2181).
+    ///
+    /// To SEE THIS RED: in `validate_frontend_request`, take one of the two replacements
+    /// out, or drop the arm that looks at `hsts`.
+    #[test]
+    fn a_malformed_replacement_is_rejected_before_commit() {
+        let with = |hostname: &str, hsts: Option<HstsConfig>| ReplaceHttpFrontend {
+            frontend: RequestHttpFrontend {
+                hsts,
+                ..frontend(hostname)
+            },
+            current_cluster_id: None,
+        };
+        let hsts = |enabled| {
+            Some(HstsConfig {
+                enabled: Some(enabled),
+                ..HstsConfig::default()
+            })
+        };
+        for origin in [RequestOrigin::Authored, RequestOrigin::Replayed] {
+            for build in [
+                RequestType::ReplaceHttpFrontend as fn(ReplaceHttpFrontend) -> RequestType,
+                RequestType::ReplaceHttpsFrontend,
+            ] {
+                let reason = validate_request(&build(with(INCIDENT_HOSTNAME, None)), origin)
+                    .expect_err("the hostname has no meaning");
+                assert!(!reason.contains(INCIDENT_HOSTNAME), "{reason}");
+                assert!(validate_request(&build(with("example.com", None)), origin).is_ok());
+            }
+            for enabled in [false, true] {
+                let front = with("example.com", hsts(enabled));
+                let http = RequestType::ReplaceHttpFrontend(front.to_owned());
+                let reason = validate_request(&http, origin).expect_err("plain HTTP");
+                assert!(reason.contains("HSTS"), "{reason}");
+                assert!(!reason.contains("example.com"), "{reason}");
+                let https = RequestType::ReplaceHttpsFrontend(front);
+                assert!(validate_request(&https, origin).is_ok());
             }
         }
     }

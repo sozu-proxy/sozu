@@ -147,6 +147,7 @@ fn event_kind_label(kind: EventKind) -> &'static str {
         EventKind::HealthCheckUnhealthy => "HEALTH_CHECK_UNHEALTHY",
         EventKind::ClusterRecovered => "CLUSTER_RECOVERED",
         EventKind::MetricDetailChanged => "METRIC_DETAIL_CHANGED",
+        EventKind::FrontendReplaced => "FRONTEND_REPLACED",
     }
 }
 

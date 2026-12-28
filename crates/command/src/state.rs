@@ -246,17 +246,24 @@ impl Undo {
     }
 }
 
+/// Whether two frontends, or a frontend and an order, name one cluster. An absent one
+/// and an empty one, which a client can send, both stand for no cluster.
+fn is_same_cluster(one: Option<&str>, other: Option<&str>) -> bool {
+    one.unwrap_or_default() == other.unwrap_or_default()
+}
+
 /// The stored frontend that `replace` may replace: the one under its route key, if it
 /// routes to the cluster of the new one already, or to the cluster that the order names
-/// as the current one. An absent cluster and an empty one are the same.
+/// as the current one ([`is_same_cluster`]).
 fn replaceable<'a>(
     fronts: &'a BTreeMap<String, HttpFrontend>,
     replace: &ReplaceHttpFrontend,
 ) -> Option<&'a HttpFrontend> {
     fronts.get(&replace.frontend.to_string()).filter(|stored| {
-        let held = stored.cluster_id.as_deref().unwrap_or_default();
-        held == replace.frontend.cluster_id.as_deref().unwrap_or_default()
-            || replace.current_cluster_id.as_deref() == Some(held)
+        let held = stored.cluster_id.as_deref();
+        let current = replace.current_cluster_id.as_deref();
+        is_same_cluster(held, replace.frontend.cluster_id.as_deref())
+            || current.is_some_and(|current| is_same_cluster(held, Some(current)))
     })
 }
 
@@ -1010,7 +1017,9 @@ impl ConfigState {
             | RequestType::RemoveHttpFrontendWithHeaderPredicates(selector) => self
                 .http_fronts
                 .get(&selector.to_string())
-                .filter(|stored| stored.cluster_id.as_deref() == selector.cluster_id.as_deref())
+                .filter(|stored| {
+                    is_same_cluster(stored.cluster_id.as_deref(), selector.cluster_id.as_deref())
+                })
                 .cloned()
                 .map(RequestHttpFrontend::from)
                 .map(RequestType::add_http_frontend),
@@ -1018,7 +1027,9 @@ impl ConfigState {
             | RequestType::RemoveHttpsFrontendWithHeaderPredicates(selector) => self
                 .https_fronts
                 .get(&selector.to_string())
-                .filter(|stored| stored.cluster_id.as_deref() == selector.cluster_id.as_deref())
+                .filter(|stored| {
+                    is_same_cluster(stored.cluster_id.as_deref(), selector.cluster_id.as_deref())
+                })
                 .cloned()
                 .map(RequestHttpFrontend::from)
                 .map(RequestType::add_https_frontend),
@@ -1271,10 +1282,9 @@ impl ConfigState {
             _ => return,
         };
         let key = selector.to_string();
-        if let Some(stored) = fronts
-            .get(&key)
-            .filter(|stored| stored.cluster_id.as_deref() == selector.cluster_id.as_deref())
-        {
+        if let Some(stored) = fronts.get(&key).filter(|stored| {
+            is_same_cluster(stored.cluster_id.as_deref(), selector.cluster_id.as_deref())
+        }) {
             selector.position = stored.position.into();
         }
         debug_assert_eq!(
@@ -3011,7 +3021,9 @@ impl ConfigState {
         // it belongs to the cluster the removal names, or a late removal for
         // the first cluster would evict the second one's route.
         match fronts.get(&key) {
-            Some(stored) if stored.cluster_id.as_deref() == front.cluster_id.as_deref() => {
+            Some(stored)
+                if is_same_cluster(stored.cluster_id.as_deref(), front.cluster_id.as_deref()) =>
+            {
                 if segments.is_empty() && !regex_segments(stored).is_empty() {
                     number_inherited_segments(fronts, order, segments, others, next_order);
                 }
@@ -18544,6 +18556,61 @@ pub(crate) mod tests {
                     "{context}"
                 );
                 assert_eq!(replayed_paths(&state, https), ["/other"], "{context}");
+            }
+        }
+    }
+
+    /// A raw order can name the absent cluster `""`. The frontend that it leaves is still
+    /// the one that a removal without a cluster names, be it the undo of the replacement
+    /// after the old cluster went, or the order of a client; and a removal that names
+    /// `""` takes a frontend without a cluster (sozu-proxy/sozu#2181).
+    ///
+    /// To SEE THIS RED: compare the clusters with `==` in
+    /// `ConfigState::remove_frontend_from`: `NotFound`. Or in the arms of the removals in
+    /// `ConfigState::rollback_for`, or in `ConfigState::align_frontend_removal`.
+    #[test]
+    fn a_frontend_with_an_empty_cluster_is_one_without_a_cluster() {
+        for https in [false, true] {
+            let front = RequestHttpFrontend {
+                position: RulePosition::Pre.into(),
+                ..regex_test_front(https, "a.test", PathRule::prefix("/"))
+            };
+            let mut state = state_with_two_clusters();
+            dispatch_ok(&mut state, add_front(https, &front));
+            let order = replace_front(https, &on_cluster(&front, Some("")), Some("cluster_1"));
+            let mut undo = state
+                .undo_for(&order)
+                .expect("a replacement has an inverse");
+            dispatch_ok(&mut state, order);
+            dispatch_ok(
+                &mut state,
+                RequestType::RemoveCluster("cluster_1".to_owned()),
+            );
+            undo.drop_replaced_frontend_of("cluster_1");
+            assert!(state.undo(&undo).expect("it is taken back").is_some());
+            assert!(stored_fronts(&state, https).is_empty());
+
+            for (stored, named) in [(None, Some("")), (Some(""), None)] {
+                let context = format!("{stored:?}, then {named:?}, HTTPS: {https}");
+                let stored = on_cluster(&front, stored);
+                dispatch_ok(&mut state, add_front(https, &stored));
+                let mut removal = remove_front(
+                    https,
+                    &RequestHttpFrontend {
+                        position: RulePosition::Tree.into(),
+                        ..on_cluster(&front, named)
+                    },
+                );
+                state.align_frontend_removal(&mut removal);
+                let on_its_position = remove_front(https, &on_cluster(&front, named));
+                assert_eq!(removal, on_its_position, "{context}");
+                assert_eq!(
+                    state.rollback_for(&removal),
+                    Some(add_front(https, &stored).into()),
+                    "{context}"
+                );
+                dispatch_ok(&mut state, removal);
+                assert!(stored_fronts(&state, https).is_empty(), "{context}");
             }
         }
     }

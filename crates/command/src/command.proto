@@ -2612,6 +2612,9 @@ enum EventKind {
     // `metric_detail_changed_worker_local`, and forwards it to the
     // subscribers.
     METRIC_DETAIL_CHANGED = 30;
+    // An HTTP or HTTPS frontend was replaced in place (ReplaceHttpFrontend).
+    // `cluster_id` is the cluster of the new one.
+    FRONTEND_REPLACED = 31;
 }
 
 message ClusterHashes {

@@ -7,7 +7,9 @@ use std::{
 
 use sozu_command_lib::{
     listener_key::ListenerKey,
-    proto::command::{AddBackend, ListenerType, RemoveBackend, request::RequestType},
+    proto::command::{
+        AddBackend, ListenerType, RemoveBackend, ReplaceHttpFrontend, request::RequestType,
+    },
     state::ConfigState,
 };
 
@@ -97,9 +99,12 @@ fn names(request: &RequestType) -> Vec<String> {
             "backend {cluster_id}/{backend_id} at {}",
             SocketAddr::from(*address)
         )],
-        RequestType::AddHttpFrontend(front) | RequestType::RemoveHttpFrontend(front) => {
-            vec![format!("Http frontend {front}")]
-        }
+        RequestType::AddHttpFrontend(front)
+        | RequestType::AddHttpFrontendWithPriority(front)
+        | RequestType::RemoveHttpFrontend(front)
+        | RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend {
+            frontend: front, ..
+        }) => vec![format!("Http frontend {front}")],
         RequestType::AddTcpFrontend(front) | RequestType::RemoveTcpFrontend(front) => {
             vec![format!(
                 "Tcp frontend {} {:?}",
@@ -189,6 +194,8 @@ pub enum Undo {
 pub fn subject(request: &RequestType, is_replayed: bool) -> Option<(String, Undo)> {
     let undo = match request {
         RequestType::AddHttpFrontend(_)
+        | RequestType::AddHttpFrontendWithPriority(_)
+        | RequestType::ReplaceHttpFrontend(_)
         | RequestType::AddTcpFrontend(_)
         | RequestType::AddUdpFrontend(_)
         | RequestType::AddHttpListener(_)
@@ -221,7 +228,8 @@ pub fn clusters(objects: &Objects) -> BTreeMap<&str, Vec<&RequestType>> {
         let cluster = match request {
             RequestType::AddCluster(cluster) => Some(&cluster.cluster_id),
             RequestType::AddBackend(backend) => Some(&backend.cluster_id),
-            RequestType::AddHttpFrontend(front) => front.cluster_id.as_ref(),
+            RequestType::AddHttpFrontend(front)
+            | RequestType::AddHttpFrontendWithPriority(front) => front.cluster_id.as_ref(),
             RequestType::AddTcpFrontend(front) => Some(&front.cluster_id),
             RequestType::AddUdpFrontend(front) => Some(&front.cluster_id),
             _ => None,

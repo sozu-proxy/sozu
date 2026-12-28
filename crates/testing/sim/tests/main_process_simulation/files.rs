@@ -11,9 +11,9 @@ use sozu_command_lib::{
     config::Config,
     proto::command::{
         ActivateListener, AddBackend, Cluster, DeactivateListener, HttpListenerConfig,
-        ListenerType, PathRule, RemoveBackend, RemoveListener, Request, RequestHttpFrontend,
-        RequestTcpFrontend, RequestUdpFrontend, RulePosition, SocketAddress, TcpListenerConfig,
-        UdpListenerConfig, UpdateHttpListenerConfig, UpdateTcpListenerConfig,
+        ListenerType, PathRule, RemoveBackend, RemoveListener, ReplaceHttpFrontend, Request,
+        RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend, RulePosition, SocketAddress,
+        TcpListenerConfig, UdpListenerConfig, UpdateHttpListenerConfig, UpdateTcpListenerConfig,
         UpdateUdpListenerConfig, WorkerRequest, request::RequestType,
     },
 };
@@ -206,7 +206,7 @@ pub fn draw_change(machine: &Machine, rng: &mut Rng) -> RequestType {
     let backend_address = SocketAddress::new_v4(10, 0, 0, 1, 80);
     // A patch does not say on which interface its listener is.
     let patches = if interface.is_some() { 0 } else { 3 };
-    match rng.weighted(&[4, 2, 4, 2, 6, 6, 3, 3, 3, 3, 6, 3, 6, 3, patches]) {
+    match rng.weighted(&[4, 2, 4, 2, 6, 6, 3, 3, 3, 3, 6, 3, 6, 3, 6, patches]) {
         Some(0) => RequestType::AddCluster(Cluster {
             cluster_id: cluster,
             sticky_session: rng.chance(1, 2),
@@ -263,6 +263,15 @@ pub fn draw_change(machine: &Machine, rng: &mut Rng) -> RequestType {
             proxy: proxy.into(),
             interface,
             ..Default::default()
+        }),
+        // The order may name a cluster that the route is not in.
+        Some(14) => RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend {
+            frontend: RequestHttpFrontend {
+                required_auth: rng.chance(1, 2).then_some(true),
+                priority: rng.chance(1, 4).then_some(1),
+                ..http_front
+            },
+            current_cluster_id: rng.pick(&CLUSTERS).map(|cluster| (*cluster).to_owned()),
         }),
         _ => {
             let front_timeout = rng.pick(&[20, 40, 80]).copied();

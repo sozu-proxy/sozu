@@ -417,8 +417,8 @@ Steps:
    - mutating verbs that also need worker fan-out
      (`AddCluster`, `Add*Frontend`, `Add*Listener`, `AddCertificate`,
      `RemoveBackend`, `Update*Listener`, `ReplaceCertificate`,
-     `ConfigureMetrics`, …) go through `worker_request`
-     (`requests.rs`) which records a `WorkerTask` and sends to
+     `ReplaceHttpFrontend`, `ReplaceHttpsFrontend`, `ConfigureMetrics`,
+     …) go through `worker_request` (`requests.rs`) which records a `WorkerTask` and sends to
      every running worker;
    - query verbs (`QueryClusters*`, `QueryCertificatesFromWorkers`,
      `QueryMetrics`, …) go through `query_clusters` / `query_metrics` /
@@ -551,11 +551,18 @@ save can also remove a frontend. That entry is reverted as a live removal is:
 that no worker could open stays active in the state, so the workers that start later
 try again.
 
+The replacement of an HTTP or HTTPS frontend is undone by the replacement that gives
+the old frontend back. The order does not carry it, so its inverse comes from
+`ConfigState::undo_for` too, on every path. Before the state takes the order,
+`validate_frontend_request` (`requests.rs`) holds the new frontend to the rules of an
+add, and refuses an `hsts` policy on plain HTTP, as every worker would.
+
 The place of an HTTP or HTTPS frontend among the others decides which rule answers a
-request, and an add puts it last. The inverse of a removal therefore comes with the
-place that the frontend had (`Undo`, `crates/command/src/state.rs`), and
-`ConfigState::undo` gives it back. A worker does the same with its own state when it
-refuses the removal (`Server::finish_proxy_order`, `crates/lib/src/server.rs`).
+request, and an add puts it last. The inverse of a removal or of a replacement
+therefore comes with the place that the frontend had (`Undo`,
+`crates/command/src/state.rs`), and `ConfigState::undo` gives it back. A worker does
+the same with its own state when it refuses the order (`Server::finish_proxy_order`,
+`crates/lib/src/server.rs`).
 
 An inverse is the exact undo of its order only while that order is the newest
 change to its object: it is captured against the state as it stood when the
@@ -586,14 +593,17 @@ nothing undoes registers too when it changes a listener
 the activation of a listener that listens already. A worker that accepts one of
 them holds that listener, or no longer does, whatever became of its add. The
 removal of a cluster takes its frontends along, so `RollbackLedger::cluster_removed`
-drops the inverses that would put one of them back. The state that holds an order
+drops the inverses that would add one of them back, and turns those of the
+replacements that would give one back into the removal of the new frontend
+(`Undo::drop_replaced_frontend_of`). When the new frontend went with its own cluster
+instead, `ConfigState::undo` adds the old one back. The state that holds an order
 in flight also reaches workers that nobody sent the order to: one that starts from
 it, and one that is made to listen on every active listener
 (`Server::have_worker_listen`). The ledger names them (`Unwind::carriers`), and the
 revert goes to them as an order that no client waits for (`undo_on_carriers`,
-`requests.rs`). It is the inverse alone: such a worker has a frontend that comes back
-behind the others, until it is replaced. A replay that
-`load_state` cancels gives its claims back with `Server::cancel_task`. A main
+`requests.rs`). They get what the state applied, and not the place: on such a worker a
+frontend that comes back is behind the others, until the worker is replaced. A replay
+that `load_state` cancels gives its claims back with `Server::cancel_task`. A main
 upgrade hands the ledger over (`UpgradeSnapshot::rollbacks`, `upgrade.rs`), and each
 task its claims, so the next main process undoes what is in flight as this one would
 have. A task restored from a main process that did not hand them over holds no claim

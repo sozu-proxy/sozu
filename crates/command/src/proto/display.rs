@@ -1959,6 +1959,7 @@ fn event_kind_name(kind: EventKind) -> &'static str {
         EventKind::HealthCheckUnhealthy => "health check: backend unhealthy",
         EventKind::ClusterRecovered => "cluster recovered",
         EventKind::MetricDetailChanged => "metric detail changed",
+        EventKind::FrontendReplaced => "frontend replaced",
     }
 }
 
