@@ -43,8 +43,8 @@
 //! added: a listener patch, the removal of a listener, the activation of one that
 //! listens already. It registers all the same ([`RollbackLedger::watch`]), or the
 //! workers that accepted it would keep a listener that the main process forgets.
-//! The removal of a cluster takes its frontends along, so the orders that would
-//! put one of them back have nothing left to undo
+//! The removal of a cluster takes its frontends along, so the undo of an older
+//! removal, or of a replacement, must not put one of them back
 //! ([`RollbackLedger::cluster_removed`]).
 //!
 //! The state that holds an order in flight also goes to workers: to one that
@@ -92,7 +92,9 @@ use crate::command::{
 /// payload under the `Remove` variant). Upsert verbs (`AddCluster`, `AddBackend`, which
 /// replace a prior value in place) and certificates would need the prior value
 /// captured to revert correctly, so they are deliberately NOT covered and keep
-/// today's best-effort behavior; every other request returns `None`.
+/// today's best-effort behavior; every other request returns `None`. The removal
+/// and the replacement of a frontend need it too: the callers that undo them ask
+/// `ConfigState::undo_for`, before the state takes the order.
 ///
 /// `ReplaceCertificate` (sozu-proxy/sozu#1404) is one of those certificate
 /// verbs, named explicitly here because it is easy to mistake for an `Add`:
@@ -322,9 +324,13 @@ impl RollbackLedger {
     }
 
     /// The cluster `cluster_id` was removed, which nothing undoes: its frontends
-    /// went with it, and the undo of an older removal must not bring one back.
+    /// went with it, and the undo of an older removal must not bring one back. That
+    /// of an older replacement must not either: it only takes the new frontend away.
     pub(crate) fn cluster_removed(&mut self, cluster_id: &str) {
         for owed in self.stacks.values_mut().flatten() {
+            if let Some(inverse) = &mut owed.inverse {
+                inverse.drop_replaced_frontend_of(cluster_id);
+            }
             owed.inverse
                 .take_if(|inverse| adds_a_frontend_to(&inverse.request, cluster_id));
         }
@@ -1180,6 +1186,7 @@ pub(super) mod order_tests {
     //! state it leaves: the main process, its command channels and its tasks are
     //! the real ones, on a scripted clock.
     use std::{
+        collections::BTreeMap,
         fs::File,
         io::Write,
         path::{Path, PathBuf},
@@ -1194,13 +1201,14 @@ pub(super) mod order_tests {
         config::Config,
         proto::command::{
             ActivateListener, Cluster, DeactivateListener, HeaderMatchKind, HeaderPredicate,
-            HttpListenerConfig, ListenerType, MetricDetail, MetricDetailStatus, RedirectPolicy,
-            RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend, Response, ResponseContent,
-            ResponseStatus, RunState, SetMetricDetail, SocketAddress, UpdateHttpListenerConfig,
-            WorkerMetricDetailStatus, WorkerRequest, WorkerResponse, request::RequestType,
-            response_content::ContentType,
+            HttpListenerConfig, ListenerType, MetricDetail, MetricDetailStatus, PathRule,
+            RedirectPolicy, ReplaceHttpFrontend, RequestHttpFrontend, RequestTcpFrontend,
+            RequestUdpFrontend, Response, ResponseContent, ResponseStatus, RulePosition, RunState,
+            SetMetricDetail, SocketAddress, UpdateHttpListenerConfig, WorkerMetricDetailStatus,
+            WorkerRequest, WorkerResponse, request::RequestType, response_content::ContentType,
         },
         ready::Ready,
+        response::HttpFrontend,
         state::ConfigState,
     };
     use sozu_lib::metrics::names;
@@ -2136,6 +2144,411 @@ pub(super) mod order_tests {
         }
     }
 
+    /// The replacement of `front`, among the HTTPS frontends when `https`, that the
+    /// cluster `current` had.
+    fn replace(https: bool, front: &RequestHttpFrontend, current: &str) -> RequestType {
+        let order = ReplaceHttpFrontend {
+            frontend: front.to_owned(),
+            current_cluster_id: Some(current.to_owned()),
+        };
+        if https {
+            RequestType::ReplaceHttpsFrontend(order)
+        } else {
+            RequestType::ReplaceHttpFrontend(order)
+        }
+    }
+
+    /// [`frontend`], on the cluster `cluster_id`.
+    fn routed_to(hostname: &str, cluster_id: &str) -> RequestHttpFrontend {
+        RequestHttpFrontend {
+            cluster_id: Some(cluster_id.to_owned()),
+            ..frontend(hostname)
+        }
+    }
+
+    fn add_cluster(cluster_id: &str) -> RequestType {
+        RequestType::AddCluster(Cluster {
+            cluster_id: cluster_id.to_owned(),
+            ..Cluster::default()
+        })
+    }
+
+    /// What happens in [`every_ending_leaves_the_kept_history`]: the client sends the order
+    /// of this index, the cluster of this index goes, or the order of this index ends.
+    #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+    enum Happening {
+        Sent(usize),
+        ClusterRemoved(usize),
+        Ended { order: usize, kept: bool },
+    }
+
+    /// One way to get somewhere in [`every_ending_leaves_the_kept_history`].
+    #[derive(Default)]
+    struct Past {
+        happenings: Vec<Happening>,
+        state: ConfigState,
+        ledger: RollbackLedgerSnapshot,
+        /// How many orders were sent.
+        sent: usize,
+        /// The claims of the orders that the state accepted, until they end.
+        in_flight: BTreeMap<usize, RollbackTicket>,
+        undone: Vec<Happening>,
+        kept: Vec<Happening>,
+    }
+
+    impl Past {
+        /// What may come next, of `total` orders. The removal of a cluster matters to the
+        /// orders in flight only.
+        fn next(&self, total: usize) -> Vec<Happening> {
+            let mut next = Vec::new();
+            if self.sent < total {
+                next.push(Happening::Sent(self.sent));
+            }
+            for &order in self.in_flight.keys() {
+                next.extend([false, true].map(|kept| Happening::Ended { order, kept }));
+            }
+            if !self.in_flight.is_empty() {
+                let removals = [0, 1].map(Happening::ClusterRemoved).into_iter();
+                next.extend(removals.filter(|removal| !self.kept.contains(removal)));
+            }
+            next
+        }
+
+        /// `happening` comes next, `order` being the one that it is about. The ledger has
+        /// gone through a handover between two main processes.
+        fn then(&self, happening: Happening, order: RequestType) -> Self {
+            let handed_over = serde_json::to_value(&self.ledger)
+                .and_then(serde_json::from_value)
+                .expect("a snapshot");
+            let mut ledger = RollbackLedger::restore(handed_over).expect("a ledger");
+            let mut next = Self {
+                happenings: [self.happenings.as_slice(), &[happening]].concat(),
+                state: self.state.to_owned(),
+                ledger: RollbackLedgerSnapshot::default(),
+                sent: self.sent,
+                in_flight: self.in_flight.to_owned(),
+                undone: self.undone.to_owned(),
+                kept: self.kept.to_owned(),
+            };
+            match happening {
+                Happening::Sent(index) => {
+                    next.sent += 1;
+                    let undo = next.state.undo_for(&order);
+                    if next.state.dispatch(&order.into()).is_ok() {
+                        let undo = undo.expect("a frontend has an inverse");
+                        let ticket = ledger.owe_undo(undo).expect("a frontend has a key");
+                        next.in_flight.insert(index, ticket);
+                        next.kept.push(happening);
+                    }
+                }
+                Happening::ClusterRemoved(_) => {
+                    if let RequestType::RemoveCluster(cluster_id) = &order {
+                        ledger.cluster_removed(cluster_id);
+                    }
+                    next.state.dispatch(&order.into()).expect("a cluster");
+                    next.kept.push(happening);
+                }
+                Happening::Ended { order, kept } => {
+                    let ticket = next.in_flight.remove(&order).expect("a claim");
+                    for unwind in ledger.settle(ticket, !kept) {
+                        let applied = next.state.undo(&unwind.inverse);
+                        assert!(applied.is_ok(), "{applied:?}, {:?}", next.happenings);
+                    }
+                    if !kept {
+                        next.undone.push(Happening::Sent(order));
+                    }
+                    let is_sent = |past: &Happening| matches!(past, Happening::Sent(_));
+                    while let Some(newest) = next.kept.iter().rposition(is_sent)
+                        && next.undone.contains(&next.kept[newest])
+                    {
+                        next.kept.remove(newest);
+                    }
+                }
+            }
+            assert_eq!(ledger.live_tickets() == 0, next.in_flight.is_empty());
+            next.ledger = ledger.snapshot();
+            next
+        }
+    }
+
+    /// A frontend is added, replaced and removed, and each order ends at any time after
+    /// it, kept or undone, while the clusters of the frontend go at any time. After each
+    /// step the state holds what the kept history gives on an empty one, in the same
+    /// order (sozu-proxy/sozu#2181).
+    ///
+    /// The kept history: an undone order leaves it once every newer order on the
+    /// frontend has left it too. Under a kept one it stays, because the workers that took
+    /// the newer order went on from there. The removal of a cluster is never undone: it
+    /// stays where it is, and takes the frontend that the history then has. So a
+    /// replacement undone after the new cluster went gives the old frontend back, and
+    /// undone after the old one went leaves nothing.
+    ///
+    /// The ledger goes through its handover between two main processes before each end,
+    /// and no undo is refused.
+    ///
+    /// TO SEE THIS RED: in [`RollbackLedger::cluster_removed`], delete the call of
+    /// `Undo::drop_replaced_frontend_of`. Or in `RollbackLedger::settle`, release an
+    /// order without looking at the newer ones. Or take a replacement out of
+    /// `rollback_key`, or have `ConfigState::undo` forget the place of the frontend
+    /// (`crates/command/src/state.rs`).
+    #[test]
+    fn every_ending_leaves_the_kept_history() {
+        const CLUSTERS: [&str; 2] = ["cluster_1", "cluster_2"];
+        // The segments of the hostnames are tried in the order of their numbers, and
+        // "/b+/" is between the two others. The rules of one hostname are in the order of
+        // their priority, then of their arrival.
+        const HOSTNAME: &str = "/b+/.example.com";
+        let on = |cluster: usize| routed_to(HOSTNAME, CLUSTERS[cluster]);
+        let changed = |cluster: usize| RequestHttpFrontend {
+            priority: Some(5),
+            required_auth: Some(true),
+            ..on(cluster)
+        };
+        let sibling = |hostname: &str, path: &str, priority| RequestHttpFrontend {
+            path: PathRule::prefix(path.to_owned()),
+            priority,
+            ..routed_to(hostname, "others")
+        };
+        let before = [
+            sibling("/a+/.example.com", "/", None),
+            sibling(HOSTNAME, "/before", None),
+        ];
+        let after = [
+            sibling(HOSTNAME, "/first", Some(5)),
+            sibling(HOSTNAME, "/after", None),
+            sibling("/c+/.example.com", "/", None),
+        ];
+
+        for https in [false, true] {
+            let add = |front| {
+                if https {
+                    RequestType::add_https_frontend(front)
+                } else {
+                    RequestType::add_http_frontend(front)
+                }
+            };
+            let remove = |cluster| {
+                if https {
+                    RequestType::remove_https_frontend(on(cluster))
+                } else {
+                    RequestType::remove_http_frontend(on(cluster))
+                }
+            };
+            let replace = |front, current: usize| replace(https, front, CLUSTERS[current]);
+            // Whether the frontend is there first, on the first cluster, then the orders.
+            for (is_held, orders) in [
+                (false, vec![add(on(0)), replace(&changed(1), 0)]),
+                (true, vec![replace(&changed(1), 0), remove(1)]),
+                (true, vec![replace(&on(1), 0), remove(1), add(on(0))]),
+                (true, vec![replace(&changed(0), 0), remove(0), add(on(0))]),
+                (true, vec![replace(&on(1), 0), replace(&changed(1), 1)]),
+                (true, vec![replace(&changed(0), 0), replace(&on(1), 0)]),
+                (true, vec![replace(&changed(1), 0), replace(&on(0), 1)]),
+                (false, vec![add(on(0)), replace(&changed(1), 0), remove(1)]),
+            ] {
+                let mut start: Vec<_> = CLUSTERS.map(add_cluster).into();
+                start.extend(before.to_owned().map(add));
+                start.extend(is_held.then(|| add(on(0))));
+                start.extend(after.to_owned().map(add));
+                let mut held = ConfigState::new();
+                for order in start {
+                    held.dispatch(&order.into()).expect("a frontend");
+                }
+                let order_of = |happening: &Happening| match *happening {
+                    Happening::ClusterRemoved(cluster) => {
+                        RequestType::RemoveCluster(CLUSTERS[cluster].to_owned())
+                    }
+                    Happening::Sent(order) | Happening::Ended { order, .. } => {
+                        orders[order].to_owned()
+                    }
+                };
+                let fronts = |state: &ConfigState| -> Vec<_> {
+                    let http = state.http_fronts_in_replay_order(None);
+                    let https = state.https_fronts_in_replay_order(None);
+                    http.chain(https).cloned().collect()
+                };
+                // What each kept history gives.
+                let mut expected = BTreeMap::new();
+                let mut pasts = vec![Past {
+                    state: held.to_owned(),
+                    ..Past::default()
+                }];
+                while let Some(past) = pasts.pop() {
+                    for happening in past.next(orders.len()) {
+                        let next = past.then(happening, order_of(&happening));
+                        let expected = expected.entry(next.kept.to_owned()).or_insert_with(|| {
+                            let mut state = held.to_owned();
+                            for order in next.kept.iter().map(order_of) {
+                                state
+                                    .dispatch(&order.into())
+                                    .expect("an order that the state accepted");
+                            }
+                            fronts(&state)
+                        });
+                        assert_eq!(
+                            fronts(&next.state),
+                            *expected,
+                            "HTTPS: {https}, {orders:?}, {:?}",
+                            next.happenings
+                        );
+                        pasts.push(next);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A replacement that no worker accepted is undone, whether they refuse it or say
+    /// nothing, and whether a client or a file gave it: the old frontend is back, at its
+    /// place, and the client is told that the order failed. One worker that took it keeps
+    /// it (sozu-proxy/sozu#2181).
+    ///
+    /// TO SEE THIS RED: ask [`compute_rollback`] for the inverse of an order in
+    /// `worker_request` or in `apply_saved_entry` (`crates/bin/src/command/requests.rs`):
+    /// it has none for a replacement, and the new frontend stays.
+    #[test]
+    fn a_replacement_that_no_worker_took_is_undone() {
+        let (ok, failure) = (Some(ResponseStatus::Ok), Some(ResponseStatus::Failure));
+        for https in [false, true] {
+            for replayed in [false, true] {
+                for (answers, is_kept) in [
+                    ([failure, failure], false),
+                    ([None, None], false),
+                    ([ok, failure], true),
+                    ([ok, None], true),
+                ] {
+                    let mut main = Supervised::with_workers(2);
+                    // The `PRE` rules of an address are in the order of their arrival.
+                    let rule = |hostname: &str, cluster_id: &str| RequestHttpFrontend {
+                        position: RulePosition::Pre.into(),
+                        ..routed_to(hostname, cluster_id)
+                    };
+                    for hostname in ["a.example.com", "b.example.com"] {
+                        let front = rule(hostname, "cluster_1");
+                        main.order(if https {
+                            RequestType::add_https_frontend(front)
+                        } else {
+                            RequestType::add_http_frontend(front)
+                        });
+                    }
+                    for worker in 0..2 {
+                        main.answer(worker, ResponseStatus::Ok);
+                    }
+                    let rules = |main: &Supervised| -> Vec<_> {
+                        let state = &main.hub.state;
+                        let fronts = state
+                            .http_fronts_in_replay_order(None)
+                            .chain(state.https_fronts_in_replay_order(None));
+                        fronts
+                            .map(|front| (front.hostname.to_owned(), front.cluster_id.to_owned()))
+                            .collect()
+                    };
+                    let before = rules(&main);
+
+                    // A new priority moves the rule too.
+                    let new = RequestHttpFrontend {
+                        priority: Some(-1),
+                        ..rule("a.example.com", "cluster_2")
+                    };
+                    let order = replace(https, &new, "cluster_1");
+                    if replayed {
+                        main.replay_as_written(std::slice::from_ref(&order));
+                    } else {
+                        main.order(order.to_owned());
+                    }
+                    let in_flight = rules(&main);
+                    assert_ne!(in_flight, before);
+                    for (worker, answer) in answers.into_iter().enumerate() {
+                        let orders = main.received(worker);
+                        assert_eq!(orders.len(), 1);
+                        assert_eq!(orders[0].content.request_type, Some(order.to_owned()));
+                        if let Some(status) = answer {
+                            main.answer_to(worker, orders, status);
+                        }
+                    }
+                    main.wait(TIMEOUT + PER_ENTRY + TICK);
+
+                    assert_eq!(rules(&main), if is_kept { in_flight } else { before });
+                    assert_eq!(main.last_answer().status, ResponseStatus::Failure as i32);
+                    assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+                }
+            }
+        }
+    }
+
+    /// A worker starts while a replacement is in flight, with the new frontend. When the
+    /// replacement is undone, this worker is told what the state did: the replacement by
+    /// the old frontend, or its add when the new one went with its cluster, or the removal
+    /// of the new one when the cluster of the old one went. The main process may be
+    /// replaced in the meantime (sozu-proxy/sozu#2181).
+    ///
+    /// TO SEE THIS RED: in `WorkerTask::on_finish`
+    /// (`crates/bin/src/command/requests.rs`), keep the inverse as the ledger gave it, or
+    /// delete the call of `Undo::drop_replaced_frontend_of` in
+    /// [`RollbackLedger::cluster_removed`].
+    #[test]
+    fn a_replacement_is_undone_on_the_worker_that_started_with_it() {
+        let (old, new) = (
+            frontend("a.example.com"),
+            routed_to("a.example.com", "cluster_2"),
+        );
+        for https in [false, true] {
+            let (add, remove): (fn(_) -> _, fn(_) -> _) = if https {
+                (
+                    RequestType::add_https_frontend,
+                    RequestType::remove_https_frontend,
+                )
+            } else {
+                (
+                    RequestType::add_http_frontend,
+                    RequestType::remove_http_frontend,
+                )
+            };
+            for (gone, undone, left) in [
+                (None, Some(replace(https, &old, "cluster_2")), 1),
+                (Some("cluster_2"), Some(add(old.to_owned())), 1),
+                (Some("cluster_1"), Some(remove(new.to_owned())), 0),
+            ] {
+                for is_upgraded in [false, true] {
+                    let mut main = Supervised::with_workers(1);
+                    for order in [
+                        add_cluster("cluster_1"),
+                        add_cluster("cluster_2"),
+                        add(old.to_owned()),
+                    ] {
+                        main.order(order);
+                        main.answer(0, ResponseStatus::Ok);
+                    }
+                    main.order(replace(https, &new, "cluster_1"));
+                    main.hub
+                        .launch_new_worker(None)
+                        .expect("the system launches a worker");
+                    main.answer(1, ResponseStatus::Ok);
+                    assert_eq!(asked(&mut main, 0).len(), 1, "it is never answered");
+                    if let Some(cluster_id) = gone {
+                        main.order(RequestType::RemoveCluster(cluster_id.to_owned()));
+                        main.answer(0, ResponseStatus::Ok);
+                        main.answer(1, ResponseStatus::Ok);
+                    }
+                    if is_upgraded {
+                        main = main.upgraded();
+                    }
+                    main.wait(TIMEOUT + TICK);
+
+                    let context = format!("{gone:?} went, HTTPS: {https}");
+                    assert_eq!(main.frontends(), left, "{context}");
+                    assert_eq!(asked(&mut main, 0), [], "{context}");
+                    let told: Vec<_> = asked(&mut main, 1)
+                        .into_iter()
+                        .map(|order| order.request_type)
+                        .collect();
+                    assert_eq!(told, std::slice::from_ref(&undone), "{context}");
+                    assert_eq!(main.hub.rollbacks.live_tickets(), 0, "{context}");
+                }
+            }
+        }
+    }
+
     /// Two unanswered orders on one frontend, and the main process is replaced: while
     /// both wait, or once the first one has failed and waits for the second one. The
     /// next main process undoes both, newest first, as this one would have.
@@ -2187,8 +2600,6 @@ pub(super) mod order_tests {
     /// `server.state.dispatch(&unwound.inverse.request)`.
     #[test]
     fn a_frontend_whose_removal_is_undone_keeps_its_place() {
-        use sozu_command_lib::proto::command::RulePosition;
-
         let rule = |hostname: &str| RequestHttpFrontend {
             position: RulePosition::Pre.into(),
             ..frontend(hostname)
@@ -2445,5 +2856,565 @@ pub(super) mod order_tests {
             main.hub.adopt_rollback_ticket(task, 0, ticket);
             assert_eq!(main.hub.rollbacks.live_tickets(), 1, "that of the order");
         }
+    }
+    /// The cluster `cluster_id` of a configuration file, with a backend, and one
+    /// frontend by element of `fronts`: what comes after its address. The frontends with
+    /// a certificate are HTTPS ones.
+    fn declared(cluster_id: &str, https: bool, fronts: &[&str]) -> String {
+        let assets = concat!(env!("CARGO_MANIFEST_DIR"), "/../lib/assets");
+        let certificate = if https {
+            format!(
+                ", certificate = \"{assets}/local-certificate.pem\", key = \"{assets}/local-key.pem\""
+            )
+        } else {
+            String::new()
+        };
+        let fronts: Vec<_> = fronts
+            .iter()
+            .map(|front| format!("{{ address = \"127.0.0.1:8080\"{certificate}, {front} }}"))
+            .collect();
+        format!(
+            "[clusters.{cluster_id}]\nprotocol = \"http\"\nfrontends = [{}]\n\
+             backends = [{{ address = \"127.0.0.1:1026\" }}]\n",
+            fronts.join(", ")
+        )
+    }
+
+    /// The client reloads a file that holds `clusters`, and the workers are sent the
+    /// orders that this returns.
+    fn reloaded(main: &mut Supervised, clusters: &[String]) -> Vec<WorkerRequest> {
+        main.reload(&format!(
+            "command_socket = \"sozu.sock\"\n{}",
+            clusters.concat()
+        ));
+        main.received(0)
+    }
+
+    /// The same, and the worker takes them all.
+    fn reloaded_well(main: &mut Supervised, clusters: &[String]) -> Vec<Request> {
+        let orders = reloaded(main, clusters);
+        main.answer_to(0, orders.to_owned(), ResponseStatus::Ok);
+        orders.into_iter().map(|order| order.content).collect()
+    }
+
+    /// The orders of `orders` that change an HTTP or HTTPS frontend.
+    fn on_frontends(orders: Vec<Request>) -> Vec<RequestType> {
+        let is_on_frontend =
+            |order: &Request| rollback_key(order).is_some_and(|key| key.starts_with("http"));
+        orders
+            .into_iter()
+            .filter(is_on_frontend)
+            .filter_map(|order| order.request_type)
+            .collect()
+    }
+
+    /// The frontends of the main process, in the order of a replay.
+    fn held(main: &Supervised) -> Vec<HttpFrontend> {
+        let http = main.hub.state.http_fronts_in_replay_order(None);
+        let https = main.hub.state.https_fronts_in_replay_order(None);
+        http.chain(https).cloned().collect()
+    }
+
+    /// A reload replaces the frontend that changed in the file, and names the cluster
+    /// that it leaves. The replacement comes after the backend of the new cluster. The
+    /// client is told how many there are, by the next main process too, and the same
+    /// file again changes nothing (sozu-proxy/sozu#2181).
+    ///
+    /// TO SEE THIS RED: in `FrontendReplacements::take_from`
+    /// (`crates/bin/src/command/requests.rs`), leave the frontend in the orders of the
+    /// file, or name the new cluster as the current one. Or have `load_static_config`
+    /// send the replacements first.
+    #[test]
+    fn a_reload_replaces_the_frontend_that_changed_in_the_file() {
+        const PLAIN: &str = r#"hostname = "a.example.com""#;
+        const CHANGED: &str = r#"hostname = "a.example.com", required_auth = true, priority = 3"#;
+        for https in [false, true] {
+            for is_upgraded in [false, true] {
+                let mut main = Supervised::with_workers(1);
+                reloaded_well(&mut main, &[declared("cluster_1", https, &[PLAIN])]);
+
+                let new = [
+                    declared("cluster_1", https, &[]),
+                    declared("cluster_2", https, &[CHANGED]),
+                ];
+                let orders = reloaded(&mut main, &new);
+                if is_upgraded {
+                    main = main.upgraded();
+                }
+                main.answer_to(0, orders.to_owned(), ResponseStatus::Ok);
+                let answer = main.last_answer();
+                assert_eq!(answer.status, ResponseStatus::Ok as i32);
+                assert!(
+                    answer
+                        .message
+                        .ends_with("; replacements of changed frontends: 1"),
+                    "{answer:?}"
+                );
+                let expected = RequestHttpFrontend {
+                    address: SocketAddress::new_v4(127, 0, 0, 1, 8080),
+                    path: PathRule::prefix(String::new()),
+                    required_auth: Some(true),
+                    priority: Some(3),
+                    ..routed_to("a.example.com", "cluster_2")
+                };
+                let expected = replace(https, &expected, "cluster_1");
+                assert_eq!(
+                    orders.last().map(|order| &order.content),
+                    Some(&expected.to_owned().into()),
+                    "the last order, HTTPS: {https}"
+                );
+                let sent = orders.into_iter().map(|order| order.content).collect();
+                assert_eq!(on_frontends(sent), [expected]);
+                let after = held(&main);
+                assert!(
+                    matches!(after.as_slice(), [front]
+                        if front.cluster_id.as_deref() == Some("cluster_2")
+                            && front.required_auth == Some(true)
+                            && front.priority == Some(3)),
+                    "{after:?}"
+                );
+                assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+
+                assert_eq!(on_frontends(reloaded_well(&mut main, &new)), []);
+                assert!(!main.last_answer().message.contains("changed frontends"));
+                assert_eq!(held(&main), after);
+            }
+        }
+    }
+
+    /// The file says what the state holds, although a client spelled it another way:
+    /// nothing is sent, and the client of the reload hears of no refusal
+    /// (sozu-proxy/sozu#2181).
+    ///
+    /// TO SEE THIS RED: in `FrontendReplacements::take_from`
+    /// (`crates/bin/src/command/requests.rs`), compare the frontends with `==`, or not
+    /// at all.
+    #[test]
+    fn a_reload_sends_nothing_for_a_frontend_that_did_not_change() {
+        for https in [false, true] {
+            let mut main = Supervised::with_workers(1);
+            let front = RequestHttpFrontend {
+                address: SocketAddress::new_v4(127, 0, 0, 1, 8080),
+                path: PathRule::prefix(String::new()),
+                required_auth: Some(false),
+                redirect: Some(RedirectPolicy::Forward.into()),
+                priority: Some(0),
+                ..frontend("a.example.com")
+            };
+            main.order(if https {
+                RequestType::add_https_frontend(front)
+            } else {
+                RequestType::add_http_frontend(front)
+            });
+            main.answer(0, ResponseStatus::Ok);
+            main.answers();
+
+            let file = [declared(
+                "cluster_1",
+                https,
+                &[r#"hostname = "a.example.com""#],
+            )];
+            assert_eq!(on_frontends(reloaded_well(&mut main, &file)), []);
+            let answers = main.answers();
+            let is_refusal = |answer: &&Response| {
+                answer.message.contains("Skipping") || answer.message.contains("Could not execute")
+            };
+            assert_eq!(answers.iter().find(is_refusal), None, "HTTPS: {https}");
+            assert_eq!(
+                answers.last().map(|answer| answer.status),
+                Some(ResponseStatus::Ok as i32)
+            );
+        }
+    }
+
+    /// Two clusters of a file declare the same route: the first one has it, as at a
+    /// start, reload after reload. So it is when the first declaration is skipped, for its
+    /// position or because it is not valid. When nobody holds the route, the second one
+    /// still gets it from a first one that is not valid (sozu-proxy/sozu#2181).
+    ///
+    /// TO SEE THIS RED: in `FrontendReplacements::take_from`
+    /// (`crates/bin/src/command/requests.rs`), do not look at `seen`, or note only the
+    /// keys of the frontends that are replaced.
+    #[test]
+    fn the_first_declaration_of_a_route_in_a_file_decides() {
+        const PLAIN: &str = r#"hostname = "a.example.com""#;
+        const CHANGED: &str = r#"hostname = "a.example.com", required_auth = true"#;
+        const MOVED: &str = r#"hostname = "a.example.com", position = "PRE""#;
+        const INVALID: &str = r#"hostname = "a.example.com", rewrite_host = "$HOST[9]""#;
+        let route = |main: &Supervised| {
+            let held = held(main).into_iter();
+            held.map(|front| (front.cluster_id, front.required_auth))
+                .collect::<Vec<_>>()
+        };
+        for https in [false, true] {
+            let file = |first, second| {
+                [
+                    declared("cluster_1", https, &[first]),
+                    declared("cluster_2", https, &[second]),
+                ]
+            };
+            let mut main = Supervised::with_workers(1);
+            reloaded_well(&mut main, &file(PLAIN, CHANGED));
+            let before = route(&main);
+            assert_eq!(before, [(Some("cluster_1".into()), None)]);
+            for first in [PLAIN, MOVED, INVALID, PLAIN] {
+                let orders = reloaded_well(&mut main, &file(first, CHANGED));
+                assert_eq!(on_frontends(orders), [], "{first}, HTTPS: {https}");
+                assert_eq!(route(&main), before, "{first}, HTTPS: {https}");
+            }
+            for _ in 0..2 {
+                reloaded_well(&mut main, &file(CHANGED, PLAIN));
+                assert_eq!(route(&main), [(Some("cluster_1".into()), Some(true))]);
+            }
+
+            let mut main = Supervised::with_workers(1);
+            reloaded_well(&mut main, &file(INVALID, CHANGED));
+            assert_eq!(route(&main), [(Some("cluster_2".into()), Some(true))]);
+        }
+    }
+
+    /// A frontend that the file moves to another position is left as it is, its other
+    /// settings included, and the client is told why (sozu-proxy/sozu#2181).
+    ///
+    /// TO SEE THIS RED: in `FrontendReplacements::take_from`
+    /// (`crates/bin/src/command/requests.rs`), give the new frontend the position of the
+    /// stored one.
+    #[test]
+    fn a_reload_skips_a_frontend_whose_position_changed() {
+        for https in [false, true] {
+            let file = |front| [declared("cluster_1", https, &[front])];
+            let mut main = Supervised::with_workers(1);
+            reloaded_well(
+                &mut main,
+                &file(r#"hostname = "a.example.com", position = "PRE""#),
+            );
+            let before = held(&main);
+            main.answers();
+
+            let changed = r#"hostname = "a.example.com", position = "POST", required_auth = true"#;
+            let orders = reloaded_well(&mut main, &file(changed));
+            assert_eq!(on_frontends(orders), []);
+            assert_eq!(held(&main), before);
+            let answers = main.answers();
+            assert!(
+                answers.iter().any(|answer| {
+                    answer.message.starts_with(
+                        "Skipping a frontend of 127.0.0.1:8080 (cluster cluster_1) whose",
+                    ) && answer.message.contains("is at position PRE")
+                }),
+                "{answers:?}"
+            );
+            let last = answers.last().expect("the end of the reload");
+            assert_eq!(last.status, ResponseStatus::Ok as i32);
+            assert!(
+                last.message
+                    .ends_with("; changed frontends skipped for their position: 1"),
+                "{last:?}"
+            );
+        }
+    }
+
+    /// The file wins over a client on the frontends that it declares, and leaves the
+    /// others alone: the one that a client added, and the one that it no longer declares
+    /// (sozu-proxy/sozu#2181).
+    ///
+    /// TO SEE THIS RED: in `load_static_config` (`crates/bin/src/command/requests.rs`),
+    /// drop the replacements.
+    #[test]
+    fn a_reload_overwrites_a_frontend_that_a_client_changed() {
+        let mut main = Supervised::with_workers(1);
+        const A: &str = r#"hostname = "a.example.com""#;
+        const B: &str = r#"hostname = "b.example.com""#;
+        reloaded_well(&mut main, &[declared("cluster_1", false, &[A, B])]);
+        main.order(add("c.example.com"));
+        let file = held(&main);
+        let is_a = |front: &&HttpFrontend| front.hostname == "a.example.com";
+        let stored = file.iter().find(is_a).expect("a frontend of the file");
+        let changed = RequestHttpFrontend {
+            required_auth: Some(true),
+            ..stored.to_owned().into()
+        };
+        main.order(replace(false, &changed, "cluster_1"));
+        main.answer(0, ResponseStatus::Ok);
+        assert_ne!(held(&main), file);
+
+        reloaded_well(&mut main, &[declared("cluster_1", false, &[A])]);
+        assert_eq!(held(&main), file);
+        assert_eq!(file.len(), 3);
+    }
+
+    /// The reload of a frontend that no worker takes, whether they refuse it or say
+    /// nothing, gives the old one back at its place, although its priority had moved it
+    /// (sozu-proxy/sozu#2181).
+    ///
+    /// TO SEE THIS RED: in `load_static_config` (`crates/bin/src/command/requests.rs`),
+    /// ask [`compute_rollback`] for the inverse, or ask `undo_of_entry` for it once the
+    /// state holds the new frontend.
+    #[test]
+    fn a_reload_that_no_worker_took_gives_the_old_frontend_back() {
+        const A: &str = r#"hostname = "a.example.com", position = "PRE""#;
+        const B: &str = r#"hostname = "b.example.com", position = "PRE""#;
+        const CHANGED: &str = r#"hostname = "a.example.com", position = "PRE", priority = -1"#;
+        for https in [false, true] {
+            for refused in [false, true] {
+                let mut main = Supervised::with_workers(1);
+                reloaded_well(&mut main, &[declared("cluster_1", https, &[A, B])]);
+                let before = held(&main);
+
+                let orders = reloaded(&mut main, &[declared("cluster_1", https, &[CHANGED, B])]);
+                assert_eq!(held(&main)[1].priority, Some(-1), "it is behind the other");
+                if refused {
+                    main.answer_to(0, orders, ResponseStatus::Failure);
+                } else {
+                    main.wait(2 * TIMEOUT);
+                }
+                assert_eq!(held(&main), before, "HTTPS: {https}, refused: {refused}");
+                let answer = main.last_answer();
+                assert_eq!(answer.status, ResponseStatus::Failure as i32);
+                assert!(
+                    answer
+                        .message
+                        .contains("reverted entries: 1; replacements of changed frontends: 1:"),
+                    "{answer:?}"
+                );
+                assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+            }
+        }
+    }
+
+    /// A client replaces a frontend, and a reload replaces it again before the workers
+    /// answered. Each of the two may fail, and end first: what is left is the frontend of
+    /// the newest one that a worker took, or the first one of all
+    /// (sozu-proxy/sozu#2181).
+    ///
+    /// TO SEE THIS RED: in `load_static_config` (`crates/bin/src/command/requests.rs`),
+    /// send the replacements with `Server::scatter_on` rather than
+    /// `scatter_accepted_entry`.
+    #[test]
+    fn a_reload_and_a_client_that_replace_one_frontend_are_undone_newest_first() {
+        const FILE: &str = r#"hostname = "a.example.com", position = "PRE""#;
+        const B: &str = r#"hostname = "b.example.com", position = "PRE""#;
+        const NEXT: &str = r#"hostname = "a.example.com", position = "PRE", priority = -2"#;
+        for client_ends_first in [false, true] {
+            for client_status in [ResponseStatus::Ok, ResponseStatus::Failure] {
+                for reload_status in [ResponseStatus::Ok, ResponseStatus::Failure] {
+                    let mut main = Supervised::with_workers(1);
+                    reloaded_well(&mut main, &[declared("cluster_1", false, &[FILE, B])]);
+                    let first = held(&main);
+                    let by_client = RequestHttpFrontend {
+                        priority: Some(-1),
+                        ..first[0].to_owned().into()
+                    };
+                    main.order(replace(false, &by_client, "cluster_1"));
+                    let of_client = main.received(0);
+                    let after_client = held(&main);
+                    let of_reload =
+                        reloaded(&mut main, &[declared("cluster_1", false, &[NEXT, B])]);
+                    let after_reload = held(&main);
+                    assert_ne!(after_client, first);
+                    assert_ne!(after_reload, after_client);
+
+                    let mut ends = [(of_client, client_status), (of_reload, reload_status)];
+                    if !client_ends_first {
+                        ends.reverse();
+                    }
+                    for (orders, status) in ends {
+                        main.answer_to(0, orders, status);
+                    }
+                    let expected = match (client_status, reload_status) {
+                        (_, ResponseStatus::Ok) => after_reload,
+                        (ResponseStatus::Ok, _) => after_client,
+                        _ => first,
+                    };
+                    assert_eq!(
+                        held(&main),
+                        expected,
+                        "client first: {client_ends_first}, {client_status:?}, {reload_status:?}"
+                    );
+                    assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+                }
+            }
+        }
+    }
+
+    /// A file moves the priorities of a protected frontend and of an open one below it,
+    /// up or down: after each replacement, the protected one still comes first
+    /// (sozu-proxy/sozu#2181).
+    ///
+    /// TO SEE THIS RED: in `FrontendReplacements::take_from`
+    /// (`crates/bin/src/command/requests.rs`), do not sort the replacements.
+    #[test]
+    fn a_scale_of_priorities_moves_without_an_open_frontend_on_top() {
+        let front = |path: &str, priority: i32, is_protected: bool| {
+            format!(
+                "hostname = \"a.example.com\", path = \"{path}\", position = \"PRE\", \
+                 priority = {priority}, required_auth = {is_protected}"
+            )
+        };
+        // The order of the file is the wrong one for each move.
+        let up = [front("/", 21, false), front("/admin", 22, true)];
+        let down = [front("/admin", 2, true), front("/", 1, false)];
+        let (up, down) = (
+            up.each_ref().map(String::as_str),
+            down.each_ref().map(String::as_str),
+        );
+        let mut main = Supervised::with_workers(1);
+        reloaded_well(&mut main, &[declared("cluster_1", false, &down)]);
+        for (file, count) in [(up, 2), (down, 2)] {
+            let mut worker = main.hub.state.to_owned();
+            let orders = on_frontends(reloaded_well(
+                &mut main,
+                &[declared("cluster_1", false, &file)],
+            ));
+            assert_eq!(orders.len(), count);
+            for order in orders {
+                worker.dispatch(&order.into()).expect("a replacement");
+                let first = worker.http_fronts.values().max_by_key(|f| f.priority);
+                assert_eq!(
+                    first.and_then(|front| front.required_auth),
+                    Some(true),
+                    "{file:?}"
+                );
+            }
+        }
+    }
+
+    /// A frontend on `path` of a file, at the position `PRE` unless `position` says
+    /// otherwise.
+    fn on_path(path: &str, position: &str, priority: i32, is_protected: bool) -> String {
+        format!(
+            "hostname = \"a.example.com\", path = \"{path}\", position = \"{position}\", \
+             priority = {priority}, required_auth = {is_protected}"
+        )
+    }
+
+    /// The paths of the frontends that `orders` change, in order.
+    fn changed_paths(orders: Vec<Request>) -> Vec<String> {
+        on_frontends(orders)
+            .into_iter()
+            .map(|order| match order {
+                RequestType::ReplaceHttpFrontend(replace) => replace.frontend.path.value,
+                other => panic!("{other:?} is not a replacement"),
+            })
+            .collect()
+    }
+
+    /// The protection of a path goes from its own frontend to a broader one, which is
+    /// replaced first: the path is never open in between (sozu-proxy/sozu#2181).
+    ///
+    /// TO SEE THIS RED: in `FrontendReplacements::take_from`
+    /// (`crates/bin/src/command/requests.rs`), make every replacement in the order of the
+    /// file.
+    #[test]
+    fn a_reload_protects_before_it_opens() {
+        let file = |fronts: [String; 2]| {
+            let fronts = fronts.each_ref().map(String::as_str);
+            [declared("cluster_1", false, &fronts)]
+        };
+        let old = file([
+            on_path("/admin", "PRE", 10, true),
+            on_path("/", "PRE", 5, false),
+        ]);
+        let new = file([
+            on_path("/admin", "PRE", 1, false),
+            on_path("/", "PRE", 5, true),
+        ]);
+        let mut main = Supervised::with_workers(1);
+        reloaded_well(&mut main, &old);
+        let there = changed_paths(reloaded_well(&mut main, &new));
+        assert_eq!(there, ["/", "/admin"]);
+        let back = changed_paths(reloaded_well(&mut main, &old));
+        assert_eq!(back, ["/admin", "/"]);
+    }
+
+    /// A reload that skips a frontend of the file, for its position or because it is not
+    /// valid, held or new, makes no replacement that could open a path: the one skipped
+    /// may be the one that protects it. The client is told so, the replacements that
+    /// protect are made, and the others once the file is right. A second declaration of a
+    /// route, which a start ignores too, holds nothing back (sozu-proxy/sozu#2181).
+    ///
+    /// TO SEE THIS RED: in `FrontendReplacements::take_from`
+    /// (`crates/bin/src/command/requests.rs`), hold nothing back, or do not look at one of
+    /// `moved`, `is_one_invalid` and the frontends in `added`, or look at every order that
+    /// is left rather than at those in `added`. Or in `may_open`, forget the open frontend
+    /// that goes up.
+    #[test]
+    fn a_reload_that_skips_a_frontend_opens_nothing() {
+        const NOT_VALID: &str = ", rewrite_host = \"$HOST[9]\"";
+        let file = |fronts: &[String]| {
+            let fronts: Vec<_> = fronts.iter().map(String::as_str).collect();
+            [declared("cluster_1", false, &fronts)]
+        };
+        let old = [
+            on_path("/admin", "PRE", 10, true),
+            on_path("/", "PRE", 5, false),
+            on_path("/api", "PRE", 5, false),
+        ];
+        let api = on_path("/api", "PRE", 5, true);
+        let opened = on_path("/admin", "PRE", 1, false);
+        let raised = on_path("/", "PRE", 20, false);
+        let not_valid = |front: String| front + NOT_VALID;
+        // What the file says of `/`, of `/admin` and of another frontend, and the change
+        // that is held back.
+        let cases = [
+            (
+                [opened.clone(), on_path("/", "POST", 5, true)].to_vec(),
+                "/admin",
+            ),
+            (
+                [opened.clone(), not_valid(on_path("/", "PRE", 5, true))].to_vec(),
+                "/admin",
+            ),
+            (
+                [
+                    opened,
+                    old[1].clone(),
+                    not_valid(on_path("/admin/x", "PRE", 30, true)),
+                ]
+                .to_vec(),
+                "/admin",
+            ),
+            (
+                [raised.clone(), on_path("/admin", "POST", 30, true)].to_vec(),
+                "/",
+            ),
+        ];
+        for (fronts, held_back) in cases {
+            let mut main = Supervised::with_workers(1);
+            reloaded_well(&mut main, &file(&old));
+            main.answers();
+            let mut fronts = fronts;
+            fronts.push(api.clone());
+            let orders = reloaded_well(&mut main, &file(&fronts));
+            assert_eq!(changed_paths(orders), ["/api"], "{fronts:?}");
+            let answers = main.answers();
+            let is_told = |answer: &Response| {
+                answer.message.starts_with(
+                    "Holding back the change of a frontend of 127.0.0.1:8080 (cluster cluster_1): ",
+                )
+            };
+            assert!(answers.iter().any(is_told), "{answers:?}");
+            let last = answers.last().expect("the end of the reload");
+            assert_eq!(last.status, ResponseStatus::Ok as i32);
+            assert!(
+                last.message
+                    .contains("; replacements of changed frontends: 1")
+                    && last.message.ends_with(
+                        "; changed frontends held back until the skipped ones are fixed: 1"
+                    ),
+                "{last:?}"
+            );
+
+            // Without the frontend that is skipped, nothing is held back any more.
+            fronts.retain(|front| !front.contains("POST") && !front.contains(NOT_VALID));
+            let orders = reloaded_well(&mut main, &file(&fronts));
+            assert_eq!(changed_paths(orders), [held_back], "{fronts:?}");
+        }
+
+        let twice = [raised.clone(), not_valid(raised), old[0].clone(), api];
+        let mut main = Supervised::with_workers(1);
+        reloaded_well(&mut main, &file(&old));
+        let orders = reloaded_well(&mut main, &file(&twice));
+        assert_eq!(changed_paths(orders), ["/api", "/"]);
     }
 }

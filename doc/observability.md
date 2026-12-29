@@ -1018,6 +1018,25 @@ surfaces:
    does not take leaves one line, with `error_code=io_error` when it cannot be
    read and `invalid_input` otherwise.
 
+   ### Replaced frontends
+
+   `sozu frontend http replace` leaves the verb `http_frontend_replaced`, and
+   `sozu frontend https replace` the verb `https_frontend_replaced`, in the two lines
+   above. `config.http_frontend_replaced` and `config.https_frontend_replaced` count
+   them, and each publishes `FRONTEND_REPLACED` (31). `target` is the one of an add,
+   `frontend:http:<hostname>:<address>`. The bracket and the event name the cluster of
+   the new frontend only: when the route moved, nothing in them says which cluster it
+   left.
+
+   A reload that replaces frontends writes none of these: it has the two lines of
+   `ReloadConfiguration`, and the log says at `warn` how many frontends differ from the
+   file.
+
+   The `sozu events` of 2.3.8 and earlier prints an event of a kind that it does not
+   know, this one included, as `backend down`, with the cluster and the address of the
+   frontend. `sozu top` of these versions shows `UNKNOWN`. Upgrade the `sozu` command
+   with the main process, and do not raise an alert from the text of an older one.
+
    ### Local-only verbs
 
    Verbs that don't fan out — `SoftStop`/`HardStop` request,

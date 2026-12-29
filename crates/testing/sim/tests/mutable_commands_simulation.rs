@@ -1,6 +1,6 @@
 //! Deterministic simulation of the persisted `ConfigState` mutation surface.
 //!
-//! Every run starts with a fixed scenario that accepts all 30 persisted
+//! Every run starts with a fixed scenario that accepts all 32 persisted
 //! `RequestType` mutation variants, including the two mTLS compatibility
 //! verbs. It then runs a seeded sequence of accepted and refused operations.
 //! After every operation the harness checks the public business maps directly,
@@ -34,11 +34,12 @@ use sozu_command_lib::{
         ClientAuthPolicy, Cluster, DeactivateListener, HealthCheckConfig, HealthCheckHeader,
         HttpListenerConfig, HttpsListenerConfig, ListenerType, LoadBalancingAlgorithms, PathRule,
         RedirectPolicy, RemoveBackend, RemoveCertificate, RemoveListener, ReplaceCertificate,
-        Request, RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend, RulePosition,
-        SetHealthCheck, SocketAddress, TcpListenerConfig, UdpListenerConfig,
+        ReplaceHttpFrontend, Request, RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend,
+        RulePosition, SetHealthCheck, SocketAddress, TcpListenerConfig, UdpListenerConfig,
         UpdateHttpListenerConfig, UpdateHttpsListenerConfig, UpdateTcpListenerConfig,
         UpdateUdpListenerConfig, WorkerRequest, request::RequestType,
     },
+    response::HttpFrontend,
     state::ConfigState,
 };
 use sozu_sim::{Campaign, run_seeds};
@@ -65,8 +66,10 @@ enum MutationKind {
     RemoveCluster,
     AddHttpFrontend,
     RemoveHttpFrontend,
+    ReplaceHttpFrontend,
     AddHttpsFrontend,
     RemoveHttpsFrontend,
+    ReplaceHttpsFrontend,
     AddCertificate,
     ReplaceCertificate,
     RemoveCertificate,
@@ -94,13 +97,15 @@ enum MutationKind {
 }
 
 impl MutationKind {
-    const ALL: [Self; 30] = [
+    const ALL: [Self; 32] = [
         Self::AddCluster,
         Self::RemoveCluster,
         Self::AddHttpFrontend,
         Self::RemoveHttpFrontend,
+        Self::ReplaceHttpFrontend,
         Self::AddHttpsFrontend,
         Self::RemoveHttpsFrontend,
+        Self::ReplaceHttpsFrontend,
         Self::AddCertificate,
         Self::ReplaceCertificate,
         Self::RemoveCertificate,
@@ -361,6 +366,10 @@ impl Harness {
             Some(&"simulation".to_owned())
         );
         assert_eq!(stored.redirect, Some(RedirectPolicy::Forward as i32));
+        let changed = replacement("alpha", &http_route, None);
+        self.apply_ok(RequestType::ReplaceHttpFrontend(changed.to_owned()));
+        let stored = &self.state.http_fronts[&http_route.to_string()];
+        assert_eq!(*stored, content_of(&changed));
         self.apply_ok(RequestType::RemoveHttpFrontend(http_route));
 
         let https_front = http_front("alpha", https, "https.example", "/secure");
@@ -372,6 +381,10 @@ impl Harness {
                 .any(|front| front.hostname == "https.example"
                     && front.method.as_deref() == Some("PATCH"))
         );
+        let changed = replacement("alpha", &https_front, None);
+        self.apply_ok(RequestType::ReplaceHttpsFrontend(changed.to_owned()));
+        let stored = &self.state.https_fronts[&https_front.to_string()];
+        assert_eq!(*stored, content_of(&changed));
         self.apply_ok(RequestType::RemoveHttpsFrontend(https_front));
 
         let tcp_front = RequestTcpFrontend {
@@ -520,6 +533,27 @@ impl Harness {
             fingerprint,
         }));
         self.apply_err(RequestType::RemoveCluster("absent".to_owned()));
+
+        // A replacement changes a frontend that exists, of the cluster that it names,
+        // on its position.
+        let front = http_front("alpha", http, "http.example", "/replaced");
+        let change = replacement("alpha", &front, None);
+        self.apply_err(RequestType::ReplaceHttpFrontend(change.to_owned()));
+        self.apply_ok(RequestType::AddHttpFrontend(front.to_owned()));
+        for current in [None, Some("other")] {
+            let order = replacement("beta", &front, current);
+            self.apply_err(RequestType::ReplaceHttpFrontend(order));
+        }
+        let mut displaced = change;
+        displaced.frontend.position = RulePosition::Post.into();
+        self.apply_err(RequestType::ReplaceHttpFrontend(displaced));
+        let moved = replacement("beta", &front, Some("alpha"));
+        self.apply_ok(RequestType::ReplaceHttpFrontend(moved.to_owned()));
+        let stored = &self.state.http_fronts[&front.to_string()];
+        assert_eq!(*stored, content_of(&moved));
+        // The route is not in this cluster any more.
+        self.apply_err(RequestType::RemoveHttpFrontend(front));
+        self.apply_ok(RequestType::RemoveHttpFrontend(moved.frontend));
     }
 
     fn exercise_cluster_cascade(&mut self, tcp: SocketAddress, udp: SocketAddress) {
@@ -554,7 +588,7 @@ impl Harness {
         let cluster_id = format!("random-{slot}");
         let listener = address(24_000 + slot);
         let backend = address(25_000 + slot);
-        let request = match ctx.random().random_range(0..15u8) {
+        let request = match ctx.random().random_range(0..17u8) {
             0 => RequestType::AddCluster(cluster(
                 &cluster_id,
                 &format!("seed {} step {step}", current_sim_seed()),
@@ -608,6 +642,25 @@ impl Harness {
                 &format!("random-{slot}.example"),
                 &format!("/{step}"),
             )),
+            14 | 15 => {
+                let route = SocketAddr::from(address(26_000 + slot));
+                let held = self.state.http_fronts.values();
+                let held = held.to_owned().find(|front| front.address == route);
+                // The first one that the slot has, if any.
+                let front = held.map_or_else(
+                    || http_front(&cluster_id, route.into(), "absent.example", "/"),
+                    |front| front.to_owned().into(),
+                );
+                // The order may name a cluster that the frontend is not in.
+                let current = ctx.random().random_range(0..4u16);
+                let next = format!("random-{}", ctx.random().random_range(0..4u16));
+                let mut order = replacement(&next, &front, Some(&format!("random-{current}")));
+                order.frontend.priority = Some(i32::from(current));
+                if ctx.random().random_range(0..8u8) == 0 {
+                    order.frontend.position = RulePosition::Tree.into();
+                }
+                RequestType::ReplaceHttpFrontend(order)
+            }
             _ => RequestType::RemoveHttpFrontend(http_front(
                 &cluster_id,
                 address(26_000 + slot),
@@ -650,8 +703,10 @@ fn mutation_kind(request: &RequestType) -> MutationKind {
         RequestType::RemoveCluster(_) => MutationKind::RemoveCluster,
         RequestType::AddHttpFrontend(_) => MutationKind::AddHttpFrontend,
         RequestType::RemoveHttpFrontend(_) => MutationKind::RemoveHttpFrontend,
+        RequestType::ReplaceHttpFrontend(_) => MutationKind::ReplaceHttpFrontend,
         RequestType::AddHttpsFrontend(_) => MutationKind::AddHttpsFrontend,
         RequestType::RemoveHttpsFrontend(_) => MutationKind::RemoveHttpsFrontend,
+        RequestType::ReplaceHttpsFrontend(_) => MutationKind::ReplaceHttpsFrontend,
         RequestType::AddCertificate(_) => MutationKind::AddCertificate,
         RequestType::ReplaceCertificate(_) => MutationKind::ReplaceCertificate,
         RequestType::RemoveCertificate(_) => MutationKind::RemoveCertificate,
@@ -947,6 +1002,31 @@ fn http_front(
         rewrite_port: Some(8_080),
         ..Default::default()
     }
+}
+
+/// The replacement of `front`, whose cluster is `current`, by another frontend on the
+/// cluster `cluster_id`.
+fn replacement(
+    cluster_id: &str,
+    front: &RequestHttpFrontend,
+    current: Option<&str>,
+) -> ReplaceHttpFrontend {
+    ReplaceHttpFrontend {
+        frontend: RequestHttpFrontend {
+            cluster_id: Some(cluster_id.to_owned()),
+            required_auth: Some(true),
+            tags: [("owner".to_owned(), "replacement".to_owned())].into(),
+            rewrite_host: None,
+            ..front.to_owned()
+        },
+        current_cluster_id: current.map(ToOwned::to_owned),
+    }
+}
+
+/// The frontend that `order` leaves.
+fn content_of(order: &ReplaceHttpFrontend) -> HttpFrontend {
+    let front = order.frontend.to_owned();
+    front.to_frontend().expect("a frontend")
 }
 
 fn certificate() -> CertificateAndKey {

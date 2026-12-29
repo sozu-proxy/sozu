@@ -41,6 +41,7 @@ mod fail_open_tests;
 mod frontend_answer_tests;
 mod frontend_position_tests;
 mod frontend_removal_tests;
+mod frontend_replacement_tests;
 mod fuzz_tests;
 #[cfg(feature = "grpc-e2e")]
 mod grpc_tests;

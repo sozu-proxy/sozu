@@ -2269,6 +2269,18 @@ impl Server {
                 ));
                 return Ok(());
             }
+            if matches!(
+                request.content.request_type,
+                Some(RequestType::ReplaceHttpFrontend(_) | RequestType::ReplaceHttpsFrontend(_))
+            ) {
+                // The proxies look the rule up by its route alone: they would
+                // replace the one of another cluster, and no undo would follow.
+                push_queue(WorkerResponse::error(
+                    request.id,
+                    format!("Could not execute order on config state: {e}"),
+                ));
+                return Ok(());
+            }
             if matches!(e, StateError::ClusterNotFound { .. }) {
                 // A backend belongs to its cluster
                 // (`ConfigState::add_backend`, `crates/command/src/state.rs`): the
@@ -9671,15 +9683,17 @@ mod remove_cluster_cascade_tests {
     use sozu_command::{
         config::ListenerBuilder,
         proto::command::{
-            LoadBalancingParams, PathRule, RequestHttpFrontend, RequestTcpFrontend,
-            RequestUdpFrontend, RulePosition, SocketAddress,
+            LoadBalancingParams, PathRule, ReplaceHttpFrontend, RequestHttpFrontend,
+            RequestTcpFrontend, RequestUdpFrontend, RulePosition, SocketAddress,
         },
         state::ClusterId,
     };
 
     use super::listener_lifecycle_tests::bare_server;
     use super::*;
-    use crate::{L7ListenerHandler, protocol::http::parser::Method, testing::provide_port};
+    use crate::{
+        L7ListenerHandler, protocol::http::parser::Method, router::NoHeaders, testing::provide_port,
+    };
 
     const REMOVED: &str = "cascade_removed";
     const KEPT: &str = "cascade_kept";
@@ -9931,6 +9945,71 @@ mod remove_cluster_cascade_tests {
         assert_eq!(https, expected);
     }
 
+    /// A proxy finds a rule by its route alone: a replacement that the state refuses,
+    /// here for its cluster, stops there. One that the state accepts and the proxy
+    /// refuses (this worker has no listener) leaves the frontend and its place as they
+    /// were (sozu-proxy/sozu#2181).
+    ///
+    /// TO SEE THIS RED: in `Server::notify_proxys_inner`, drop the early answer to a
+    /// refused replacement: the proxy answers in its place. Or in
+    /// `Server::finish_proxy_order`, do not undo.
+    #[test]
+    fn a_refused_frontend_replacement_stops_at_the_state_or_is_undone() {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        let rule = |hostname: &str| RequestHttpFrontend {
+            position: RulePosition::Pre.into(),
+            required_auth: Some(true),
+            address,
+            ..http_front(Some("held"), hostname, "/")
+        };
+        let ahead = rule("protected.test");
+        let mut server = bare_server();
+        for front in [&ahead, &rule("*.test")] {
+            for add in [
+                RequestType::AddHttpFrontend(front.to_owned()),
+                RequestType::AddHttpsFrontend(front.to_owned()),
+            ] {
+                let stored = server.config_state.dispatch(&add.into());
+                stored.expect("the setup frontend must be stored");
+            }
+        }
+        let fronts = |server: &Server| -> Vec<_> {
+            let state = &server.config_state;
+            let http = state.http_fronts_in_replay_order(None);
+            let https = state.https_fronts_in_replay_order(None);
+            http.chain(https).cloned().collect()
+        };
+        let before = fronts(&server);
+
+        for verb in [
+            RequestType::ReplaceHttpFrontend,
+            RequestType::ReplaceHttpsFrontend,
+        ] {
+            for (current, by_the_state) in [("another", true), ("held", false)] {
+                let order = verb(ReplaceHttpFrontend {
+                    frontend: RequestHttpFrontend {
+                        cluster_id: Some("new".to_owned()),
+                        required_auth: None,
+                        priority: Some(-1),
+                        ..ahead.to_owned()
+                    },
+                    current_cluster_id: Some(current.to_owned()),
+                });
+                let responses = send(&mut server, "replace", order);
+                assert_eq!(responses.len(), 1, "{responses:?}");
+                assert_eq!(responses[0].status, ResponseStatus::Failure as i32);
+                assert_eq!(
+                    responses[0]
+                        .message
+                        .starts_with("Could not execute order on config state"),
+                    by_the_state,
+                    "{current}: {responses:?}"
+                );
+                assert_eq!(fronts(&server), before, "{current}");
+            }
+        }
+    }
+
     /// A request-only inverse is safe only after the corresponding `Add`
     /// entered `ConfigState`. A duplicate is rejected before mutation; if the
     /// runtime then refuses it too, applying the inverse would delete the
@@ -10163,6 +10242,115 @@ mod remove_cluster_cascade_tests {
             .frontend_from_request(hostname, path, &Method::Get, &crate::router::NoHeaders)
             .ok()
             .map(|route| route.cluster_id.map(|id| id.to_string()))
+    }
+
+    /// A worker applies a replacement to its state and to its listener together: the
+    /// next request on that listener gets the new rule. An order that the state
+    /// refuses, for its cluster, or that the router refuses, for its rewrite, changes
+    /// neither, place in the state included (sozu-proxy/sozu#2181).
+    ///
+    /// TO SEE THIS RED: in `Server::notify_proxys_inner`, drop the early answer to a
+    /// refused replacement: the listener takes the frontend of another cluster. Or in
+    /// `Server::finish_proxy_order`, do not undo. Or drop the replacement from
+    /// `HttpProxy::notify` or `HttpsProxy::notify`.
+    #[test]
+    fn a_frontend_replacement_changes_the_state_and_the_listener_or_neither() {
+        type Verb = fn(ReplaceHttpFrontend) -> RequestType;
+        for https in [false, true] {
+            let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+            let mut server = bare_server();
+            let (listener, add, verb): (_, fn(_) -> _, Verb) = if https {
+                let config = ListenerBuilder::new_https(address).to_tls(None);
+                let config = config.expect("an HTTPS listener");
+                (
+                    RequestType::AddHttpsListener(config),
+                    RequestType::AddHttpsFrontend,
+                    RequestType::ReplaceHttpsFrontend,
+                )
+            } else {
+                let config = ListenerBuilder::new_http(address).to_http(None);
+                let config = config.expect("an HTTP listener");
+                (
+                    RequestType::AddHttpListener(config),
+                    RequestType::AddHttpFrontend,
+                    RequestType::ReplaceHttpFrontend,
+                )
+            };
+            let rule = |cluster: &str, hostname: &str| RequestHttpFrontend {
+                position: RulePosition::Pre.into(),
+                address,
+                ..http_front(Some(cluster), hostname, "/")
+            };
+            // Both match `protected.test`, and the first one answers.
+            let held = rule("held", "protected.test");
+            for order in [listener, add(held.clone()), add(rule("open", "*.test"))] {
+                for response in send(&mut server, "setup", order) {
+                    assert!(!response.is_failure(), "{response:?}");
+                }
+            }
+            let route = |server: &Server| {
+                let at = SocketAddr::from(address);
+                let ask = |listener: &dyn L7ListenerHandler| {
+                    listener.frontend_from_request("protected.test", "/", &Method::Get, &NoHeaders)
+                };
+                let route = if https {
+                    let listeners = server.https.borrow().listeners_at(at);
+                    ask(&*listeners.expect("a listener")[0].borrow())
+                } else {
+                    let proxy = server.http.borrow();
+                    let token = proxy.listener_token(&at.into()).expect("a listener");
+                    let listener = proxy.get_listener(&token).expect("a listener");
+                    ask(&*listener.borrow())
+                };
+                let route = route.expect("two rules match");
+                let cluster = route.cluster_id.map(|cluster| cluster.to_string());
+                (cluster.expect("a cluster"), route.required_auth)
+            };
+            let stored = |server: &Server| -> Vec<_> {
+                let state = &server.config_state;
+                let http = state.http_fronts_in_replay_order(None);
+                let https = state.https_fronts_in_replay_order(None);
+                http.chain(https).cloned().collect()
+            };
+            let before = stored(&server);
+            let new = RequestHttpFrontend {
+                cluster_id: Some("new".to_owned()),
+                required_auth: Some(true),
+                ..held
+            };
+
+            // The priority would put the rule behind the other one.
+            let behind = RequestHttpFrontend {
+                priority: Some(-1),
+                ..new.clone()
+            };
+            let wrong = RequestHttpFrontend {
+                rewrite_path: Some("/$PATH[9]".to_owned()),
+                ..behind.clone()
+            };
+            for (current, frontend) in [("another", behind), ("held", wrong)] {
+                let order = verb(ReplaceHttpFrontend {
+                    frontend,
+                    current_cluster_id: Some(current.to_owned()),
+                });
+                let responses = send(&mut server, "refused", order);
+                assert_eq!(responses.len(), 1, "{responses:?}");
+                assert!(responses[0].is_failure(), "{responses:?}");
+                assert_eq!(stored(&server), before, "{current}, https: {https}");
+                assert_eq!(route(&server), ("held".to_owned(), false), "{current}");
+            }
+
+            let order = verb(ReplaceHttpFrontend {
+                frontend: new.clone(),
+                current_cluster_id: Some("held".to_owned()),
+            });
+            let responses = send(&mut server, "accepted", order);
+            assert_eq!(responses.len(), 1, "{responses:?}");
+            assert!(!responses[0].is_failure(), "{responses:?}");
+            assert_eq!(route(&server), ("new".to_owned(), true), "https: {https}");
+            let new = new.to_frontend().expect("a frontend");
+            assert_eq!(stored(&server), [new, before[1].to_owned()]);
+        }
     }
 
     /// A removed cluster's HTTP routes and backends are gone from the worker,

@@ -7,7 +7,7 @@
 //! mutating verb. Long-form lifecycle: `crates/bin/src/command/LIFECYCLE.md`.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env,
     fs::{File, Permissions},
     io::{BufReader, Error as IoError, ErrorKind},
@@ -31,15 +31,16 @@ use sozu_command_lib::{
         CertificatesByAddress, CertificatesWithFingerprints, CloseSessions, ClusterHashes,
         ClusterInformations, CustomHttpAnswers, Event, EventKind, FilteredMetrics, FrontendFilters,
         HardStop, HstsConfig, MetricDetail, MetricDetailStatus, MetricsConfiguration,
-        QueryCertificatesFilters, QueryHealthChecks, QueryMetricsOptions, Request, ResponseContent,
-        ResponseStatus, RunState, SetMetricDetail, SoftStop, Status, UpdateHttpListenerConfig,
-        UpdateHttpsListenerConfig, UpdateTcpListenerConfig, UpdateUdpListenerConfig, WorkerInfo,
-        WorkerInfos, WorkerMetrics, WorkerResponse, WorkerResponses, request::RequestType,
-        response_content::ContentType,
+        QueryCertificatesFilters, QueryHealthChecks, QueryMetricsOptions, RedirectPolicy,
+        ReplaceHttpFrontend, Request, ResponseContent, ResponseStatus, RunState, SetMetricDetail,
+        SoftStop, Status, UpdateHttpListenerConfig, UpdateHttpsListenerConfig,
+        UpdateTcpListenerConfig, UpdateUdpListenerConfig, WorkerInfo, WorkerInfos, WorkerMetrics,
+        WorkerResponse, WorkerResponses, request::RequestType, response_content::ContentType,
     },
     proto::display::{format_request_type, forwarded_headers_label},
+    response::HttpFrontend,
     sd_notify,
-    state::{ConfigState, Undo},
+    state::{ConfigState, Undo, validate_replaced_position},
 };
 use sozu_lib::{
     ListenerError, clock,
@@ -52,10 +53,10 @@ use sozu_lib::{
 };
 use tempfile::NamedTempFile;
 
+#[cfg(test)]
+use crate::command::rollback::compute_rollback;
 use crate::command::{
-    rollback::{
-        PerEntryGatherer, RollbackTicket, Unwind, compute_rollback, should_rollback_fanout,
-    },
+    rollback::{PerEntryGatherer, RollbackTicket, Unwind, should_rollback_fanout},
     saved_state::next_saved_order,
     server::{
         MessageClient, PendingStop, REAP_POLL_INTERVAL, Server, ServerState, StopOutcome, WorkerId,
@@ -114,6 +115,8 @@ task_audit_tags! {
     TcpFrontendRemoved => "tcp_frontend_removed",
     UdpFrontendAdded => "udp_frontend_added",
     UdpFrontendRemoved => "udp_frontend_removed",
+    HttpFrontendReplaced => "http_frontend_replaced",
+    HttpsFrontendReplaced => "https_frontend_replaced",
     CertificateAdded => "certificate_added",
     CertificateRemoved => "certificate_removed",
     CertificateReplaced => "certificate_replaced",
@@ -233,6 +236,10 @@ pub(crate) enum RequestTaskSnapshot {
         /// reload ended.
         #[serde(default)]
         audit: Option<ReloadAuditSnapshot>,
+        /// Absent from the snapshot of a main process that skipped every frontend
+        /// that it had.
+        #[serde(default)]
+        frontends: ReloadedFrontends,
     },
     Worker(Box<WorkerTaskSnapshot>),
     SetMetricDetail {
@@ -342,10 +349,12 @@ impl RequestTaskSnapshot {
                 gatherer,
                 client_token,
                 audit,
+                frontends,
             } => Box::new(LoadStaticConfigTask {
                 gatherer,
                 client_token: client_token.map(Token),
                 audit: audit.map(|audit| audit.restore(timing)).transpose()?,
+                frontends,
                 reload: None,
                 notify_ready: false,
             }),
@@ -680,6 +689,8 @@ pub(crate) fn is_mutating_verb(req: &RequestType) -> bool {
             | RequestType::RemoveTcpFrontend(_)
             | RequestType::RemoveUdpFrontend(_)
             | RequestType::ReplaceCertificate(_)
+            | RequestType::ReplaceHttpFrontend(_)
+            | RequestType::ReplaceHttpsFrontend(_)
             | RequestType::UpdateHttpListener(_)
             | RequestType::UpdateHttpsListener(_)
             | RequestType::UpdateHttpsListenerWithClientAuth(_)
@@ -885,6 +896,8 @@ impl Server {
             | RequestType::RemoveTcpFrontend(_)
             | RequestType::RemoveUdpFrontend(_)
             | RequestType::ReplaceCertificate(_)
+            | RequestType::ReplaceHttpFrontend(_)
+            | RequestType::ReplaceHttpsFrontend(_)
             | RequestType::UpdateHttpListener(_)
             | RequestType::UpdateHttpsListener(_)
             | RequestType::UpdateHttpsListenerWithClientAuth(_)
@@ -1884,6 +1897,452 @@ impl PortConflictDeferral {
     }
 }
 
+/// The HTTP and HTTPS frontends that the state holds before a reload and that the
+/// file declares. The state refuses to add them again: those that differ are replaced
+/// once every other order of the file is applied.
+struct FrontendReplacements {
+    /// Each with the index of its declaration in the file, in the order to send them.
+    orders: Vec<(usize, Request)>,
+    /// Why each frontend that the file moves to another position is left as it is.
+    moved: Vec<String>,
+    /// Why each replacement that could open a path is not sent.
+    held_back: Vec<String>,
+}
+
+impl FrontendReplacements {
+    /// Take the frontends that `state` holds out of `orders`, those of a file.
+    ///
+    /// The first declaration of a route key decides. What stays in `orders` for a key
+    /// that the state holds is refused, with the reason: a first declaration that is not
+    /// valid, and any later one, which would otherwise move the route on each reload.
+    ///
+    /// The replacements that [`may_open`] a path come last, and none is sent when the
+    /// reload skips a frontend of the file, which may be the one that protects the path.
+    /// A request that is refused before the reload and after it is then refused after
+    /// each replacement, and one that is refused before is still refused after those
+    /// that come first. Each of the two groups keeps the order of the file, so that the
+    /// frontends that it brings to one priority get there in the order of a start.
+    fn take_from(state: &ConfigState, orders: &mut Vec<(usize, Request)>) -> Self {
+        let mut seen = HashSet::new();
+        let mut added = HashSet::new();
+        let mut replacements = Vec::new();
+        let mut openings = Vec::new();
+        let mut moved = Vec::new();
+        let mut is_one_invalid = false;
+        let total = orders.len();
+        let mut unchanged = 0;
+        orders.retain(|(index, order)| {
+            let Some(request_type) = &order.request_type else {
+                return true;
+            };
+            let (is_https, front) = match request_type {
+                RequestType::AddHttpFrontend(front)
+                | RequestType::AddHttpFrontendWithSilentClose(front)
+                | RequestType::AddHttpFrontendWithAnswer(front)
+                | RequestType::AddHttpFrontendWithPriority(front)
+                | RequestType::AddHttpFrontendWithHeaderPredicates(front) => (false, front),
+                RequestType::AddHttpsFrontend(front)
+                | RequestType::AddHttpsFrontendWithSilentClose(front)
+                | RequestType::AddHttpsFrontendWithAnswer(front)
+                | RequestType::AddHttpsFrontendWithPriority(front)
+                | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => (true, front),
+                _ => return true,
+            };
+            let fronts = if is_https {
+                &state.https_fronts
+            } else {
+                &state.http_fronts
+            };
+            let key = front.to_string();
+            let stored = fronts.get(&key);
+            if !seen.insert((is_https, key)) {
+                return true;
+            }
+            let Some(stored) = stored else {
+                added.insert(*index);
+                return true;
+            };
+            if validate_request(request_type, RequestOrigin::Authored).is_err() {
+                is_one_invalid = true;
+                return true;
+            }
+            let Ok(new) = front.to_owned().to_frontend() else {
+                is_one_invalid = true;
+                return true;
+            };
+            // Where the user finds this declaration in the file.
+            let place = || match &new.cluster_id {
+                Some(cluster_id) => format!("{} (cluster {cluster_id})", new.address),
+                None => format!("{} (no cluster)", new.address),
+            };
+            if stored.is_equivalent_to(&new) {
+                unchanged += 1;
+            } else if let Err(error) = validate_replaced_position(stored.position, new.position) {
+                moved.push(format!(
+                    "Skipping a frontend of {} whose position changed in the file, all its \
+                     settings included: {error}. The next start applies the file",
+                    place()
+                ));
+            } else {
+                let replace = ReplaceHttpFrontend {
+                    frontend: front.to_owned(),
+                    current_cluster_id: Some(
+                        stored.cluster_id.as_deref().unwrap_or_default().to_owned(),
+                    ),
+                };
+                let replace = if is_https {
+                    RequestType::ReplaceHttpsFrontend(replace)
+                } else {
+                    RequestType::ReplaceHttpFrontend(replace)
+                };
+                let order = (*index, replace.into());
+                if may_open(stored, &new) {
+                    openings.push((place(), order));
+                } else {
+                    replacements.push(order);
+                }
+            }
+            false
+        });
+        let mut held_back = Vec::new();
+        // The probe of the frontends to add is paid only when its answer matters.
+        if !openings.is_empty()
+            && (is_one_invalid
+                || !moved.is_empty()
+                || orders.iter().any(|(index, order)| {
+                    added.contains(index)
+                        && order.request_type.as_ref().is_some_and(|request_type| {
+                            validate_request(request_type, RequestOrigin::Authored).is_err()
+                        })
+                }))
+        {
+            held_back.extend(openings.drain(..).map(|(front, _)| {
+                format!(
+                    "Holding back the change of a frontend of {front}: it could open a path, \
+                     and this reload skips another frontend of the file, which may protect that \
+                     path. Fix the skipped frontend, then reload again"
+                )
+            }));
+        }
+        replacements.extend(openings.into_iter().map(|(_, order)| order));
+        debug_assert_eq!(
+            orders.len() + replacements.len() + moved.len() + held_back.len() + unchanged,
+            total,
+            "each order of the file is applied, replaced, held back or skipped once"
+        );
+        Self {
+            orders: replacements,
+            moved,
+            held_back,
+        }
+    }
+
+    fn count(&self) -> ReloadedFrontends {
+        ReloadedFrontends {
+            replaced: self.orders.len(),
+            moved: self.moved.len(),
+            held_back: self.held_back.len(),
+        }
+    }
+}
+
+/// Whether `front` forwards no request without credentials: a worker refuses it,
+/// redirects it, answers it, or asks for credentials
+/// (`crates/lib/src/protocol/mux/router.rs`). The settings of its cluster do not count.
+fn is_closed(front: &HttpFrontend) -> bool {
+    let redirect = front
+        .redirect
+        .and_then(|redirect| RedirectPolicy::try_from(redirect).ok())
+        .unwrap_or(RedirectPolicy::Forward);
+    front.required_auth == Some(true)
+        || front.cluster_id.is_none()
+        || redirect != RedirectPolicy::Forward
+}
+
+/// Whether the replacement of `stored` by `new` may open a path: a closed frontend opens
+/// or goes down, or an open one goes up. After any other replacement, a request that a
+/// closed frontend answered is still answered by a closed one.
+fn may_open(stored: &HttpFrontend, new: &HttpFrontend) -> bool {
+    let from = stored.priority.unwrap_or_default();
+    let to = new.priority.unwrap_or_default();
+    if is_closed(new) {
+        is_closed(stored) && to < from
+    } else {
+        is_closed(stored) || to > from
+    }
+}
+
+/// How many frontends a reload found to differ from its file, for the client.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct ReloadedFrontends {
+    /// Those that it asks the workers to replace.
+    replaced: usize,
+    /// Those that it leaves as they are, since the file moves them.
+    moved: usize,
+    /// Those that it leaves as they are, since it skips another one.
+    #[serde(default)]
+    held_back: usize,
+}
+
+/// Nothing when no frontend differs.
+impl std::fmt::Display for ReloadedFrontends {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.replaced > 0 {
+            write!(f, "; replacements of changed frontends: {}", self.replaced)?;
+        }
+        if self.moved > 0 {
+            write!(
+                f,
+                "; changed frontends skipped for their position: {}",
+                self.moved
+            )?;
+        }
+        if self.held_back > 0 {
+            write!(
+                f,
+                "; changed frontends held back until the skipped ones are fixed: {}",
+                self.held_back
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod frontend_replacements_tests {
+    //! What each replacement of a reload leaves of the protection of a path, asked to the
+    //! router of a worker.
+    use sozu_command_lib::proto::command::{PathRule, RequestHttpFrontend, RulePosition};
+    use sozu_lib::{
+        protocol::http::parser::Method,
+        router::{HstsOrigin, Router},
+    };
+
+    use super::*;
+
+    /// The path, and the method if there is one, of each frontend. Two of them have the
+    /// same path: at equal priorities, the first one to arrive answers in `PRE`, and the
+    /// last one in `TREE`.
+    const ROUTES: [(&str, Option<&str>); 3] =
+        [("/", None), ("/admin", Some("GET")), ("/admin", None)];
+    /// The first one matches the three frontends.
+    const REQUESTS: [(&str, Method); 3] = [
+        ("/admin", Method::Get),
+        ("/admin", Method::Post),
+        ("/", Method::Get),
+    ];
+    /// A priority, and whether the frontend is closed.
+    type Setting = (i32, bool);
+
+    fn settings() -> Vec<[Setting; 3]> {
+        let all: Vec<Setting> = (0..3).flat_map(|p| [(p, false), (p, true)]).collect();
+        let mut settings = Vec::new();
+        for a in &all {
+            for b in &all {
+                settings.extend(all.iter().map(|c| [*a, *b, *c]));
+            }
+        }
+        settings
+    }
+
+    /// The frontend number `index`. Each of the three is closed in its own way.
+    fn front(
+        index: usize,
+        (priority, is_closed): Setting,
+        at: RulePosition,
+    ) -> RequestHttpFrontend {
+        let mut front = RequestHttpFrontend {
+            cluster_id: Some("cluster_1".to_owned()),
+            address: sozu_command_lib::proto::command::SocketAddress::new_v4(127, 0, 0, 1, 80),
+            hostname: "a.example.com".to_owned(),
+            path: PathRule::prefix(ROUTES[index].0.to_owned()),
+            method: ROUTES[index].1.map(str::to_owned),
+            position: at.into(),
+            priority: Some(priority),
+            ..Default::default()
+        };
+        match (is_closed, index) {
+            (false, _) => {}
+            (true, 0) => front.required_auth = Some(true),
+            (true, 1) => front.redirect = Some(RedirectPolicy::Permanent.into()),
+            (true, _) => front.cluster_id = None,
+        }
+        front
+    }
+
+    /// For each one of [`REQUESTS`], whether a worker refuses to forward it without
+    /// credentials.
+    fn refused(router: &Router) -> [bool; 3] {
+        REQUESTS.map(|(path, method)| {
+            let route = router
+                .lookup("a.example.com", path, &method)
+                .expect("the frontend of / matches every request");
+            route.required_auth
+                || route.cluster_id.is_none()
+                || route.redirect != RedirectPolicy::Forward
+        })
+    }
+
+    fn started(fronts: &[RequestHttpFrontend]) -> (ConfigState, Router) {
+        let (mut state, mut router) = (ConfigState::new(), Router::new());
+        for front in fronts {
+            let order = RequestType::AddHttpFrontend(front.to_owned()).into();
+            state.dispatch(&order).expect("a new frontend");
+            let front = front.to_owned().to_frontend().expect("a frontend");
+            router.add_http_front(&front).expect("a new rule");
+        }
+        (state, router)
+    }
+
+    /// What a worker refuses before the replacements, then after each one.
+    fn steps(started: &Router, taken: FrontendReplacements) -> Vec<[bool; 3]> {
+        let mut router = started.to_owned();
+        let mut steps = vec![refused(&router)];
+        for (_, order) in taken.orders {
+            let Some(RequestType::ReplaceHttpFrontend(replace)) = order.request_type else {
+                panic!("{order:?} is not a replacement");
+            };
+            let front = replace.frontend.to_frontend().expect("a frontend");
+            let prepared = router
+                .prepare_replacement(&front, HstsOrigin::Explicit)
+                .expect("a rule that is there");
+            router.commit_replacement(prepared);
+            steps.push(refused(&router));
+        }
+        steps
+    }
+
+    /// The reload of a file that declares the three frontends as `new`, in the order
+    /// `of_file`, by a worker that has them as `old`. The frontend `skipped` changes its
+    /// position too.
+    fn check(
+        at: RulePosition,
+        of_file: [usize; 3],
+        skipped: Option<usize>,
+        old: &[Setting; 3],
+        news: &[[Setting; 3]],
+        fresh: &[[bool; 3]],
+    ) {
+        let (state, started) = started(&[0, 1, 2].map(|i| front(i, old[i], at)));
+        let before = refused(&started);
+        for (new, fresh) in news.iter().zip(fresh) {
+            let mut orders = Vec::new();
+            for i in of_file {
+                let at = if skipped == Some(i) {
+                    RulePosition::Post
+                } else {
+                    at
+                };
+                let order = RequestType::AddHttpFrontend(front(i, new[i], at));
+                orders.push((i, order.into()));
+            }
+            let taken = FrontendReplacements::take_from(&state, &mut orders);
+            assert_eq!(orders, [], "the state holds the three");
+
+            let steps = steps(&started, taken);
+            let after = steps[steps.len() - 1];
+            let case = || format!("{at:?} {of_file:?} {skipped:?} {old:?} {new:?}: {steps:?}");
+            for request in 0..REQUESTS.len() {
+                let must_stay = before[request] && (skipped.is_some() || after[request]);
+                assert!(
+                    !must_stay || steps.iter().all(|step| step[request]),
+                    "{:?} is open on the way: {}",
+                    REQUESTS[request],
+                    case()
+                );
+            }
+            let [a, b, c] = new.map(|(priority, _)| priority);
+            if skipped.is_none() && a != b && b != c && a != c {
+                assert_eq!(after, *fresh, "as a start does: {}", case());
+            }
+        }
+    }
+
+    /// Three frontends that cover each other go from any priorities to any others, open
+    /// or closed, equal priorities included. A request that is refused before the reload
+    /// and after it is refused after each replacement. When the reload skips one of the
+    /// three, a request that is refused before it is refused after each one, whatever the
+    /// file says (sozu-proxy/sozu#2181).
+    ///
+    /// TO SEE THIS RED: in `FrontendReplacements::take_from`, make every replacement in
+    /// the order of the file, or hold nothing back. Or in `may_open`, forget the closed
+    /// frontend that goes down, or the open one that goes up.
+    #[test]
+    fn a_path_refused_before_and_after_a_reload_is_refused_on_the_way() {
+        let settings = settings();
+        for (at, of_file) in [
+            (RulePosition::Pre, [2, 1, 0]),
+            (RulePosition::Tree, [1, 0, 2]),
+        ] {
+            let fresh: Vec<_> = settings
+                .iter()
+                .map(|new| refused(&started(&of_file.map(|i| front(i, new[i], at))).1))
+                .collect();
+            std::thread::scope(|scope| {
+                for olds in settings.chunks(settings.len().div_ceil(4)) {
+                    let (settings, fresh) = (&settings, &fresh);
+                    scope.spawn(move || {
+                        for old in olds {
+                            for skipped in [None, Some(of_file[0])] {
+                                check(at, of_file, skipped, old, settings, fresh);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    /// The file gives one new priority to a protected frontend and to an open one of the
+    /// same path. When both may open a path, or neither, the reload leaves the one that
+    /// answers after a start, whatever the order of the file. When only the open one may,
+    /// it comes last, and answers in `TREE` even if a start has the protected one answer:
+    /// the documentation asks for different priorities (sozu-proxy/sozu#2181).
+    ///
+    /// TO SEE THIS RED: in `FrontendReplacements::take_from`, put first, or last, the
+    /// frontends that are closed in the file.
+    #[test]
+    fn a_reload_ranks_equal_priorities_as_a_start_within_each_group() {
+        // The priorities of the protected frontend and of the open one before the reload,
+        // both 5 after it.
+        const NEITHER: [i32; 2] = [1, 10];
+        const BOTH: [i32; 2] = [10, 1];
+        const OPEN_ONE: [i32; 2] = [1, 0];
+        for at in [RulePosition::Pre, RulePosition::Tree] {
+            for of_file in [[1, 2], [2, 1]] {
+                for [protected, open] in [NEITHER, BOTH, OPEN_ONE] {
+                    let slash = front(0, (0, false), at);
+                    let old = [
+                        slash.to_owned(),
+                        front(1, (protected, true), at),
+                        front(2, (open, false), at),
+                    ];
+                    let new = of_file.map(|i| front(i, (5, i == 1), at));
+                    let (state, worker) = started(&old);
+                    let mut orders: Vec<_> = (0..)
+                        .zip(new.to_owned())
+                        .map(|(i, front)| (i, RequestType::AddHttpFrontend(front).into()))
+                        .collect();
+                    let taken = FrontendReplacements::take_from(&state, &mut orders);
+                    assert_eq!(taken.orders.len(), 2);
+                    let steps = steps(&worker, taken);
+                    let [first, second] = new;
+                    let fresh = refused(&started(&[slash, first, second]).1);
+
+                    let case = format!("{at:?} {of_file:?} {protected} {open}: {steps:?}");
+                    let end = steps[2];
+                    if [protected, open] == OPEN_ONE {
+                        assert_eq!(end[0], at == RulePosition::Pre, "{case}");
+                    } else {
+                        assert_eq!(end, fresh, "{case}");
+                    }
+                    assert!(!steps[0][0] || !end[0] || steps[1][0], "{case}");
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod query_clusters_completion_tests {
     //! `QueryClustersTask::on_finish` must answer Success only for a complete,
@@ -2296,6 +2755,7 @@ struct LoadStaticConfigTask {
     /// `None` at startup, and when the task comes from a main process that did
     /// not write how a reload ended.
     audit: Option<ReloadAudit>,
+    frontends: ReloadedFrontends,
     /// The protected header changes to make once the generic part succeeded.
     reload: Option<Box<super::protected::ReloadProtected>>,
     /// Whether this task owes systemd the `READY=1` that closes the window the
@@ -2614,6 +3074,25 @@ pub fn load_static_config(
     // is about to scatter. `Timeout::None` left the task — and the client —
     // waiting forever on an answer a killed worker could never send.
     let timeout = bulk_replay_timeout(server.config.worker_timeout, config_messages.len());
+    let mut next_request_index = config_messages.len();
+    let mut orders: Vec<(usize, Request)> = config_messages
+        .into_iter()
+        .enumerate()
+        .map(|(request_index, message)| (request_index, message.content))
+        .collect();
+    let replacements = FrontendReplacements::take_from(&server.state, &mut orders);
+    // A reload can open a frontend that a command had protected: say so at `warn!`.
+    for reason in replacements.moved.iter().chain(&replacements.held_back) {
+        warn!("{}", reason);
+        client.return_processing(reason);
+    }
+    let frontends = replacements.count();
+    if frontends.replaced > 0 {
+        warn!(
+            "the configuration replaces {} HTTP or HTTPS frontends that differ from it",
+            frontends.replaced
+        );
+    }
     let task_id = server.new_task(
         Box::new(LoadStaticConfigTask {
             gatherer: PerEntryGatherer::default(),
@@ -2624,20 +3103,18 @@ pub fn load_static_config(
                 target: audit_target.to_owned(),
                 extras: AuditExtras::default(),
             }),
+            frontends,
             reload,
             notify_ready: client.is_some(),
         }),
         timeout,
     );
 
-    // Requests the loop applies, in order, then the clusters it held back.
+    // Requests the loop applies, in order, then the clusters it held back, then the
+    // replacements: a route that moves finds the backends of its new cluster.
     let mut deferral = PortConflictDeferral::default();
-    let mut next_request_index = config_messages.len();
-    let mut pending: std::collections::VecDeque<(usize, Request)> = config_messages
-        .into_iter()
-        .enumerate()
-        .map(|(request_index, message)| (request_index, message.content))
-        .collect();
+    let mut pending = std::collections::VecDeque::from(orders);
+    let mut replacements = replacements.orders;
     let mut released = false;
     loop {
         let Some((request_index, mut request)) = pending.pop_front() else {
@@ -2649,6 +3126,8 @@ pub fn load_static_config(
                 pending.push_back((next_request_index, held));
                 next_request_index += 1;
             }
+            // Each keeps the index of its declaration, which no other order has.
+            pending.extend(std::mem::take(&mut replacements));
             continue;
         };
         // The probes and the held values of a cluster whose headers come from
@@ -2703,6 +3182,7 @@ pub fn load_static_config(
             client.return_processing(format!("Skipping invalid config entry: {reason}"));
             continue;
         }
+        let inverse = undo_of_entry(&server.state, &request);
         if let Err(error) = server.state.dispatch(&request) {
             // `warn!` as well as `return_processing`: at startup there is no
             // client, so the log line is the only trace of the skipped entry.
@@ -2720,8 +3200,6 @@ pub fn load_static_config(
             debug!("config generated {:?}", request);
         }
 
-        let inverse = request.request_type.as_ref().and_then(compute_rollback);
-        let inverse = inverse.map(Undo::from);
         scatter_accepted_entry(server, request, inverse, task_id, request_index);
     }
 
@@ -2766,6 +3244,7 @@ impl GatheringTask for LoadStaticConfigTask {
                     .as_ref()
                     .map(|audit| ReloadAuditSnapshot::capture(audit, timing))
                     .transpose()?,
+                frontends: self.frontends,
             },
         )))
     }
@@ -2831,17 +3310,18 @@ impl GatheringTask for LoadStaticConfigTask {
             }
             client.finish_failure(format!(
                 "\nloading static configuration failed: {} OK, {} errors, timed_out: {}, \
-                 reverted entries: {}:\n- {}",
+                 reverted entries: {}{}:\n- {}",
                 self.gatherer.inner.ok,
                 self.gatherer.inner.errors,
                 timed_out,
                 reverted,
+                self.frontends,
                 messages.join("\n- ")
             ));
         } else {
             let tally = format!(
-                "{} ok, {} errors",
-                self.gatherer.inner.ok, self.gatherer.inner.errors,
+                "{} ok, {} errors{}",
+                self.gatherer.inner.ok, self.gatherer.inner.errors, self.frontends,
             );
             if let Some(mut reload) = self.reload.take() {
                 // The client, systemd and the audit trail hear nothing until
@@ -3316,6 +3796,32 @@ fn audit_entry_for(
             let (verb, counter) = audit_verb!("https_frontend_removed");
             Some(AuditEntry {
                 kind: Some(EventKind::FrontendRemoved),
+                verb,
+                counter,
+                target: format!("frontend:https:{}:{}", frontend.hostname, frontend.address),
+                cluster_id: frontend.cluster_id.clone(),
+                backend_id: None,
+                address: Some(frontend.address),
+                extras: AuditExtras::default(),
+            })
+        }
+        RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend { frontend, .. }) => {
+            let (verb, counter) = audit_verb!("http_frontend_replaced");
+            Some(AuditEntry {
+                kind: Some(EventKind::FrontendReplaced),
+                verb,
+                counter,
+                target: format!("frontend:http:{}:{}", frontend.hostname, frontend.address),
+                cluster_id: frontend.cluster_id.clone(),
+                backend_id: None,
+                address: Some(frontend.address),
+                extras: AuditExtras::default(),
+            })
+        }
+        RequestType::ReplaceHttpsFrontend(ReplaceHttpFrontend { frontend, .. }) => {
+            let (verb, counter) = audit_verb!("https_frontend_replaced");
+            Some(AuditEntry {
+                kind: Some(EventKind::FrontendReplaced),
                 verb,
                 counter,
                 target: format!("frontend:https:{}:{}", frontend.hostname, frontend.address),
@@ -4158,7 +4664,7 @@ struct WorkerTask {
     /// contract would silently drift by exactly one row per clear.
     clear_master_metrics_on_finish: bool,
     /// Inverse of the request (sozu#1301/sozu#1314 rollback safety-net),
-    /// computed by [`compute_rollback`] before fan-out. When NO worker
+    /// computed by [`ConfigState::undo_for`] before the state takes it. When NO worker
     /// acknowledges the request — see [`should_rollback_fanout`] for the two
     /// triggers — [`WorkerTask::on_finish`] applies this to the main process's
     /// `ConfigState` to revert the committed change. `None` for requests
@@ -4283,7 +4789,8 @@ fn validate_listener_request(request: &RequestType) -> Result<(), String> {
     .map_err(|listener_error| listener_error.to_string())
 }
 
-/// Master-side pre-validation for HTTP/HTTPS frontend-add requests (sozu#1313).
+/// Master-side pre-validation for the requests that add or replace an HTTP or
+/// HTTPS frontend (sozu#1313).
 ///
 /// `ConfigState` has no route-grammar check: `add_http_frontend` only converts
 /// the request (the sole failure being an out-of-range `position`), so a
@@ -4298,8 +4805,13 @@ fn validate_listener_request(request: &RequestType) -> Result<(), String> {
 ///
 /// The probe costs a `Router::new()` — two empty `Vec`s and a `TrieNode::root()`
 /// — plus exactly the work each worker would have done anyway, bounded by
-/// `MAX_HOSTNAME_LENGTH`. One probe per `Add{Http,Https}Frontend` on the
-/// control plane buys back N rejected fan-outs and N audit lines.
+/// `MAX_HOSTNAME_LENGTH`. One probe per `{Add,Replace}{Http,Https}Frontend` on
+/// the control plane buys back N rejected fan-outs and N audit lines.
+///
+/// A replacement is probed as an add: an empty router has no rule to replace,
+/// and whether the state holds the frontend is for `ConfigState::dispatch` to
+/// say. An `hsts` policy on a plain-HTTP replacement, which the probe does not
+/// look at and which every worker refuses, is refused here too.
 ///
 /// It covers, in the worker's own order: the hostname length bound before any
 /// parse, the path rule, the `DomainRule` parse, the route-table trie grammar
@@ -4323,6 +4835,12 @@ fn validate_frontend_request(request: &RequestType) -> Result<(), String> {
         | RequestType::AddHttpsFrontendWithAnswer(front)
         | RequestType::AddHttpsFrontendWithPriority(front)
         | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => front,
+        RequestType::ReplaceHttpFrontend(replace) if replace.frontend.hsts.is_some() => {
+            return Err("HSTS is only valid on HTTPS frontends (RFC 6797 §7.2)".to_owned());
+        }
+        RequestType::ReplaceHttpFrontend(replace) | RequestType::ReplaceHttpsFrontend(replace) => {
+            &replace.frontend
+        }
         _ => return Ok(()),
     };
     let front = front
@@ -4671,15 +5189,18 @@ fn revert_unacknowledged(
 ) -> usize {
     let mut reverted = 0usize;
     let mut undone = Vec::new();
-    for (entry, unwound) in gatherer.settle(&mut server.rollbacks, timed_out) {
+    for (entry, mut unwound) in gatherer.settle(&mut server.rollbacks, timed_out) {
         // Counts only, never request content: a `RequestHttpFrontend`
         // rendering carries the operator-supplied hostname.
         match server.state.undo(&unwound.inverse) {
-            Ok(()) => {
+            Ok(Some(applied)) => {
                 reverted += usize::from(!unwound.deferred);
-                align_protected_journal(server, &unwound.inverse.request);
+                align_protected_journal(server, &applied);
+                unwound.inverse.request = applied;
                 undone.push(unwound);
             }
+            // The entry went with its cluster.
+            Ok(None) => {}
             Err(revert_error) => error!(
                 "sozu#1313 rollback: could not revert an unacknowledged replay entry \
                  (ok=0, errors={}, expected={}, timed_out={}){}: {}",
@@ -5299,7 +5820,7 @@ impl GatheringTask for WorkerTask {
         // for it and runs after its own, newest first.
         let revert = should_rollback_fanout(timed_out, expected, ok, errors);
         let mut undone = Vec::new();
-        for unwound in
+        for mut unwound in
             server
                 .rollbacks
                 .settle_order(self.rollback_ticket, self.rollback.as_ref(), revert)
@@ -5308,14 +5829,17 @@ impl GatheringTask for WorkerTask {
             match server.state.undo(&unwound.inverse) {
                 // Counts only, never request content: a `RequestHttpFrontend`
                 // rendering carries the operator-supplied hostname.
-                Ok(()) => {
+                Ok(Some(applied)) => {
                     warn!(
                         "sozu#1301/sozu#1314 rollback: reverted a change from main-process state \
                          (ok=0, errors={}, expected={}, timed_out={}){}",
                         errors, expected, timed_out, note
                     );
+                    unwound.inverse.request = applied;
                     undone.push(unwound);
                 }
+                // What the order added went with its cluster.
+                Ok(None) => {}
                 Err(revert_error) => error!(
                     "sozu#1301/sozu#1314 rollback: could not revert main-process state after an \
                      unacknowledged fan-out (ok=0, errors={}, expected={}, timed_out={}){}: {}",
@@ -6534,14 +7058,7 @@ fn apply_saved_entry(
     if let Some(request_type) = request.request_type.as_mut() {
         server.state.align_frontend_removal(request_type);
     }
-    // It is undone as a live one is too, from what the state holds before it. A
-    // listener that no worker could open stays active: those that start later try
-    // again.
-    let inverse = request
-        .request_type
-        .as_ref()
-        .filter(|request_type| !matches!(request_type, RequestType::ActivateListener(_)))
-        .and_then(|request_type| server.state.undo_for(request_type));
+    let inverse = undo_of_entry(&server.state, &request);
     if let Err(error) = server.state.dispatch(&request) {
         // Say so, because at startup there is no client to carry the reason.
         warn!("load_state: skipping an entry the state refused: {}", error);
@@ -6578,6 +7095,17 @@ fn apply_saved_entry(
         );
         scatter_accepted_entry(server, request, inverse, task_id, *scatter_request_counter);
     }
+}
+
+/// What takes one entry of a bulk apply path back, as a live order, from what `state`
+/// holds before it. A listener that no worker could open stays active: those that start
+/// later try again.
+fn undo_of_entry(state: &ConfigState, entry: &Request) -> Option<Undo> {
+    let request_type = entry.request_type.as_ref()?;
+    if matches!(request_type, RequestType::ActivateListener(_)) {
+        return None;
+    }
+    state.undo_for(request_type)
 }
 
 /// Scatter one entry of a bulk apply path that the main process state has just
@@ -9161,8 +9689,8 @@ mod frontend_validation_tests {
     use sozu_command_lib::{
         config::ListenerBuilder,
         proto::command::{
-            PathRule, PathRuleKind, RequestHttpFrontend, RulePosition, SocketAddress,
-            request::RequestType,
+            HstsConfig, PathRule, PathRuleKind, ReplaceHttpFrontend, RequestHttpFrontend,
+            RulePosition, SocketAddress, request::RequestType,
         },
         state::ConfigState,
     };
@@ -9404,6 +9932,49 @@ mod frontend_validation_tests {
                         "{name}: priority {priority} must pass"
                     );
                 }
+            }
+        }
+    }
+
+    /// The new frontend of a replacement is held to the rules of an add, and to those of
+    /// the workers on HSTS, before anything changes: whatever the policy says, a worker
+    /// refuses it on plain HTTP (sozu-proxy/sozu#2181).
+    ///
+    /// To SEE THIS RED: in `validate_frontend_request`, take one of the two replacements
+    /// out, or drop the arm that looks at `hsts`.
+    #[test]
+    fn a_malformed_replacement_is_rejected_before_commit() {
+        let with = |hostname: &str, hsts: Option<HstsConfig>| ReplaceHttpFrontend {
+            frontend: RequestHttpFrontend {
+                hsts,
+                ..frontend(hostname)
+            },
+            current_cluster_id: None,
+        };
+        let hsts = |enabled| {
+            Some(HstsConfig {
+                enabled: Some(enabled),
+                ..HstsConfig::default()
+            })
+        };
+        for origin in [RequestOrigin::Authored, RequestOrigin::Replayed] {
+            for build in [
+                RequestType::ReplaceHttpFrontend as fn(ReplaceHttpFrontend) -> RequestType,
+                RequestType::ReplaceHttpsFrontend,
+            ] {
+                let reason = validate_request(&build(with(INCIDENT_HOSTNAME, None)), origin)
+                    .expect_err("the hostname has no meaning");
+                assert!(!reason.contains(INCIDENT_HOSTNAME), "{reason}");
+                assert!(validate_request(&build(with("example.com", None)), origin).is_ok());
+            }
+            for enabled in [false, true] {
+                let front = with("example.com", hsts(enabled));
+                let http = RequestType::ReplaceHttpFrontend(front.to_owned());
+                let reason = validate_request(&http, origin).expect_err("plain HTTP");
+                assert!(reason.contains("HSTS"), "{reason}");
+                assert!(!reason.contains("example.com"), "{reason}");
+                let https = RequestType::ReplaceHttpsFrontend(front);
+                assert!(validate_request(&https, origin).is_ok());
             }
         }
     }
@@ -10810,6 +11381,7 @@ mod load_state_rollback_tests {
             reload: None,
             notify_ready: false,
             audit: None,
+            frontends: Default::default(),
             gatherer: fan_out(
                 &mut hub.server,
                 vec![Fanout {
@@ -11949,6 +12521,7 @@ mod upgrade_task_snapshot_tests {
                     gatherer: PerEntryGatherer::default(),
                     client_token: Some(Token(12)),
                     audit: None,
+                    frontends: Default::default(),
                     reload: None,
                     notify_ready: false,
                 }),

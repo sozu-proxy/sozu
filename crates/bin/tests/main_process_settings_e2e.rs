@@ -21,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -51,10 +51,21 @@ fn wait_until<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
     panic!("no {what} after 20 seconds");
 }
 
+/// An address that no other test of this file got. The port is free again as soon as it
+/// is known, so the system can give it twice. Two Sōzu would then share it, since their
+/// listeners set `SO_REUSEPORT`, and each would answer some requests of the other.
 fn free_address() -> SocketAddr {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .and_then(|listener| listener.local_addr())
-        .expect("a free port")
+    static GIVEN: Mutex<Vec<SocketAddr>> = Mutex::new(Vec::new());
+    let mut given = GIVEN.lock().expect("the addresses already given");
+    loop {
+        let address = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port");
+        if !given.contains(&address) {
+            given.push(address);
+            return address;
+        }
+    }
 }
 
 /// A backend that answers every request with its name.
@@ -371,6 +382,35 @@ fn a_backend_added_by_the_command_line_shares_the_traffic_with_those_of_the_file
             .count();
         assert_eq!(served, share, "of 20 requests, --weight {weight:?}");
     }
+}
+
+/// `sozu frontend http replace` moves the route of the configuration file to another
+/// cluster when the command names the one that holds it, and a worker started later
+/// routes the same way.
+///
+/// TO SEE THIS RED: in `Server::handle_client_request`
+/// (`crates/bin/src/command/requests.rs`), refuse `ReplaceHttpFrontend` as `LaunchWorker`.
+#[test]
+#[ignore = "spawns the sozu binary with a worker"]
+fn a_frontend_replaced_by_the_command_line_moves_its_route() {
+    let sozu = Sozu::start("");
+    let new = HttpBackend::start("new backend");
+    sozu.add_cluster("new");
+    let address = new.address.to_string();
+    let add = ["backend", "add", "--id", "new", "--backend-id", "new-0"];
+    sozu.cli_ok(&[&add[..], &["--address", &address]].concat());
+
+    let listener = sozu.listener.to_string();
+    let replace = ["frontend", "http", "replace", "--address", &listener];
+    let replace = [&replace[..], &["--hostname", HOST]].concat();
+    let refused = sozu.cli(&[&replace[..], &["id", "new"]].concat());
+    assert!(!refused.status.success(), "another cluster holds the route");
+    assert_eq!(sozu.request(), "configured backend");
+
+    sozu.cli_ok(&[&replace[..], &["--current-cluster", CLUSTER, "id", "new"]].concat());
+    assert_eq!(sozu.request(), "new backend");
+    sozu.replace_worker();
+    assert_eq!(sozu.request(), "new backend");
 }
 
 /// A statsd collector: the lines it received, in order.

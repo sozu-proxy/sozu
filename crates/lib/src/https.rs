@@ -2438,6 +2438,34 @@ impl HttpsListener {
             .map_err(ListenerError::AddFrontend)
     }
 
+    /// `front` with the HSTS policy it gets on this listener, and where that
+    /// policy comes from.
+    ///
+    /// When the frontend declares no `hsts` block, fall back to the
+    /// listener default so the operator can opt into HSTS once at the
+    /// listener and have every HTTPS frontend inherit it.
+    /// `enabled = Some(false)` on the frontend is the explicit-disable
+    /// signal: it stays as-is and suppresses the inherited default.
+    ///
+    /// The origin records the frontend's own intent — it declared no
+    /// `hsts` — rather than whether a default existed, so the resulting
+    /// `Frontend` carries the inheritance bit even when the listener has no
+    /// default yet. A later `UpdateHttpsListenerConfig.hsts` patch, or the
+    /// copy into a listener added on the same address
+    /// (`HttpsProxy::add_listener`), then resolves it against that listener's
+    /// own default via `Router::refresh_inheriting_hsts` without disturbing
+    /// explicit per-frontend overrides (sozu-proxy/sozu#1691).
+    fn resolve_hsts(&self, mut front: HttpFrontend) -> (HttpFrontend, crate::router::HstsOrigin) {
+        if front.hsts.is_some() {
+            return (front, crate::router::HstsOrigin::Explicit);
+        }
+        front.hsts = self.config.hsts;
+        (
+            front,
+            crate::router::HstsOrigin::InheritedFromListenerDefault,
+        )
+    }
+
     pub fn remove_https_front(&mut self, tls_front: HttpFrontend) -> Result<(), ListenerError> {
         debug!(
             "{} removing tls_front {:?}",
@@ -2830,7 +2858,7 @@ impl<N: Network> HttpsProxy<N> {
     /// Every listener on `address`, whatever its interface. Frontends and
     /// certificates name their listener by address alone, so they apply to
     /// all the listeners sharing that address on different interfaces.
-    fn listeners_at(
+    pub(crate) fn listeners_at(
         &self,
         address: StdSocketAddr,
     ) -> Result<Vec<Rc<RefCell<HttpsListener>>>, ProxyError> {
@@ -2930,35 +2958,47 @@ impl<N: Network> HttpsProxy<N> {
 
         for listener in self.listeners_at(front.address)? {
             let mut listener = listener.borrow_mut();
-            let mut front = front.clone();
-
-            // ── HSTS listener-default → frontend inheritance ─────────────────
-            // When the frontend declares no `hsts` block, fall back to the
-            // listener default so the operator can opt into HSTS once at the
-            // listener and have every HTTPS frontend inherit it.
-            // `enabled = Some(false)` on the frontend is the explicit-disable
-            // signal: it stays as-is and suppresses the inherited default.
-            //
-            // The `hsts_origin` flag records the frontend's own intent — it
-            // declared no `hsts` — rather than whether a default existed, so
-            // the resulting `Frontend` carries the inheritance bit even when
-            // the listener has no default yet. A later
-            // `UpdateHttpsListenerConfig.hsts` patch, or the copy into a
-            // listener added on the same address (`HttpsProxy::add_listener`), then
-            // resolves it against that listener's own default via
-            // `Router::refresh_inheriting_hsts` without disturbing explicit
-            // per-frontend overrides (sozu-proxy/sozu#1691).
-            let hsts_origin = if front.hsts.is_none() {
-                front.hsts = listener.config.hsts;
-                crate::router::HstsOrigin::InheritedFromListenerDefault
-            } else {
-                crate::router::HstsOrigin::Explicit
-            };
+            let (front, hsts_origin) = listener.resolve_hsts(front.clone());
 
             listener.set_tags(front.hostname.to_owned(), front.tags.to_owned());
             listener
                 .add_https_front_with_hsts_origin(front, hsts_origin)
                 .map_err(ProxyError::AddFrontend)?;
+        }
+        Ok(None)
+    }
+
+    /// Replace, on every listener of its address, the rule that `front` names.
+    /// A refusal changes no listener: the replacement is prepared on all of
+    /// them before it is committed on any, so two siblings never differ.
+    /// Sessions stay open; their next request gets the new rule.
+    pub fn replace_https_frontend(
+        &mut self,
+        front: RequestHttpFrontend,
+    ) -> Result<Option<ResponseContent>, ProxyError> {
+        let front = front.clone().to_frontend().map_err(|request_error| {
+            ProxyError::WrongInputFrontend {
+                front: Box::new(front),
+                error: request_error.to_string(),
+            }
+        })?;
+
+        let mut prepared = Vec::new();
+        for listener in self.listeners_at(front.address)? {
+            let replacement = {
+                let mut listener = listener.borrow_mut();
+                let (front, hsts_origin) = listener.resolve_hsts(front.clone());
+                listener
+                    .fronts
+                    .prepare_replacement(&front, hsts_origin)
+                    .map_err(ProxyError::ReplaceFrontend)?
+            };
+            prepared.push((listener, replacement));
+        }
+        for (listener, replacement) in prepared {
+            let mut listener = listener.borrow_mut();
+            listener.fronts.commit_replacement(replacement);
+            listener.set_tags(front.hostname.to_owned(), front.tags.to_owned());
         }
         Ok(None)
     }
@@ -3382,6 +3422,15 @@ impl ProxyConfiguration for HttpsProxy {
                     front
                 );
                 self.remove_https_frontend(front)
+            }
+            RequestType::ReplaceHttpsFrontend(replace) => {
+                debug!(
+                    "{} {} replace https front {:?}",
+                    log_module_context!(),
+                    request_id,
+                    replace
+                );
+                self.replace_https_frontend(replace.frontend)
             }
             RequestType::AddCertificate(add_certificate) => {
                 debug!(
@@ -6295,7 +6344,8 @@ mod listener_sibling_tests {
         certificate::calculate_fingerprint,
         config::ListenerBuilder,
         proto::command::{
-            CertificateAndKey, HstsConfig, PathRule, RequestHttpFrontend, SocketAddress,
+            CertificateAndKey, HstsConfig, PathRule, ReplaceHttpFrontend, RequestHttpFrontend,
+            SocketAddress,
         },
     };
 
@@ -6760,6 +6810,124 @@ mod listener_sibling_tests {
         patch_hsts(&proxy, 1, address, hsts(600));
         assert_eq!(served_hsts(&proxy, 0).as_deref(), Some("max-age=42"));
         assert_eq!(served_hsts(&proxy, 1).as_deref(), Some("max-age=42"));
+    }
+
+    /// What `token` serves for `example.com/`: the cluster, and the tags of its
+    /// table, which a request without a route gets.
+    fn served(proxy: &HttpsProxy, token: usize) -> (Option<String>, Option<String>) {
+        let listener = proxy.listeners[&Token(token)].borrow();
+        let route = listener.fronts.lookup("example.com", "/", &Method::Get);
+        let cluster = route.ok().and_then(|route| route.cluster_id);
+        let tags = listener.get_tags("example.com");
+        (
+            cluster.map(|cluster| cluster.to_string()),
+            tags.map(|tags| tags.concatenated.to_owned()),
+        )
+    }
+
+    /// The answer to the replacement of the frontend that has the key of `front`.
+    fn replace(proxy: &mut HttpsProxy, front: RequestHttpFrontend) -> WorkerResponse {
+        let order = RequestType::ReplaceHttpsFrontend(ReplaceHttpFrontend {
+            frontend: front,
+            current_cluster_id: None,
+        });
+        proxy.notify(WorkerRequest {
+            id: "replace".to_owned(),
+            content: order.into(),
+        })
+    }
+
+    /// A replacement reaches every listener of its address, route and tags. One
+    /// that is refused changes none, whether the frontend is wrong by itself or only
+    /// the last listener lacks the rule (sozu-proxy/sozu#2181).
+    ///
+    /// TO SEE THIS RED: in `HttpsProxy::replace_https_frontend`, commit each
+    /// replacement in the loop that prepares it, or set the tags there.
+    #[test]
+    fn a_replacement_reaches_every_listener_or_none() {
+        let tagged = |cluster: &str, address| RequestHttpFrontend {
+            cluster_id: Some(cluster.to_owned()),
+            tags: BTreeMap::from([("owner".to_owned(), cluster.to_owned())]),
+            ..front(address)
+        };
+        let serves = |cluster: &str| (Some(cluster.to_owned()), Some(format!("owner={cluster}")));
+        let mut proxy = proxy();
+        let address = SocketAddress::new_v4(0, 0, 0, 0, provide_port());
+        let response = replace(&mut proxy, tagged("new", address));
+        assert!(response.is_failure(), "no listener: {response:?}");
+        add(&mut proxy, address, None, 0);
+        add(&mut proxy, address, Some("lo"), 1);
+        proxy
+            .add_https_frontend(tagged("held", address))
+            .expect("add the frontend");
+
+        for wrong in [RequestHttpFrontend {
+            rewrite_path: Some("/$PATH[9]".to_owned()),
+            ..tagged("new", address)
+        }] {
+            let response = replace(&mut proxy, wrong);
+            assert!(response.is_failure(), "{response:?}");
+            for token in [0, 1] {
+                assert_eq!(served(&proxy, token), serves("held"), "{response:?}");
+            }
+        }
+
+        let response = replace(&mut proxy, tagged("new", address));
+        assert!(!response.is_failure(), "{response:?}");
+        for token in [0, 1] {
+            assert_eq!(served(&proxy, token), serves("new"));
+        }
+
+        let new = tagged("new", address).to_frontend().expect("a frontend");
+        proxy.listeners[&Token(1)]
+            .borrow_mut()
+            .fronts
+            .remove_http_front(&new)
+            .expect("the last listener has it");
+        let response = replace(&mut proxy, tagged("newer", address));
+        assert!(response.is_failure(), "{response:?}");
+        assert_eq!(served(&proxy, 0), serves("new"));
+        assert_eq!(served(&proxy, 1), (None, serves("new").1));
+    }
+
+    /// A replacement says anew where the HSTS of the frontend comes from: without
+    /// `hsts` each listener gives its own default and its later patches, whatever
+    /// the replaced frontend declared, and with one no listener changes it.
+    ///
+    /// TO SEE THIS RED: in `HttpsProxy::replace_https_frontend`, prepare every
+    /// frontend with `HstsOrigin::Explicit` (no patch reaches it), or with
+    /// `HstsOrigin::InheritedFromListenerDefault` (a patch overrides 42).
+    #[test]
+    fn a_replacement_follows_the_listener_hsts_only_without_its_own() {
+        for held in [None, Some(hsts(7))] {
+            let mut proxy = proxy();
+            let address = SocketAddress::new_v4(0, 0, 0, 0, provide_port());
+            add_with_hsts(&mut proxy, address, None, 0, Some(hsts(100)));
+            add_with_hsts(&mut proxy, address, Some("lo"), 1, Some(hsts(300)));
+            let with = |hsts| RequestHttpFrontend {
+                hsts,
+                ..tagged_front(address)
+            };
+            proxy
+                .add_https_frontend(with(held))
+                .expect("add the frontend");
+            let served = |proxy: &HttpsProxy| [0, 1].map(|token| served_hsts(proxy, token));
+            let ages = |ages: [u32; 2]| ages.map(|age| Some(format!("max-age={age}")));
+
+            let response = replace(&mut proxy, with(None));
+            assert!(!response.is_failure(), "{response:?}");
+            assert_eq!(served(&proxy), ages([100, 300]), "{held:?}");
+            patch_hsts(&proxy, 0, address, hsts(200));
+            patch_hsts(&proxy, 1, address, hsts(400));
+            assert_eq!(served(&proxy), ages([200, 400]), "{held:?}");
+
+            let response = replace(&mut proxy, with(Some(hsts(42))));
+            assert!(!response.is_failure(), "{response:?}");
+            assert_eq!(served(&proxy), ages([42, 42]), "{held:?}");
+            patch_hsts(&proxy, 0, address, hsts(500));
+            patch_hsts(&proxy, 1, address, hsts(600));
+            assert_eq!(served(&proxy), ages([42, 42]), "{held:?}");
+        }
     }
 
     /// On a single listener, patching the HSTS default reaches a

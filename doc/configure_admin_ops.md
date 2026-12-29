@@ -71,7 +71,7 @@ field controls:
   than a request: the H2 flood thresholds and tuning knobs, `disable_http11`,
   `h2c_prior_knowledge`, `alpn_protocols`, `h2_stream_shrink_ratio`, and the front/back/connect
   timeouts. Connections already open keep what they negotiated.
-- **Immediately.** Routing: a frontend added or removed by
+- **Immediately.** Routing: a frontend added, replaced or removed by
   `sozu frontend …` is visible to the very next request to be routed,
   on any connection, because routing is resolved against the live listener
   rather than against a per-request capture.

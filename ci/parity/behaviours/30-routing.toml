@@ -98,6 +98,11 @@ tests = []
 gap = "The initial state had no priority. `a_priority_beats_the_order_of_addition`, `a_priority_beats_predicates_a_longer_prefix_and_an_exact_method`, `a_priority_beats_the_spelling_of_the_hostname`, `a_priority_does_not_cross_positions_nor_the_hostnames_of_the_trie` and `rules_of_one_priority_keep_their_historical_precedence` came with it, and the simulation `router_walk` plays it since."
 
 [[behaviour]]
+name = "One order replaces a frontend in its place, and no request reaches the next matching rule in between"
+tests = []
+gap = "The initial state had only a removal and an add. `test_an_http_replacement_never_opens_a_protected_path`, `test_an_https_replacement_never_opens_a_protected_path`, `test_an_http_replacement_is_replayed_in_its_place`, `test_an_https_replacement_is_replayed_in_its_place`, `a_replaced_rule_keeps_its_place` and `a_replacement_that_is_not_committed_leaves_the_rule_in_place` came with it, and the simulation `router_walk` plays it since."
+
+[[behaviour]]
 name = "A path that another decoding would send to a protected rule is refused, never misrouted"
 tests = [
   "sozu_lib::router::canonical_path::tests::*",

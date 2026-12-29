@@ -143,6 +143,12 @@ impl std::fmt::Debug for command::request::RequestType {
                 .debug_tuple("AddHttpsFrontendWithPriority")
                 .field(value)
                 .finish(),
+            RequestType::ReplaceHttpFrontend(value) => {
+                f.debug_tuple("ReplaceHttpFrontend").field(value).finish()
+            }
+            RequestType::ReplaceHttpsFrontend(value) => {
+                f.debug_tuple("ReplaceHttpsFrontend").field(value).finish()
+            }
             RequestType::RemoveHttpFrontend(value) => {
                 f.debug_tuple("RemoveHttpFrontend").field(value).finish()
             }
@@ -463,6 +469,18 @@ impl std::fmt::Debug for command::RequestHttpFrontend {
             .field("header_predicates_count", &self.header_predicates.len())
             .field("answer_status", &self.answer_status)
             .field("priority", &self.priority)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for command::ReplaceHttpFrontend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplaceHttpFrontend")
+            .field("frontend", &self.frontend)
+            .field(
+                "current_cluster_id_len",
+                &self.current_cluster_id.as_ref().map(String::len),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -1223,10 +1241,10 @@ mod tests {
         ClusterMetrics, CustomHttpAnswers, FilteredHistogram, FilteredMetrics, Header,
         HeaderMatchKind, HeaderPosition, HeaderPredicate, HttpListenerConfig, HttpsListenerConfig,
         ListOfCertificatesByAddress, PathRule, PathRuleKind, Percentiles, QueryCertificatesFilters,
-        RedirectPolicy, RedirectScheme, RemoveCertificate, ReplaceCertificate, Request,
-        RequestHttpFrontend, RequestTcpFrontend, ResponseContent, ResponseStatus, RulePosition,
-        TlsVersion, UpdateHttpListenerConfig, UpdateHttpsListenerConfig, WorkerMetrics,
-        WorkerRequest, WorkerResponse, WorkerResponses, filtered_metrics::Inner,
+        RedirectPolicy, RedirectScheme, RemoveCertificate, ReplaceCertificate, ReplaceHttpFrontend,
+        Request, RequestHttpFrontend, RequestTcpFrontend, ResponseContent, ResponseStatus,
+        RulePosition, TlsVersion, UpdateHttpListenerConfig, UpdateHttpsListenerConfig,
+        WorkerMetrics, WorkerRequest, WorkerResponse, WorkerResponses, filtered_metrics::Inner,
         request::RequestType, response_content::ContentType,
     };
 
@@ -1925,6 +1943,61 @@ mod tests {
         );
         for secret in [HOSTNAME_SECRET, PATH_SECRET] {
             assert!(!output.contains(secret), "leaked {secret}: {output}");
+        }
+    }
+
+    /// The replacement verbs (sozu-proxy/sozu#2181) print their own name and the
+    /// redacted frontend, never the hostname nor either cluster.
+    ///
+    /// To SEE THIS RED: print `current_cluster_id` itself in the `Debug` of
+    /// `ReplaceHttpFrontend`, or exchange the two names in
+    /// `format_request_type` (`crates/command/src/proto/display.rs`).
+    #[test]
+    fn replacement_request_debug_keeps_redacted_payload() {
+        const HOSTNAME_SECRET: &str = "REPLACE_HOSTNAME_SECRET_SENTINEL";
+        const CLUSTER_SECRET: &str = "REPLACE_CLUSTER_SECRET_SENTINEL";
+        const CURRENT_SECRET: &str = "REPLACE_CURRENT_SECRET_SENTINEL";
+
+        let replace = ReplaceHttpFrontend {
+            frontend: RequestHttpFrontend {
+                cluster_id: Some(CLUSTER_SECRET.to_owned()),
+                hostname: HOSTNAME_SECRET.to_owned(),
+                required_auth: Some(true),
+                ..Default::default()
+            },
+            current_cluster_id: Some(CURRENT_SECRET.to_owned()),
+        };
+        for (name, request_type) in [
+            (
+                "ReplaceHttpFrontend",
+                RequestType::ReplaceHttpFrontend(replace.clone()),
+            ),
+            (
+                "ReplaceHttpsFrontend",
+                RequestType::ReplaceHttpsFrontend(replace.clone()),
+            ),
+        ] {
+            let output = format!("{request_type:?}");
+            assert!(
+                output.starts_with(&format!("{name}(")),
+                "{name} Debug must name its own verb: {output}"
+            );
+            assert_eq!(super::display::format_request_type(&request_type), name);
+            for metadata in [
+                "required_auth: Some(true)".to_owned(),
+                format!("current_cluster_id_len: Some({})", CURRENT_SECRET.len()),
+            ] {
+                assert!(
+                    output.contains(&metadata),
+                    "{name} Debug dropped {metadata}: {output}"
+                );
+            }
+            for secret in [HOSTNAME_SECRET, CLUSTER_SECRET, CURRENT_SECRET] {
+                assert!(
+                    !output.contains(secret),
+                    "{name} Debug leaked {secret}: {output}"
+                );
+            }
         }
     }
 

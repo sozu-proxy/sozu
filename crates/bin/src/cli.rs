@@ -5,7 +5,7 @@ use sozu_command_lib::{
     config::{ForwardedHeadersMode, HealthCheckAlpnName, HealthCheckVerify},
     proto::command::{
         HealthCheckMethod, HealthCheckMode, LoadBalancingAlgorithms, ObserveMode, OnError,
-        TlsVersion,
+        RulePosition, TlsVersion,
     },
     trusted_sources::IpNetwork,
 };
@@ -1193,133 +1193,191 @@ impl std::convert::Into<Option<String>> for ClusterId {
     }
 }
 
+/// What `sozu frontend {http,https} replace` says after its options.
+const REPLACE_FRONTEND_HELP: &str = "\
+The whole frontend is replaced: without --required-auth, a protected frontend becomes open.
+
+The address, the hostname, the path, the method and the header predicates name the frontend, which \
+must exist. It is refused if another cluster holds it, unless --current-cluster names that cluster.
+
+Upgrade every worker first: an older one keeps the frontend it has, and the command fails.";
+
+/// `--position` clap value enum for `sozu frontend {http,https} replace`.
+/// Mirrors `RulePosition`.
+#[derive(clap::ValueEnum, PartialEq, Eq, Clone, Copy, Debug)]
+pub enum RulePositionArg {
+    /// Before every `tree` frontend.
+    Pre,
+    /// The position of a frontend that names none.
+    Tree,
+    /// After every `tree` frontend.
+    Post,
+}
+
+impl From<RulePositionArg> for RulePosition {
+    fn from(arg: RulePositionArg) -> Self {
+        match arg {
+            RulePositionArg::Pre => RulePosition::Pre,
+            RulePositionArg::Tree => RulePosition::Tree,
+            RulePositionArg::Post => RulePosition::Post,
+        }
+    }
+}
+
+// The frontend that `add` creates and that `replace` puts in place of another.
+// Not a doc comment: clap would make it the description of `add`.
+#[derive(clap::Args, PartialEq, Eq, Clone, Debug)]
+pub struct HttpFrontendArgs {
+    #[clap(
+        short = 'a',
+        long = "address",
+        help = "frontend address, format: IP:port"
+    )]
+    pub address: SocketAddr,
+    #[clap(subcommand, name = "cluster_id")]
+    pub cluster_id: ClusterId,
+    #[clap(long = "hostname", aliases = &["host"])]
+    pub hostname: String,
+    #[clap(short = 'p', long = "path-prefix", help = "URL prefix of the frontend")]
+    pub path_prefix: Option<String>,
+    #[clap(
+        long = "path-regex",
+        help = "the frontend URL path should match this regex"
+    )]
+    pub path_regex: Option<String>,
+    #[clap(
+        long = "path-equals",
+        help = "the frontend URL path should equal this regex"
+    )]
+    pub path_equals: Option<String>,
+    #[clap(
+        long = "path-regex-path",
+        help = "the frontend URL path, up to its first '?' (query string excluded), should match this regex, anchored at both ends; the original query string is appended to a --rewrite-path that carries no '?' of its own"
+    )]
+    pub path_regex_path: Option<String>,
+    #[clap(
+        long = "path-equals-path",
+        help = "the frontend URL path, up to its first '?' (query string excluded), should equal this value, so '/admin' also matches '/admin?x', which --path-equals does not; the value holds no '?'"
+    )]
+    pub path_equals_path: Option<String>,
+    #[clap(
+        short = 'm',
+        long = "method",
+        help = "HTTP method, matched case-sensitively (RFC 9110 §9.1): write it in the exact case the client sends"
+    )]
+    pub method: Option<String>,
+    #[clap(long = "tags", help = "Specify tag (key-value pair) to apply on front-end (example: 'key=value, other-key=other-value')", value_parser = parse_tags)]
+    pub tags: Option<BTreeMap<String, String>>,
+    #[clap(
+        long = "redirect",
+        help = "Redirect policy. Possible values: 'forward' (default), 'permanent' (301), 'found' (302), 'permanent_redirect' (308), 'unauthorized' (401), 'silent_close' (close without any response), 'answer' (answer --answer-status without contacting a backend)"
+    )]
+    pub redirect: Option<String>,
+    #[clap(
+        long = "answer-status",
+        help = "Status answered by a '--redirect answer' frontend: 403, 404, 500 or 503. Required by that policy and refused with any other."
+    )]
+    pub answer_status: Option<u32>,
+    #[clap(
+        long = "priority",
+        allow_negative_numbers = true,
+        help = "Priority of this frontend among the frontends it overlaps, a signed integer: of those that match a request, the one with the highest priority answers. Default: 0; a negative value ranks after it. Not part of the frontend identity: `replace` changes it, and the frontend then goes last of its new priority. Every worker must know this option: an older one fails the request."
+    )]
+    pub priority: Option<i32>,
+    #[clap(
+        long = "redirect-scheme",
+        help = "Scheme of the Location of a 301, 302 or 308 redirect. Possible values: 'use-same' (default), 'use-http', 'use-https'"
+    )]
+    pub redirect_scheme: Option<String>,
+    #[clap(
+        long = "redirect-template",
+        help = "Optional template of the 301, 302 or 308 answer. Supports %REDIRECT_LOCATION."
+    )]
+    pub redirect_template: Option<String>,
+    #[clap(
+        long = "rewrite-host",
+        help = "Rewrite request host with this template. Supports $HOST[n] / $PATH[n] capture placeholders."
+    )]
+    pub rewrite_host: Option<String>,
+    #[clap(
+        long = "rewrite-path",
+        help = "Rewrite request path with this template. Same grammar as --rewrite-host."
+    )]
+    pub rewrite_path: Option<String>,
+    #[clap(
+        long = "rewrite-port",
+        help = "Override the port in the rewritten URL (1..=65535)."
+    )]
+    pub rewrite_port: Option<u32>,
+    #[clap(
+        long = "required-auth",
+        help = "Require a valid Authorization: Basic header on this frontend."
+    )]
+    pub required_auth: bool,
+    #[clap(
+        long = "header",
+        help = "Header mutation, format: <position>=<name>=<value>. Position is 'request', 'response', or 'both'. Empty <value> deletes the header (HAProxy del-header parity). Repeatable. To replace a header, pass it twice: first with an empty value (deletes the existing one), then with the new value (sets it). The runtime applies all deletes before any sets."
+    )]
+    pub header: Vec<String>,
+    #[clap(
+        long = "match-header",
+        help = "Header predicate the request must satisfy for this frontend to match, format: <match>=<name>[=<value>]. <match> is 'exact' (the first <name> header equals <value>, byte for byte), 'regex' (it matches the regex <value>, anchored at both ends like --path-regex) or 'present' (the header is carried, no <value>). <name> is case-insensitive and cannot be Host or Cookie. Repeatable: every predicate must hold. Part of the frontend identity, so `frontend remove` must repeat the same predicates."
+    )]
+    pub match_header: Vec<String>,
+    #[clap(
+        long = "hsts-max-age",
+        help = "HSTS (RFC 6797) `max-age` directive in seconds. Setting any of the --hsts-* flags enables HSTS on this frontend. Defaults to 31536000 (1 year, HSTS preload list minimum) when --hsts-max-age is omitted but another --hsts-* flag is set. `0` is the RFC 6797 §11.4 kill switch."
+    )]
+    pub hsts_max_age: Option<u32>,
+    #[clap(
+        long = "hsts-include-subdomains",
+        help = "Append `; includeSubDomains` to the rendered HSTS header. Implies HSTS enabled."
+    )]
+    pub hsts_include_subdomains: bool,
+    #[clap(
+        long = "hsts-preload",
+        help = "Append `; preload` to the rendered HSTS header (Chrome HSTS preload list — see https://hstspreload.org/). Implies HSTS enabled. Opt-in only; once submitted, removal from the preload list is slow and partial (RFC 6797 §14.2)."
+    )]
+    pub hsts_preload: bool,
+    #[clap(
+        long = "hsts-disabled",
+        conflicts_with_all = ["hsts_max_age", "hsts_include_subdomains", "hsts_preload", "hsts_force_replace_backend"],
+        help = "Explicitly disable HSTS on this frontend, suppressing any inherited listener-default HSTS. Mutually exclusive with --hsts-max-age / --hsts-include-subdomains / --hsts-preload / --hsts-force-replace-backend."
+    )]
+    pub hsts_disabled: bool,
+    #[clap(
+        long = "hsts-force-replace-backend",
+        help = "Override any backend-supplied `Strict-Transport-Security` header with sozu's typed policy instead of preserving it (RFC 6797 §6.1 backend-wins is the default). Use when upstream backends emit a stale or weak HSTS policy that the operator wants to harden centrally. Implies HSTS enabled."
+    )]
+    pub hsts_force_replace_backend: bool,
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand, PartialEq, Eq, Clone, Debug)]
 pub enum HttpFrontendCmd {
     #[clap(name = "add")]
-    Add {
+    Add(HttpFrontendArgs),
+    #[clap(
+        name = "replace",
+        about = "Replace a frontend in place, whole: an option left out returns to its default",
+        after_help = REPLACE_FRONTEND_HELP
+    )]
+    Replace {
+        #[clap(flatten)]
+        frontend: HttpFrontendArgs,
         #[clap(
-            short = 'a',
-            long = "address",
-            help = "frontend address, format: IP:port"
+            long = "position",
+            value_enum,
+            ignore_case = true,
+            default_value = "tree",
+            help = "Position that the frontend holds. It cannot change: another one is refused."
         )]
-        address: SocketAddr,
-        #[clap(subcommand, name = "cluster_id")]
-        cluster_id: ClusterId,
-        #[clap(long = "hostname", aliases = &["host"])]
-        hostname: String,
-        #[clap(short = 'p', long = "path-prefix", help = "URL prefix of the frontend")]
-        path_prefix: Option<String>,
+        position: RulePositionArg,
         #[clap(
-            long = "path-regex",
-            help = "the frontend URL path should match this regex"
+            long = "current-cluster",
+            help = "Cluster that the frontend routes to now, required to move it to another one. Empty (\"\"): the frontend has no cluster now."
         )]
-        path_regex: Option<String>,
-        #[clap(
-            long = "path-equals",
-            help = "the frontend URL path should equal this regex"
-        )]
-        path_equals: Option<String>,
-        #[clap(
-            long = "path-regex-path",
-            help = "the frontend URL path, up to its first '?' (query string excluded), should match this regex, anchored at both ends; the original query string is appended to a --rewrite-path that carries no '?' of its own"
-        )]
-        path_regex_path: Option<String>,
-        #[clap(
-            long = "path-equals-path",
-            help = "the frontend URL path, up to its first '?' (query string excluded), should equal this value, so '/admin' also matches '/admin?x', which --path-equals does not; the value holds no '?'"
-        )]
-        path_equals_path: Option<String>,
-        #[clap(
-            short = 'm',
-            long = "method",
-            help = "HTTP method, matched case-sensitively (RFC 9110 §9.1): write it in the exact case the client sends"
-        )]
-        method: Option<String>,
-        #[clap(long = "tags", help = "Specify tag (key-value pair) to apply on front-end (example: 'key=value, other-key=other-value')", value_parser = parse_tags)]
-        tags: Option<BTreeMap<String, String>>,
-        #[clap(
-            long = "redirect",
-            help = "Redirect policy. Possible values: 'forward' (default), 'permanent' (301), 'found' (302), 'permanent_redirect' (308), 'unauthorized' (401), 'silent_close' (close without any response), 'answer' (answer --answer-status without contacting a backend)"
-        )]
-        redirect: Option<String>,
-        #[clap(
-            long = "answer-status",
-            help = "Status answered by a '--redirect answer' frontend: 403, 404, 500 or 503. Required by that policy and refused with any other."
-        )]
-        answer_status: Option<u32>,
-        #[clap(
-            long = "priority",
-            allow_negative_numbers = true,
-            help = "Priority of this frontend among the frontends it overlaps, a signed integer: of those that match a request, the one with the highest priority answers. Default: 0; a negative value ranks after it. Not part of the frontend identity: to change it, remove the frontend and add it again. Every worker must know this option: an older one fails the request."
-        )]
-        priority: Option<i32>,
-        #[clap(
-            long = "redirect-scheme",
-            help = "Scheme of the Location of a 301, 302 or 308 redirect. Possible values: 'use-same' (default), 'use-http', 'use-https'"
-        )]
-        redirect_scheme: Option<String>,
-        #[clap(
-            long = "redirect-template",
-            help = "Optional template of the 301, 302 or 308 answer. Supports %REDIRECT_LOCATION."
-        )]
-        redirect_template: Option<String>,
-        #[clap(
-            long = "rewrite-host",
-            help = "Rewrite request host with this template. Supports $HOST[n] / $PATH[n] capture placeholders."
-        )]
-        rewrite_host: Option<String>,
-        #[clap(
-            long = "rewrite-path",
-            help = "Rewrite request path with this template. Same grammar as --rewrite-host."
-        )]
-        rewrite_path: Option<String>,
-        #[clap(
-            long = "rewrite-port",
-            help = "Override the port in the rewritten URL (1..=65535)."
-        )]
-        rewrite_port: Option<u32>,
-        #[clap(
-            long = "required-auth",
-            help = "Require a valid Authorization: Basic header on this frontend."
-        )]
-        required_auth: bool,
-        #[clap(
-            long = "header",
-            help = "Header mutation, format: <position>=<name>=<value>. Position is 'request', 'response', or 'both'. Empty <value> deletes the header (HAProxy del-header parity). Repeatable. To replace a header, pass it twice: first with an empty value (deletes the existing one), then with the new value (sets it). The runtime applies all deletes before any sets."
-        )]
-        header: Vec<String>,
-        #[clap(
-            long = "match-header",
-            help = "Header predicate the request must satisfy for this frontend to match, format: <match>=<name>[=<value>]. <match> is 'exact' (the first <name> header equals <value>, byte for byte), 'regex' (it matches the regex <value>, anchored at both ends like --path-regex) or 'present' (the header is carried, no <value>). <name> is case-insensitive and cannot be Host or Cookie. Repeatable: every predicate must hold. Part of the frontend identity, so `frontend remove` must repeat the same predicates."
-        )]
-        match_header: Vec<String>,
-        #[clap(
-            long = "hsts-max-age",
-            help = "HSTS (RFC 6797) `max-age` directive in seconds. Setting any of the --hsts-* flags enables HSTS on this frontend. Defaults to 31536000 (1 year, HSTS preload list minimum) when --hsts-max-age is omitted but another --hsts-* flag is set. `0` is the RFC 6797 §11.4 kill switch."
-        )]
-        hsts_max_age: Option<u32>,
-        #[clap(
-            long = "hsts-include-subdomains",
-            help = "Append `; includeSubDomains` to the rendered HSTS header. Implies HSTS enabled."
-        )]
-        hsts_include_subdomains: bool,
-        #[clap(
-            long = "hsts-preload",
-            help = "Append `; preload` to the rendered HSTS header (Chrome HSTS preload list — see https://hstspreload.org/). Implies HSTS enabled. Opt-in only; once submitted, removal from the preload list is slow and partial (RFC 6797 §14.2)."
-        )]
-        hsts_preload: bool,
-        #[clap(
-            long = "hsts-disabled",
-            conflicts_with_all = ["hsts_max_age", "hsts_include_subdomains", "hsts_preload", "hsts_force_replace_backend"],
-            help = "Explicitly disable HSTS on this frontend, suppressing any inherited listener-default HSTS. Mutually exclusive with --hsts-max-age / --hsts-include-subdomains / --hsts-preload / --hsts-force-replace-backend."
-        )]
-        hsts_disabled: bool,
-        #[clap(
-            long = "hsts-force-replace-backend",
-            help = "Override any backend-supplied `Strict-Transport-Security` header with sozu's typed policy instead of preserving it (RFC 6797 §6.1 backend-wins is the default). Use when upstream backends emit a stale or weak HSTS policy that the operator wants to harden centrally. Implies HSTS enabled."
-        )]
-        hsts_force_replace_backend: bool,
+        current_cluster: Option<String>,
     },
     #[clap(name = "remove")]
     Remove {
