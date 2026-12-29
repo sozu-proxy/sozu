@@ -336,10 +336,10 @@ jobs:
       # for a wait of that order that it gives another thread, then at this number.
       #
       # `test_issue_810_timeout` is the exception: it times one soft stop
-      # against a 300 ms budget, a hundred times in a row, without taking
-      # the run-queue delay out (`crates/testing/e2e/src/sched.rs`), and at 16 threads on
-      # four CPUs one stop took 355 ms. It runs alone afterwards, at the
-      # default thread count it has always passed at.
+      # against a 300 ms budget, a hundred times in a row. It takes the
+      # run-queue delay out (`crates/testing/e2e/src/sched.rs`), but its
+      # budget still counts the CPU time of the worker, which a loaded
+      # machine stretches. It runs alone afterwards.
       - name: Test sozu-e2e
         env:
           # These builds must link the strict H1 parser, the one Sōzu ships
