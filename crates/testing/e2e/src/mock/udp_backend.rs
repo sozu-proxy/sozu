@@ -30,7 +30,7 @@ use std::{
     time::Duration,
 };
 
-use crate::port_registry::bind_released_port;
+use crate::{port_registry::bind_released_port, threads::ended_cleanly};
 
 /// The PROXY-protocol-v2 12-byte signature (shared with the TCP serializer).
 const PP2_SIGNATURE: [u8; 12] = [
@@ -121,7 +121,7 @@ impl UdpBackendHandle {
             let _ = sock.send_to(b"__stop__", self.address);
         }
         if let Some(handle) = self.join.lock().expect("join lock poisoned").take() {
-            let _ = handle.join();
+            ended_cleanly(&self.name, handle.join());
         }
     }
 }
