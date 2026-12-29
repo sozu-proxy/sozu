@@ -68,6 +68,7 @@ use crate::{
     port_registry::bind_std_listener,
     sozu::worker::Worker,
     tests::{State, provide_port, repeat_until_error_or, tests::create_local_address},
+    threads::ended_cleanly,
 };
 
 /// Backends per cluster. Four, so the round-robin fallback visits four
@@ -505,7 +506,7 @@ impl Drop for TcpBackend {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            ended_cleanly("TcpBackend", thread.join());
         }
     }
 }
