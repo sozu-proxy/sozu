@@ -60,7 +60,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/2, GOAWAY and shutdown](#http2-goaway-and-shutdown) | 47 | 50 | 24 |  | 5 |
 | [HTTP/2, timeouts](#http2-timeouts) | 31 | 21 | 15 | 1 | 7 |
 | [HTTP/2, flood protection](#http2-flood-protection) | 65 | 81 | 19 |  | 4 |
-| [HTTP/2, backend connections](#http2-backend-connections) | 37 | 28 | 21 |  | 8 |
+| [HTTP/2, backend connections](#http2-backend-connections) | 38 | 28 | 21 |  | 9 |
 | [HTTP/2, errors and default answers](#http2-errors-and-default-answers) | 15 | 12 | 10 |  |  |
 | [HTTP/2, authority and routing](#http2-authority-and-routing) | 15 | 21 | 13 |  |  |
 | [HTTP/2, negotiation](#http2-negotiation) | 14 | 8 | 8 |  | 2 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1376 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1377 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
