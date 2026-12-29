@@ -485,8 +485,7 @@ impl RequestType {
     /// request instead of resolving the unknown policy to `FORWARD`, and a
     /// worker that knows header predicates but not `ANSWER` would accept the
     /// header-predicate verb and forward (sozu-proxy/sozu#1962). Otherwise a
-    /// frontend with header predicates
-    /// goes out as
+    /// frontend with header predicates goes out as
     /// `AddHttpFrontendWithHeaderPredicates`, which a worker that predates
     /// header routing cannot decode, so it fails the request instead of
     /// installing the frontend without its guard. Otherwise a frontend whose
@@ -1513,6 +1512,23 @@ mod tests {
             .request_type
     }
 
+    /// The two add verbs that a worker which also knows `priority`, but neither
+    /// `SEE_OTHER` nor `TEMPORARY_REDIRECT`, has besides those of
+    /// [`AnswerAwareRequestType`].
+    #[derive(Clone, PartialEq, Message)]
+    struct PriorityVerbs {
+        #[prost(message, optional, tag = "81")]
+        add_http_frontend_with_priority: Option<RequestHttpFrontend>,
+        #[prost(message, optional, tag = "82")]
+        add_https_frontend_with_priority: Option<RequestHttpFrontend>,
+    }
+
+    fn is_read_by_a_priority_aware_worker(request: RequestType) -> bool {
+        let bytes = Request::from(request.clone()).encode_to_vec();
+        let verbs = PriorityVerbs::decode(bytes.as_slice()).expect("the request decodes");
+        verbs != PriorityVerbs::default() || decode_on_an_answer_aware_worker(request).is_some()
+    }
+
     /// Neither a 2.3.8 worker, whose add verbs are those of
     /// [`PredicateAwareRequestType`], nor one that also knows the answer verbs
     /// can install a frontend with a priority: on any verb it decodes, it would
@@ -1623,16 +1639,31 @@ mod tests {
     /// The replacement verbs sit on tags 83 and 84, and each reaches the proxy of
     /// its protocol and no other. A worker that predates them reads no order at
     /// all, whatever the frontend holds: it answers nothing, rather than take part
-    /// of the order (sozu-proxy/sozu#2181).
+    /// of the order (sozu-proxy/sozu#2181). `SEE_OTHER` and `TEMPORARY_REDIRECT`,
+    /// with a priority or without, need no other verb: a worker that reads these
+    /// ones knows the two policies (sozu-proxy/sozu#2010).
     ///
     /// To SEE THIS RED: exchange 83 and 84 in
     /// `crates/command/src/command.proto`. Or move one of the two verbs to the arm
-    /// of the other protocol in `Request::get_destinations`.
+    /// of the other protocol in `Request::get_destinations`. Or in
+    /// `RequestType::into_canonical`, turn the replacement by a `SEE_OTHER`
+    /// frontend into its add.
     #[test]
     fn a_replacement_has_verbs_that_older_workers_cannot_decode() {
-        for (predicates, redirect) in OTHER_VERB_CHOICES {
+        let see_other = Some(RedirectPolicy::SeeOther);
+        let temporary_redirect = Some(RedirectPolicy::TemporaryRedirect);
+        let choices = OTHER_VERB_CHOICES.into_iter().chain([
+            (false, see_other),
+            (false, temporary_redirect),
+            (true, see_other),
+            (true, temporary_redirect),
+        ]);
+        for (priority, (predicates, redirect)) in [None, Some(10)]
+            .into_iter()
+            .flat_map(|priority| choices.clone().map(move |choice| (priority, choice)))
+        {
             let replace = ReplaceHttpFrontend {
-                frontend: prioritised(None, predicates, redirect),
+                frontend: prioritised(priority, predicates, redirect),
                 current_cluster_id: Some("cluster_1".to_owned()),
             };
             // key = (tag << 3) | length-delimited(2), as a varint
@@ -1666,6 +1697,7 @@ mod tests {
                     "it goes where the add of the frontend goes"
                 );
                 assert!(!request_type.is_runtime_only(), "the state records it");
+                assert!(!is_read_by_a_priority_aware_worker(request_type.clone()));
                 assert_eq!(decode_on_a_legacy_worker(request_type.clone()), None);
                 assert_eq!(
                     decode_on_a_predicate_aware_worker(request_type.clone()),
@@ -1810,7 +1842,13 @@ mod tests {
 
     /// A worker that predates the two policies would read them as `FORWARD`
     /// and send the traffic to the backend, so it must not be able to decode
-    /// the frontend at all, header predicates or not (sozu-proxy/sozu#2010).
+    /// the frontend at all, header predicates or not (sozu-proxy/sozu#2010). That
+    /// holds for a worker that knows `ANSWER`, and for one that knows `priority`
+    /// too, which reads a frontend that has one on the priority verbs.
+    ///
+    /// To SEE THIS RED: in `RequestType::add_http_frontend` or
+    /// `RequestType::add_https_frontend`, send these policies on the answer verb,
+    /// or test the priority first.
     #[test]
     fn a_worker_that_predates_see_other_cannot_decode_its_frontend() {
         for policy in [RedirectPolicy::SeeOther, RedirectPolicy::TemporaryRedirect] {
@@ -1831,7 +1869,28 @@ mod tests {
                         None,
                         "{policy:?} (predicates: {predicates}) must be undecodable"
                     );
+                    assert_eq!(decode_on_an_answer_aware_worker(request.clone()), None);
                     assert_eq!(decode_on_a_legacy_worker(request), None);
+                }
+
+                let front = prioritised(Some(10), predicates, Some(policy));
+                for request in [
+                    RequestType::AddHttpFrontendWithPriority(front.clone()),
+                    RequestType::AddHttpsFrontendWithPriority(front.clone()),
+                ] {
+                    assert!(
+                        is_read_by_a_priority_aware_worker(request),
+                        "precondition: the priority verbs decode on that worker"
+                    );
+                }
+                for request in [
+                    RequestType::add_http_frontend(front.clone()),
+                    RequestType::add_https_frontend(front),
+                ] {
+                    assert!(
+                        !is_read_by_a_priority_aware_worker(request),
+                        "{policy:?} with a priority (predicates: {predicates}) must be undecodable"
+                    );
                 }
             }
         }

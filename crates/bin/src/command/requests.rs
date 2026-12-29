@@ -2264,6 +2264,69 @@ mod frontend_replacements_tests {
         }
     }
 
+    /// A frontend that the file declares as a 303 or a 307 arrives on the add verb of these
+    /// two policies. The reload replaces the one that the state holds if it differs, and
+    /// sends nothing if it is the same (sozu-proxy/sozu#2010).
+    ///
+    /// TO SEE THIS RED: in `FrontendReplacements::take_from`, drop the arm of
+    /// `AddHttpFrontendWithExtendedRedirect` or of `AddHttpsFrontendWithExtendedRedirect`.
+    /// The add stays in the orders of the file, where the state refuses it.
+    #[test]
+    fn a_reload_replaces_a_frontend_that_becomes_a_303_or_a_307() {
+        const EXTENDED: [RedirectPolicy; 2] =
+            [RedirectPolicy::SeeOther, RedirectPolicy::TemporaryRedirect];
+        let with = |redirect: RedirectPolicy| RequestHttpFrontend {
+            redirect: Some(redirect.into()),
+            ..front(0, (0, false), RulePosition::Pre)
+        };
+        for is_https in [false, true] {
+            let add = |front| {
+                if is_https {
+                    RequestType::add_https_frontend(front)
+                } else {
+                    RequestType::add_http_frontend(front)
+                }
+            };
+            for new in EXTENDED {
+                for old in [RedirectPolicy::Forward].into_iter().chain(EXTENDED) {
+                    let case = format!("{old:?} to {new:?}, HTTPS: {is_https}");
+                    let mut state = ConfigState::new();
+                    state
+                        .dispatch(&add(with(old)).into())
+                        .expect("a new frontend");
+                    let order = add(with(new));
+                    assert!(
+                        matches!(
+                            (is_https, &order),
+                            (false, RequestType::AddHttpFrontendWithExtendedRedirect(_))
+                                | (true, RequestType::AddHttpsFrontendWithExtendedRedirect(_))
+                        ),
+                        "{case}: {order:?}"
+                    );
+                    let mut orders = vec![(7, order.into())];
+                    let taken = FrontendReplacements::take_from(&state, &mut orders);
+
+                    let replace = ReplaceHttpFrontend {
+                        frontend: with(new),
+                        current_cluster_id: Some("cluster_1".to_owned()),
+                    };
+                    let replace = if is_https {
+                        RequestType::ReplaceHttpsFrontend(replace)
+                    } else {
+                        RequestType::ReplaceHttpFrontend(replace)
+                    };
+                    let expected = if old == new {
+                        Vec::new()
+                    } else {
+                        vec![(7, replace.into())]
+                    };
+                    assert_eq!(orders, [], "{case}: the state holds it");
+                    assert_eq!(taken.orders, expected, "{case}");
+                }
+            }
+        }
+    }
+
     /// Three frontends that cover each other go from any priorities to any others, open
     /// or closed, equal priorities included. A request that is refused before the reload
     /// and after it is refused after each replacement. When the reload skips one of the
@@ -9882,6 +9945,8 @@ mod frontend_validation_tests {
                 RequestType::AddHttpsFrontendWithAnswer(front.clone()),
                 RequestType::AddHttpFrontendWithPriority(front.clone()),
                 RequestType::AddHttpsFrontendWithPriority(front.clone()),
+                RequestType::AddHttpFrontendWithExtendedRedirect(front.clone()),
+                RequestType::AddHttpsFrontendWithExtendedRedirect(front.clone()),
                 RequestType::add_https_frontend(front.clone()),
             ] {
                 for origin in [RequestOrigin::Authored, RequestOrigin::Replayed] {

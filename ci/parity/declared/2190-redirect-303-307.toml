@@ -1,0 +1,10 @@
+# A frontend can redirect with 303 and 307 (sozu-proxy/sozu#2010), so Sōzu has two more
+# built-in pages. The test counts them, then checks the same thing on each: 303 and 307
+# are checked to close the connection, like the sixteen others.
+
+[[verdict]]
+was = "8866d0f411"
+text = "assert_eq!(answers.listener_answers.len(), 16)"
+now = "assert_eq!(answers.listener_answers.len(), 18)"
+reason = "Two built-in pages are new, 303 and 307. The loop of the test still checks that every page, these two included, closes the connection."
+agreed = "Florentin Dubois (FlorentinDUBOIS), who asked for this correction after being told that it needs his agreement (2026-12-29)"

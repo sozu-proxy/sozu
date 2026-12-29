@@ -229,8 +229,9 @@ message Request {
     // historical verbs, which every worker version understands.
     //
     // Tags 65 (`close_sessions`), 70-71 (silent-close add HTTP/HTTPS), 72
-    // (`add_unix_backend`), 77-78 (answer add HTTP/HTTPS) and 81-82 (priority
-    // add HTTP/HTTPS) are allocated to other verbs: do not reuse them.
+    // (`add_unix_backend`), 77-78 (answer add HTTP/HTTPS), 79-80
+    // (extended-redirect add HTTP/HTTPS) and 81-82 (priority add HTTP/HTTPS)
+    // are allocated to other verbs: do not reuse them.
     RequestHttpFrontend add_http_frontend_with_header_predicates = 66;
     RequestHttpFrontend remove_http_frontend_with_header_predicates = 67;
     RequestHttpFrontend add_https_frontend_with_header_predicates = 68;
@@ -355,10 +356,10 @@ message Request {
     //
     // A worker that predates this verb cannot decode it: it keeps the frontend
     // it had, and the request fails. A worker that decodes it knows header
-    // predicates, `SILENT_CLOSE`, `ANSWER` and `priority` too, so the verb
-    // carries them all. That holds for the fields and enum values released
-    // with it or before it only: a later one, which a worker may skip, needs a
-    // pair of replacement verbs of its own.
+    // predicates, `SILENT_CLOSE`, `ANSWER`, `SEE_OTHER`, `TEMPORARY_REDIRECT`
+    // and `priority` too, so the verb carries them all. That holds for the
+    // fields and enum values released with it or before it only: a later one,
+    // which a worker may skip, needs a pair of replacement verbs of its own.
     ReplaceHttpFrontend replace_http_frontend = 83;
     // replace the content of an HTTPS frontend in place. See
     // `replace_http_frontend`.
@@ -1579,7 +1580,9 @@ message RequestHttpFrontend {
     // those of a more specific hostname. NOT part of the frontend's identity:
     // a second add that differs only by its priority is refused as a
     // duplicate, and a removal ignores it. A value other than 0 travels on
-    // `add_http_frontend_with_priority` or `add_https_frontend_with_priority`.
+    // `add_http_frontend_with_priority` or `add_https_frontend_with_priority`,
+    // except with a `redirect` of `SEE_OTHER` or `TEMPORARY_REDIRECT`, whose
+    // own add verbs carry it.
     optional sint32 priority = 19;
 }
 

@@ -5585,8 +5585,9 @@ The rules:
   verbs, so it fails the request instead, and is counted as failed once
   `worker_timeout` expires. Frontends without predicates keep the historical
   verbs and work across versions as before. A frontend that also has a
-  `priority` is added with the verbs of "Explicit priority" instead, which such a
-  worker cannot decode either.
+  `priority` is added with the verbs of "Explicit priority" instead, and one whose
+  `redirect` is `see_other` or `temporary_redirect` with the verbs of these policies.
+  Such a worker cannot decode them either.
 - **Visibility.** The predicate values appear in clear in the saved state and
   in the main process's state key, exactly as hostnames and paths already do;
   `Debug` logs carry only their count and lengths. The human-readable frontend
@@ -5819,17 +5820,29 @@ e.g. an API endpoint relocation. Pick `found` (302) for short-lived forwards
 (login flows, A/B-testing gates). `redirect = "unauthorized"` returns 401
 unconditionally — useful for blanket deny-by-default frontends that still want
 to surface a login prompt with the cluster's `www_authenticate` realm.
-`--redirect`, on `sozu frontend http add` and `sozu frontend https add`, takes
-the values of `redirect`.
+`--redirect`, on the `add` and the `replace` of `sozu frontend http` and
+`sozu frontend https`, takes the values of `redirect`.
 
 A `see_other` or `temporary_redirect` frontend is sent to the workers as
 `AddHttpFrontendWithExtendedRedirect` / `AddHttpsFrontendWithExtendedRedirect`.
 It keeps this order when it has a `priority`. A worker that predates these two
 policies would read them as `forward` and send the traffic to the cluster; it
-cannot decode the new verbs, so it fails the request instead. An older binary
-cannot decode such a frontend of a saved state either. Upgrade the main process
-and every worker before adding one. It is removed with the ordinary
-`RemoveHttpFrontend` / `RemoveHttpsFrontend`.
+cannot decode the new verbs, so it fails the request instead. When another worker
+accepted the frontend, the main process keeps it: the older worker runs without it, and
+**may serve its path through a broader open frontend**. After a replacement, the older
+worker keeps the old frontend. Upgrade the main process and every worker before adding
+one. It is removed with the ordinary `RemoveHttpFrontend` / `RemoveHttpsFrontend`.
+
+Before a downgrade, remove these frontends and save the state again
+(`sozu state save`). An older version stops loading a saved state at the first of them,
+and what follows it in the file is lost.
+
+`sozu frontend http replace`, `sozu frontend https replace` and a reload apply to
+these two policies too: they turn a frontend that forwards into a `see_other` one, for
+example. The replacement is sent as `ReplaceHttpFrontend` / `ReplaceHttpsFrontend`,
+like any other. These orders are first released together with the two policies, so a
+worker that reads one of them knows the others (see
+[Replacing a frontend](#replacing-a-frontend)).
 
 `redirect = "silent_close"` refuses the request without sending any response,
 the equivalent of nginx's `return 444`: on an HTTP/1.x frontend Sōzu closes the

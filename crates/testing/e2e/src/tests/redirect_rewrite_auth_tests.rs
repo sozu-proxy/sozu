@@ -350,6 +350,10 @@ fn test_redirect_temporary_redirect_h1_emits_307() {
 /// the first, the same `POST` for the second), so the status it reads is what
 /// decides whether its body is sent again. The counters are compared as a pair
 /// because swapping their names would leave the wire answer unchanged.
+///
+/// The frontend travels on the verb that its policy calls for, as from the main
+/// process. To SEE THIS RED: drop the arm of `AddHttpFrontendWithExtendedRedirect`
+/// in `HttpProxy::notify` (`crates/lib/src/http.rs`).
 fn try_post_redirect_is_counted(
     log_tag: &str,
     client_label: &'static str,
@@ -372,7 +376,7 @@ fn try_post_redirect_is_counted(
         .into(),
     );
     worker.send_proxy_request(
-        RequestType::AddHttpFrontend(RequestHttpFrontend {
+        RequestType::add_http_frontend(RequestHttpFrontend {
             redirect: Some(policy as i32),
             redirect_scheme: Some(RedirectScheme::UseHttps as i32),
             ..Worker::default_http_frontend(&cluster_id, front_address)

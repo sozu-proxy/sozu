@@ -24,10 +24,10 @@ use sozu_command_lib::{
     proto::command::{
         AddBackend, CloseSessions, Cluster, Event, EventKind, HardStop, HealthCheckConfig,
         MetricDetail, MetricDetailTransition, QueryClustersHashes, QueryHealthChecks,
-        QueryMaxConnectionsPerIp, QueryMaxConnectionsPerSubnet, RemoveBackend, ReplaceHttpFrontend,
-        RequestHttpFrontend, ResponseStatus, RunState, SetHealthCheck, SetMetricDetail,
-        SocketAddress, SoftStop, Status, UpdateHttpListenerConfig, WorkerRequest, WorkerResponse,
-        filtered_metrics, request::RequestType, response_content::ContentType,
+        QueryMaxConnectionsPerIp, QueryMaxConnectionsPerSubnet, RedirectPolicy, RemoveBackend,
+        ReplaceHttpFrontend, RequestHttpFrontend, ResponseStatus, RunState, SetHealthCheck,
+        SetMetricDetail, SocketAddress, SoftStop, Status, UpdateHttpListenerConfig, WorkerRequest,
+        WorkerResponse, filtered_metrics, request::RequestType, response_content::ContentType,
     },
     ready::Ready,
     scm_socket::ScmSocket,
@@ -533,11 +533,11 @@ fn the_trail_of_an_order_is_the_same_whether_its_author_waits_or_leaves() {
 /// An add with a priority leaves the trail of any other add of its protocol: the
 /// verb, the target, the cluster and the event are the same, whichever verb of the
 /// command socket carried it. It changes the configuration, so systemd is told of it
-/// (sozu-proxy/sozu#1963).
+/// (sozu-proxy/sozu#1963). So does the add of a 303 or of a 307 (sozu-proxy/sozu#2010).
 ///
 /// TO SEE THIS RED: in `crates/bin/src/command/requests.rs`, take one of the two
-/// priority verbs out of `is_mutating_verb`, or move it to the arm of the other
-/// protocol in `audit_entry_for`.
+/// priority verbs, or of the two extended-redirect ones, out of `is_mutating_verb`, or
+/// move it to the arm of the other protocol in `audit_entry_for`.
 #[test]
 fn an_add_with_a_priority_has_the_trail_of_an_add() {
     let front = |priority: Option<i32>| RequestHttpFrontend {
@@ -548,7 +548,23 @@ fn an_add_with_a_priority_has_the_trail_of_an_add() {
         ..RequestHttpFrontend::default()
     };
     let (plain, first) = (front(None), front(Some(10)));
+    let redirected = |policy: RedirectPolicy| RequestHttpFrontend {
+        redirect: Some(policy.into()),
+        ..front(None)
+    };
     for (prioritised, historical, verb) in [
+        (
+            RequestType::AddHttpFrontendWithExtendedRedirect(redirected(RedirectPolicy::SeeOther)),
+            RequestType::AddHttpFrontend(plain.to_owned()),
+            "http_frontend_added",
+        ),
+        (
+            RequestType::AddHttpsFrontendWithExtendedRedirect(redirected(
+                RedirectPolicy::TemporaryRedirect,
+            )),
+            RequestType::AddHttpsFrontend(plain.to_owned()),
+            "https_frontend_added",
+        ),
         (
             RequestType::AddHttpFrontendWithPriority(first.to_owned()),
             RequestType::AddHttpFrontend(plain.to_owned()),

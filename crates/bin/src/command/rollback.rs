@@ -2103,12 +2103,17 @@ pub(super) mod order_tests {
             priority: Some(10),
             ..frontend("a.example.com")
         };
+        let see_other = RequestHttpFrontend {
+            redirect: Some(RedirectPolicy::SeeOther.into()),
+            ..frontend("a.example.com")
+        };
         for front in [
             frontend("a.example.com"),
             answer,
             silent,
             predicate,
             priority,
+            see_other,
         ] {
             frontends.push((
                 RequestType::add_http_frontend(front.to_owned()),

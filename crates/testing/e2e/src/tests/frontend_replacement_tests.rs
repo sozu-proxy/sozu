@@ -20,6 +20,8 @@
 //! 7. [`test_an_https_replacement_lets_a_response_end`]
 //! 8. [`test_an_http_replacement_is_replayed_in_its_place`]
 //! 9. [`test_an_https_replacement_is_replayed_in_its_place`]
+//! 10. [`test_an_http_replacement_applies_a_303_and_a_307`]
+//! 11. [`test_an_https_replacement_applies_a_303_and_a_307`]
 
 use std::{
     io::{ErrorKind, Read, Write},
@@ -32,8 +34,8 @@ use hyper_util::client::legacy::connect::HttpInfo;
 use sozu_command_lib::{
     config::ListenerBuilder,
     proto::command::{
-        Cluster, ListenerType, PathRule, ReplaceHttpFrontend, RequestHttpFrontend, ResponseStatus,
-        RulePosition, request::RequestType,
+        Cluster, ListenerType, PathRule, RedirectPolicy, ReplaceHttpFrontend, RequestHttpFrontend,
+        ResponseStatus, RulePosition, request::RequestType,
     },
 };
 
@@ -581,6 +583,84 @@ fn test_an_https_replacement_is_replayed_in_its_place() {
             1,
             "frontend replacement: an HTTPS listener added back and a new worker route like the running one",
             || try_a_replacement_is_replayed_in_its_place(ListenerType::Https),
+        ),
+        State::Success,
+    );
+}
+
+/// A frontend that forwards becomes a `SEE_OTHER` one, then a `TEMPORARY_REDIRECT` one. After
+/// each answer of the worker, a request gets the 303 or the 307 with a `Location`, and none
+/// reaches the backend (sozu-proxy/sozu#2010).
+///
+/// To SEE THIS RED: in `Router::route_from_request`
+/// (`crates/lib/src/protocol/mux/router.rs`), give the `redirect_status` `None` to the two
+/// policies, or the status of one to the other. Or drop the call of `Router::commit_replacement` in
+/// `HttpProxy::replace_http_frontend` (`crates/lib/src/http.rs`) and
+/// `HttpsProxy::replace_https_frontend` (`crates/lib/src/https.rs`).
+fn try_a_replacement_applies_a_303_and_a_307(proxy: ListenerType) -> State {
+    let front_address = create_local_address();
+    let (old_address, new_address) = (create_local_address(), create_local_address());
+    let open = pre(front_address, "/", false);
+    let mut worker = start_worker(
+        proxy,
+        front_address,
+        old_address,
+        new_address,
+        std::slice::from_ref(&open),
+    );
+    let mut backend = start_backend(old_address, OLD_BODY);
+    let get = || Connection::open(proxy, front_address).get("/next", false);
+
+    // Premise: the request is forwarded.
+    let mut success = is_served_by(&get(), OLD_BODY);
+    for (redirect, status) in [
+        (RedirectPolicy::SeeOther, 303),
+        (RedirectPolicy::TemporaryRedirect, 307),
+    ] {
+        let redirected = RequestHttpFrontend {
+            redirect: Some(redirect.into()),
+            ..open.to_owned()
+        };
+        let ok = accepted(&mut worker, replacement(proxy, redirected, CLUSTER));
+        let answer = get();
+        let is_status = answer.starts_with(&format!("HTTP/1.1 {status} "));
+        let has_location = answer
+            .lines()
+            .any(|line| line.starts_with("Location: http") && line.ends_with("/next"));
+        println!(
+            "REPLACEMENT {proxy:?} {redirect:?}: accepted={ok} status={is_status} location={has_location}"
+        );
+        success &= ok && is_status && has_location;
+    }
+
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+    let forwarded = backend
+        .stop_and_get_aggregator()
+        .map(|aggregator| aggregator.requests_received);
+    println!("REPLACEMENT {proxy:?}: stopped={stopped} forwarded={forwarded:?}");
+    verdict(success && stopped && forwarded == Some(1))
+}
+
+#[test]
+fn test_an_http_replacement_applies_a_303_and_a_307() {
+    assert_eq!(
+        repeat_until_error_or(
+            1,
+            "frontend replacement: an HTTP frontend that forwarded redirects with 303, then 307",
+            || try_a_replacement_applies_a_303_and_a_307(ListenerType::Http),
+        ),
+        State::Success,
+    );
+}
+
+#[test]
+fn test_an_https_replacement_applies_a_303_and_a_307() {
+    assert_eq!(
+        repeat_until_error_or(
+            1,
+            "frontend replacement: an HTTPS frontend that forwarded redirects with 303, then 307",
+            || try_a_replacement_applies_a_303_and_a_307(ListenerType::Https),
         ),
         State::Success,
     );
