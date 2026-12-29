@@ -137,6 +137,10 @@ jobs:
     runs-on: ${{ github.event.pull_request.head.repo.fork && matrix.runner || 'clever-sozu' }}
     timeout-minutes: 60
     continue-on-error: ${{ matrix.experimental }}
+    env: &matrix-toolchain
+      # `rust-toolchain` names 1.98.0 and wins over the default toolchain that
+      # `dtolnay/rust-toolchain` sets. This variable wins over the file.
+      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
     strategy:
       fail-fast: false
       matrix:
@@ -174,6 +178,24 @@ jobs:
         with:
           toolchain: ${{ matrix.toolchain }}
           components: clippy
+
+      # Without `RUSTUP_TOOLCHAIN`, every cell compiles with the toolchain of
+      # the `rust-toolchain` file and none of its other steps notices. Needs the
+      # checkout, which holds that file.
+      - &check-toolchain
+        name: Check that cargo and rustc are those of ${{ matrix.toolchain }}
+        env:
+          EXPECTED: ${{ matrix.toolchain }}
+        run: |
+          for tool in cargo rustc; do
+            used=$("$tool" -vV)
+            wanted=$("$tool" "+$EXPECTED" -vV)
+            echo "$used"
+            if [ "$used" != "$wanted" ]; then
+              echo "::error::$tool is not the one of $EXPECTED, which is: $wanted"
+              exit 1
+            fi
+          done
 
       - name: Cache cargo target
         id: rust-cache
@@ -358,6 +380,7 @@ jobs:
     runs-on: ${{ github.event.pull_request.head.repo.fork && matrix.runner || 'clever-sozu' }}
     timeout-minutes: 60
     continue-on-error: ${{ matrix.experimental }}
+    env: *matrix-toolchain
     strategy:
       fail-fast: false
       matrix:
@@ -583,6 +606,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     continue-on-error: ${{ matrix.experimental }}
+    env: *matrix-toolchain
     strategy:
       fail-fast: false
       matrix:
@@ -649,6 +673,8 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ matrix.toolchain }}
+
+      - *check-toolchain
 
       # This one gate crosses an immutable historical binary boundary rather
       # than comparing two builds of the current checkout. Pin both the
@@ -824,6 +850,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     continue-on-error: ${{ matrix.experimental }}
+    env: *matrix-toolchain
     strategy:
       fail-fast: false
       matrix:
