@@ -35,7 +35,9 @@ pub fn current_tid() -> Option<i32> {
 /// kernel built without `CONFIG_SCHED_INFO`) counts as zero, so the caller
 /// subtracts less, never more: the difference of two readings is the delay to
 /// take out of the span between them, and with `saturating_sub` a thread that
-/// exits in between only shrinks it.
+/// exits in between only shrinks it. To count a worker that stops within the
+/// span, take its own total from
+/// [`Worker::server_end`](crate::sozu::worker::Worker::server_end).
 pub fn run_queue_delay(tids: &[Option<i32>]) -> Duration {
     let nanos = tids
         .iter()
