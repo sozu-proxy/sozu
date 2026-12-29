@@ -95,6 +95,10 @@
 #     changed file, starts to state the same text.
 #   - `.unwrap()` and `.expect("…")` as verdicts. There are thousands and most
 #     are plumbing; only `expect_err` and `unwrap_err` are followed.
+#   - A default held in a `static`, or in a constant that a `DEFAULT_*` value
+#     names and that is not a `DEFAULT_*` itself: the value is read as written.
+#   - Which constants a list in `metrics/names.rs` holds. Each is followed by
+#     itself, and a unit test compares `FLOOD_VIOLATION_KEYS` with the emitted keys.
 #   - A `debug_assert*!`. It belongs to the code under test, which these works
 #     are meant to change.
 #   - The message of an assertion, and the module path of a name inside it.
@@ -675,6 +679,14 @@ def closer(tokens, start):
     return len(tokens) - 1
 
 
+def outermost(tokens, start, ends):
+    """The index of the first of `ends` from `start` on, outside any brackets."""
+    index = start
+    while index < len(tokens) and tokens[index] not in ends:
+        index = closer(tokens, index) + 1 if tokens[index] in OPENERS else index + 1
+    return index
+
+
 def split_commas(tokens, angles=False):
     """Split on the commas of the outermost level."""
     parts, part, depth = [], [], 0
@@ -958,19 +970,14 @@ def surfaces_of(path, source):
     for index, token in enumerate(tokens):
         if token == "const" and tokens[index + 2 : index + 3] == [":"]:
             name = tokens[index + 1]
-            end = index
-            while end < len(tokens) and tokens[end] not in ("=", ";"):
-                end += 1
-            stop = end
-            depth = 0
-            while stop < len(tokens) and (depth or tokens[stop] != ";"):
-                depth += (tokens[stop] in OPENERS) - (tokens[stop] in CLOSERS)
-                stop += 1
-            value = render(tokens[end + 1 : stop])
+            # The `;` of `[&str; 9]` ends neither the type nor the constant.
+            end = outermost(tokens, index, ("=", ";"))
+            value = tokens[end + 1 : outermost(tokens, end, (";",))]
             if path.endswith("/metrics/names.rs"):
-                found.append(f"metric {value.strip(chr(34))}")
+                # A list of the constants above it names no metric of its own.
+                found += [f"metric {part.strip(chr(34))}" for part in value if part[0] == '"']
             elif name.startswith("DEFAULT_"):
-                found.append(f"default {name} = {value}")
+                found.append(f"default {name} = {render(value)}")
         elif (
             token in METRIC_MACRO
             and tokens[index + 1 : index + 3] == ["!", "("]
@@ -1831,8 +1838,33 @@ FIXTURE_SURFACES = {
         ],
     ),
     "crates/lib/src/metrics/names.rs": (
-        'pub const SENT: &str = "http.sent";',
-        ["metric http.sent"],
+        """
+        pub const SENT: &str = "http.sent";
+        pub const LOST: &str = "http.lost";
+        pub const ALL: [&str; 2] = [SENT, LOST];
+        """,
+        ["metric http.sent", "metric http.lost"],
+    ),
+    "crates/command/src/config.rs": (
+        """
+        pub const DEFAULT_LIST: [&str; 2] = [
+            "h2", // a comment; with a semicolon
+            "http/1.1",
+        ];
+        pub const DEFAULT_SLICE: &[&str] = &["a;b"];
+        pub const DEFAULT_PAIR: ([u8; 2], Option<[u8; 1]>) = ([1, 2], None);
+        pub const DEFAULT_BLOCK: [u8; { 1 + 1 }] = { let one = 1; [one; 2] };
+        pub const DEFAULT_NAMED: [u32; 2] = [limits::LOW, Self::HIGH];
+        impl Limits { const DEFAULT_OWN: [u8; 1] = [7]; }
+        """,
+        [
+            'default DEFAULT_LIST = ["h2","http/1.1"]',
+            'default DEFAULT_SLICE = &["a;b"]',
+            "default DEFAULT_PAIR = ([1,2],None)",
+            "default DEFAULT_BLOCK = {let one=1;[one;2]}",
+            "default DEFAULT_NAMED = [LOW,Self::HIGH]",
+            "default DEFAULT_OWN = [7]",
+        ],
     ),
     "crates/lib/Cargo.toml": (
         '[package]\nname = "sozu-lib"\n[features]\nsplice = []\n',
@@ -2134,6 +2166,17 @@ def self_test():
     # Surfaces.
     for path, (source, want) in FIXTURE_SURFACES.items():
         expect(f"the surfaces of {path}", surfaces_of(path, source), want)
+    path = "crates/command/src/config.rs"
+    config = FIXTURE_SURFACES[path][0]
+    for what, old, new, count in (
+        ("an element changed", '"h2"', '"h3"', 1),
+        ("an element removed", '"http/1.1",', "", 1),
+        ("the order changed", "[1, 2]", "[2, 1]", 1),
+        ("a comment removed", '"h2", // a comment; with a semicolon', '"h2",', 0),
+        ("another layout and no trailing comma", '"http/1.1",\n        ]', '"http/1.1"]', 0),
+    ):
+        states = [collections.Counter(surfaces_of(path, text)) for text in (config, config.replace(old, new))]
+        expect(f"{what} in a default: surfaces lost", len(compare_surfaces(*states, Declared())), count)
     before = collections.Counter(["metric a", "metric b"])
     after = collections.Counter(["metric a", "metric c"])
     expect("a metric that disappears is a loss", len(compare_surfaces(before, after, Declared())), 1)
@@ -2190,6 +2233,8 @@ def self_test_commands():
 
         source = "crates/a/src/lib.rs"
         write(source, FIXTURE_RUST)
+        config = 'pub const DEFAULT_LIST: [&str; 2] = ["a", "b"];\n'
+        write("crates/a/src/config.rs", config)
         write("crates/a/tests/nightly.rs", "#[test]\nfn only_nightly() {}\n")
         git("init", "-q")
         git("add", "-A")
@@ -2260,6 +2305,10 @@ def self_test_commands():
         run("a lost test fails", 1, "unit::a::kept: does not run in CI/cell", *tests)
         write(source, FIXTURE_RUST.replace("Kind::Data", "Kind::Headers"))
         run("a changed assertion fails", 1, "[[verdict]]", "source")
+        write(source, FIXTURE_RUST)
+        write("crates/a/src/config.rs", config.replace('"b"', '"c"'))
+        run("a changed list of defaults fails", 1, 'DEFAULT_LIST = ["a","b"]', "source")
+        write("crates/a/src/config.rs", config)
         write("stub/log", fixture_log())
         (root / source).unlink()
         everything = [
