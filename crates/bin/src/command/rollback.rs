@@ -168,10 +168,15 @@ pub(super) fn compute_rollback(request: &RequestType) -> Option<Request> {
 /// ACCEPTED RESIDUAL: a slow-but-healthy worker that applies the request and
 /// answers `Ok` AFTER the deadline is invisible — the task is off the in-flight
 /// queue and its late answer is dropped. The main process reverts while that
-/// worker keeps the frontend until its next restart or state replay: a bounded
-/// divergence that self-heals on replay and matches the `Failure` the client
-/// already received. The alternative — today's behavior — permanently commits an
+/// worker keeps the frontend until it is replaced: a divergence that matches the
+/// `Failure` the client already received. A reload does not end it: the worker
+/// refuses the frontend that it has. The alternative permanently commits an
 /// entry no worker confirmed, which is strictly worse for this incident class.
+///
+/// The configuration file of a cold start has no client, and
+/// `LoadStaticConfigTask::on_finish` (`crates/bin/src/command/requests.rs`) never
+/// passes its timeout on: an entry goes only when no worker accepted it and one
+/// refused it.
 pub(super) fn should_rollback_fanout(
     timed_out: bool,
     expected: usize,
@@ -1991,6 +1996,60 @@ pub(super) mod order_tests {
         assert!(main.hub.state.http_listeners.is_empty());
         assert_eq!(main.hub.state.clusters.len(), 1);
         assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+    }
+
+    /// A worker can be too slow to answer the configuration of a cold start in time. It
+    /// applies it all the same, so the main process keeps it: the next reload would add
+    /// again a route that the worker has, which refuses it, and the next worker would
+    /// start without it. What every worker refused is undone, as for a reload.
+    ///
+    /// TO SEE THIS RED: give `timed_out` alone to `revert_unacknowledged` in
+    /// `LoadStaticConfigTask::on_finish` (`crates/bin/src/command/requests.rs`).
+    #[test]
+    fn a_cold_start_keeps_what_a_slow_worker_has_not_answered() {
+        const CONFIGURATION: &str = r#"
+            command_socket = "sozu.sock"
+            worker_count = 1
+
+            [[listeners]]
+            protocol = "http"
+            address = "127.0.0.1:8080"
+
+            [clusters.cluster_1]
+            protocol = "http"
+            frontends = [{ address = "127.0.0.1:8080", hostname = "a.example.com" }]
+            backends = [{ address = "127.0.0.1:1026" }]
+            "#;
+        for refused in [false, true] {
+            let mut main = Supervised::with_workers(1);
+            let path = main.files.path().join("sozu.toml");
+            std::fs::write(&path, CONFIGURATION).expect("the configuration file");
+            main.hub.server.config =
+                Config::load_from_path(path.to_str().expect("a UTF-8 path")).expect("it loads");
+            load_static_config(&mut main.hub.server, None, None);
+            if refused {
+                main.answer(0, ResponseStatus::Failure);
+            }
+            let late = main.received(0);
+            main.wait(2 * TIMEOUT);
+            assert_eq!(main.hub.live_task_count(), 0);
+            assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+            assert_eq!(main.frontends(), usize::from(!refused));
+            assert_eq!(main.hub.state.http_listeners.len(), usize::from(!refused));
+            if refused {
+                continue;
+            }
+
+            main.answer_to(0, late, ResponseStatus::Ok);
+            main.reload(CONFIGURATION);
+            let added_again = asked(&mut main, 0).into_iter().any(|order| {
+                matches!(
+                    order.request_type,
+                    Some(RequestType::AddHttpFrontend(_) | RequestType::AddHttpListener(_))
+                )
+            });
+            assert!(!added_again, "the worker has them");
+        }
     }
 
     /// The activation of a listener has no inverse when it changes nothing, and a

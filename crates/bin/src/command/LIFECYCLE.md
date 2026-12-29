@@ -519,6 +519,11 @@ single-request path uses: an entry NO worker acknowledged is reverted from
 the master's `ConfigState` with the inverse that `undo_of_entry`
 (`requests.rs`) took before the state accepted it, so `SaveState` cannot
 re-persist it and the next replay cannot re-inject it (sozu#1313).
+The configuration file at a cold start is the exception: `LoadStaticConfigTask::on_finish`
+keeps an entry that only silence speaks against when its time is over. No client was told
+that it failed, and a slow worker applies it late: without it, a reload would add the
+route again, which that worker refuses. An entry that every worker refused, or whose
+worker died, is undone there too.
 `compute_rollback` covers the four listener
 adds (inverted to `RemoveListener` on the same address, interface and proxy type) and all
 four frontend adds — HTTP, HTTPS, TCP and UDP — each inverted to its

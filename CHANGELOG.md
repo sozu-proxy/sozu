@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:slow-cold-start -->
+
+### Fixed
+
+- A worker that takes longer than `worker_timeout` to apply the configuration file at the start of Sōzu, on a busy machine for example, no longer makes the main process forget the listeners and the frontends of that file. The worker applied them late and served them, while each `sozu reload` failed with `Could not add route`, no command could remove these frontends, and a worker started later did not have them. The main process now undoes at the start only what a worker refused and none accepted.
+
 <!-- changelog-slot:goaway-of-an-idle-client -->
 
 ### Fixed

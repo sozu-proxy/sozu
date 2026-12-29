@@ -3335,7 +3335,11 @@ impl GatheringTask for LoadStaticConfigTask {
         // The reload path had the same hole as the replay path — an entry the
         // whole fleet rejected stayed in the main-process state and was
         // re-persisted by the next `SaveState`.
-        let reverted = revert_unacknowledged(server, &self.gatherer, timed_out);
+        // At a cold start, silence is no refusal: nobody was told that an entry failed,
+        // and a worker that is only slow still applies it. One that died answers
+        // `Failure` (`CommandHub::fail_in_flight_requests_of_worker`).
+        let is_silence_a_refusal = timed_out && self.client_token.is_some();
+        let reverted = revert_unacknowledged(server, &self.gatherer, is_silence_a_refusal);
         server.mark_state_changed(self.client_token.is_some());
         // Snapshot the failure tally before the loop consumes `responses`; the
         // failure-message list built below must contain exactly one entry per
