@@ -2395,13 +2395,15 @@ impl<
     /// ([`Connection::try_resume_reading`]). The answer is whether one of them
     /// has work for the inner loop of `Mux::ready_inner`.
     ///
-    /// No event announces that room: it comes when the client takes what the
-    /// buffer held. `Mux::ready_inner` asks after each of its own writes, and
-    /// at the start of each pass for the writes made outside of one, by a
-    /// timeout (`Mux::timeout_inner`) or by a drain
+    /// No event announces that room. It comes when the client takes what the
+    /// buffer held, or when it sends SETTINGS, whose acknowledgement follows
+    /// what the buffer held (`ConnectionH2::queue_parked_frames`,
+    /// `crates/lib/src/protocol/mux/h2.rs`). `Mux::ready_inner` asks after each
+    /// of its own reads and writes, and at the start of each pass for those made
+    /// outside of one, by a timeout (`Mux::timeout_inner`) or by a drain
     /// (`Mux::drive_frontend_shutdown_io`). The event that let the client's
-    /// socket take those brings that pass, but the pass has nothing left to
-    /// write: the backend slept until its timeout, or was closed with the rest
+    /// socket take what was written brings that pass, but the pass has nothing
+    /// left to write: the backend slept until its timeout, or was closed with the rest
     /// of its response unread if it had closed behind it.
     fn resume_backends(&mut self) -> bool {
         let context = &self.context;
@@ -3952,6 +3954,10 @@ impl<
                         }
                         MuxResult::Upgrade => return SessionResult::Upgrade,
                     }
+                    // SETTINGS make room in the response that waits for the
+                    // client. A backend that hung up reads on into it, or the
+                    // check below would close it with the rest unread.
+                    self.resume_backends();
                 }
 
                 let mut all_backends_readiness_are_empty = true;
@@ -9893,6 +9899,111 @@ mod tests {
             Rc::new(RefCell::new(RemoveOnlyProxy)),
             &mut SessionMetrics::new(None),
         )
+    }
+
+    /// What a backend answers on its first stream, in pieces of 1000 octets: over
+    /// HTTP/2, or over HTTP/1.1 with chunks or up to the end of the connection.
+    fn memory_responses(body: usize) -> [(&'static str, Vec<u8>); 3] {
+        let piece = [b'r'; 1000];
+        let mut http2 = vec![0, 0, 0, 4, 0, 0, 0, 0, 0];
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let block = encoder.encode([(&b":status"[..], &b"200"[..])]);
+        http2.extend_from_slice(&(block.len() as u32).to_be_bytes()[1..]);
+        http2.extend([1, parser::FLAG_END_HEADERS, 0, 0, 0, 1]);
+        http2.extend_from_slice(&block);
+        let mut chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        let mut until_close = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        for _ in 0..body / piece.len() {
+            http2.extend([0, 3, 0xe8, 0, 0, 0, 0, 0, 1]);
+            http2.extend(piece);
+            chunked.extend(b"3e8\r\n");
+            chunked.extend(piece);
+            chunked.extend(b"\r\n");
+            until_close.extend(piece);
+        }
+        http2.extend([0, 0, 0, 0, parser::FLAG_END_STREAM, 0, 0, 0, 1]);
+        chunked.extend(b"0\r\n\r\n");
+        [
+            ("http2", http2),
+            ("chunked", chunked),
+            ("until close", until_close),
+        ]
+    }
+
+    /// A client sends SETTINGS while its socket has no room for its response, whose
+    /// end waits in the socket of a backend that hung up. The frames that go in front
+    /// of the acknowledgement make room in the buffer of the response, and the backend
+    /// reads on. It was closed instead, and the client got the beginning of its
+    /// response, then a reset.
+    ///
+    /// TO SEE THIS RED: remove the `resume_backends` behind the frontend read in
+    /// `Mux::ready_inner`.
+    #[test]
+    fn settings_do_not_cut_the_response_of_a_backend_that_hung_up() {
+        const BODY: usize = 20_000;
+
+        let mut wrong = Vec::new();
+        for (hung_up, settings) in [(false, false), (false, true), (true, false), (true, true)] {
+            for (framing, response) in memory_responses(BODY) {
+                let case = format!("{framing}, hung_up={hung_up}, settings={settings}");
+                let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+                let (mut mux, _) = memory_exchange(&pool, true, framing == "http2");
+                // The write cuts the head, and what is encoded behind it keeps the
+                // buffer of the response full. An HTTP/2 backend is read one frame at
+                // a time: only the head is encoded by then, the rest by the next write.
+                memory_backend(&mut mux).socket_handler_mut().arrived = response;
+                memory_pass(&mut mux, 5);
+                if framing == "http2" {
+                    memory_pass(&mut mux, 100);
+                }
+                if hung_up {
+                    memory_backend(&mut mux).socket_handler_mut().ended = true;
+                    mux.update_readiness(MEMORY_BACKEND, Ready::READABLE | Ready::HUP);
+                }
+                memory_pass(&mut mux, 0);
+                let left = memory_backend(&mut mux).socket_handler_mut().arrived.len();
+                assert!(left > 0, "premise: the backend waits for room, {case}");
+
+                if settings {
+                    let client = mux.frontend.socket_handler_mut();
+                    client.arrived.extend([0, 0, 0, 4, 0, 0, 0, 0, 0]);
+                }
+                // The SETTINGS come before the client makes room.
+                for (room, event) in [
+                    (0, Ready::READABLE),
+                    (usize::MAX, Ready::READABLE | Ready::WRITABLE),
+                    (usize::MAX, Ready::READABLE | Ready::WRITABLE),
+                ] {
+                    mux.frontend.socket_handler_mut().room = room;
+                    mux.update_readiness(Token(0), event);
+                    let result = mux.ready(
+                        Rc::new(RefCell::new(NoDialSession)),
+                        Rc::new(RefCell::new(RemoveOnlyProxy)),
+                        &mut SessionMetrics::new(None),
+                    );
+                    assert_eq!(result, SessionResult::Continue, "{case}");
+                    // With nothing else to make room, the backend reads on at once.
+                    if settings && !hung_up && room == 0 {
+                        let waits = memory_backend(&mut mux).socket_handler_mut().arrived.len();
+                        if waits >= left {
+                            wrong.push(format!("{case}: the SETTINGS made no room"));
+                        }
+                    }
+                }
+
+                let sent = &mux.frontend.socket_handler_mut().sent;
+                let body = h2_stream_data(sent, 1).len();
+                let ended = h2_stream_ended(sent, 1);
+                let resets = h2_reset_codes(sent, 1);
+                let ends = hung_up || framing != "until close";
+                if (body, ended, resets.is_empty()) != (BODY, ends, true) {
+                    wrong.push(format!(
+                        "{case}: {body} octets, ended={ended}, resets={resets:?}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// A backend may send an interim head and its final response at once. What
