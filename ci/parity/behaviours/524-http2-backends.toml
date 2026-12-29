@@ -191,6 +191,11 @@ name = "A backend that answers and closes before reading a whole upload leaves t
 tests = ["sozu_e2e::tests::h2_tests::test_h2_backend_early_response"]
 
 [[behaviour]]
+name = "a client is still read when its HTTP/2 backend sends SETTINGS, answers early and closes in the middle of an upload"
+tests = []
+gap = "No test of the initial state. `mux::tests::settings_of_a_backend_that_hung_up_do_not_stop_the_client` proves it since."
+
+[[behaviour]]
 name = "A backend that closes with many requests in flight leaves the worker able to serve"
 tests = ["sozu_e2e::tests::h2_tests::test_h2_upstream_close_with_many_streams"]
 
