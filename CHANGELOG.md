@@ -1224,6 +1224,14 @@
 
 - **BREAKING (library API).** In `sozu-command-lib`, `request::RequestType` gains `ReplaceHttpFrontend` and `ReplaceHttpsFrontend`, and `EventKind` gains `FrontendReplaced`, which an exhaustive `match` has to handle. In `sozu-lib`, `ProxyError` gains `ReplaceFrontend` and `router::RouterError` gains `ReplaceRoute`. In `sozu`, `cli::HttpFrontendCmd::Add` holds an `HttpFrontendArgs` where it had named fields, and `HttpFrontendCmd` gains `Replace`.
 
+<!-- changelog-slot:redirect-303-307 -->
+
+### Added
+
+- A frontend can redirect with 303 and 307 ([#2010](https://github.com/sozu-proxy/sozu/issues/2010)): `redirect = "see_other"` sends the client to the `Location` with a GET, and `redirect = "temporary_redirect"` is a temporary redirect that keeps the method, so a POST stays a POST. The `add` and the `replace` of `sozu frontend http` and `sozu frontend https` take the same values in `--redirect`, a reload applies them to a frontend that is already there, and the command API has `RedirectPolicy::SEE_OTHER` and `RedirectPolicy::TEMPORARY_REDIRECT`. `redirect_scheme`, the `rewrite_*` keys, `redirect_template` and the `answers` of a listener apply as they do to the other redirects. Two counters come with them, `http.303.redirection` and `http.307.redirection`. The main process sends such a frontend as `AddHttpFrontendWithExtendedRedirect` (field 79) or `AddHttpsFrontendWithExtendedRedirect` (field 80), so that a worker that predates the two policies fails the request instead of forwarding the traffic: upgrade every worker before adding one. An entry `"303"` or `"307"` in the `answers` of a listener or a cluster, which was accepted with any status and never used, must now be a page of that status, or it is refused, and it has the placeholders of the other redirects only.
+
+- **BREAKING (library API).** In `sozu-command-lib`, `RedirectPolicy` gains `SeeOther` and `TemporaryRedirect`, and `request::RequestType` gains `AddHttpFrontendWithExtendedRedirect` and `AddHttpsFrontendWithExtendedRedirect`. In `sozu-lib`, `protocol::kawa_h1::DefaultAnswer` gains `Answer303` and `Answer307`. None of these enums is `#[non_exhaustive]`, so an exhaustive `match` on any of them must handle the new variants.
+
 <!-- changelog-slot:state-save-private-file -->
 
 ### Security

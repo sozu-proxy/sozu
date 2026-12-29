@@ -264,7 +264,7 @@ fn install_cluster_and_frontend(
         ..Worker::default_cluster(cluster_id)
     });
     worker.send_proxy_request_type(RequestType::AddCluster(cluster));
-    worker.send_proxy_request_type(RequestType::AddHttpsFrontend(frontend));
+    worker.send_proxy_request_type(RequestType::add_https_frontend(frontend));
     worker.send_proxy_request_type(RequestType::AddBackend(Worker::default_backend(
         cluster_id,
         format!("{cluster_id}-0"),
@@ -537,8 +537,13 @@ protocol_pair_matrix!(basic_auth, try_basic_auth_cell, "basic auth");
 /// intentionally unbound — a redirect MUST short-circuit before the
 /// upstream connect, so a registry-bound port would mask a regression.
 ///
-/// Used by the Permanent (301), Found (302), and PermanentRedirect (308)
-/// matrix cells (closes #1009 with full 4-cell coverage per status).
+/// Used by the Permanent (301), Found (302), SeeOther (303),
+/// TemporaryRedirect (307) and PermanentRedirect (308) matrix cells, four per
+/// status (#1009, #2010). The frontend travels on the verb that its policy calls
+/// for, as from the main process.
+///
+/// To SEE THIS RED: drop the arm of `AddHttpsFrontendWithExtendedRedirect` in
+/// `HttpsProxy::notify` (`crates/lib/src/https.rs`). The 303 and 307 cells fail.
 fn try_redirect_cell_inner(
     log_tag: &str,
     cluster_id: &str,
@@ -647,6 +652,40 @@ fn try_redirect_found_cell(frontend_h2: bool, backend_h2: bool) -> State {
 }
 
 protocol_pair_matrix!(redirect_found, try_redirect_found_cell, "redirect 302");
+
+fn try_redirect_see_other_cell(frontend_h2: bool, backend_h2: bool) -> State {
+    try_redirect_cell_inner(
+        "MATRIX-REDIR-303",
+        "matrix_redir_303_cluster",
+        frontend_h2,
+        backend_h2,
+        RedirectPolicy::SeeOther,
+        303,
+    )
+}
+
+protocol_pair_matrix!(
+    redirect_see_other,
+    try_redirect_see_other_cell,
+    "redirect 303"
+);
+
+fn try_redirect_temporary_redirect_cell(frontend_h2: bool, backend_h2: bool) -> State {
+    try_redirect_cell_inner(
+        "MATRIX-REDIR-307",
+        "matrix_redir_307_cluster",
+        frontend_h2,
+        backend_h2,
+        RedirectPolicy::TemporaryRedirect,
+        307,
+    )
+}
+
+protocol_pair_matrix!(
+    redirect_temporary_redirect,
+    try_redirect_temporary_redirect_cell,
+    "redirect 307"
+);
 
 fn try_redirect_permanent_redirect_cell(frontend_h2: bool, backend_h2: bool) -> State {
     try_redirect_cell_inner(

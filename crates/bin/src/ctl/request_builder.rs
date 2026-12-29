@@ -3408,6 +3408,8 @@ mod match_header_cli_tests {
         for (value, policy) in [
             ("permanent", RedirectPolicy::Permanent),
             ("found", RedirectPolicy::Found),
+            ("see_other", RedirectPolicy::SeeOther),
+            ("temporary_redirect", RedirectPolicy::TemporaryRedirect),
             ("Permanent_Redirect", RedirectPolicy::PermanentRedirect),
         ] {
             let front = build(value, "use-https")

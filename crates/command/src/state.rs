@@ -98,6 +98,7 @@ pub fn rollback_request(request: &RequestType) -> Option<Request> {
         | RequestType::AddHttpFrontendWithSilentClose(front)
         | RequestType::AddHttpFrontendWithAnswer(front)
         | RequestType::AddHttpFrontendWithPriority(front)
+        | RequestType::AddHttpFrontendWithExtendedRedirect(front)
         | RequestType::AddHttpFrontendWithHeaderPredicates(front) => {
             RequestType::remove_http_frontend(front.clone())
         }
@@ -105,6 +106,7 @@ pub fn rollback_request(request: &RequestType) -> Option<Request> {
         | RequestType::AddHttpsFrontendWithSilentClose(front)
         | RequestType::AddHttpsFrontendWithAnswer(front)
         | RequestType::AddHttpsFrontendWithPriority(front)
+        | RequestType::AddHttpsFrontendWithExtendedRedirect(front)
         | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => {
             RequestType::remove_https_frontend(front.clone())
         }
@@ -141,6 +143,7 @@ pub fn rollback_key(inverse: &Request) -> Option<String> {
         | RequestType::AddHttpFrontendWithSilentClose(front)
         | RequestType::AddHttpFrontendWithAnswer(front)
         | RequestType::AddHttpFrontendWithPriority(front)
+        | RequestType::AddHttpFrontendWithExtendedRedirect(front)
         | RequestType::AddHttpFrontendWithHeaderPredicates(front)
         | RequestType::RemoveHttpFrontend(front)
         | RequestType::RemoveHttpFrontendWithHeaderPredicates(front)
@@ -153,6 +156,7 @@ pub fn rollback_key(inverse: &Request) -> Option<String> {
         | RequestType::AddHttpsFrontendWithSilentClose(front)
         | RequestType::AddHttpsFrontendWithAnswer(front)
         | RequestType::AddHttpsFrontendWithPriority(front)
+        | RequestType::AddHttpsFrontendWithExtendedRedirect(front)
         | RequestType::AddHttpsFrontendWithHeaderPredicates(front)
         | RequestType::RemoveHttpsFrontend(front)
         | RequestType::RemoveHttpsFrontendWithHeaderPredicates(front)
@@ -1211,6 +1215,7 @@ impl ConfigState {
                 | RequestType::AddHttpFrontendWithSilentClose(front)
                 | RequestType::AddHttpFrontendWithAnswer(front)
                 | RequestType::AddHttpFrontendWithPriority(front)
+                | RequestType::AddHttpFrontendWithExtendedRedirect(front)
                 | RequestType::AddHttpFrontendWithHeaderPredicates(front)
                 | RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend {
                     frontend: front, ..
@@ -1225,6 +1230,7 @@ impl ConfigState {
                 | RequestType::AddHttpsFrontendWithSilentClose(front)
                 | RequestType::AddHttpsFrontendWithAnswer(front)
                 | RequestType::AddHttpsFrontendWithPriority(front)
+                | RequestType::AddHttpsFrontendWithExtendedRedirect(front)
                 | RequestType::AddHttpsFrontendWithHeaderPredicates(front)
                 | RequestType::ReplaceHttpsFrontend(ReplaceHttpFrontend {
                     frontend: front, ..
@@ -1341,6 +1347,7 @@ impl ConfigState {
             | RequestType::AddHttpFrontendWithSilentClose(front)
             | RequestType::AddHttpFrontendWithAnswer(front)
             | RequestType::AddHttpFrontendWithPriority(front)
+            | RequestType::AddHttpFrontendWithExtendedRedirect(front)
             | RequestType::AddHttpFrontendWithHeaderPredicates(front) => {
                 self.add_http_frontend(front)
             }
@@ -1355,6 +1362,7 @@ impl ConfigState {
             | RequestType::AddHttpsFrontendWithSilentClose(front)
             | RequestType::AddHttpsFrontendWithAnswer(front)
             | RequestType::AddHttpsFrontendWithPriority(front)
+            | RequestType::AddHttpsFrontendWithExtendedRedirect(front)
             | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => {
                 self.add_https_frontend(front)
             }
@@ -18713,6 +18721,71 @@ pub(crate) mod tests {
             assert_ne!(json, unknown, "the snapshot names the verb: {json}");
             let error = serde_json::from_str::<Undo>(&unknown).expect_err("an unknown verb");
             assert!(error.to_string().contains("unknown variant"), "{error}");
+        }
+    }
+
+    /// `SEE_OTHER` and `TEMPORARY_REDIRECT` frontends (sozu-proxy/sozu#2010)
+    /// come back from a saved state on their own verb, and their order is
+    /// undone by the ordinary removal.
+    #[test]
+    fn see_other_and_temporary_redirect_frontends_are_replayed_and_undone() {
+        for policy in [RedirectPolicy::SeeOther, RedirectPolicy::TemporaryRedirect] {
+            let front = RequestHttpFrontend {
+                cluster_id: Some("route".to_owned()),
+                address: SocketAddress::new_v4(127, 0, 0, 1, 8080),
+                hostname: "moved.example.com".to_owned(),
+                path: PathRule::prefix("/".to_owned()),
+                redirect: Some(policy as i32),
+                ..Default::default()
+            };
+            let mut state = ConfigState::default();
+            for order in [
+                RequestType::add_http_frontend(front.clone()),
+                RequestType::add_https_frontend(front.clone()),
+            ] {
+                state
+                    .dispatch(&order.into())
+                    .expect("the redirect frontend must be stored");
+            }
+
+            let saved = state.generate_requests();
+            for verb in [
+                RequestType::AddHttpFrontendWithExtendedRedirect(front.clone()),
+                RequestType::AddHttpsFrontendWithExtendedRedirect(front.clone()),
+            ] {
+                assert!(
+                    saved
+                        .iter()
+                        .any(|request| request.request_type.as_ref() == Some(&verb)),
+                    "{policy:?}: the replay must carry {verb:?}"
+                );
+            }
+            let mut loaded = ConfigState::default();
+            for request in &saved {
+                let json = serde_json::to_string(request).expect("a request serializes");
+                let request: Request = serde_json::from_str(&json).expect("a request deserializes");
+                loaded.dispatch(&request).expect("the replay must succeed");
+            }
+            assert_eq!(loaded.http_fronts, state.http_fronts);
+            assert_eq!(loaded.https_fronts, state.https_fronts);
+
+            for (order, removal) in [
+                (
+                    RequestType::add_http_frontend(front.clone()),
+                    RequestType::RemoveHttpFrontend(front.clone()),
+                ),
+                (
+                    RequestType::add_https_frontend(front.clone()),
+                    RequestType::RemoveHttpsFrontend(front.clone()),
+                ),
+            ] {
+                let inverse = rollback_request(&order).expect("an addition has an inverse");
+                assert_eq!(inverse, Request::from(removal));
+                let order = Request::from(order);
+                assert_eq!(rollback_key(&order), rollback_key(&inverse));
+                loaded.dispatch(&inverse).expect("the inverse must apply");
+            }
+            assert!(loaded.http_fronts.is_empty() && loaded.https_fronts.is_empty());
         }
     }
 

@@ -67,7 +67,7 @@ actually exercise. The decision matrix:
 | Feature under test               | h1-h1                | h1-h2c | h2-h1 | h2-h2c | Notes                                                               |
 | -------------------------------- | -------------------- | ------ | ----- | ------ | ------------------------------------------------------------------- |
 | HTTP Basic auth                  | ✓                    | ✓      | ✓     | ✓      | All cells; auth gate is router-layer.                               |
-| 301/302/308 redirect             | ✓                    | ✓      | ✓     | ✓      | All cells; redirect renders same answer-template.                   |
+| 301/302/303/307/308 redirect     | ✓                    | ✓      | ✓     | ✓      | All cells; redirect renders same answer-template.                   |
 | X-Real-IP injection              | (✓)                  | ✓      | (✓)   | ✓      | H1-backend cells (h1-h1, h2-h1) assert frontend forwarding only — `AsyncBackend` does not currently expose request bytes for the strip/inject assertion (tracked as a future `AsyncBackend` enhancement). H2 trailer-elision needs H2 frontend cells specifically. |
 | `forwarded_headers = rfc7239`    | (✓)                  | ✓      | (✓)   | ✓      | Same `AsyncBackend` limit as X-Real-IP: H1-backend cells assert forwarding only. The H1 raw-byte assertions for `rfc7239` and `none` live in `tests::test_forwarded_headers_{rfc7239,none}_h1`. |
 | Per-IP `429` limit               | ✓                    | ✓      | ✓     | ✓      | All cells; one of each cert kind is enough.                         |

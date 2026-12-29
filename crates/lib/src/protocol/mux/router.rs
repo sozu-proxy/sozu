@@ -1660,25 +1660,29 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
                 None => (false, None, Vec::new(), None),
             };
 
-        // ── 1. Explicit redirect policies (PERMANENT / FOUND / PERMANENT_REDIRECT) ──
+        // ── 1. Explicit redirect policies ──────────────────────────────
         // Resolved BEFORE the clusterless-deny branch so a frontend that
-        // declares `redirect = permanent | found | permanent_redirect`
-        // emits the matching 3xx even when no cluster is bound. This is
-        // the canonical "moved" shape from the original proposal in
-        // #1161 and is the only way to express "this hostname has moved"
-        // without standing up a dummy cluster. The block does not read
+        // declares `redirect = permanent | found | see_other |
+        // temporary_redirect | permanent_redirect` emits the matching 3xx
+        // even when no cluster is bound. This is the canonical "moved" shape
+        // from the original proposal in #1161 and is the only way to express
+        // "this hostname has moved" without standing up a dummy cluster. The block does not read
         // `cluster_id`; per-cluster values (`https_redirect_port`,
         // `www_authenticate`, …) default to safe sentinels at the cluster
         // lookup above when `cluster_id` is `None`, so the reorder is
         // data-flow-safe.
         //
-        // Status code mapping (closes #1009):
+        // Status code mapping (#1009, #2010):
         //   Permanent          → 301 (RFC 9110 §15.4.2)
         //   Found              → 302 (RFC 9110 §15.4.3) — UA may rewrite POST→GET
+        //   SeeOther           → 303 (RFC 9110 §15.4.4) — followed with a GET
+        //   TemporaryRedirect  → 307 (RFC 9110 §15.4.8) — method MUST be preserved
         //   PermanentRedirect  → 308 (RFC 9110 §15.4.9) — method MUST be preserved
         let redirect_status = match redirect {
             RedirectPolicy::Permanent => Some(301u16),
             RedirectPolicy::Found => Some(302u16),
+            RedirectPolicy::SeeOther => Some(303u16),
+            RedirectPolicy::TemporaryRedirect => Some(307u16),
             RedirectPolicy::PermanentRedirect => Some(308u16),
             // Forward / Unauthorized are handled by other branches
             // below; keeping them named here forces an exhaustive
@@ -1718,8 +1722,8 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
             // redirect.
             context.frontend_redirect_template = redirect_template;
             // Stash the resolved status so the answer engine picks the
-            // matching default template (`http.301.redirection` /
-            // `http.302.redirection` / `http.308.redirection`).
+            // matching default template and `http.<status>.redirection`
+            // counter.
             context.redirect_status = Some(status_code);
             return Err(RetrieveClusterError::HttpsRedirect);
         }

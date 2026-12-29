@@ -229,8 +229,9 @@ message Request {
     // historical verbs, which every worker version understands.
     //
     // Tags 65 (`close_sessions`), 70-71 (silent-close add HTTP/HTTPS), 72
-    // (`add_unix_backend`), 77-78 (answer add HTTP/HTTPS) and 81-82 (priority
-    // add HTTP/HTTPS) are allocated to other verbs: do not reuse them.
+    // (`add_unix_backend`), 77-78 (answer add HTTP/HTTPS), 79-80
+    // (extended-redirect add HTTP/HTTPS) and 81-82 (priority add HTTP/HTTPS)
+    // are allocated to other verbs: do not reuse them.
     RequestHttpFrontend add_http_frontend_with_header_predicates = 66;
     RequestHttpFrontend remove_http_frontend_with_header_predicates = 67;
     RequestHttpFrontend add_https_frontend_with_header_predicates = 68;
@@ -310,6 +311,21 @@ message Request {
     // add an HTTPS frontend whose `redirect` is `ANSWER`. See
     // `add_http_frontend_with_answer`.
     RequestHttpFrontend add_https_frontend_with_answer = 78;
+    // add an HTTP frontend whose `redirect` is `SEE_OTHER` or
+    // `TEMPORARY_REDIRECT` (sozu-proxy/sozu#2010). Same payload as
+    // `add_http_frontend`, distinct verb for the reason given on
+    // `add_http_frontend_with_answer`: a worker that predates the two
+    // policies resolves them to `FORWARD` and forwards the traffic the
+    // operator asked to redirect. It cannot decode this verb, so the request
+    // fails. Like the answer verbs, it is picked BEFORE the header-predicate
+    // ones and carries the predicates, and it has no removal verb. It is also
+    // picked BEFORE the priority verbs, and carries the priority: a worker that
+    // knows `priority` but not these policies would accept those verbs and
+    // forward, while a worker that decodes this verb knows `priority` too.
+    RequestHttpFrontend add_http_frontend_with_extended_redirect = 79;
+    // add an HTTPS frontend whose `redirect` is `SEE_OTHER` or
+    // `TEMPORARY_REDIRECT`. See `add_http_frontend_with_extended_redirect`.
+    RequestHttpFrontend add_https_frontend_with_extended_redirect = 80;
     // add an HTTP frontend whose `priority` is not 0 (sozu-proxy/sozu#1963).
     // Same payload as `add_http_frontend`, distinct verb for the reason given
     // on `add_http_frontend_with_header_predicates`: a worker that predates
@@ -317,7 +333,8 @@ message Request {
     // so an open rule can answer for the protected one it overlaps. It cannot
     // decode this verb, so the request fails.
     //
-    // It is picked BEFORE every other add verb: a worker that knows `ANSWER`,
+    // It is picked BEFORE every other add verb but the extended-redirect ones
+    // (79 and 80), whose workers know `priority`: a worker that knows `ANSWER`,
     // header predicates or silent close but not `priority` would accept their
     // verbs and rank the route wrongly. A worker that decodes this verb knows
     // all of them too, so the verb carries them.
@@ -326,9 +343,6 @@ message Request {
     // There is no removal verb: a removal names the frontend by its route
     // key, which holds no priority and which an older worker reads the same
     // way.
-    //
-    // Tags 79 and 80 are left free on purpose: the work on
-    // sozu-proxy/sozu#2010 uses them for two other verbs.
     RequestHttpFrontend add_http_frontend_with_priority = 81;
     // add an HTTPS frontend whose `priority` is not 0. See
     // `add_http_frontend_with_priority`.
@@ -342,10 +356,10 @@ message Request {
     //
     // A worker that predates this verb cannot decode it: it keeps the frontend
     // it had, and the request fails. A worker that decodes it knows header
-    // predicates, `SILENT_CLOSE`, `ANSWER` and `priority` too, so the verb
-    // carries them all. That holds for the fields and enum values released
-    // with it or before it only: a later one, which a worker may skip, needs a
-    // pair of replacement verbs of its own.
+    // predicates, `SILENT_CLOSE`, `ANSWER`, `SEE_OTHER`, `TEMPORARY_REDIRECT`
+    // and `priority` too, so the verb carries them all. That holds for the
+    // fields and enum values released with it or before it only: a later one,
+    // which a worker may skip, needs a pair of replacement verbs of its own.
     ReplaceHttpFrontend replace_http_frontend = 83;
     // replace the content of an HTTPS frontend in place. See
     // `replace_http_frontend`.
@@ -1395,6 +1409,10 @@ message ListenersList {
 // rewrite POST to GET on follow.
 // PERMANENT_REDIRECT returns 308 — a permanent redirect (RFC 9110 §15.4.9); the
 // HTTP method MUST be preserved on follow (no GET-rewrite on POST).
+// SEE_OTHER returns 303 (RFC 9110 §15.4.4): the client fetches the `Location`
+// with a GET, typically the result page after a POST.
+// TEMPORARY_REDIRECT returns 307 — a temporary redirect (RFC 9110 §15.4.8); the
+// HTTP method MUST be preserved on follow (no GET-rewrite on POST).
 // UNAUTHORIZED returns 401 with `WWW-Authenticate: Basic realm=...`
 // using `cluster.www_authenticate`; suitable for blanket deny-by-default
 // routes that still want to surface a login prompt.
@@ -1416,10 +1434,12 @@ enum RedirectPolicy {
     PERMANENT_REDIRECT = 4;
     SILENT_CLOSE = 5;
     ANSWER = 6;
+    SEE_OTHER = 7;
+    TEMPORARY_REDIRECT = 8;
 }
 
 // Scheme to use when building the `Location` header of a redirect (PERMANENT,
-// FOUND or PERMANENT_REDIRECT).
+// FOUND, SEE_OTHER, TEMPORARY_REDIRECT or PERMANENT_REDIRECT).
 // USE_SAME preserves the request scheme (default), USE_HTTP forces `http://`,
 // USE_HTTPS forces `https://`.
 enum RedirectScheme {
@@ -1508,10 +1528,12 @@ message RequestHttpFrontend {
     // `Authorization: Basic <user:pass>` header whose hash matches one of
     // `cluster.authorized_hashes`. Default: false.
     optional bool required_auth = 9;
-    // Scheme to use when emitting the `Location` header of a 301, 302 or 308.
+    // Scheme to use when emitting the `Location` header of a 301, 302, 303, 307
+    // or 308.
     // Default `USE_SAME` (preserve the request scheme).
     optional RedirectScheme redirect_scheme = 10 [default = USE_SAME];
-    // Optional template applied when emitting a 301, 302 or 308. Supports
+    // Optional template applied when emitting a 301, 302, 303, 307 or
+    // 308. Supports
     // `%REDIRECT_LOCATION` and the variables documented in `doc/configure.md`.
     optional string redirect_template = 11;
     // Rewrite host template. Supports `$HOST[n]` / `$PATH[n]` placeholders
@@ -1558,7 +1580,9 @@ message RequestHttpFrontend {
     // those of a more specific hostname. NOT part of the frontend's identity:
     // a second add that differs only by its priority is refused as a
     // duplicate, and a removal ignores it. A value other than 0 travels on
-    // `add_http_frontend_with_priority` or `add_https_frontend_with_priority`.
+    // `add_http_frontend_with_priority` or `add_https_frontend_with_priority`,
+    // except with a `redirect` of `SEE_OTHER` or `TEMPORARY_REDIRECT`, whose
+    // own add verbs carry it.
     optional sint32 priority = 19;
 }
 

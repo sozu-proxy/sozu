@@ -537,11 +537,13 @@ fn adds_a_frontend_to(request: &Request, cluster_id: &str) -> bool {
             | RequestType::AddHttpFrontendWithSilentClose(front)
             | RequestType::AddHttpFrontendWithAnswer(front)
             | RequestType::AddHttpFrontendWithPriority(front)
+            | RequestType::AddHttpFrontendWithExtendedRedirect(front)
             | RequestType::AddHttpFrontendWithHeaderPredicates(front)
             | RequestType::AddHttpsFrontend(front)
             | RequestType::AddHttpsFrontendWithSilentClose(front)
             | RequestType::AddHttpsFrontendWithAnswer(front)
             | RequestType::AddHttpsFrontendWithPriority(front)
+            | RequestType::AddHttpsFrontendWithExtendedRedirect(front)
             | RequestType::AddHttpsFrontendWithHeaderPredicates(front),
         ) => front.cluster_id.as_deref(),
         Some(RequestType::AddTcpFrontend(front)) => Some(front.cluster_id.as_str()),
@@ -2101,12 +2103,17 @@ pub(super) mod order_tests {
             priority: Some(10),
             ..frontend("a.example.com")
         };
+        let see_other = RequestHttpFrontend {
+            redirect: Some(RedirectPolicy::SeeOther.into()),
+            ..frontend("a.example.com")
+        };
         for front in [
             frontend("a.example.com"),
             answer,
             silent,
             predicate,
             priority,
+            see_other,
         ] {
             frontends.push((
                 RequestType::add_http_frontend(front.to_owned()),

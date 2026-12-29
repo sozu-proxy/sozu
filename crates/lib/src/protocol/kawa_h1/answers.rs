@@ -771,6 +771,31 @@ Sozu-Id: %REQUEST_ID\r
     )
 }
 
+/// RFC 9110 §15.4.4 — the client fetches the `Location` with a GET (#2010).
+fn default_303() -> String {
+    String::from(
+        "\
+HTTP/1.1 303 See Other\r
+Location: %REDIRECT_LOCATION\r
+Connection: close\r
+Sozu-Id: %REQUEST_ID\r
+\r\n",
+    )
+}
+
+/// RFC 9110 §15.4.8 — temporary redirect; the HTTP method MUST be
+/// preserved on follow (no GET-rewrite on POST) (#2010).
+fn default_307() -> String {
+    String::from(
+        "\
+HTTP/1.1 307 Temporary Redirect\r
+Location: %REDIRECT_LOCATION\r
+Connection: close\r
+Sozu-Id: %REQUEST_ID\r
+\r\n",
+    )
+}
+
 /// RFC 9110 §15.4.9 — permanent redirect; the HTTP method MUST be
 /// preserved on follow (no GET-rewrite on POST). Closes #1009.
 fn default_308() -> String {
@@ -1375,6 +1400,16 @@ impl HttpAnswers {
                 answer,
                 &[route, request_id, location]
             ),
+            "303" => Template::new(
+                Some(303),
+                answer,
+                &[route, request_id, location]
+            ),
+            "307" => Template::new(
+                Some(307),
+                answer,
+                &[route, request_id, location]
+            ),
             "308" => Template::new(
                 Some(308),
                 answer,
@@ -1512,6 +1547,8 @@ impl HttpAnswers {
         let expected_defaults: &[(&str, DefaultBuilder)] = &[
             ("301", default_301),
             ("302", default_302),
+            ("303", default_303),
+            ("307", default_307),
             ("308", default_308),
             ("400", default_400),
             ("401", default_401),
@@ -1642,8 +1679,8 @@ impl HttpAnswers {
         Self::render_inline_redirect(301, answer_str, location, request_id, route)
     }
 
-    /// Compile + render an operator-supplied template as a 301 / 302 / 308
-    /// redirect (#1009). Same shape as `render_inline_301` (which is now a
+    /// Compile + render an operator-supplied template as a 301 / 302 / 303
+    /// / 307 / 308 redirect (#1009, #2010). Same shape as `render_inline_301` (which is now a
     /// thin wrapper) — the variable order is fixed `(ROUTE, REQUEST_ID,
     /// REDIRECT_LOCATION)` regardless of the redirect status.
     ///
@@ -1659,16 +1696,18 @@ impl HttpAnswers {
         route: String,
     ) -> Option<(u16, bool, DefaultAnswerStream)> {
         // Each redirect status has its own template name in the registry
-        // (`"301"`, `"302"`, `"308"`); reject anything else early so a
+        // (`"301"`, `"302"`, `"303"`, `"307"`, `"308"`); reject anything else early so a
         // miswired call site does not silently render the wrong status.
         let name = match code {
             301 => "301",
             302 => "302",
+            303 => "303",
+            307 => "307",
             308 => "308",
             _ => return None,
         };
         let template = Self::template(name, answer_str).ok()?;
-        // The redirect template name (`"301"`/`"302"`/`"308"`) pins the
+        // The redirect template name (`"301"` … `"308"`) pins the
         // expected status at compile time (`Template::new(Some(code), …)`), so
         // a successfully compiled template's status must equal the requested
         // redirect code. The doc comment promises callers `template.status ==
@@ -1677,7 +1716,7 @@ impl HttpAnswers {
             template.status, code,
             "inline redirect template status must match the requested redirect code"
         );
-        // Variable order must match the matching `DefaultAnswer::Answer{301,302,308}`
+        // Variable order must match the matching `DefaultAnswer::Answer{301,302,303,307,308}`
         // arm of `HttpAnswers::get`: `(ROUTE, REQUEST_ID)` are persistent
         // `Variable` slots, `REDIRECT_LOCATION` is the once slot.
         let variables: Vec<Vec<u8>> = vec![route.into(), request_id.into()];
@@ -1710,6 +1749,16 @@ impl HttpAnswers {
                 variables = vec![route.into(), request_id.into()];
                 variables_once = vec![location.into()];
                 "302"
+            }
+            DefaultAnswer::Answer303 { location } => {
+                variables = vec![route.into(), request_id.into()];
+                variables_once = vec![location.into()];
+                "303"
+            }
+            DefaultAnswer::Answer307 { location } => {
+                variables = vec![route.into(), request_id.into()];
+                variables_once = vec![location.into()];
+                "307"
             }
             DefaultAnswer::Answer308 { location } => {
                 variables = vec![route.into(), request_id.into()];
@@ -2631,7 +2680,7 @@ mod tests {
     #[test]
     fn every_built_in_template_closes_the_connection() {
         let answers = HttpAnswers::new(&BTreeMap::new()).expect("built-in templates parse");
-        assert_eq!(answers.listener_answers.len(), 16);
+        assert_eq!(answers.listener_answers.len(), 18);
         for (name, template) in &answers.listener_answers {
             assert!(
                 !template.keep_alive,
@@ -2905,6 +2954,54 @@ mod tests {
             BodyEscape::Markup.apply(b"a&b"),
             std::borrow::Cow::Owned(_)
         ));
+    }
+
+    /// The built-in 303 and 307 (#2010) carry their own status and the
+    /// `Location`, and a listener page replaces each of them.
+    #[test]
+    fn see_other_and_temporary_redirect_have_their_own_page() {
+        let location = "https://example.com/next";
+        let built_in = HttpAnswers::new(&BTreeMap::new()).expect("built-in templates parse");
+        for (code, answer) in [
+            (
+                303,
+                DefaultAnswer::Answer303 {
+                    location: location.to_owned(),
+                },
+            ),
+            (
+                307,
+                DefaultAnswer::Answer307 {
+                    location: location.to_owned(),
+                },
+            ),
+        ] {
+            assert_eq!(u16::from(&answer), code);
+            let get = |answers: &HttpAnswers| {
+                answers.get(
+                    answer.clone(),
+                    "01M2WV005MHC6FDKVS19000JFY".to_owned(),
+                    None,
+                    None,
+                    "POST example.com/".to_owned(),
+                )
+            };
+            let (status, keep_alive, rendered) = get(&built_in);
+            assert_eq!(status, code);
+            assert!(!keep_alive, "the built-in {code} closes the connection");
+            assert_eq!(headers_of(&rendered, "Location"), [location]);
+            assert_eq!(body_of(&rendered), "", "the built-in {code} has no body");
+
+            let page = format!(
+                "HTTP/1.1 {code} Elsewhere\r\nLocation: %REDIRECT_LOCATION\r\nContent-Length: 5\r\n\r\nmoved"
+            );
+            let custom = HttpAnswers::new(&BTreeMap::from([(code.to_string(), page)]))
+                .expect("the page of the listener compiles");
+            let (status, _, rendered) = get(&custom);
+            assert_eq!(status, code);
+            assert_eq!(headers_of(&rendered, "Location"), [location]);
+            assert_eq!(body_of(&rendered), "moved");
+        }
     }
 
     /// Every answer Sōzu can select, and the fallback page, rendered from the built-in
