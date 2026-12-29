@@ -2050,4 +2050,45 @@ mod tests {
         accept(&mut world, activate());
         assert!(world.serves(&worker), "it may have been decided before");
     }
+
+    #[test]
+    fn a_retry_finds_only_the_replacement_of_its_worker() {
+        let mut world = World::new(&mut Rng::new(0));
+        world.unproven = BTreeSet::from([7]);
+        world.doubts.upgrades_to_retry = BTreeSet::from([0, 2]);
+        world.doubts.unfenced_replacements = BTreeMap::from([(0, 7)]);
+        let mut may_be_refused = |worker| {
+            let request = RequestType::UpgradeWorker(worker).into();
+            match world.main_treats(request, false, Duration::ZERO) {
+                Waiting::Upgrade(upgrade) => upgrade.may_be_refused,
+                _ => panic!("the client waits for its upgrade"),
+            }
+        };
+        assert!(may_be_refused(2), "nobody looked for worker 7 yet");
+        assert!(!may_be_refused(0), "it finds that worker 7 is dead");
+        assert!(!may_be_refused(2), "worker 7 is known to be dead");
+    }
+
+    #[test]
+    fn a_worker_whose_link_was_closed_before_a_main_upgrade_owes_nothing() {
+        let mut world = World::new(&mut Rng::new(0));
+        let (order, entry) = accept(&mut world, activate());
+        let task = world.next_task;
+        world.history.orders[order].task = Some(task);
+        world.tasks.insert(task, Task::Order(order));
+        world.ask_workers(order, &BTreeSet::new());
+        let owes = |world: &World, id: WorkerId| {
+            let number = world.machine.number(id);
+            let reception = &world.history.entries[entry].asked[&number];
+            reception.heard().is_none()
+        };
+        let ids: Vec<_> = world.hub.workers.values().map(|s| s.id).collect();
+        assert!(!ids.is_empty(), "there are workers");
+        assert!(ids.iter().all(|id| owes(&world, *id)), "all were asked");
+
+        world.closed.insert(ids[0]);
+        world.ask_workers(order + 1, &BTreeSet::new());
+        assert!(!owes(&world, ids[0]), "the main process gave its answer up");
+        assert!(ids[1..].iter().all(|id| owes(&world, *id)), "it alone left");
+    }
 }
