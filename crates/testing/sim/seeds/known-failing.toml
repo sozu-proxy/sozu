@@ -152,6 +152,15 @@ issue = "https://github.com/sozu-proxy/sozu/issues/2179"
 note = "SETTINGS from a client whose socket was full: the backend that had hung up was closed half read"
 
 [[seed]]
+harness = "http_session_sim"
+seed = "0x522e0e309"
+steps = 400
+moonpool = "0.9.0"
+commit = "ab523985a"
+issue = "https://github.com/sozu-proxy/sozu/pull/2212"
+note = "a head too long came behind bytes that passed for an answer: the next request had already left"
+
+[[seed]]
 harness = "main_process_simulation"
 seed = "0x165a0cf8a"
 steps = 400

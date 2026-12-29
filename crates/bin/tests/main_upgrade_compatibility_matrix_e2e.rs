@@ -48,6 +48,7 @@ use std::{
 };
 
 use sha2::{Digest, Sha256};
+use sozu_lib::testing::provide_port;
 
 const CONDITION_POLL: Duration = Duration::from_millis(25);
 
@@ -176,22 +177,6 @@ fn owned_process_group_cleanup_reaches_descendant_after_leader_exit() {
         descendant_state_after_cleanup.is_none_or(|state| state == 'Z'),
         "owned descendant survived cleanup after leader exit: state={descendant_state_after_cleanup:?}"
     );
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral port")
-        .local_addr()
-        .expect("ephemeral listener address")
-        .port()
-}
-
-fn free_udp_port() -> u16 {
-    UdpSocket::bind("127.0.0.1:0")
-        .expect("bind ephemeral UDP port")
-        .local_addr()
-        .expect("ephemeral UDP listener address")
-        .port()
 }
 
 fn spawn_backend(received: mpsc::Sender<()>, barrier: BackendBarrier) -> u16 {
@@ -640,7 +625,7 @@ fn run_compatibility_case(direction: Direction) {
     let (held_received_tx, held_received) = mpsc::channel();
     let barrier = BackendBarrier::new();
     let backend_port = spawn_backend(held_received_tx, barrier.clone());
-    let front_port = free_port();
+    let front_port = provide_port();
     let config = format!(
         r#"
 command_socket = "{socket}"
@@ -1111,27 +1096,12 @@ fn run_main_upgrade_case(
     let (held_received_tx, held_received) = mpsc::channel();
     let barrier = BackendBarrier::new();
     let backend_port = spawn_backend(held_received_tx, barrier.clone());
-    let front_port = free_port();
+    let front_port = provide_port();
     let tcp_backend_port = spawn_tcp_echo_backend();
-    let tcp_front_port = loop {
-        let port = free_port();
-        if port != front_port {
-            break port;
-        }
-    };
-    let https_front_port = loop {
-        let port = free_port();
-        if port != front_port && port != tcp_front_port {
-            break port;
-        }
-    };
+    let tcp_front_port = provide_port();
+    let https_front_port = provide_port();
     let udp_backend_port = spawn_udp_echo_backend();
-    let udp_front_port = loop {
-        let port = free_udp_port();
-        if port != front_port && port != tcp_front_port && port != https_front_port {
-            break port;
-        }
-    };
+    let udp_front_port = provide_port();
     let config = format!(
         r#"
 command_socket = "{socket}"
@@ -1547,7 +1517,7 @@ fn legacy_2_2_1_preserves_authority_when_candidate_exits_nonzero() {
     let (backend_tx, _backend_rx) = mpsc::channel();
     let barrier = BackendBarrier::new();
     let backend_port = spawn_backend(backend_tx, barrier.clone());
-    let front_port = free_port();
+    let front_port = provide_port();
     let config = format!(
         r#"
 command_socket = "{socket}"
@@ -1662,7 +1632,7 @@ fn legacy_2_2_1_upgrade_refuses_notify_supervision_before_ack() {
     let (backend_tx, _backend_rx) = mpsc::channel();
     let barrier = BackendBarrier::new();
     let backend_port = spawn_backend(backend_tx, barrier.clone());
-    let front_port = free_port();
+    let front_port = provide_port();
     let config = format!(
         r#"
 command_socket = "{socket}"

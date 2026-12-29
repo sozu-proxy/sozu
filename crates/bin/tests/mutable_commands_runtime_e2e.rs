@@ -66,6 +66,7 @@ use sozu_command_lib::{
     },
     state::ConfigState,
 };
+use sozu_lib::testing::provide_port;
 
 const COMMAND_BUFFER_SIZE: u64 = 16_384;
 const MAX_COMMAND_BUFFER_SIZE: u64 = 163_840;
@@ -91,22 +92,6 @@ fn observable_main_command(binary: &Path) -> Command {
         .args(["--user", "--map-current-user", "--"])
         .arg(binary);
     command
-}
-
-fn free_tcp_port() -> u16 {
-    TcpListener::bind((HOST, 0))
-        .expect("bind ephemeral TCP port")
-        .local_addr()
-        .expect("read ephemeral TCP port")
-        .port()
-}
-
-fn free_udp_port() -> u16 {
-    UdpSocket::bind((HOST, 0))
-        .expect("bind ephemeral UDP port")
-        .local_addr()
-        .expect("read ephemeral UDP port")
-        .port()
 }
 
 fn wait_until<T>(description: &str, timeout: Duration, mut probe: impl FnMut() -> Option<T>) -> T {
@@ -1252,7 +1237,7 @@ fn start_serving_https(
     AddCertificate,
 ) {
     let (backend_port, backend) = spawn_http_backend(backend_label);
-    let listener_address = SocketAddr::from(([127, 0, 0, 1], free_tcp_port()));
+    let listener_address = SocketAddr::from(([127, 0, 0, 1], provide_port()));
     let listener: SocketAddress = listener_address.into();
     let mut frontend = http_frontend(listener, cluster_id);
     frontend.hostname = HTTPS_HOST.to_owned();
@@ -1464,7 +1449,7 @@ fn start_http_without_frontend(
     backend_label: &'static str,
 ) -> (Instance, BackendThread, SocketAddr, RequestHttpFrontend) {
     let (backend_port, backend) = spawn_http_backend(backend_label);
-    let listener_address = SocketAddr::from(([127, 0, 0, 1], free_tcp_port()));
+    let listener_address = SocketAddr::from(([127, 0, 0, 1], provide_port()));
     let listener: SocketAddress = listener_address.into();
     let frontend = http_frontend(listener, cluster_id);
     let mut instance = Instance::start(worker_count);
@@ -1880,7 +1865,7 @@ fn rejected_cluster_upsert_preserves_existing_503_answer() {
 fn backend_mutations_change_saved_state_and_real_http_routing() {
     let (backend_a_port, _backend_a) = spawn_http_backend("backend-a");
     let (backend_b_port, _backend_b) = spawn_http_backend("backend-b");
-    let listener_address = SocketAddr::from(([127, 0, 0, 1], free_tcp_port()));
+    let listener_address = SocketAddr::from(([127, 0, 0, 1], provide_port()));
     let listener: SocketAddress = listener_address.into();
     let backend_a: SocketAddress = SocketAddr::from(([127, 0, 0, 1], backend_a_port)).into();
     let backend_b: SocketAddress = SocketAddr::from(([127, 0, 0, 1], backend_b_port)).into();
@@ -1973,7 +1958,7 @@ fn backend_mutations_change_saved_state_and_real_http_routing() {
 #[ignore = "process-level: spawns a real main and worker; run from the dedicated CI step or with --ignored (see module docs)"]
 fn http_frontend_and_listener_mutations_change_state_and_socket_behavior() {
     let (backend_port, _backend) = spawn_http_backend("frontend-listener");
-    let listener_address = SocketAddr::from(([127, 0, 0, 1], free_tcp_port()));
+    let listener_address = SocketAddr::from(([127, 0, 0, 1], provide_port()));
     let listener: SocketAddress = listener_address.into();
     let cluster_id = "mutable-http-listener";
     let frontend = http_frontend(listener, cluster_id);
@@ -2231,7 +2216,7 @@ fn a_frontend_that_no_worker_could_remove_still_answers_first() {
 #[test]
 #[ignore = "process-level: occupies the listener port to force a real activation failure"]
 fn rejected_activate_listener_preserves_inactive_state_and_can_retry() {
-    let listener_address = SocketAddr::from(([127, 0, 0, 1], free_tcp_port()));
+    let listener_address = SocketAddr::from(([127, 0, 0, 1], provide_port()));
     let listener: SocketAddress = listener_address.into();
     let listener_config = ListenerBuilder::new_http(listener)
         .to_http(None)
@@ -2286,7 +2271,7 @@ fn rejected_activate_listener_preserves_inactive_state_and_can_retry() {
 #[ignore = "process-level: spawns a real main and worker and invokes curl for a verified TLS handshake"]
 fn https_listener_readdition_restores_frontend_certificate_and_routing() {
     let (backend_port, _backend) = spawn_http_backend("https-listener");
-    let listener_address = SocketAddr::from(([127, 0, 0, 1], free_tcp_port()));
+    let listener_address = SocketAddr::from(([127, 0, 0, 1], provide_port()));
     let listener: SocketAddress = listener_address.into();
     let cluster_id = "mutable-https-listener";
     let mut frontend = http_frontend(listener, cluster_id);
@@ -2405,7 +2390,7 @@ fn https_listener_readdition_restores_frontend_certificate_and_routing() {
 #[test]
 #[ignore = "process-level: compares live TLS, resolver and expiry gauge across HTTPS listener re-addition"]
 fn https_listener_readdition_preserves_effective_certificate_expirations() {
-    let listener_address = SocketAddr::from(([127, 0, 0, 1], free_tcp_port()));
+    let listener_address = SocketAddr::from(([127, 0, 0, 1], provide_port()));
     let listener: SocketAddress = listener_address.into();
     let listener_config = ListenerBuilder::new_https(listener)
         .to_tls(None)
@@ -2630,7 +2615,7 @@ fn published_2_3_1_certificate_metadata_loss_is_bounded_to_the_first_upgrade() {
         "legacy binary must be the published 1cc9bf2 2.3.1 release, got {legacy_version:?}"
     );
 
-    let listener_address = SocketAddr::from(([127, 0, 0, 1], free_tcp_port()));
+    let listener_address = SocketAddr::from(([127, 0, 0, 1], provide_port()));
     let listener: SocketAddress = listener_address.into();
     let certificate_a = AddCertificate {
         address: listener,
@@ -2862,7 +2847,7 @@ fn published_2_3_1_certificate_metadata_loss_is_bounded_to_the_first_upgrade() {
 #[test]
 #[ignore = "process-level: observes the TLS winner before, during and after a minimal certificate-order recovery"]
 fn certificate_order_recovery_moves_only_the_required_runtime_entry() {
-    let listener_address = SocketAddr::from(([127, 0, 0, 1], free_tcp_port()));
+    let listener_address = SocketAddr::from(([127, 0, 0, 1], provide_port()));
     let listener: SocketAddress = listener_address.into();
     let listener_config = ListenerBuilder::new_https(listener)
         .to_tls(None)
@@ -2992,7 +2977,7 @@ fn certificate_order_recovery_moves_only_the_required_runtime_entry() {
 fn same_fingerprint_certificate_replacement_updates_runtime_payload() {
     const REPLACEMENT_HOST: &str = "replacement.lolcatho.st";
 
-    let listener_address = SocketAddr::from(([127, 0, 0, 1], free_tcp_port()));
+    let listener_address = SocketAddr::from(([127, 0, 0, 1], provide_port()));
     let listener: SocketAddress = listener_address.into();
     let initial_certificate = AddCertificate {
         address: listener,
@@ -3203,7 +3188,7 @@ fn rejected_replace_certificate_with_mismatched_key_preserves_tls_and_state() {
 #[ignore = "process-level: spawns a real main, worker, and TCP backend"]
 fn tcp_listener_readdition_restores_frontend_and_routing() {
     let (backend_port, _backend) = spawn_tcp_backend();
-    let listener_address = SocketAddr::from(([127, 0, 0, 1], free_tcp_port()));
+    let listener_address = SocketAddr::from(([127, 0, 0, 1], provide_port()));
     let listener: SocketAddress = listener_address.into();
     let cluster_id = "mutable-tcp-listener";
     let listener_config = ListenerBuilder::new_tcp(listener)
@@ -3293,16 +3278,8 @@ fn tcp_listener_readdition_restores_frontend_and_routing() {
 #[ignore = "process-level: loads a saved state into a real main and worker and drives real TCP traffic through two listeners"]
 fn tcp_load_state_preserves_frontend_order_routing_and_duplicate_refusal() {
     let (backend_port, _backend) = spawn_tcp_backend();
-    // Hold both OS reservations at once so the kernel cannot hand out the same
-    // ephemeral port twice; they are released just before `load_state`.
-    let reservation_c = TcpListener::bind((HOST, 0)).expect("reserve TCP listener C");
-    let reservation_a = TcpListener::bind((HOST, 0)).expect("reserve TCP listener A");
-    let address_c: SocketAddr = reservation_c
-        .local_addr()
-        .expect("read reserved address for listener C");
-    let address_a: SocketAddr = reservation_a
-        .local_addr()
-        .expect("read reserved address for listener A");
+    let address_c = SocketAddr::from(([127, 0, 0, 1], provide_port()));
+    let address_a = SocketAddr::from(([127, 0, 0, 1], provide_port()));
     assert_ne!(
         address_c, address_a,
         "the two listeners need distinct addresses"
@@ -3366,9 +3343,6 @@ fn tcp_load_state_preserves_frontend_order_routing_and_duplicate_refusal() {
     );
 
     let mut instance = Instance::start(1);
-    // Release both reservations immediately before Sozu must bind them.
-    drop(reservation_c);
-    drop(reservation_a);
     instance.load_state(&target);
 
     let saved_frontends = |instance: &mut Instance| -> Vec<RequestTcpFrontend> {
@@ -3449,7 +3423,7 @@ fn tcp_load_state_preserves_frontend_order_routing_and_duplicate_refusal() {
 #[ignore = "process-level: spawns a real main, worker, and UDP backend"]
 fn udp_listener_readdition_restores_frontend_and_routing() {
     let (backend_port, _backend) = spawn_udp_backend();
-    let listener_address = SocketAddr::from(([127, 0, 0, 1], free_udp_port()));
+    let listener_address = SocketAddr::from(([127, 0, 0, 1], provide_port()));
     let listener: SocketAddress = listener_address.into();
     let cluster_id = "mutable-udp-listener";
     let listener_config = ListenerBuilder::new_udp(listener)

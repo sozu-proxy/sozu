@@ -32,6 +32,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use sozu_lib::testing::provide_port;
+
 const CONDITION_POLL: Duration = Duration::from_millis(25);
 
 #[derive(Clone)]
@@ -158,14 +160,6 @@ fn owned_process_group_cleanup_reaches_descendant_after_leader_exit() {
         descendant_state_after_cleanup.is_none_or(|state| state == 'Z'),
         "owned descendant survived cleanup after leader exit: state={descendant_state_after_cleanup:?}"
     );
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral port")
-        .local_addr()
-        .expect("ephemeral listener address")
-        .port()
 }
 
 fn spawn_backend(received: mpsc::Sender<()>, barrier: BackendBarrier) -> u16 {
@@ -312,7 +306,7 @@ fn rejected_candidate_keeps_old_hub_authoritative_and_reaps_child() {
     let (held_received_tx, held_received) = mpsc::channel();
     let barrier = BackendBarrier::new();
     let backend_port = spawn_backend(held_received_tx, barrier.clone());
-    let front_port = free_port();
+    let front_port = provide_port();
     let config = format!(
         r#"
 command_socket = "{socket}"

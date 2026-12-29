@@ -39,14 +39,7 @@ use nix::{
     sys::signal::{Signal, kill},
     unistd::Pid,
 };
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral port")
-        .local_addr()
-        .expect("local_addr")
-        .port()
-}
+use sozu_lib::testing::provide_port;
 
 /// Answer every request with an empty `200` and close the connection.
 fn spawn_backend() -> u16 {
@@ -170,7 +163,7 @@ fn a_broken_standard_output_stops_neither_a_worker_nor_its_respawn() {
     let socket_path = temp.path().join("sozu.sock");
     let config_path = temp.path().join("config.toml");
     let backend_port = spawn_backend();
-    let front_port = free_port();
+    let front_port = provide_port();
 
     let config = format!(
         r#"
