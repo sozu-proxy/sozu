@@ -61,6 +61,11 @@
 //! it is written the stream may be gone. [`H2Output::consume`] therefore
 //! answers only the bytes that were NOT prepaid that way, which are the
 //! connection's own overhead.
+//!
+//! That overhead alone holds back the reads from the peer
+//! ([`H2Output::overhead_len`]). A peer that sends without reading makes it
+//! grow. It adds no stream frame here: a stream gets no new one before the
+//! queue has drained, so there is nothing more to adopt.
 
 use kawa::{AsBuffer, Kawa};
 
@@ -93,10 +98,8 @@ pub struct H2Output {
     head: usize,
     /// How many of the unsent bytes were already counted to their stream. They are
     /// taken off the first bytes sent, so what is queued ahead of them is counted later.
+    /// They do not hold back the reads from the peer ([`Self::overhead_len`]).
     prepaid: usize,
-    /// How many of the unsent bytes are the rest of a stream frame that a partial write
-    /// cut. They are the first ones: only an empty queue adopts them.
-    cut: usize,
 }
 
 impl Default for H2Output {
@@ -108,7 +111,6 @@ impl Default for H2Output {
             spilled: false,
             head: 0,
             prepaid: 0,
-            cut: 0,
         }
     }
 }
@@ -131,9 +133,15 @@ impl H2Output {
         self.stored() - self.head
     }
 
-    /// What waits behind the rest of a stream frame that a partial write cut.
-    pub fn len_behind_cut_frame(&self) -> usize {
-        self.len() - self.cut
+    /// How many of the bytes still to send are not of a stream frame: what the
+    /// connection itself has to say, mostly in answer to its peer.
+    ///
+    /// Never less than that. It can be more when control frames were queued ahead
+    /// of adopted ones: [`Self::consume`] takes the prepaid bytes off first, so
+    /// these control frames still count after they left, until the adopted ones
+    /// have left too. It is over by no more than their size.
+    pub fn overhead_len(&self) -> usize {
+        self.len() - self.prepaid
     }
 
     fn stored(&self) -> usize {
@@ -218,7 +226,6 @@ impl H2Output {
         debug_assert!(size <= self.len(), "consumed more output than queued");
         let size = size.min(self.len());
         self.head += size;
-        self.cut = self.cut.saturating_sub(size);
         let prepaid = size.min(self.prepaid);
         self.prepaid -= prepaid;
         if self.is_empty() {
@@ -255,7 +262,6 @@ impl H2Output {
         self.head = 0;
         self.end = 0;
         self.prepaid = 0;
-        self.cut = 0;
         self.spilled = false;
         if self.heap.capacity() > RETAINED_CAPACITY {
             self.heap = Vec::new();
@@ -277,7 +283,6 @@ impl H2Output {
             "a stream frame rest can only be adopted by an empty output queue"
         );
         self.adopt(kawa, tail);
-        self.cut = self.len();
     }
 
     /// Move every frame `kawa.out` holds here, behind what is queued, and
@@ -382,6 +387,45 @@ mod tests {
         assert_eq!(output.pending(), b"PING0123456789ACK");
         assert!(kawa.is_completed(), "the stream keeps nothing");
         assert_eq!(output.consume(17), 7, "the PING and the ACK are overhead");
+    }
+
+    /// Reads wait on this count: below the control bytes that are queued, a peer that
+    /// never reads could grow the queue past the read cap. Above them, by no more than
+    /// those queued ahead of adopted frames.
+    ///
+    /// TO SEE THIS RED: in [`H2Output::consume`], delete `self.prepaid -= prepaid;`.
+    /// Or answer `self.len()` in [`H2Output::overhead_len`].
+    #[test]
+    fn the_overhead_covers_every_control_byte_still_queued() {
+        // The control frames are in capitals, the stream frames are digits.
+        for (tail, ahead) in [(10, ""), (4, ""), (0, "PING"), (4, "PING")] {
+            let mut storage = [0u8; 64];
+            let mut kawa = Kawa::new(Kind::Response, Buffer::new(SliceBuffer(&mut storage)));
+            kawa.push_out(Store::Static(b"0123"));
+            kawa.push_out(Store::Static(b"456789"));
+
+            let mut output = H2Output::default();
+            if tail > 0 {
+                output.adopt_tail(&mut kawa, tail);
+            }
+            output.push(ahead.as_bytes());
+            output.adopt_frames(&mut kawa);
+            output.push(b"ACK");
+            assert_eq!(output.len(), 10 + ahead.len() + 3, "premise: all is queued");
+
+            while !output.is_empty() {
+                let pending = output.pending();
+                let control = pending.iter().filter(|b| b.is_ascii_uppercase()).count();
+                let counted = output.overhead_len();
+                assert!(
+                    (control..=control + ahead.len()).contains(&counted),
+                    "tail {tail}, {ahead:?} ahead: {counted} counted of {:?}",
+                    String::from_utf8_lossy(pending)
+                );
+                output.consume(1);
+            }
+            assert_eq!(output.overhead_len(), 0);
+        }
     }
 
     #[test]

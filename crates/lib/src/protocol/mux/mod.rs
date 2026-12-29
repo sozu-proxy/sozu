@@ -10036,6 +10036,106 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// A backend that takes nothing of an upload sends SETTINGS, then answers. The
+    /// frames that wait for its socket go in front of the acknowledgement. They can
+    /// fill a whole buffer of output, but it is not the backend that made them: it
+    /// is read on. It was not, until it would read again, and the client got a 504
+    /// in place of the answer.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::output_is_full`
+    /// (`crates/lib/src/protocol/mux/h2.rs`), compare `self.output.len()` with the
+    /// cap.
+    #[test]
+    fn settings_of_a_backend_that_takes_no_upload_do_not_hide_its_answer() {
+        /// Room for one DATA frame of the largest size, header included.
+        const BUFFER: usize = 16_393;
+        const SETTINGS: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
+        const PING: &[u8] = b"\0\0\x08\x06\0\0\0\0\0pingpong";
+
+        let mut wrong = Vec::new();
+        // One DATA frame the socket takes nothing of, and small ones behind a cut one.
+        for (piece, room) in [(16_384, 0), (100, 1), (9, 1)] {
+            for settings in [false, true] {
+                let case = format!("piece={piece}, settings={settings}");
+                let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, BUFFER)));
+                let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+                let mut upload = h2_get_frame(&mut encoder, 1, b"/upload");
+                upload[4] = parser::FLAG_END_HEADERS;
+                let mut mux = memory_client(&pool, true, &upload);
+                memory_dial(&mut mux, &pool, true, MEMORY_BACKEND);
+                let backend = memory_backend(&mut mux).socket_handler_mut();
+                backend.arrived.extend(SETTINGS);
+                memory_pass(&mut mux, usize::MAX);
+
+                // The request takes all the pieces it has room for before the backend
+                // is written to.
+                let client = mux.frontend.socket_handler_mut();
+                for _ in 0..BUFFER / piece {
+                    client.arrived.extend(&(piece as u32).to_be_bytes()[1..]);
+                    client.arrived.extend([0, 0, 0, 0, 0, 1]);
+                    client.arrived.extend(std::iter::repeat_n(b'u', piece));
+                }
+                while !mux.frontend.socket_handler_mut().arrived.is_empty() {
+                    mux.frontend.readiness_mut().event = Ready::READABLE;
+                    if !mux.frontend.readiness().filter_interest().is_readable() {
+                        break;
+                    }
+                    let endpoint = EndpointClient(&mut mux.router);
+                    mux.frontend.readable(&mut mux.context, endpoint);
+                }
+                for room in [room, 0] {
+                    memory_backend(&mut mux).socket_handler_mut().room = room;
+                    memory_pass(&mut mux, usize::MAX);
+                }
+                let parked: usize = mux.context.streams[0]
+                    .front
+                    .out
+                    .iter()
+                    .map(|block| match block {
+                        kawa::OutBlock::Delimiter => 0,
+                        kawa::OutBlock::Store(store) => store.len(),
+                    })
+                    .sum();
+                let Connection::H2(h2) = memory_backend(&mut mux) else {
+                    unreachable!("an HTTP/2 backend")
+                };
+                let cap = h2.core.zero.storage.capacity();
+                assert!(
+                    parked + serializer::SETTINGS_ACKNOWLEDGEMENT.len() >= cap,
+                    "premise: {parked} octets and an acknowledgement reach the read cap of \
+                     {cap}, {case}"
+                );
+
+                let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+                let block = encoder.encode([(&b":status"[..], &b"413"[..])]);
+                let backend = memory_backend(&mut mux).socket_handler_mut();
+                if settings {
+                    backend.arrived.extend(SETTINGS);
+                }
+                backend.arrived.extend([0, 0, block.len() as u8]);
+                let flags = parser::FLAG_END_HEADERS;
+                backend.arrived.extend([1, flags, 0, 0, 0, 1]);
+                backend.arrived.extend(&block);
+                let flags = parser::FLAG_END_STREAM;
+                backend
+                    .arrived
+                    .extend([0, 0, 2, 0, flags, 0, 0, 0, 1, b'n', b'o']);
+                backend.arrived.extend(PING);
+                for _ in 0..4 {
+                    memory_pass(&mut mux, usize::MAX);
+                }
+
+                let unread = memory_backend(&mut mux).socket_handler_mut().arrived.len();
+                let sent = &mux.frontend.socket_handler_mut().sent;
+                let answer = h2_stream_data(sent, 1);
+                if (unread, &answer[..]) != (0, b"no") {
+                    wrong.push(format!("{case}: {unread} octets unread, answer={answer:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// A backend may send an interim head and its final response at once. What
     /// follows the interim head waits until the client has that head, and each
     /// write of it leaves room, which the next bytes of the backend fill. By the
