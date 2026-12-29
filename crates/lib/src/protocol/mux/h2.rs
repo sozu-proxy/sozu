@@ -8305,16 +8305,19 @@ impl ConnectionH2 {
     /// How much queued output stops reading, as HAProxy's demux stops on a
     /// full `mbuf` (`H2_CF_DEM_MROOM`): one buffer's worth. Every queued
     /// control frame answers a frame the peer sent, so a peer that sends
-    /// while never reading cannot grow [`Self::output`] past this.
+    /// while never reading cannot grow [`Self::output`] past this, the stream
+    /// frames in it aside ([`Self::output_is_full`]).
     fn output_read_cap(&self) -> usize {
         self.zero.storage.capacity()
     }
 
-    /// Whether [`Self::output_read_cap`] is reached. The rest of a stream frame
-    /// that a partial write cut does not count: it can take a whole buffer, and
-    /// nothing that the peer sent made it.
+    /// Whether [`Self::output_read_cap`] is reached. The stream frames in the queue
+    /// do not count, neither the rest of the one that a partial write cut nor those
+    /// that go in front of a SETTINGS acknowledgement: they can take a whole buffer,
+    /// and nothing that the peer sent made them. The queue holds no more of them than
+    /// one stream had encoded, whatever the peer sends.
     fn output_is_full(&self) -> bool {
-        self.output.len_behind_cut_frame() >= self.output_read_cap()
+        self.output.overhead_len() >= self.output_read_cap()
     }
 
     /// Drop everything queued in [`Self::output`], and restore reading if the
@@ -23383,6 +23386,80 @@ pub(super) mod tests {
                 (6, parser::FLAG_ACK, 0),
                 (6, parser::FLAG_ACK, 0),
             ])
+        );
+    }
+
+    /// The frames that go in front of a SETTINGS acknowledgement do not stop reading
+    /// either: the peer did not cause them. What it does cause still counts, so a
+    /// peer that never reads is stopped one buffer later, whatever it repeats.
+    ///
+    /// TO SEE THIS RED: in [`ConnectionH2::output_is_full`], compare
+    /// `self.output.len()` with the cap: `frames in front of an acknowledgement must
+    /// not stop reading`. Or answer `false`: `the output must stay bounded`.
+    #[test]
+    fn the_frames_in_front_of_an_acknowledgement_leave_the_output_bounded() {
+        const HEADER: &[u8] = &[0, 0x40, 0, 0, 0, 0, 0, 0, 1];
+        const PAYLOAD: &[u8] = &[b'd'; 16_384];
+        const SETTINGS: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
+        // Below the limits of the flood detector on SETTINGS and on PING.
+        const REPEATS: usize = 500;
+
+        let read_on = |connection: &mut H2Shell<PacedSocket>,
+                       context: &mut Context<TestListener>,
+                       router: &mut Router| {
+            for _ in 0..8 * REPEATS {
+                connection.core.readiness.event.insert(Ready::READABLE);
+                if connection.core.readiness.filter_interest().is_readable() {
+                    connection.readable(context, EndpointClient(router));
+                }
+            }
+        };
+        let (_pool, mut connection, mut context, mut router, _) = park_cut_frames(
+            &[HALF_WRITTEN_HEADER, HALF_WRITTEN_PAYLOAD, HEADER, PAYLOAD],
+            20,
+        );
+        let cap = connection.core.output_read_cap();
+        let cut = connection.core.output.len();
+
+        connection.socket.inbound.extend(SETTINGS);
+        read_on(&mut connection, &mut context, &mut router);
+        let adopted = connection.core.output.len();
+        assert!(
+            adopted - cut >= cap,
+            "premise: the frames and the acknowledgement take a whole buffer"
+        );
+        assert!(
+            connection.core.readiness.interest.is_readable(),
+            "frames in front of an acknowledgement must not stop reading"
+        );
+
+        for _ in 0..REPEATS {
+            for frame in [SETTINGS, HALF_WRITTEN_PING, SECOND_PING] {
+                connection.socket.inbound.extend(frame);
+            }
+        }
+        read_on(&mut connection, &mut context, &mut router);
+        let queued = connection.core.output.len();
+        assert!(
+            queued < adopted + cap + HALF_WRITTEN_PING.len(),
+            "the output must stay bounded: {queued} octets, {adopted} of them adopted"
+        );
+        assert!(
+            !connection.socket.inbound.is_empty()
+                && !connection.core.readiness.interest.is_readable()
+                && matches!(connection.core.state, H2State::Header),
+            "the read cap stopped this peer, and nothing else did"
+        );
+
+        // It reads at last, and everything it sent is answered.
+        drive_unthrottled(&mut connection, &mut context, &mut router);
+        read_on(&mut connection, &mut context, &mut router);
+        drive_unthrottled(&mut connection, &mut context, &mut router);
+        let sent = peer_frame_kinds(&connection.socket.wire).expect("whole frames");
+        let count = |kind| sent.iter().filter(|frame| frame.0 == kind).count();
+        assert_eq!(
+            (count(0), count(4), count(6)),
+            (2, REPEATS + 1, 2 * REPEATS)
         );
     }
 

@@ -29,3 +29,10 @@ text = "assert_eq!(log_lines_with(&output,&[\"skipping 1 key exchange\",\"\\\"Se
 now = "assert_eq!(log_lines_with(&output,&[\"skipping 1 key exchange\",\"\\\"SecP521r1MLKEM1024\\\"\"]).len(), 1)"
 reason = "likewise"
 agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-28)"
+
+# The group joins the default `groups_list`, for every provider.
+[[surface]]
+was = 'default DEFAULT_GROUPS_LIST = ["X25519MLKEM768","x25519","P-256","P-384"]'
+now = 'default DEFAULT_GROUPS_LIST = ["X25519MLKEM768","SecP384r1MLKEM1024","x25519","P-256","P-384"]'
+reason = "an HTTPS listener without `groups_list` also offers `SecP384r1MLKEM1024`, where the provider has it (sozu-proxy/sozu#1964). No group is lost"
+agreed = "Florentin Dubois (FlorentinDUBOIS), a code owner, author of sozu-proxy/sozu#2188, whose description states the new default list, and who merged it (2026-12-28) without another review"
