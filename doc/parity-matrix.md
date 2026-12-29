@@ -60,7 +60,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/2, GOAWAY and shutdown](#http2-goaway-and-shutdown) | 47 | 50 | 24 |  | 5 |
 | [HTTP/2, timeouts](#http2-timeouts) | 31 | 21 | 15 | 1 | 7 |
 | [HTTP/2, flood protection](#http2-flood-protection) | 65 | 81 | 19 |  | 4 |
-| [HTTP/2, backend connections](#http2-backend-connections) | 36 | 28 | 21 |  | 7 |
+| [HTTP/2, backend connections](#http2-backend-connections) | 37 | 28 | 21 |  | 8 |
 | [HTTP/2, errors and default answers](#http2-errors-and-default-answers) | 15 | 12 | 10 |  |  |
 | [HTTP/2, authority and routing](#http2-authority-and-routing) | 15 | 21 | 13 |  |  |
 | [HTTP/2, negotiation](#http2-negotiation) | 14 | 8 | 8 |  | 2 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1375 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1376 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -1439,6 +1439,7 @@ Connections Sōzu opens in HTTP/2, and shares.
 | A response sent in many small frames by an HTTP/2 backend that reads nothing, then closes, reaches the client whole<br><sub>**Gap:** The initial state cut it once too many WINDOW_UPDATE frames waited for that backend. `a_response_whose_h2_backend_left_without_reading_is_delivered` came with the fix.</sub> |  |  |  |  |
 | A backend that closes short of the content-length it announced leaves the worker able to serve<br><sub>`sozu_e2e::tests::h2_tests::test_h2_content_length_mismatch`</sub><br><sub>`sozu_e2e::tests::h2_tests::test_h2_rst_stream_on_backend_disconnect`</sub> |  | 2 |  |  |
 | A backend that answers and closes before reading a whole upload leaves the worker able to serve<br><sub>`sozu_e2e::tests::h2_tests::test_h2_backend_early_response`</sub> |  | 1 |  |  |
+| a client is still read when its HTTP/2 backend sends SETTINGS, answers early and closes in the middle of an upload<br><sub>**Gap:** No test of the initial state. `mux::tests::settings_of_a_backend_that_hung_up_do_not_stop_the_client` proves it since.</sub> |  |  |  |  |
 | A backend that closes with many requests in flight leaves the worker able to serve<br><sub>`sozu_e2e::tests::h2_tests::test_h2_upstream_close_with_many_streams`</sub> |  | 1 |  |  |
 | Two backends of one session that fail at once leave the worker able to serve<br><sub>`sozu_e2e::tests::h2_tests::test_h2_dual_backend_failure_no_gauge_underflow`</sub> |  | 1 |  |  |
 | The worker survives an HTTP/1.1 backend that answers with HTTP/2 frames (SETTINGS, GOAWAY, or a flood of PING, SETTINGS or WINDOW_UPDATE)<br><sub>`sozu_e2e::tests::h2_tests::test_h2_goaway_retry_succeeds`</sub><br><sub>`sozu_e2e::tests::h2_tests::test_h2_settings_ack_timeout`</sub><br><sub>`sozu_e2e::tests::h2_tests::test_h2_upstream_ping_flood_detection`</sub><br><sub>`sozu_e2e::tests::h2_tests::test_h2_upstream_settings_flood_detection`</sub><br><sub>`sozu_e2e::tests::h2_tests::test_h2_upstream_window_update_flood`</sub> |  | 5 |  |  |

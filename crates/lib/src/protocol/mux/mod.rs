@@ -4190,6 +4190,10 @@ impl<
                                 break;
                             }
                         }
+                        // SETTINGS make room in the request that waits for this
+                        // backend. Nothing is written to a backend that hung up,
+                        // so the client reads on from here or not at all.
+                        self.frontend.try_resume_reading(&self.context);
                     }
 
                     if dead
@@ -17503,6 +17507,89 @@ mod tests {
             SIZE,
             "the client must have the whole answer"
         );
+    }
+
+    /// A backend that takes nothing of an upload sends SETTINGS, answers and hangs
+    /// up, all in one read. The frames that go in front of the acknowledgement
+    /// make room in the request, and nothing is written to that backend any more:
+    /// the client is read on all the same. Its connection was deaf instead, until
+    /// its timeouts closed it, and an answer that waited for a WINDOW_UPDATE was
+    /// lost.
+    ///
+    /// TO SEE THIS RED: remove the `try_resume_reading` behind the backend read
+    /// in `Mux::ready_inner`.
+    #[test]
+    fn settings_of_a_backend_that_hung_up_do_not_stop_the_client() {
+        const NO_WINDOW: &[u8] = &[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0];
+        const PIECE: usize = 10_000;
+
+        let mut wrong = Vec::new();
+        for (settings, window) in [(false, true), (false, false), (true, true), (true, false)] {
+            let case = format!("settings={settings}, window={window}");
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+            let mut upload = h2_get_frame(&mut encoder, 1, b"/upload");
+            upload[4] = parser::FLAG_END_HEADERS;
+            let before: &[u8] = if window { &[] } else { NO_WINDOW };
+            let mut mux = memory_client(&pool, true, &[before, &upload].concat());
+            memory_dial(&mut mux, &pool, true, MEMORY_BACKEND);
+
+            // The backend has no room for the first piece, nor the request for the next.
+            memory_backend(&mut mux).socket_handler_mut().room = 0;
+            let client = mux.frontend.socket_handler_mut();
+            for _ in 0..4 {
+                client.arrived.extend([0, 0x27, 0x10, 0, 0, 0, 0, 0, 1]);
+                client.arrived.extend([b'u'; PIECE]);
+            }
+            // WINDOW_UPDATE, 1000 octets for the answer, then PING.
+            client
+                .arrived
+                .extend([0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 3, 0xe8]);
+            client
+                .arrived
+                .extend([0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+            memory_pass(&mut mux, usize::MAX);
+            let left = mux.frontend.socket_handler_mut().arrived.len();
+            assert!(left > PIECE, "premise: the upload waits for room, {case}");
+            let parked = !mux.context.streams[0].front.out.is_empty();
+            assert!(parked, "premise: frames wait for the backend, {case}");
+
+            let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+            let block = encoder.encode([(&b":status"[..], &b"413"[..])]);
+            let backend = memory_backend(&mut mux).socket_handler_mut();
+            if settings {
+                backend.arrived.extend([0, 0, 0, 4, 0, 0, 0, 0, 0]);
+            }
+            backend.arrived.extend([0, 0, block.len() as u8]);
+            backend
+                .arrived
+                .extend([1, parser::FLAG_END_HEADERS, 0, 0, 0, 1]);
+            backend.arrived.extend_from_slice(&block);
+            backend
+                .arrived
+                .extend([0, 0, 2, 0, parser::FLAG_END_STREAM, 0, 0, 0, 1, b'n', b'o']);
+            backend.ended = true;
+            // One event, as epoll gives it: the client has sent everything already.
+            mux.update_readiness(MEMORY_BACKEND, Ready::READABLE | Ready::HUP);
+            let result = mux.ready(
+                Rc::new(RefCell::new(NoDialSession)),
+                Rc::new(RefCell::new(RemoveOnlyProxy)),
+                &mut SessionMetrics::new(None),
+            );
+            assert_eq!(result, SessionResult::Continue, "{case}");
+
+            let client = mux.frontend.socket_handler_mut();
+            let unread = client.arrived.len();
+            let answer = h2_stream_data(&client.sent, 1);
+            let ended = h2_stream_ended(&client.sent, 1);
+            let pong = h2_ping_acknowledged(&client.sent);
+            if (unread, &answer[..], ended, pong) != (0, b"no", true, true) {
+                wrong.push(format!(
+                    "{case}: {unread} octets unread, answer={answer:?}, ended={ended}, pong={pong}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// A drain that lands in the middle of a HEADERS frame waits for its rest,
