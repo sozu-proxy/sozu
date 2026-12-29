@@ -318,8 +318,18 @@ impl<S: Read + Write> TlsHandshake<S> {
             // A FIN or a reset before the handshake completes is routine
             // (health checks, scanners): not an error.
             Err(HandshakeReadFault::Closed) => {
-                debug!("{} Connection closed during handshake", log_context!(self));
-                return SessionResult::Close;
+                if self.session.is_handshaking() || !self.session.wants_write() {
+                    debug!("{} Connection closed during handshake", log_context!(self));
+                    return SessionResult::Close;
+                }
+                // The handshake is already finished and only pending server
+                // records (e.g. TLS 1.3 NewSessionTicket) remain to flush.
+                // Treat the client's FIN as a read-side half-close: record HUP
+                // for the upgraded Mux and stop reading until writable() drains
+                // the pending flight.
+                self.frontend_readiness.event.insert(Ready::HUP);
+                self.frontend_readiness.event.remove(Ready::READABLE);
+                self.frontend_readiness.interest.remove(Ready::READABLE);
             }
             Err(HandshakeReadFault::ReadTls(e))
                 if matches!(
@@ -477,14 +487,15 @@ impl<S: Read + Write> TlsHandshake<S> {
             self.frontend_readiness.interest.insert(Ready::READABLE);
         }
 
-        if self.session.is_handshaking() {
+        if self.session.is_handshaking() || self.session.wants_write() {
             SessionResult::Continue
         } else if self.session.wants_read() {
-            // Upgrade after a completed handshake; the session still wants to
-            // read application data, which the upgraded state will drive.
+            // Upgrade after a completed handshake with no pending output; the
+            // session still wants to read application data, which the upgraded
+            // state will drive.
             debug_assert!(
-                !self.session.is_handshaking(),
-                "Upgrade requires a completed handshake"
+                !self.session.is_handshaking() && !self.session.wants_write(),
+                "Upgrade requires a completed handshake with no pending output"
             );
             self.frontend_readiness.interest.insert(Ready::READABLE);
             if let Some(elapsed_ms) = self.record_handshake_duration_ms() {
@@ -493,8 +504,8 @@ impl<S: Read + Write> TlsHandshake<S> {
             SessionResult::Upgrade
         } else {
             debug_assert!(
-                !self.session.is_handshaking(),
-                "Upgrade requires a completed handshake"
+                !self.session.is_handshaking() && !self.session.wants_write(),
+                "Upgrade requires a completed handshake with no pending output"
             );
             self.frontend_readiness.interest.insert(Ready::WRITABLE);
             self.frontend_readiness.interest.insert(Ready::READABLE);
@@ -618,20 +629,23 @@ thread_local! {
     static HANDSHAKE_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-impl<S: HttpsStream> TlsHandshake<S> {
+impl<S: Read + Write> TlsHandshake<S> {
     /// One readiness event's worth of handshake work; `SessionState::ready`
     /// is this with arguments the handshake does not use.
-    fn drive(&mut self) -> SessionResult {
+    pub fn drive(&mut self) -> SessionResult {
         let mut counter = 0;
 
-        // A HUP with no read due closes the handshake. With a read due it may
-        // be a client's half-close (`EPOLLRDHUP`, which `Ready::from(&Event)`
-        // in `crates/command/src/ready.rs` reports as HUP): with TLS 1.3 its
-        // `Finished`, its request and its FIN may arrive together. Read them
-        // first: `TlsHandshake::readable` closes the handshake if they did not
-        // complete it.
+        // A HUP with no read due closes the handshake, unless the handshake has
+        // already completed and still has pending server output (such as TLS 1.3
+        // NewSessionTicket) to flush after a read-side half-close. With a read
+        // due it may be a client's half-close (`EPOLLRDHUP`, which
+        // `Ready::from(&Event)` in `crates/command/src/ready.rs` reports as
+        // HUP): with TLS 1.3 its `Finished`, its request and its FIN may arrive
+        // together. Read them first: `TlsHandshake::readable` closes the
+        // handshake if they did not complete it.
         if self.frontend_readiness.event.is_hup()
             && !self.frontend_readiness.filter_interest().is_readable()
+            && (self.session.is_handshaking() || !self.session.wants_write())
         {
             return SessionResult::Close;
         }
@@ -681,12 +695,19 @@ impl<S: HttpsStream> TlsHandshake<S> {
             );
 
             incr!(names::http::INFINITE_LOOP_ERROR);
-            self.print_state("HTTPS");
+            self.log_state("HTTPS");
 
             return SessionResult::Close;
         }
 
         SessionResult::Continue
+    }
+
+    fn log_state(&self, context: &str) {
+        error!(
+            "{} Session(Handshake) frontend: token: {:?}, readiness: {:?}",
+            context, self.frontend_token, self.frontend_readiness
+        );
     }
 }
 
@@ -726,10 +747,7 @@ impl<S: HttpsStream> SessionState<S::Named> for TlsHandshake<S> {
     }
 
     fn print_state(&self, context: &str) {
-        error!(
-            "{} Session(Handshake) frontend: token: {:?}, readiness: {:?}",
-            context, self.frontend_token, self.frontend_readiness
-        );
+        self.log_state(context);
     }
 }
 
