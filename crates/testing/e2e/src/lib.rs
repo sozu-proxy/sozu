@@ -10,5 +10,6 @@ mod sozu;
 #[cfg(test)]
 #[cfg(not(tarpaulin))]
 mod tests;
+mod threads;
 
 const BUFFER_SIZE: usize = 4096;

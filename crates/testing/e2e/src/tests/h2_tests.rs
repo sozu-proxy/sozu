@@ -44,6 +44,7 @@ use crate::{
     port_registry::{attach_reserved_https_listener, bind_std_listener, bind_tokio_listener},
     sozu::worker::Worker,
     tests::{State, provide_port, repeat_until_error_or, tests::create_local_address},
+    threads::ended_cleanly,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::{Response, body::Bytes, service::service_fn};
@@ -144,9 +145,7 @@ impl DisconnectingBackend {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             thread::sleep(Duration::from_millis(100));
-            if let Err(error) = thread.join() {
-                eprintln!("abrupt-close backend thread join failed: {error:?}");
-            }
+            ended_cleanly("DisconnectingBackend", thread.join());
         }
     }
 }
@@ -216,9 +215,7 @@ impl ContentLengthMismatchBackend {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             thread::sleep(Duration::from_millis(100));
-            if let Err(error) = thread.join() {
-                eprintln!("abrupt-close h2 backend thread join failed: {error:?}");
-            }
+            ended_cleanly("ContentLengthMismatchBackend", thread.join());
         }
     }
 }
@@ -5019,7 +5016,7 @@ impl ChunkedBodyValidationBackend {
     fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            ended_cleanly("ChunkedBodyValidationBackend", thread.join());
         }
     }
 }
@@ -5741,7 +5738,7 @@ fn try_h2_to_h1_interims_and_final_in_one_write(interims: &[u16]) -> State {
 
     let still_alive = verify_sozu_alive(front_port);
     stop.store(true, Ordering::Relaxed);
-    let _ = backend.join();
+    ended_cleanly("the backend", backend.join());
     worker.soft_stop();
     let _ = worker.wait_for_server_stop();
 
@@ -9002,9 +8999,7 @@ impl AbruptCloseH2Backend {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             thread::sleep(Duration::from_millis(100));
-            if let Err(error) = thread.join() {
-                eprintln!("abrupt-close h2 backend thread join failed: {error:?}");
-            }
+            ended_cleanly("AbruptCloseH2Backend", thread.join());
         }
     }
 }
