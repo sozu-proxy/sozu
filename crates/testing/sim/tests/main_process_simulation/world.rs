@@ -143,6 +143,14 @@ impl Client {
     }
 }
 
+/// What the main process had when it began to read what its clients ask in a turn.
+struct Reading {
+    /// How many orders it had accepted.
+    earlier_orders: usize,
+    /// The listeners that accept traffic in each configuration that it has had since.
+    always_active: BTreeSet<Listener>,
+}
+
 pub struct World {
     pub machine: Rc<Machine>,
     pub hub: CommandHub,
@@ -185,10 +193,8 @@ pub struct World {
     fates: Vec<Fate>,
     /// How many of these it had learnt before this turn.
     earlier_fates: usize,
-    /// How many orders the main process had accepted before this turn.
-    earlier_orders: usize,
-    /// The listeners that accept traffic in each configuration that it had in this turn.
-    always_active: BTreeSet<Listener>,
+    /// `None` between two turns.
+    reading: Option<Reading>,
     /// What the clients that listen were told in this turn.
     heard: Vec<(usize, Response)>,
     /// The workers that a client had replaced since the last rest, and how many
@@ -272,8 +278,7 @@ impl World {
             were_kept: BTreeSet::new(),
             fates: Vec::new(),
             earlier_fates: 0,
-            earlier_orders: 0,
-            always_active: BTreeSet::new(),
+            reading: None,
             heard: Vec::new(),
             upkeep: BTreeSet::new(),
             upgraded: BTreeMap::new(),
@@ -373,16 +378,21 @@ impl World {
     fn push(&mut self, kind: Kind, requests: Vec<Request>, now: Duration) -> usize {
         self.has_moved = true;
         let order = self.history.push(kind, requests, now, self.timeout);
-        let active = active_listeners(&self.history.state);
-        self.always_active
-            .retain(|listener| active.contains(listener));
+        if let Some(reading) = &mut self.reading {
+            let active = active_listeners(&self.history.state);
+            reading
+                .always_active
+                .retain(|listener| active.contains(listener));
+        }
         order
     }
 
     /// The main process is about to read what its clients ask in this turn.
     fn begin_reading(&mut self) {
-        self.earlier_orders = self.history.orders.len();
-        self.always_active = active_listeners(&self.history.state);
+        self.reading = Some(Reading {
+            earlier_orders: self.history.orders.len(),
+            always_active: active_listeners(&self.history.state),
+        });
     }
 
     /// The main process is about to load the saved state that holds `requests`. It loses
@@ -457,6 +467,7 @@ impl World {
             self.check_count();
         }
         self.collect();
+        self.reading = None;
         self.tell_events();
         self.machine.is_stopping.set(self.stop.is_some());
         if flow == ControlFlow::Break(false) {
@@ -1100,19 +1111,21 @@ impl World {
     /// only to the listeners that were active all along. An order of this turn that
     /// activates one of these changes nothing, and is no excuse.
     fn serves(&self, old: &Worker) -> bool {
-        let mut wanted = self.always_active.clone();
+        let reading = self.reading.as_ref();
+        let reading = reading.expect("the listeners of this turn were not recorded");
+        let mut wanted = reading.always_active.clone();
         // It may still be at the orders that it was launched with, or the main process
         // may not have sent it yet some that it accepted.
         let received = old.inbox.iter().filter_map(|order| {
             let (_, task, _) = parts_of(&order.id);
-            let is_earlier = match self.tasks[&task] {
-                Task::Order(order) => order < self.earlier_orders,
-                Task::Undo => true,
-                Task::Upkeep => false,
-            };
+            // The main process undoes nothing by activating a listener.
+            let is_earlier = matches!(
+                self.tasks[&task],
+                Task::Order(order) if order < reading.earlier_orders
+            );
             order.content.request_type.as_ref().filter(|_| is_earlier)
         });
-        let earlier = &self.history.orders[..self.earlier_orders];
+        let earlier = &self.history.orders[..reading.earlier_orders];
         let earlier = earlier.last().map_or(0, |order| order.entries.end);
         let due = old.due.iter().filter(|entry| **entry < earlier);
         let due = due.map(|entry| self.history.entries[*entry].request());
