@@ -150,3 +150,12 @@ moonpool = "0.9.0"
 commit = "762ef34a4"
 issue = "https://github.com/sozu-proxy/sozu/issues/2179"
 note = "SETTINGS from a client whose socket was full: the backend that had hung up was closed half read"
+
+[[seed]]
+harness = "main_process_simulation"
+seed = "0x165a0cf8a"
+steps = 400
+moonpool = "0.9.0"
+commit = "65d2180ca"
+issue = "https://github.com/sozu-proxy/sozu/issues/2202"
+note = "the model forgot that a worker kept after an upgrade had yet to be sent its new listeners"

@@ -1068,12 +1068,17 @@ impl World {
             old.told_to_listen.is_some() && orders.all(|order| old.done.contains(order))
         } else {
             let mut wanted = active_listeners(&self.hub.state);
-            // It may still be at the orders that it was launched with.
-            for order in &old.inbox {
+            // It may still be at the orders that it was launched with, or the main process
+            // may not have sent it yet some that it accepted.
+            let launched_with = old.inbox.iter().filter_map(|order| {
                 let (_, task, _) = parts_of(&order.id);
-                if let Some(RequestType::ActivateListener(activate)) = &order.content.request_type
-                    && self.tasks[&task] != Task::Upkeep
-                {
+                let request = order.content.request_type.as_ref();
+                request.filter(|_| self.tasks[&task] != Task::Upkeep)
+            });
+            let due = old.due.iter();
+            let due = due.map(|entry| self.history.entries[*entry].request());
+            for request in launched_with.chain(due) {
+                if let RequestType::ActivateListener(activate) = request {
                     wanted.remove(&(activate.proxy, activate.listener_key()));
                 }
             }
