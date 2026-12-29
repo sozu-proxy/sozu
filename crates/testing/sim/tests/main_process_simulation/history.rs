@@ -16,6 +16,7 @@ use sozu_command_lib::{
 
 use crate::{
     BACK_IN_PLACE, EXPIRED, HELD_BACK, LEFT_UNANSWERED, MIXED, REFUSED_BY_ALL, SUPERSEDED,
+    files::reloaded,
     machine::{Event, Machine},
     objects::{Undo, are_alike, label, object, rules, subject, touched},
 };
@@ -222,7 +223,11 @@ impl History {
     ) -> usize {
         let first = self.entries.len();
         let total = requests.len();
-        for (position, request) in requests.into_iter().enumerate() {
+        let requests = match kind {
+            Kind::Configuration => reloaded(&self.state, requests),
+            _ => requests.into_iter().enumerate().collect(),
+        };
+        for (position, request) in requests {
             let verb = request.request_type.as_ref().expect("an order");
             let (label, mut subject) = (label(verb), subject(verb, kind.is_file()));
             let was = self.state.clone();
@@ -231,8 +236,10 @@ impl History {
             }
             if let Some((_, undo)) = &mut subject
                 && are_alike(&was, &self.state)
+                && !matches!(verb, RequestType::ReplaceHttpFrontend(_))
             {
-                // It changed nothing: there is nothing to undo.
+                // It changed nothing: there is nothing to undo. The main process does
+                // not look at what a replacement changes, and undoes it all the same.
                 *undo = Undo::None;
             }
             let index = match kind {
@@ -424,7 +431,14 @@ impl History {
                 BACK_IN_PLACE
             );
             // It may have been gone already: a cluster takes its frontends along.
-            count += usize::from(own.contains(&older) && !are_alike(&was, &self.state));
+            // A replacement by the same frontend is undone as long as this one is there.
+            let is_put_back = matches!(
+                &self.entries[older].request.request_type,
+                Some(RequestType::ReplaceHttpFrontend(replace))
+                    if self.state.http_fronts.contains_key(&replace.frontend.to_string())
+            );
+            let is_undone = is_put_back || !are_alike(&was, &self.state);
+            count += usize::from(own.contains(&older) && is_undone);
         }
         count
     }

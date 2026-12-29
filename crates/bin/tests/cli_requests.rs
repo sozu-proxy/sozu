@@ -6,7 +6,7 @@
 //! and gives the answers of the test. No proxy, no port: not `#[ignore]`d.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Read,
     os::unix::net::UnixListener,
@@ -16,14 +16,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+use clap::CommandFactory;
 use mio::net::UnixStream;
 use nix::pty::openpty;
+use sozu::cli::Args;
 use sozu_command_lib::{
     channel::Channel,
     proto::command::{
-        CertificateAndKey, CertificatesWithFingerprints, HttpsListenerConfig, ListedFrontends,
-        ListenersList, Request, RequestHttpFrontend, Response, ResponseStatus, SocketAddress,
-        TlsVersion, request::RequestType, response_content::ContentType,
+        CertificateAndKey, CertificatesWithFingerprints, Header, HeaderMatchKind, HeaderPosition,
+        HeaderPredicate, HstsConfig, HttpsListenerConfig, ListedFrontends, ListenersList, PathRule,
+        RedirectPolicy, RedirectScheme, ReplaceHttpFrontend, Request, RequestHttpFrontend,
+        Response, ResponseStatus, RulePosition, SocketAddress, TlsVersion, request::RequestType,
+        response_content::ContentType,
     },
 };
 
@@ -319,6 +323,190 @@ fn a_frontend_added_with_a_priority_is_sent_on_the_priority_verb() {
     match sent("https") {
         RequestType::AddHttpsFrontendWithPriority(front) => assert_eq!(front.priority, Some(-5)),
         other => panic!("the HTTPS frontend went out as {other:?}"),
+    }
+}
+
+/// The replacement that `sozu frontend <protocol> replace` sends with `options`,
+/// the cluster being the last of them, and whether it is on the HTTPS verb.
+fn replacement(protocol: &str, options: &[&str]) -> (ReplaceHttpFrontend, bool) {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let replace = [
+        "frontend",
+        protocol,
+        "replace",
+        "--address",
+        "127.0.0.1:8080",
+        "--hostname",
+        "example.com",
+    ];
+    match sozu(directory.path(), &[&replace, options].concat()).0 {
+        RequestType::ReplaceHttpFrontend(replace) => (replace, false),
+        RequestType::ReplaceHttpsFrontend(replace) => (replace, true),
+        other => panic!("{options:?} went out as {other:?}"),
+    }
+}
+
+/// `sozu frontend http replace` and its HTTPS twin each send the verb of their
+/// protocol, with every option of `add` (sozu-proxy/sozu#2181).
+///
+/// TO SEE THIS RED: in `CommandManager::http_frontend_command`
+/// (`crates/bin/src/ctl/request_builder.rs`), send a replacement with
+/// `RequestType::add_http_frontend`, or with the verb of HTTPS.
+#[test]
+fn a_replacement_goes_out_whole_on_the_verb_of_its_protocol() {
+    let options = "--path-prefix /api --method GET --tags owner=a --redirect answer \
+                   --answer-status 503 --priority -5 --redirect-scheme use-https \
+                   --redirect-template moved --rewrite-host new.example.com \
+                   --rewrite-path /v2 --rewrite-port 8443 --required-auth \
+                   --header request=X-Env=prod --match-header exact=X-Canary=1 \
+                   --hsts-max-age 60 --hsts-include-subdomains --hsts-preload \
+                   --hsts-force-replace-backend id app";
+    let options: Vec<_> = options.split_whitespace().collect();
+    let frontend = RequestHttpFrontend {
+        cluster_id: Some("app".to_owned()),
+        address: SocketAddress::new_v4(127, 0, 0, 1, 8080),
+        hostname: "example.com".to_owned(),
+        path: PathRule::prefix("/api"),
+        method: Some("GET".to_owned()),
+        position: RulePosition::Tree.into(),
+        tags: BTreeMap::from([("owner".to_owned(), "a".to_owned())]),
+        redirect: Some(RedirectPolicy::Answer.into()),
+        redirect_scheme: Some(RedirectScheme::UseHttps.into()),
+        redirect_template: Some("moved".to_owned()),
+        rewrite_host: Some("new.example.com".to_owned()),
+        rewrite_path: Some("/v2".to_owned()),
+        rewrite_port: Some(8443),
+        required_auth: Some(true),
+        headers: vec![Header {
+            position: HeaderPosition::Request.into(),
+            key: "X-Env".to_owned(),
+            val: "prod".to_owned(),
+        }],
+        hsts: Some(HstsConfig {
+            enabled: Some(true),
+            max_age: Some(60),
+            include_subdomains: Some(true),
+            preload: Some(true),
+            force_replace_backend: Some(true),
+        }),
+        header_predicates: vec![HeaderPredicate {
+            name: "X-Canary".to_owned(),
+            kind: HeaderMatchKind::Exact.into(),
+            value: Some("1".to_owned()),
+        }],
+        answer_status: Some(503),
+        priority: Some(-5),
+    };
+    let expected = ReplaceHttpFrontend {
+        frontend,
+        current_cluster_id: None,
+    };
+
+    assert_eq!(
+        replacement("http", &options),
+        (expected.to_owned(), false),
+        "HTTP"
+    );
+    assert_eq!(replacement("https", &options), (expected, true), "HTTPS");
+}
+
+/// `--position` names the position that the frontend holds, `tree` if it is left
+/// out: the main process refuses another one (sozu-proxy/sozu#2181).
+///
+/// TO SEE THIS RED: in `build_http_frontend_replace`
+/// (`crates/bin/src/ctl/request_builder.rs`), leave `position` out. Or make `pre`
+/// the default of the option (`crates/bin/src/cli.rs`).
+#[test]
+fn a_replacement_names_the_position_of_the_frontend() {
+    for (option, position) in [
+        (&[][..], RulePosition::Tree),
+        (&["--position", "tree"], RulePosition::Tree),
+        (&["--position", "pre"], RulePosition::Pre),
+        (&["--position", "post"], RulePosition::Post),
+        // As the main process and the configuration file write it.
+        (&["--position", "PRE"], RulePosition::Pre),
+    ] {
+        let (sent, _) = replacement("http", &[option, &["id", "app"]].concat());
+        assert_eq!(sent.frontend.position(), position, "{option:?}");
+    }
+}
+
+/// `--current-cluster` lets a frontend move to another cluster, and an empty
+/// value names a frontend that has none. `deny` gives the frontend no cluster, as
+/// it does in `add` (sozu-proxy/sozu#2181).
+///
+/// TO SEE THIS RED: in `build_http_frontend_replace`
+/// (`crates/bin/src/ctl/request_builder.rs`), send `current_cluster_id: None`, or
+/// filter out an empty one. Or make an empty identifier of `ClusterId::Deny`
+/// (`crates/bin/src/cli.rs`).
+#[test]
+fn a_replacement_names_the_cluster_it_leaves_and_the_one_it_takes() {
+    let clusters = |options: &[&str]| {
+        let (sent, _) = replacement("https", options);
+        (sent.current_cluster_id, sent.frontend.cluster_id)
+    };
+    let some = |cluster: &str| Some(cluster.to_owned());
+
+    assert_eq!(clusters(&["id", "new"]), (None, some("new")));
+    assert_eq!(
+        clusters(&["--current-cluster", "old", "id", "new"]),
+        (some("old"), some("new"))
+    );
+    assert_eq!(
+        clusters(&["--current-cluster", "", "id", "new"]),
+        (some(""), some("new"))
+    );
+    assert_eq!(
+        clusters(&["--current-cluster", "old", "deny"]),
+        (some("old"), None)
+    );
+}
+
+/// `add` and `replace` share their options, except the two that only a
+/// replacement has. The help of `replace` warns that an option left out is lost
+/// (sozu-proxy/sozu#2181).
+///
+/// TO SEE THIS RED: move `position` from `HttpFrontendCmd::Replace` to
+/// `HttpFrontendArgs` (`crates/bin/src/cli.rs`).
+#[test]
+fn the_options_of_a_replacement_are_not_options_of_an_add() {
+    let command = Args::command();
+    for protocol in ["http", "https"] {
+        let help = |verb: &str| {
+            command
+                .find_subcommand("frontend")
+                .and_then(|frontend| frontend.find_subcommand(protocol))
+                .and_then(|protocol| protocol.find_subcommand(verb))
+                .unwrap_or_else(|| panic!("no `sozu frontend {protocol} {verb}`"))
+                .to_owned()
+        };
+        let options = |verb: &str| {
+            help(verb)
+                .get_arguments()
+                .filter_map(|argument| argument.get_long().map(str::to_owned))
+                .collect::<BTreeSet<_>>()
+        };
+
+        let mut expected = options("add");
+        for option in ["position", "current-cluster"] {
+            assert!(expected.insert(option.to_owned()), "`add` has --{option}");
+        }
+        assert_eq!(options("replace"), expected, "{protocol}");
+
+        let said = help("replace").render_help().to_string();
+        assert!(
+            said.contains("without --required-auth, a protected frontend becomes open"),
+            "{said}"
+        );
+        assert!(
+            !said.contains("remove the frontend"),
+            "--priority still says to remove the frontend: {said}"
+        );
+        let said = help("add").render_help().to_string();
+        assert!(
+            !said.contains("remove the frontend"),
+            "--priority still says to remove the frontend: {said}"
+        );
     }
 }
 

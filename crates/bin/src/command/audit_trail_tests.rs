@@ -24,10 +24,10 @@ use sozu_command_lib::{
     proto::command::{
         AddBackend, CloseSessions, Cluster, Event, EventKind, HardStop, HealthCheckConfig,
         MetricDetail, MetricDetailTransition, QueryClustersHashes, QueryHealthChecks,
-        QueryMaxConnectionsPerIp, QueryMaxConnectionsPerSubnet, RemoveBackend, RequestHttpFrontend,
-        ResponseStatus, RunState, SetHealthCheck, SetMetricDetail, SocketAddress, SoftStop, Status,
-        UpdateHttpListenerConfig, WorkerRequest, WorkerResponse, filtered_metrics,
-        request::RequestType, response_content::ContentType,
+        QueryMaxConnectionsPerIp, QueryMaxConnectionsPerSubnet, RemoveBackend, ReplaceHttpFrontend,
+        RequestHttpFrontend, ResponseStatus, RunState, SetHealthCheck, SetMetricDetail,
+        SocketAddress, SoftStop, Status, UpdateHttpListenerConfig, WorkerRequest, WorkerResponse,
+        filtered_metrics, request::RequestType, response_content::ContentType,
     },
     ready::Ready,
     scm_socket::ScmSocket,
@@ -364,8 +364,17 @@ fn trail_of(
     answer: Option<ResponseStatus>,
     waits: bool,
 ) -> (Vec<Value>, Vec<Event>) {
+    trail_in(Rig::new(), order, answer, waits)
+}
+
+/// [`trail_of`] in `rig`, which no client was connected to yet.
+fn trail_in(
+    mut rig: Rig,
+    order: &RequestType,
+    answer: Option<ResponseStatus>,
+    waits: bool,
+) -> (Vec<Value>, Vec<Event>) {
     METRICS.with(|metrics| metrics.borrow_mut().clear_local());
-    let mut rig = Rig::new();
     let client = rig.connect();
     rig.send(&client, order.to_owned());
     if !waits {
@@ -580,6 +589,74 @@ fn an_add_with_a_priority_has_the_trail_of_an_add() {
             );
             assert_eq!(events.len(), 2, "one event for one line");
             assert_eq!((lines, events), trail(&historical));
+        }
+    }
+}
+
+/// The replacement of a frontend has a verb and an event of its own, and its lines name
+/// the cluster of the new frontend. The command socket takes it, the worker is asked,
+/// and the state is given back what the worker refuses (sozu-proxy/sozu#2181).
+///
+/// TO SEE THIS RED: in `crates/bin/src/command/requests.rs`, take one of the two verbs
+/// out of `is_mutating_verb`, or have `Server::handle_client_request` answer it as
+/// `LaunchWorker`, or have `audit_entry_for` give it the event or the verb of the add.
+#[test]
+fn a_replaced_frontend_is_on_the_trail_with_its_new_cluster() {
+    let front = |cluster_id: &str| RequestHttpFrontend {
+        cluster_id: Some(cluster_id.to_owned()),
+        address: SocketAddress::new_v4(127, 0, 0, 1, 8080),
+        hostname: "example.com".to_owned(),
+        ..RequestHttpFrontend::default()
+    };
+    let replacement = ReplaceHttpFrontend {
+        frontend: front("next"),
+        current_cluster_id: Some(SERVED.to_owned()),
+    };
+    for (held, order, protocol) in [
+        (
+            RequestType::AddHttpFrontend(front(SERVED)),
+            RequestType::ReplaceHttpFrontend(replacement.to_owned()),
+            "http",
+        ),
+        (
+            RequestType::AddHttpsFrontend(front(SERVED)),
+            RequestType::ReplaceHttpsFrontend(replacement.to_owned()),
+            "https",
+        ),
+    ] {
+        assert!(is_mutating_verb(&order), "{protocol}");
+        for (answer, end) in [
+            (Some(ResponseStatus::Ok), "ok"),
+            (
+                Some(ResponseStatus::Failure),
+                "err worker_failure 0: no? result?ok",
+            ),
+            (None, "err worker_timeout"),
+        ] {
+            let mut rig = Rig::new();
+            rig.hub
+                .server
+                .state
+                .dispatch(&held.to_owned().into())
+                .expect("a frontend");
+            let (lines, events) = trail_in(rig, &order, answer, true);
+            let verb = format!("{protocol}_frontend_replaced");
+            assert_eq!(
+                outcomes(&lines),
+                [format!("{verb} ok"), format!("{verb} {end}")]
+            );
+            for line in &lines {
+                assert_eq!(
+                    line["target"],
+                    format!("frontend:{protocol}:example.com:127.0.0.1:8080")
+                );
+                assert_eq!(line["cluster_id"], "next");
+            }
+            assert_eq!(events.len(), 2, "one event for one line");
+            for event in &events {
+                assert_eq!(event.kind, EventKind::FrontendReplaced as i32);
+                assert_eq!(event.cluster_id.as_deref(), Some("next"));
+            }
         }
     }
 }

@@ -212,7 +212,7 @@ pub(super) fn protected_cluster() -> Cluster {
     }
 }
 
-fn authorization() -> String {
+pub(super) fn authorization() -> String {
     format!("Basic {}", STANDARD.encode(b"admin:secret"))
 }
 
@@ -268,7 +268,7 @@ fn http_worker(name: &str, front_address: SocketAddr, back_address: SocketAddr) 
 }
 
 /// [`http_worker`], with `frontends` in the order given, each on the verb it calls for.
-fn http_worker_with(
+pub(super) fn http_worker_with(
     name: &str,
     front_address: SocketAddr,
     back_address: SocketAddr,
@@ -600,7 +600,7 @@ fn https_frontends(front_address: SocketAddr) -> [RequestHttpFrontend; 4] {
     ]
 }
 
-fn https_listener(front_address: SocketAddr) -> RequestType {
+pub(super) fn https_listener(front_address: SocketAddr) -> RequestType {
     RequestType::AddHttpsListener(
         ListenerBuilder::new_https(front_address.into())
             .to_tls(None)
@@ -620,7 +620,7 @@ fn https_worker(name: &str, front_address: SocketAddr, back_address: SocketAddr)
 }
 
 /// [`https_worker`], with `frontends` in the order given, each on the verb it calls for.
-fn https_worker_with(
+pub(super) fn https_worker_with(
     name: &str,
     front_address: SocketAddr,
     back_address: SocketAddr,

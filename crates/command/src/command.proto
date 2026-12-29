@@ -333,6 +333,23 @@ message Request {
     // add an HTTPS frontend whose `priority` is not 0. See
     // `add_http_frontend_with_priority`.
     RequestHttpFrontend add_https_frontend_with_priority = 82;
+    // replace the content of an HTTP frontend in place (sozu-proxy/sozu#2181).
+    // The route key names the frontend, which must exist. The whole frontend is
+    // replaced: a field left out returns to its default. An order on another
+    // position than the one the frontend holds is refused. The rule keeps its
+    // place among those of its priority, and goes last of the new priority if
+    // the order changes it. See `ReplaceHttpFrontend` for the clusters.
+    //
+    // A worker that predates this verb cannot decode it: it keeps the frontend
+    // it had, and the request fails. A worker that decodes it knows header
+    // predicates, `SILENT_CLOSE`, `ANSWER` and `priority` too, so the verb
+    // carries them all. That holds for the fields and enum values released
+    // with it or before it only: a later one, which a worker may skip, needs a
+    // pair of replacement verbs of its own.
+    ReplaceHttpFrontend replace_http_frontend = 83;
+    // replace the content of an HTTPS frontend in place. See
+    // `replace_http_frontend`.
+    ReplaceHttpFrontend replace_https_frontend = 84;
   }
 }
 
@@ -1545,6 +1562,19 @@ message RequestHttpFrontend {
     optional sint32 priority = 19;
 }
 
+// The content that an HTTP or HTTPS frontend takes in place of the one it has
+// (sozu-proxy/sozu#2181).
+message ReplaceHttpFrontend {
+    // Its route key names the frontend to replace.
+    required RequestHttpFrontend frontend = 1;
+    // The cluster that the frontend routes to now, required to move it to
+    // another one: the route key names no cluster, so an order given late could
+    // take the route of a cluster that acquired it since. Empty names a frontend
+    // without a cluster. Ignored when the frontend already routes to the cluster
+    // of `frontend`, so that the same order can be given again.
+    optional string current_cluster_id = 2;
+}
+
 message RequestTcpFrontend {
     required string cluster_id = 1;
     // the socket address on which to listen for incoming traffic
@@ -2582,6 +2612,9 @@ enum EventKind {
     // `metric_detail_changed_worker_local`, and forwards it to the
     // subscribers.
     METRIC_DETAIL_CHANGED = 30;
+    // An HTTP or HTTPS frontend was replaced in place (ReplaceHttpFrontend).
+    // `cluster_id` is the cluster of the new one.
+    FRONTEND_REPLACED = 31;
 }
 
 message ClusterHashes {

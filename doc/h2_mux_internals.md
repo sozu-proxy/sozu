@@ -746,7 +746,7 @@ the free function directly rather than through the `&mut self` wrapper — a
 spelling choice, not a constraint, since the wrapper would credit the same
 shares at this site:
 
-```rust crates/lib/src/protocol/mux/h2.rs:5369-5382
+```rust crates/lib/src/protocol/mux/h2.rs:5371-5384
 let stream_bytes = (
     stream.metrics.bin + stream.metrics.backend_bin,
     stream.metrics.bout + stream.metrics.backend_bout,
@@ -772,7 +772,7 @@ This one keeps a line rather than a symbol: `generate_access_log` has four call
 sites in `h2.rs` and the paragraph below is about this call's arguments, not the
 method.
 
-```rust crates/lib/src/protocol/mux/h2.rs:5420-5426
+```rust crates/lib/src/protocol/mux/h2.rs:5422-5428
 let events = stream.generate_access_log(
     false,
     Some("H2::Complete"),
@@ -812,7 +812,7 @@ taken at the top of `H2WritePhase::Flush`'s post-flush tail
 (`ConnectionH2::poll_write_target`, `crates/lib/src/protocol/mux/h2.rs`) and passes `stream.linked_token()` straight
 out of it:
 
-```rust crates/lib/src/protocol/mux/h2.rs:3966-3967
+```rust crates/lib/src/protocol/mux/h2.rs:3968-3969
                         let (client_rtt, server_rtt) =
                             self.snapshot_rtts(endpoint, stream.linked_token());
 ```
@@ -1186,7 +1186,7 @@ frontend reads go away.
 
 ### readable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:10124-10128
+```rust crates/lib/src/protocol/mux/h2.rs:10176-10180
 pub fn readable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1376,7 +1376,7 @@ each CONTINUATION frame's payload has actually been read, not derived from a
 
 ### writable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:10311-10315
+```rust crates/lib/src/protocol/mux/h2.rs:10363-10367
 pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1885,7 +1885,7 @@ invariant 26 for why the trailing urgency buckets are the ones that suffer.
 
 ### flush_output_to_socket()
 
-```rust crates/lib/src/protocol/mux/h2.rs:9614
+```rust crates/lib/src/protocol/mux/h2.rs:9653
 fn flush_output_to_socket(&mut self) -> bool {
 ```
 
@@ -1944,6 +1944,11 @@ H2 stream state, GOAWAY sequencing, and rustls buffering interact:
   (for example, partial or oversized HEADERS blocks that were abandoned during
   GOAWAY). Without this pruning, shutdown can wait forever on idle entries that
   no longer correspond to useful work.
+- `ConnectionH2::goaway_before_idle_close()` queues the final GOAWAY(NO_ERROR) of
+  a client whose idle timeout closes the session, with the `last_stream_id` of a
+  forced close, unless its preface or its SETTINGS are still to come.
+  `Mux::timeout_inner` writes it at once, and `Mux::needs_ready_pass` asks for the
+  pass that releases the backends while the session lingers.
 - `peer_gone_after_final_goaway()` is the terminal shutdown condition for the
   frontend H2 connection. Once the final GOAWAY has been queued, all stream
   mappings are gone, and the peer has already hung up (`WRITE_CLOSED` or
@@ -1953,10 +1958,11 @@ H2 stream state, GOAWAY sequencing, and rustls buffering interact:
 - While the peer is still there, a close after a final GOAWAY lingers
   instead (`H2Shell::linger_instead_of_closing`): `close_notify` is flushed,
   the write side is shut down, and what the client still sends is read and
-  dropped until its EOF, 4 MiB, or `request_timeout` after a GOAWAY(NO_ERROR),
+  dropped until its EOF, 4 MiB, or `request_timeout` at the end of a drain,
   and until its EOF, 256 KiB, or 1 s (never more than `request_timeout`)
-  after a GOAWAY carrying an error code, which the linger only has to
-  deliver (`ConnectionH2::linger_budget`). The pass that decides such a
+  after a GOAWAY that the linger only has to deliver: one carrying an error
+  code, or the GOAWAY(NO_ERROR) of an idle client
+  (`ConnectionH2::linger_budget`). The pass that decides such a
   linger, still pending on `close_notify` or already draining
   (`Connection::lingers_after_error_goaway`), first releases the streams the
   error left open and their backend connections
@@ -2136,7 +2142,7 @@ SETTINGS are acknowledged:
 
 On receiving a SETTINGS ACK from the peer:
 
-```rust crates/lib/src/protocol/mux/h2.rs:8071-8073
+```rust crates/lib/src/protocol/mux/h2.rs:8110-8112
 self.hpack.set_decoder_max_allowed_table_size(
     self.local_settings.settings_header_table_size as usize,
 );
@@ -2144,7 +2150,7 @@ self.hpack.set_decoder_max_allowed_table_size(
 
 On receiving the peer's own SETTINGS, in the `SETTINGS_HEADER_TABLE_SIZE` arm:
 
-```rust crates/lib/src/protocol/mux/h2.rs:8085-8091
+```rust crates/lib/src/protocol/mux/h2.rs:8124-8130
 parser::SETTINGS_HEADER_TABLE_SIZE => {
 // Cap to the configured maximum — a malicious peer can
 // advertise up to 4 GB to inflate HPACK encoder memory.

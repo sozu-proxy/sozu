@@ -50,7 +50,7 @@ use crate::{
         mux::{self, MuxClear},
         proxy_protocol::{expect::ExpectProxyProtocol, source::ProxySourceGate},
     },
-    router::{RequestHeaders, RouteResult, Router, RouterError},
+    router::{HstsOrigin, RequestHeaders, RouteResult, Router, RouterError},
     server::{ListenToken, SessionManager},
     socket::server_bind,
     timer::TimeoutContainer,
@@ -1430,6 +1430,41 @@ impl<N: Network> HttpProxy<N> {
         Ok(())
     }
 
+    /// Replace, on every listener of its address, the rule that `front` names.
+    /// A refusal changes no listener: the replacement is prepared on all of
+    /// them before it is committed on any, so two siblings never differ.
+    /// Sessions stay open; their next request gets the new rule.
+    pub fn replace_http_frontend(&mut self, front: RequestHttpFrontend) -> Result<(), ProxyError> {
+        // For the same reasons as in `Self::add_http_frontend`.
+        if front.hsts.is_some() {
+            incr!(names::http::HSTS_SUPPRESSED_PLAINTEXT);
+            return Err(ProxyError::HstsOnPlainHttp(front.address.into()));
+        }
+
+        let front = front.clone().to_frontend().map_err(|request_error| {
+            ProxyError::WrongInputFrontend {
+                front: Box::new(front),
+                error: request_error.to_string(),
+            }
+        })?;
+
+        let mut prepared = Vec::new();
+        for listener in self.listeners_at(front.address)? {
+            let replacement = listener
+                .borrow_mut()
+                .fronts
+                .prepare_replacement(&front, HstsOrigin::Explicit)
+                .map_err(ProxyError::ReplaceFrontend)?;
+            prepared.push((listener, replacement));
+        }
+        for (listener, replacement) in prepared {
+            let mut listener = listener.borrow_mut();
+            listener.fronts.commit_replacement(replacement);
+            listener.set_tags(front.hostname.to_owned(), front.tags.to_owned());
+        }
+        Ok(())
+    }
+
     pub fn remove_http_frontend(&mut self, front: RequestHttpFrontend) -> Result<(), ProxyError> {
         let front = front.clone().to_frontend().map_err(|request_error| {
             ProxyError::WrongInputFrontend {
@@ -2060,6 +2095,15 @@ impl ProxyConfiguration for HttpProxy {
                     front
                 );
                 self.remove_http_frontend(front)
+            }
+            Some(RequestType::ReplaceHttpFrontend(replace)) => {
+                debug!(
+                    "{} {} replace front {:?}",
+                    log_module_context!(),
+                    request_id,
+                    replace
+                );
+                self.replace_http_frontend(replace.frontend)
             }
             Some(RequestType::RemoveListener(remove)) => {
                 debug!(
@@ -4753,7 +4797,10 @@ mod tests {
 mod listener_sibling_tests {
     use sozu_command::{
         config::ListenerBuilder,
-        proto::command::{HstsConfig, PathRule, RequestHttpFrontend, RulePosition, SocketAddress},
+        proto::command::{
+            HstsConfig, PathRule, ReplaceHttpFrontend, RequestHttpFrontend, RulePosition,
+            SocketAddress,
+        },
     };
 
     use super::*;
@@ -4909,6 +4956,94 @@ mod listener_sibling_tests {
             !routes(&proxy, 1),
             "the failure on one listener must not spare its sibling's route"
         );
+    }
+
+    /// What `token` serves for `example.com/`: the cluster, and the tags of its
+    /// table, which a request without a route gets.
+    fn served(proxy: &HttpProxy, token: usize) -> (Option<String>, Option<String>) {
+        let listener = proxy.listeners[&Token(token)].borrow();
+        let route = listener.fronts.lookup("example.com", "/", &Method::Get);
+        let cluster = route.ok().and_then(|route| route.cluster_id);
+        let tags = listener.get_tags("example.com");
+        (
+            cluster.map(|cluster| cluster.to_string()),
+            tags.map(|tags| tags.concatenated.to_owned()),
+        )
+    }
+
+    /// The answer to the replacement of the frontend that has the key of `front`.
+    fn replace(proxy: &mut HttpProxy, front: RequestHttpFrontend) -> WorkerResponse {
+        let order = RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend {
+            frontend: front,
+            current_cluster_id: None,
+        });
+        proxy.notify(WorkerRequest {
+            id: "replace".to_owned(),
+            content: order.into(),
+        })
+    }
+
+    /// A replacement reaches every listener of its address, route and tags. One
+    /// that is refused changes none, whether the frontend is wrong by itself or only
+    /// the last listener lacks the rule (sozu-proxy/sozu#2181).
+    ///
+    /// TO SEE THIS RED: in `HttpProxy::replace_http_frontend`, commit each
+    /// replacement in the loop that prepares it, or set the tags there. Or
+    /// refuse `hsts` after the commit.
+    #[test]
+    fn a_replacement_reaches_every_listener_or_none() {
+        let tagged = |cluster: &str, address| RequestHttpFrontend {
+            cluster_id: Some(cluster.to_owned()),
+            tags: BTreeMap::from([("owner".to_owned(), cluster.to_owned())]),
+            ..front(address)
+        };
+        let serves = |cluster: &str| (Some(cluster.to_owned()), Some(format!("owner={cluster}")));
+        let mut proxy = proxy();
+        let address = SocketAddress::new_v4(0, 0, 0, 0, provide_port());
+        let response = replace(&mut proxy, tagged("new", address));
+        assert!(response.is_failure(), "no listener: {response:?}");
+        add(&mut proxy, address, None, 0);
+        add(&mut proxy, address, Some("lo"), 1);
+        proxy
+            .add_http_frontend(tagged("held", address))
+            .expect("add the frontend");
+
+        for wrong in [
+            RequestHttpFrontend {
+                rewrite_path: Some("/$PATH[9]".to_owned()),
+                ..tagged("new", address)
+            },
+            RequestHttpFrontend {
+                hsts: Some(HstsConfig {
+                    enabled: Some(true),
+                    ..Default::default()
+                }),
+                ..tagged("new", address)
+            },
+        ] {
+            let response = replace(&mut proxy, wrong);
+            assert!(response.is_failure(), "{response:?}");
+            for token in [0, 1] {
+                assert_eq!(served(&proxy, token), serves("held"), "{response:?}");
+            }
+        }
+
+        let response = replace(&mut proxy, tagged("new", address));
+        assert!(!response.is_failure(), "{response:?}");
+        for token in [0, 1] {
+            assert_eq!(served(&proxy, token), serves("new"));
+        }
+
+        let new = tagged("new", address).to_frontend().expect("a frontend");
+        proxy.listeners[&Token(1)]
+            .borrow_mut()
+            .fronts
+            .remove_http_front(&new)
+            .expect("the last listener has it");
+        let response = replace(&mut proxy, tagged("newer", address));
+        assert!(response.is_failure(), "{response:?}");
+        assert_eq!(served(&proxy, 0), serves("new"));
+        assert_eq!(served(&proxy, 1), (None, serves("new").1));
     }
 
     /// One template per status, each compiling on its own.

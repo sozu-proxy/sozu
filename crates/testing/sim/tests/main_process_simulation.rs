@@ -119,6 +119,8 @@ const MAIN_KEPT: &str = "the new main process is ready, and the old one stays";
 const MAIN_STOPPED: &str = "the main process stops after its workers";
 const STOP_GIVEN_UP: &str = "the main process stays because a worker does not end";
 const LOADED: &str = "a saved state is loaded";
+const RELOADED: &str = "a reload replaces a frontend that changed in its file";
+const HELD_FOR_A_SKIP: &str = "a reload that skips a frontend holds a risky replacement back";
 const FOLLOWED: &str = "the file of the saved state follows the changes of the clients";
 const KEPT: &str = "a state file that was not all loaded is kept beside the new one";
 const SAVED_LAST: &str = "the main process stops with a change that it has yet to save";
@@ -297,6 +299,8 @@ impl Model for World {
             MAIN_STOPPED,
             STOP_GIVEN_UP,
             LOADED,
+            RELOADED,
+            HELD_FOR_A_SKIP,
             FOLLOWED,
             KEPT,
             SAVED_LAST,

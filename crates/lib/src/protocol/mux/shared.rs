@@ -43,10 +43,11 @@ use super::{Context, Endpoint, GenericHttpStream, GlobalStreamId, Stream, memoiz
 pub(super) const LINGER_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Wall-clock bound of the lingering close that follows a final GOAWAY
-/// carrying an error code (a protocol violation, a flood). Never longer than
-/// the graceful bound: the deadline is the smaller of this and the listener's
-/// `request_timeout`, fixed when the linger is decided and not moved by what
-/// the client sends.
+/// carrying an error code (a protocol violation, a flood), or the
+/// GOAWAY(NO_ERROR) of a client that its idle timeout closes, which is owed no
+/// answer either. Never longer than the graceful bound: the deadline is the
+/// smaller of this and the listener's `request_timeout`, fixed when the linger
+/// is decided and not moved by what the client sends.
 ///
 /// That linger exists only so the GOAWAY reaches the client: a close with the
 /// client's frames unread makes the kernel answer with a reset, which drops
@@ -59,8 +60,8 @@ pub(super) const LINGER_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// default 10 s `request_timeout`.
 pub(super) const ERROR_GOAWAY_LINGER_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Most bytes the lingering close after an error GOAWAY reads and discards
-/// before it closes anyway.
+/// Most bytes the lingering close after an error GOAWAY, or after that of an idle
+/// client, reads and discards before it closes anyway.
 ///
 /// Sōzu sets no `SO_RCVBUF` on a frontend socket, so a connection starts with
 /// Linux's default receive buffer, `net.ipv4.tcp_rmem[1]` = 128 KiB, and
@@ -91,7 +92,8 @@ pub(super) const LINGER_READ_CHUNK: usize = 16 * 1024;
 /// response ended or was cut, or was followed by another one (RFC 9112 §9.6),
 /// or an H2 connection after its final GOAWAY (RFC 9113 §6.8 leaves the peer
 /// free to send until it reads it) — under [`ERROR_GOAWAY_LINGER_TIMEOUT`] and
-/// [`ERROR_GOAWAY_LINGER_MAX_BYTES`] when that GOAWAY carries an error code.
+/// [`ERROR_GOAWAY_LINGER_MAX_BYTES`] when that GOAWAY carries an error code, or
+/// ends an idle connection.
 ///
 /// Closing a socket whose receive queue still holds data, or that receives
 /// data after the close, makes the kernel send a reset, and a reset discards

@@ -212,7 +212,9 @@ starts from the configuration, and its `value_file` references are read as
 described in `doc/health_checks.md`.
 
 In the restored-state case, run `sozu reload` once Sōzu runs when the configuration
-file declares the headers. Otherwise, an operator or controller must explicitly
+file declares the headers. It also replaces the HTTP and HTTPS frontends that differ
+from the file (see [Frontends on a reload](configure.md#frontends-on-a-reload)).
+Otherwise, an operator or controller must explicitly
 re-inject the exact ordered protected values:
 
 ```bash

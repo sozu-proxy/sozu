@@ -2010,16 +2010,16 @@ impl World {
     }
 
     /// An HTTP/2 client that loses its connection knows why, and which of the requests that
-    /// it still waits for nobody looked at (RFC 9113 §6.8). One that ended its stream in the
-    /// middle of a request, or that said nothing for as long as a timeout, does not, nor
-    /// does one that receives nothing. A worker that stops says it even to the one that
-    /// waits for nothing.
+    /// it still waits for nobody looked at (RFC 9113 §6.8), even if it waits for nothing. One
+    /// that ended its stream does not, nor does one that receives nothing. Nor does one whose
+    /// time is over before the worker greeted it: a worker that stops greets it for that.
     fn check_farewell(&self, number: usize, ending: Ending, waiting: &[usize]) {
         let client = &self.clients[number];
         if !self.speaks_http2(client) || client.parting.choked {
             return;
         }
-        let read = self.network.connection(client.id).read;
+        let view = self.network.connection(client.id);
+        let (read, greeted) = (view.read, view.written > 0);
         // What the worker says to a client that does not listen may be lost.
         if let Some(broken) = &client.broken
             && (broken.at..broken.at + LAST_BYTES).contains(&read)
@@ -2029,15 +2029,15 @@ impl World {
             assert!(client.told.is_some(), "client {number} does not know why");
         }
         let told = client.told.is_some_and(|last| last != EVERY_STREAM);
-        let unheard = client.silent || client.mute || client.left || client.evicted;
+        let unheard = client.mute || client.left || client.evicted;
+        let stranger = !greeted && (client.silent || !client.parting.stopping);
         assert!(
-            !client.parting.stopping
-                || told
-                || unheard
-                || is_lapsed(client.unsettled)
-                || client.broken.is_some()
-                || ending == Ending::Reset,
-            "client {number} does not know that the worker stops"
+            told || unheard || stranger || ending == Ending::Reset,
+            "client {number} does not know that its connection ends"
+        );
+        assert_sometimes!(
+            client.silent && told,
+            "an idle client is told that it leaves"
         );
         let asked = |id: &usize| {
             let exchange = &self.exchanges[*id];

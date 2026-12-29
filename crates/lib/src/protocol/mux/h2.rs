@@ -1050,9 +1050,10 @@ pub struct ConnectionH2 {
     /// Whether a read met the end of the peer's stream: nothing is left to read,
     /// though epoll says READABLE again with every later edge of the socket.
     pub(super) input_ended: bool,
-    /// Whether the final GOAWAY this connection queued carried `NO_ERROR`.
-    /// Selects the lingering close's bounds ([`Self::linger_budget`]): one
-    /// that answers a protocol error or a flood lingers only briefly.
+    /// Whether the final GOAWAY this connection queued ends a drain: it carried
+    /// `NO_ERROR`, and no idle timeout sent it. Selects the lingering close's
+    /// bounds ([`Self::linger_budget`]): one that answers a protocol error or a
+    /// flood, or that ends an idle connection, lingers only briefly.
     pub(super) graceful_goaway: bool,
 }
 /// Renders the peer address this connection snapshotted at construction,
@@ -2088,10 +2089,11 @@ impl ConnectionH2 {
     }
 
     /// The lingering close's wall-clock duration and byte budget. After a
-    /// final GOAWAY(NO_ERROR) the client may still be sending a request it is
-    /// owed an answer to, so the linger takes the listener's
+    /// GOAWAY(NO_ERROR) that ends a drain the client may still be sending a
+    /// request it is owed an answer to, so the linger takes the listener's
     /// `request_timeout` and [`LINGER_MAX_BYTES`]. After a GOAWAY carrying an
-    /// error code it only has to deliver that GOAWAY:
+    /// error code, or one that ends an idle connection
+    /// ([`Self::goaway_before_idle_close`]), it only has to deliver that GOAWAY:
     /// [`ERROR_GOAWAY_LINGER_TIMEOUT`] (never more than `request_timeout`)
     /// and [`ERROR_GOAWAY_LINGER_MAX_BYTES`].
     fn linger_budget(&self) -> (Duration, usize) {
@@ -6406,18 +6408,6 @@ impl ConnectionH2 {
     /// leaves the peer holding only the advisory `2^31-1` GOAWAY, which says
     /// nothing about which streams were processed (sozu-proxy/sozu#1647).
     ///
-    /// A stream whose opening field block is still arriving is
-    /// excluded: it is `StreamState::Idle`, it never reached a backend, and
-    /// the peer may retry it. `create_stream` already counted it in
-    /// `H2StreamTable::highest_peer_stream_id` when its HEADERS frame header
-    /// arrived. Every stream `create_stream` accepted before it has a lower
-    /// id (RFC 9113 §5.1.1, enforced by `handle_header_state` against
-    /// `Self::last_stream_id`), and none can be accepted after it while the
-    /// block is open (§6.10), so every stream sozu may have acted on is below
-    /// it: the reported id is the one two below it (the previous odd id, or
-    /// 0). A higher id counted in `highest_peer_stream_id` can only be a
-    /// refused stream, which sozu did not act on either.
-    ///
     /// A connection already in `H2State::GoAway` or `H2State::Error` has
     /// sent (or failed to send) its final GOAWAY and gets no second one.
     pub fn goaway_before_forced_close<L>(&mut self, context: &Context<L>) -> MuxResult
@@ -6431,6 +6421,55 @@ impl ConnectionH2 {
         if matches!(self.state, H2State::GoAway | H2State::Error) {
             return MuxResult::Continue;
         }
+        self.goaway_with_last_stream_id(H2Error::NoError, self.last_stream_acted_on(context))
+    }
+
+    /// RFC 9113 §6.8: the GOAWAY(NO_ERROR) of a client whose idle timeout
+    /// closes the connection. Answers whether one is queued: the caller then
+    /// writes it, and the connection lingers as after an error GOAWAY
+    /// (`Self::linger_budget`), since no answer is owed.
+    ///
+    /// It is the only GOAWAY of the connection, unless a soft stop sent its
+    /// advisory one before. A request that crosses it has a higher id than the
+    /// one it reports, so the client may send it again elsewhere.
+    ///
+    /// None for a client whose preface or SETTINGS are still to come: the
+    /// SETTINGS of this side, which come before anything else (§3.4), have not
+    /// left. None behind another final GOAWAY.
+    pub fn goaway_before_idle_close<L>(&mut self, context: &Context<L>) -> bool
+    where
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        debug_assert!(
+            self.position.is_server(),
+            "only the timeout of a client closes a session"
+        );
+        if self.awaits_client_settings() || matches!(self.state, H2State::GoAway | H2State::Error) {
+            return false;
+        }
+        let result =
+            self.goaway_with_last_stream_id(H2Error::NoError, self.last_stream_acted_on(context));
+        self.graceful_goaway = false;
+        matches!(result, MuxResult::Continue)
+    }
+
+    /// The last stream that sozu may have acted on, for a final GOAWAY.
+    ///
+    /// A stream whose opening field block is still arriving is
+    /// excluded: it is `StreamState::Idle`, it never reached a backend, and
+    /// the peer may retry it. `create_stream` already counted it in
+    /// `H2StreamTable::highest_peer_stream_id` when its HEADERS frame header
+    /// arrived. Every stream `create_stream` accepted before it has a lower
+    /// id (RFC 9113 §5.1.1, enforced by `handle_header_state` against
+    /// `Self::last_stream_id`), and none can be accepted after it while the
+    /// block is open (§6.10), so every stream sozu may have acted on is below
+    /// it: the reported id is the one two below it (the previous odd id, or
+    /// 0). A higher id counted in `highest_peer_stream_id` can only be a
+    /// refused stream, which sozu did not act on either.
+    fn last_stream_acted_on<L>(&self, context: &Context<L>) -> StreamId
+    where
+        L: ListenerHandler + L7ListenerHandler,
+    {
         let highest = self.stream_table.highest_peer_stream_id();
         let last_stream_id = match self.stream_of_the_arriving_header_block() {
             Some(stream_id)
@@ -6448,7 +6487,7 @@ impl ConnectionH2 {
             last_stream_id <= highest && (last_stream_id == 0 || last_stream_id & 1 == 1),
             "the final GOAWAY reports 0 or a peer-initiated id no higher than any observed"
         );
-        self.goaway_with_last_stream_id(H2Error::NoError, last_stream_id)
+        last_stream_id
     }
 
     fn goaway_with_last_stream_id(
@@ -9961,6 +10000,19 @@ impl<Front: transport::Transport> H2Shell<Front> {
     {
         let result = self.core.goaway_before_forced_close(context);
         self.settled(result)
+    }
+
+    /// [`ConnectionH2::goaway_before_idle_close`], settled.
+    ///
+    /// Reaches `ConnectionH2::force_disconnect` through the
+    /// serialisation-failure arm of the final GOAWAY.
+    pub fn goaway_before_idle_close<L>(&mut self, context: &Context<L>) -> bool
+    where
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        let is_queued = self.core.goaway_before_idle_close(context);
+        self.settle();
+        is_queued
     }
 
     /// [`ConnectionH2::expire_settings_ack`], settled.
@@ -26769,7 +26821,8 @@ pub(super) mod tests {
     // `BackpressuredTlsSocket` — inherits `SocketHandler::socket_close`'s EMPTY
     // trait default, so to all of them the real seam and a no-op are the same
     // thing. `FrontRustls` is the only implementation in the tree that
-    // overrides it, which is why the test below has to build one.
+    // overrides it, which is why the test below has to build one. The seam has
+    // other witnesses since: the test below names them.
     //
     // And the assertion has to be on the ALERT, not on a FIN. That distinction
     // is the whole point of the alert: rustls answers `Ok(0)` from its reader
@@ -26781,39 +26834,23 @@ pub(super) mod tests {
     // still closes the socket.
 
     /// The frontend idle timeout on a server H2 connection makes the peer
-    /// receive a TLS close_notify alert.
+    /// receive a GOAWAY(NO_ERROR), then a TLS close_notify alert behind it.
     ///
     /// The route is the production one and the whole of it:
-    /// `Mux::timeout` -> `Mux::delay_close_for_frontend_flush` ->
-    /// `Connection::initiate_close_notify` ->
-    /// `H2Shell::initiate_close_notify` -> `begin_tls_close` ->
-    /// `FrontRustls::socket_close` -> `send_close_notify`.
+    /// `Mux::timeout` -> `Connection::goaway_before_idle_close` ->
+    /// `H2Shell::writable` -> `H2Shell::flush_output_to_socket` ->
+    /// `FrontRustls::socket_write_then_close` -> `send_close_notify`, which queues
+    /// the alert behind the GOAWAY and writes both at once.
     ///
-    /// `Mux::delay_close_for_frontend_flush` is the SOLE caller of
-    /// `Connection::initiate_close_notify`, and it is itself called from four
-    /// sites in `Mux::ready_inner` and this one in `Mux::timeout_inner`.
-    /// `Mux::shutting_down` is not among them: it drives frontend I/O and can
-    /// flush records the alert has already generated, but it never asks for
-    /// one. The timeout is chosen over the four `ready_inner` sites only
-    /// because they need a `dyn ProxySession` and a `dyn L7Proxy`; the seam
-    /// under test is the same on all five.
+    /// It no longer goes through `H2Shell::begin_tls_close`, which this test was
+    /// written for: the idle timeout had nothing but the alert to send then. With
+    /// `{}` for a body, `a_client_that_says_goodbye_over_tls_is_let_go_at_once` fails,
+    /// with two tests of the lingering close.
     ///
-    /// The flush is `Connection::flush_output_buffer` — the same call
-    /// `Mux::shutting_down_inner` makes for exactly this purpose, on a
-    /// connection whose output queue is empty so nothing but the alert reaches
-    /// the wire. `FrontRustls::socket_write(&[])` takes its "flush pending TLS
-    /// records even if no application data was written" block, which is what
-    /// hands the record to `write_tls`.
-    ///
-    /// TO SEE THIS RED: replace the body of `H2Shell::begin_tls_close`
-    /// with `{}`. rustls is then never asked for the alert, `tls_wants_write()`
-    /// answers false, `initiate_close_notify` returns false and the flush has
-    /// nothing to push, so this test fails on `the peer must decrypt a TLS
-    /// close_notify alert`. Measured: `1114 passed; 1 failed` — this test and
-    /// nothing else, which is what a hole this complete looks like once it has
-    /// exactly one witness. Note `close_notify_sent` is still set by the
-    /// mutant, so no assertion on that flag could discriminate — only the
-    /// bytes the peer receives can.
+    /// TO SEE THIS RED: drop `send_close_notify` from
+    /// `FrontRustls::write_plaintext_then_close` (no alert comes), or the call of
+    /// `Connection::goaway_before_idle_close` from `Mux::timeout_inner` (no GOAWAY
+    /// comes).
     #[test]
     fn a_frontend_timeout_makes_the_peer_receive_a_tls_close_notify() {
         use std::io::Read as _;
@@ -26838,7 +26875,7 @@ pub(super) mod tests {
             router: Router::new(Duration::from_secs(30), Duration::from_secs(30)),
             // No streams at all, so the per-stream loop leaves `should_close`
             // true and `should_write` false, which is the only combination
-            // that reaches `delay_close_for_frontend_flush`.
+            // that asks for the GOAWAY.
             context: test_context(&pool),
             session_ulid: Ulid::generate(),
             timeouts: crate::protocol::mux::MuxTimeouts::new(
@@ -26903,13 +26940,12 @@ pub(super) mod tests {
              and WouldBlock for neither — so this is the assertion a FIN \
              cannot satisfy"
         );
-        assert!(
-            received.is_empty(),
-            "nothing but the alert may reach the peer on this path: decrypted \
-             plaintext here would mean the connection also wrote a frame after \
-             asking rustls to close, which RFC 8446 §6.1 has the peer discard \
-             ({} bytes)",
-            received.len()
+        assert_eq!(
+            received,
+            [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            "GOAWAY(NO_ERROR, 0), and nothing else, comes before the alert: a \
+             frame written after it is one that RFC 8446 §6.1 has the peer \
+             discard"
         );
         assert_eq!(
             result,
