@@ -1934,7 +1934,7 @@ impl HttpAnswers {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use sozu_command::proto::command::CustomHttpAnswers;
 
@@ -3048,6 +3048,12 @@ mod tests {
             DefaultAnswer::Answer302 {
                 location: hostile(),
             },
+            DefaultAnswer::Answer303 {
+                location: hostile(),
+            },
+            DefaultAnswer::Answer307 {
+                location: hostile(),
+            },
             DefaultAnswer::Answer308 {
                 location: hostile(),
             },
@@ -3094,6 +3100,11 @@ mod tests {
             },
         ];
 
+        // A new built-in page that is not in the list above fails here.
+        let listed: BTreeSet<String> = all.iter().map(|a| u16::from(a).to_string()).collect();
+        let built_in: BTreeSet<String> = answers.listener_answers.keys().cloned().collect();
+        assert_eq!(listed, built_in, "every built-in page must be rendered");
+
         let mut pages = 0;
         for answer in all {
             let literals = matches!(
@@ -3109,7 +3120,10 @@ mod tests {
             );
             let body = body_of(&rendered);
             if body.is_empty() {
-                assert!(matches!(status, 301 | 302 | 308), "{status} has no body");
+                assert!(
+                    matches!(status, 301 | 302 | 303 | 307 | 308),
+                    "{status} has no body"
+                );
                 continue;
             }
             pages += 1;

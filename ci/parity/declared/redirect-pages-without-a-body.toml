@@ -1,0 +1,10 @@
+# The test that renders every built-in page listed them by hand, without 303 and 307, which
+# a frontend can answer since sozu-proxy/sozu#2190. Like the other redirects, these two have
+# no body.
+
+[[verdict]]
+was = "7f45ff672d"
+text = "assert!(matches!(status, 301 | 302 | 308))"
+now = "assert!(matches!(status, 301 | 302 | 303 | 307 | 308))"
+reason = "The test now renders 303 and 307 too, whose built-in pages have no body, like 301, 302 and 308. No other page may be without one, as before."
+agreed = ""
