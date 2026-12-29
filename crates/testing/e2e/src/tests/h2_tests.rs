@@ -8522,7 +8522,7 @@ fn try_h2_default_answer_502_spares_other_streams() -> State {
 
     drop(tls);
     stop.store(true, Ordering::Relaxed);
-    let _ = closer.join();
+    ended_cleanly("closing backend", closer.join());
     worker.soft_stop();
     let success = worker.wait_for_server_stop();
     for backend in backends.iter_mut() {
