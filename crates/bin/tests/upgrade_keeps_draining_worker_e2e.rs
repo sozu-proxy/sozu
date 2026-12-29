@@ -35,6 +35,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use sozu_lib::testing::provide_port;
+
 #[derive(Clone)]
 struct BackendBarrier(Arc<(Mutex<bool>, Condvar)>);
 
@@ -56,14 +58,6 @@ impl BackendBarrier {
         *released.lock().expect("lock backend barrier") = true;
         wake.notify_all();
     }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral port")
-        .local_addr()
-        .expect("local_addr")
-        .port()
 }
 
 /// Answer every request with an empty `200`, holding `/slow` until the test
@@ -167,7 +161,7 @@ fn upgrade_main_preserves_in_flight_worker_command_and_original_client_response(
     let (slow_received_tx, slow_received) = mpsc::channel();
     let backend_barrier = BackendBarrier::new();
     let backend_port = spawn_backend(slow_received_tx, backend_barrier.clone());
-    let front_port = free_port();
+    let front_port = provide_port();
 
     let config = format!(
         r#"

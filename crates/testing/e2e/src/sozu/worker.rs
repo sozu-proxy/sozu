@@ -1,8 +1,9 @@
 use std::{
     net::SocketAddr,
     os::unix::prelude::{AsRawFd, FromRawFd, IntoRawFd},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use mio::net::UnixStream;
@@ -26,7 +27,23 @@ use sozu_lib as sozu;
 use crate::port_registry::{
     attach_reserved_http_listener, attach_reserved_https_listener, attach_reserved_tcp_listener,
 };
-use crate::{sched::current_tid, sozu::command_id::CommandID};
+use crate::{
+    sched::{current_tid, run_queue_delay},
+    sozu::command_id::CommandID,
+};
+
+/// When a server had stopped, as its own thread saw it.
+///
+/// The kernel forgets a thread when it ends, so only the thread itself can give
+/// its total. A thread that joins it also wakes later: after the destructors of
+/// the thread's locals, and once it gets a CPU of its own.
+pub struct ServerEnd {
+    /// `Server::run` had returned and the server was dropped.
+    pub at: Instant,
+    /// What the thread had waited for a CPU since it started, see
+    /// [`run_queue_delay`].
+    pub run_queue_delay: Duration,
+}
 
 /// Handle to a detached thread where a Sozu worker runs
 pub struct Worker {
@@ -41,6 +58,8 @@ pub struct Worker {
     /// Kernel id of the thread running the server, for
     /// [`run_queue_delay`](crate::sched::run_queue_delay).
     pub server_tid: Option<i32>,
+    /// Set once the server has stopped, never if its thread panicked.
+    pub server_end: Arc<OnceLock<ServerEnd>>,
 }
 
 /// Used to remove the CLOEXEC flag of socket
@@ -249,6 +268,8 @@ impl Worker {
 
         println!("Setting up logging");
 
+        let server_end = Arc::new(OnceLock::new());
+        let thread_server_end = server_end.clone();
         let (tid_tx, tid_rx) = std::sync::mpsc::sync_channel(1);
         let server_job = thread::spawn(move || {
             let _ = tid_tx.send(current_tid());
@@ -279,6 +300,14 @@ impl Worker {
                 server.replace_system_roots(roots);
             }
             server.run();
+            drop(server);
+            // In this order, `at` covers every wait that the total counts.
+            let run_queue_delay = run_queue_delay(&[current_tid()]);
+            let at = Instant::now();
+            let _ = thread_server_end.set(ServerEnd {
+                at,
+                run_queue_delay,
+            });
             println!("{thread_name} STOPPED");
         });
 
@@ -292,6 +321,7 @@ impl Worker {
             command_id: CommandID::new(),
             server_job,
             server_tid: tid_rx.recv().ok().flatten(),
+            server_end,
         }
     }
 

@@ -1186,7 +1186,7 @@ frontend reads go away.
 
 ### readable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:10176-10180
+```rust crates/lib/src/protocol/mux/h2.rs:10179-10183
 pub fn readable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1376,7 +1376,7 @@ each CONTINUATION frame's payload has actually been read, not derived from a
 
 ### writable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:10363-10367
+```rust crates/lib/src/protocol/mux/h2.rs:10366-10370
 pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1567,11 +1567,13 @@ A SETTINGS frame that arrives while the socket is full makes one more copy. The
 peer holds what it reads behind the acknowledgement to the new values (RFC 9113
 §6.5.3), so `ConnectionH2::queue_parked_frames` first has the queue adopt every
 frame the parked stream had encoded under the old ones. The acknowledgement
-then leaves behind them, as it does in HAProxy's ring.
+then leaves behind them, as it does in HAProxy's ring. This copy is bounded by
+what one stream buffer encodes to, and no second one follows before the queue has
+drained: until then no stream gets a new frame.
 
-The copy is bounded by one frame or one header block and happens only on a
-partial write. HAProxy owns its in-flight bytes by copying every frame into
-its `mbuf` ring (`h2c_ack_settings`, `h2c_send_ping` append with `br_tail`),
+The copy of a cut frame is bounded by one frame or one header block and happens
+only on a partial write. HAProxy owns its in-flight bytes by copying every frame
+into its `mbuf` ring (`h2c_ack_settings`, `h2c_send_ping` append with `br_tail`),
 or by swapping a whole stream buffer into the ring in `h2s_make_data`'s
 zero-copy path; `h2` holds an in-flight DATA payload by value in
 `FramedWrite`'s `Encoder::next` until it is written, its `Bytes` reference
@@ -1586,8 +1588,10 @@ Reading is independent of the queue, but bounded by it: past one buffer of
 queued output (`output_read_cap`, the size of `zero`) the peer is not reading
 what it asked for, so `poll_read_target` withdraws READABLE until
 `consume_output` drains the queue below the cap — HAProxy's
-`H2_CF_DEM_MROOM`. The rest of a cut stream frame does not count
-(`output_is_full`): it can take a whole buffer, and the peer sent nothing for it.
+`H2_CF_DEM_MROOM`. The stream frames that the queue adopted, the rest of a cut
+one or those in front of a SETTINGS acknowledgement, do not count
+(`output_is_full`, `H2Output::overhead_len`): they can take a whole buffer, and the
+peer sent nothing for them.
 Nothing more is written to a backend that hangs up: `Connection::drop_output`
 drops its queue, so that the rest of a response it had sent is still read.
 
@@ -1885,7 +1889,7 @@ invariant 26 for why the trailing urgency buckets are the ones that suffer.
 
 ### flush_output_to_socket()
 
-```rust crates/lib/src/protocol/mux/h2.rs:9653
+```rust crates/lib/src/protocol/mux/h2.rs:9656
 fn flush_output_to_socket(&mut self) -> bool {
 ```
 

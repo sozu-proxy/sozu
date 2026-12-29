@@ -33,17 +33,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use sozu_lib::testing::provide_port;
+
 /// How long the backend holds `/slow` before answering: well past the default
 /// 1 s `ctl_command_timeout`.
 const SLOW_RESPONSE_DELAY: Duration = Duration::from_secs(8);
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral port")
-        .local_addr()
-        .expect("local_addr")
-        .port()
-}
 
 /// Answer every request with an empty `200`, after `SLOW_RESPONSE_DELAY` for
 /// `/slow`. Reports on `slow_received` when a `/slow` request arrives.
@@ -123,7 +117,7 @@ fn soft_shutdown_reports_success_after_the_drain() {
     let pid_file = temp.path().join("sozu.pid");
     let (slow_received_tx, slow_received) = mpsc::channel();
     let backend_port = spawn_backend(slow_received_tx);
-    let front_port = free_port();
+    let front_port = provide_port();
 
     // No `ctl_command_timeout`: the CLI runs with its 1 s default.
     let config = format!(
