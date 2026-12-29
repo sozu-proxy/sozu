@@ -172,6 +172,9 @@ pub struct World {
     /// The workers that the main process finds dead as it reads the orders of this turn,
     /// and that it had to take for alive until then.
     unproven: BTreeSet<WorkerId>,
+    /// The workers whose link the main process that left in this turn had closed. The
+    /// new one closes it again, and is owed nothing.
+    closed: BTreeSet<WorkerId>,
     /// Until when the main process launches no worker by itself.
     pause: Option<Duration>,
     /// How many pauses in a row are due to workers that could not start.
@@ -262,6 +265,7 @@ impl World {
             dying: BTreeSet::new(),
             cut_off: BTreeSet::new(),
             unproven: BTreeSet::new(),
+            closed: BTreeSet::new(),
             pause: None,
             false_starts: 0,
             were_there: BTreeSet::new(),
@@ -411,6 +415,7 @@ impl World {
         self.doubts = std::mem::replace(&mut self.unsettled, self.hub.unsettled());
         self.check_pace(began);
         self.conclude(began, false);
+        self.closed.clear();
         let successor = (flow == ControlFlow::Break(true)).then(|| self.replace_main());
         for fd in self.machine.handed_over.take() {
             // It is closed when its client has left since.
@@ -484,6 +489,9 @@ impl World {
             "the main process is replaced while it is told to stop"
         );
         assert_eq!(self.hub.boot_generation, old.boot_generation + 1);
+        let sessions = old.workers.values();
+        let closed = sessions.filter(|session| session.channel_close_handled);
+        self.closed = closed.map(|session| session.id).collect();
         close_descriptors(&mut old);
         let is_busy = self.history.open_entries().next().is_some();
         sometimes!(is_busy, MAIN_UPGRADED);
@@ -515,7 +523,9 @@ impl World {
                 // A wait cut short reports nothing. The main process still finds that a
                 // worker has left when it writes to it, and then reads its last answers.
                 let has_ended = session.channel.readiness.is_hup();
-                (is_interrupted && !has_ended) || (successor.is_some() && !reported.contains(token))
+                let is_unheard = successor.is_some() && !reported.contains(token);
+                // It comes back by itself to a link whose end it has seen.
+                (is_interrupted && !has_ended) || (is_unheard && !self.closed.contains(&session.id))
             })
             .map(|(_, session)| self.machine.number(session.id))
             .collect();
@@ -696,9 +706,9 @@ impl World {
             }
             RequestType::UpgradeWorker(_) if self.stop.is_some() => return Waiting::TurnedAway,
             RequestType::UpgradeWorker(worker) => {
-                if self.doubts.upgrades_to_retry.contains(worker) {
+                if let Some(replacement) = self.doubts.unfenced_replacements.get(worker) {
                     // It looks for the replacement that it had to kill.
-                    self.unproven.clear();
+                    self.unproven.remove(replacement);
                 }
                 return Waiting::Upgrade(self.upgrade_of(*worker, now));
             }
@@ -862,7 +872,8 @@ impl World {
             // It reads the last answers first. It sees the end in its next turn, or at
             // once if it had something to write to this worker.
             let has_spoken = !is_unread && std::mem::take(&mut worker.has_spoken);
-            if !session.channel_close_handled && (!is_gone || is_unread || has_spoken) {
+            let is_closed = session.channel_close_handled || self.closed.contains(&session.id);
+            if !is_closed && (!is_gone || is_unread || has_spoken) {
                 open.insert(number);
             }
             for order in &self.history.orders[first..] {
