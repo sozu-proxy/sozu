@@ -39,17 +39,10 @@ use nix::{
     sys::signal::{Signal, kill},
     unistd::Pid,
 };
+use sozu_lib::testing::provide_port;
 
 /// Enough records to leave some in the 4096-byte buffer of a `file://` target.
 const REQUESTS: usize = 27;
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral port")
-        .local_addr()
-        .expect("local_addr")
-        .port()
-}
 
 /// Answer every request with an empty `200` and close the connection.
 fn spawn_backend() -> u16 {
@@ -130,7 +123,7 @@ fn sigterm_to_master_and_worker_flushes_every_access_log_record() {
     let config_path = temp.path().join("config.toml");
     let access_log = temp.path().join("access.log");
     let backend_port = spawn_backend();
-    let front_port = free_port();
+    let front_port = provide_port();
 
     let config = format!(
         r#"
