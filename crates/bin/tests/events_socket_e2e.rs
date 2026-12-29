@@ -45,6 +45,7 @@ use prost::Message;
 use sozu_command_lib::proto::command::{
     BackendEvent, EventKind, Response, ResponseContent, response_content::ContentType,
 };
+use sozu_lib::testing::provide_port;
 
 /// Long enough for a one-second probe interval plus scheduling jitter.
 const TRANSITION_TIMEOUT: Duration = Duration::from_secs(25);
@@ -228,14 +229,9 @@ fn the_events_socket_publishes_backend_transitions_with_cluster_tags() {
 
     // Owned by the test: dropping it takes the backend down, re-binding brings
     // it back. Bound before sozu starts so the first probe succeeds.
-    let backend = TcpListener::bind("127.0.0.1:0").expect("bind the backend");
-    let backend_port = backend.local_addr().expect("backend addr").port();
-    let proxy_port = {
-        let probe = TcpListener::bind("127.0.0.1:0").expect("reserve a proxy port");
-        let port = probe.local_addr().expect("proxy addr").port();
-        drop(probe);
-        port
-    };
+    let backend_port = provide_port();
+    let backend = TcpListener::bind(("127.0.0.1", backend_port)).expect("bind the backend");
+    let proxy_port = provide_port();
 
     let config = format!(
         r#"
