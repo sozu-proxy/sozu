@@ -353,30 +353,23 @@ every window but exceeds it cumulatively — is what catches a window that
 stopped advancing, which is the false-positive half of the CVE control
 and the failure mode a frozen clock produces.
 
-**A wall-clock budget is quantised — spend the quantum, do not round it.**
-`test_issue_810_timeout` asserted that a soft-stop with one idle
-keep-alive session completes inside 100 ms, repeated 100 times, one
-breach failing the run. It reddened on GitHub runners while every failing
-iteration still reported a correct proxy exchange (#1376). 100 ms is not
-a margin here, it is exactly one tick of the two grids the shutdown path
-runs on: `Server::reset_loop_time_and_get_timeout` clamps the poll
-timeout to a 100 ms `shutdown_tick` while `shutting_down.is_some()` and
-`shut_down_sessions` runs once per loop iteration, so any iteration after
-the first costs up to a full 100 ms `poll()` block; and the timer wheel's
-default `tick_ms` is 100 ms with `duration_to_tick` rounding to the
-NEAREST tick, displacing a timer-driven step by
-`(delay_ms + tick_ms / 2) mod tick_ms` ∈ `[0, 99]` ms. The budget is now
-`ISSUE_810_SHUTDOWN_BUDGET`, three ticks — one for the re-poll, one for
-grid displacement, one for scheduler slack on a contended 4-vCPU host —
-and it is still 1/33 of `DEFAULT_REQUEST_TIMEOUT` and 1/200 of
-`DEFAULT_FRONT_TIMEOUT`, so it keeps discriminating what issue 810 is
-about: a shutdown that waits for a session timeout misses it by two
-orders of magnitude, not by a tick. Derive such a bound from the
-mechanism's own quantum; a number raised until CI goes green tells you
-nothing about what it still catches. The same commit asserts the four
-exchange counters that iteration printed and never checked, so an
-iteration where the client never got its response can no longer be timed
-as if it had.
+**A budget must time the proxy, not the host.** `test_issue_810_timeout`
+gives a soft stop with one idle keep-alive session 300 ms
+(`ISSUE_810_SHUTDOWN_BUDGET`), a hundred times in a row. It used to compare
+the raw time until the worker thread was joined, and failed on a loaded host.
+In 1100 stops measured on 2026-12-29, the worker closed the session on the
+turn that read the order every time, so no stop waited for a 100 ms turn
+(`CLOSING_TICK`, `crates/lib/src/turn.rs`). The time went to about 40 ms of
+CPU work after the stop, and to the wait for a CPU to do it: both ends of the
+command channel erase two buffers of 1 MB when they are dropped, byte by byte
+in a build without optimization. The clock now stops when the worker has
+dropped its `Server`, and what it waited for a CPU is taken out
+(`crates/testing/e2e/src/sched.rs`). A thread that ends takes its
+statistics with it, so the worker reports its own total (`ServerEnd`,
+`crates/testing/e2e/src/sozu/worker.rs`). Before you raise such a budget,
+split the time in CPU, run-queue wait and blocked wait: only the last one can
+be a wait of Sōzu. The test also asserts the four counters of the exchange,
+or an iteration whose client got no response would be timed as if it had.
 
 **A deadline needs an event to be observed.** A deadline evaluated inside
 `readable()` and `writable()` only is never re-examined on a silent

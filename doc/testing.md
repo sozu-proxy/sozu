@@ -1152,6 +1152,8 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   the round trip less that wait instead: `run_queue_delay` (`crates/testing/e2e/src/sched.rs`)
   sums it per thread from `/proc/self/task/<tid>/schedstat`, and
   `Worker::server_tid`, `BackendHandle::tid` and `current_tid` name the threads.
+  A thread that has ended has no statistics left: `Worker::server_end` holds
+  those of a worker that stopped (`try_issue_810_timeout`).
   `try_backend_stop` (`test_issue_806`) is the worked example. A blocked wait (a
   sleep, a timer, a pending connect) is not run-queue time and stays measured.
 - **Know what e2e cannot reach, and write it down.** Some code is unreachable
