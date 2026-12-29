@@ -47,7 +47,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/1, reused connections](#http1-reused-connections) | 31 | 31 | 24 |  | 2 |
 | [HTTP/1, timeouts and closing](#http1-timeouts-and-closing) | 67 | 58 | 40 |  | 3 |
 | [HTTP/2, frames and preface](#http2-frames-and-preface) | 37 | 60 | 20 | 5 | 2 |
-| [HTTP/2, settings](#http2-settings) | 10 | 11 | 4 |  | 3 |
+| [HTTP/2, settings](#http2-settings) | 11 | 11 | 4 |  | 4 |
 | [HPACK](#hpack) | 25 | 47 | 8 | 1 |  |
 | [HTTP/2, reading headers](#http2-reading-headers) | 50 | 74 | 31 | 1 | 5 |
 | [HTTP/2, bodies](#http2-bodies) | 22 | 16 | 32 |  | 1 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1371 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1372 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -886,6 +886,7 @@ What each side announces, and when it applies.
 | A SETTINGS frame may hold 64 entries, and one more ends the connection with FRAME_SIZE_ERROR<br><sub>`sozu_e2e::tests::h2_security_tests::e2e_h2_flood_settings_entries_cap`</sub><br><sub>`sozu_lib::protocol::mux::parser::tests::test_settings_frame_at_cap_accepted`</sub><br><sub>`sozu_lib::protocol::mux::parser::tests::test_settings_frame_over_cap_rejected`</sub> | 2 | 1 |  |  |
 | A SETTINGS entry with an unknown identifier is ignored, and counts as a glitch<br><sub>**Gap:** No test of the initial state. `mux::h2::tests::an_unknown_setting_is_ignored_and_counts_as_a_glitch` proves it since.</sub> |  |  |  |  |
 | The header table size a peer asks for is capped at the configured h2_max_header_table_size<br><sub>**Gap:** No test of the initial state. `mux::h2::tests::the_header_table_that_a_peer_asks_for_is_capped` proves it since.</sub> |  |  |  |  |
+| SETTINGS that a client sends while its socket is full do not cut a response whose backend has already closed<br><sub>**Gap:** No test of the initial state. `mux::tests::settings_do_not_cut_the_response_of_a_backend_that_hung_up` proves it since.</sub> |  |  |  |  |
 
 ## HPACK
 

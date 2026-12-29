@@ -61,3 +61,8 @@ gap = "No test of the initial state. `mux::h2::tests::an_unknown_setting_is_igno
 name = "The header table size a peer asks for is capped at the configured h2_max_header_table_size"
 tests = []
 gap = "No test of the initial state. `mux::h2::tests::the_header_table_that_a_peer_asks_for_is_capped` proves it since."
+
+[[behaviour]]
+name = "SETTINGS that a client sends while its socket is full do not cut a response whose backend has already closed"
+tests = []
+gap = "No test of the initial state. `mux::tests::settings_do_not_cut_the_response_of_a_backend_that_hung_up` proves it since."
