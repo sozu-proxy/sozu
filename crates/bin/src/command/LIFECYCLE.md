@@ -104,7 +104,11 @@ turn:
   in-flight requests with synthetic
   failures (`CommandHub::on_worker_channel_closed`). A repeated close finds
   no route left, because a synthetic failure is a terminal answer and a
-  `Stopped` worker is never sent another request. Each task turns them into the
+  `Stopped` worker is never sent another request. The old worker of an
+  `upgrade --worker` gets no broadcast either once it answered its `SoftStop`
+  with `Ok` (`WorkerSession::soft_stop_finished`): it exits without reading its
+  channel again, and an order sent before the main sees that channel close would
+  fail. While it drains it still gets them. Each task turns these failures into the
   client answer it would give a real rejection: an old worker that closes
   before answering the `SoftStop` of an `upgrade --worker` fails that
   upgrade (§4).

@@ -2924,7 +2924,10 @@ impl Server {
 
     fn receives_broadcast(worker: &WorkerSession, startup_workers: &HashSet<WorkerId>) -> bool {
         match worker.run_state {
-            RunState::Running | RunState::Stopping => true,
+            RunState::Running => true,
+            // It drains its sessions until it says that it is done. An order sent
+            // after that would fail: nobody is left to answer it.
+            RunState::Stopping => !worker.soft_stop_finished,
             RunState::NotAnswering => startup_workers.contains(&worker.id),
             RunState::Stopped => false,
         }
@@ -6720,6 +6723,59 @@ pub(super) mod tests {
         );
         assert!(fixture.client_peer.read_message().is_err());
         assert!(fixture.new_child.0.try_wait().expect("try_wait").is_none());
+    }
+
+    /// The old worker of an upgrade takes orders while it drains its sessions, and none
+    /// after its `Ok` to the `SoftStop`: it exits without reading them, so a query that
+    /// follows the upgrade failed with "worker 7 closed before answering" when it came
+    /// before the end of the command channel.
+    ///
+    /// TO SEE THIS RED: in `Server::receives_broadcast`, answer `true` for every
+    /// `RunState::Stopping` worker.
+    #[test]
+    fn a_query_after_a_worker_upgrade_does_not_wait_for_the_worker_that_left() {
+        use sozu_command_lib::proto::command::{ClusterHashes, QueryClustersHashes};
+
+        let mut fixture = upgrade_readiness_fixture();
+        let hub = &mut fixture.hub;
+        next_listener_handoff_order(hub, &mut fixture._new_side);
+        let query = RequestType::QueryClustersHashes(QueryClustersHashes {});
+        let hashes = |id: &str| WorkerResponse {
+            content: Some(ContentType::ClusterHashes(ClusterHashes::default()).into()),
+            ..status_answer(id, ResponseStatus::Ok)
+        };
+        hub.handle_worker_response(8, status_answer(&fixture.readiness_id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+        let soft_stop = next_listener_handoff_order(hub, &mut fixture.old_side);
+        let (client_token, mut client_peer) = register_observable_client(hub);
+
+        for draining in [true, false] {
+            if !draining {
+                hub.handle_worker_response(7, status_answer(&soft_stop.id, ResponseStatus::Ok));
+                hub.finish_ready_tasks(Instant::now());
+                assert_eq!(
+                    worker_state(&hub.server, 7),
+                    Some(RunState::Stopping),
+                    "the main has not seen the end of the old worker"
+                );
+            }
+            let (server, client) = hub.get_client_mut(&client_token).expect("client");
+            server.handle_client_request(client, query.to_owned().into());
+            let to_new = next_listener_handoff_order(hub, &mut fixture._new_side);
+            assert_eq!(to_new.content.request_type.as_ref(), Some(&query));
+            hub.handle_worker_response(8, hashes(&to_new.id));
+            let to_old = drain_worker_requests(&mut hub.server, &mut fixture.old_side);
+            assert_eq!(to_old.len(), usize::from(draining), "{to_old:?}");
+            for order in to_old {
+                hub.handle_worker_response(7, hashes(&order.id));
+            }
+            hub.finish_ready_tasks(Instant::now());
+            flush_client_responses(hub, client_token, &mut client_peer);
+            let progress = client_peer.read_message().expect("the query is accepted");
+            assert_eq!(progress.status(), ResponseStatus::Processing);
+            let answer = client_peer.read_message().expect("the query is over");
+            assert_eq!(answer.status(), ResponseStatus::Ok, "{answer:?}");
+        }
     }
 
     #[test]

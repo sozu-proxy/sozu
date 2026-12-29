@@ -923,6 +923,10 @@ pub struct WorkerSession<S: ChannelStream = MioUnixStream> {
     /// The main ordered this worker to stop: its end is no event of its own
     /// (`Server::announce_dead_worker`, `crates/bin/src/command/server/workers.rs`).
     pub(super) stop_requested: bool,
+    /// The worker answered its `SoftStop` with `Ok`: it exits and reads no other
+    /// order. Never part of a snapshot: a main started by an upgrade learns it from
+    /// the end of the command channel.
+    pub(super) soft_stop_finished: bool,
     pub token: Token,
 }
 
@@ -1104,6 +1108,7 @@ impl<S: ChannelStream> PausedWorkerSession<S> {
             listener_handoff_recovery: None,
             channel_close_handled: false,
             stop_requested: self.stop_requested,
+            soft_stop_finished: false,
             token: self.token,
         })
     }
@@ -1214,6 +1219,7 @@ impl<S: ChannelStream> WorkerSession<S> {
             listener_handoff_recovery: None,
             channel_close_handled: false,
             stop_requested: false,
+            soft_stop_finished: false,
             token,
         }
     }

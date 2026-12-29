@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:order-after-worker-upgrade -->
+
+### Fixed
+
+- A command sent right after `sozu upgrade --worker` no longer fails with `worker N closed before answering`, where `N` is the worker that was replaced. That worker still received orders between the end of its soft stop and the end of its process, and answered none of them.
+
 <!-- changelog-slot:goaway-of-an-idle-client -->
 
 ### Fixed
