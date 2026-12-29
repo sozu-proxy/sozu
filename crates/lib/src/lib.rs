@@ -1381,6 +1381,8 @@ pub enum ProxyError {
     AddFrontend(ListenerError),
     #[error("could not remove frontend: {0}")]
     RemoveFrontend(ListenerError),
+    #[error("could not replace frontend: {0}")]
+    ReplaceFrontend(RouterError),
     #[error("could not add certificate: {0}")]
     AddCertificate(CertificateResolverError),
     #[error("could not remove certificate: {0}")]
@@ -1409,8 +1411,8 @@ pub enum ProxyError {
     /// the worker over the IPC channel without going through the TOML
     /// path (e.g. via `sozu frontend http add`).
     #[error(
-        "HSTS is only valid on HTTPS frontends; rejecting AddHttpFrontend with hsts.enabled = \
-         true on address {0:?} (RFC 6797 §7.2)"
+        "HSTS is only valid on HTTPS frontends; rejecting an HTTP frontend that carries hsts on \
+         address {0:?} (RFC 6797 §7.2)"
     )]
     HstsOnPlainHttp(SocketAddr),
     /// A TCP `AddTcpFrontend` would corrupt this listener's SNI/ALPN

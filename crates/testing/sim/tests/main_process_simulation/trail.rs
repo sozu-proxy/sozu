@@ -53,6 +53,7 @@ fn verb_of(request: &RequestType) -> Option<&'static str> {
         RequestType::RemoveBackend(_) => "backend_removed",
         RequestType::AddHttpFrontend(_) => "http_frontend_added",
         RequestType::RemoveHttpFrontend(_) => "http_frontend_removed",
+        RequestType::ReplaceHttpFrontend(_) => "http_frontend_replaced",
         RequestType::AddTcpFrontend(_) => "tcp_frontend_added",
         RequestType::RemoveTcpFrontend(_) => "tcp_frontend_removed",
         RequestType::AddUdpFrontend(_) => "udp_frontend_added",

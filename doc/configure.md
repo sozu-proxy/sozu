@@ -42,22 +42,99 @@ the names. When that takes longer than `ctl_command_timeout` (1 second by
 default), `sozu reload` fails with a timeout although the reload goes on: raise
 that key, or give the command a longer `--timeout`, in milliseconds.
 
-A reload sends the listeners and the clusters of the file. It removes nothing
-that the file no longer holds, it does not apply again a frontend that is
-already there, even when its settings changed in the file (see
-[Rule order within `PRE` and `POST`](#rule-order-within-pre-and-post)),
-and it changes nothing in a running listener but its client authentication (see
-"Refreshing CRLs and CAs"). The global parameters keep the values they had at
-the start, except that `disable_cluster_metrics = true` in the file that is read
-also applies to the running workers.
+A reload sends the listeners and the clusters of the file, with their frontends and
+their backends. It removes nothing that the file no longer holds. It changes nothing in
+a running listener but its client authentication (see "Refreshing CRLs and CAs"). An
+`http` or `https` frontend that differs in the file is replaced (see
+[below](#frontends-on-a-reload)); a `tcp` or `udp` one that is already there is left as
+it is. The global parameters keep the values they had at the start, except that
+`disable_cluster_metrics = true` in the file that is read also applies to the running
+workers.
 
 `sozu reload --file <path>` does not change which file a plain `sozu reload`
 reads. A plain `sozu reload` that follows it applies the file of the start
-again: the clusters of that file take back the settings they have there, and the
-clusters that only `<path>` holds stay. One case differs. If a health check in
+again: the clusters of that file, and their `http` and `https` frontends, take back the
+settings they have there, and the clusters that only `<path>` holds stay. One case
+differs. If a health check in
 `<path>` has a header with a `value_file`, that file becomes the configuration
 in use once the workers have confirmed the headers: a plain `sozu reload` then
 reads `<path>`, and a worker started later takes its global parameters from it.
+
+#### Frontends on a reload
+
+For each `http` and `https` frontend of the file, named by its address, hostname, path,
+method and header predicates, a reload does this:
+
+| The running Sōzu has                              | The reload                                                       |
+|---------------------------------------------------|------------------------------------------------------------------|
+| no such frontend                                  | adds it                                                          |
+| the same one                                      | sends nothing                                                    |
+| one with other settings, or on another cluster    | replaces it (see [Replacing a frontend](#replacing-a-frontend))  |
+| one at another `position`                         | leaves it as it is, its other settings included, and says so     |
+
+- **The file wins over a command.** A change that a command made to a frontend of the
+  file is lost at the next reload. **A `required_auth` that only a command added is
+  dropped, and the frontend is open again**, whatever the reload was for: a new CRL, a
+  new backend. Write in the file what must stay. A frontend that the file does not
+  declare is left alone.
+- **A changed position is not applied.** The client and the log, at `warn`, get
+  `Skipping a frontend of <address> (cluster <id>) whose position changed in the file`.
+  The rest of the file is applied, except what the next point says, and the reload
+  succeeds. Remove the frontend and reload, or stop Sōzu and start it again.
+- **A reload that skips a frontend opens nothing by a replacement.** The skipped one, for
+  its position or because it is not valid, may be the one that protects a path. The
+  reload then holds back every replacement that could open a path: a protected frontend
+  that opens or whose priority falls, and an open one whose priority rises. It succeeds,
+  and says so for each at `warn` and to the client:
+  `Holding back the change of a frontend of <address> (cluster <id>)`. Fix the skipped
+  frontend, then reload again. A frontend that the file adds is not held back.
+- **A frontend declared twice in the file** keeps its first declaration, in the order in
+  which the clusters are sent, that of their ids. The other one is skipped with a warning.
+  If the first one is not valid, a route that Sōzu does not have yet takes the second
+  one, and a route that it has keeps what it has.
+- **The order.** The replacements come after everything else in the file, so a route that
+  moves to a new cluster finds its backends there. The replacements that could open a
+  path go last. Apart from that, they follow the order of the file. A request that the
+  frontends refuse before the reload and after it is thus refused after each replacement
+  too. "Refuse" here means that the request is not forwarded without credentials: the
+  frontend has `required_auth`, a `redirect` other than `forward`, or no cluster. The
+  settings of the cluster, `https_redirect` included, do not count.
+- **A reload is not atomic.** Each frontend changes at once, and several do not change
+  together: requests are routed between two orders. **A new open frontend can answer
+  before the ones that protect its path are in place**, because the frontends that the
+  file adds come before any replacement, in the order of the file, and it does so for
+  good if the reload skips the one that protects. A replacement that a worker refuses
+  does not stop the next ones either. If a path depends on it, make two reloads: the
+  first with what protects, and the second, once the first succeeded and skipped nothing,
+  with what opens.
+- **Equal priorities.** Between two frontends of one priority, when nothing else decides,
+  the first to arrive answers in `PRE` and `POST`, and in `TREE` it is often the last:
+  two `PREFIX` rules of the same length, one with a `method` and one without, for
+  example. A start has them arrive by cluster id, then by their order in the file. In a
+  reload, a frontend whose priority changed arrives after those that already have the new
+  one, and the replacements that could open a path arrive after the others. So a reload
+  can leave **an open frontend to answer where a start would have the protected one
+  answer**. In `TREE`, it takes an open one that arrives after the protected one, because
+  it rises to the new priority of the protected one, or because the protected one had
+  that priority already. In `PRE` and `POST`, it takes a protected one that arrives after
+  the open one. Nothing warns of it: give different priorities to an open frontend and to
+  the one that protects its path.
+
+The last answer of `sozu reload` and the log, at `warn`, say how many frontends the
+reload replaces. The answer also counts those skipped for their position and those held
+back.
+
+**When a replacement fails, the reload fails**, like for any other order of the file.
+The other orders stay applied, and the old frontend comes back if no worker took the new
+one. The [protected health check headers](health_checks.md) of the file are applied only
+once everything else succeeded, so they are not changed by that reload.
+
+A worker that predates the replacement orders does not answer them. The reload then
+fails after its timeout, `worker_timeout` plus 10 milliseconds for each order and at most
+ten times `worker_timeout`, and that worker keeps the old frontend. Upgrade every worker
+first. **Another reload does not repair a worker that missed a replacement**, because the
+main process already has the frontend of the file: restart that worker
+(`sozu upgrade --worker <id>`).
 
 ### Global parameters
 
@@ -691,7 +768,7 @@ HSTS = HTTP Strict Transport Security ([RFC 6797](https://datatracker.ietf.org/d
 
 An `hsts` table on an HTTPS listener is the operator-default; per-frontend overrides live under `[clusters.<id>.frontends.hsts]`. Per-frontend `enabled = true` overrides the listener default; per-frontend `enabled = false` explicitly suppresses an inherited listener default for that frontend.
 
-Per RFC 6797 §7.2 the `Strict-Transport-Security` header MUST NOT appear on plaintext-HTTP responses. Sōzu enforces this in three layers: (1) TOML config-load rejects an `hsts` table on a plain-HTTP listener or frontend (`ConfigError::HstsOnPlainHttp`), (2) the worker IPC entry rejects `AddHttpFrontend` carrying an enabled HSTS (`ProxyError::HstsOnPlainHttp` and the `http.hsts.suppressed_plaintext` counter), and (3) the runtime per-stream snapshot copy is gated on `context.protocol == Protocol::HTTPS` so plaintext connections never apply HSTS edits even when one slips through.
+Per RFC 6797 §7.2 the `Strict-Transport-Security` header MUST NOT appear on plaintext-HTTP responses. Sōzu enforces this in three layers: (1) TOML config-load rejects an `hsts` table on a plain-HTTP listener or frontend (`ConfigError::HstsOnPlainHttp`), (2) the worker IPC entry rejects an `AddHttpFrontend` or a `ReplaceHttpFrontend` that carries an HSTS policy, enabled or not (`ProxyError::HstsOnPlainHttp` and the `http.hsts.suppressed_plaintext` counter); the main process already refuses such a replacement before it reaches a worker, and (3) the runtime per-stream snapshot copy is gated on `context.protocol == Protocol::HTTPS` so plaintext connections never apply HSTS edits even when one slips through.
 
 ##### Is an `hsts` table required?
 
@@ -850,8 +927,8 @@ Path 2 was added after the initial HSTS rollout to fix a silent skip that affect
 
 | Metric                              | Kind    | Emitted when                                                                                       |
 |-------------------------------------|---------|----------------------------------------------------------------------------------------------------|
-| `http.hsts.frontend_added`          | counter | A frontend is added with `hsts.enabled = true` and the HSTS edit is materialised in `headers_response`. |
-| `http.hsts.suppressed_plaintext`    | counter | An `AddHttpFrontend` IPC was rejected because it carried an enabled HSTS policy (RFC 6797 §7.2 defense in depth). |
+| `http.hsts.frontend_added`          | counter | A frontend is added or replaced with `hsts.enabled = true` and the HSTS edit is materialised in `headers_response`. Counts once for each listener of the address. A replacement that is then refused may count too. |
+| `http.hsts.suppressed_plaintext`    | counter | A worker rejected an `AddHttpFrontend` or a `ReplaceHttpFrontend` because it carried an HSTS policy (RFC 6797 §7.2 defense in depth). A replacement sent to the main process is refused there, and does not count. |
 | `http.hsts.unrendered`              | counter | Defense-in-depth: a frontend reached `Frontend::new` with `hsts.enabled = true` but `render_hsts` returned `None` (max_age missing). The TOML loader and the CLI helper both substitute `DEFAULT_HSTS_MAX_AGE` so this counter only fires when a programmatic IPC sender ships an ill-formed `HstsConfig`. |
 | `http.hsts.listener_default_patched`| counter | A `UpdateHttpsListenerConfig.hsts` patch was applied. Fires once per patch. |
 | `http.hsts.frontend_refreshed`      | counter | An inheriting frontend was refreshed during a listener-default HSTS patch (one increment per refreshed entry). Sum across a patch interval = number of frontends touched by that patch. |
@@ -990,6 +1067,10 @@ listener is still left as it is by a reload.
 
 Schedule the reload ahead of each CRL's `nextUpdate`: once a CRL has lapsed,
 every client it covers is rejected until a reload brings a current one.
+
+Such a reload applies the rest of the file too. A `required_auth` that a command added
+to a frontend of the file, and that the file does not have, is dropped (see
+[Frontends on a reload](#frontends-on-a-reload)).
 
 ##### Notes
 
@@ -4580,9 +4661,10 @@ saved-state record without it is refused.
 and `test_a_frontend_without_position_keeps_path_scoped_auth_and_deny` pin it.
 Up to and including 2.3.8 the configuration file made it a `PRE` rule instead
 (`CHANGELOG.md` has the consequences). A running Sōzu keeps such a rule through
-a reload (which refuses a frontend it already holds, see below), `sozu upgrade`,
+a reload (which does not move a frontend to another position, see below), `sozu upgrade`,
 and `sozu state save` and `sozu state load`, which write and restore the
-position. Stop Sōzu and start it again to apply the default: the configuration
+position. Until then each reload says that it skips this frontend, and applies none
+of its other changes. Stop Sōzu and start it again to apply the default: the configuration
 file is loaded before `saved_state`, whose copy of the same frontend is then
 skipped. A configuration that relied on the implicit `PRE` must now say
 `position = "PRE"`, or `"POST"` for a bare `*` catch-all (below); a hostname
@@ -4600,7 +4682,9 @@ pin this behaviour.
 
 The `sozu frontend http add` and `sozu frontend https add` commands always
 create a `TREE` rule and take no position argument, so a catch-all frontend can
-only be declared in the configuration file.
+only be declared in the configuration file. `sozu frontend http replace` and
+`sozu frontend https replace` change one that exists, with `--position post` (see
+"Replacing a frontend" below).
 
 `sozu frontend http remove` and `sozu frontend https remove` take no position
 argument either, and need none: they name a frontend by its address, hostname,
@@ -4643,14 +4727,12 @@ What decides that order, for the path rules of one trie hostname, for two regex
 segments that overlap, and for a `PRE` or `POST` list, is when each rule reached
 the worker, and that is not always the order of the configuration file:
 
-- **A reload does not re-apply existing frontends.** `sozu reload` re-sends
-  every frontend of the file, and the main process refuses each one whose
-  address, hostname, path and method it already holds, with `Skipping a config
-  entry the state refused` at `warn`. The key includes neither `position`,
-  `cluster_id` nor `priority`, so reordering frontends in the file, or changing
-  only the position, cluster or priority of an existing one, changes nothing on a
-  reload. A
-  frontend deleted from the file is not removed either.
+- **A reload keeps the order of existing frontends.** Reordering frontends in the
+  file changes nothing on a reload. A frontend whose settings or cluster changed
+  is replaced and keeps its place; one whose `priority` changed goes after those of
+  its new priority; one whose `position` changed is left as it is (see
+  [Frontends on a reload](#frontends-on-a-reload)). A frontend deleted from the
+  file is not removed.
 - **Clusters start in cluster id order.** When Sōzu starts from its
   configuration file, and for the frontends a `sozu reload` adds, the main
   process sends the clusters sorted by cluster id, and the frontends of each
@@ -4677,7 +4759,7 @@ the worker, and that is not always the order of the configuration file:
   numbers every frontend when it is added, so the next worker gets them in the
   order the running ones did. Removing a frontend and adding it again moves it
   after the others of its priority, on the running workers and on the next one
-  alike. The trie
+  alike. Replacing it does not, unless its priority changes. The trie
   hostnames follow their key order, except those with a regex label: the next
   worker creates their regex segments in the order the running ones did, which
   is the order each segment entered the trie. A segment, such as `/app[0-9]+/`
@@ -4723,8 +4805,8 @@ the worker, and that is not always the order of the configuration file:
   of the earlier release got, not necessarily the order its running workers
   had. Its regex segments have no order either: they are created in the
   sorted order of the first hostname crossing each, which is where that
-  release's replay created them. The first add or removal of a rule with a
-  regex label numbers them all in that order, ahead of every segment created
+  release's replay created them. The first add, removal or replacement of a rule
+  with a regex label numbers them all in that order, ahead of every segment created
   since, so a hostname that later joins or leaves one of them leaves it in
   place, as the running workers' trie does. Where a
   list, a hostname or two overlapping regex hostnames depend on their order,
@@ -4844,20 +4926,19 @@ On the command line, `sozu frontend http add` and `sozu frontend https add` take
 > as `x.test.` with a higher priority than the protected `x.test` answers both
 > `Host: x.test.` and `Host: x.test`, and the protection is gone for both.
 
-**Changing a priority.** The priority is not part of what names a frontend, next
-to its address, hostname, path, method and header predicates:
+**Changing a priority.** Replace the frontend, with `sozu frontend http replace` or
+`sozu frontend https replace`, or change the priority in the file and run
+`sozu reload`. The frontend answers its requests all along, and goes after those of
+its new priority. **Give every option of the frontend again, `--required-auth`
+included: a replacement without it opens the frontend.** See
+[Replacing a frontend](#replacing-a-frontend).
 
-- An add that only differs by its priority is refused, as the frontend is
-  already there. Remove the frontend, then add it with its new priority.
-  `sozu frontend http remove` and `sozu frontend https remove` take no priority.
-- Between the two orders the frontend does not exist, and **the next matching
-  frontend answers its requests**, an open one included.
-  [#2181](https://github.com/sozu-proxy/sozu/issues/2181) proposes a single order
-  without that gap.
-- The frontend added again goes after those of its new priority.
-- `sozu reload` does not apply a priority changed in the file. Nothing says so:
-  the line it logs is the one of every frontend that is already there, changed
-  or not. The other settings of a frontend behave the same way.
+The priority is not part of what names a frontend, next to its address, hostname,
+path, method and header predicates. So an add that only differs by its priority is
+refused, as the frontend is already there, and `sozu frontend http remove` and
+`sozu frontend https remove` take no priority. Do not remove a frontend to add it with
+another priority: in between, **the next matching frontend answers its requests**, an
+open one included.
 
 **Mixed versions.** A frontend whose priority is not 0 is sent to the workers as
 `AddHttpFrontendWithPriority` or `AddHttpsFrontendWithPriority`, whatever else it
@@ -4900,6 +4981,112 @@ priority, add it again without one if you still need it, and save the state agai
 `the_divergence_check_selects_by_priority` in `crates/lib/src/router/mod.rs`, and
 `a_worker_that_predates_priority_cannot_decode_a_frontend_that_has_one` in
 `crates/command/src/request.rs`, pin this behaviour.
+
+### Replacing a frontend
+
+`sozu frontend http replace` and `sozu frontend https replace` change an `http` or
+`https` frontend with one order
+([#2181](https://github.com/sozu-proxy/sozu/issues/2181)). A worker applies it
+between two requests: each request gets the old rule or the new one, and none falls
+through to the next matching frontend. A removal followed by an add leaves that gap.
+
+```bash
+sozu --config /etc/sozu/config.toml frontend http replace --address 0.0.0.0:80 --hostname app.example.com --path-prefix /admin --required-auth --priority 20 id admin
+```
+
+> **Warning: a replacement is whole.** It takes every option of `add`, and an option
+> that is left out returns to its default. **Without `--required-auth`, a protected
+> frontend becomes open**, even when the order was only meant to change a priority or
+> a tag. The same goes for `--redirect`, `--header`, `--tags`, `--priority` and the
+> others. Read the frontend first with `sozu --json frontend list`, and give all its
+> options again: the table that `sozu frontend list` draws does not show
+> `required_auth`, the redirect, the rewrites, the headers nor HSTS.
+
+**What names the frontend:** its address, hostname, path, method and header
+predicates. The hostname is compared as it is written: `App.example.com` does not
+name a frontend added as `app.example.com`. The order of the predicates and the case
+of their names do not count. A frontend that does not exist is refused, never
+created. To change one of these attributes, add the new frontend, then remove the
+old one.
+
+**Its position does not change.** An order that names another position than the one
+the frontend holds is refused, and the error says which one that is. The command
+names `TREE` unless it has `--position pre`, `--position tree` or `--position post`:
+give the option for a `PRE` or a `POST` frontend. To move a frontend to another
+position, remove it and add it there.
+
+**Another cluster.** The cluster after `id` is the one the frontend routes to from
+now on, and `deny` leaves it without a cluster. If the frontend belongs to another
+cluster, the order is refused unless `--current-cluster` names that one, so that an
+order given late does not take the route of a cluster that acquired it since:
+
+```bash
+sozu --config /etc/sozu/config.toml frontend http replace --address 0.0.0.0:80 --hostname app.example.com --path-prefix /admin --required-auth --current-cluster admin id admin-v2
+```
+
+`--current-cluster ""` stands for a frontend without a cluster. The option is ignored
+when the frontend already routes to the cluster after `id`, so the same command can
+be given twice. Sōzu does not check that the new cluster exists, as for an add: add it
+and its backends first.
+
+**Its place.** With the same priority, the frontend keeps its place among the
+frontends of that priority. With another one, it goes after those of its new priority:
+it answers after them in `PRE` and `POST`, but in `TREE` the last to arrive can be the
+one that answers (see "Equal priorities" in
+[Frontends on a reload](#frontends-on-a-reload)). The next worker gets the same order.
+A regex segment of its hostname keeps its place in both cases (see "Rule order within
+`PRE` and `POST`").
+
+**What is open stays open.** The next request of an open connection, or the next
+HTTP/2 stream, gets the new rule. A request already routed ends under the old one, on
+its old backend: an HTTP/2 stream, a long response, and a WebSocket tunnel for as long
+as it lasts. **A replacement that adds `required_auth` does not end them.**
+`sozu cluster close-sessions --id <cluster>` closes the sessions of a cluster: a
+WebSocket tunnel at once, and an HTTP session once its requests in flight have ended.
+Each worker applies the order when it reads it, so two workers can answer differently
+for a moment.
+
+**HSTS.** An HTTPS frontend replaced without an `--hsts-*` option takes the default of
+its listener again, and follows its later changes. A plain HTTP one with such an option
+is refused.
+
+**When a worker fails.** The command fails, and tells how many workers did not answer
+in time.
+
+- When no worker accepts the replacement, the main process takes the old frontend back,
+  at its place.
+- When at least one accepts it, the main process keeps the new frontend, and the
+  workers that refused it or did not answer keep the old one: **a replacement that
+  tightens the access is then not in force on them.** The same command, given again,
+  reaches them too. If the priority changed, the frontend goes last of its new
+  priority there at that moment, maybe behind frontends that it precedes elsewhere. A
+  worker that missed a replacement can also refuse the next one, because it still
+  has the old cluster. Restarting that worker (`sozu upgrade --worker <id>`) gives it the
+  frontends of the main process, in their order.
+
+**Mixed versions. Upgrade the main process and every worker before the first
+replacement.** The orders are `ReplaceHttpFrontend` and `ReplaceHttpsFrontend`. A
+worker that predates them cannot read them and never answers: it keeps the old
+frontend, so a replacement that adds `required_auth` leaves the frontend open on that
+worker, and the command fails once `worker_timeout` has passed (10 seconds by
+default). Sōzu does not fall back on a removal and an add. A saved state never holds
+these orders: it holds the frontends as they are, as adds.
+
+A client that follows the events receives `FRONTEND_REPLACED`. The `sozu events` of
+2.3.8 and earlier prints an event that it does not know as `backend down`: see
+[`observability.md`](observability.md#replaced-frontends).
+
+`a_replacement_takes_the_content_of_a_frontend_that_exists_whole`,
+`a_replacement_moves_a_route_only_from_the_cluster_that_it_names`,
+`a_replacement_on_another_position_is_refused_and_names_the_held_one` and
+`a_replacement_gives_a_new_place_only_with_a_new_priority` in
+`crates/command/src/state.rs`, `a_replaced_rule_keeps_its_place` and
+`replacing_the_only_rule_of_a_regex_segment_keeps_the_segment` in
+`crates/lib/src/router/mod.rs`, `a_replacement_that_no_worker_took_is_undone` in
+`crates/bin/src/command/rollback.rs`, and
+`a_replacement_has_verbs_that_older_workers_cannot_decode` in
+`crates/command/src/request.rs`, pin this behaviour, and so do the tests of
+`crates/testing/e2e/src/tests/frontend_replacement_tests.rs` on running workers.
 
 ### Hostname case
 
@@ -5684,8 +5871,8 @@ answer_status = 500
   of a saved state either. One that also has a `priority` is sent with the verbs
   of "Explicit priority" instead, with the same effect. Upgrade the main process
   and every worker before adding one. It is removed with the ordinary `RemoveHttpFrontend` /
-  `RemoveHttpsFrontend`. A reload does not change the `answer_status` of a
-  frontend that is already there: remove the frontend first.
+  `RemoveHttpsFrontend`. To change its `answer_status`, replace the frontend (see
+  "Replacing a frontend" above) or change the file and reload.
 
 `rewrite_host` and `rewrite_path` accept a small template grammar: `$HOST[n]`
 references the n-th host capture (0 is the full hostname; 1+ are regex /
@@ -6429,7 +6616,8 @@ at startup, on reload and for `LoadState`, `RemoveCluster` included: for a
 cluster it adds, removes or rewrites, a foreign or stale epoch cannot activate a
 value by carrying the same cluster name, and the same-name `value_file` entry of
 the configuration cannot resurrect a removed health check. The values come back
-with `sozu reload`, when the configuration file declares the headers, or with
+with `sozu reload`, when the configuration file declares the headers and the rest of the
+reload succeeds, or with
 `--header-file` and the exact ordered headers; the saved state never contains
 them. A value never appears in the saved state, in a query response, in a log line
 or in `Debug` output.

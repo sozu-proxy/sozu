@@ -177,9 +177,31 @@ sozu --config /etc/sozu/config.toml frontend http add --address 0.0.0.0:80 --hos
 ```
 
 `frontend https add` takes it too. `frontend http remove` and
-`frontend https remove` do not need it. To change a priority, remove the frontend
-and add it again: in between, the next matching frontend answers its requests.
-Upgrade the main process and every worker before you use it. See "Explicit priority" in
+`frontend https remove` do not need it. Upgrade the main process and every worker
+before you use it. See "Explicit priority" in [`configure.md`](./configure.md).
+
+To change a frontend, its priority for example, use `replace`. No request goes to
+another frontend in between, as it would if you removed the frontend and added it
+again:
+
+```bash
+sozu --config /etc/sozu/config.toml frontend http replace --address 0.0.0.0:80 --hostname <my_cluster_hostname> --path-prefix /admin --required-auth --priority 20 id <my_admin_cluster_id>
+```
+
+The whole frontend is replaced: an option that you leave out returns to its default.
+**Without `--required-auth`, a protected frontend becomes open.** `sozu --json frontend
+list` shows all the settings of a frontend; the table without `--json` does not. The
+address, the
+hostname, the path, the method and the header predicates name the frontend, which must
+exist. Give `--position pre` or `--position post` for a frontend that is not at `TREE`.
+To send its requests to another cluster, name the one it has now:
+
+```bash
+sozu --config /etc/sozu/config.toml frontend https replace --address 0.0.0.0:443 --hostname <my_cluster_hostname> --current-cluster <my_cluster_id> id <my_new_cluster_id>
+```
+
+Upgrade the main process and every worker before the first replacement: an older worker
+keeps the old frontend, and the command fails. See "Replacing a frontend" in
 [`configure.md`](./configure.md).
 
 ### Add https frontend

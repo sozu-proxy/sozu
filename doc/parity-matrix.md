@@ -26,7 +26,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [`sozu-client`](#sozu-client) | 11 | 16 |  |  | 6 |
 | [Connectors](#connectors) | 8 | 45 |  |  | 1 |
 | [Buffer pool](#buffer-pool) | 13 | 52 |  |  | 6 |
-| [Request routing](#request-routing) | 18 | 214 | 51 |  | 5 |
+| [Request routing](#request-routing) | 19 | 214 | 51 |  | 6 |
 | [Backend selection](#backend-selection) | 13 | 216 | 42 | 2 |  |
 | [Health of the backends](#health-of-the-backends) | 13 | 72 | 24 |  | 8 |
 | [TLS](#tls) | 12 | 161 | 56 |  | 2 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1372 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1373 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -337,6 +337,7 @@ From a host, a path, a method and headers to a cluster, an answer or a refusal.
 | Paths match by prefix, equality or regex, with or without the query string, longest first<br><sub>`sozu_lib::router::tests::*path*`</sub><br><sub>`sozu_lib::router::tests::*prefix*`</sub><br><sub>`sozu_lib::router::tests::*equals*`</sub><br><sub>`sozu_e2e::tests::router_path_rule_tests::*`</sub> | 38 | 3 |  |  |
 | A method, then header predicates, narrow a rule and outrank the rule without them<br><sub>`sozu_lib::router::tests::*method*`</sub><br><sub>`sozu_lib::router::tests::*predicate*`</sub><br><sub>`sozu_e2e::tests::header_routing_tests::*`</sub> | 18 | 2 |  |  |
 | An explicit priority ranks the rules of `PRE`, of `POST` or of one host name of the tree before anything else<br><sub>**Gap:** The initial state had no priority. `a_priority_beats_the_order_of_addition`, `a_priority_beats_predicates_a_longer_prefix_and_an_exact_method`, `a_priority_beats_the_spelling_of_the_hostname`, `a_priority_does_not_cross_positions_nor_the_hostnames_of_the_trie` and `rules_of_one_priority_keep_their_historical_precedence` came with it, and the simulation `router_walk` plays it since.</sub> |  |  |  |  |
+| One order replaces a frontend in its place, and no request reaches the next matching rule in between<br><sub>**Gap:** The initial state had only a removal and an add. `test_an_http_replacement_never_opens_a_protected_path`, `test_an_https_replacement_never_opens_a_protected_path`, `test_an_http_replacement_is_replayed_in_its_place`, `test_an_https_replacement_is_replayed_in_its_place`, `a_replaced_rule_keeps_its_place` and `a_replacement_that_is_not_committed_leaves_the_rule_in_place` came with it, and the simulation `router_walk` plays it since.</sub> |  |  |  |  |
 | A path that another decoding would send to a protected rule is refused, never misrouted<br><sub>`sozu_lib::router::canonical_path::tests::*`</sub><br><sub>`sozu_e2e::tests::path_canonicalization_tests::*`</sub> | 41 | 7 |  |  |
 | Rewrites reuse the captured host and path, and never build an invalid target<br><sub>`sozu_lib::router::tests::*capture*`</sub><br><sub>`sozu_lib::router::tests::*rewrit*`</sub><br><sub>`sozu_e2e::tests::rewrite_*`</sub><br><sub>`sozu_e2e::tests::redirect_rewrite_auth_tests::*rewrite*`</sub> | 14 | 14 |  |  |
 | On the tree, a rewrite can name the label that `*` takes, for `*` alone and for `*` beside a regex<br><sub>**Gap:** The initial state refused such a template. `a_star_label_is_a_host_capture_on_the_trie_only` came with the fix, and the simulation `router_walk` after it.</sub> |  |  |  |  |

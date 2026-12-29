@@ -13,10 +13,10 @@ use rusty_ulid::Ulid;
 use crate::{
     proto::{
         command::{
-            AddBackend, ClientAuthMode, ClientAuthPolicy, HttpsListenerConfig, InitialState,
-            IpAddress, LoadBalancingAlgorithms, PathRuleKind, RedirectPolicy, Request,
-            RequestHttpFrontend, RulePosition, SocketAddress, Uint128, UpdateHttpsListenerConfig,
-            WorkerRequest, ip_address, request::RequestType,
+            AddBackend, ClientAuthMode, ClientAuthPolicy, HeaderPredicate, HttpsListenerConfig,
+            InitialState, IpAddress, LoadBalancingAlgorithms, PathRuleKind, RedirectPolicy,
+            Request, RequestHttpFrontend, RulePosition, SocketAddress, Uint128,
+            UpdateHttpsListenerConfig, WorkerRequest, ip_address, request::RequestType,
         },
         display::format_request_type,
     },
@@ -53,6 +53,7 @@ impl Request {
             | RequestType::AddHttpFrontendWithSilentClose(_)
             | RequestType::AddHttpFrontendWithAnswer(_)
             | RequestType::AddHttpFrontendWithPriority(_)
+            | RequestType::ReplaceHttpFrontend(_)
             | RequestType::RemoveHttpFrontend(_)
             | RequestType::AddHttpFrontendWithHeaderPredicates(_)
             | RequestType::RemoveHttpFrontendWithHeaderPredicates(_) => {
@@ -63,6 +64,7 @@ impl Request {
             | RequestType::AddHttpsFrontendWithSilentClose(_)
             | RequestType::AddHttpsFrontendWithAnswer(_)
             | RequestType::AddHttpsFrontendWithPriority(_)
+            | RequestType::ReplaceHttpsFrontend(_)
             | RequestType::RemoveHttpsFrontend(_)
             | RequestType::AddHttpsFrontendWithHeaderPredicates(_)
             | RequestType::RemoveHttpsFrontendWithHeaderPredicates(_)
@@ -304,6 +306,7 @@ impl RequestType {
             | RequestType::AddHttpFrontendWithAnswer(_)
             | RequestType::AddHttpFrontendWithPriority(_)
             | RequestType::AddHttpFrontendWithHeaderPredicates(_)
+            | RequestType::ReplaceHttpFrontend(_)
             | RequestType::RemoveHttpFrontend(_)
             | RequestType::RemoveHttpFrontendWithHeaderPredicates(_)
             | RequestType::AddHttpsFrontend(_)
@@ -311,6 +314,7 @@ impl RequestType {
             | RequestType::AddHttpsFrontendWithAnswer(_)
             | RequestType::AddHttpsFrontendWithPriority(_)
             | RequestType::AddHttpsFrontendWithHeaderPredicates(_)
+            | RequestType::ReplaceHttpsFrontend(_)
             | RequestType::RemoveHttpsFrontend(_)
             | RequestType::RemoveHttpsFrontendWithHeaderPredicates(_)
             | RequestType::AddTcpFrontend(_)
@@ -618,6 +622,26 @@ impl RequestHttpFrontend {
     }
 }
 
+/// `predicates` as the route key spells them: names in lower case, sorted,
+/// without a duplicate.
+pub(crate) fn normalized_predicates(
+    predicates: &[HeaderPredicate],
+) -> Vec<(String, i32, Option<&str>)> {
+    let mut normalized: Vec<_> = predicates
+        .iter()
+        .map(|predicate| {
+            (
+                predicate.name.to_ascii_lowercase(),
+                predicate.kind,
+                predicate.value.as_deref(),
+            )
+        })
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    normalized
+}
+
 impl Display for RequestHttpFrontend {
     /// Used to create a unique summary of the frontend, used as a key in maps
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -661,20 +685,7 @@ impl Display for RequestHttpFrontend {
         // are `Debug`-quoted so a `"` or `;` inside one cannot forge a
         // boundary.
         if !self.header_predicates.is_empty() {
-            let mut predicates: Vec<(String, i32, Option<&str>)> = self
-                .header_predicates
-                .iter()
-                .map(|predicate| {
-                    (
-                        predicate.name.to_ascii_lowercase(),
-                        predicate.kind,
-                        predicate.value.as_deref(),
-                    )
-                })
-                .collect();
-            predicates.sort();
-            predicates.dedup();
-            for (name, kind, value) in predicates {
+            for (name, kind, value) in normalized_predicates(&self.header_predicates) {
                 write!(f, ";H{kind}:{name:?}")?;
                 if let Some(value) = value {
                     write!(f, "={value:?}")?;
@@ -872,7 +883,7 @@ mod tests {
     use prost::Message;
 
     use super::*;
-    use crate::proto::command::{HeaderMatchKind, HeaderPredicate, PathRule};
+    use crate::proto::command::{HeaderMatchKind, HeaderPredicate, PathRule, ReplaceHttpFrontend};
 
     fn https_listener(client_auth: Option<i32>) -> HttpsListenerConfig {
         HttpsListenerConfig {
@@ -1577,6 +1588,62 @@ mod tests {
                 "the verb changes nothing to who gets the request"
             );
             assert_ne!(destinations.to_http_proxy, destinations.to_https_proxy);
+        }
+    }
+
+    /// The replacement verbs sit on tags 83 and 84, and each reaches the proxy of
+    /// its protocol and no other. A worker that predates them reads no order at
+    /// all, whatever the frontend holds: it answers nothing, rather than take part
+    /// of the order (sozu-proxy/sozu#2181).
+    ///
+    /// To SEE THIS RED: exchange 83 and 84 in
+    /// `crates/command/src/command.proto`. Or move one of the two verbs to the arm
+    /// of the other protocol in `Request::get_destinations`.
+    #[test]
+    fn a_replacement_has_verbs_that_older_workers_cannot_decode() {
+        for (predicates, redirect) in OTHER_VERB_CHOICES {
+            let replace = ReplaceHttpFrontend {
+                frontend: prioritised(None, predicates, redirect),
+                current_cluster_id: Some("cluster_1".to_owned()),
+            };
+            // key = (tag << 3) | length-delimited(2), as a varint
+            for (request_type, key, add) in [
+                (
+                    RequestType::ReplaceHttpFrontend(replace.clone()),
+                    [0x9A, 0x05],
+                    RequestType::AddHttpFrontend(replace.frontend.clone()),
+                ),
+                (
+                    RequestType::ReplaceHttpsFrontend(replace.clone()),
+                    [0xA2, 0x05],
+                    RequestType::AddHttpsFrontend(replace.frontend.clone()),
+                ),
+            ] {
+                let request = Request::from(request_type.clone());
+                let bytes = request.encode_to_vec();
+                assert_eq!(bytes[..2], key, "{request_type:?}");
+                assert_eq!(
+                    Request::decode(bytes.as_slice()).expect("the request decodes"),
+                    request
+                );
+                assert_eq!(
+                    request.clone().into_canonical(),
+                    request,
+                    "a replacement has one verb, whatever the frontend holds"
+                );
+                assert_eq!(
+                    request.get_destinations(),
+                    Request::from(add).get_destinations(),
+                    "it goes where the add of the frontend goes"
+                );
+                assert!(!request_type.is_runtime_only(), "the state records it");
+                assert_eq!(decode_on_a_legacy_worker(request_type.clone()), None);
+                assert_eq!(
+                    decode_on_a_predicate_aware_worker(request_type.clone()),
+                    None
+                );
+                assert_eq!(decode_on_an_answer_aware_worker(request_type), None);
+            }
         }
     }
 

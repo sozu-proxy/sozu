@@ -11,8 +11,10 @@
 //!    `rewrite_host` and `rewrite_path`. A priority comes before that
 //!    precedence: a frontend has no say against one of a higher priority that
 //!    matches in the same list, or on the same hostname of the trie
-//!    ([`highest`]). What was added and removed before has no say, but for the
-//!    age of a regex label ([`Present::segments`]).
+//!    ([`highest`]). A frontend that is replaced keeps its place among the
+//!    others, or goes last when its priority changes ([`Present::replace`]). What
+//!    was added and removed before has no say, but for the age of a regex label
+//!    ([`Present::segments`]).
 //! 2. A refused order changes nothing, whether the main process or its workers
 //!    refuse it.
 //! 3. The state holds the same frontends, in an order that routes the same. A
@@ -23,12 +25,12 @@
 //!
 //! As in production: the main process records an order, then a worker records it
 //! and applies it. If that worker refuses a frontend, both forget it. While a listener
-//! is away, the worker refuses to remove its frontends, and both keep them. One that is
-//! wrong by itself goes no further than the router on which the main process tries
-//! it first ([`Listeners::refuse`]). After each order, a few requests are routed,
-//! most of them aimed at a frontend in place. The world is small, and most seeds
-//! play with a part of it ([`competing`]), so that many frontends compete for each
-//! request. Its regexes are read in plain Rust ([`groups`]).
+//! is away, the worker refuses to remove or replace its frontends, and both keep them as
+//! they were. One that is wrong by itself goes no further than the router on which the
+//! main process tries it first ([`Listeners::refuse`]). After each order, a few
+//! requests are routed, most of them aimed at a frontend in place. The world is
+//! small, and most seeds play with a part of it ([`competing`]), so that many frontends
+//! compete for each request. Its regexes are read in plain Rust ([`groups`]).
 
 use std::{
     collections::BTreeMap,
@@ -39,15 +41,15 @@ use std::{
 use moonpool_walk::{Cx, Model, Phase, Rng, Walk, sometimes};
 use sozu_command_lib::{
     proto::command::{
-        Cluster, HeaderMatchKind, HeaderPredicate, PathRule, PathRuleKind, Request,
-        RequestHttpFrontend, RulePosition, SocketAddress, request::RequestType,
+        Cluster, HeaderMatchKind, HeaderPredicate, PathRule, PathRuleKind, ReplaceHttpFrontend,
+        Request, RequestHttpFrontend, RulePosition, SocketAddress, request::RequestType,
     },
     response::HttpFrontend,
     state::ConfigState,
 };
 use sozu_lib::{
     protocol::http::parser::Method,
-    router::{RequestHeaders, Router, RouterError},
+    router::{HstsOrigin, RequestHeaders, Router, RouterError},
 };
 use sozu_sim::Campaign;
 
@@ -87,6 +89,10 @@ const OVER_HEADER: &str = "a priority outranks a header";
 const NEGATIVE: &str = "a frontend without a priority outranks a negative one added first";
 const CONFINED: &str = "a higher priority waits behind another position or hostname";
 const REPRIORITISED: &str = "a frontend in place is refused with another priority";
+const KEPT: &str = "a replaced frontend answers for the place that it kept";
+const MOVED: &str = "the new priority of a replaced frontend changes an answer";
+const RETAINED: &str = "a regex keeps its place when its only frontend is replaced";
+const RESTORED: &str = "a router refuses a change of priority that the state took";
 
 /// A hostname as the router reads it, with one kind of dot and the labels in
 /// lower case and in ASCII, but for a regex; then written another way.
@@ -381,6 +387,8 @@ fn cluster(cluster: usize) -> String {
 #[derive(Clone)]
 struct Front {
     id: u32,
+    /// How many times it was replaced.
+    renewed: u32,
     cluster: usize,
     listener: usize,
     position: RulePosition,
@@ -435,6 +443,7 @@ impl Front {
         let (kind, path) = *rng.pick(&PATHS).expect("not empty");
         let mut front = Front {
             id: listeners.drawn,
+            renewed: 0,
             cluster: rng.index(CLUSTERS).expect("not empty"),
             listener: rng.weighted(&listeners.ports).expect("not all zero"),
             position: positions[rng.weighted(&listeners.positions).expect("not all zero")],
@@ -489,7 +498,12 @@ impl Front {
         }
     }
 
-    /// The whole frontend. It shows its id and all that it captures.
+    /// What it shows of itself: its id, and which of its contents it has.
+    fn tag(&self) -> String {
+        format!("{}.{}", self.id, self.renewed)
+    }
+
+    /// The whole frontend. It shows its tag and all that it captures.
     fn request(&self) -> RequestHttpFrontend {
         let template = |of: &str, captures: usize| {
             let captures = (0..captures).map(|n| format!("${of}[{n}]"));
@@ -507,7 +521,7 @@ impl Front {
         };
         RequestHttpFrontend {
             position: self.position as i32,
-            tags: BTreeMap::from([("id".to_owned(), self.id.to_string())]),
+            tags: BTreeMap::from([("id".to_owned(), self.tag())]),
             rewrite_host: Some(template("HOST", 1 + of_labels.sum::<usize>())),
             rewrite_path: Some(format!("/{}", template("PATH", 1 + of_path))),
             priority: self.priority,
@@ -545,6 +559,43 @@ impl Front {
             HTTPS => RequestType::remove_https_frontend(self.selector()),
             _ => RequestType::remove_http_frontend(self.selector()),
         }
+    }
+
+    /// Its replacement by `new`, `current` being the cluster that the order names.
+    fn replace(&self, new: RequestHttpFrontend, current: Option<usize>) -> RequestType {
+        let replace = ReplaceHttpFrontend {
+            frontend: new,
+            current_cluster_id: current.map(cluster),
+        };
+        match self.listener {
+            HTTPS => RequestType::ReplaceHttpsFrontend(replace),
+            _ => RequestType::ReplaceHttpFrontend(replace),
+        }
+    }
+
+    /// What may take its place: another content under the same key.
+    fn renew(&self, listeners: &Listeners, rng: &mut Rng) -> Self {
+        Front {
+            renewed: self.renewed + 1,
+            cluster: match rng.chance(1, 2) {
+                true => rng.index(CLUSTERS).expect("not empty"),
+                false => self.cluster,
+            },
+            predicates: self.rewritten(rng),
+            priority: match rng.chance(1, 2) {
+                true => *rng.pick(listeners.priorities).expect("not empty"),
+                false => self.priority,
+            },
+            ..self.clone()
+        }
+    }
+
+    /// Its predicates, maybe written another way.
+    fn rewritten(&self, rng: &mut Rng) -> &'static [Predicate] {
+        let same = compared(self.predicates);
+        let mut spellings = PREDICATES.to_vec();
+        spellings.retain(|spelling| compared(spelling) == same);
+        rng.pick(&spellings).expect("its own at least")
     }
 
     /// Whether the state takes `other` for this one.
@@ -660,7 +711,7 @@ impl Front {
 
 impl fmt::Debug for Front {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Front { id, hostname, .. } = self;
+        let (id, hostname) = (self.tag(), self.hostname);
         let position = self.position.as_str_name();
         let (kind, method) = (self.kind.as_str_name(), self.method.unwrap_or("any"));
         write!(
@@ -758,13 +809,14 @@ struct Asked<'r> {
 /// What a request gets.
 #[derive(Debug, PartialEq)]
 enum Answer {
-    /// The id of a frontend, with the host and the path that it writes.
+    /// The tag of a frontend, with the host and the path that it writes.
     Front(String, String, String),
     NotFound,
     Divergent,
 }
 
-/// The model: the frontends in place, in the order they were added.
+/// The model: the frontends in place, in the order they were added, but for those
+/// that [`Present::replace`] moved.
 #[derive(Clone, Default)]
 struct Present {
     fronts: Vec<Front>,
@@ -817,6 +869,38 @@ impl Present {
             sometimes!(!crossed(gone) && younger.len() > 1, SHIFTED);
         }
         self.segments.retain(crossed);
+    }
+
+    /// Put `new` in the place of the frontend that it replaces, or last if its
+    /// priority is another one. It crosses the same regex labels, which therefore
+    /// keep their places.
+    fn replace(&mut self, new: Front) {
+        let at = self.at(new.id);
+        if self.fronts[at].priority() == new.priority() {
+            self.fronts[at] = new;
+        } else {
+            self.fronts.remove(at);
+            self.fronts.push(new);
+        }
+    }
+
+    /// The place of a frontend among the others.
+    fn at(&self, id: u32) -> usize {
+        let at = self.fronts.iter().position(|front| front.id == id);
+        at.expect("it is in place")
+    }
+
+    /// What there would be if the frontend had been removed, then added.
+    fn readded(&self, id: u32) -> Self {
+        let mut other = self.clone();
+        let front = other.fronts.remove(self.at(id));
+        let crossed = |segment: &_| {
+            let mut fronts = other.fronts.iter();
+            fronts.any(|front| segments(front).any(|s| s == *segment))
+        };
+        other.segments.retain(crossed);
+        other.add(front);
+        other
     }
 
     /// Where a hostname comes on the trie among those that match the same host:
@@ -926,7 +1010,7 @@ impl Present {
         if alone && !path.contains('?') {
             path.push_str(split_query(&sent.target).1);
         }
-        Answer::Front(front.id.to_string(), host.join(","), path)
+        Answer::Front(front.tag(), host.join(","), path)
     }
 
     /// Which of the rare cases an answer shows.
@@ -938,7 +1022,8 @@ impl Present {
         }
         let otherwise = level.chooses(asked).map(|front| front.id);
         sometimes!(otherwise != Some(chosen.id), PRIORITISED);
-        for front in &self.fronts {
+        let chosen_at = self.at(chosen.id);
+        for (at, front) in self.fronts.iter().enumerate() {
             let same_list = front.listener == chosen.listener && front.position == chosen.position;
             if front.id == chosen.id || front.listener != chosen.listener {
                 continue;
@@ -966,17 +1051,17 @@ impl Present {
                 let bare = chosen.predicates.is_empty() && !front.predicates.is_empty();
                 sometimes!((!on_the_trie || same_labels) && bare, OVER_HEADER);
                 let negative = chosen.priority() == 0 && front.priority() < 0;
-                sometimes!(!on_the_trie && negative && front.id < chosen.id, NEGATIVE);
+                sometimes!(!on_the_trie && negative && at < chosen_at, NEGATIVE);
             }
             // What the rest decides, within one priority.
             if same_list && matches && same_priority {
-                sometimes!(!on_the_trie && front.id > chosen.id, FIRST);
+                sometimes!(!on_the_trie && at > chosen_at, FIRST);
                 sometimes!(same_labels && front.dotted && !chosen.dotted, TWIN);
                 let outranked = !chosen.predicates.is_empty() && front.predicates.is_empty();
-                sometimes!(outranked && front.id > chosen.id, PREDICATED);
+                sometimes!(outranked && at > chosen_at, PREDICATED);
                 let exact = |front: &Front| front.covers(asked) == asked.target.len();
                 let undecided = !front.is_decisive() && !chosen.is_decisive();
-                let last = on_the_trie && same_labels && undecided && front.id < chosen.id;
+                let last = on_the_trie && same_labels && undecided && at < chosen_at;
                 sometimes!(last && exact(front) && exact(chosen), LAST);
                 let ranks = |front: &Front| (front.dotted, front.predicates.is_empty());
                 let ties =
@@ -1041,7 +1126,7 @@ impl Worker {
 
     /// Hand an order to the router of its listener.
     fn route(&mut self, order: &RequestType) -> Result<(), RouterError> {
-        let Some((front, adds)) = frontend(order) else {
+        let Some((front, change)) = frontend(order) else {
             return Ok(());
         };
         let listener = (0..PORTS.len()).find(|listener| address(*listener) == front.address.into());
@@ -1051,31 +1136,45 @@ impl Worker {
             return Err(RouterError::RemoveRoute(format!("{front:?}")));
         }
         let router = &mut self.routers[listener];
-        if adds {
-            router.add_http_front(&front)
-        } else {
-            router.remove_http_front(&front)
+        match change {
+            Change::Add => router.add_http_front(&front),
+            Change::Remove => router.remove_http_front(&front),
+            Change::Replace => {
+                let prepared = router.prepare_replacement(&front, HstsOrigin::Explicit)?;
+                router.commit_replacement(prepared);
+                Ok(())
+            }
         }
     }
 }
 
-/// The frontend that an order adds or removes, and whether it adds it.
-fn frontend(order: &RequestType) -> Option<(HttpFrontend, bool)> {
-    let (front, adds) = match order {
+/// What an order does to its frontend.
+enum Change {
+    Add,
+    Remove,
+    Replace,
+}
+
+/// The frontend that an order names, and what it does to it.
+fn frontend(order: &RequestType) -> Option<(HttpFrontend, Change)> {
+    let (front, change) = match order {
         RequestType::AddHttpFrontend(front)
         | RequestType::AddHttpFrontendWithHeaderPredicates(front)
         | RequestType::AddHttpFrontendWithPriority(front)
         | RequestType::AddHttpsFrontendWithPriority(front)
         | RequestType::AddHttpsFrontend(front)
-        | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => (front, true),
+        | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => (front, Change::Add),
         RequestType::RemoveHttpFrontend(front)
         | RequestType::RemoveHttpFrontendWithHeaderPredicates(front)
         | RequestType::RemoveHttpsFrontend(front)
-        | RequestType::RemoveHttpsFrontendWithHeaderPredicates(front) => (front, false),
+        | RequestType::RemoveHttpsFrontendWithHeaderPredicates(front) => (front, Change::Remove),
+        RequestType::ReplaceHttpFrontend(replace) | RequestType::ReplaceHttpsFrontend(replace) => {
+            (&replace.frontend, Change::Replace)
+        }
         _ => return None,
     };
     let front = front.clone().to_frontend();
-    Some((front.expect("a known position"), adds))
+    Some((front.expect("a known position"), change))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1098,6 +1197,10 @@ enum Action {
     Upgrade,
     /// Save the state, and start again from what was saved.
     Load,
+    /// Replace a frontend in place.
+    Replace,
+    /// Replace a frontend with an order that must be refused.
+    RefuseReplace,
 }
 
 /// What makes a frontend wrong.
@@ -1143,6 +1246,23 @@ enum Event {
     Removed(Front),
     RemovedCluster(usize),
     Refused(Flaw, Front),
+    Replaced(Front),
+    RefusedReplacement(Fault, Front),
+}
+
+/// What makes the replacement of a frontend wrong.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    /// It is not in place.
+    Absent,
+    /// It belongs to another cluster than those that the order names.
+    Cluster,
+    /// It is in another position.
+    Position,
+    /// The new one captures too much.
+    Capture,
+    /// The worker has no listener for it.
+    Away,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1295,6 +1415,86 @@ impl Listeners {
         }
     }
 
+    /// Replace a frontend, and give what there would be if it had been done in
+    /// other ways, with the witness of each: a request that tells them apart shows it.
+    fn replace(&mut self, cx: &mut Cx<'_, Self>) -> Vec<(&'static str, Present)> {
+        let Some(held) = cx.rng().pick(&self.present.fronts).cloned() else {
+            return Vec::new();
+        };
+        let new = held.renew(self, cx.rng());
+        cx.record(Event::Replaced(new.clone()));
+        // The order has to name the current cluster to give the route to another one.
+        let named = new.cluster != held.cluster || cx.rng().chance(1, 2);
+        let order = held.replace(new.request(), named.then_some(held.cluster));
+        assert_eq!(self.order(order), Ok(()));
+
+        let mut otherwise = Vec::new();
+        if held.priority() != new.priority() {
+            let mut level = self.present.clone();
+            level.fronts[self.present.at(held.id)] = Front {
+                priority: held.priority,
+                ..new.clone()
+            };
+            otherwise.push((MOVED, level));
+        }
+        self.present.replace(new);
+        let readded = self.present.readded(held.id);
+        if readded.segments != self.present.segments {
+            let mut younger = self.present.clone();
+            younger.segments = readded.segments;
+            otherwise.push((RETAINED, younger));
+        } else if self.present.at(held.id) + 1 != self.present.fronts.len() {
+            otherwise.push((KEPT, readded));
+        }
+        otherwise
+    }
+
+    fn refuse_replace(&mut self, cx: &mut Cx<'_, Self>) {
+        let absent = self.draw(cx.rng());
+        let faults = [Fault::Cluster, Fault::Position, Fault::Capture];
+        let fault = *cx.rng().pick(&faults).expect("not empty");
+        let held = cx.rng().pick(&self.present.fronts).cloned();
+        let Some(held) = held.filter(|_| cx.rng().chance(4, 5)) else {
+            let mut fronts = self.present.fronts.iter();
+            if !fronts.any(|front| front.is_recorded_as(&absent)) {
+                cx.record(Event::RefusedReplacement(Fault::Absent, absent.clone()));
+                let order = absent.replace(absent.request(), Some(absent.cluster));
+                assert_eq!(self.order(order), Err(Refusal::Main));
+            }
+            return;
+        };
+        let mut new = held.renew(self, cx.rng());
+        let mut current = Some(held.cluster);
+        match fault {
+            Fault::Absent | Fault::Away => unreachable!("not one of these faults"),
+            Fault::Cluster => {
+                // The order names no current cluster, or one that is not it.
+                new.cluster = (held.cluster + 1) % CLUSTERS;
+                current = cx.rng().chance(1, 2).then_some(new.cluster);
+            }
+            Fault::Position => {
+                let mut others = vec![RulePosition::Tree, RulePosition::Pre, RulePosition::Post];
+                others.retain(|position| *position != held.position);
+                new.position = *cx.rng().pick(&others).expect("two others");
+            }
+            Fault::Capture => {}
+        }
+        cx.record(Event::RefusedReplacement(fault, new.clone()));
+        let mut request = new.request();
+        if let Fault::Capture = fault {
+            // As in `Self::refuse`, it goes no further than a router.
+            request.rewrite_path = Some("/$HOST[9]".to_owned());
+            let stored = request.to_frontend().expect("a known position");
+            assert!(Router::new().add_http_front(&stored).is_err());
+            let router = &mut self.worker.routers[held.listener];
+            let prepared = router.prepare_replacement(&stored, HstsOrigin::Explicit);
+            assert!(prepared.is_err(), "taken: {stored:?}");
+            return;
+        }
+        let order = held.replace(request, current);
+        assert_eq!(self.order(order), Err(Refusal::Main));
+    }
+
     fn start(&mut self) {
         self.worker = Worker::default();
         for request in self.main.produce_initial_state().requests {
@@ -1311,7 +1511,7 @@ impl Listeners {
             Ok(route) => {
                 let tags = route.tags.expect("each frontend has one");
                 let id = tags.tags["id"].clone();
-                let front = self.present.fronts.iter().find(|f| f.id.to_string() == id);
+                let front = self.present.fronts.iter().find(|f| f.tag() == id);
                 let front = front.unwrap_or_else(|| panic!("#{id} is not in place: {request:?}"));
                 assert_eq!(route.cluster_id.as_deref(), Some(&*cluster(front.cluster)));
                 let host = route.rewritten_host.expect("each frontend writes it");
@@ -1390,6 +1590,8 @@ impl Model for Listeners {
             Action::Relisten,
             Action::Upgrade,
             Action::Load,
+            Action::Replace,
+            Action::RefuseReplace,
         ]
     }
 
@@ -1399,13 +1601,15 @@ impl Model for Listeners {
             // The tail takes everything out.
             (_, Phase::Quiet | Phase::Settle) => 0,
             (Action::Add, _) => 50,
-            (Action::Refuse, _) => 10,
+            (Action::Replace, _) => 25,
+            (Action::Refuse | Action::RefuseReplace, _) => 10,
             (Action::RemoveHostname | Action::Restart | Action::Relisten, _) => 6,
             (Action::RemoveCluster | Action::Upgrade | Action::Load, _) => 4,
         }
     }
 
     fn act(&mut self, action: Action, cx: &mut Cx<'_, Self>) {
+        let mut otherwise = Vec::new();
         match action {
             Action::Add => {
                 if self.present.fronts.len() == CROWD {
@@ -1431,12 +1635,9 @@ impl Model for Listeners {
                     } else {
                         held.cluster
                     };
-                    let same = compared(held.predicates);
-                    let mut spellings = PREDICATES.to_vec();
-                    spellings.retain(|spelling| compared(spelling) == same);
                     front = Front {
                         cluster,
-                        predicates: cx.rng().pick(&spellings).expect("its own at least"),
+                        predicates: held.rewritten(cx.rng()),
                         ..held.clone()
                     };
                 }
@@ -1475,6 +1676,11 @@ impl Model for Listeners {
                 let every_other_one: Vec<_> = its_own.step_by(2).cloned().collect();
                 for front in every_other_one {
                     assert_eq!(self.order(front.remove()), Err(Refusal::Worker));
+                    let new = front.renew(self, cx.rng());
+                    sometimes!(new.priority() != front.priority(), RESTORED);
+                    cx.record(Event::RefusedReplacement(Fault::Away, new.clone()));
+                    let order = front.replace(new.request(), Some(front.cluster));
+                    assert_eq!(self.order(order), Err(Refusal::Worker));
                 }
                 self.worker.away = None;
                 let state = &self.worker.state;
@@ -1503,18 +1709,31 @@ impl Model for Listeners {
                 }
                 self.start();
             }
+            Action::Replace => otherwise = self.replace(cx),
+            Action::RefuseReplace => self.refuse_replace(cx),
         }
 
+        // The regex labels numbered again, from the oldest frontend, whatever was
+        // replaced since. Only they differ.
         let mut again = Present::default();
-        for front in &self.present.fronts {
-            again.add(front.clone());
+        let mut oldest = self.present.fronts.clone();
+        oldest.sort_by_key(|front| front.id);
+        for front in oldest {
+            again.add(front);
         }
+        again.fronts = self.present.fronts.clone();
         for _ in 0..ASKED {
             let request = Asking::draw(&self.present, cx.rng());
             let expected = self.present.answers(&request);
             assert_eq!(self.routes(&request), expected, "for {request:?}");
             if again.segments != self.present.segments {
                 sometimes!(again.answers(&request) != expected, OUTLIVED);
+            }
+            for (witness, other) in &otherwise {
+                let differs = other.answers(&request) != expected;
+                sometimes!(differs && *witness == KEPT, KEPT);
+                sometimes!(differs && *witness == MOVED, MOVED);
+                sometimes!(differs && *witness == RETAINED, RETAINED);
             }
         }
     }
@@ -1588,11 +1807,15 @@ impl Model for Listeners {
             NEGATIVE,
             CONFINED,
             REPRIORITISED,
+            KEPT,
+            MOVED,
+            RETAINED,
+            RESTORED,
         ]
     }
 
     fn describe(&self) -> String {
-        let mut state = String::from("in place, in the order they were added:");
+        let mut state = String::from("in place, the last added or moved at the end:");
         for front in &self.present.fronts {
             write!(state, "\n{front:?}").expect("a string takes it");
         }

@@ -121,6 +121,8 @@ message Request {
     SubscribeEvents           subscribe_events           = 41;
     SetMaxConnectionsPerIp    set_max_connections_per_ip = 50;
     SetHealthCheck            set_health_check           = 52;
+    ReplaceHttpFrontend       replace_http_frontend      = 83;
+    ReplaceHttpFrontend       replace_https_frontend     = 84;
     // … see crates/command/src/command.proto for the full set
   }
   string id = 99;  // request correlation id (echoed in Response)
@@ -186,8 +188,13 @@ client                                      master
 
 Event delivery uses the same frame format. The `EventKind` variants
 emitted by the audit-log family (`CLUSTER_ADDED`, `FRONTEND_REMOVED`,
-`LISTENER_UPDATED`, `MAIN_UPGRADED`, etc.) are described in
+`FRONTEND_REPLACED`, `LISTENER_UPDATED`, `MAIN_UPGRADED`, etc.) are described in
 [`doc/observability.md`](observability.md).
+
+A later version may send a kind that the client does not know, as it did with
+`FRONTEND_REPLACED` (31). Read the number of `Event.kind` itself: the `kind()` that
+prost generates for Rust answers the first value, `BACKEND_DOWN`, for a number it does
+not know.
 
 ### Disconnect
 

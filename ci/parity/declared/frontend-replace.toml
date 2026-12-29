@@ -1,0 +1,153 @@
+# `sozu frontend {http,https} add` and `replace` share their options, which moved
+# to the struct `HttpFrontendArgs` (sozu-proxy/sozu#2181). `add` still accepts the
+# same options.
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.address short='a' long=\"address\""
+now = "cli HttpFrontendArgs.address short='a' long=\"address\""
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.answer_status long=\"answer-status\""
+now = "cli HttpFrontendArgs.answer_status long=\"answer-status\""
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.cluster_id name=\"cluster_id\""
+now = "cli HttpFrontendArgs.cluster_id name=\"cluster_id\""
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.header long=\"header\""
+now = "cli HttpFrontendArgs.header long=\"header\""
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.hostname long=\"hostname\" aliases=&[\"host\"]"
+now = "cli HttpFrontendArgs.hostname long=\"hostname\" aliases=&[\"host\"]"
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.hsts_disabled long=\"hsts-disabled\""
+now = "cli HttpFrontendArgs.hsts_disabled long=\"hsts-disabled\""
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.hsts_force_replace_backend long=\"hsts-force-replace-backend\""
+now = "cli HttpFrontendArgs.hsts_force_replace_backend long=\"hsts-force-replace-backend\""
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.hsts_include_subdomains long=\"hsts-include-subdomains\""
+now = "cli HttpFrontendArgs.hsts_include_subdomains long=\"hsts-include-subdomains\""
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.hsts_max_age long=\"hsts-max-age\""
+now = "cli HttpFrontendArgs.hsts_max_age long=\"hsts-max-age\""
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.hsts_preload long=\"hsts-preload\""
+now = "cli HttpFrontendArgs.hsts_preload long=\"hsts-preload\""
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.match_header long=\"match-header\""
+now = "cli HttpFrontendArgs.match_header long=\"match-header\""
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.method short='m' long=\"method\""
+now = "cli HttpFrontendArgs.method short='m' long=\"method\""
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.path_equals long=\"path-equals\""
+now = "cli HttpFrontendArgs.path_equals long=\"path-equals\""
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.path_equals_path long=\"path-equals-path\""
+now = "cli HttpFrontendArgs.path_equals_path long=\"path-equals-path\""
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.path_prefix short='p' long=\"path-prefix\""
+now = "cli HttpFrontendArgs.path_prefix short='p' long=\"path-prefix\""
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.path_regex long=\"path-regex\""
+now = "cli HttpFrontendArgs.path_regex long=\"path-regex\""
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.path_regex_path long=\"path-regex-path\""
+now = "cli HttpFrontendArgs.path_regex_path long=\"path-regex-path\""
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.redirect long=\"redirect\""
+now = "cli HttpFrontendArgs.redirect long=\"redirect\""
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.redirect_scheme long=\"redirect-scheme\""
+now = "cli HttpFrontendArgs.redirect_scheme long=\"redirect-scheme\""
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.redirect_template long=\"redirect-template\""
+now = "cli HttpFrontendArgs.redirect_template long=\"redirect-template\""
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.required_auth long=\"required-auth\""
+now = "cli HttpFrontendArgs.required_auth long=\"required-auth\""
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.rewrite_host long=\"rewrite-host\""
+now = "cli HttpFrontendArgs.rewrite_host long=\"rewrite-host\""
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.rewrite_path long=\"rewrite-path\""
+now = "cli HttpFrontendArgs.rewrite_path long=\"rewrite-path\""
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.rewrite_port long=\"rewrite-port\""
+now = "cli HttpFrontendArgs.rewrite_port long=\"rewrite-port\""
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"
+
+[[surface]]
+was = "cli HttpFrontendCmd::Add.tags long=\"tags\""
+now = "cli HttpFrontendArgs.tags long=\"tags\""
+reason = "The option is declared once, for `add` and `replace`."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-29)"

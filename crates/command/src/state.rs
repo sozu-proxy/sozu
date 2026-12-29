@@ -25,11 +25,12 @@ use crate::{
             FrontendFilters, HealthCheckConfig, HealthChecksList, HstsConfig, HttpListenerConfig,
             HttpsListenerConfig, InitialState, ListedFrontends, ListenerType, ListenersList,
             LoadMetric, OnError, PathRule, ProxyProtocolTrustedSources, QueryCertificatesFilters,
-            RemoveBackend, RemoveCertificate, RemoveListener, ReplaceCertificate, Request,
-            RequestCounts, RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend,
-            RulePosition, SetProtectedHealthCheck, SocketAddress, TcpListenerConfig,
-            UdpListenerConfig, UpdateHttpListenerConfig, UpdateHttpsListenerConfig,
-            UpdateTcpListenerConfig, UpdateUdpListenerConfig, WorkerRequest, request::RequestType,
+            RemoveBackend, RemoveCertificate, RemoveListener, ReplaceCertificate,
+            ReplaceHttpFrontend, Request, RequestCounts, RequestHttpFrontend, RequestTcpFrontend,
+            RequestUdpFrontend, RulePosition, SetProtectedHealthCheck, SocketAddress,
+            TcpListenerConfig, UdpListenerConfig, UpdateHttpListenerConfig,
+            UpdateHttpsListenerConfig, UpdateTcpListenerConfig, UpdateUdpListenerConfig,
+            WorkerRequest, request::RequestType,
         },
         display::format_request_type,
     },
@@ -65,8 +66,9 @@ const _: fn() = || {
 /// The main process and each worker use the same inverse to restore their
 /// respective [`ConfigState`] when no runtime worker accepts a command. Only
 /// verbs whose prior value is fully determined by the request are covered.
-/// Upserts, listener updates, cluster removals, and certificate mutations need
-/// a snapshot of the displaced value and therefore return `None`.
+/// Upserts, listener updates, cluster removals, frontend replacements, and
+/// certificate mutations need a snapshot of the displaced value and therefore
+/// return `None`.
 pub fn rollback_request(request: &RequestType) -> Option<Request> {
     let inverse = match request {
         RequestType::AddHttpListener(config) => RequestType::RemoveListener(RemoveListener {
@@ -121,7 +123,7 @@ pub fn rollback_request(request: &RequestType) -> Option<Request> {
 /// per key. Two inverses with different keys never touch the same entry of
 /// the state and may run in any order. The key of an order's inverse is the
 /// key of the order itself, since an add and the removal of what it added
-/// name one object:
+/// name one object, and so does a replacement:
 ///
 /// - an HTTP or HTTPS frontend is its route key, which names no cluster (a
 ///   key freed by one cluster's removal can be taken by another);
@@ -141,7 +143,10 @@ pub fn rollback_key(inverse: &Request) -> Option<String> {
         | RequestType::AddHttpFrontendWithPriority(front)
         | RequestType::AddHttpFrontendWithHeaderPredicates(front)
         | RequestType::RemoveHttpFrontend(front)
-        | RequestType::RemoveHttpFrontendWithHeaderPredicates(front) => {
+        | RequestType::RemoveHttpFrontendWithHeaderPredicates(front)
+        | RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend {
+            frontend: front, ..
+        }) => {
             format!("http-frontend:{front}")
         }
         RequestType::AddHttpsFrontend(front)
@@ -150,7 +155,10 @@ pub fn rollback_key(inverse: &Request) -> Option<String> {
         | RequestType::AddHttpsFrontendWithPriority(front)
         | RequestType::AddHttpsFrontendWithHeaderPredicates(front)
         | RequestType::RemoveHttpsFrontend(front)
-        | RequestType::RemoveHttpsFrontendWithHeaderPredicates(front) => {
+        | RequestType::RemoveHttpsFrontendWithHeaderPredicates(front)
+        | RequestType::ReplaceHttpsFrontend(ReplaceHttpFrontend {
+            frontend: front, ..
+        }) => {
             format!("https-frontend:{front}")
         }
         RequestType::AddTcpFrontend(front) | RequestType::RemoveTcpFrontend(front) => {
@@ -180,13 +188,13 @@ fn listener_rollback_key(proxy: ListenerType, key: &ListenerKey) -> String {
     format!("listener:{proxy:?}:{key}")
 }
 
-/// What takes an order back: its inverse and, when the order removes an HTTP or HTTPS
-/// frontend, the place that this frontend had among the others.
+/// What takes an order back: its inverse and, when the order removes or replaces an HTTP
+/// or HTTPS frontend, the place that this frontend had among the others.
 ///
 /// [`ConfigState::undo_for`] makes one before the order, and [`ConfigState::undo`]
-/// applies it. The inverse alone adds the frontend again behind every other one, and the
-/// place of a frontend decides whether its rule answers a request
-/// ([`ConfigState::http_fronts_order`]).
+/// applies it. The inverse alone puts the frontend behind every other one (of its
+/// priority, for a replacement that changed it), and the place of a frontend decides
+/// whether its rule answers a request ([`ConfigState::http_fronts_order`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Undo {
     /// The inverse, which a worker takes like any other order.
@@ -204,6 +212,59 @@ impl From<Request> for Undo {
             place: None,
         }
     }
+}
+
+impl Undo {
+    /// The cluster `cluster_id` was removed, with its frontends. If this takes back the
+    /// replacement of one of them, it no longer gives that frontend back: it removes the
+    /// one that took its route, which nobody holds but the state that accepted the
+    /// replacement. Anything else is left as it is.
+    pub fn drop_replaced_frontend_of(&mut self, cluster_id: &str) {
+        let (replace, remove): (_, fn(RequestHttpFrontend) -> RequestType) =
+            match &self.request.request_type {
+                Some(RequestType::ReplaceHttpFrontend(replace)) => {
+                    (replace, RequestType::remove_http_frontend)
+                }
+                Some(RequestType::ReplaceHttpsFrontend(replace)) => {
+                    (replace, RequestType::remove_https_frontend)
+                }
+                _ => return,
+            };
+        if replace.frontend.cluster_id.as_deref() != Some(cluster_id) {
+            return;
+        }
+        // In the inverse, the current cluster is the one of the frontend that took the
+        // route.
+        let removal = remove(RequestHttpFrontend {
+            cluster_id: replace
+                .current_cluster_id
+                .to_owned()
+                .filter(|current| !current.is_empty()),
+            ..replace.frontend.to_owned()
+        });
+        *self = Self::from(Request::from(removal));
+    }
+}
+
+/// Whether two frontends, or a frontend and an order, name one cluster. An absent one
+/// and an empty one, which a client can send, both stand for no cluster.
+fn is_same_cluster(one: Option<&str>, other: Option<&str>) -> bool {
+    one.unwrap_or_default() == other.unwrap_or_default()
+}
+
+/// The stored frontend that `replace` may replace: the one under its route key, if it
+/// routes to the cluster of the new one already, or to the cluster that the order names
+/// as the current one ([`is_same_cluster`]).
+fn replaceable<'a>(
+    fronts: &'a BTreeMap<String, HttpFrontend>,
+    replace: &ReplaceHttpFrontend,
+) -> Option<&'a HttpFrontend> {
+    fronts.get(&replace.frontend.to_string()).filter(|stored| {
+        let held = stored.cluster_id.as_deref();
+        let current = replace.current_cluster_id.as_deref();
+        is_same_cluster(held, replace.frontend.cluster_id.as_deref())
+            || current.is_some_and(|current| is_same_cluster(held, Some(current)))
+    })
 }
 
 /// The numbers that placed a frontend in a [`ConfigState`].
@@ -934,20 +995,31 @@ impl ConfigState {
     /// Additions whose inverse is independent of prior state use
     /// [`rollback_request`]. Frontend removals instead snapshot the stored
     /// frontend before dispatch: their wire request is only a selector and
-    /// can omit metadata that an `Add` must restore. Listener activation also
-    /// snapshots the stored active flag so a refused activation only undoes
-    /// the transition from inactive to active.
+    /// can omit metadata that an `Add` must restore. A frontend replacement is
+    /// undone by the replacement that gives the stored frontend back. Listener
+    /// activation also snapshots the stored active flag so a refused activation
+    /// only undoes the transition from inactive to active.
     pub fn rollback_for(&self, request: &RequestType) -> Option<Request> {
         if let Some(rollback) = rollback_request(request) {
             return Some(rollback);
         }
 
+        // An empty current cluster stands for a new frontend without a cluster.
+        let give_back =
+            |stored: &HttpFrontend, replace: &ReplaceHttpFrontend| ReplaceHttpFrontend {
+                frontend: stored.to_owned().into(),
+                current_cluster_id: Some(
+                    replace.frontend.cluster_id.to_owned().unwrap_or_default(),
+                ),
+            };
         let inverse = match request {
             RequestType::RemoveHttpFrontend(selector)
             | RequestType::RemoveHttpFrontendWithHeaderPredicates(selector) => self
                 .http_fronts
                 .get(&selector.to_string())
-                .filter(|stored| stored.cluster_id.as_deref() == selector.cluster_id.as_deref())
+                .filter(|stored| {
+                    is_same_cluster(stored.cluster_id.as_deref(), selector.cluster_id.as_deref())
+                })
                 .cloned()
                 .map(RequestHttpFrontend::from)
                 .map(RequestType::add_http_frontend),
@@ -955,10 +1027,16 @@ impl ConfigState {
             | RequestType::RemoveHttpsFrontendWithHeaderPredicates(selector) => self
                 .https_fronts
                 .get(&selector.to_string())
-                .filter(|stored| stored.cluster_id.as_deref() == selector.cluster_id.as_deref())
+                .filter(|stored| {
+                    is_same_cluster(stored.cluster_id.as_deref(), selector.cluster_id.as_deref())
+                })
                 .cloned()
                 .map(RequestHttpFrontend::from)
                 .map(RequestType::add_https_frontend),
+            RequestType::ReplaceHttpFrontend(replace) => replaceable(&self.http_fronts, replace)
+                .map(|stored| RequestType::ReplaceHttpFrontend(give_back(stored, replace))),
+            RequestType::ReplaceHttpsFrontend(replace) => replaceable(&self.https_fronts, replace)
+                .map(|stored| RequestType::ReplaceHttpsFrontend(give_back(stored, replace))),
             RequestType::RemoveTcpFrontend(selector) => {
                 let address: SocketAddr = selector.address.into();
                 let sni = selector.sni.as_deref().map(str::to_ascii_lowercase);
@@ -1024,19 +1102,21 @@ impl ConfigState {
     }
 
     /// What takes `request` back, once this state has accepted it: the inverse of
-    /// [`Self::rollback_for`], and the place of the frontend that it removes. Call it
-    /// before [`Self::dispatch`].
+    /// [`Self::rollback_for`], and the place of the frontend that it removes or
+    /// replaces. Call it before [`Self::dispatch`].
     pub fn undo_for(&self, request: &RequestType) -> Option<Undo> {
         let inverse = self.rollback_for(request)?;
         let place = match request {
             RequestType::RemoveHttpFrontend(front)
-            | RequestType::RemoveHttpFrontendWithHeaderPredicates(front) => {
-                self.place_of(front, ObjectKind::HttpFrontend)
-            }
+            | RequestType::RemoveHttpFrontendWithHeaderPredicates(front)
+            | RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend {
+                frontend: front, ..
+            }) => self.place_of(front, ObjectKind::HttpFrontend),
             RequestType::RemoveHttpsFrontend(front)
-            | RequestType::RemoveHttpsFrontendWithHeaderPredicates(front) => {
-                self.place_of(front, ObjectKind::HttpsFrontend)
-            }
+            | RequestType::RemoveHttpsFrontendWithHeaderPredicates(front)
+            | RequestType::ReplaceHttpsFrontend(ReplaceHttpFrontend {
+                frontend: front, ..
+            }) => self.place_of(front, ObjectKind::HttpsFrontend),
             _ => None,
         };
         Some(Undo {
@@ -1066,7 +1146,8 @@ impl ConfigState {
         let crossed = regex_segments(fronts.get(&key)?);
         let mut segments = Cow::Borrowed(segments);
         if segments.is_empty() && !crossed.is_empty() {
-            // The removal gives them these numbers first (`Self::remove_frontend_from`).
+            // The removal and the replacement give them these numbers first
+            // (`Self::remove_frontend_from`, `Self::replace_frontend_in`).
             let mut next_order = self.next_front_order;
             number_inherited_segments(fronts, order, segments.to_mut(), others, &mut next_order);
         }
@@ -1090,18 +1171,50 @@ impl ConfigState {
     /// frontend added since crosses as well is a single entry of the trie, and takes the
     /// older of its two places. An addition taken back likewise leaves the segment that
     /// it created where it is, once another frontend crosses it: so does the trie.
-    pub fn undo(&mut self, undo: &Undo) -> Result<(), StateError> {
-        self.dispatch(&undo.request)?;
-        let Some(place) = &undo.place else {
-            return Ok(());
+    ///
+    /// The answer is the request that did it, for whoever else holds the order. It is
+    /// the inverse, but in two cases that the removal of a cluster makes:
+    ///
+    /// - the frontend that a replacement put in place went with its cluster: the
+    ///   replaced one is added back;
+    /// - what an addition or a replacement put in place went with its cluster, and the
+    ///   inverse removes it: nothing is left to undo, and the answer is `None`.
+    pub fn undo(&mut self, undo: &Undo) -> Result<Option<Request>, StateError> {
+        let applied = match &undo.request.request_type {
+            Some(RequestType::ReplaceHttpFrontend(replace))
+                if !self.http_fronts.contains_key(&replace.frontend.to_string()) =>
+            {
+                RequestType::add_http_frontend(replace.frontend.to_owned()).into()
+            }
+            Some(RequestType::ReplaceHttpsFrontend(replace))
+                if !self
+                    .https_fronts
+                    .contains_key(&replace.frontend.to_string()) =>
+            {
+                RequestType::add_https_frontend(replace.frontend.to_owned()).into()
+            }
+            _ => undo.request.to_owned(),
         };
-        let (front, order, segments) = match &undo.request.request_type {
+        if let Err(error) = self.dispatch(&applied) {
+            return if self.removed_with_its_cluster(&applied, &error) {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        let Some(place) = &undo.place else {
+            return Ok(Some(applied));
+        };
+        let (front, order, segments) = match &applied.request_type {
             Some(
                 RequestType::AddHttpFrontend(front)
                 | RequestType::AddHttpFrontendWithSilentClose(front)
                 | RequestType::AddHttpFrontendWithAnswer(front)
                 | RequestType::AddHttpFrontendWithPriority(front)
-                | RequestType::AddHttpFrontendWithHeaderPredicates(front),
+                | RequestType::AddHttpFrontendWithHeaderPredicates(front)
+                | RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend {
+                    frontend: front, ..
+                }),
             ) => (
                 front,
                 &mut self.http_fronts_order,
@@ -1112,7 +1225,10 @@ impl ConfigState {
                 | RequestType::AddHttpsFrontendWithSilentClose(front)
                 | RequestType::AddHttpsFrontendWithAnswer(front)
                 | RequestType::AddHttpsFrontendWithPriority(front)
-                | RequestType::AddHttpsFrontendWithHeaderPredicates(front),
+                | RequestType::AddHttpsFrontendWithHeaderPredicates(front)
+                | RequestType::ReplaceHttpsFrontend(ReplaceHttpFrontend {
+                    frontend: front, ..
+                }),
             ) => (
                 front,
                 &mut self.https_fronts_order,
@@ -1120,7 +1236,7 @@ impl ConfigState {
             ),
             _ => {
                 debug_assert!(false, "only an HTTP or HTTPS frontend has a place");
-                return Ok(());
+                return Ok(Some(applied));
             }
         };
         let key = front.to_string();
@@ -1135,7 +1251,7 @@ impl ConfigState {
         }
         #[cfg(debug_assertions)]
         self.check_invariants();
-        Ok(())
+        Ok(Some(applied))
     }
 
     /// Give an HTTP or HTTPS frontend removal the `position` of the frontend
@@ -1166,10 +1282,9 @@ impl ConfigState {
             _ => return,
         };
         let key = selector.to_string();
-        if let Some(stored) = fronts
-            .get(&key)
-            .filter(|stored| stored.cluster_id.as_deref() == selector.cluster_id.as_deref())
-        {
+        if let Some(stored) = fronts.get(&key).filter(|stored| {
+            is_same_cluster(stored.cluster_id.as_deref(), selector.cluster_id.as_deref())
+        }) {
             selector.position = stored.position.into();
         }
         debug_assert_eq!(
@@ -1246,6 +1361,12 @@ impl ConfigState {
             RequestType::RemoveHttpsFrontend(front)
             | RequestType::RemoveHttpsFrontendWithHeaderPredicates(front) => {
                 self.remove_https_frontend(front)
+            }
+            RequestType::ReplaceHttpFrontend(replace) => {
+                self.replace_frontend_in(replace, ObjectKind::HttpFrontend)
+            }
+            RequestType::ReplaceHttpsFrontend(replace) => {
+                self.replace_frontend_in(replace, ObjectKind::HttpsFrontend)
             }
             RequestType::AddTcpFrontend(front) => self.add_tcp_frontend(front),
             RequestType::RemoveTcpFrontend(front) => self.remove_tcp_frontend(front),
@@ -2900,7 +3021,9 @@ impl ConfigState {
         // it belongs to the cluster the removal names, or a late removal for
         // the first cluster would evict the second one's route.
         match fronts.get(&key) {
-            Some(stored) if stored.cluster_id.as_deref() == front.cluster_id.as_deref() => {
+            Some(stored)
+                if is_same_cluster(stored.cluster_id.as_deref(), front.cluster_id.as_deref()) =>
+            {
                 if segments.is_empty() && !regex_segments(stored).is_empty() {
                     number_inherited_segments(fronts, order, segments, others, next_order);
                 }
@@ -2925,6 +3048,89 @@ impl ConfigState {
             fronts.len(),
             before - 1,
             "removing a frontend drops exactly one entry"
+        );
+        Ok(())
+    }
+
+    /// Put the frontend of `replace` in the place of the one stored under its
+    /// route key, or refuse and change nothing: no such frontend, another
+    /// cluster than the ones the order allows ([`replaceable`]), another
+    /// position, or a frontend that [`Self::add_frontend_to`] would refuse.
+    ///
+    /// The arrival number stays with the same priority. With another one, the
+    /// frontend gets the next number: a worker moves the rule behind those of
+    /// its new priority, the only place that a replay finds again. It is never
+    /// a removal and an add: the hostname crosses the same regex segments
+    /// before and after, so their numbers and their counts do not move, as the
+    /// trie keeps the entries. The segments that a state written by an older
+    /// release left unnumbered are numbered first, as a removal does, so that
+    /// [`Self::place_of`] knows their numbers beforehand.
+    fn replace_frontend_in(
+        &mut self,
+        replace: &ReplaceHttpFrontend,
+        kind: ObjectKind,
+    ) -> Result<(), StateError> {
+        debug_assert!(
+            matches!(kind, ObjectKind::HttpFrontend | ObjectKind::HttpsFrontend),
+            "only an HTTP or HTTPS frontend is replaced in a frontend map"
+        );
+        let (fronts, order, segments, others) = if matches!(kind, ObjectKind::HttpsFrontend) {
+            (
+                &mut self.https_fronts,
+                &mut self.https_fronts_order,
+                &mut self.https_regex_segments_order,
+                [&self.http_fronts_order, &self.http_regex_segments_order],
+            )
+        } else {
+            (
+                &mut self.http_fronts,
+                &mut self.http_fronts_order,
+                &mut self.http_regex_segments_order,
+                [&self.https_fronts_order, &self.https_regex_segments_order],
+            )
+        };
+        let next_order = &mut self.next_front_order;
+        let front = &replace.frontend;
+        let key = front.to_string();
+        let Some(stored) = replaceable(fronts, replace) else {
+            return Err(StateError::NotFound { kind, id: key });
+        };
+        let new = front.to_owned().to_frontend().map_err(|into_error| {
+            StateError::FrontendConversion {
+                frontend: key.to_owned(),
+                error: into_error.to_string(),
+            }
+        })?;
+        validate_replaced_position(stored.position, new.position)?;
+        if let Err(reason) = validate_answer_policy(front.redirect, front.answer_status) {
+            return Err(StateError::InvalidValue {
+                field: "answer_status",
+                reason,
+            });
+        }
+
+        let crossed = regex_segments(stored);
+        debug_assert_eq!(
+            crossed,
+            regex_segments(&new),
+            "a replacement crosses the regex segments of the frontend it replaces"
+        );
+        let changes_priority =
+            stored.priority.unwrap_or_default() != new.priority.unwrap_or_default();
+        let before = fronts.len();
+        if segments.is_empty() && !crossed.is_empty() {
+            number_inherited_segments(fronts, order, segments, others, next_order);
+        }
+        if changes_priority {
+            record_front_order(order, [others[0], others[1], &*segments], next_order, &key);
+        }
+        let replaced = fronts.insert(key, new);
+
+        debug_assert!(replaced.is_some(), "a replacement never adds a route key");
+        debug_assert_eq!(
+            fronts.len(),
+            before,
+            "a replacement keeps the number of frontends"
         );
         Ok(())
     }
@@ -5712,6 +5918,36 @@ pub fn validate_proxy_protocol_trusted_sources_patch(
     .map(Some)
 }
 
+/// Refuse a replacement that names another position than `held`, the one of the
+/// frontend it replaces, and say which one that is. The position is not in the route
+/// key: accepted silently, the default `TREE` of an order would take a `PRE` rule off
+/// the requests it protects.
+pub fn validate_replaced_position(
+    held: RulePosition,
+    named: RulePosition,
+) -> Result<(), StateError> {
+    if held == named {
+        return Ok(());
+    }
+    Err(StateError::InvalidValue {
+        field: "position",
+        reason: match held {
+            RulePosition::Pre => {
+                "the frontend to replace is at position PRE: name that position, or remove \
+                 the frontend and add it at the other one"
+            }
+            RulePosition::Tree => {
+                "the frontend to replace is at position TREE: name that position, or remove \
+                 the frontend and add it at the other one"
+            }
+            RulePosition::Post => {
+                "the frontend to replace is at position POST: name that position, or remove \
+                 the frontend and add it at the other one"
+            }
+        },
+    })
+}
+
 /// TCP and UDP frontends are keyed by cluster id: with a cluster filter, look
 /// the single entry up instead of scanning every cluster; without one, yield
 /// every frontend.
@@ -6491,12 +6727,13 @@ pub(crate) mod tests {
     use super::*;
     use crate::proto::command::{
         ClientAuthMode, CloseSessions, CountRequests, CustomHttpAnswers, HardStop, Header,
-        HeaderPosition, HstsConfig, ListWorkers, LoadBalancingParams, MetricsConfiguration,
-        PathRuleKind, QueryCertificatesFilters, QueryClusterByDomain, QueryClustersHashes,
-        QueryMaxConnectionsPerIp, QueryMaxConnectionsPerSubnet, QueryMetricsOptions,
-        RedirectPolicy, RedirectScheme, RequestHttpFrontend, RequestTcpFrontend,
-        RequestUdpFrontend, ReturnListenSockets, RulePosition, SetMetricDetail, SoftStop, Status,
-        UdpListenerConfig, UpdateUdpListenerConfig, UpgradeMain,
+        HeaderMatchKind, HeaderPosition, HeaderPredicate, HstsConfig, ListWorkers,
+        LoadBalancingParams, MetricsConfiguration, PathRuleKind, QueryCertificatesFilters,
+        QueryClusterByDomain, QueryClustersHashes, QueryMaxConnectionsPerIp,
+        QueryMaxConnectionsPerSubnet, QueryMetricsOptions, RedirectPolicy, RedirectScheme,
+        RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend, ReturnListenSockets,
+        RulePosition, SetMetricDetail, SoftStop, Status, UdpListenerConfig,
+        UpdateUdpListenerConfig, UpgradeMain,
     };
 
     pub(crate) fn capture_test_logs(run: impl FnOnce() + Send + 'static) -> String {
@@ -17670,6 +17907,812 @@ pub(crate) mod tests {
                     "{position:?} rules, HTTPS: {https}"
                 );
             }
+        }
+    }
+
+    /// The replacement of the frontend under the route key of `front`, among the HTTPS
+    /// ones when `https`, `current` being the cluster that the order names.
+    fn replace_front(
+        https: bool,
+        front: &RequestHttpFrontend,
+        current: Option<&str>,
+    ) -> RequestType {
+        let replace = ReplaceHttpFrontend {
+            frontend: front.to_owned(),
+            current_cluster_id: current.map(str::to_owned),
+        };
+        if https {
+            RequestType::ReplaceHttpsFrontend(replace)
+        } else {
+            RequestType::ReplaceHttpFrontend(replace)
+        }
+    }
+
+    /// `front` with another cluster, `None` for a frontend that has none.
+    fn on_cluster(front: &RequestHttpFrontend, cluster_id: Option<&str>) -> RequestHttpFrontend {
+        RequestHttpFrontend {
+            cluster_id: cluster_id.map(str::to_owned),
+            ..front.to_owned()
+        }
+    }
+
+    /// The frontends of one protocol in `state`, by route key.
+    fn stored_fronts(state: &ConfigState, https: bool) -> &BTreeMap<String, HttpFrontend> {
+        if https {
+            &state.https_fronts
+        } else {
+            &state.http_fronts
+        }
+    }
+
+    /// The arrival number of `front`.
+    fn arrival(state: &ConfigState, https: bool, front: &RequestHttpFrontend) -> Option<u64> {
+        let order = if https {
+            &state.https_fronts_order
+        } else {
+            &state.http_fronts_order
+        };
+        order.get(&front.to_string()).copied()
+    }
+
+    /// The paths of the frontends of one protocol, in replay order.
+    fn replayed_paths(state: &ConfigState, https: bool) -> Vec<&str> {
+        let path = |front| -> &str {
+            let front: &HttpFrontend = front;
+            &front.path.value
+        };
+        if https {
+            state.https_fronts_in_replay_order(None).map(path).collect()
+        } else {
+            state.http_fronts_in_replay_order(None).map(path).collect()
+        }
+    }
+
+    /// The numbers and the counts of the regex segments of `state`.
+    type Segments = (
+        [BTreeMap<String, u64>; 2],
+        [Option<HashMap<String, usize>>; 2],
+    );
+    fn segments_of(state: &ConfigState) -> Segments {
+        (
+            [
+                state.http_regex_segments_order.to_owned(),
+                state.https_regex_segments_order.to_owned(),
+            ],
+            [
+                state.http_regex_segment_rules.to_owned(),
+                state.https_regex_segment_rules.to_owned(),
+            ],
+        )
+    }
+
+    /// Give `order` to `state`, which refuses it and keeps everything as it was, the
+    /// numbers that `==` leaves out included.
+    fn refused_unchanged(state: &mut ConfigState, order: RequestType) -> StateError {
+        let before = state.to_owned();
+        let error = state
+            .dispatch(&order.into())
+            .expect_err("the state refuses the order");
+        assert_eq!(configuration(state), configuration(&before));
+        assert_eq!(numbering(state), numbering(&before));
+        assert_eq!(segments_of(state), segments_of(&before));
+        error
+    }
+
+    /// `state`, holding `cluster_1` and `cluster_2`.
+    fn state_with_two_clusters() -> ConfigState {
+        let mut state = state_with_cluster();
+        dispatch_ok(
+            &mut state,
+            RequestType::AddCluster(Cluster {
+                cluster_id: String::from("cluster_2"),
+                ..Default::default()
+            }),
+        );
+        state
+    }
+
+    /// A replacement changes a frontend that exists: another hostname, another path or
+    /// another predicate names another frontend, and so does the other protocol. The new
+    /// content is taken whole, so that a field left out returns to its default
+    /// (sozu-proxy/sozu#2181).
+    ///
+    /// To SEE THIS RED: in `ConfigState::replace_frontend_in`, call
+    /// `Self::add_frontend_to` when no frontend is stored.
+    #[test]
+    fn a_replacement_takes_the_content_of_a_frontend_that_exists_whole() {
+        for https in [false, true] {
+            let front = regex_test_front(https, "a.test", PathRule::prefix("/admin"));
+            let protected = RequestHttpFrontend {
+                required_auth: Some(true),
+                rewrite_path: Some("/".to_owned()),
+                ..front.to_owned()
+            };
+            let mut state = state_with_cluster();
+            dispatch_ok(&mut state, add_front(https, &protected));
+            for absent in [
+                regex_test_front(https, "A.test", PathRule::prefix("/admin")),
+                regex_test_front(https, "a.test", PathRule::prefix("/")),
+                RequestHttpFrontend {
+                    header_predicates: vec![HeaderPredicate {
+                        name: "x-canary".to_owned(),
+                        kind: HeaderMatchKind::Present as i32,
+                        value: None,
+                    }],
+                    ..front.to_owned()
+                },
+            ] {
+                let error =
+                    refused_unchanged(&mut state, replace_front(https, &absent, Some("cluster_1")));
+                assert!(matches!(error, StateError::NotFound { .. }), "{error}");
+                assert!(
+                    state
+                        .undo_for(&replace_front(https, &absent, None))
+                        .is_none()
+                );
+            }
+            let error = refused_unchanged(&mut state, replace_front(!https, &front, None));
+            assert!(matches!(error, StateError::NotFound { .. }), "{error}");
+
+            let tagged = RequestHttpFrontend {
+                tags: BTreeMap::from([("owner".to_owned(), "a".to_owned())]),
+                ..front.to_owned()
+            };
+            dispatch_ok(&mut state, replace_front(https, &tagged, None));
+            let stored: Vec<_> = stored_fronts(&state, https).values().cloned().collect();
+            assert_eq!(stored, [tagged.to_frontend().expect("it converts")]);
+        }
+    }
+
+    /// A frontend that the state would not add does not replace another one.
+    ///
+    /// To SEE THIS RED: in `ConfigState::replace_frontend_in`, drop the call to
+    /// `validate_answer_policy`.
+    #[test]
+    fn a_replacement_that_an_add_would_refuse_changes_nothing() {
+        for https in [false, true] {
+            let front = regex_test_front(https, "/a+/.a.test", PathRule::prefix("/"));
+            let mut state = state_with_cluster();
+            dispatch_ok(&mut state, add_front(https, &front));
+            // An accepted replacement would give a new arrival number.
+            let front = RequestHttpFrontend {
+                priority: Some(1),
+                ..front
+            };
+            let answerless = RequestHttpFrontend {
+                redirect: Some(RedirectPolicy::Answer as i32),
+                ..front.to_owned()
+            };
+            let error = refused_unchanged(&mut state, replace_front(https, &answerless, None));
+            assert!(
+                matches!(
+                    error,
+                    StateError::InvalidValue {
+                        field: "answer_status",
+                        ..
+                    }
+                ),
+                "{error}"
+            );
+            let nowhere = RequestHttpFrontend {
+                position: 99,
+                ..front
+            };
+            let error = refused_unchanged(&mut state, replace_front(https, &nowhere, None));
+            assert!(
+                matches!(error, StateError::FrontendConversion { .. }),
+                "{error}"
+            );
+        }
+    }
+
+    /// The route key names no cluster, so a replacement reaches the frontend of another
+    /// cluster only if the order names that cluster. An absent cluster and an empty one
+    /// are the same. The same order given again succeeds (sozu-proxy/sozu#2181).
+    ///
+    /// To SEE THIS RED: in `replaceable`, drop the filter: a late order takes the route
+    /// of another cluster. Or drop the comparison with the cluster of the new frontend:
+    /// the second time, the order is refused.
+    #[test]
+    fn a_replacement_moves_a_route_only_from_the_cluster_that_it_names() {
+        for https in [false, true] {
+            let front = regex_test_front(https, "a.test", PathRule::prefix("/"));
+            for (held, new, name_of_held) in [
+                (Some("cluster_1"), Some("cluster_2"), "cluster_1"),
+                (Some("cluster_1"), None, "cluster_1"),
+                (None, Some("cluster_2"), ""),
+            ] {
+                let context = format!("{held:?} to {new:?}, HTTPS: {https}");
+                let mut state = state_with_two_clusters();
+                dispatch_ok(&mut state, add_front(https, &on_cluster(&front, held)));
+                let new = on_cluster(&front, new);
+                for current in [None, Some("cluster_3"), Some("cluster_2")] {
+                    let error = refused_unchanged(&mut state, replace_front(https, &new, current));
+                    assert!(
+                        matches!(error, StateError::NotFound { .. }),
+                        "{context}: {error}"
+                    );
+                }
+                for _ in 0..2 {
+                    dispatch_ok(&mut state, replace_front(https, &new, Some(name_of_held)));
+                    let stored: Vec<_> = stored_fronts(&state, https)
+                        .values()
+                        .map(|front| front.cluster_id.as_deref())
+                        .collect();
+                    assert_eq!(stored, [new.cluster_id.as_deref()], "{context}");
+                }
+            }
+        }
+    }
+
+    /// A replacement on another position is refused with a text that says which one the
+    /// frontend holds: `TREE`, the default, would take a `PRE` rule off what it protects
+    /// (sozu-proxy/sozu#2181).
+    ///
+    /// To SEE THIS RED: in `ConfigState::replace_frontend_in`, drop the call to
+    /// `validate_replaced_position`. Or exchange two texts there.
+    #[test]
+    fn a_replacement_on_another_position_is_refused_and_names_the_held_one() {
+        let positions = [
+            (RulePosition::Pre, "PRE"),
+            (RulePosition::Tree, "TREE"),
+            (RulePosition::Post, "POST"),
+        ];
+        for https in [false, true] {
+            for (held, name) in positions {
+                let front = |position: RulePosition| RequestHttpFrontend {
+                    position: position.into(),
+                    ..regex_test_front(https, "a.test", PathRule::prefix("/"))
+                };
+                let mut state = state_with_cluster();
+                dispatch_ok(&mut state, add_front(https, &front(held)));
+                for (named, _) in positions {
+                    let order = replace_front(https, &front(named), None);
+                    if named == held {
+                        dispatch_ok(&mut state, order);
+                        continue;
+                    }
+                    let error = refused_unchanged(&mut state, order).to_string();
+                    assert!(
+                        error.contains(&format!("is at position {name}:")),
+                        "{held:?}, not {named:?}: {error}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A replaced frontend keeps its arrival number with its priority, an explicit 0
+    /// being the absent one, and goes last with another priority: that is where a worker
+    /// puts the rule. A frontend that an older release left without a number keeps none
+    /// (sozu-proxy/sozu#2181).
+    ///
+    /// To SEE THIS RED: in `ConfigState::replace_frontend_in`, always call
+    /// `record_front_order`, or never. Or compare the priorities without
+    /// `unwrap_or_default`, on the frontend of the order rather than on the stored one.
+    #[test]
+    fn a_replacement_gives_a_new_place_only_with_a_new_priority() {
+        for https in [false, true] {
+            for position in [RulePosition::Pre, RulePosition::Tree, RulePosition::Post] {
+                for (from, to, moves) in [
+                    (None, None, false),
+                    (None, Some(0), false),
+                    (Some(0), None, false),
+                    (Some(5), Some(5), false),
+                    (None, Some(5), true),
+                    (Some(5), None, true),
+                    (Some(5), Some(0), true),
+                    (Some(5), Some(-5), true),
+                ] {
+                    let front = |path: &str, priority: Option<i32>| RequestHttpFrontend {
+                        position: position.into(),
+                        priority,
+                        ..regex_test_front(https, "a.test", PathRule::prefix(path))
+                    };
+                    let mut state = state_with_cluster();
+                    for add in [front("/a", from), front("/b", None), front("/c", None)] {
+                        dispatch_ok(
+                            &mut state,
+                            RequestType::into_canonical(add_front(https, &add)),
+                        );
+                    }
+                    let mut legacy = state.to_owned();
+                    legacy.http_fronts_order.clear();
+                    legacy.https_fronts_order.clear();
+
+                    let new = RequestHttpFrontend {
+                        required_auth: Some(true),
+                        ..front("/a", to)
+                    };
+                    for state in [&mut state, &mut legacy] {
+                        let context = format!("{position:?}, {from:?} to {to:?}, HTTPS: {https}");
+                        let (held, next) = (arrival(state, https, &new), state.next_front_order);
+                        dispatch_ok(state, replace_front(https, &new, None));
+                        let (number, counter, order) = if moves {
+                            (Some(next), next + 1, ["/b", "/c", "/a"])
+                        } else {
+                            (held, next, ["/a", "/b", "/c"])
+                        };
+                        assert_eq!(arrival(state, https, &new), number, "{context}");
+                        assert_eq!(state.next_front_order, counter, "{context}");
+                        assert_eq!(replayed_paths(state, https), order, "{context}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The trie keeps its regex segments when a rule is replaced, the only one of a
+    /// hostname included: their numbers and their counts do not move, so that the
+    /// hostname stays ahead of the one that overlaps it (sozu-proxy/sozu#2181).
+    ///
+    /// To SEE THIS RED: in `ConfigState::replace_frontend_in`, remove the frontend and
+    /// add it.
+    #[test]
+    fn a_replacement_leaves_the_regex_segments_where_they_are() {
+        for https in [false, true] {
+            let protected =
+                regex_test_front(https, PROTECTED_REGEX_HOSTNAME, PathRule::prefix("/admin"));
+            let open = regex_test_front(https, OPEN_REGEX_HOSTNAME, PathRule::regex("/.*"));
+            let gone = regex_test_front(https, OPEN_REGEX_HOSTNAME, PathRule::prefix("/gone"));
+            let mut state = state_with_two_clusters();
+            for front in [&protected, &open, &gone] {
+                dispatch_ok(&mut state, add_front(https, front));
+            }
+            // The first removal builds the counts.
+            dispatch_ok(&mut state, remove_front(https, &gone));
+            let segments = segments_of(&state);
+            assert!(segments.1[usize::from(https)].is_some(), "precondition");
+            for priority in [None, Some(7)] {
+                let new = RequestHttpFrontend {
+                    priority,
+                    ..on_cluster(&protected, Some("cluster_2"))
+                };
+                dispatch_ok(&mut state, replace_front(https, &new, Some("cluster_1")));
+                assert_eq!(segments_of(&state), segments, "{priority:?}");
+                assert_eq!(replayed_paths(&state, https), ["/admin", "/.*"]);
+            }
+        }
+    }
+
+    /// A state that an older release wrote numbers no regex segment, and the undo of a
+    /// replacement holds the numbers that they get. The cluster of the new frontend goes
+    /// while the order is in flight, and a rule without a regex label is added: taken
+    /// back, the replaced frontend is where it was, behind the hostname that overlaps
+    /// it (sozu-proxy/sozu#2181).
+    ///
+    /// To SEE THIS RED: in `ConfigState::replace_frontend_in`, drop the call to
+    /// `number_inherited_segments`. The new priority, or the rule added since, takes the
+    /// number that the undo holds for a segment.
+    #[test]
+    fn a_replacement_in_an_inherited_state_is_taken_back_to_its_place() {
+        for https in [false, true] {
+            for priority in [None, Some(7)] {
+                // In key order, the frontend replaced is between the two others.
+                let [before, front, after] = ["/a+/.a.test", "/b+/.a.test", "/c+/.a.test"]
+                    .map(|hostname| regex_test_front(https, hostname, PathRule::prefix("/")));
+                let plain = regex_test_front(https, "www.test", PathRule::prefix("/"));
+                let mut state = state_with_two_clusters();
+                for add in [&before, &front, &after] {
+                    dispatch_ok(&mut state, add_front(https, add));
+                }
+                let mut state = without_segment_numbers(&state);
+                assert_eq!(segments_of(&state), Segments::default(), "precondition");
+                let mut expected = state.to_owned();
+
+                let new = RequestHttpFrontend {
+                    priority,
+                    ..on_cluster(&front, Some("cluster_2"))
+                };
+                let order = replace_front(https, &new, Some("cluster_1"));
+                let undo = state
+                    .undo_for(&order)
+                    .expect("a replacement has an inverse");
+                dispatch_ok(&mut state, order);
+                let numbered = segments_of(&state).0[usize::from(https)].to_owned();
+                let place = undo.place.as_ref().expect("a frontend has a place");
+                assert_eq!(place.segments.len(), 1);
+                for (segment, number) in &place.segments {
+                    assert_eq!(numbered.get(segment), Some(number), "{priority:?}");
+                }
+
+                dispatch_ok(&mut state, add_front(https, &plain));
+                dispatch_ok(
+                    &mut state,
+                    RequestType::RemoveCluster("cluster_2".to_owned()),
+                );
+                state.undo(&handed_over(&undo)).expect("it is taken back");
+
+                dispatch_ok(&mut expected, add_front(https, &plain));
+                dispatch_ok(
+                    &mut expected,
+                    RequestType::RemoveCluster("cluster_2".to_owned()),
+                );
+                assert_eq!(configuration(&state), configuration(&expected));
+                assert_eq!(
+                    segments_of(&state).0[usize::from(https)],
+                    numbered,
+                    "{priority:?}, HTTPS: {https}"
+                );
+            }
+        }
+    }
+
+    /// A replacement taken back gives the frontend and its place again, ahead of the
+    /// rules added since, whether it moved the route, changed the priority, or both. A
+    /// frontend that an older release left without a number has none again. The inverse
+    /// names the same object as the order (sozu-proxy/sozu#2181).
+    ///
+    /// To SEE THIS RED: in `ConfigState::undo_for`, take one of the two verbs out of its
+    /// arm: the frontend comes back last. Or in `ConfigState::rollback_for`, leave out an
+    /// absent cluster of the new frontend: the undo is refused. Or take one of the two
+    /// verbs out of `rollback_key`.
+    #[test]
+    fn a_replacement_taken_back_gives_the_frontend_and_its_place_again() {
+        for https in [false, true] {
+            for position in [RulePosition::Pre, RulePosition::Tree, RulePosition::Post] {
+                for (cluster_id, priority, numbered) in [
+                    (Some("cluster_1"), None, true),
+                    (Some("cluster_1"), Some(5), true),
+                    (Some("cluster_1"), Some(5), false),
+                    (Some("cluster_2"), Some(5), true),
+                    (Some("cluster_2"), None, true),
+                    (None, Some(-5), true),
+                ] {
+                    let front = |path: &str| RequestHttpFrontend {
+                        position: position.into(),
+                        required_auth: Some(true),
+                        ..regex_test_front(https, "/a+/.a.test", PathRule::prefix(path))
+                    };
+                    let mut state = state_with_two_clusters();
+                    for path in ["/a", "/b"] {
+                        dispatch_ok(&mut state, add_front(https, &front(path)));
+                    }
+                    if !numbered {
+                        state.http_fronts_order.clear();
+                        state.https_fronts_order.clear();
+                    }
+                    let mut expected = state.to_owned();
+                    let new = RequestHttpFrontend {
+                        required_auth: None,
+                        priority,
+                        ..on_cluster(&front("/a"), cluster_id)
+                    };
+                    let order = replace_front(https, &new, Some("cluster_1"));
+                    assert_eq!(rollback_request(&order), None, "it needs the state");
+                    let undo = state
+                        .undo_for(&order)
+                        .expect("a replacement has an inverse");
+                    let key = rollback_key(&undo.request);
+                    assert!(key.is_some(), "an inverse names an object");
+                    assert_eq!(rollback_key(&order.to_owned().into()), key);
+                    assert_eq!(rollback_key(&add_front(https, &new).into()), key);
+
+                    dispatch_ok(&mut state, order);
+                    for state in [&mut state, &mut expected] {
+                        dispatch_ok(state, add_front(https, &front("/since")));
+                    }
+                    let applied = state.undo(&handed_over(&undo)).expect("it is taken back");
+                    assert_eq!(applied, Some(undo.request), "the inverse did it");
+                    assert_eq!(configuration(&state), configuration(&expected));
+                    assert_eq!(
+                        arrival(&state, https, &new),
+                        arrival(&expected, https, &new)
+                    );
+                    assert_eq!(replayed_paths(&state, https), ["/a", "/b", "/since"]);
+                }
+            }
+        }
+    }
+
+    /// The cluster that the route moved to goes, with the frontend, while the
+    /// replacement is in flight. The workers that never took it still hold the replaced
+    /// frontend: the undo adds that one back at its place, and says so to whoever holds
+    /// nothing (sozu-proxy/sozu#2181).
+    ///
+    /// To SEE THIS RED: in `ConfigState::undo`, dispatch the inverse whatever the state
+    /// holds: `NotFound`. Or return the inverse rather than the add.
+    #[test]
+    fn a_replacement_whose_new_cluster_went_is_taken_back_by_an_add() {
+        for https in [false, true] {
+            // The verb of the add is the one that the replaced frontend calls for.
+            for priority in [None, Some(5)] {
+                let front = |path: &str| RequestHttpFrontend {
+                    priority,
+                    ..regex_test_front(https, "/a+/.a.test", PathRule::prefix(path))
+                };
+                let mut state = state_with_two_clusters();
+                for path in ["/a", "/b"] {
+                    dispatch_ok(&mut state, add_with_priority(https, &front(path), priority));
+                }
+                let new = RequestHttpFrontend {
+                    priority: Some(9),
+                    ..on_cluster(&front("/a"), Some("cluster_2"))
+                };
+                let order = replace_front(https, &new, Some("cluster_1"));
+                let mut undo = state
+                    .undo_for(&order)
+                    .expect("a replacement has an inverse");
+                let (order_before, segments) = (arrival(&state, https, &new), segments_of(&state));
+                dispatch_ok(&mut state, order);
+                dispatch_ok(
+                    &mut state,
+                    RequestType::RemoveCluster("cluster_2".to_owned()),
+                );
+                assert_eq!(replayed_paths(&state, https), ["/b"], "it went");
+                let kept = undo.to_owned();
+                undo.drop_replaced_frontend_of("cluster_2");
+                assert_eq!(undo, kept, "the replaced frontend is of another cluster");
+
+                assert_eq!(
+                    state.undo(&undo).expect("it is taken back"),
+                    Some(add_with_priority(https, &front("/a"), priority).into())
+                );
+                assert_eq!(arrival(&state, https, &new), order_before);
+                assert_eq!(segments_of(&state).0, segments.0);
+                assert_eq!(replayed_paths(&state, https), ["/a", "/b"]);
+                let stored = &stored_fronts(&state, https)[&new.to_string()];
+                assert_eq!(*stored, front("/a").to_frontend().expect("it converts"));
+            }
+        }
+    }
+
+    /// The cluster that the route moved to goes, and another one takes the route before
+    /// the replacement is taken back: that frontend stays, whatever the undo became
+    /// (sozu-proxy/sozu#2181).
+    ///
+    /// To SEE THIS RED: in `replaceable`, drop the filter: the undo takes the route from
+    /// the third cluster.
+    #[test]
+    fn a_replacement_taken_back_leaves_the_route_that_another_cluster_took() {
+        for https in [false, true] {
+            for old_goes in [false, true] {
+                let front = regex_test_front(https, "a.test", PathRule::prefix("/"));
+                let mut state = state_with_two_clusters();
+                dispatch_ok(&mut state, add_front(https, &front));
+                let new = on_cluster(&front, Some("cluster_2"));
+                let order = replace_front(https, &new, Some("cluster_1"));
+                let mut undo = state
+                    .undo_for(&order)
+                    .expect("a replacement has an inverse");
+                dispatch_ok(&mut state, order);
+                dispatch_ok(
+                    &mut state,
+                    RequestType::RemoveCluster("cluster_2".to_owned()),
+                );
+                if old_goes {
+                    dispatch_ok(
+                        &mut state,
+                        RequestType::RemoveCluster("cluster_1".to_owned()),
+                    );
+                    undo.drop_replaced_frontend_of("cluster_1");
+                }
+                let third = on_cluster(&front, Some("cluster_3"));
+                dispatch_ok(&mut state, add_front(https, &third));
+
+                let before = state.to_owned();
+                let undone = state.undo(&undo);
+                if old_goes {
+                    assert_eq!(undone.expect("nothing is left to undo"), None);
+                } else {
+                    let error = undone.expect_err("the replaced frontend has no route");
+                    assert!(matches!(error, StateError::NotFound { .. }), "{error}");
+                }
+                assert_eq!(configuration(&state), configuration(&before));
+                assert_eq!(numbering(&state), numbering(&before));
+            }
+        }
+    }
+
+    /// The cluster that the route left goes while the replacement is in flight: the
+    /// workers dropped the replaced frontend, so the undo removes the new one, whatever
+    /// its cluster. If the cluster of the new one goes too, nothing is left: the undo
+    /// succeeds, and gives nothing to do to anyone else (sozu-proxy/sozu#2181).
+    ///
+    /// To SEE THIS RED: in `Undo::drop_replaced_frontend_of`, return at once: the
+    /// replaced frontend comes back. Or in `ConfigState::undo`, return the error of the
+    /// dispatch.
+    #[test]
+    fn a_replacement_whose_old_cluster_went_is_taken_back_by_a_removal() {
+        for https in [false, true] {
+            let front = regex_test_front(https, "a.test", PathRule::prefix("/"));
+            let other = regex_test_front(https, "b.test", PathRule::prefix("/other"));
+            for (cluster_id, both_go) in [
+                (Some("cluster_2"), false),
+                (Some("cluster_2"), true),
+                (None, false),
+                // The route did not move: it went with the only cluster.
+                (Some("cluster_1"), false),
+            ] {
+                let context = format!("{cluster_id:?}, both go: {both_go}, HTTPS: {https}");
+                let mut state = state_with_two_clusters();
+                dispatch_ok(&mut state, add_front(https, &front));
+                dispatch_ok(&mut state, add_front(https, &on_cluster(&other, None)));
+                let new = on_cluster(&front, cluster_id);
+                let order = replace_front(https, &new, Some("cluster_1"));
+                let mut undo = state
+                    .undo_for(&order)
+                    .expect("a replacement has an inverse");
+                dispatch_ok(&mut state, order);
+
+                dispatch_ok(
+                    &mut state,
+                    RequestType::RemoveCluster("cluster_1".to_owned()),
+                );
+                undo.drop_replaced_frontend_of("cluster_1");
+                let removal = Request::from(remove_front(https, &new));
+                assert_eq!(undo, Undo::from(removal.to_owned()), "{context}");
+                if both_go {
+                    dispatch_ok(
+                        &mut state,
+                        RequestType::RemoveCluster("cluster_2".to_owned()),
+                    );
+                }
+
+                let went = both_go || cluster_id == Some("cluster_1");
+                assert_eq!(
+                    state.undo(&undo).expect("nothing is wrong"),
+                    (!went).then_some(removal),
+                    "{context}"
+                );
+                assert_eq!(replayed_paths(&state, https), ["/other"], "{context}");
+            }
+        }
+    }
+
+    /// A raw order can name the absent cluster `""`. The frontend that it leaves is still
+    /// the one that a removal without a cluster names, be it the undo of the replacement
+    /// after the old cluster went, or the order of a client; and a removal that names
+    /// `""` takes a frontend without a cluster (sozu-proxy/sozu#2181).
+    ///
+    /// To SEE THIS RED: compare the clusters with `==` in
+    /// `ConfigState::remove_frontend_from`: `NotFound`. Or in the arms of the removals in
+    /// `ConfigState::rollback_for`, or in `ConfigState::align_frontend_removal`.
+    #[test]
+    fn a_frontend_with_an_empty_cluster_is_one_without_a_cluster() {
+        for https in [false, true] {
+            let front = RequestHttpFrontend {
+                position: RulePosition::Pre.into(),
+                ..regex_test_front(https, "a.test", PathRule::prefix("/"))
+            };
+            let mut state = state_with_two_clusters();
+            dispatch_ok(&mut state, add_front(https, &front));
+            let order = replace_front(https, &on_cluster(&front, Some("")), Some("cluster_1"));
+            let mut undo = state
+                .undo_for(&order)
+                .expect("a replacement has an inverse");
+            dispatch_ok(&mut state, order);
+            dispatch_ok(
+                &mut state,
+                RequestType::RemoveCluster("cluster_1".to_owned()),
+            );
+            undo.drop_replaced_frontend_of("cluster_1");
+            assert!(state.undo(&undo).expect("it is taken back").is_some());
+            assert!(stored_fronts(&state, https).is_empty());
+
+            for (stored, named) in [(None, Some("")), (Some(""), None)] {
+                let context = format!("{stored:?}, then {named:?}, HTTPS: {https}");
+                let stored = on_cluster(&front, stored);
+                dispatch_ok(&mut state, add_front(https, &stored));
+                let mut removal = remove_front(
+                    https,
+                    &RequestHttpFrontend {
+                        position: RulePosition::Tree.into(),
+                        ..on_cluster(&front, named)
+                    },
+                );
+                state.align_frontend_removal(&mut removal);
+                let on_its_position = remove_front(https, &on_cluster(&front, named));
+                assert_eq!(removal, on_its_position, "{context}");
+                assert_eq!(
+                    state.rollback_for(&removal),
+                    Some(add_front(https, &stored).into()),
+                    "{context}"
+                );
+                dispatch_ok(&mut state, removal);
+                assert!(stored_fronts(&state, https).is_empty(), "{context}");
+            }
+        }
+    }
+
+    /// An undo other than the one of a replacement does not change with a cluster.
+    ///
+    /// To SEE THIS RED: in `Undo::drop_replaced_frontend_of`, drop the comparison of the
+    /// clusters, for the replacement; the others cannot take that path.
+    #[test]
+    fn a_removed_cluster_leaves_the_undo_of_other_orders_alone() {
+        let front = regex_test_front(false, "a.test", PathRule::prefix("/"));
+        let mut state = state_with_cluster();
+        let add = add_front(false, &front);
+        let of_the_add = state.undo_for(&add).expect("an add has an inverse");
+        dispatch_ok(&mut state, add);
+        let of_the_removal = state
+            .undo_for(&remove_front(false, &front))
+            .expect("a removal has an inverse");
+        let of_a_replacement = state
+            .undo_for(&replace_front(false, &front, None))
+            .expect("a replacement has an inverse");
+        for (undo, cluster_id) in [
+            (of_the_add, "cluster_1"),
+            (of_the_removal, "cluster_1"),
+            (of_a_replacement, "cluster_2"),
+        ] {
+            let mut changed = undo.to_owned();
+            changed.drop_replaced_frontend_of(cluster_id);
+            assert_eq!(changed, undo);
+        }
+    }
+
+    /// A state keeps what a replacement left, and not the order: a saved state and a
+    /// worker started later hold adds only, which every release that knows the fields
+    /// reads, and they replay the same state (sozu-proxy/sozu#2181).
+    ///
+    /// To SEE THIS RED: in `ConfigState::generate_requests`, emit the replacement verb
+    /// for a frontend.
+    #[test]
+    fn a_state_with_a_replaced_frontend_is_saved_as_adds() {
+        for https in [false, true] {
+            let front = |path: &str, priority: Option<i32>| {
+                add_with_priority(
+                    https,
+                    &regex_test_front(https, "a.test", PathRule::prefix(path)),
+                    priority,
+                )
+            };
+            let mut state = state_with_cluster();
+            for path in ["/a", "/b"] {
+                dispatch_ok(&mut state, front(path, None));
+            }
+            let new = RequestHttpFrontend {
+                priority: Some(5),
+                ..regex_test_front(https, "a.test", PathRule::prefix("/a"))
+            };
+            dispatch_ok(&mut state, replace_front(https, &new, None));
+
+            let saved = state.generate_requests();
+            let orders: Vec<_> = saved
+                .iter()
+                .filter_map(|request| request.request_type.to_owned())
+                .filter(|order| !matches!(order, RequestType::AddCluster(_)))
+                .collect();
+            assert_eq!(orders, [front("/b", None), front("/a", Some(5))]);
+
+            let mut loaded = ConfigState::new();
+            for request in &saved {
+                loaded.dispatch(request).expect("the state takes it");
+            }
+            assert_eq!(configuration(&loaded), configuration(&state));
+            assert_eq!(loaded.hash_state(), state.hash_state());
+        }
+    }
+
+    /// The main process hands the undo of an order in flight over to the next one, place
+    /// included. A main process that does not know the verb of the inverse fails to read
+    /// it, and the one that upgrades goes on: it must not read an undo that does nothing
+    /// (sozu-proxy/sozu#2181).
+    ///
+    /// To SEE THIS RED: put `#[serde(default, skip_deserializing)]` on the `request` of
+    /// `Undo`.
+    #[test]
+    fn the_undo_of_a_replacement_is_handed_over_or_refused() {
+        for (https, verb) in [
+            (false, "REPLACE_HTTP_FRONTEND"),
+            (true, "REPLACE_HTTPS_FRONTEND"),
+        ] {
+            let front = regex_test_front(https, "/a+/.a.test", PathRule::prefix("/"));
+            let mut state = state_with_cluster();
+            dispatch_ok(&mut state, add_front(https, &front));
+            let undo = state
+                .undo_for(&replace_front(https, &front, None))
+                .expect("a replacement has an inverse");
+            assert!(undo.place.is_some(), "a frontend has a place");
+            assert_eq!(handed_over(&undo), undo);
+
+            let json = serde_json::to_string(&undo).expect("serialize the undo");
+            let unknown = json.replace(verb, "A_VERB_OF_A_LATER_RELEASE");
+            assert_ne!(json, unknown, "the snapshot names the verb: {json}");
+            let error = serde_json::from_str::<Undo>(&unknown).expect_err("an unknown verb");
+            assert!(error.to_string().contains("unknown variant"), "{error}");
         }
     }
 

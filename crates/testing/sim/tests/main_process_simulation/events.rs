@@ -30,6 +30,7 @@ fn event_of(line: &Value) -> Option<Event> {
         "http_frontend_removed" | "tcp_frontend_removed" | "udp_frontend_removed" => {
             EventKind::FrontendRemoved
         }
+        "http_frontend_replaced" => EventKind::FrontendReplaced,
         "http_listener_added" | "tcp_listener_added" | "udp_listener_added" => {
             EventKind::ListenerAdded
         }

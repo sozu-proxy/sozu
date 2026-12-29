@@ -5,6 +5,7 @@ pub fn main() {
         .message_attribute(".", "#[derive(Ord, PartialOrd)]")
         .message_attribute("Request", "#[derive(Eq)]")
         .message_attribute("RequestHttpFrontend", "#[derive(Hash, Eq)]")
+        .message_attribute("ReplaceHttpFrontend", "#[derive(Hash, Eq)]")
         .message_attribute("RequestTcpFrontend", "#[derive(Hash, Eq)]")
         .message_attribute("RequestUdpFrontend", "#[derive(Hash, Eq)]")
         .message_attribute("CertificatesByAddress", "#[derive(Hash, Eq)]")
@@ -154,6 +155,7 @@ pub fn main() {
             "QueryCertificatesFilters",
             "RemoveCertificate",
             "ReplaceCertificate",
+            "ReplaceHttpFrontend",
             "Request",
             "RequestTcpFrontend",
             "ResponseContent",
