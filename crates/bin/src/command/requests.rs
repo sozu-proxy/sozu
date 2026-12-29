@@ -56,7 +56,7 @@ use tempfile::NamedTempFile;
 #[cfg(test)]
 use crate::command::rollback::compute_rollback;
 use crate::command::{
-    rollback::{PerEntryGatherer, RollbackTicket, Unwind, should_rollback_fanout},
+    rollback::{Origin, PerEntryGatherer, RollbackTicket, Unwind, should_rollback_fanout},
     saved_state::next_saved_order,
     server::{
         MessageClient, PendingStop, REAP_POLL_INTERVAL, Server, ServerState, StopOutcome, WorkerId,
@@ -3335,11 +3335,12 @@ impl GatheringTask for LoadStaticConfigTask {
         // The reload path had the same hole as the replay path — an entry the
         // whole fleet rejected stayed in the main-process state and was
         // re-persisted by the next `SaveState`.
-        // At a cold start, silence is no refusal: nobody was told that an entry failed,
-        // and a worker that is only slow still applies it. One that died answers
-        // `Failure` (`CommandHub::fail_in_flight_requests_of_worker`).
-        let is_silence_a_refusal = timed_out && self.client_token.is_some();
-        let reverted = revert_unacknowledged(server, &self.gatherer, is_silence_a_refusal);
+        let origin = match self.client_token {
+            Some(_) => Origin::Client,
+            None => Origin::ConfigurationFile,
+        };
+        let reverted = revert_unacknowledged(server, &self.gatherer, timed_out, origin);
+        let kept = kept_unconfirmed(&self.gatherer, reverted, origin);
         server.mark_state_changed(self.client_token.is_some());
         // Snapshot the failure tally before the loop consumes `responses`; the
         // failure-message list built below must contain exactly one entry per
@@ -3383,11 +3384,12 @@ impl GatheringTask for LoadStaticConfigTask {
             }
             client.finish_failure(format!(
                 "\nloading static configuration failed: {} OK, {} errors, timed_out: {}, \
-                 reverted entries: {}{}:\n- {}",
+                 reverted entries: {}{}{}:\n- {}",
                 self.gatherer.inner.ok,
                 self.gatherer.inner.errors,
                 timed_out,
                 reverted,
+                kept,
                 self.frontends,
                 messages.join("\n- ")
             ));
@@ -5263,10 +5265,11 @@ fn revert_unacknowledged(
     server: &mut Server,
     gatherer: &PerEntryGatherer,
     timed_out: bool,
+    origin: Origin,
 ) -> usize {
     let mut reverted = 0usize;
     let mut undone = Vec::new();
-    for (entry, mut unwound) in gatherer.settle(&mut server.rollbacks, timed_out) {
+    for (entry, mut unwound) in gatherer.settle(&mut server.rollbacks, timed_out, origin) {
         // Counts only, never request content: a `RequestHttpFrontend`
         // rendering carries the operator-supplied hostname.
         match server.state.undo(&unwound.inverse) {
@@ -5300,6 +5303,17 @@ fn revert_unacknowledged(
         );
     }
     reverted
+}
+
+/// What the last line of a cold start says of the entries that the state keeps although
+/// no worker accepted them. A client is told what was undone, and nothing else.
+fn kept_unconfirmed(gatherer: &PerEntryGatherer, reverted: usize, origin: Origin) -> String {
+    match gatherer.unconfirmed().saturating_sub(reverted) {
+        kept if kept > 0 && origin != Origin::Client => {
+            format!(", kept entries that no worker confirmed: {kept}")
+        }
+        _ => String::new(),
+    }
 }
 
 /// Extra deadline granted per scattered entry by [`bulk_replay_timeout`].
@@ -7230,10 +7244,10 @@ impl GatheringTask for LoadStateTask {
         timed_out: bool,
     ) {
         let Self {
+            client_token,
             author,
             gatherer,
             path,
-            ..
         } = *self;
         let ok = gatherer.inner.ok;
         let errors = gatherer.inner.errors;
@@ -7250,9 +7264,14 @@ impl GatheringTask for LoadStateTask {
         // main process does not keep — and `SaveState` does not re-persist — an
         // entry the whole fleet refused. Runs before `update_counts` so the
         // frontend/backend gauges reflect the reverted state.
-        let reverted = revert_unacknowledged(server, &gatherer, timed_out);
+        let origin = match client_token {
+            Some(_) => Origin::Client,
+            None => Origin::SavedState,
+        };
+        let reverted = revert_unacknowledged(server, &gatherer, timed_out, origin);
+        let kept = kept_unconfirmed(&gatherer, reverted, origin);
         server.update_counts();
-        if reverted > 0 || gatherer.has_refused_change(timed_out) {
+        if reverted > 0 || gatherer.has_refused_change(timed_out, origin) {
             server.note_state_file(Path::new(&path), false);
         }
         server.mark_state_changed(author.is_some());
@@ -7303,7 +7322,7 @@ impl GatheringTask for LoadStateTask {
         // reads this text to tell a refusal from a deadline.
         client.finish_failure(format!(
             "loading state: {ok} ok messages, {errors} errors, timed out: {timed_out}, \
-             reverted entries: {reverted}"
+             reverted entries: {reverted}{kept}"
         ));
     }
 }
@@ -10254,8 +10273,8 @@ mod load_state_rollback_tests {
     };
 
     use super::{
-        LoadStateTask, LoadStaticConfigTask, PerEntryGatherer, Server, Timeout,
-        bulk_replay_timeout, load_state, load_static_config,
+        LoadStateTask, LoadStaticConfigTask, Origin, PerEntryGatherer, Server, Timeout,
+        bulk_replay_timeout, kept_unconfirmed, load_state, load_static_config,
     };
     use crate::command::{
         server::{CommandHub, PeerCred},
@@ -10401,6 +10420,41 @@ mod load_state_rollback_tests {
             offset += frame_len;
         }
         responses
+    }
+
+    /// The last line of a cold start counts the entries that no worker accepted and that
+    /// were not undone. A client reads the line that it always had.
+    ///
+    /// TO SEE THIS RED: count the entries that a worker accepted too, in
+    /// `PerEntryGatherer::unconfirmed`, or answer the same to [`Origin::Client`].
+    #[test]
+    fn a_cold_start_says_how_many_unconfirmed_entries_it_keeps() {
+        let (mut hub, _dir) = create_test_hub();
+        let entry = |request_id, ok, errors| Fanout {
+            request_id,
+            request: RequestType::RemoveCluster("web".to_owned()),
+            expected: 1,
+            ok,
+            errors,
+        };
+        let entries = vec![entry(0, 1, 0), entry(1, 0, 0), entry(2, 0, 1)];
+        let gatherer = fan_out(&mut hub.server, entries);
+        for (origin, reverted, said) in [
+            (
+                Origin::ConfigurationFile,
+                1,
+                ", kept entries that no worker confirmed: 1",
+            ),
+            (
+                Origin::SavedState,
+                0,
+                ", kept entries that no worker confirmed: 2",
+            ),
+            (Origin::ConfigurationFile, 2, ""),
+            (Origin::Client, 1, ""),
+        ] {
+            assert_eq!(kept_unconfirmed(&gatherer, reverted, origin), said);
+        }
     }
 
     #[test]

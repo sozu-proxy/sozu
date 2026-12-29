@@ -1476,6 +1476,7 @@ impl CommandHub {
             orphaned.len()
         );
         for id in orphaned {
+            self.server.task_table.worker_lost(&id);
             self.handle_worker_response(
                 worker_id,
                 WorkerResponse {

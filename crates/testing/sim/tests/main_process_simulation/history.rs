@@ -15,7 +15,8 @@ use sozu_command_lib::{
 };
 
 use crate::{
-    BACK_IN_PLACE, EXPIRED, HELD_BACK, LEFT_UNANSWERED, MIXED, REFUSED_BY_ALL, SUPERSEDED,
+    BACK_IN_PLACE, EXPIRED, HELD_BACK, KEPT_AT_START, LEFT_UNANSWERED, MIXED, REFUSED_BY_ALL,
+    SUPERSEDED,
     files::reloaded,
     machine::{Event, Machine},
     objects::{Undo, are_alike, label, object, rules, subject, touched},
@@ -30,6 +31,8 @@ pub struct Answer {
     /// The main process has read it.
     pub is_read: bool,
     pub is_ok: bool,
+    /// The worker left before it answered, and the main process answers in its place.
+    pub is_of_dead: bool,
     pub content: Option<ResponseContent>,
 }
 
@@ -48,11 +51,13 @@ impl Reception {
         self.answer.as_ref().filter(|answer| answer.is_read)
     }
 
-    /// The worker has left, and nobody will answer: that counts as a refusal.
+    /// The worker has left, and nobody will answer: that counts as a refusal, but at the
+    /// start of the main process (see [`Entry::is_kept_at_start`]).
     pub fn has_left(&mut self) {
         self.answer = Some(Answer {
             is_read: true,
             is_ok: false,
+            is_of_dead: true,
             content: None,
         });
     }
@@ -93,6 +98,49 @@ impl Entry {
         let request = &self.request.request_type;
         reception.is_applied == Some(self.is_undone)
             || (self.is_undone && matches!(request, Some(RequestType::RemoveListener(_))))
+    }
+
+    /// Whether the main process, which no client waits for as it starts, keeps this change
+    /// of a file although no worker acknowledged it. A worker that died refused nothing.
+    /// One that is slow may still apply what the configuration file holds, but the end of
+    /// the time undoes what the saved state holds.
+    fn is_kept_at_start(&self, kind: &Kind) -> bool {
+        let mut alive = (self.asked.values())
+            .filter(|reception| !reception.heard().is_some_and(|answer| answer.is_of_dead));
+        matches!(self.subject, Some((_, Undo::Full)))
+            && match kind {
+                Kind::Configuration => alive.all(|reception| reception.heard().is_none()),
+                _ => alive.next().is_none(),
+            }
+    }
+
+    /// Whether it adds a frontend to the listener that `listener` adds.
+    fn is_served_by(&self, listener: &Entry) -> bool {
+        let added = |entry: &Entry| {
+            let is_addition = entry.label.starts_with("Add");
+            entry.object().filter(|_| is_addition).unwrap_or_default()
+        };
+        let (name, listener) = (added(self), added(listener));
+        listener.contains(" listener ")
+            && name.starts_with(&listener.replacen(" listener ", " frontend ", 1))
+    }
+}
+
+/// A frontend that no worker acknowledged goes with the listener that was refused.
+fn refuse_without_listener(entries: &mut [Entry]) {
+    for index in 0..entries.len() {
+        let is_acknowledged = |entry: &Entry| {
+            let mut answers = entry.asked.values().filter_map(Reception::heard);
+            answers.any(|answer| answer.is_ok)
+        };
+        let entry = &entries[index];
+        let is_lost = !entry.asked.is_empty()
+            && !is_acknowledged(entry)
+            && (entries.iter())
+                .any(|listener| listener.verdict == Some(false) && entry.is_served_by(listener));
+        if is_lost {
+            entries[index].verdict = Some(false);
+        }
     }
 }
 
@@ -345,7 +393,7 @@ impl History {
             sometimes!(is_cut_short, LEFT_UNANSWERED);
             sometimes!(!is_complete && is_expired, EXPIRED);
             let (mut asked, mut ok, mut errors) = (0, 0, 0);
-            for entry in entries {
+            for entry in entries.iter_mut() {
                 asked += entry.asked.len();
                 let mut is_acknowledged = false;
                 let mut is_refused = false;
@@ -363,11 +411,19 @@ impl History {
                     }
                 }
                 sometimes!(is_acknowledged && is_refused, MIXED);
-                entry.verdict = Some(is_acknowledged || entry.asked.is_empty());
+                let is_kept = order.is_of_start
+                    && !is_acknowledged
+                    && !entry.asked.is_empty()
+                    && entry.is_kept_at_start(&order.kind);
+                sometimes!(is_kept, KEPT_AT_START);
+                entry.verdict = Some(is_acknowledged || is_kept || entry.asked.is_empty());
                 machine.note(Event::Decided {
                     order: entry.label.to_owned(),
                     is_acknowledged,
                 });
+            }
+            if order.is_of_start {
+                refuse_without_listener(entries);
             }
             let own = order.entries.clone();
             let mut undone = 0;

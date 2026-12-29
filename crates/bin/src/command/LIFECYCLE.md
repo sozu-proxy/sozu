@@ -519,11 +519,25 @@ single-request path uses: an entry NO worker acknowledged is reverted from
 the master's `ConfigState` with the inverse that `undo_of_entry`
 (`requests.rs`) took before the state accepted it, so `SaveState` cannot
 re-persist it and the next replay cannot re-inject it (sozu#1313).
-The configuration file at a cold start is the exception: `LoadStaticConfigTask::on_finish`
-keeps an entry that only silence speaks against when its time is over. No client was told
-that it failed, and a slow worker applies it late: without it, a reload would add the
-route again, which that worker refuses. An entry that every worker refused, or whose
-worker died, is undone there too.
+A cold start has no client, and undoes less (`Origin`, `ScatteredEntry::is_refused`):
+
+- A worker that died before it answered refused nothing, for the configuration file and
+  for the saved state: the one that takes its place needs the entry. An entry that itself
+  kills the workers is kept too. Each replacement then ends before it is ready, and the
+  next one waits twice as long, up to `SPAWN_RETRY_MAX_INTERVAL`
+  (`Server::pace_failed_start`, `server/workers.rs`).
+- For the configuration file, the end of the time undoes nothing either: a slow worker
+  applies the entry late, and a reload would add again what that worker has.
+- An explicit refusal undoes the entry when no worker accepted it, whatever the others
+  did not say. The frontends of a refused listener go with it, unless a worker accepted
+  them or another listener has the same address.
+
+An entry without an inverse, the activation of a listener for example, is judged by the
+rule of a client on every path: its silence must not stand for an acceptance, which would
+keep the listener that the worker refused. The last line of the load counts what the
+state keeps although no worker confirmed it. A load that a client asked for counts a dead
+worker and the end of the time as a refusal, as the `Failure` that the client gets says.
+
 A state can hold frontends and certificates whose listener is gone: the removal of a
 listener keeps them (`https_listener_readdition_restores_frontend_certificate_and_routing`,
 `crates/bin/tests/mutable_commands_runtime_e2e.rs`), and so does the undo of its addition,
