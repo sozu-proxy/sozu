@@ -172,6 +172,9 @@ pub struct Worker {
     /// The order it said that it was at work on.
     pub unfinished: Option<(String, Outcome)>,
     pub draining: Option<Draining>,
+    /// It said that it is done with an order to stop. It reads nothing more, and one that
+    /// is replaced can take a while to leave.
+    pub has_finished: bool,
     /// The order to leave its place to another worker.
     pub farewell: Option<String>,
     /// It wrote something that the main process has not read.
@@ -231,6 +234,7 @@ impl Worker {
             has_answered: false,
             unfinished: None,
             draining: None,
+            has_finished: false,
             farewell: None,
             has_spoken: false,
             events: 0,
@@ -394,6 +398,7 @@ impl Worker {
         self.is_running()
             && !self.is_frozen
             && (!self.inbox.is_empty()
+                || self.has_finished
                 || self.unfinished.is_some()
                 || self.draining.as_ref().is_some_and(is_leaving))
     }

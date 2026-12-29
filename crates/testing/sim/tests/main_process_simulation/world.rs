@@ -24,8 +24,9 @@ use sozu_command_lib::{
 
 use crate::{
     FOLLOWED, GIVEN_IN_PARTS, HEARD_FROM_BOTH, KEPT, LEASED_BY_SOME, LISTENERS_HELD, LISTENS_AGAIN,
-    LOADED, MAIN_STOPPED, MAIN_UPGRADED, NEVER_ANSWERED, NONE_STARTS, SAVED_LAST, STOP_GIVEN_UP,
-    TWO_AT_ONCE, UNDONE_LATE, UPGRADED,
+    LOADED, MAIN_STOPPED, MAIN_UPGRADED, NEVER_ANSWERED, NONE_STARTS, SAVED_LAST, SPARED,
+    STOP_GIVEN_UP, STOPPED_ALREADY, TWO_AT_ONCE, UNDONE_LATE, UPGRADED,
+    actors::is_stop,
     events::{Fate, SUBSCRIBED, Subscriber},
     files::{self, CONFIGURATION, SAVED_STATE, read_records},
     history::{History, Kind, STOP_TASK, Tally},
@@ -845,8 +846,9 @@ impl World {
     }
 
     /// The main process sends the orders from the index `first` on to every worker
-    /// that has not left. The others will never answer: it knows that once it has looked
-    /// at them, which it has not for those of `unread`.
+    /// that has not left, but nothing except a stop to one that has finished its own.
+    /// The others will never answer: it knows that once it has looked at them, which it
+    /// has not for those of `unread`.
     fn ask_workers(&mut self, first: usize, unread: &BTreeSet<u32>) {
         let mut workers = self.machine.workers.borrow_mut();
         let mut open = BTreeSet::new();
@@ -868,11 +870,22 @@ impl World {
             for order in &self.history.orders[first..] {
                 // A stop is also for the replacement of a worker that it finds dying.
                 let task = order.task.expect("the task of an order");
-                let is_asked = !has_left
-                    || (matches!(order.kind, Kind::Stop { .. })
-                        && unsettled
-                            .unanswered
-                            .contains(&format!("{}-{task}-0", session.id)));
+                let is_asked = match order.kind {
+                    Kind::Stop { .. } => {
+                        let id = format!("{}-{task}-0", session.id);
+                        !has_left || unsettled.unanswered.contains(&id)
+                    }
+                    _ => {
+                        let is_spared = !has_left && !session.takes_orders();
+                        assert!(
+                            !is_spared || worker.has_finished,
+                            "worker {} is asked nothing, and has yet to finish",
+                            session.id
+                        );
+                        sometimes!(is_spared, SPARED);
+                        !has_left && !is_spared
+                    }
+                };
                 if !is_asked {
                     continue;
                 }
@@ -884,9 +897,12 @@ impl World {
             }
         }
         for entry in self.history.open_entries() {
+            let is_stop = is_stop(entry.request());
             for (number, reception) in &mut entry.asked {
                 if reception.answer.is_none() && !open.contains(number) {
-                    reception.has_left();
+                    let is_done = is_stop && workers[number].has_finished;
+                    sometimes!(is_done, STOPPED_ALREADY);
+                    reception.has_left(is_done);
                 }
             }
         }
@@ -999,7 +1015,10 @@ impl World {
         if status == ResponseStatus::Ok {
             let mut old = workers.values().filter(|w| w.id == upgrade.worker);
             let old = old.next().expect("a worker to replace");
-            assert!(!old.is_running(), "the old worker still runs");
+            assert!(
+                !old.is_running() || old.has_finished,
+                "the old worker still serves"
+            );
             let is_over = match &old.farewell {
                 Some(order) => old.done.contains(order),
                 // It died before.
@@ -1302,7 +1321,11 @@ impl World {
             return ResponseStatus::Failure;
         }
         let workers = self.machine.workers.borrow();
-        assert!(!workers.values().any(|w| w.is_running()), "a worker runs");
+        let mut workers = workers.values();
+        assert!(
+            workers.all(|worker| !worker.is_running() || worker.has_finished),
+            "a worker serves"
+        );
         ResponseStatus::Ok
     }
 

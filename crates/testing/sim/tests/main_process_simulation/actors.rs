@@ -37,7 +37,7 @@ fn is_about_file(request: &RequestType) -> bool {
     )
 }
 
-fn is_stop(request: &RequestType) -> bool {
+pub fn is_stop(request: &RequestType) -> bool {
     matches!(request, RequestType::SoftStop(_) | RequestType::HardStop(_))
 }
 
@@ -86,12 +86,14 @@ impl World {
         unread.count()
     }
 
-    /// Whether the main process knows of each worker that left.
+    /// Whether the main process knows of each worker that left, or that is about to.
     fn has_seen_departures(&self) -> bool {
         let workers = self.machine.workers.borrow();
         self.hub.workers.values().all(|session| {
-            session.run_state == RunState::Stopped
-                || workers[&self.machine.number(session.id)].is_running()
+            session.run_state == RunState::Stopped || !session.takes_orders() || {
+                let worker = &workers[&self.machine.number(session.id)];
+                worker.is_running() && !worker.has_finished
+            }
         })
     }
 
@@ -116,7 +118,8 @@ impl World {
     fn worker_tells(&mut self, number: u32) {
         let mut workers = self.machine.workers.borrow_mut();
         let worker = workers.get_mut(&number).expect("a worker");
-        let is_serving = worker.is_running() && worker.is_ready && !worker.is_frozen;
+        let is_there = worker.is_running() && !worker.has_finished;
+        let is_serving = is_there && worker.is_ready && !worker.is_frozen;
         if is_serving && self.machine.rng.borrow_mut().chance(1, 8) {
             worker.tell();
             self.is_stirred = true;
@@ -134,6 +137,18 @@ impl World {
         let may_leave = self.has_read_requests();
         let workers = self.machine.workers.borrow();
         let worker = &workers[&number];
+        if worker.has_finished {
+            // The main process has read that first, or never will.
+            let mut sessions = self.hub.workers.values();
+            let is_awaited = worker.has_spoken
+                && sessions.any(|session| {
+                    session.id == worker.id && session.run_state != RunState::Stopped
+                });
+            return worker.is_running()
+                && may_leave
+                && !is_awaited
+                && (at_once || self.machine.rng.borrow_mut().chance(1, 4));
+        }
         let has_order = worker
             .inbox
             .front()
@@ -155,6 +170,11 @@ impl World {
         let machine = Rc::clone(&self.machine);
         let mut workers = machine.workers.borrow_mut();
         let worker = workers.get_mut(&number).expect("a worker");
+        if worker.has_finished {
+            worker.leave(machine.clock.get());
+            machine.note(Event::Drained(worker.id));
+            return;
+        }
         let mut sessions = self.hub.workers.values();
         let other = sessions.find(|session| session.id != worker.id);
         let other = other.map(|session| session.id);
@@ -170,6 +190,11 @@ impl World {
             // Its last session is over. It does not read the orders that follow.
             if draining.says_so {
                 self.worker_answers(number, worker, &draining.order, &Ok(None));
+                worker.has_finished = true;
+                let is_replaced = worker.farewell.as_ref() == Some(&draining.order);
+                if is_replaced && number.is_multiple_of(2) {
+                    return;
+                }
             }
             worker.leave(machine.clock.get());
             machine.note(Event::Drained(worker.id));
@@ -357,6 +382,7 @@ impl World {
         }
         if says_so {
             self.worker_answers(number, worker, &order.id, &Ok(None));
+            worker.has_finished = true;
         }
         worker.leave(machine.clock.get());
         machine.note(Event::Drained(worker.id));

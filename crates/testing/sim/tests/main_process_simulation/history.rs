@@ -48,11 +48,12 @@ impl Reception {
         self.answer.as_ref().filter(|answer| answer.is_read)
     }
 
-    /// The worker has left, and nobody will answer: that counts as a refusal.
-    pub fn has_left(&mut self) {
+    /// The worker has left, and nobody will answer: that counts as a refusal, but of an
+    /// order that it had already carried out (`is_done`).
+    pub fn has_left(&mut self, is_done: bool) {
         self.answer = Some(Answer {
             is_read: true,
-            is_ok: false,
+            is_ok: is_done,
             content: None,
         });
     }
