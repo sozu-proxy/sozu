@@ -1426,10 +1426,10 @@ naming the stream, and its other streams wait with it.
 No event says that the client took a part of the response, so
 `Mux::resume_backends` asks every backend whether it has room now
 (`Connection::try_resume_reading`). `Mux::ready_inner` does so after each of its
-writes to the client, and at the start of each pass for the writes made outside
-of one, by a timeout (`Mux::timeout_inner`) or by a drain
+writes to the client and each of its reads from it, and at the start of each pass
+for those made outside of one, by a timeout (`Mux::timeout_inner`) or by a drain
 (`Mux::drive_frontend_shutdown_io`, §8.3). The event that let the client's socket
-take these brings that pass, but the pass has nothing left to write, and the
+take what was written brings that pass, but the pass has nothing left to write, and the
 backend slept behind it: a slow HTTP/2 download stood still in the middle of a
 soft stop, until the forced close cut it.
 
@@ -1438,6 +1438,13 @@ the rest of the response is in its socket (`Connection::has_buffer_pressure`),
 and gets no other request (`Router::decide_after_gate`). One that Sōzu drops
 (`ConnectionH2::force_disconnect`) is not kept.
 
+A read from the client makes room too. The acknowledgement of its SETTINGS
+follows the frames that wait for its socket, so these leave the buffer of the
+response for the output queue (`ConnectionH2::queue_parked_frames`, §9). The
+check of the same iteration closes a dead backend that has room and no READABLE,
+so `Mux::resume_backends` runs between that read and the check. Without it the backend was closed with the end of the
+response in its socket, and the client got a reset.
+
 One pass over HTTP/1.1 parses without a read: a response that waited behind an
 interim head can fill the buffer from its start (`H1ReadTarget::Parse`). It may
 leave some room, since the parser keeps nothing of the `HTTP/1.1 ` in front of a
@@ -1445,6 +1452,7 @@ head. No write makes that room, so the pass asks for the next read itself
 (`ConnectionH1::handle_read`).
 
 Pinned by `a_backend_reads_on_behind_what_a_drain_wrote`,
+`settings_do_not_cut_the_response_of_a_backend_that_hung_up`,
 `an_h2_backend_that_closed_is_kept_for_the_frames_that_wait_for_room`,
 `an_h2_backend_that_sozu_drops_does_not_wait_for_room` and
 `a_head_that_fits_without_its_version_is_delivered_behind_an_interim_head`
