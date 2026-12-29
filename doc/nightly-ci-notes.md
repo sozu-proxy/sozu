@@ -9,12 +9,11 @@ The CI matrix (`ci.yml`) includes `rust: nightly` with `experimental: true` / `c
 `asn1-rs` 0.7.2, which `x509-parser` needs, fails with `E0308` in nightly-2026-12-29 (`543beefeb`):
 <https://github.com/rust-lang/rust/pull/147484> changed how the branches of an `if` / `else if` are typed.
 <https://github.com/rust-lang/rust/pull/168345> reverted it on 2026-12-29, after that nightly. Both nightly
-cells stop at their build with that nightly only.
+cells stop at their build with that nightly.
 
-Before 2026-12-29, the `stable`, `beta` and `nightly` cells installed their toolchain and compiled with
-the one that `rust-toolchain` names, which wins over the default toolchain. Their results before that
-date say nothing about these three toolchains. Each job of the matrix now sets `RUSTUP_TOOLCHAIN`, which
-wins over the file, and a step fails if `cargo` or `rustc` is not that of the cell.
+Each job of the matrix sets `RUSTUP_TOOLCHAIN`, which wins over `rust-toolchain`, and a step fails if
+`cargo` or `rustc` is not that of the cell. A run without that step compiled its `stable`, `beta` and
+`nightly` cells with the toolchain that the file names, and says nothing about these three.
 
 The codebase contains no `#![feature(...)]` gates.
 
