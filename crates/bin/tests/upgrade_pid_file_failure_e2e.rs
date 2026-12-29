@@ -36,6 +36,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use sozu_lib::testing::provide_port;
+
 const CONDITION_POLL: Duration = Duration::from_millis(25);
 
 /// Owns the process group of the spawned main, so cleanup reaches its workers
@@ -63,14 +65,6 @@ impl Drop for ProcessGuard {
         );
         let _ = self.main.wait();
     }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral port")
-        .local_addr()
-        .expect("local_addr")
-        .port()
 }
 
 /// Answer every request with an empty `200`.
@@ -159,7 +153,7 @@ fn assert_upgrade_rolls_back(
     let config_path = temp.path().join("config.toml");
     let pid_file = temp.path().join("sozu.pid");
     let backend_port = spawn_backend();
-    let front_port = free_port();
+    let front_port = provide_port();
 
     let config = format!(
         r#"

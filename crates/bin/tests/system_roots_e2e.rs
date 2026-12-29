@@ -19,7 +19,6 @@
 
 use std::{
     fs,
-    net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Output},
     thread,
@@ -33,7 +32,10 @@ use sozu_command_lib::{
         request::RequestType, response_content::ContentType,
     },
 };
-use sozu_lib::metrics::names::health_check::{FAILURE, SUCCESS, TLS_CLIENT_ERROR};
+use sozu_lib::{
+    metrics::names::health_check::{FAILURE, SUCCESS, TLS_CLIENT_ERROR},
+    testing::provide_port,
+};
 
 const ASSETS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -56,9 +58,7 @@ impl Proxy {
     /// The one whose backend is the listener has the check `probed`, if there is one.
     fn start(roots: &Path, probed: &str) -> Self {
         let directory = tempfile::tempdir().expect("a directory");
-        let reserved = TcpListener::bind("127.0.0.1:0").expect("a free port");
-        let port = reserved.local_addr().expect("an address").port();
-        drop(reserved);
+        let port = provide_port();
         let at = |name: &str| directory.path().join(name);
         let configuration = format!(
             "command_socket = {socket:?}\nworker_count = 1\nworker_automatic_restart = false\n\

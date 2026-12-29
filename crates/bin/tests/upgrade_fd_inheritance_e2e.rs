@@ -45,10 +45,11 @@ use sozu_command_lib::{
     channel::Channel,
     proto::command::{Request, Response, ResponseStatus, UpgradeMain, request::RequestType},
 };
+use sozu_lib::testing::provide_port;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{ErrorKind, Read},
-    net::{TcpListener, TcpStream},
+    net::{SocketAddr, TcpStream},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{net::UnixStream, process::CommandExt},
@@ -91,14 +92,6 @@ impl Drop for ProcessGuard {
         );
         let _ = self.leader.wait();
     }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral port")
-        .local_addr()
-        .expect("local_addr")
-        .port()
 }
 
 fn sozu(config_path: &Path, args: &[&str]) -> std::process::Output {
@@ -252,7 +245,7 @@ fn scan_process(
 /// pass rather than skip what it cannot observe. The worker's FIN, or its RST,
 /// reaches the probe only after that close, so reading the probe to its end
 /// orders every close before the scan, and the probes never cost a rescan.
-fn wait_for_worker_close(mut probe: TcpStream, address: std::net::SocketAddr) {
+fn wait_for_worker_close(mut probe: TcpStream, address: SocketAddr) {
     probe
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("set a read timeout on the probe");
@@ -487,8 +480,8 @@ address = "127.0.0.1:{http_port}"
 "#,
         socket = socket_path.display(),
         pid_file = pid_file.display(),
-        tcp_port = free_port(),
-        http_port = free_port(),
+        tcp_port = provide_port(),
+        http_port = provide_port(),
     );
     std::fs::write(&config_path, &config).expect("write config");
 
@@ -557,12 +550,8 @@ fn worker_upgrade_preserves_sockets_across_listener_batches() {
     let socket_path = temp.path().join("sozu.sock");
     let config_path = temp.path().join("config.toml");
     let pid_file = temp.path().join("sozu.pid");
-    let reservations = (0..205)
-        .map(|_| TcpListener::bind("127.0.0.1:0").expect("reserve a distinct listener port"))
-        .collect::<Vec<_>>();
-    let addresses = reservations
-        .iter()
-        .map(|listener| listener.local_addr().expect("reserved listener address"))
+    let addresses = (0..205)
+        .map(|_| SocketAddr::from(([127, 0, 0, 1], provide_port())))
         .collect::<Vec<_>>();
     let mut config = format!(
         r#"
@@ -589,7 +578,6 @@ activate_listeners = true
         .expect("append listener configuration");
     }
     std::fs::write(&config_path, config).expect("write config");
-    drop(reservations);
     let guard = ProcessGuard::new(
         Command::new(env!("CARGO_BIN_EXE_sozu"))
             .args([

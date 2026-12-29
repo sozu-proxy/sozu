@@ -41,7 +41,7 @@
 //! `sozu state save` writes and `sozu state load` replays.
 //!
 //! These tests need no root, no fixed port and no TTY: a unix socket and every
-//! TCP port live in a per-test temp dir / on an ephemeral loopback port. They
+//! TCP port live in a per-test temp dir / on a loopback port of its own. They
 //! keep `#[ignore]` so `cargo test` stays fast for contributors, and CI runs
 //! them explicitly in its own step (see `.github/workflows/ci.yml`):
 //!
@@ -63,6 +63,7 @@ use sozu_command_lib::proto::command::{
     WorkerRequest, request::RequestType,
 };
 use sozu_command_lib::state::ConfigState;
+use sozu_lib::testing::provide_port;
 
 /// A perfectly well-formed hostname on an address with no listener: the master
 /// must ACCEPT this entry (that is the point — the rollback, not the
@@ -90,17 +91,6 @@ const LARGE_REPLAY_CLUSTERS: usize = 200;
 
 fn sozu_bin() -> &'static str {
     env!("CARGO_BIN_EXE_sozu")
-}
-
-/// Grab a currently-free 127.0.0.1 TCP port by binding to `:0` and releasing
-/// it. Racy in principle, fine for these tests: nothing else on a CI runner is
-/// handing out the same ephemeral port in the same millisecond.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral port")
-        .local_addr()
-        .expect("local_addr")
-        .port()
 }
 
 /// The spawned master, reaped in `drop`.
@@ -353,7 +343,7 @@ fn http_status_line(address: SocketAddr, host: &str) -> String {
 #[test]
 #[ignore = "process-level: spawns a real master and worker; run from the dedicated CI step or with --ignored (see module docs)"]
 fn a_state_file_larger_than_the_command_buffer_loads_completely() {
-    let listener_address: SocketAddr = format!("127.0.0.1:{}", free_port())
+    let listener_address: SocketAddr = format!("127.0.0.1:{}", provide_port())
         .parse()
         .expect("listener address");
     let instance = Instance::start(SMALL_MAX_COMMAND_BUFFER, Some(listener_address));
@@ -362,7 +352,7 @@ fn a_state_file_larger_than_the_command_buffer_loads_completely() {
     // 1) Build the operator's shape: a state file many times the worker channel
     //    ceiling, every entry valid.
     let mut expected_hostnames = Vec::with_capacity(LARGE_REPLAY_CLUSTERS);
-    let backend_port = free_port();
+    let backend_port = provide_port();
     {
         let mut state = ConfigState::new();
         for index in 0..LARGE_REPLAY_CLUSTERS {
@@ -489,7 +479,7 @@ fn a_replayed_entry_every_worker_rejects_is_not_re_persisted() {
     // frontend below.
     let instance = Instance::start(163_840, None);
     let poisoned_path = instance.path("poisoned.state");
-    let orphan_address: SocketAddr = format!("127.0.0.1:{}", free_port())
+    let orphan_address: SocketAddr = format!("127.0.0.1:{}", provide_port())
         .parse()
         .expect("frontend address");
 
@@ -544,12 +534,12 @@ fn a_replayed_entry_every_worker_rejects_is_not_re_persisted() {
 #[test]
 #[ignore = "process-level: spawns a real master and worker; run from the dedicated CI step or with --ignored (see module docs)"]
 fn a_mixed_state_file_keeps_the_accepted_entries_and_reverts_the_rejected_one() {
-    let listener_address: SocketAddr = format!("127.0.0.1:{}", free_port())
+    let listener_address: SocketAddr = format!("127.0.0.1:{}", provide_port())
         .parse()
         .expect("listener address");
     let instance = Instance::start(163_840, Some(listener_address));
     let mixed_path = instance.path("mixed.state");
-    let orphan_address: SocketAddr = format!("127.0.0.1:{}", free_port())
+    let orphan_address: SocketAddr = format!("127.0.0.1:{}", provide_port())
         .parse()
         .expect("orphan frontend address");
 
