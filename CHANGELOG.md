@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:goaway-of-an-idle-client -->
+
+### Fixed
+
+- An HTTP/2 client that asks for nothing during `front_timeout`, or during `request_timeout` before its first request, gets `GOAWAY(NO_ERROR)` with the last stream that Sōzu may have acted on, then the end of its connection. The connection ended without a word, or with a TLS `close_notify` alone, and a client that sent a request at that moment could not tell whether it was served. It may now send a request with a higher stream id again on another connection. A client that never finished its preface and its SETTINGS still gets no `GOAWAY`.
+
+  Two things change for operators. `h2.goaway.sent.no_error` and `h2.frames.tx.goaway` grow by one for each such end. `no_error` counted the drains of a worker and the answers to a client that sends a `GOAWAY` itself: expect it to be higher, and adapt an alert on it. And the client has up to 1 second to close its side, during which its connection still counts in `max_connections`. No backend connection is kept meanwhile. Those of a client that never acknowledges the SETTINGS of Sōzu are released as soon as it gets its `GOAWAY(SETTINGS_TIMEOUT)` too, and no longer at its next event.
+
 <!-- changelog-slot:third-party-licences -->
 
 ### Added

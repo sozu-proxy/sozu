@@ -551,6 +551,19 @@ impl<Front: transport::Transport> Connection<Front> {
         }
     }
 
+    /// RFC 9113 §6.8 GOAWAY of a client that its idle timeout closes, and
+    /// whether one is to write. H1 has no GOAWAY. See
+    /// [`h2::ConnectionH2::goaway_before_idle_close`].
+    pub(super) fn goaway_before_idle_close<L>(&mut self, context: &Context<L>) -> bool
+    where
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        match self {
+            Connection::H1(_) => false,
+            Connection::H2(c) => c.goaway_before_idle_close(context),
+        }
+    }
+
     /// True while a field block of an H2 peer is still arriving.
     /// H1 has no such state. See
     /// [`h2::ConnectionH2::peer_header_block_in_progress`].
@@ -594,7 +607,8 @@ impl<Front: transport::Transport> Connection<Front> {
     }
 
     /// True once an H2 frontend has decided to linger after a final GOAWAY
-    /// that carried an error code: the linger is pending (its TLS
+    /// that carried an error code, or that ended an idle connection: the
+    /// linger is pending (its TLS
     /// `close_notify` still to flush) or draining. Its streams get no answer,
     /// so `Mux` releases them and their backends in the pass that decides
     /// the linger instead of when it ends

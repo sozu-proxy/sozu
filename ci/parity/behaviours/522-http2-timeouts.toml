@@ -153,6 +153,16 @@ tests = [
 ]
 
 [[behaviour]]
+name = "A client idle past the frontend timeout receives GOAWAY(NO_ERROR) with the last stream that Sōzu may have acted on, before its connection ends, unless it never finished its preface and SETTINGS"
+tests = []
+gap = "The initial state closed it without a GOAWAY. `mux::tests::an_idle_http2_client_is_told_which_stream_was_the_last` came with the fix."
+
+[[behaviour]]
+name = "The close after the GOAWAY of an idle client waits for one second at most, and keeps no backend connection meanwhile"
+tests = []
+gap = "The initial state closed it at once. `mux::tests::an_idle_http2_client_has_a_second_to_read_its_goaway` came with the fix."
+
+[[behaviour]]
 name = "A request whose backend never answers is answered 504, whole, within the backend timeout"
 tests = [
   "sozu_e2e::tests::h2_priority_rearm_tests::test_h2_backend_silent_triggers_504_within_back_timeout",

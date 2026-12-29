@@ -1,0 +1,9 @@
+# An idle HTTP/2 client gets a GOAWAY before the `close_notify`. The test of that
+# alert keeps its name, and now states every octet that comes before it.
+
+[[verdict]]
+was = "6143e21704"
+text = "assert!(received.is_empty())"
+now = "assert_eq!(received, [0,0,8,7,0,0,0,0,0,0,0,0,0,0,0,0,0])"
+reason = "the idle timeout of an HTTP/2 client sends GOAWAY(NO_ERROR, 0) before the alert (RFC 9113 §6.8): the test wants exactly these 17 octets, then the alert, where it wanted the alert alone"
+agreed = "Florentin Dubois, who approved the plan that changes this test (2026-12-29)"

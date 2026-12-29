@@ -58,7 +58,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/2, scheduling and priorities](#http2-scheduling-and-priorities) | 38 | 65 | 17 |  | 2 |
 | [HTTP/2, streams](#http2-streams) | 38 | 41 | 26 | 3 | 1 |
 | [HTTP/2, GOAWAY and shutdown](#http2-goaway-and-shutdown) | 47 | 50 | 24 |  | 5 |
-| [HTTP/2, timeouts](#http2-timeouts) | 29 | 21 | 15 | 1 | 5 |
+| [HTTP/2, timeouts](#http2-timeouts) | 31 | 21 | 15 | 1 | 7 |
 | [HTTP/2, flood protection](#http2-flood-protection) | 65 | 81 | 19 |  | 4 |
 | [HTTP/2, backend connections](#http2-backend-connections) | 36 | 28 | 21 |  | 7 |
 | [HTTP/2, errors and default answers](#http2-errors-and-default-answers) | 15 | 12 | 10 |  |  |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1373 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1375 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -1322,6 +1322,8 @@ Deadlines of a stream and of its connection.
 | A peer that only sends PING or SETTINGS frames does not keep an idle connection open<br><sub>`sozu_lib::protocol::mux::h2::tests::a_ping_only_peer_does_not_postpone_the_connection_deadline`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::a_settings_only_peer_does_not_postpone_the_connection_deadline`</sub> | 2 |  |  |  |
 | A write pass postpones the connection timeout only when it sends bytes of a stream, during a drain too<br><sub>`sozu_lib::protocol::mux::h2::tests::a_draining_write_pass_that_moves_stream_bytes_still_arms_the_deadline`</sub><br><sub>`sozu_lib::protocol::mux::h2::tests::a_write_pass_that_moves_stream_bytes_arms_the_connection_deadline`</sub> | 2 |  |  |  |
 | A client idle past the frontend timeout receives a TLS close_notify<br><sub>`sozu_lib::protocol::mux::h2::tests::a_frontend_timeout_makes_the_peer_receive_a_tls_close_notify`</sub> | 1 |  |  |  |
+| A client idle past the frontend timeout receives GOAWAY(NO_ERROR) with the last stream that Sōzu may have acted on, before its connection ends, unless it never finished its preface and SETTINGS<br><sub>**Gap:** The initial state closed it without a GOAWAY. `mux::tests::an_idle_http2_client_is_told_which_stream_was_the_last` came with the fix.</sub> |  |  |  |  |
+| The close after the GOAWAY of an idle client waits for one second at most, and keeps no backend connection meanwhile<br><sub>**Gap:** The initial state closed it at once. `mux::tests::an_idle_http2_client_has_a_second_to_read_its_goaway` came with the fix.</sub> |  |  |  |  |
 | A request whose backend never answers is answered 504, whole, within the backend timeout<br><sub>`sozu_e2e::tests::h2_priority_rearm_tests::test_h2_backend_silent_triggers_504_within_back_timeout`</sub><br><sub>`sozu_e2e::tests::h2_timeout_backend_detach_tests::test_h2_late_backend_answer_after_backend_timeout_stays_off_the_next_request`</sub> |  | 2 |  |  |
 | After the frontend timeout answered a request 504, its late backend answer never reaches the next request of the connection<br><sub>`sozu_e2e::tests::h2_timeout_backend_detach_tests::test_h2_late_backend_answer_after_frontend_timeout_stays_off_the_next_request`</sub> |  | 1 |  |  |
 | After the backend timeout answered a request 504, its late backend answer never reaches the next request of the connection<br><sub>`sozu_e2e::tests::h2_timeout_backend_detach_tests::test_h2_late_backend_answer_after_backend_timeout_stays_off_the_next_request`</sub> |  | 1 |  |  |
