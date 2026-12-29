@@ -4842,9 +4842,16 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     queued output (`ConnectionH2::output_read_cap`) `poll_read_target`
     withdraws READABLE until `ConnectionH2::consume_output` drains it below
     the cap, as HAProxy's demux stops on a full `mbuf` (`H2_CF_DEM_MROOM`).
-    The rest of a cut stream frame does not count
-    (`ConnectionH2::output_is_full`): it can take a whole buffer, and nothing
-    that the peer sent made it.
+    Only the connection's own frames count (`ConnectionH2::output_is_full`,
+    `H2Output::overhead_len`), not the stream frames the queue adopted, the rest
+    of a cut one or those in front of a SETTINGS acknowledgement: they can take a
+    whole buffer, and nothing that the peer sent made them. They stay bounded, as
+    no stream gets a new frame before the queue has drained. When those in front
+    of the acknowledgement counted, a backend that took nothing of an upload, sent
+    SETTINGS and answered was not read any more, and the client got a 504 (pinned
+    by `settings_of_a_backend_that_takes_no_upload_do_not_hide_its_answer`,
+    `mod.rs`, and
+    `the_frames_in_front_of_an_acknowledgement_leave_the_output_bounded`, `h2.rs`).
     Nothing more is written to a backend that hangs up, so its queue would
     never drain: `Connection::drop_output` drops it, and what that backend had
     sent is read to the end (pinned by

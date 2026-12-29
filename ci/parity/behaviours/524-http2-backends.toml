@@ -180,6 +180,11 @@ tests = []
 gap = "The initial state cut it once too many WINDOW_UPDATE frames waited for that backend. `a_response_whose_h2_backend_left_without_reading_is_delivered` came with the fix."
 
 [[behaviour]]
+name = "A client gets the answer of an HTTP/2 backend that takes nothing of its upload and sends SETTINGS first"
+tests = []
+gap = "No test of the initial state. `mux::tests::settings_of_a_backend_that_takes_no_upload_do_not_hide_its_answer` proves it since."
+
+[[behaviour]]
 name = "A backend that closes short of the content-length it announced leaves the worker able to serve"
 tests = [
   "sozu_e2e::tests::h2_tests::test_h2_content_length_mismatch",
