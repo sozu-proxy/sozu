@@ -6,7 +6,8 @@
 //! - `NotAnswering`: its process has started and has not yet answered its first
 //!   order, a `Status` ([`WorkerReadinessTask`]);
 //! - `Running`: it takes every order;
-//! - `Stopping`: a soft stop is draining it, and it still takes orders;
+//! - `Stopping`: a soft stop is draining it, and it still takes orders until it says
+//!   that it is done (`WorkerSession::takes_orders`);
 //! - `Stopped`: it is sent nothing more. This says nothing of its process.
 //!
 //! What the process does is known apart from that. A worker is killed at most
@@ -616,12 +617,11 @@ impl Server {
             .find(|worker| worker.id == id && worker.is_active())
     }
 
-    /// Whether `worker_id` is registered and not stopped: a worker a request
-    /// can still be queued on.
+    /// Whether `worker_id` is registered and a request can still be queued on it.
     pub(crate) fn is_worker_reachable(&self, worker_id: WorkerId) -> bool {
         self.workers
             .values()
-            .any(|worker| worker.id == worker_id && worker.run_state != RunState::Stopped)
+            .any(|worker| worker.id == worker_id && worker.takes_orders())
     }
 
     /// Stopped sessions whose processes may still be serving.
@@ -1048,6 +1048,11 @@ impl Server {
                 "two sessions carry the id of worker {}",
                 worker.id
             );
+            debug_assert!(
+                worker.stop_requested || !worker.stop_finished,
+                "worker {} has finished a stop that nobody ordered",
+                worker.id
+            );
             // An order sent to a worker whose process is dead or dying would
             // wait for an answer that cannot come.
             debug_assert!(
@@ -1465,26 +1470,31 @@ impl CommandHub {
     /// forever. Routed through [`Self::handle_worker_response`] so the
     /// accounting, the per-entry attribution and the rollback decision are the
     /// ones a real rejection would have produced.
+    ///
+    /// An order to stop is the exception, once the worker has answered another one with
+    /// `Ok`: it did stop, and only left before it read this one.
     pub(super) fn fail_in_flight_requests_of_worker(&mut self, worker_id: WorkerId) {
         let orphaned = self.server.task_table.unanswered_by(worker_id);
         if orphaned.is_empty() {
             return;
         }
         info!(
-            "Worker {} closed with {} requests in flight, accounting them as failures",
+            "Worker {} closed with {} requests in flight, answering them in its place",
             worker_id,
             orphaned.len()
         );
+        let mut workers = self.server.workers.values();
+        let obeyed = workers
+            .find(|worker| worker.id == worker_id && worker.stop_finished)
+            .map(|worker| worker.stop_orders.clone())
+            .unwrap_or_default();
         for id in orphaned {
-            self.handle_worker_response(
-                worker_id,
-                WorkerResponse {
-                    id,
-                    status: ResponseStatus::Failure.into(),
-                    message: format!("worker {worker_id} closed before answering"),
-                    content: None,
-                },
-            );
+            let response = if obeyed.contains(&id) {
+                WorkerResponse::ok(id)
+            } else {
+                WorkerResponse::error(id, format!("worker {worker_id} closed before answering"))
+            };
+            self.handle_worker_response(worker_id, response);
         }
     }
 

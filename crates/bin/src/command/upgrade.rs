@@ -2098,16 +2098,7 @@ impl Gatherer for UpgradeWorkerTask {
                     | UpgradeWorkerProgress::ActivatingReplacement { .. }
                     | UpgradeWorkerProgress::FencingReplacement { .. }
                     | UpgradeWorkerProgress::RestoringOldWorker { .. } => {}
-                    UpgradeWorkerProgress::StopOldActivateNew { old_worker_id, .. } => {
-                        // Its only request was the `SoftStop`.
-                        if worker_id == old_worker_id
-                            && let Some(worker) = server
-                                .workers
-                                .values_mut()
-                                .find(|worker| worker.id == old_worker_id)
-                        {
-                            worker.soft_stop_finished = true;
-                        }
+                    UpgradeWorkerProgress::StopOldActivateNew { .. } => {
                         client.return_processing(format!(
                             "Worker {worker_id} answered OK to {}. {}",
                             message.id, message.message

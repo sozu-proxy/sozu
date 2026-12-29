@@ -2249,6 +2249,12 @@ impl CommandHub {
             return;
         }
 
+        // Before the route: the answer can come after the end of the task that waited for
+        // it, and nothing may be sent to this worker from now on.
+        let mut workers = self.server.workers.values_mut();
+        if let Some(worker) = workers.find(|worker| worker.id == worker_id) {
+            worker.heed_stop_answer(&response);
+        }
         recover_listeners(&mut self.server, worker_id);
         let task_id = match self.server.task_table.route(worker_id, &response.id) {
             Route::Task(task_id) => task_id,
@@ -2885,8 +2891,9 @@ impl Server {
     /// stopped replacements with usable command channels if they may still
     /// serve. Stopped, never-activated batched replacements go straight to
     /// the process exit check in `StopTask::on_finish`
-    /// (`crates/bin/src/command/requests.rs`). A targeted request keeps reaching any
-    /// worker that is not `Stopped`.
+    /// (`crates/bin/src/command/requests.rs`). Any other order, targeted or not, needs a
+    /// worker that still takes orders (`WorkerSession::takes_orders`,
+    /// `crates/bin/src/command/sessions.rs`).
     pub fn scatter_on(
         &mut self,
         request: Request,
@@ -2909,13 +2916,16 @@ impl Server {
                 HashMap::new()
             };
         self.scatter_on_matching(request, task_id, request_id, &|worker| match target {
-            Some(id) => id == worker.id && worker.run_state != RunState::Stopped,
+            Some(id) => id == worker.id && worker.takes_orders(),
             None if is_stop => match shutdown_replacements.get(&worker.id) {
                 Some(&may_be_serving) => {
                     (may_be_serving || worker.run_state != RunState::Stopped)
                         && !worker.exit_is_confirmed()
                         && Self::command_channel_open(worker)
                 }
+                // One that has finished is asked too, whatever else it is spared: its
+                // process may be there. The end of its channel is its answer
+                // (`CommandHub::fail_in_flight_requests_of_worker`).
                 None => worker.run_state != RunState::Stopped,
             },
             None => Self::receives_broadcast(worker, &startup_workers),
@@ -2923,14 +2933,8 @@ impl Server {
     }
 
     fn receives_broadcast(worker: &WorkerSession, startup_workers: &HashSet<WorkerId>) -> bool {
-        match worker.run_state {
-            RunState::Running => true,
-            // It drains its sessions until it says that it is done. An order sent
-            // after that would fail: nobody is left to answer it.
-            RunState::Stopping => !worker.soft_stop_finished,
-            RunState::NotAnswering => startup_workers.contains(&worker.id),
-            RunState::Stopped => false,
-        }
+        let is_starting = worker.run_state == RunState::NotAnswering;
+        worker.takes_orders() && (!is_starting || startup_workers.contains(&worker.id))
     }
 
     pub(super) fn command_channel_open(worker: &WorkerSession) -> bool {
@@ -2938,7 +2942,8 @@ impl Server {
         !readiness.is_hup() && !readiness.is_error()
     }
 
-    /// Scatter a multi-phase order to its fixed set of non-stopped workers.
+    /// Scatter a multi-phase order to those of its fixed set of workers that still take
+    /// orders.
     pub(crate) fn scatter_to(
         &mut self,
         request: Request,
@@ -2951,7 +2956,7 @@ impl Server {
         task_id
     }
 
-    /// Scatter `request` to those of `workers` that are not stopped, as the entry
+    /// Scatter `request` to those of `workers` that still take orders, as the entry
     /// `request_id` of the queued task `task_id`.
     pub(crate) fn scatter_on_workers(
         &mut self,
@@ -2961,7 +2966,7 @@ impl Server {
         workers: &[WorkerId],
     ) {
         self.scatter_on_matching(request, task_id, request_id, &|worker| {
-            workers.contains(&worker.id) && worker.run_state != RunState::Stopped
+            workers.contains(&worker.id) && worker.takes_orders()
         });
     }
 
@@ -3031,6 +3036,9 @@ impl Server {
             debug!("scattering to worker {}: {:?}", worker.id, worker_request);
             match worker.send(&worker_request) {
                 Ok(()) => {
+                    if is_stop {
+                        worker.stop_orders.push(worker_request.id.clone());
+                    }
                     self.task_table
                         .expect_answer(worker_request.id.clone(), task_id);
                 }
@@ -5364,6 +5372,10 @@ pub(super) mod tests {
                 drain_worker_requests(&mut self.hub.server, &mut self.old_side).is_empty(),
                 "no SoftStop nor activation may reach the old worker"
             );
+            assert!(
+                self.hub.server.is_worker_reachable(7),
+                "the old worker still takes orders"
+            );
             assert!(self.hub.server.in_flight.is_empty());
             assert!(self.hub.tasks.is_empty() && self.hub.server.queued_tasks.is_empty());
             flush_client_responses(&mut self.hub, self.client_token, &mut self.client_peer);
@@ -6730,8 +6742,8 @@ pub(super) mod tests {
     /// follows the upgrade failed with "worker 7 closed before answering" when it came
     /// before the end of the command channel.
     ///
-    /// TO SEE THIS RED: in `Server::receives_broadcast`, answer `true` for every
-    /// `RunState::Stopping` worker.
+    /// TO SEE THIS RED: in `WorkerSession::takes_orders`
+    /// (`crates/bin/src/command/sessions.rs`), ignore `stop_finished`.
     #[test]
     fn a_query_after_a_worker_upgrade_does_not_wait_for_the_worker_that_left() {
         use sozu_command_lib::proto::command::{ClusterHashes, QueryClustersHashes};
@@ -6776,6 +6788,155 @@ pub(super) mod tests {
             let answer = client_peer.read_message().expect("the query is over");
             assert_eq!(answer.status(), ResponseStatus::Ok, "{answer:?}");
         }
+    }
+
+    /// The old worker of an upgrade that has finished exits without an answer to the stop
+    /// of the service that follows. It was counted as a worker that failed to stop.
+    ///
+    /// TO SEE THIS RED: in `CommandHub::fail_in_flight_requests_of_worker`
+    /// (`crates/bin/src/command/server/workers.rs`), answer `Failure` to every order.
+    #[test]
+    fn a_stop_after_a_worker_upgrade_succeeds_without_an_answer_of_the_worker_that_finished() {
+        use sozu_command_lib::proto::command::HardStop;
+
+        let stops = [
+            RequestType::SoftStop(SoftStop {}),
+            RequestType::HardStop(HardStop {}),
+        ];
+        for (stop, has_finished) in stops.iter().flat_map(|stop| [(stop, false), (stop, true)]) {
+            let mut fixture = upgrade_readiness_fixture();
+            let hub = &mut fixture.hub;
+            next_listener_handoff_order(hub, &mut fixture._new_side);
+            hub.handle_worker_response(8, status_answer(&fixture.readiness_id, ResponseStatus::Ok));
+            hub.finish_ready_tasks(Instant::now());
+            let farewell = next_listener_handoff_order(hub, &mut fixture.old_side);
+            if has_finished {
+                hub.handle_worker_response(7, status_answer(&farewell.id, ResponseStatus::Ok));
+                hub.finish_ready_tasks(Instant::now());
+            }
+
+            let (token, mut client) = register_observable_client(hub);
+            begin_stop(
+                &mut hub.server,
+                Some(token),
+                matches!(stop, RequestType::HardStop(_)),
+            );
+            // It reaches the old worker in any case: nothing proves that its process is gone.
+            let order = next_listener_handoff_order(hub, &mut fixture.old_side);
+            assert_eq!(order.content.request_type.as_ref(), Some(stop));
+            if !has_finished {
+                hub.handle_worker_response(7, status_answer(&order.id, ResponseStatus::Ok));
+            }
+            hub.on_worker_channel_closed(&fixture.old_token, 7);
+            for (worker, side) in [(8, &mut fixture._new_side), (9, &mut fixture._other_side)] {
+                let order = next_listener_handoff_order(hub, side);
+                assert_eq!(order.content.request_type.as_ref(), Some(stop));
+                hub.handle_worker_response(worker, status_answer(&order.id, ResponseStatus::Ok));
+            }
+            let answer = next_stop_response(hub, token, &mut client);
+            assert_eq!(answer.status(), ResponseStatus::Ok, "{answer:?}");
+            assert!(
+                answer.message.contains("closed 3 workers, 0 errors"),
+                "{answer:?}"
+            );
+            assert_eq!(hub.server.run_state, ServerState::Stopping);
+        }
+    }
+
+    /// A worker that has finished the stop of the service is not asked what a client
+    /// wants to know, while the others drain. A hard stop that follows does not count it
+    /// as a worker that failed to stop.
+    ///
+    /// TO SEE THIS RED: in `CommandHub::handle_worker_response`, do not call
+    /// `WorkerSession::heed_stop_answer`.
+    #[test]
+    fn a_worker_that_finished_the_stop_of_the_service_is_asked_nothing_more() {
+        use sozu_command_lib::proto::command::{HardStop, QueryClustersHashes};
+
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 30;
+        let first_child = register_waitable_worker(&mut hub, 7);
+        let mut first = first_child.channel_peer;
+        let (mut other, _other_scm) = register_ready_test_worker(&mut hub.server, 8, 4096, 65536);
+        let mut soft = submit_stop(&mut hub, RequestType::SoftStop(SoftStop {}));
+        let order = next_listener_handoff_order(&mut hub, &mut first);
+        next_listener_handoff_order(&mut hub, &mut other);
+        hub.handle_worker_response(7, status_answer(&order.id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+
+        let (token, _client) = register_observable_client(&mut hub);
+        let (server, client) = hub.get_client_mut(&token).expect("client");
+        let query = RequestType::QueryClustersHashes(QueryClustersHashes {});
+        server.handle_client_request(client, query.into());
+        next_listener_handoff_order(&mut hub, &mut other);
+        let to_first = drain_worker_requests(&mut hub.server, &mut first);
+        assert!(to_first.is_empty(), "{to_first:?}");
+
+        let mut hard = submit_stop(&mut hub, RequestType::HardStop(HardStop {}));
+        next_listener_handoff_order(&mut hub, &mut first);
+        hub.on_worker_channel_closed(&first_child.token, 7);
+        let order = next_listener_handoff_order(&mut hub, &mut other);
+        hub.handle_worker_response(8, status_answer(&order.id, ResponseStatus::Ok));
+        assert!(!hub.run());
+        assert_stop_reply_before_eof(&mut soft, &[ResponseStatus::Ok]);
+        assert_stop_reply_before_eof(&mut hard, &[ResponseStatus::Ok]);
+    }
+
+    /// The `Ok` to a `SoftStop` can come after the deadline of the task that sent it. The
+    /// answer has no task left, and the worker leaves all the same.
+    ///
+    /// TO SEE THIS RED: in `CommandHub::handle_worker_response`, call
+    /// `WorkerSession::heed_stop_answer` once the route is found.
+    #[test]
+    fn a_worker_that_finishes_after_the_deadline_of_its_stop_gets_no_other_order() {
+        use sozu_command_lib::proto::command::QueryClustersHashes;
+
+        let mut hub = create_test_hub();
+        let (mut worker, _scm) = register_ready_test_worker(&mut hub.server, 7, 4096, 65536);
+        let (mut other, _other_scm) = register_ready_test_worker(&mut hub.server, 8, 4096, 65536);
+        hub.server.scatter(
+            RequestType::SoftStop(SoftStop {}).into(),
+            Box::new(TallyTask {
+                gatherer: DefaultGatherer::default(),
+                seen: Default::default(),
+            }),
+            Timeout::Custom(Duration::from_secs(1)),
+            Some(7),
+        );
+        let stop = next_listener_handoff_order(&mut hub, &mut worker);
+        hub.finish_ready_tasks(Instant::now() + Duration::from_secs(2));
+        assert!(hub.server.in_flight.is_empty(), "nobody waits for it");
+        assert!(hub.server.is_worker_reachable(7), "it still drains");
+        // The id that another worker would have for it says nothing of this one.
+        hub.handle_worker_response(
+            7,
+            status_answer(&stop.id.replacen("7-", "8-", 1), ResponseStatus::Ok),
+        );
+        assert!(hub.server.is_worker_reachable(7), "it still drains");
+        hub.handle_worker_response(7, status_answer(&stop.id, ResponseStatus::Ok));
+        assert!(!hub.server.is_worker_reachable(7));
+
+        let (token, _client) = register_observable_client(&mut hub);
+        let (server, client) = hub.get_client_mut(&token).expect("client");
+        let query = RequestType::QueryClustersHashes(QueryClustersHashes {});
+        server.handle_client_request(client, query.to_owned().into());
+        next_listener_handoff_order(&mut hub, &mut other);
+        assert!(drain_worker_requests(&mut hub.server, &mut worker).is_empty());
+
+        // Nor when it is named, alone or among others.
+        let task = || {
+            Box::new(TallyTask {
+                gatherer: DefaultGatherer::default(),
+                seen: Default::default(),
+            })
+        };
+        let named = query.to_owned().into();
+        hub.server.scatter(named, task(), Timeout::None, Some(7));
+        assert!(drain_worker_requests(&mut hub.server, &mut worker).is_empty());
+        let named = query.into();
+        hub.server.scatter_to(named, task(), Timeout::None, &[7, 8]);
+        next_listener_handoff_order(&mut hub, &mut other);
+        assert!(drain_worker_requests(&mut hub.server, &mut worker).is_empty());
     }
 
     #[test]
