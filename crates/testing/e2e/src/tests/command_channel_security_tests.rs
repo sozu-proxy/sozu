@@ -54,11 +54,11 @@ use crate::sozu::worker::Worker;
 /// `wait_for_server_stop()` returns `true` without the thread having
 /// panicked.
 ///
-/// Pre-fix, this test would either:
-/// - panic the worker thread on the bogus delimiter and
-///   `wait_for_server_stop()` would observe a join error, or
-/// - hang forever because the bad bytes were never consumed and the
-///   follow-up `SoftStop` was never decoded.
+/// A regression shows in one of two ways:
+/// - the worker thread panics on the bogus delimiter, its channel closes and
+///   the read of the answer to `Status` fails, or
+/// - the worker leaves the `Status` behind the bogus delimiter unread, and
+///   that read waits for ever.
 #[test]
 fn channel_short_delimiter_does_not_panic_worker() {
     let (config, listeners, state) = Worker::empty_config();
