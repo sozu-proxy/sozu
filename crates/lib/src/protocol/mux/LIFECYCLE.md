@@ -1406,9 +1406,18 @@ pass that reads them.
 A backend that is still there and takes nothing does hold the connection back,
 until it reads or a timeout answers for it.
 
+A read from the backend makes room too. The acknowledgement of its SETTINGS
+follows the frames that wait for its socket, so these leave the buffer of the
+request for the output queue (`ConnectionH2::queue_parked_frames`, §9). A backend
+that hung up gets no write that would resume the client, and a request that has
+room is not one that `Mux::abandoned_request` finds, so `Mux::ready_inner` calls
+`Connection::try_resume_reading` behind that read. Without it nothing read the
+client again: its connection stood still until its timeouts closed it.
+
 Pinned by `a_frame_behind_an_answered_upload_is_read`,
-`a_frame_behind_an_upload_that_timed_out_is_read` and
-`a_window_update_behind_an_upload_is_read_when_its_backend_has_closed`
+`a_frame_behind_an_upload_that_timed_out_is_read`,
+`a_window_update_behind_an_upload_is_read_when_its_backend_has_closed` and
+`settings_of_a_backend_that_hung_up_do_not_stop_the_client`
 (`mod.rs`), and end to end by
 `test_h2_window_update_behind_a_refused_upload_is_read` and
 `test_h2_window_update_behind_an_upload_that_timed_out_is_read`

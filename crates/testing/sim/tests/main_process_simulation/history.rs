@@ -75,9 +75,14 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// What it asks of every worker.
+    pub fn request(&self) -> &RequestType {
+        self.request.request_type.as_ref().expect("an order")
+    }
+
     /// The object that it is about, if it changes one.
     fn object(&self) -> Option<String> {
-        object(self.request.request_type.as_ref().expect("an order"))
+        object(self.request())
     }
 
     /// The worker that made this of it may differ from the main process on what it
