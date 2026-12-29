@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:order-behind-a-refused-frame -->
+
+### Fixed
+
+- A worker reads the orders that reach it together with a frame that it refuses, because its length is shorter than the length prefix or because it does not decode. It dropped the refused frame, then left the orders behind it in its buffer until the main process sent something else: they got no answer, and were applied late. Only the main process writes to a worker, and none of its versions is known to write such a frame. The orders behind a short length are affected since 2.0.0, those behind a frame that does not decode since 2.3.0.
+
 <!-- changelog-slot:goaway-of-an-idle-client -->
 
 ### Fixed
