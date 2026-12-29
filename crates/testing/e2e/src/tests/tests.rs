@@ -815,8 +815,8 @@ pub fn try_h1_idle_connection_zombie_metric_increments() -> State {
 /// of 1 MB (`Buffer::drop`, `crates/command/src/buffer/growable.rs`), byte by
 /// byte in a build without optimization.
 ///
-/// What is compared against the budget is the elapsed time less what the test
-/// and worker threads spent runnable but waiting for a CPU
+/// What is compared against the budget is the elapsed time less what the
+/// worker thread spent runnable but waiting for a CPU
 /// (`crate::sched::run_queue_delay`). With several busy threads per CPU, those
 /// tens of milliseconds of work alone wait for hundreds: the raw time of a
 /// correct stop went over 300 ms in most trials, up to 1.5 s. A blocked wait, a
@@ -864,22 +864,19 @@ pub fn try_issue_810_timeout() -> State {
     backend.send(0);
     client.receive();
 
-    // The clock starts before the first readings, so that it covers every wait
-    // they count.
+    // Only the wait of the worker is taken out. This thread can wait for a CPU
+    // while the worker runs, once the order has woken it: to take that out too
+    // would hide as much of the stop.
     let start = Instant::now();
-    let test_thread = [current_tid()];
-    let test_waited = run_queue_delay(&test_thread);
     let server_waited = run_queue_delay(&[worker.server_tid]);
     let server_end = worker.server_end.clone();
     worker.soft_stop();
-    // From here on this thread only waits for the worker.
-    let test_delay = run_queue_delay(&test_thread).saturating_sub(test_waited);
     let success = worker.wait_for_server_stop();
     let Some(end) = server_end.get() else {
         println!("the worker thread ended before its server stopped");
         return State::Fail;
     };
-    let host_delay = test_delay + end.run_queue_delay.saturating_sub(server_waited);
+    let host_delay = end.run_queue_delay.saturating_sub(server_waited);
     let duration = end.at.saturating_duration_since(start);
     let sozu_duration = duration.saturating_sub(host_delay);
 

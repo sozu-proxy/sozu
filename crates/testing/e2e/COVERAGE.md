@@ -363,7 +363,7 @@ turn that read the order every time, so no stop waited for a 100 ms turn
 CPU work after the stop, and to the wait for a CPU to do it: both ends of the
 command channel erase two buffers of 1 MB when they are dropped, byte by byte
 in a build without optimization. The clock now stops when the worker has
-dropped its `Server`, and what the threads waited for a CPU is taken out
+dropped its `Server`, and what it waited for a CPU is taken out
 (`crates/testing/e2e/src/sched.rs`). A thread that ends takes its
 statistics with it, so the worker reports its own total (`ServerEnd`,
 `crates/testing/e2e/src/sozu/worker.rs`). Before you raise such a budget,
