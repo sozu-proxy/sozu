@@ -8,6 +8,12 @@
 
 - A worker that takes longer than `worker_timeout` to apply the configuration file at the start of Sōzu, on a busy machine for example, no longer makes the main process forget the listeners and the frontends of that file. The worker applied them late and served them, while each `sozu reload` failed with `Could not add route`, no command could remove these frontends, and a worker started later did not have them. The main process now undoes at the start only what a worker refused and none accepted.
 
+<!-- changelog-slot:worker-starts-without-a-listener -->
+
+### Fixed
+
+- A worker starts from a state that holds a frontend or a certificate whose listener was removed, and gives them to the listener when it is back. In 2.3.8, after `sozu listener <protocol> remove`, a new worker stopped with `found no listener at <address>`: `sozu upgrade` could not replace a worker, and one that died was not replaced as long as the listener was missing
+
 <!-- changelog-slot:goaway-of-an-idle-client -->
 
 ### Fixed

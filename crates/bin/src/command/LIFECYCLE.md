@@ -524,6 +524,12 @@ keeps an entry that only silence speaks against when its time is over. No client
 that it failed, and a slow worker applies it late: without it, a reload would add the
 route again, which that worker refuses. An entry that every worker refused, or whose
 worker died, is undone there too.
+A state can hold frontends and certificates whose listener is gone: the removal of a
+listener keeps them (`https_listener_readdition_restores_frontend_certificate_and_routing`,
+`crates/bin/tests/mutable_commands_runtime_e2e.rs`), and so does the undo of its addition,
+which has no inverse for a certificate. A worker that starts from such a state holds them
+until the listener comes back (`ConfigState::waits_for_its_listener`,
+`crates/command/src/state.rs`). Any other order of its initial state that fails stops it.
 `compute_rollback` covers the four listener
 adds (inverted to `RemoveListener` on the same address, interface and proxy type) and all
 four frontend adds — HTTP, HTTPS, TCP and UDP — each inverted to its

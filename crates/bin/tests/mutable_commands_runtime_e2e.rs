@@ -2380,6 +2380,57 @@ fn https_listener_readdition_restores_frontend_certificate_and_routing() {
     );
 }
 
+/// The certificate and the frontend of a removed listener wait for it to come back. A
+/// worker that starts in the meantime waits with them, and serves once it is back.
+///
+/// TO SEE THIS RED: drop the return for `ConfigState::waits_for_its_listener` from
+/// `Server::notify_proxys_inner` (`crates/lib/src/server.rs`). No worker starts any more.
+#[test]
+#[ignore = "process-level: replaces a worker while the HTTPS listener is away, and needs curl"]
+fn a_worker_starts_while_an_https_listener_is_away() {
+    let backend_label = "listener-away";
+    let (mut instance, _backend, listener_address, listener, certificate) =
+        start_serving_https(backend_label, "mutable-listener-away");
+    send_ok(
+        &mut instance,
+        RequestType::RemoveListener(RemoveListener {
+            address: listener,
+            proxy: ListenerType::Https as i32,
+            interface: None,
+        }),
+    );
+
+    let (worker_id, _) = worker_records(&mut instance)[0];
+    send_ok(&mut instance, RequestType::UpgradeWorker(worker_id));
+
+    let config = ListenerBuilder::new_https(listener)
+        .to_tls(None)
+        .expect("build HTTPS listener config");
+    // No order changes the configuration until the main process knows that the process of
+    // the former worker ended.
+    let response = wait_until("exit of the worker", Duration::from_secs(10), || {
+        let add = RequestType::AddHttpsListener(config.to_owned());
+        let response = send_raw(&mut instance.control, add, COMMAND_TIMEOUT);
+        (!response.message.contains("worker exit is unconfirmed")).then_some(response)
+    });
+    assert_terminal_ok("AddHttpsListener", &response);
+    send_ok(
+        &mut instance,
+        RequestType::ActivateListener(ActivateListener {
+            address: listener,
+            proxy: ListenerType::Https as i32,
+            from_scm: false,
+            interface: None,
+        }),
+    );
+    wait_until("HTTPS on the next worker", Duration::from_secs(10), || {
+        (https_body(listener_address, HTTPS_HOST).as_deref()
+            == Some(format!("{backend_label}\n").as_str()))
+        .then_some(())
+    });
+    assert_every_worker_has_certificate(&mut instance, &certificate);
+}
+
 /// Regression coverage for the historical loss of effective `expired_at`
 /// values when the last HTTPS listener was removed. The two static
 /// certificates share one key and are both overridden to serve `HTTPS_HOST`;

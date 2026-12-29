@@ -449,7 +449,8 @@ interface = "wg0"
   acknowledged, in the order the rules were added (see "Rule order within `PRE`
   and `POST`"). If restoration fails, the worker
   discards only the new listener and reports the add as failed; existing
-  listeners are left intact.
+  listeners are left intact. A worker that starts in the meantime retains these
+  objects too.
 - `interface` cannot be patched with `sozu listener <protocol> update`: moving a
   listener to another interface means removing it and adding it again. An update
   names its listener by address, and is refused when several listeners share
