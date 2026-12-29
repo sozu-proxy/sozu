@@ -384,6 +384,7 @@ Declared in `h2.rs` (`pub enum H2State`):
 | `ConnectionH2::writable`                 | `h2.rs`      | `Mux::ready` when `WRITABLE` asserted |
 | `ConnectionH2::close`                    | `h2.rs`      | `Mux::close` and dead-backend cleanup |
 | `ConnectionH2::graceful_goaway`          | `h2.rs`      | `Mux::shutting_down` (`mod.rs`)       |
+| `ConnectionH2::goaway_before_idle_close` | `h2.rs`      | `Mux::timeout` (`mod.rs`)             |
 | `ConnectionH2::cancel_timed_out_streams` | `h2.rs`      | top of every `readable()` call        |
 
 ### 2.4 Termination triggers
@@ -477,12 +478,15 @@ from `Mux::ready`. Termination may be triggered by:
   the session and waits for its next writable event
   ([#1819](https://github.com/sozu-proxy/sozu/issues/1819)).
 - Timeout (`Mux::timeout`, `mod.rs`). What is still owed to the client then goes
-  first: over TLS, a `close_notify` at least. No event of a socket asks for that
-  write, so the deadline leaves a mark (`MuxTimeouts::is_over`), on which
-  `Mux::needs_ready_pass` asks for a pass, and that pass closes the session once
-  nothing is left. Without it, an idle HTTP/2 client over TLS heard the
-  `close_notify` one timeout late, and the end of the connection two. Pinned by
-  `an_idle_h2_client_over_tls_leaves_when_its_time_is_over` (`mod.rs`).
+  first. An idle HTTP/2 client gets its final GOAWAY, over TLS with the
+  `close_notify` behind it, and the session lingers (§8.1). An HTTP/1.1 one gets a
+  408. An HTTP/2 one that never sent its SETTINGS is closed at once, and `Mux::close`
+  sends its `close_notify`. When a session over TLS has none of these, that alert is
+  left, though no pass of Sōzu is known to leave a session in such a state. No
+  event of a socket asks for that write, so the deadline leaves a mark
+  (`MuxTimeouts::is_over`), on which `Mux::needs_ready_pass` asks for a pass, and
+  that pass closes the session once nothing is left. Pinned by
+  `a_session_over_tls_with_nothing_to_say_leaves_when_its_time_is_over` (`mod.rs`).
 - Graceful shutdown initiated by the server (`Mux::shutting_down`,
   `mod.rs`).
 
@@ -1596,6 +1600,18 @@ re-validates every delivery and puts an early one back — §7.6.
   a client that pipelines may still be reading the one before, and a 504 used to
   take the place of the next one. Pinned by
   `a_whole_response_waits_for_a_client_that_takes_the_one_before` (`mod.rs`).
+- An HTTP/2 frontend that has nothing to write and nothing to wait for closes with a
+  GOAWAY(NO_ERROR) (`ConnectionH2::goaway_before_idle_close`, §8.1). When the
+  timeout wrote something first, the 504 of a silent backend for example, the next
+  one does it. A client with no room for the GOAWAY is closed at once, as one that
+  stopped reading (below). One that takes a part of it, or the GOAWAY without the
+  whole `close_notify`, has one more timeout for the rest, and another one each time
+  that it takes some of it. The two are fewer than 100 octets, which bounds these
+  timeouts, and one in which it takes nothing is the last. The linger has not begun
+  then (`Connection::is_lingering`), so no pass is asked for, and the idle backends of
+  the session stay until the client makes room, whose WRITABLE event brings the pass,
+  or until the session closes. Pinned by
+  `an_idle_http2_client_without_room_is_not_waited_for_twice` (`mod.rs`).
 - The head of an H1 request has one deadline, and none of its bytes moves it
   (`ConnectionH1::awaits_head`, `h1.rs`). That of the first request is
   `request_timeout` after its client connected, or ended its TLS handshake: a
@@ -2333,6 +2349,26 @@ Two GOAWAY frames in `ConnectionH2::graceful_goaway` (`h2.rs`):
    mark the connection graceful, which hands its close the graceful linger
    budget below instead of the error one.
 
+**An idle timeout sends the final GOAWAY alone.** `Mux::timeout_inner` queues it
+through `ConnectionH2::goaway_before_idle_close`, with `NO_ERROR` and the same last
+stream id as a forced close (invariant 31), and writes it at once. No advisory GOAWAY
+comes first, unless a soft stop sent it: a request that crosses the final one has a
+higher id, so the client may send it again elsewhere. Then the session lingers, but
+for as short a time as behind an error, since no answer is owed, and keeps no backend
+meanwhile. No socket event follows, so `Mux::needs_ready_pass` asks for the pass that
+releases them (`Mux::has_unread_h2_linger`), as behind the GOAWAY(SETTINGS_TIMEOUT)
+that a timer sends. A client whose preface or SETTINGS are still to come hears
+nothing, since Sōzu's own SETTINGS did not leave. Nor does a client that hung up.
+The connection used to end without a word, and a client that sent a request at that
+moment could not tell whether it was served. Pinned by
+`an_idle_http2_client_is_told_which_stream_was_the_last`,
+`an_idle_http2_client_has_a_second_to_read_its_goaway`,
+`a_linger_that_a_timer_starts_asks_for_a_pass_over_http2_alone` and
+`an_idle_timeout_and_a_soft_stop_send_one_last_goaway` (`mod.rs`), by
+`a_frontend_timeout_makes_the_peer_receive_a_tls_close_notify` (`h2.rs`), and end to
+end by `test_h2_idle_client_is_told_before_the_close`
+(`crates/testing/e2e/src/tests/h2_clock_tests.rs`).
+
 `peer_gone_after_final_goaway` (`h2.rs`) guards against deadlock on a
 peer-side hang-up after the final GOAWAY. A hang-up is `WRITE_CLOSED`
 (`EPOLLHUP`, or `EPOLLERR`) or `ERROR` (`ConnectionH2::frontend_hung_up_while_draining`),
@@ -2361,11 +2397,11 @@ does for H1, through the same `Linger` state and `shared::drain_discard`:
 `Linger::Pending` and the next pass, whose state is `Error` by then, resumes
 it — then `shutdown_write`, then the raw socket is read and dropped until the
 client's EOF, the byte budget, or the deadline that `ConnectionH2::linger_budget`
-picks from the GOAWAY's error code (`ConnectionH2::graceful_goaway`, set by
-`goaway_with_last_stream_id`). After `NO_ERROR` they are `LINGER_MAX_BYTES`
-and the listener's `request_timeout`. After an error code (a protocol
-violation, a flood) the linger only has to deliver the GOAWAY, so it is
-short: `shared::ERROR_GOAWAY_LINGER_MAX_BYTES` (256 KiB) and
+picks from the reason of the GOAWAY (`ConnectionH2::graceful_goaway`, set by
+`goaway_with_last_stream_id` and `goaway_before_idle_close`). At the end of a drain
+they are `LINGER_MAX_BYTES` and the listener's `request_timeout`. After an error
+code (a protocol violation, a flood) or an idle timeout the linger only has to
+deliver the GOAWAY, so it is short: `shared::ERROR_GOAWAY_LINGER_MAX_BYTES` (256 KiB) and
 `shared::ERROR_GOAWAY_LINGER_TIMEOUT` (1 s, or `request_timeout` when that is
 shorter). Before sozu-proxy/sozu#1861 such a connection closed at once, and
 the reset that close drew discarded the GOAWAY: a client flooding refused
@@ -2375,8 +2411,8 @@ path, all the drain needs once the GOAWAY and `close_notify` are in the
 kernel; 256 KiB is Linux's default initial receive buffer
 (`net.ipv4.tcp_rmem[1]`, 128 KiB — sozu sets no `SO_RCVBUF`, and autotuning
 stops growing it once reading stops at the GOAWAY) plus as much again in
-flight. An error GOAWAY can leave streams open, unlike a final
-GOAWAY(NO_ERROR), which waits for the stream table to empty, and none of them
+flight. An error GOAWAY can leave streams open, unlike the final GOAWAY of a
+drain, which waits for the stream table to empty, and none of them
 will be answered. So the pass that decides such a linger first releases
 them, the order `ngx_http_v2_finalize_connection` follows. Decided means
 `Linger::Pending` or `Linger::Draining` after a GOAWAY that is not graceful
@@ -3691,7 +3727,9 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     in-flight streams. The one final GOAWAY `Mux::shutting_down_inner` sends
     itself goes through `ConnectionH2::goaway_before_forced_close`, and only
     once the forced-close deadline has elapsed and the session is closing
-    anyway (invariant 31).
+    anyway (invariant 31). That of an idle timeout goes through
+    `ConnectionH2::goaway_before_idle_close`, which sends none behind another final
+    one (§8.1).
 11. **Frontend HUP defers close when output is pending.**
     `delay_close_for_frontend_flush` (`mod.rs`) must be consulted before
     returning `SessionResult::Close` so that unflushed TLS/GOAWAY records are
@@ -4859,7 +4897,8 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     stream whose opening block never completed is excluded: every stream
     `ConnectionH2::create_stream` accepted has a lower id (RFC 9113 §5.1.1,
     §6.10), and a higher observed id can only be a refused stream, so the id
-    two below it is reported and the client may retry it. With the knob at
+    two below it is reported and the client may retry it. The GOAWAY of an idle
+    timeout reports the same id (`ConnectionH2::last_stream_acted_on`). With the knob at
     `0` the drain has no bound of its own and the wait ends with the
     connection's own timeouts. Before sozu-proxy/sozu#1647 the
     session closed as soon as the advisory GOAWAY was flushed, and a forced
@@ -5016,7 +5055,7 @@ loss-bearing paths loud.
 | Stream count   | `H2State`           | Severity | Rationale                                                                                                                                                                                                                                                                         |
 | -------------- | ------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `streams != 0` | any                 | `error!` | Live streams at close time. Response bytes may have been queued in the TLS write buffer and stranded by the kernel RST. Real data loss is possible.                                                                                                                               |
-| `streams == 0` | `GoAway` or `Error` | `warn!`  | Idle close after a GOAWAY exchange (peer-initiated abort or our own graceful drain). What is stranded is best-effort GOAWAY/close_notify; no application data was queued. Covers both the production HAProxy-chain RST race and operator soft-stop on an already-idle connection. |
+| `streams == 0` | `GoAway` or `Error` | `warn!`  | Idle close after a GOAWAY exchange (peer-initiated abort, idle timeout or our own graceful drain). What is stranded is best-effort GOAWAY/close_notify; no application data was queued. Covers both the production HAProxy-chain RST race and operator soft-stop on an already-idle connection. |
 | `streams == 0` | any other state     | `error!` | Idle close from an unexpected state (no GOAWAY exchange, e.g. `Header` or `Settings`). Worth keeping loud so unknown teardown paths surface.                                                                                                                                      |
 
 The format string is prefixed with `"{}"` and `log_context!(self)` so the line

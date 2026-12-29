@@ -874,7 +874,14 @@ with Sōzu's final GOAWAY. On a TLS frontend that GOAWAY and the `close_notify`
 behind it leave in one `writev(2)` (`H2Shell::flush_output_to_socket`,
 `ConnectionH2::output_flush_closes_connection`, `SocketHandler::socket_write_then_close`,
 [#1608](https://github.com/sozu-proxy/sozu/pull/1608)); the rest of the close is
-§11.
+§11. An idle timeout has one exception: a client that never finished its preface
+and its SETTINGS gets no GOAWAY, since the SETTINGS of Sōzu, which come before
+anything else, have not left either (`ConnectionH2::goaway_before_idle_close`).
+
+The final GOAWAY names the last stream that Sōzu may have acted on. A request
+with a higher id, such as one that crossed the GOAWAY of an idle timeout, was
+not looked at: the client may send it again on another connection
+(RFC 9113 §6.8).
 
 ### 7.6 What a request still costs
 

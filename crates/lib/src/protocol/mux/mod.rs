@@ -2682,15 +2682,27 @@ impl<
 
     /// Whether the last `Mux::timeout` left work that only `Mux::ready` can do and
     /// that no socket event will announce: a dial that failed, a request the
-    /// timeout answered, whose frames still hold the frontend back, or a session
-    /// to close, whose time is over or whose client ended its stream and waits for
-    /// nothing more. The session answers `ProxySession::needs_ready_pass` with
-    /// this, and `Server::timeout` then runs the pass.
+    /// timeout answered, whose frames still hold the frontend back, a linger that
+    /// it started behind a GOAWAY, or a session to close, whose time is over or
+    /// whose client ended its stream and waits for nothing more. The session answers
+    /// `ProxySession::needs_ready_pass` with this, and `Server::timeout` then runs the
+    /// pass.
     pub fn needs_ready_pass(&self) -> bool {
         self.has_pending_backend_failure()
             || self.abandoned_request().is_some()
             || self.timeouts.is_over
+            || self.has_unread_h2_linger()
             || (self.frontend.readiness().event.is_hup() && !self.frontend_exchange_in_flight())
+    }
+
+    /// Whether an HTTP/2 frontend lingers and has yet to look for what its client
+    /// sent meanwhile. The pass that does also releases the streams and the
+    /// backends of the session
+    /// (`Self::release_streams_and_backends_for_error_linger`).
+    fn has_unread_h2_linger(&self) -> bool {
+        matches!(self.frontend, Connection::H2(_))
+            && self.frontend.is_lingering()
+            && self.frontend.readiness().filter_interest().is_readable()
     }
 
     /// Whether the close waits until what is left for the client is written.
@@ -3442,7 +3454,8 @@ impl<
     }
 
     /// Release the streams and backends of an H2 frontend that lingers after
-    /// a final GOAWAY carrying an error code, in the pass that decides the
+    /// a final GOAWAY carrying an error code, or one that an idle timeout sent
+    /// (`ConnectionH2::goaway_before_idle_close`), in the pass that decides the
     /// linger rather than at its end, the order
     /// `ngx_http_v2_finalize_connection` follows. A linger still pending on
     /// its TLS `close_notify` counts as decided
@@ -3451,8 +3464,9 @@ impl<
     /// then reach the `pending_links` pass with its streams still open.
     ///
     /// Such a GOAWAY can leave streams open (a flood, a protocol or flow
-    /// control error, a SETTINGS timeout), unlike a final GOAWAY(NO_ERROR),
-    /// which waits for the stream table to empty. None of them will be
+    /// control error, a SETTINGS timeout, or an idle client that never ended a
+    /// request that has its answer), unlike the final GOAWAY of a drain, which
+    /// waits for the stream table to empty. None of them will be
     /// answered, so their access logs are emitted now with the same outcome
     /// the immediate close gave them before (`session close`), the slots
     /// recycled, and the backend connections shut down, accounted for and
@@ -3493,7 +3507,7 @@ impl<
             return;
         }
         debug!(
-            "{} H2 error GOAWAY linger: releasing {} backend connection(s) and the open streams",
+            "{} H2 brief linger behind a GOAWAY: releasing {} backend connection(s) and the open streams",
             log_context!(self),
             self.router.backends.len()
         );
@@ -5501,6 +5515,11 @@ impl<
         } else {
             // Session received a timeout for an unknown token, ignore it
             return StateResult::Continue;
+        }
+        // RFC 9113 §6.8: an HTTP/2 client hears that its time is over, and which
+        // of its requests sozu may have acted on.
+        if front_timed_out && should_close && !should_write && !self.client_is_gone() {
+            should_write = self.frontend.goaway_before_idle_close(&self.context);
         }
         if should_write {
             // Drain as much pending data as possible before closing.
@@ -9755,6 +9774,19 @@ mod tests {
     /// A session whose client sent `bytes`, over HTTP/2 if `http2`, then behind what
     /// starts such a connection. It read them, and no request has a backend yet.
     fn memory_client(pool: &Rc<RefCell<Pool>>, http2: bool, bytes: &[u8]) -> MemoryMux {
+        if http2 {
+            let settings = &[0, 0, 0, 4, 0, 0, 0, 0, 0][..];
+            memory_session(pool, http2, [H2_PREFACE, settings, bytes].concat())
+        } else {
+            memory_session(pool, http2, bytes.to_vec())
+        }
+    }
+
+    const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+    /// A session, over HTTP/2 if `http2`, that read `bytes`, the first ones of its
+    /// client.
+    fn memory_session(pool: &Rc<RefCell<Pool>>, http2: bool, bytes: Vec<u8>) -> MemoryMux {
         let socket = |arrived| crate::transport::MemoryTransport {
             arrived,
             room: usize::MAX,
@@ -9770,11 +9802,9 @@ mod tests {
             configured_connect_timeout: STAGED_BACK_TIMEOUT,
         };
         let mux = if http2 {
-            let preface = &b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..];
-            let settings = &[0, 0, 0, 4, 0, 0, 0, 0, 0][..];
-            setup.http2(socket([preface, settings, bytes].concat()))
+            setup.http2(socket(bytes))
         } else {
-            setup.http1(socket(bytes.to_vec()), Ulid::generate())
+            setup.http1(socket(bytes), Ulid::generate())
         };
         let mut mux: MemoryMux = mux.expect("the pool has free buffers");
         memory_io(&mut mux);
@@ -10701,9 +10731,11 @@ mod tests {
 
     /// Make the frontend deadline of `mux` one that has just passed, armed
     /// with what the client has taken so far.
-    fn front_timeout_elapsed<Front: transport::Transport + std::fmt::Debug>(
-        mux: &mut Mux<Front, test_support::TestListener>,
-    ) {
+    fn front_timeout_elapsed<Front, Back>(mux: &mut Mux<Front, test_support::TestListener, Back>)
+    where
+        Front: transport::Transport + std::fmt::Debug,
+        Back: transport::Transport + std::fmt::Debug,
+    {
         let deadline = Some(Instant::now() - Duration::from_millis(1));
         match &mut mux.frontend {
             Connection::H1(h1) => h1.timeout_deadline = deadline,
@@ -11246,22 +11278,38 @@ mod tests {
         }
     }
 
-    /// A session over TLS ends with a `close_notify`. An idle HTTP/2 client hears it
-    /// when its time is over, and the session closes behind it. No event of a socket
-    /// asks for that write, so the timeout asks for the pass that makes it: the session
-    /// used to stay for two more timeouts.
+    /// A session over TLS that a deadline closes has a `close_notify` to write, and
+    /// closes behind it. No event of a socket asks for that write, so the timeout asks
+    /// for the pass that makes it: the session used to stay for two more timeouts.
+    ///
+    /// An idle HTTP/2 client gets its `close_notify` behind a GOAWAY, in the timeout
+    /// itself, and an HTTP/1.1 one behind a 408. One that never sent its SETTINGS is
+    /// closed by the timeout, and `Mux::close` sends its `close_notify`
+    /// (`H2Shell::initiate_close_notify`). What is left for this path is a
+    /// connection with nothing more to say, such as this one, whose stream is done with.
+    /// The passes of Sōzu recycle or close such a stream at once: it is set up here.
     ///
     /// TO SEE THIS RED: drop `self.timeouts.is_over` from `Mux::needs_ready_pass`, or
     /// from the last check of the loop of `Mux::ready_inner`.
     #[test]
-    fn an_idle_h2_client_over_tls_leaves_when_its_time_is_over() {
+    fn a_session_over_tls_with_nothing_to_say_leaves_when_its_time_is_over() {
         let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
         let (stream, _peer) = connected_socket();
         let socket = BufferedTlsSocket {
             stream,
             buffered: false,
         };
-        let mut mux = h2_mux_past_its_preface_over(&pool, socket);
+        let mut frontend =
+            Connection::new_h1_server(Ulid::generate(), socket, STAGED_FRONT_TIMEOUT);
+        let Connection::H1(h1) = &mut frontend else {
+            unreachable!("new_h1_server builds an H1 connection")
+        };
+        h1.stream = Some(0);
+        let mut mux = mux_over(&pool, frontend);
+        mux.context
+            .create_stream(Ulid::generate(), 1 << 16)
+            .expect("test context must create a stream");
+        mux.context.streams[0].state = StreamState::Unlinked;
         front_timeout_elapsed(&mut mux);
 
         let result = mux.timeout(Token(0), &mut SessionMetrics::new(None));
@@ -11276,6 +11324,319 @@ mod tests {
             !mux.frontend.socket_handler_mut().socket_wants_write(),
             "the client has its close_notify"
         );
+    }
+
+    /// Acknowledges the SETTINGS of Sōzu.
+    const SETTINGS_ACK: [u8; 9] = [0, 0, 0, 4, 1, 0, 0, 0, 0];
+
+    /// Fire the frontend timer of `mux`, then run the pass that the timeout asks for,
+    /// as `Server::timeout` does. Whether the session goes on, and the GOAWAYs that
+    /// left.
+    fn fire_front_timer(mux: &mut MemoryMux) -> (bool, Vec<(u32, u32)>) {
+        let already_sent = mux.frontend.socket_handler_mut().sent.len();
+        front_timeout_elapsed(mux);
+        let result = mux.timeout(Token(0), &mut SessionMetrics::new(None));
+        let goes_on = result != StateResult::CloseSession
+            && (!mux.needs_ready_pass() || quiet_pass(mux) != SessionResult::Close);
+        let sent = &mux.frontend.socket_handler_mut().sent[already_sent..];
+        (goes_on, h2_goaways(sent))
+    }
+
+    /// The pass of [`Mux::needs_ready_pass`]: no socket has an event.
+    fn quiet_pass(mux: &mut MemoryMux) -> SessionResult {
+        mux.ready(
+            Rc::new(RefCell::new(NoDialSession)),
+            Rc::new(RefCell::new(RemoveOnlyProxy)),
+            &mut SessionMetrics::new(None),
+        )
+    }
+
+    /// An HTTP/2 client that asked for `/` and has the answer. Its backend, over
+    /// HTTP/1.1, is kept for the next request. `ended` says whether the client ended
+    /// its request.
+    fn answered_memory_client(pool: &Rc<RefCell<Pool>>, ended: bool) -> MemoryMux {
+        let mut request = memory_request(true, 1);
+        if !ended {
+            request[4] &= !parser::FLAG_END_STREAM;
+        }
+        let mut mux = memory_client(pool, true, &[&SETTINGS_ACK[..], &request].concat());
+        memory_dial(&mut mux, pool, false, MEMORY_BACKEND);
+        memory_backend(&mut mux).socket_handler_mut().arrived =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody".to_vec();
+        memory_pass(&mut mux, usize::MAX);
+        memory_pass(&mut mux, usize::MAX);
+        let sent = &mux.frontend.socket_handler_mut().sent;
+        assert_eq!(h2_stream_data(sent, 1), b"body", "premise: it is answered");
+        mux
+    }
+
+    /// The idle timeout of an HTTP/2 client that closes its session says so in a
+    /// GOAWAY(NO_ERROR), with the last stream that Sōzu may have acted on (RFC 9113
+    /// §6.8). A client that waits for an answer gets that first. One that never greeted
+    /// has no SETTINGS of Sōzu yet, which come before all the rest, and hears nothing.
+    ///
+    /// TO SEE THIS RED: drop the call of `Connection::goaway_before_idle_close` from
+    /// `Mux::timeout_inner`, or `awaits_client_settings` from
+    /// `ConnectionH2::goaway_before_idle_close`, for the last three.
+    #[test]
+    fn an_idle_http2_client_is_told_which_stream_was_the_last() {
+        const CANCEL_1: [u8; 13] = [0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 8];
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 256, 16384)));
+        let greeted = |bytes: &[u8]| memory_client(&pool, true, &[&SETTINGS_ACK, bytes].concat());
+        let ungreeted = |bytes: &[u8]| memory_session(&pool, true, bytes.to_vec());
+        let asked = |bytes: &[u8]| {
+            let (mut mux, _) = memory_exchange(&pool, true, false);
+            mux.frontend.socket_handler_mut().arrived = [&SETTINGS_ACK, bytes].concat();
+            memory_pass(&mut mux, usize::MAX);
+            mux
+        };
+        let mut unfinished = memory_request(true, 1);
+        unfinished[4] &= !parser::FLAG_END_HEADERS;
+
+        // How many timeouts pass before the one that closes, and the last stream.
+        let cases = [
+            ("it asked for nothing", greeted(&[]), 0, Some(0)),
+            (
+                "it is answered",
+                answered_memory_client(&pool, true),
+                0,
+                Some(1),
+            ),
+            (
+                "it is answered, and never ended its request",
+                answered_memory_client(&pool, false),
+                0,
+                Some(1),
+            ),
+            ("it cancelled its request", asked(&CANCEL_1), 0, Some(1)),
+            (
+                "its field block is unfinished",
+                greeted(&unfinished),
+                0,
+                Some(0),
+            ),
+            ("its backend is silent", asked(&[]), 1, Some(1)),
+            (
+                "its request has no backend yet",
+                greeted(&memory_request(true, 1)),
+                1,
+                Some(1),
+            ),
+            ("it said nothing", ungreeted(&[]), 0, None),
+            (
+                "its preface is unfinished",
+                ungreeted(&H2_PREFACE[..10]),
+                0,
+                None,
+            ),
+            ("its SETTINGS never came", ungreeted(H2_PREFACE), 0, None),
+        ];
+        for (case, mut mux, before, last_stream) in cases {
+            for _ in 0..before {
+                assert_eq!(fire_front_timer(&mut mux), (true, vec![]), "{case}");
+            }
+            let told: Vec<_> = last_stream.map(|last| (last, 0)).into_iter().collect();
+            let lingers = last_stream.is_some();
+            assert_eq!(fire_front_timer(&mut mux), (lingers, told), "{case}");
+            assert_eq!(mux.frontend.is_lingering(), lingers, "{case}");
+        }
+
+        let mut mux = greeted(&[]);
+        mux.frontend
+            .readiness_mut()
+            .event
+            .insert(Ready::WRITE_CLOSED);
+        assert_eq!(fire_front_timer(&mut mux), (false, vec![]), "it hung up");
+        let Connection::H2(h2) = &mux.frontend else {
+            unreachable!("the client speaks HTTP/2")
+        };
+        let is_counted = matches!(h2.core.state, H2State::GoAway);
+        assert!(!is_counted, "no GOAWAY is counted when nobody can get it");
+    }
+
+    /// The client of an idle session that closes has a second to read the GOAWAY, as
+    /// behind an error, and the session keeps no backend meanwhile. Nothing else wakes
+    /// it before, so the timeout asks for the pass that lets go of them. What the client
+    /// sends in that second is dropped, and its end closes the session.
+    ///
+    /// TO SEE THIS RED: leave `graceful_goaway` as it is in
+    /// `ConnectionH2::goaway_before_idle_close` (the deadline is then
+    /// `request_timeout`, and the pass keeps the backend), or drop
+    /// `Mux::has_unread_h2_linger` from `Mux::needs_ready_pass`.
+    #[test]
+    fn an_idle_http2_client_has_a_second_to_read_its_goaway() {
+        const SECOND: Duration = Duration::from_secs(1);
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 64, 16384)));
+        for client_ends in [false, true] {
+            let mut mux = answered_memory_client(&pool, true);
+            assert!(!mux.router.backends.is_empty(), "premise: one is kept");
+            let before = Instant::now();
+            front_timeout_elapsed(&mut mux);
+            let result = mux.timeout(Token(0), &mut SessionMetrics::new(None));
+            let after = Instant::now();
+            assert_eq!(result, StateResult::Continue);
+            let Connection::H2(h2) = &mux.frontend else {
+                unreachable!("the frontend speaks HTTP/2")
+            };
+            let shared::Linger::Draining {
+                deadline,
+                remaining,
+            } = h2.core.linger
+            else {
+                panic!("the session lingers, got {:?}", h2.core.linger)
+            };
+            assert!(
+                deadline >= before + SECOND && deadline <= after + SECOND,
+                "{:?} for the client",
+                deadline.saturating_duration_since(before)
+            );
+            assert_eq!(remaining, shared::ERROR_GOAWAY_LINGER_MAX_BYTES);
+
+            assert!(mux.needs_ready_pass(), "the backend waits for the client");
+            assert_eq!(quiet_pass(&mut mux), SessionResult::Continue);
+            assert!(mux.router.backends.is_empty(), "the backend is still there");
+            assert!(!mux.needs_ready_pass(), "nothing is left to do");
+            assert_eq!(mux.frontend.poll_timeout(), Some(deadline));
+
+            // A request that crossed the GOAWAY.
+            mux.frontend.socket_handler_mut().arrived = memory_request(true, 3);
+            let already_sent = mux.frontend.socket_handler_mut().sent.len();
+            assert_eq!(memory_turn(&mut mux), SessionResult::Continue);
+            let socket = mux.frontend.socket_handler_mut();
+            assert!(socket.arrived.is_empty(), "a close would reset the client");
+            assert_eq!(socket.sent.len(), already_sent, "its write side is shut");
+
+            if client_ends {
+                socket.ended = true;
+                mux.update_readiness(Token(0), Ready::HUP);
+                assert_eq!(memory_turn(&mut mux), SessionResult::Close);
+            } else {
+                assert_eq!(fire_front_timer(&mut mux), (false, vec![]));
+            }
+        }
+    }
+
+    /// The linger behind a GOAWAY(SETTINGS_TIMEOUT) starts with a timer as well, and
+    /// lets go of the backends in the same way. That of an HTTP/1.1 client whose request
+    /// came too late has nothing to let go of, and asks for no pass.
+    ///
+    /// TO SEE THIS RED: drop `Mux::has_unread_h2_linger` from `Mux::needs_ready_pass`,
+    /// or have it answer for an HTTP/1.1 frontend too.
+    #[test]
+    fn a_linger_that_a_timer_starts_asks_for_a_pass_over_http2_alone() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 64, 16384)));
+        let (mut mux, _) = memory_exchange(&pool, true, false);
+        let Connection::H2(h2) = &mut mux.frontend else {
+            unreachable!("the frontend speaks HTTP/2")
+        };
+        h2.core.settings_sent_at = Some(Instant::now() - Duration::from_secs(6));
+        let settings_timeout = H2Error::SettingsTimeout as u32;
+        assert_eq!(
+            fire_front_timer(&mut mux),
+            (true, vec![(1, settings_timeout)])
+        );
+        assert!(mux.frontend.is_lingering(), "the client may still send");
+        assert!(mux.router.backends.is_empty(), "the backend is still there");
+        assert!(!mux.needs_ready_pass(), "nothing is left to do");
+
+        let mut mux = memory_client(&pool, false, b"POST /upl");
+        front_timeout_elapsed(&mut mux);
+        let result = mux.timeout(Token(0), &mut SessionMetrics::new(None));
+        assert_eq!(result, StateResult::Continue);
+        assert!(mux.frontend.is_lingering(), "the client may still send");
+        assert!(!mux.needs_ready_pass(), "its next event is soon enough");
+    }
+
+    /// A soft stop and an idle timeout that meet send no GOAWAY twice: the advisory one
+    /// of the drain, if it came first, then the last one. Whichever sent that, the client
+    /// has a second.
+    ///
+    /// TO SEE THIS RED: drop the call of `Connection::goaway_before_idle_close` from
+    /// `Mux::timeout_inner`, for the first half. For the second one, drop the
+    /// `is_lingering` return of `Mux::shutting_down_inner`.
+    #[test]
+    fn an_idle_timeout_and_a_soft_stop_send_one_last_goaway() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 64, 16384)));
+        let mut unfinished = memory_request(true, 1);
+        unfinished[4] &= !parser::FLAG_END_HEADERS;
+        let bytes = [&SETTINGS_ACK[..], &unfinished].concat();
+        let mut mux = memory_client(&pool, true, &bytes);
+        assert!(!mux.shutting_down(), "the rest of a request may come");
+        assert_eq!(fire_front_timer(&mut mux), (true, vec![(0, 0)]));
+        let sent = &mux.frontend.socket_handler_mut().sent;
+        assert_eq!(h2_goaways(sent), drained_after(0));
+        assert!(mux.frontend.is_lingering());
+
+        let mut mux = memory_client(&pool, true, &SETTINGS_ACK);
+        assert_eq!(fire_front_timer(&mut mux), (true, vec![(0, 0)]));
+        let deadline = mux.frontend.poll_timeout();
+        for _ in 0..3 {
+            assert!(!mux.shutting_down(), "the client may still read");
+        }
+        assert_eq!(mux.frontend.poll_timeout(), deadline, "it has no more time");
+        let sent = &mux.frontend.socket_handler_mut().sent;
+        assert_eq!(h2_goaways(sent), [(0, 0)]);
+        assert_eq!(fire_front_timer(&mut mux), (false, vec![]));
+    }
+
+    /// An idle client that has no room for the GOAWAY is closed at once. One that takes
+    /// the GOAWAY, or a part of it, but not all of the `close_notify` behind it has one
+    /// more `front_timeout` for the rest, and another one each time that it takes some of
+    /// it. A timeout in which it takes nothing is the last.
+    ///
+    /// TO SEE THIS RED: drop the call of `Connection::goaway_before_idle_close` from
+    /// `Mux::timeout_inner`: what waits is a `close_notify`, for one more timeout even
+    /// without any room.
+    ///
+    /// The last assertion fails without the check of `H2State::GoAway` in
+    /// `ConnectionH2::goaway_before_idle_close`. No timeout gets there today: it writes
+    /// what waits first, then the session lingers.
+    #[test]
+    fn an_idle_http2_client_without_room_is_not_waited_for_twice() {
+        /// The size of a `close_notify`, less than the buffer of the socket.
+        const CLOSE_NOTIFY: usize = 24;
+
+        for (tls, room, waits) in [
+            (false, 0, false),
+            (true, 0, false),
+            (false, 5, true),
+            (true, 5, true),
+            (true, 20, true),
+        ] {
+            let case = format!("tls: {tls}, room for {room}");
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, _peer) = h2_mux_over_a_metered_socket(&pool, tls);
+            mux.frontend.socket_handler_mut().close_notify = if tls { CLOSE_NOTIFY } else { 0 };
+            front_timeout_elapsed(&mut mux);
+            mux.frontend.socket_handler_mut().room = room;
+            assert_eq!(survives_its_front_timeout(&mut mux), waits, "{case}");
+            if waits {
+                assert!(!mux.frontend.is_lingering(), "{case}");
+                for (room, waits) in [(1, true), (0, false)] {
+                    front_timeout_elapsed(&mut mux);
+                    mux.frontend.socket_handler_mut().room = room;
+                    assert_eq!(survives_its_front_timeout(&mut mux), waits, "{case}");
+                }
+            }
+        }
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 256, 16384)));
+        let mut mux = memory_client(&pool, true, &SETTINGS_ACK);
+        let greeting = mux.frontend.socket_handler_mut().sent.len();
+        for room in [5, usize::MAX] {
+            mux.frontend.socket_handler_mut().room = room;
+            front_timeout_elapsed(&mut mux);
+            let result = mux.timeout(Token(0), &mut SessionMetrics::new(None));
+            assert_eq!(result, StateResult::Continue, "room for {room}");
+        }
+        assert_eq!(quiet_pass(&mut mux), SessionResult::Continue);
+        let sent = &mux.frontend.socket_handler_mut().sent[greeting..];
+        assert_eq!(h2_goaways(sent), [(0, 0)], "the rest, not another GOAWAY");
+        assert!(mux.frontend.is_lingering(), "and a second to read it");
+        let is_queued = mux.frontend.goaway_before_idle_close(&mux.context);
+        assert!(!is_queued, "a final GOAWAY is the last one");
     }
 
     /// A session over TLS, its handshake done and, for HTTP/2, its preface read, and the

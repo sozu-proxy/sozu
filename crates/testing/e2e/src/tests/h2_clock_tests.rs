@@ -1,4 +1,4 @@
-//! End-to-end tests for the H2 mux's two *connection-level* deadlines, driven
+//! End-to-end tests for the H2 mux's *connection-level* deadlines, driven
 //! from a raw TLS+ALPN client against a real worker.
 //!
 //! These guard the behaviours whose only input is a clock reading, at the one
@@ -32,6 +32,10 @@
 //!    client, silent once its half handshake is sent, gets the same GOAWAY
 //!    from the frontend's timer, five seconds after Sōzu's SETTINGS rather
 //!    than at the next frame it would have sent, or at `front_timeout`.
+//! 4. [`test_h2_idle_client_is_told_before_the_close`] — a client that asks
+//!    for nothing during `front_timeout` gets `GOAWAY(NO_ERROR)` with its last
+//!    stream before the end of the connection, and what it sends meanwhile
+//!    resets nothing.
 //!
 //! The graceful-shutdown forced-close deadline — the third clock-driven
 //! behaviour the rework touches — is already covered end-to-end by
@@ -48,11 +52,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::h2_utils::{
-    H2_CLIENT_PREFACE, H2_FLAG_ACK, H2_FLAG_END_STREAM, H2_FRAME_DATA, H2_FRAME_PING,
-    H2_FRAME_SETTINGS, H2Frame, build_chrome146_get_headers, contains_goaway, goaway_error_code,
-    h2_handshake, log_frames, parse_h2_frames, raw_h2_connection, setup_h2_listener_only,
-    setup_h2_test, teardown, verify_sozu_alive,
+use sozu_command_lib::proto::command::{
+    SocketAddress, UpdateHttpsListenerConfig, request::RequestType,
+};
+
+use super::{
+    h2_tests::query_proxy_count,
+    h2_utils::{
+        H2_CLIENT_PREFACE, H2_FLAG_ACK, H2_FLAG_END_STREAM, H2_FRAME_DATA, H2_FRAME_PING,
+        H2_FRAME_SETTINGS, H2Frame, build_chrome146_get_headers, contains_goaway,
+        goaway_error_code, goaway_last_stream_id, h2_handshake, log_frames, parse_h2_frames,
+        raw_h2_connection, setup_h2_listener_only, setup_h2_test, teardown, verify_sozu_alive,
+    },
 };
 use crate::tests::{State, repeat_until_error_or};
 
@@ -568,4 +579,73 @@ fn test_h2_settings_ack_timeout_goaways_a_silent_frontend() {
         ),
         State::Success,
     );
+}
+
+// ============================================================================
+// Test 4: the idle deadline says goodbye
+// ============================================================================
+
+/// RFC 9113 §6.8: a client that has its answer, and asks for nothing more, reads
+/// `GOAWAY(NO_ERROR)` with the id of its request, then the end of the connection, when
+/// `front_timeout` elapses. A request that crosses that GOAWAY is dropped, and does not
+/// reset the connection: a reset can discard the GOAWAY before the client reads it.
+///
+/// TO SEE THIS RED: drop the call of `Connection::goaway_before_idle_close` from
+/// `Mux::timeout_inner` (no GOAWAY comes), or answer `StateResult::CloseSession` there
+/// once the GOAWAY is written (the late request meets a reset).
+#[test]
+fn test_h2_idle_client_is_told_before_the_close() {
+    const FRONT_TIMEOUT: Duration = Duration::from_secs(1);
+
+    let (mut worker, backends, front_port) = setup_h2_test("H2-IDLE-GOAWAY", 1);
+    worker.send_proxy_request_type(RequestType::UpdateHttpsListener(
+        UpdateHttpsListenerConfig {
+            address: SocketAddress::new_v4(127, 0, 0, 1, front_port),
+            front_timeout: Some(FRONT_TIMEOUT.as_secs() as u32),
+            ..Default::default()
+        },
+    ));
+    worker.read_to_last();
+    let sent_before = query_proxy_count(&mut worker, "h2.goaway.sent.no_error");
+
+    let mut tls = raw_h2_connection(format!("127.0.0.1:{front_port}").parse().unwrap());
+    h2_handshake(&mut tls);
+    let request = |stream| {
+        let block = build_chrome146_get_headers("localhost", "/", None);
+        H2Frame::headers(stream, block, true, true).encode()
+    };
+    tls.write_all(&request(1)).expect("the request must leave");
+    tls.flush().expect("the request must leave");
+
+    let mut received = Vec::new();
+    let frames = pump_frames(
+        &mut tls,
+        &mut received,
+        FRONT_TIMEOUT + Duration::from_secs(5),
+        contains_goaway,
+    );
+    log_frames("H2 idle client", &frames);
+    let answered = frames
+        .iter()
+        .any(|(kind, flags, _, _)| *kind == H2_FRAME_DATA && flags & H2_FLAG_END_STREAM != 0);
+    assert!(answered, "premise: the client has its answer");
+    assert_eq!(goaway_error_code(&frames), Some(0), "NO_ERROR");
+    assert_eq!(goaway_last_stream_id(&frames), Some(1));
+
+    // The kernel tells of a reset at the write that follows it.
+    for stream in [3, 5] {
+        tls.write_all(&request(stream)).expect("nobody reset it");
+        tls.flush().expect("nobody reset it");
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(tls.sock.take_error().is_ok_and(|error| error.is_none()));
+    let end = tls.read(&mut [0; 1]);
+    assert!(
+        matches!(end, Ok(0)),
+        "a close_notify, then the end: {end:?}"
+    );
+
+    let sent = query_proxy_count(&mut worker, "h2.goaway.sent.no_error");
+    assert_eq!(sent - sent_before, 1, "one GOAWAY is counted");
+    assert!(teardown(tls, front_port, worker, backends));
 }
