@@ -28,7 +28,7 @@ use tokio::{
     runtime::Runtime,
 };
 
-use crate::port_registry::bind_tokio_listener;
+use crate::{port_registry::bind_tokio_listener, threads::ended_cleanly};
 
 /// Raw-byte H2 stall backend — see module docs.
 pub struct RawH2StallBackend {
@@ -134,9 +134,7 @@ impl RawH2StallBackend {
         if let Some(t) = self.thread.take() {
             // Join (do not detach) so the listening socket is released before the
             // test's port_registry teardown — see RawH2ResponseBackend::stop.
-            if let Err(err) = t.join() {
-                eprintln!("raw h2 stall backend thread panicked during shutdown: {err:?}");
-            }
+            ended_cleanly("RawH2StallBackend", t.join());
         }
     }
 }

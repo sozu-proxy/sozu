@@ -237,10 +237,9 @@ fn confirm_open_and_idle(client: &mut Client, window: Duration) -> Result<(), St
 /// Wait up to `timeout` for a worker thread to end, then join it.
 ///
 /// [`Worker::wait_for_server_stop`] is `JoinHandle::join`, which blocks until
-/// the thread ends and returns `Err` only when it *panicked*: a worker that
+/// the thread ends and fails only when it *panicked*: a worker that
 /// simply never terminates does not fail a test, it hangs the process until
-/// the harness kills it. Polling `JoinHandle::is_finished` — the call
-/// `wait_for_server_stop` already makes before joining — bounds that, and the
+/// the harness kills it. Polling `JoinHandle::is_finished` bounds that, and the
 /// join that follows is then known not to block. That join is also the only
 /// site reclaiming the worker's two scm `UnixStream`s, since `Worker` has no
 /// `Drop` impl.
@@ -660,8 +659,8 @@ pub fn try_backend_stop(nb_requests: usize, zombie: Option<u32>) -> State {
     let backend2_served = served(&backend2_aggregator);
 
     if !success {
-        // `wait_for_server_stop` is false only when joining the worker
-        // thread returns `Err`, i.e. the worker panicked.
+        // `wait_for_server_stop` is false only when the worker panicked
+        // while this thread already unwinds.
         println!("the worker thread did not join cleanly");
         return State::Fail;
     }
@@ -2782,6 +2781,9 @@ fn try_https_redirect() -> State {
     let expected_answer = format!("{answer_301_prefix}https://example.com/redirected?true\r\n\r\n");
     assert_eq!(answer, Some(expected_answer));
 
+    worker.hard_stop();
+    worker.wait_for_server_stop();
+
     State::Success
 }
 
@@ -3921,6 +3923,9 @@ fn try_wildcard() -> State {
     backend1.send(0);
     let response = client.receive();
     println!("response: {response:?}");
+
+    worker.hard_stop();
+    worker.wait_for_server_stop();
 
     State::Success
 }

@@ -1193,6 +1193,7 @@ impl Server {
         }
 
         loop {
+            let unread = self.channel.front_buf.available_data();
             let request = self.channel.read_message();
             debug!("Received request {:?}", request);
             match request {
@@ -1233,13 +1234,20 @@ impl Server {
                     }
                     _ => self.notify(request),
                 },
-                // Not an error per se, occurs when there is nothing to read
+                // There is no whole message in the buffer, or the frame at its head
+                // was refused.
                 Err(_) => {
                     // if the message was too large, we grow the buffer and retry to read if possible
                     if (self.channel.interest & self.channel.readiness).is_readable() {
                         if let Err(e) = self.channel.readable() {
                             error!("error reading from channel: {:?}", e);
                         }
+                        continue;
+                    }
+                    // A refused frame that was consumed can have a whole one behind
+                    // it, already out of the socket: no event will come for it. Each
+                    // such turn consumes bytes, so the loop ends.
+                    if self.channel.front_buf.available_data() < unread {
                         continue;
                     }
                     break;
@@ -8653,6 +8661,112 @@ mod send_queue_tests {
             "the only response that fits is the one queued behind: {:?}",
             answers[0]
         );
+    }
+}
+
+#[cfg(test)]
+mod command_channel_read_tests {
+    use std::io::Write;
+
+    use sozu_command::{channel::delimiter_size, proto::command::SoftStop};
+
+    use super::listener_lifecycle_tests::bare_server_with_command_channel;
+    use super::*;
+
+    /// A length that no frame can have: it is shorter than the length prefix.
+    fn short_prefix() -> Vec<u8> {
+        5usize.to_le_bytes().into()
+    }
+
+    /// A frame of a valid length, whose payload is not a message.
+    fn undecodable_frame() -> Vec<u8> {
+        let payload = [0xFF; 4];
+        let mut frame: Vec<u8> = (delimiter_size() + payload.len()).to_le_bytes().into();
+        frame.extend_from_slice(&payload);
+        frame
+    }
+
+    /// The frame that the main process writes for a `SoftStop`.
+    fn soft_stop(id: &str) -> Vec<u8> {
+        let (mut main, _worker) =
+            Channel::<WorkerRequest, WorkerResponse>::generate_nonblocking(1000, 10000)
+                .expect("could not generate a test channel");
+        main.write_message(&WorkerRequest {
+            id: id.to_owned(),
+            content: RequestType::SoftStop(SoftStop {}).into(),
+        })
+        .expect("the buffer has room");
+        main.back_buf.data().to_owned()
+    }
+
+    /// Gives each of `writes` to a worker in one write, with one readable event
+    /// behind it as the edge-triggered poller reports it, and returns the
+    /// `SoftStop` that the worker has treated after each.
+    fn stops_read_after(writes: &[Vec<u8>]) -> Vec<Option<String>> {
+        let (mut server, mut main) = bare_server_with_command_channel(1000, 10000);
+        assert!(!server.channel.is_blocking(), "as in `Server::run`");
+        writes
+            .iter()
+            .map(|bytes| {
+                main.sock.write_all(bytes).expect("the socket has room");
+                server.channel.handle_events(Ready::READABLE);
+                assert!(!server.read_channel_messages_and_notify());
+                server.shutting_down.to_owned()
+            })
+            .collect()
+    }
+
+    /// To SEE THIS RED: in `Server::read_channel_messages_and_notify`, remove
+    /// the branch that goes on after a refused frame. The order then stays in
+    /// the front buffer, and no event comes for it.
+    #[test]
+    fn an_order_behind_a_short_length_prefix_is_read_in_the_same_turn() {
+        let bytes = [short_prefix(), soft_stop("stop")].concat();
+        assert_eq!(stops_read_after(&[bytes]), [Some("stop".to_owned())]);
+    }
+
+    /// Same as above, for the other frame that `Channel::read_message` refuses
+    /// and consumes.
+    #[test]
+    fn an_order_behind_an_undecodable_frame_is_read_in_the_same_turn() {
+        let bytes = [undecodable_frame(), soft_stop("stop")].concat();
+        assert_eq!(stops_read_after(&[bytes]), [Some("stop".to_owned())]);
+    }
+
+    #[test]
+    fn an_order_behind_several_refused_frames_is_read_in_the_same_turn() {
+        let bytes = [
+            short_prefix(),
+            undecodable_frame(),
+            short_prefix(),
+            short_prefix(),
+            soft_stop("stop"),
+        ]
+        .concat();
+        assert_eq!(stops_read_after(&[bytes]), [Some("stop".to_owned())]);
+    }
+
+    /// The worker goes on after a refused frame, but it does not wait for the
+    /// rest of an incomplete one: that rest brings an event of its own.
+    #[test]
+    fn an_incomplete_order_behind_a_refused_frame_waits_for_its_rest() {
+        let order = soft_stop("stop");
+        let (start, rest) = order.split_at(order.len() / 2);
+        let first = [short_prefix(), start.to_owned()].concat();
+        assert_eq!(
+            stops_read_after(&[first, rest.to_owned()]),
+            [None, Some("stop".to_owned())]
+        );
+    }
+
+    /// A length over the ceiling is refused without being consumed, because the
+    /// bytes behind it may be its payload: nothing there is taken for an order,
+    /// and the worker does not spin on it.
+    #[test]
+    fn nothing_is_read_behind_a_length_over_the_ceiling() {
+        let too_long: Vec<u8> = 10_001usize.to_le_bytes().into();
+        let bytes = [too_long, soft_stop("stop")].concat();
+        assert_eq!(stops_read_after(&[bytes]), [None]);
     }
 }
 

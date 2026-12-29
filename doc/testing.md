@@ -1147,6 +1147,13 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   `aggregator.rs`. Setup helpers (`setup_sync_test`, `setup_async_test`,
   `create_local_address`, `repeat_until_error_or`) are in `crates/testing/e2e/src/tests/mod.rs`
   and `crates/testing/e2e/src/tests/tests.rs`.
+- **A thread that panics fails nothing by itself.** `Worker::wait_for_server_stop`
+  joins the server thread and panics with its message if it panicked. A mock that
+  joins its own thread passes the result to `ended_cleanly`
+  (`crates/testing/e2e/src/threads.rs`), which does the same and only prints the
+  message while the test already unwinds. A worker that is dropped without
+  `wait_for_server_stop`, a mock that detaches its thread, or a task that a mock
+  starts with `tokio::spawn` still panics unseen.
 - **A latency budget times the scheduler too.** A wall-clock budget on a round
   trip also counts the time each thread on its path spent runnable but waiting
   for a CPU, which on a loaded CI runner can exceed the budget alone. Compare
