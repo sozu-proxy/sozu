@@ -13,7 +13,6 @@ use std::{
         unix::{
             io::{AsRawFd, FromRawFd},
             net::UnixStream as StdUnixStream,
-            process::CommandExt,
         },
     },
     process::{Command, Stdio},
@@ -26,7 +25,7 @@ use libc::pid_t;
 use mio::{Token, net::UnixStream};
 use nix::{
     errno::Errno,
-    unistd::{ForkResult, Pid, fork, getppid},
+    unistd::{Pid, getppid},
 };
 use serde_json::Error as SerdeError;
 use sozu_command_lib::{
@@ -90,8 +89,11 @@ pub enum UpgradeError {
     },
     #[error("main-upgrade transfer: protected state refused: {0}")]
     TransferProtected(TransferError),
-    #[error("unix fork failed: {0}")]
-    Fork(Errno),
+    #[error("could not execute {executable_path}: {error}")]
+    LaunchNewMain {
+        executable_path: String,
+        error: IoError,
+    },
     #[error("failed to set metrics on the new main process: {0}")]
     SetupMetrics(UtilError),
     #[error("could not write PID file of new main process: {0}")]
@@ -553,18 +555,18 @@ pub struct NewMain {
     pub transfer: StdUnixStream,
 }
 
-/// unix-forks the main process
+/// Start the new main process, `sozu main [...]` at `executable_path`
 ///
-/// - Parent: meant to disappear after the child confirms it's alive
-/// - Child: calls Sōzu's executable path with `sozu main [...]`
+/// This process is meant to disappear once the new one confirms it's alive.
 ///
-/// The candidate is forked and exec'd first; the snapshot is sent afterwards
+/// The candidate is started first; the snapshot is sent afterwards
 /// with [`send_upgrade_transfer`] over `transfer`, a socket pair of its own
 /// whose other end is the candidate's `--upgrade-fd`. Every endpoint this
 /// function created and does not return is closed on every path.
 ///
 /// The caller establishes the SIGCHLD disposition before the protocol probe,
-/// so the replacement PID stays reserved until the old main waits or exits.
+/// so the replacement PID stays reserved until the old main waits or exits, and
+/// `spawn` can wait for a child whose `exec` failed.
 pub fn fork_main_into_new_main(
     executable_path: String,
     upgrade_data: &UpgradeData,
@@ -619,82 +621,58 @@ pub fn fork_main_into_new_main(
         .map_err(UpgradeError::BlockChannel)?;
 
     info!("launching new main");
-    // SAFETY: `fork` is unsafe because the child must avoid touching
-    // shared mutable state inherited from the parent. The child branch
-    // below restricts itself to `exec` (via `Command::exec`), which
-    // replaces the process image entirely — no inherited state matters
-    // after that point.
-    match unsafe { fork().map_err(UpgradeError::Fork)? } {
-        ForkResult::Parent { child } => {
-            // The parent branch of a successful `fork()` always observes the
-            // child's pid, which is strictly positive (0 is the child branch;
-            // a failure returns `Err` above). A non-positive value here would
-            // mean we mis-classified the fork outcome and would report a bogus
-            // new-main pid to the operator.
-            debug_assert!(
-                child.as_raw() > 0,
-                "fork parent branch must observe a strictly positive new-main pid"
-            );
-            info!("new main launched, with pid {}", child);
+    // The operator runs `sozu upgrade` to switch to the binary that is now at
+    // `executable_path`, so the path is what must be executed. A worker is
+    // different: it must match the running main process, and is started through
+    // `get_executable_exec_path` (`crates/bin/src/util.rs`) for that (#515).
+    //
+    // `spawn` returns the error of a failed `exec` to this process, and leaves
+    // no child behind.
+    let child = Command::new(&executable_path)
+        .arg("main")
+        .arg("--fd")
+        .arg(new_to_old.as_raw_fd().to_string())
+        .arg("--upgrade-fd")
+        .arg(candidate_transfer.as_raw_fd().to_string())
+        .arg("--upgrade-protocol")
+        .arg(UPGRADE_PROTOCOL_V3.to_string())
+        .arg("--command-buffer-size")
+        .arg(
+            upgrade_data
+                .snapshot()
+                .config
+                .command_buffer_size
+                .to_string(),
+        )
+        .arg("--max-command-buffer-size")
+        .arg(
+            upgrade_data
+                .snapshot()
+                .config
+                .max_command_buffer_size
+                .to_string(),
+        )
+        .spawn()
+        .map_err(|error| UpgradeError::LaunchNewMain {
+            executable_path,
+            error,
+        })?;
+    let pid = child.id() as pid_t;
+    // A pid that is not strictly positive would name a process group once
+    // signalled, and would be reported to the operator.
+    debug_assert!(
+        pid > 0,
+        "the new main process must have a strictly positive pid"
+    );
+    info!("new main launched, with pid {}", pid);
 
-            // `candidate_transfer` and `new_to_old` close here: the candidate
-            // owns its copies, and neither may leak into a later fork.
-            Ok(NewMain {
-                pid: child.into(),
-                confirmation: fork_confirmation_channel,
-                transfer,
-            })
-        }
-        ForkResult::Child => {
-            trace!("child({}):\twill spawn a child", std::process::id());
-
-            // #515 scope clarification: this is the operator-triggered
-            // master hot-upgrade path. The whole point is to re-exec the
-            // **new** on-disk binary the operator just installed at
-            // `executable_path` — a path-based `Command::new(...)` is the
-            // intended behaviour. The race-free fd-based exec path
-            // (`get_executable_exec_path()`, used in `crates/bin/src/worker.rs`
-            // for worker auto-restart) deliberately does NOT apply here:
-            // a worker that respawns mid-package-install must match the
-            // running master's version (race-free), but the master that
-            // hot-upgrades is by design switching to a different version.
-            //
-            // Operator-driven schema mismatch on `sozu upgrade` (the new
-            // binary's proto schema being incompatible with the running
-            // master's `UpgradeData` payload) is a separate concern: the
-            // newly-execed master will fail to parse the received state
-            // and the upgrade aborts cleanly. Operators must verify
-            // proto compatibility before swapping the on-disk binary.
-            let res = Command::new(executable_path)
-                .arg("main")
-                .arg("--fd")
-                .arg(new_to_old.as_raw_fd().to_string())
-                .arg("--upgrade-fd")
-                .arg(candidate_transfer.as_raw_fd().to_string())
-                .arg("--upgrade-protocol")
-                .arg(UPGRADE_PROTOCOL_V3.to_string())
-                .arg("--command-buffer-size")
-                .arg(
-                    upgrade_data
-                        .snapshot()
-                        .config
-                        .command_buffer_size
-                        .to_string(),
-                )
-                .arg("--max-command-buffer-size")
-                .arg(
-                    upgrade_data
-                        .snapshot()
-                        .config
-                        .max_command_buffer_size
-                        .to_string(),
-                )
-                .exec();
-
-            error!("exec call failed: {:?}", res);
-            unreachable!();
-        }
-    }
+    // `candidate_transfer` and `new_to_old` close here: the candidate owns its
+    // copies, and neither may leak into a later fork.
+    Ok(NewMain {
+        pid,
+        confirmation: fork_confirmation_channel,
+        transfer,
+    })
 }
 
 /// Called by the child of a main process fork.
@@ -1377,8 +1355,8 @@ mod tests {
     use super::wait_for_parent_exit;
     use super::{
         TRANSFER_FRAME_VERSION, TRANSFER_MAGIC, UpgradeError, UpgradePayload,
-        begin_legacy_main_process, begin_new_main_process, receive_upgrade_transfer,
-        send_upgrade_transfer,
+        begin_legacy_main_process, begin_new_main_process, fork_main_into_new_main,
+        receive_upgrade_transfer, send_upgrade_transfer,
     };
     use crate::command::upgrade::{UpgradeHandshake, tests::sample_upgrade_data};
     #[cfg(target_os = "linux")]
@@ -1391,6 +1369,22 @@ mod tests {
             TransferError, Zeroizing,
         },
     };
+
+    #[test]
+    fn a_new_main_that_cannot_be_executed_is_an_error_of_the_launch() {
+        let launch =
+            fork_main_into_new_main("/nonexistent/sozu".to_owned(), &sample_upgrade_data());
+        match launch.map(|new_main| new_main.pid) {
+            Err(UpgradeError::LaunchNewMain {
+                executable_path,
+                error,
+            }) => {
+                assert_eq!(executable_path, "/nonexistent/sozu");
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            }
+            other => panic!("the launch must report the failed exec, not {other:?}"),
+        }
+    }
 
     #[test]
     fn explicit_legacy_or_unknown_protocol_is_rejected_before_fd_use() {

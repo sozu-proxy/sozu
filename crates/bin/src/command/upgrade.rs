@@ -2606,12 +2606,12 @@ pub fn upgrade_main(hub: &mut CommandHub, client_token: Token) {
 
     let mut new_main = match system.launch_new_main(&hub.server.executable_path, &upgrade_data) {
         Ok(new_main) => new_main,
-        Err(fork_error) => {
+        Err(error) => {
             restore_cloexec_after_failed_upgrade(hub);
             close_reload_window_after_failed_upgrade();
             hub.fail_upgrade(
                 client_token,
-                format!("Could not start a new main process by forking: {fork_error}"),
+                format!("Could not start a new main process: {error}"),
             );
             return;
         }

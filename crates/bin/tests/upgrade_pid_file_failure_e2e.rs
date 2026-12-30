@@ -17,6 +17,9 @@
 //! main must stay alive, `status` must still list a running worker, and the
 //! frontend must keep answering.
 //!
+//! A new binary that accepts the probe of the upgrade and can then not be
+//! executed must roll back the same way, and the client must get the reason.
+//!
 //! `#[ignore]`d so a contributor's `cargo test` stays fast; CI runs it from its
 //! process-level e2e step (`.github/workflows/ci.yml`). Run it by hand with:
 //!
@@ -144,10 +147,13 @@ fn process_state(pid: u32) -> Option<char> {
 /// Start a proxy, let `break_pid_file` make its pid file path unpublishable,
 /// then require `sozu upgrade` to fail and roll back to the original main.
 /// `left_untouched` checks the failed upgrade did not repair the path.
+///
+/// The proxy runs a copy of the binary, `sozu` in the directory of the pid file.
+/// Returns the error output of `sozu upgrade`.
 fn assert_upgrade_rolls_back(
     break_pid_file: impl FnOnce(&Path),
     left_untouched: impl FnOnce(&Path) -> bool,
-) {
+) -> String {
     let temp = tempfile::tempdir().expect("tempdir");
     let socket_path = temp.path().join("sozu.sock");
     let config_path = temp.path().join("config.toml");
@@ -183,7 +189,15 @@ backends = [ {{ address = "127.0.0.1:{backend_port}", backend_id = "pidfile-back
     );
     fs::write(&config_path, &config).expect("write config");
 
-    let main = Command::new(env!("CARGO_BIN_EXE_sozu"))
+    // A child process writes the copy: this one could leak its descriptor to a
+    // child of another test thread, which would make the copy busy.
+    let binary = temp.path().join("sozu");
+    let installed = Command::new("install")
+        .args([Path::new(env!("CARGO_BIN_EXE_sozu")), &binary])
+        .status()
+        .expect("run install");
+    assert!(installed.success(), "could not copy the binary");
+    let main = Command::new(&binary)
         .args(["start", "-c", config_path.to_str().expect("UTF-8 path")])
         .process_group(0)
         .spawn()
@@ -249,6 +263,7 @@ backends = [ {{ address = "127.0.0.1:{backend_port}", backend_id = "pidfile-back
         left_untouched(&pid_file),
         "the failed upgrade must not have replaced the pid file path"
     );
+    upgrade_stderr.into_owned()
 }
 
 #[test]
@@ -281,5 +296,28 @@ fn dangling_pid_file_symlink_rolls_back_main_upgrade_and_keeps_serving() {
             fs::symlink_metadata(pid_file).is_ok_and(|meta| meta.file_type().is_symlink())
                 && !pid_file.with_file_name("missing").exists()
         },
+    );
+}
+
+#[test]
+#[ignore = "process-level: spawns a real master and worker, attempts a main upgrade and binds ephemeral ports; run from the dedicated CI step or with --ignored (see module docs)"]
+fn a_new_binary_that_cannot_be_executed_rolls_back_main_upgrade_and_says_why() {
+    let error = assert_upgrade_rolls_back(
+        |pid_file| {
+            let binary = pid_file.with_file_name("sozu");
+            let candidate =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("src/test-fixtures/upgrade-vanishes.sh");
+            fs::remove_file(&binary).expect("remove the binary");
+            std::os::unix::fs::symlink(candidate, binary).expect("link the candidate");
+        },
+        |pid_file| {
+            // The candidate removed itself when it was probed.
+            fs::symlink_metadata(pid_file.with_file_name("sozu")).is_err() && pid_file.is_file()
+        },
+    );
+    assert!(
+        error.contains("Could not start a new main process: could not execute ")
+            && error.contains("/sozu: No such file or directory"),
+        "the client must be told why, got {error:?}"
     );
 }

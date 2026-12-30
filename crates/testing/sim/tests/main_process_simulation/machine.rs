@@ -836,7 +836,7 @@ impl System for Host {
 
     fn launch_new_main(
         &self,
-        _executable_path: &str,
+        executable_path: &str,
         upgrade_data: &UpgradeData,
     ) -> Result<NewMain, UpgradeError> {
         let machine = &self.machine;
@@ -850,7 +850,10 @@ impl System for Host {
         }
         machine.handed_over.replace(numbers.to_owned());
         if machine.mishap.get() == Some(Mishap::NotLaunched) {
-            return Err(UpgradeError::Fork(Errno::EAGAIN));
+            return Err(UpgradeError::LaunchNewMain {
+                executable_path: executable_path.to_owned(),
+                error: IoError::from(Errno::EAGAIN),
+            });
         }
         let (confirmation, mut candidate) =
             Channel::generate(4_096, 65_536).expect("a pair of channels");
