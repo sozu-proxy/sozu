@@ -47,7 +47,7 @@ implementation depending on what the frontend negotiated.
 | `h2_flood_detector.rs`        | `crates/lib/src/protocol/mux/h2_flood_detector.rs` | CVE-2023-44487 / CVE-2024-27316 / CVE-2025-8671 mitigations, frame rate limits |
 | `h2_flow_control.rs`          | `crates/lib/src/protocol/mux/h2_flow_control.rs` | Connection-level send window, queued `WINDOW_UPDATE`s; the advertised receive window is not enforced |
 | `kawa::h2::header_block`      | `crates/kawa/src/protocol/h2/header_block.rs` | Owned accumulator for an in-progress HEADERS + CONTINUATION block |
-| `h2_output.rs`                | `crates/lib/src/protocol/mux/h2_output.rs` | The connection's ordered output queue: control frames and the adopted rest of a cut stream frame (invariant 28) |
+| `h2_output.rs`                | `crates/lib/src/protocol/mux/h2_output.rs` | The connection's ordered output queue: control frames, the adopted rest of a cut stream frame, and the frames that a SETTINGS acknowledgement must not overtake (invariant 28) |
 | `h2_stream_table.rs`          | `crates/lib/src/protocol/mux/h2_stream_table.rs` | Wire `StreamId` → `GlobalStreamId` map, RST dedupe, liveness and stall caches |
 | `kawa::h2::transmit`          | `crates/kawa/src/protocol/h2/transmit.rs` | Vectored `gather`/`confirm` of one stream's pending output, behind the output queue (`gather_after`), and `frame_tail` |
 | `h2_write_pass.rs`            | `crates/lib/src/protocol/mux/h2_write_pass.rs` | Owned state and phase of one `write_streams` pass |
@@ -1724,9 +1724,9 @@ Two independent per-stream deadlines, both from
   BTreeMap<StreamId, Instant>`. Refreshed on every non-empty inbound DATA frame,
   on HEADERS for an existing stream (trailers), and on outbound bytes written.
   Catches a stream making no forward progress in either direction
-  (slow-multiplex Slowloris: the connection-level timer resets on every frame,
-  so without this per-stream guard a peer could hold `max_concurrent_streams`
-  slots for the full session timeout).
+  (slow-multiplex Slowloris: DATA or HEADERS on one stream reset the
+  connection-level timer for all of them, so without this per-stream guard a peer
+  could hold `max_concurrent_streams` slots by keeping one stream active).
   - Its deadline is longer when the listener leaves
     `h2_stream_idle_timeout_seconds` unset. The clock of this guard runs from the
     request, and that of the backend (§7.3) from the end of its dial, so
@@ -1801,9 +1801,9 @@ Two independent per-stream deadlines, both from
   `total_rst_streams_queued`, but as `RstOrigin::Local`: the reap is Sōzu's
   decision, so `account_emitted_rst` does not charge it to the peer's
   MadeYouReset count.
-- All three per-stream maps (`stream_last_activity_at`, `stream_fc_stalled_since`,
-  `stream_fc_stalled_progress`) are evicted in `remove_dead_stream` (with
-  `debug_assert`s guarding against a leaked entry on a new per-stream cache).
+- All four per-stream maps (`stream_last_activity_at`, `idle_grace`,
+  `stream_fc_stalled_since`, `stream_fc_stalled_progress`) are evicted in
+  `remove_dead_stream` (with `debug_assert`s guarding against a leaked entry).
 - Observability: `cancel_timed_out_streams` returns
   `h2.streams.reaped.{idle_timeout,window_stall}` per guard as `MetricEvent`s
   the shell records, plus `h2.streams.reaped.stall_budget` (a subset of
@@ -2477,10 +2477,10 @@ its backend, so the resume pass quiesces), by
 (`h2.rs`). `ConnectionH2::arm_timeout` and `set_timeout_duration` leave the
 deadline in place, so bytes the client sends never extend it. The lingering `readable`
 and `writable` passes adopt the pass's clock (`ConnectionH2::adopt_now`)
-before they return, so the bounds are: the linger deadline,
-`request_timeout` from the linger's start, which `Mux::timeout_inner`
-enforces; and, during a soft stop, the H2 listener's graceful-shutdown
-budget (§8.3) whenever it is armed and elapses first — `graceful_goaway`
+before they return, so the bounds are: the linger deadline that
+`ConnectionH2::linger_budget` gave when the linger started, which
+`Mux::timeout_inner` enforces; and, during a soft stop, the H2 listener's
+graceful-shutdown budget (§8.3) whenever it is armed and elapses first — `graceful_goaway`
 arms it when the soft stop sends its first GOAWAY. A drain that the client's
 own GOAWAY started does not arm that budget, so its linger runs to the linger
 deadline even during a soft stop. Pinned by
@@ -4728,8 +4728,9 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
 28. **Every byte committed to the wire is owned by the connection's ordered
     output queue, whole frame by whole frame (sozu-proxy/sozu#1604).**
     `ConnectionH2::output` (`h2_output.rs`) queues, in wire order, every
-    control frame the connection serialises and the unsent rest of the one
-    stream frame a partial write cut; each entry is a whole frame (or the
+    control frame the connection serialises, the unsent rest of the one
+    stream frame a partial write cut, and the frames that a SETTINGS
+    acknowledgement must not overtake; each entry is a whole frame (or the
     rest of one already started) when it is queued. `zero` is input only.
     Three properties MUST hold:
     - **A stream's `kawa.out` starts on a frame boundary outside a header

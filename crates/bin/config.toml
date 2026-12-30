@@ -122,8 +122,8 @@ command_socket = "./sozu.sock"
 # -- see doc/configure_admin_ops.md section 5.2. If the message sent to sozu is
 # too large, or the data that sozu must return is too large, the buffer will grow
 # up to max_command_buffer_size. A frame declaring a length above that ceiling is
-# rejected; what happens to the connection afterwards is the subject of
-# sozu-proxy/sozu#1428
+# rejected: the main process logs an error that names both keys and closes the
+# connection
 # defaults to 1000000
 command_buffer_size = 16384
 # defaults to 2000000
@@ -917,6 +917,11 @@ load_balancing = "ROUND_ROBIN"
 # "layer7" also counts every 5xx the backend sends (refused on a TCP cluster)
 # on_error = "backoff"
 # observe = "connect"
+# send the later requests of a client to the backend that answered the first one,
+# with a cookie (see `sticky_name` of the listener). Defaults to false
+# sticky_session = true
+# redirect the HTTP requests of this cluster to HTTPS, with a 301. Defaults to false
+# https_redirect = true
 
 # frontends configuration
 # this specifies which listeners; domains, certificates that will be configured for a cluster
@@ -954,9 +959,24 @@ load_balancing = "ROUND_ROBIN"
 #   against another. Raise the frontend that protects a path, never the open one. A frontend whose
 #   priority a reload changes goes last of its new one. Upgrade the main process and every worker
 #   before you set one. See "Explicit priority" in doc/configure.md
-# - sticky_session = false # activates sticky sessions for this cluster
-# - https_redirect = false #  activates automatic redirection to HTTPS for this cluster
-# - custom_tag: a tag to retrieve a frontend with the CLI or in the logs
+# - tags = { key = "value" } # none by default. Written in the access logs
+# The options below are for HTTP and HTTPS frontends only. See "Frontend redirect, URL rewrite,
+# and custom headers" in doc/configure.md
+# - redirect = "forward" # defaults to "forward", which sends the request to the cluster. "permanent" (301),
+#   "found" (302), "see_other" (303), "temporary_redirect" (307) and "permanent_redirect" (308) redirect it,
+#   "unauthorized" answers 401, "silent_close" closes without an answer, "answer" answers `answer_status`
+# - answer_status = 403 # 403, 404, 500 or 503. No default: required with redirect = "answer", refused without it
+# - redirect_scheme = "use-same" # scheme of the `Location` of a redirect: "use-same" (default, the one of the
+#   request), "use-http" or "use-https"
+# - redirect_template = "HTTP/1.1 301 Moved Permanently\r\nLocation: %REDIRECT_LOCATION\r\nContent-Length: 0\r\n\r\n"
+#   The whole answer of a redirect, with its status, not a file name. Defaults to the page of the cluster or of the listener
+# - rewrite_host = "$HOST[1].internal" # host sent to the backend, or put in the `Location`. Not rewritten by
+#   default. $HOST[n] and $PATH[n] are what the hostname and the path captured
+# - rewrite_path = "/v2/$PATH[1]" # the same for the path
+# - rewrite_port = 8443 # port of the `Location` only. Defaults to the `https_redirect_port` of the cluster
+# - header_predicates = [{ name = "X-Canary", match = "exact", value = "always" }] # none by default. The frontend
+#   matches only a request that satisfies all of them. `match` is "exact", "regex" or "present", which takes no
+#   `value`. See "Header predicates" in doc/configure.md
 #
 # use HTTP/2 for backend connections (h2c). Defaults to false.
 # http2 = true
@@ -1025,9 +1045,9 @@ backends = [
 # names and keyed fingerprints only. A saved state is authoritative for the
 # clusters it adds, removes or rewrites: a foreign or stale epoch never
 # activates a value by name, and this table cannot resurrect a removal. Such a
-# health check sends no probe until `sozu cluster health-check set ...
-# --header-file NAME=PATH` re-injects the same ordered headers. Release 2.3.1
-# refuses a configuration that holds these tables.
+# health check sends no probe until `sozu reload` reads these files again, or
+# `sozu cluster health-check set ... --header-file NAME=PATH` gives the same
+# ordered headers. Release 2.3.1 refuses a configuration that holds these tables.
 # Without `tls = true` the probe is plain HTTP/1.1 or h2c, not encrypted: then
 # keep a protected network path to the backend. Use a dedicated,
 # least-privilege, probe-only credential in both cases. See doc/health_checks.md#custom-request-headers.

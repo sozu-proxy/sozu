@@ -72,10 +72,12 @@ mutually exclusive at runtime via the precedence chain in
 
 | Feature | Crate(s) | Effect |
 |---------|----------|--------|
+| `jemallocator` (default) | `bin` | jemalloc as the global allocator. Never linked on FreeBSD and NetBSD, whose own allocator is jemalloc. |
 | `tolerant-http1-parser` | `lib`, `bin` | Relaxes H1 parsing via `kawa/tolerant-parsing`. |
 | `simd` (default of `bin`) | `lib`, `bin` | Enables `kawa/simd`: the H1 parser scans a head 16 bytes at a time, with SSE4.2 on an `x86_64` processor that has it and with NEON on `aarch64`. Sōzu asks the processor when it runs, so it needs no `RUSTFLAGS`, and one binary runs on every `x86_64` processor: those without SSE4.2 scan byte by byte. On another architecture the feature changes nothing. `sozu --version` says [what is in the binary and what this processor runs](#what-is-in-a-binary). |
 | `splice` | `lib`, `bin` | Linux-only zero-copy TCP forwarding via `splice(2)`. Default 64 KiB kernel-pipe per session per direction; tunable via `splice_pipe_capacity_bytes` (clamped at `/proc/sys/fs/pipe-max-size`). Applies to `Protocol::TCP` listeners only. |
 | `connector-pki`, `connector-pulsar`, `exporter-prometheus`, `exporter-pulsar` (default) | `bin` | Each one adds the command of its name to `sozu`: `sozu connector pki`, for example. They link tokio, and AWS-LC whatever the crypto provider is. Nothing of them runs until the command is started. See [Run a companion connector](configure_cli.md#run-a-companion-connector). |
+| `tui` | `bin` | Adds [`sozu top`](sozu-top.md), the live operator TUI. |
 | `opentelemetry` | `lib`, `bin` | Forwards the W3C `traceparent` header and writes the trace ids in the access log. It exports nothing: see [OpenTelemetry traceparent passthrough](configure.md#opentelemetry-traceparent-passthrough). |
 | `logs-debug` | all | Compiles in `DEBUG` logs (release strips them otherwise). |
 | `logs-trace` | all | Compiles in `TRACE` logs (release strips them otherwise). |
@@ -137,7 +139,7 @@ Sōzu uses [Rustls](https://github.com/rustls/rustls) for TLS and supports multi
 
 | Feature | Backend | Notes |
 |---------|---------|-------|
-| `crypto-aws-lc-rs` (default) | [AWS-LC](https://github.com/aws/aws-lc-rs) | Post-quantum hybrid key exchange (`X25519MLKEM768`). Needs a C compiler: `aws-lc-sys` builds a non-FIPS AWS-LC with the `cc` crate and pregenerated bindings, so neither `cmake` nor bindgen is required; `cmake` remains its fallback (for instance under `AWS_LC_SYS_CMAKE_BUILDER=1`) |
+| `crypto-aws-lc-rs` (default) | [AWS-LC](https://github.com/aws/aws-lc-rs) | Post-quantum hybrid key exchange (`X25519MLKEM768`, `SecP384r1MLKEM1024`). Needs a C compiler: `aws-lc-sys` builds a non-FIPS AWS-LC with the `cc` crate and pregenerated bindings, so neither `cmake` nor bindgen is required; `cmake` remains its fallback (for instance under `AWS_LC_SYS_CMAKE_BUILDER=1`) |
 | `crypto-ring` | [ring](https://github.com/briansmith/ring) | No post-quantum group. Needs a C compiler |
 | `crypto-openssl` | [OpenSSL](https://www.openssl.org/) (via rustls-openssl) | Uses the system OpenSSL. Requires OpenSSL dev headers |
 | `fips` | AWS-LC in FIPS mode | FIPS 140-3 compliance. Requires `cmake`, Go and Perl. To build from source: no release after 2.3.8 publishes it ([#2195](https://github.com/sozu-proxy/sozu/issues/2195)) |
@@ -230,7 +232,10 @@ HTTP/1 scan on this processor: sse4.2
 
 The first one names every Cargo feature, `+` when it is in the binary and `-` when it is
 not. `simd` is `-` on a target for which Sōzu has no vector scan, and `jemallocator` on
-FreeBSD and NetBSD. The second one says what the processor that runs the command makes of
+FreeBSD and NetBSD. Of the crypto providers, only the one that Sōzu uses has `+`, and `fips`
+has it together with `crypto-aws-lc-rs`: a build with ring on top of the default says
+`-crypto-aws-lc-rs` and still links AWS-LC, as does a ring build with a connector or exporter
+command. The second one says what the processor that runs the command makes of
 `simd`: `sse4.2`, `neon`, or `scalar` for a scan byte by byte. `+simd` with `scalar` is a
 processor without SSE4.2, or a virtual machine that hides it.
 

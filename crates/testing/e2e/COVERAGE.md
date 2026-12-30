@@ -30,8 +30,8 @@ the matrix grows to 8 cells (each backend axis gains a TLS variant).
 ## How the harness works
 
 ```rust
-// Existing API in crates/testing/e2e/src/tests/tests.rs (around line 660):
-pub fn try_tls_cardinality_cell(
+// Existing helper in crates/testing/e2e/src/tests/tests.rs:
+fn try_tls_cardinality_cell(
     test_name: &str,
     cert_pem: &str,
     key_pem: &str,
@@ -78,7 +78,6 @@ actually exercise. The decision matrix:
 | H2 flood detector                | ✗                    | ✗      | ✓     | ✓      | H2 frontend only.                                                   |
 | HTTP/1 pipelining                | ✓                    | ✓      | ✗     | ✗      | H1 frontend only — H2 multiplexing replaces pipelining.             |
 | H2 trailer header elision        | ✗                    | ✗      | ✓     | ✓      | H2 frontend only — trailers are H2 frames.                          |
-| RFC 7239 `Forwarded` (planned)   | ✓                    | ✓      | ✓     | ✓      | All cells; header semantic is protocol-agnostic.                    |
 | Backend TLS / mTLS-up (planned)  | (new TLS-axis cells) |        |       |        | Adds 4 TLS-backend cells; matrix grows to 8.                        |
 | ACME HTTP-01 challenge (planned) | ✓                    | ✓      | ✓     | ✓      | Challenge route is HTTP/1.1 GET on port 80; ALPN-agnostic.          |
 | OCSP stapling (planned)          | ✓                    | ✓      | ✓     | ✓      | Stapling is TLS-handshake, before HTTP.                             |
@@ -111,15 +110,15 @@ shape. The macro covers the common case where each cell is one
 
 ## Priority-1 backfill
 
-Landed in `crates/testing/e2e/src/tests/protocol_pair_matrix.rs` (16 tests, four cells
-each):
+Landed in `crates/testing/e2e/src/tests/protocol_pair_matrix.rs` (36 tests: nine
+features, four cells each):
 
 - **Basic auth** (`required_auth = true` + `authorized_hashes`) — three
   arms per cell: missing header → 401, wrong creds → 401, correct
   creds → 200 from the backend.
-- **301 redirect** (`RedirectPolicy::Permanent`) — backend never
-  contacted; the response carries `:status 301` (H2) /
-  `HTTP/1.1 301` (H1) plus a `Location` header.
+- **Redirects** (301, 302, 303, 307, 308; one feature each) — backend
+  never contacted; the response carries the status (`:status` on H2,
+  the status line on H1) plus a `Location` header.
 - **Custom answer template** (`Cluster.answers."503"`) — operator's
   503 template renders verbatim (verified via load-bearing
   `X-Sozu-Stamp` header that the listener default does not emit).

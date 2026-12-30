@@ -11,6 +11,8 @@ configuration = "path/to/sozu/config.toml"
 # Path to pki directory
 pki = "path/to/pki/directory"
 
+# Optional. Fill in the `dsn` or remove this section: the program does not start
+# with the value below.
 [sentry]
 # The Data Source Name of our API
 dsn = "https://..."

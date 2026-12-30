@@ -167,6 +167,7 @@ transition from 2.2.1. Follow the
   with `SCM_RIGHTS`. The receiver must explicitly acknowledge the validated
   handle count in `PREPARED` when workers are present, including zero for a
   snapshot consisting only of stopped records with confirmed exit.
+  2.3.8 is the first published release that does so.
 
 Live handoffs with workers need Linux pidfds, including permission to call
 `pidfd_open` and `waitid(P_PIDFD)` (Linux 5.4 or later). A failed pidfd
@@ -175,8 +176,36 @@ handoff is refused while a worker still needs a pidfd and has none, or an
 outstanding stop remains unconfirmed. Sending a signal alone leaves exit
 unconfirmed. Workers can continue serving after a pre-commit refusal.
 
+A fleet that runs 2.3.8 upgrades without a restart. Install the new binary at the
+executable path of the running main process, then:
+
+```bash
+sozu -c config.toml status
+sozu -c config.toml -t 30000 upgrade
+sozu -c config.toml status
+```
+
+Keep the `-t 30000`. When the command stops with `Timeout is reached`, the main process
+can be the new one while the workers are still those of 2.3.8. `sozu status` shows it: each
+running worker must have another id and another pid than before. Upgrade one that was
+left behind with `sozu -c config.toml -t 30000 upgrade --worker <id>`. Do not use an
+option that is new since 2.3.8 before the main process and every worker are replaced.
+
+This was tested on 2026-12-30 with the published 2.3.8 archive for
+`x86_64-unknown-linux-gnu` with aws-lc-rs, and a debug build of the commit `dbdfbf48a`:
+the main process and both workers were replaced, the 200 HTTP requests sent meanwhile
+were served, and a frontend with a `priority` was accepted afterwards. The other
+archives, and HTTPS, TCP and UDP traffic, were not part of that test.
+
+`sozu upgrade` does not go back to 2.3.8. That version cannot read what the running main
+process hands over, not even with one listener and one cluster: the upgrade is refused
+before it commits, and the main process and its workers go on serving. Use the controlled restart below. First
+remove from the configuration file and from the running Sōzu the options that 2.3.8 does
+not know, and save the state again
+(`sozu state save --file <path>`).
+
 For a running fleet migrating from 2.2.1 or 2.3.1–2.3.7, a rollback to those
-versions, or a deployment that cannot transfer pidfds, use a controlled service
+versions or to 2.3.8, or a deployment that cannot transfer pidfds, use a controlled service
 restart or a rolling replacement of instances. Drain the affected instance if
 it serves traffic, persist the current routing state, and start the replacement
 from compatible configuration and saved state. Reprovision the exact ordered

@@ -269,7 +269,7 @@ pub const DEFAULT_SNI_PREREAD_MAX_BYTES: u32 = 16384;
 /// `ConfigError::SniPrereadMaxBytesTooSmall`.
 pub const MIN_SNI_PREREAD_MAX_BYTES: u32 = 5;
 
-/// maximum time to receive a request since the connection started (10 seconds)
+/// maximum time to receive the head of an HTTP/1.1 request (10 seconds)
 pub const DEFAULT_REQUEST_TIMEOUT: u32 = 10;
 
 /// client/upstream flow idle timeout for a UDP listener (30 seconds)
@@ -478,9 +478,9 @@ pub fn validate_passive_detection(
     Ok(())
 }
 
-/// Why a cluster whose health-check header values live in files yields no
-/// order: the protected activation that reads them does not exist yet.
-pub const HEALTH_CHECK_VALUE_FILE_UNSUPPORTED: &str = "health check header value_file references cannot be applied yet: the protected activation of their values is not available";
+/// Why `generate_requests` refuses a cluster whose health-check header values live in
+/// files: the main process reads and applies them, with `SetProtectedHealthCheck`.
+pub const HEALTH_CHECK_VALUE_FILE_UNSUPPORTED: &str = "a generic order cannot carry health check header value_file references: the main process reads the files and applies the values itself";
 
 /// Why a health check `port` and a backend with a `unix_path` never meet in
 /// one cluster: `port` names a TCP port on a backend IP, which a UNIX socket
@@ -1253,7 +1253,7 @@ pub struct ListenerBuilder {
     pub back_timeout: Option<u32>,
     /// maximum time to connect to a backend server
     pub connect_timeout: Option<u32>,
-    /// maximum time to receive a request since the connection started
+    /// maximum time to receive the head of an HTTP/1.1 request, in seconds
     pub request_timeout: Option<u32>,
     /// A [Config] to pull defaults from
     pub config: Option<Config>,
@@ -2735,8 +2735,8 @@ pub struct FileClusterFrontendConfig {
     pub alpn: Vec<String>,
     /// creates a path routing rule where the request URL path has to match this
     pub path: Option<String>,
-    /// declares whether the path rule is Prefix (default), Regex, Equals, or
-    /// RegexPath (a regex over the path alone, query string excluded)
+    /// declares whether the path rule is Prefix (default), Regex, Equals, or RegexPath
+    /// or EqualsPath (a regex or an exact value for the path without its query string)
     pub path_type: Option<PathRuleType>,
     pub method: Option<String>,
     pub certificate: Option<String>,
@@ -4751,9 +4751,9 @@ pub struct FileClusterConfig {
     /// field for shape uniformity but never emit the header (no HTTP
     /// envelope).
     pub retry_after: Option<u32>,
-    /// Optional HTTP health-check configuration. The probe wire format
-    /// follows `cluster.http2`: HTTP/1.1 when false, HTTP/2 prior-knowledge
-    /// (h2c) when true.
+    /// Optional active health check. The wire format of an HTTP probe follows
+    /// `cluster.http2` (HTTP/1.1 when false, HTTP/2 when true), unless `alpn`
+    /// is set for a probe inside TLS.
     #[serde(default)]
     pub health_check: Option<FileHealthCheckConfig>,
     /// Optional UDP-specific cluster configuration, parsed from a
@@ -5678,9 +5678,9 @@ pub struct HttpClusterConfig {
     /// value (seconds). See [`FileClusterConfig::retry_after`].
     #[serde(default)]
     pub retry_after: Option<u32>,
-    /// Optional HTTP health-check configuration. The probe wire format
-    /// follows `cluster.http2`: HTTP/1.1 when false, HTTP/2 prior-knowledge
-    /// (h2c) when true.
+    /// Optional active health check. The wire format of an HTTP probe follows
+    /// `cluster.http2` (HTTP/1.1 when false, HTTP/2 when true), unless `alpn`
+    /// is set for a probe inside TLS.
     #[serde(default)]
     pub health_check: Option<HealthCheckConfig>,
     /// Where each header named by `health_check` reads its value from, in the
@@ -5733,8 +5733,8 @@ pub struct HttpClusterConfig {
 impl HttpClusterConfig {
     pub fn generate_requests(&self) -> Result<Vec<Request>, ConfigError> {
         // A header name without its value must not reach a worker, and the
-        // value-file references do not either: until the protected activation
-        // exists, refuse before any order is built.
+        // value-file references do not either: the main process applies them
+        // by itself (`SetProtectedHealthCheck`). Refuse before any order is built.
         if !self.health_check_header_files.is_empty() {
             return Err(ConfigError::InvalidHealthCheck {
                 cluster_id: self.cluster_id.clone(),
@@ -5885,9 +5885,9 @@ pub struct TcpClusterConfig {
     /// uniformity with [`HttpClusterConfig`].
     #[serde(default)]
     pub retry_after: Option<u32>,
-    /// Optional HTTP health-check configuration. TCP clusters carry this
-    /// field for shape uniformity with [`HttpClusterConfig`]; probes are
-    /// HTTP/1.1 only and TCP-only backends should leave this absent.
+    /// Optional active health check, as for [`HttpClusterConfig`]. The `TCP`
+    /// mode suits a backend that speaks no HTTP; see
+    /// `doc/health_checks.md`.
     #[serde(default)]
     pub health_check: Option<HealthCheckConfig>,
     /// Where each header named by `health_check` reads its value from, in the
@@ -5932,8 +5932,8 @@ pub struct TcpClusterConfig {
 impl TcpClusterConfig {
     pub fn generate_requests(&self) -> Result<Vec<Request>, ConfigError> {
         // A header name without its value must not reach a worker, and the
-        // value-file references do not either: until the protected activation
-        // exists, refuse before any order is built.
+        // value-file references do not either: the main process applies them
+        // by itself (`SetProtectedHealthCheck`). Refuse before any order is built.
         if !self.health_check_header_files.is_empty() {
             return Err(ConfigError::InvalidHealthCheck {
                 cluster_id: self.cluster_id.clone(),
@@ -12121,7 +12121,7 @@ mod tests {
         );
     }
 
-    /// Until the protected activation exists, no `WorkerRequest` may leave a
+    /// The main process applies value files itself, so no `WorkerRequest` may leave a
     /// cluster whose header values live in files: the refusal is static, comes
     /// before any order is returned, and names no reference. A cluster without
     /// headers keeps generating its orders.

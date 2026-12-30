@@ -26,7 +26,7 @@
 //! - `recently_reset` — the bounded memory of retired streams this endpoint
 //!   reset, and of peer streams it refused, whose late frames RFC 9113 §5.1
 //!   says to ignore.
-//! - The per-stream liveness/stall caches `stream_last_activity_at`,
+//! - The per-stream liveness/stall caches `stream_last_activity_at`, `idle_grace`,
 //!   `stream_fc_stalled_since`, `stream_fc_stalled_progress` (LIFECYCLE.md
 //!   §7.2), and [`H2StreamTable::collect_timed_out`], the pure reap-candidate
 //!   scan `ConnectionH2::cancel_timed_out_streams` drives.

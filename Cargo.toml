@@ -25,9 +25,9 @@ members = [
 # compiled either way and should stay under the clippy/test gates. The
 # connectors and `sozu-client` are NOT: they are separate applications that
 # never link `sozu-lib`. Build or test them explicitly with `-p`, e.g.
-# `cargo clippy -p sozu-pki-connector --all-targets`. Add them here (or give
-# them their own CI job) once they have been run through this workspace's
-# `-D warnings` gate — see the note in CLAUDE.md.
+# `cargo clippy -p sozu-pki-connector --all-targets`. The `vendored-crates` job
+# of `ci.yml` lints them with `-D warnings` and tests them — see the note in
+# CLAUDE.md.
 #
 # `kawa` is NOT here either, and must not be, although `sozu-lib` links it.
 # Cargo unifies features over the packages one command selects, and `kawa`

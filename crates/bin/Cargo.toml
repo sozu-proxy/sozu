@@ -113,7 +113,7 @@ jemallocator = { workspace = true, optional = true }
 
 [features]
 # aws-lc-rs is the default provider: it carries the post-quantum hybrid
-# X25519MLKEM768 key exchange. For a ring build, replace the provider
+# key exchanges X25519MLKEM768 and SecP384r1MLKEM1024. For a ring build, replace the provider
 # rather than adding one: `--no-default-features --features
 # jemallocator,simd,crypto-ring`. Adding `--features crypto-ring` on top of the
 # default also selects ring (the precedence chain in `crates/lib/src/crypto.rs`

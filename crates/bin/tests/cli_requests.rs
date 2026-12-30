@@ -510,6 +510,42 @@ fn the_options_of_a_replacement_are_not_options_of_an_add() {
     }
 }
 
+/// The help says what `--path-equals` compares, an exact value and not a regex, and
+/// what `--request-timeout` bounds, the head of a request and not its body.
+///
+/// TO SEE THIS RED: write "regex" again in the help of `path_equals`, or "a complete
+/// request" in that of `request_timeout` (`crates/bin/src/cli.rs`).
+#[test]
+fn the_help_of_an_exact_path_and_of_the_request_timeout_is_right() {
+    let command = Args::command();
+    let help = |path: &[&str], option: &str| {
+        path.iter()
+            .fold(&command, |command, name| {
+                command
+                    .find_subcommand(name)
+                    .unwrap_or_else(|| panic!("no `{name}` in {path:?}"))
+            })
+            .get_arguments()
+            .find(|argument| argument.get_long() == Some(option))
+            .and_then(|argument| argument.get_help())
+            .unwrap_or_else(|| panic!("no help of --{option} in {path:?}"))
+            .to_string()
+    };
+    for protocol in ["http", "https"] {
+        for verb in ["add", "replace", "remove"] {
+            let said = help(&["frontend", protocol, verb], "path-equals");
+            assert!(
+                said.contains("exactly") && !said.contains("regex"),
+                "{said}"
+            );
+        }
+        for verb in ["add", "update"] {
+            let said = help(&["listener", protocol, verb], "request-timeout");
+            assert!(said.contains("the head of an HTTP/1.1 request"), "{said}");
+        }
+    }
+}
+
 /// `sozu frontend list` shows the priority of a frontend, in the table and in
 /// JSON (sozu-proxy/sozu#1963).
 ///

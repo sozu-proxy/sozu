@@ -4,9 +4,9 @@
 
 [package]
 name = "sozu-client"
-repository = "https://github.com/CleverCloud/sozu-client"
+repository = "https://github.com/sozu-proxy/sozu"
 description = "This library provides a client to interact with Sōzu."
-documentation = "https://github.com/CleverCloud/sozu-client/blob/main/README.md"
+documentation = "https://docs.rs/sozu-client"
 version = "2.3.8"
 edition = "2024"
 rust-version = "1.98.0"
