@@ -86,14 +86,14 @@ impl World {
         unread.count()
     }
 
-    /// Whether the main process knows of each worker that left, or that is about to.
+    /// Whether the main process knows of each worker that left, and of each one that has
+    /// finished and is about to.
     fn has_seen_departures(&self) -> bool {
         let workers = self.machine.workers.borrow();
         self.hub.workers.values().all(|session| {
-            session.run_state == RunState::Stopped || !session.takes_orders() || {
-                let worker = &workers[&self.machine.number(session.id)];
-                worker.is_running() && worker.finished.is_none()
-            }
+            let worker = &workers[&self.machine.number(session.id)];
+            session.run_state == RunState::Stopped
+                || (worker.is_running() && (worker.finished.is_none() || !session.takes_orders()))
         })
     }
 

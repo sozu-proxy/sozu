@@ -187,6 +187,8 @@ pub struct World {
     false_starts: u32,
     /// The workers that took orders, and had not left, when the last turn ended.
     were_there: BTreeSet<WorkerId>,
+    /// The workers that the main process replaced in this turn knew to have finished.
+    finished_before: BTreeSet<WorkerId>,
     /// Those that the main process had not given up by then.
     were_kept: BTreeSet<WorkerId>,
     /// The workers that died or were launched without an order, as the main process
@@ -276,6 +278,7 @@ impl World {
             pause: None,
             false_starts: 0,
             were_there: BTreeSet::new(),
+            finished_before: BTreeSet::new(),
             were_kept: BTreeSet::new(),
             fates: Vec::new(),
             earlier_fates: 0,
@@ -513,6 +516,9 @@ impl World {
             "the main process is replaced while it is told to stop"
         );
         assert_eq!(self.hub.boot_generation, old.boot_generation + 1);
+        // It read the orders of this turn, and the new one does not know this of them.
+        let finished = old.workers.values().filter(|s| !s.takes_orders());
+        self.finished_before = finished.map(|session| session.id).collect();
         close_descriptors(&mut old);
         let is_busy = self.history.open_entries().next().is_some();
         sometimes!(is_busy, MAIN_UPGRADED);
@@ -881,6 +887,7 @@ impl World {
         let mut workers = self.machine.workers.borrow_mut();
         let mut open = BTreeSet::new();
         let unsettled = &self.unsettled;
+        let finished_before = std::mem::take(&mut self.finished_before);
         for session in self.hub.workers.values() {
             let number = self.machine.number(session.id);
             let has_left = session.run_state == RunState::Stopped;
@@ -904,7 +911,9 @@ impl World {
                         !has_left || unsettled.unanswered.contains(&id)
                     }
                     _ => {
-                        let is_spared = !has_left && !session.takes_orders();
+                        let has_finished =
+                            !session.takes_orders() || finished_before.contains(&session.id);
+                        let is_spared = !has_left && has_finished;
                         assert!(
                             !is_spared || worker.finished.is_some(),
                             "worker {} is asked nothing, and has yet to finish",
