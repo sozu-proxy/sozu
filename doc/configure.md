@@ -1647,10 +1647,52 @@ Otherwise the RSA certificate is served: a listener whose `cipher_list` keeps
 only `ECDHE_RSA` suites, or a client that verifies RSA signatures only, still
 completes the handshake. A binary built with `crypto-ring` has no RSA
 certificate, since *ring* cannot generate an RSA key: such a handshake fails
-there. Generating the RSA key costs each worker some CPU time once, when it
-creates its first HTTPS listener (about 85 ms on average, measured on a release
-build: a worker had used 100 ms of CPU when its listeners first answered,
-against 15 ms with the certificate that was compiled in).
+there.
+
+###### The pause while a worker generates its RSA key
+
+A worker serves nothing while it generates the RSA key of the default
+certificate: no connection of any protocol moves, and it answers no command. It
+does so once in its life, when it creates its first HTTPS listener, even if that
+listener has a certificate of its own. The other HTTPS listeners cost nothing
+more, nor does one that is removed and added again.
+
+| Crypto provider       | Median | 99th percentile | Longest |
+|-----------------------|--------|-----------------|---------|
+| aws-lc-rs (default)   | 120 ms | 693 ms          | 860 ms  |
+| aws-lc-rs with `fips` | 141 ms | 810 ms          | 1244 ms |
+| OpenSSL               | 80 ms  | 517 ms          | 1008 ms |
+| *ring*                | none   | none            | none    |
+
+Measured on 2026-12-30, 1000 keys for each provider in an optimised build, on an
+Intel Core i7-12700H shared with other work (load average 19 to 48 for 20
+threads). These are no bounds: the generation tries random numbers until it finds
+two primes, so its duration varies widely from one key to the next, and it grows
+on a slower or busier processor.
+
+The pause happens:
+
+- **When a command adds the first HTTPS listener.** Every worker gets the order at
+  the same time, so all of them can stop serving together. To avoid it, declare an
+  HTTPS listener in the configuration file: the workers then generate their key at
+  the start, before they serve.
+- **When a worker is replaced, as soon as the configuration has an HTTPS
+  listener.** The new worker generates its own key before it accepts a connection.
+  With `sozu upgrade` or `sozu upgrade --worker <id>`, the connections that reach
+  the listeners of that worker meanwhile, of any protocol, wait in the queue of
+  the kernel. Declaring the listener in the configuration file does not avoid
+  that. A worker that takes the place of a dead one starts later by as much.
+
+Two timeouts can expire during the pause:
+
+- `ctl_command_timeout`, 1 second by default: `sozu listener https add` then fails
+  with `Timeout is reached`, although the order goes on. Look at
+  `sozu listener list` before you run it again, or give it a longer `--timeout`,
+  in milliseconds.
+- `worker_timeout`, 10 seconds by default. With a value of 1 or 2 seconds, the
+  order can fail with `did not answer in time`, and the main process forgets the
+  listener that the worker adds late: run the command again. The upgrade of a
+  worker can fail too. Keep the default if you use HTTPS.
 
 ##### ALPN matching
 
