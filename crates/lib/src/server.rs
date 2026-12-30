@@ -1250,6 +1250,9 @@ impl Server {
                          further order and stops, its connections are closed",
                         message_len, max
                     );
+                    // The orders ahead of it are applied: their answers leave as
+                    // far as the socket has room for them.
+                    self.send_queue();
                     return true;
                 }
                 // There is no whole message in the buffer, or the frame at its head
@@ -8696,7 +8699,10 @@ mod send_queue_tests {
 mod command_channel_read_tests {
     use std::io::Write;
 
-    use sozu_command::{channel::delimiter_size, proto::command::SoftStop};
+    use sozu_command::{
+        channel::delimiter_size,
+        proto::command::{SoftStop, Status},
+    };
 
     use super::listener_lifecycle_tests::bare_server_with_command_channel;
     use super::*;
@@ -8716,12 +8722,16 @@ mod command_channel_read_tests {
 
     /// The frame that the main process writes for a `SoftStop`.
     fn soft_stop(id: &str) -> Vec<u8> {
+        order(id, RequestType::SoftStop(SoftStop {}))
+    }
+
+    fn order(id: &str, request: RequestType) -> Vec<u8> {
         let (mut main, _worker) =
             Channel::<WorkerRequest, WorkerResponse>::generate_nonblocking(1000, 10000)
                 .expect("could not generate a test channel");
         main.write_message(&WorkerRequest {
             id: id.to_owned(),
-            content: RequestType::SoftStop(SoftStop {}).into(),
+            content: request.into(),
         })
         .expect("the buffer has room");
         main.back_buf.data().to_owned()
@@ -8811,6 +8821,41 @@ mod command_channel_read_tests {
         assert_eq!(end_after(&bytes), (true, None));
         let bytes = [soft_stop("ahead"), too_long].concat();
         assert_eq!(end_after(&bytes), (true, Some("ahead".to_owned())));
+    }
+
+    /// Nothing sends the queue once the worker has left its event loop.
+    ///
+    /// To SEE THIS RED: in the arm of `ChannelError::MessageTooLarge` of
+    /// `Server::read_channel_messages_and_notify`, remove the call to
+    /// `Server::send_queue`.
+    #[test]
+    fn the_orders_ahead_of_a_length_over_the_ceiling_are_answered() {
+        let (mut server, mut main) = bare_server_with_command_channel(1000, 10000);
+        let too_long: Vec<u8> = 10_001usize.to_le_bytes().into();
+        let status = |id| order(id, RequestType::Status(Status {}));
+        let bytes = [
+            status("first"),
+            status("second"),
+            too_long,
+            status("behind"),
+        ]
+        .concat();
+        main.sock.write_all(&bytes).expect("the socket has room");
+        server
+            .channel
+            .handle_events(Ready::READABLE | Ready::WRITABLE);
+        assert!(server.read_channel_messages_and_notify());
+        drop(server);
+        let answers = std::iter::from_fn(|| {
+            let limit = Some(Duration::from_secs(5));
+            main.read_message_blocking_timeout(limit).ok()
+        });
+        let answers: Vec<_> = answers.map(|answer| (answer.id, answer.status)).collect();
+        let ok = ResponseStatus::Ok as i32;
+        assert_eq!(
+            answers,
+            [("first".to_owned(), ok), ("second".to_owned(), ok)]
+        );
     }
 
     /// The longest frame that the channel takes is waited for as any other.

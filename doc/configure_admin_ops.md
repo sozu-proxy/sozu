@@ -304,8 +304,9 @@ the service supervisor.
 
 A worker that receives such a frame from the main process cannot read any
 further order either. It logs an error that gives both sizes and names
-`max_command_buffer_size`, then leaves its event loop at once, as when its command
-channel closes. **Its connections are cut, not drained**: an HTTP request in
+`max_command_buffer_size`, sends the answers to the orders that came before as far
+as the channel has room, then leaves its event loop, as when its command channel
+closes. **Its connections are cut, not drained**: an HTTP request in
 flight gets no answer or half of one, an HTTP/2 connection ends without a
 `GOAWAY`, a TCP or WebSocket session ends, a UDP flow is forgotten, and a
 connection that the worker had not accepted yet is reset. A worker that did not
