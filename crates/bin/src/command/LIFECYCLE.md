@@ -227,9 +227,10 @@ systemd does for a unit without `ExecStop=`, leaves the workers to the main
 process's soft stop. A worker whose main process dies still leaves: its channel
 closes and its event loop returns. So does a worker that receives a frame longer
 than its channel can take, since it can read no order behind it
-(`Server::read_channel_messages_and_notify`, `crates/lib/src/server.rs`): it cuts its
-connections, and with `worker_automatic_restart` the main process replaces it as any
-worker that dies (§1.1).
+(`Server::read_channel_messages_and_notify`, `crates/lib/src/server.rs`): it answers
+the orders ahead of that frame as far as the channel has room, cuts its connections,
+and with `worker_automatic_restart` the main process replaces it as any worker that
+dies (§1.1).
 
 On entering `WorkersStopping`, the stop task takes over every retained
 handoff replacement. An additional stop joins the active attempt. The first
