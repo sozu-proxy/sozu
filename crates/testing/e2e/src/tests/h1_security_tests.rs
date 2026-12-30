@@ -2949,18 +2949,15 @@ fn try_h1_trailer_field_limit(count: usize, split: bool) -> State {
     let mut stream = raw_connect(front_address);
     if split {
         stream.write_all(head.as_bytes()).expect("write head");
-        thread::sleep(Duration::from_millis(100));
-        stream
-            .write_all(trailers.as_bytes())
-            .expect("write trailers");
     } else {
         stream
             .write_all(format!("{head}{trailers}").as_bytes())
             .expect("write request");
     }
 
-    // The backend may or may not be reached before the trailer section is
-    // parsed; poll it for the whole window either way.
+    // Written whole, the request may or may not reach the backend before its
+    // trailer section is parsed; poll the backend for the whole window either
+    // way. The head and body of a split request always reach it.
     let deadline = Instant::now() + Duration::from_millis(500);
     let mut accepted = false;
     while Instant::now() < deadline {
@@ -2969,11 +2966,26 @@ fn try_h1_trailer_field_limit(count: usize, split: bool) -> State {
             break;
         }
     }
-    let forwarded = if accepted {
-        backend_drain(&mut backend, 0, Duration::from_millis(300))
-    } else {
-        String::new()
-    };
+    let mut forwarded = String::new();
+    let mut head_forwarded = false;
+    if split {
+        // The trailers leave once the backend holds the head and body, not
+        // after a delay. A worker held up for longer than the delay reads both
+        // writes at once, and refuses the request before it opens a backend
+        // connection. A full run does hold it up: a page fault waits for the
+        // memory map, which all the tests of the process share.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while accepted && !forwarded.ends_with("0\r\n") && Instant::now() < deadline {
+            forwarded.push_str(&backend.receive(0).unwrap_or_default());
+        }
+        head_forwarded = forwarded.ends_with("0\r\n");
+        stream
+            .write_all(trailers.as_bytes())
+            .expect("write trailers");
+    }
+    if accepted {
+        forwarded.push_str(&backend_drain(&mut backend, 0, Duration::from_millis(300)));
+    }
     if accepted && !over {
         backend.send(0);
     }
@@ -3000,6 +3012,12 @@ fn try_h1_trailer_field_limit(count: usize, split: bool) -> State {
         }
         if split && !accepted {
             println!("{label}: FAIL — the head of the split request never reached the backend");
+            return State::Fail;
+        }
+        if split && !head_forwarded {
+            println!(
+                "{label}: FAIL — the head and body never reached the backend before the trailers"
+            );
             return State::Fail;
         }
     } else {

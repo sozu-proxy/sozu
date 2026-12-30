@@ -278,8 +278,6 @@ jobs:
       matrix:
         target: [fuzz_frame_parser, fuzz_hpack_decoder, fuzz_udp_flow, fuzz_tcp_clienthello, fuzz_kawa_h1]
     env:
-      # The same date as the `fuzz` job of `ci.yml`, which says why.
-      NIGHTLY: nightly-2026-12-28
       FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '900' }}
     steps:
       - name: Install system dependencies
@@ -291,23 +289,21 @@ jobs:
 
       # No cache: see the `fuzz` job of `ci.yml`.
       - name: Install rust nightly
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.NIGHTLY }}
+        uses: dtolnay/rust-toolchain@nightly
 
-      # `+$NIGHTLY` is REQUIRED here: the repo's `rust-toolchain` file pins
+      # `+nightly` is REQUIRED here: the repo's `rust-toolchain` file pins
       # 1.98.0, and that directory override beats the nightly default installed
       # above. Without the explicit toolchain, `cargo install` runs under 1.98.0
       # and cargo-fuzz's locked dep tree (cargo-platform 0.3.3, rust-version
-      # 1.91) fails the MSRV gate. The fuzz step below uses it too.
+      # 1.91) fails the MSRV gate. The fuzz step below uses `cargo +nightly`.
       - name: Install cargo-fuzz
-        run: cargo +"$NIGHTLY" install cargo-fuzz --locked
+        run: cargo +nightly install cargo-fuzz --locked
 
       - name: Fuzz ${{ matrix.target }}
         env:
           TARGET: ${{ matrix.target }}
         # `-close_fd_mask=1`: see the `fuzz` job of `ci.yml`.
-        run: cargo +"$NIGHTLY" fuzz run --fuzz-dir crates/testing/fuzz "$TARGET" -- -close_fd_mask=1 -max_total_time="$FUZZ_SECONDS"
+        run: cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz "$TARGET" -- -close_fd_mask=1 -max_total_time="$FUZZ_SECONDS"
 
       - name: Upload fuzz crashes
         if: failure()

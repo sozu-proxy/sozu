@@ -30,6 +30,7 @@ use crate::port_registry::{
 use crate::{
     sched::{current_tid, run_queue_delay},
     sozu::command_id::CommandID,
+    threads::ended_cleanly,
 };
 
 /// When a server had stopped, as its own thread saw it.
@@ -457,28 +458,20 @@ impl Worker {
         self.send_proxy_request_type(RequestType::SoftStop(SoftStop {}));
     }
 
+    /// Wait for the server thread to end, then release the scm sockets.
+    ///
+    /// Panics with the message of the server thread if that one panicked,
+    /// whether it did before this call or during it. The answer is `false` only
+    /// for a caller that already unwinds, see [`ended_cleanly`].
+    #[track_caller]
     pub fn wait_for_server_stop(self) -> bool {
-        let result = if self.server_job.is_finished() {
-            println!("already finished...");
-            true
-        } else {
-            println!("waiting...");
-            match self.server_job.join() {
-                Ok(_) => {
-                    println!("finished!");
-                    true
-                }
-                Err(error) => {
-                    println!("could not join: {error:#?}");
-                    false
-                }
-            }
-        };
+        println!("waiting...");
+        let joined = self.server_job.join();
         unsafe {
             UnixStream::from_raw_fd(self.scm_main_to_worker.fd);
             UnixStream::from_raw_fd(self.scm_worker_to_main.fd);
         }
-        result
+        ended_cleanly(&self.name, joined)
     }
 
     pub fn default_cluster<S: Into<String>>(cluster_id: S) -> Cluster {
@@ -556,5 +549,72 @@ impl Worker {
             unix_path: None,
             max_connections: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use super::*;
+
+    /// A worker whose server has stopped and whose thread panics `after` that.
+    fn panicking_worker(after: Duration) -> Worker {
+        let (config, listeners, state) = Worker::empty_config();
+        let mut worker = Worker::start_new_worker("PANICKING", config, &listeners, state);
+        worker.hard_stop();
+        std::mem::replace(&mut worker.server_job, thread::spawn(|| ()))
+            .join()
+            .expect("the server stops");
+        worker.server_job = thread::spawn(move || {
+            thread::sleep(after);
+            panic!("the cause of the panic");
+        });
+        worker
+    }
+
+    fn panic_message_of_the_stop(worker: Worker) -> String {
+        *catch_unwind(AssertUnwindSafe(|| worker.wait_for_server_stop()))
+            .expect_err("the panic of the worker must fail the test")
+            .downcast::<String>()
+            .expect("a formatted message")
+    }
+
+    #[test]
+    fn a_worker_that_had_already_panicked_is_not_a_clean_stop() {
+        let worker = panicking_worker(Duration::ZERO);
+        while !worker.server_job.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let message = panic_message_of_the_stop(worker);
+        assert!(message.contains("PANICKING"), "{message}");
+        assert!(message.contains("the cause of the panic"), "{message}");
+    }
+
+    #[test]
+    fn a_worker_that_panics_during_the_wait_is_not_a_clean_stop() {
+        let message = panic_message_of_the_stop(panicking_worker(Duration::from_millis(200)));
+        assert!(message.contains("the cause of the panic"), "{message}");
+    }
+
+    /// A panic in a destructor that runs because of another one aborts the
+    /// process, and every test with it.
+    #[test]
+    fn a_stop_during_another_panic_does_not_panic_again() {
+        struct StopOnDrop<'a>(Option<Worker>, &'a mut Option<bool>);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                *self.1 = self.0.take().map(Worker::wait_for_server_stop);
+            }
+        }
+
+        let worker = panicking_worker(Duration::ZERO);
+        let mut stopped = None;
+        let first = catch_unwind(AssertUnwindSafe(|| {
+            let _stop = StopOnDrop(Some(worker), &mut stopped);
+            panic!("the first panic");
+        }));
+        assert!(first.is_err());
+        assert_eq!(stopped, Some(false));
     }
 }

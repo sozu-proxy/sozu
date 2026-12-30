@@ -137,6 +137,10 @@ jobs:
     runs-on: ${{ github.event.pull_request.head.repo.fork && matrix.runner || 'clever-sozu' }}
     timeout-minutes: 60
     continue-on-error: ${{ matrix.experimental }}
+    env: &matrix-toolchain
+      # `rust-toolchain` names 1.98.0 and wins over the default toolchain that
+      # `dtolnay/rust-toolchain` sets. This variable wins over the file.
+      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
     strategy:
       fail-fast: false
       matrix:
@@ -174,6 +178,24 @@ jobs:
         with:
           toolchain: ${{ matrix.toolchain }}
           components: clippy
+
+      # Without `RUSTUP_TOOLCHAIN`, every cell compiles with the toolchain of
+      # the `rust-toolchain` file and none of its other steps notices. Needs the
+      # checkout, which holds that file.
+      - &check-toolchain
+        name: Check that cargo and rustc are those of ${{ matrix.toolchain }}
+        env:
+          EXPECTED: ${{ matrix.toolchain }}
+        run: |
+          for tool in cargo rustc; do
+            used=$("$tool" -vV)
+            wanted=$("$tool" "+$EXPECTED" -vV)
+            echo "$used"
+            if [ "$used" != "$wanted" ]; then
+              echo "::error::$tool is not the one of $EXPECTED, which is: $wanted"
+              exit 1
+            fi
+          done
 
       - name: Cache cargo target
         id: rust-cache
@@ -358,6 +380,7 @@ jobs:
     runs-on: ${{ github.event.pull_request.head.repo.fork && matrix.runner || 'clever-sozu' }}
     timeout-minutes: 60
     continue-on-error: ${{ matrix.experimental }}
+    env: *matrix-toolchain
     strategy:
       fail-fast: false
       matrix:
@@ -583,6 +606,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     continue-on-error: ${{ matrix.experimental }}
+    env: *matrix-toolchain
     strategy:
       fail-fast: false
       matrix:
@@ -649,6 +673,8 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ matrix.toolchain }}
+
+      - *check-toolchain
 
       # This one gate crosses an immutable historical binary boundary rather
       # than comparing two builds of the current checkout. Pin both the
@@ -824,6 +850,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     continue-on-error: ${{ matrix.experimental }}
+    env: *matrix-toolchain
     strategy:
       fail-fast: false
       matrix:
@@ -1079,14 +1106,6 @@ jobs:
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 30
     env:
-      # A dated nightly: this job blocks the merge queue, and a new nightly must
-      # not break it without a change here. This is the last one that compiles
-      # `asn1-rs` 0.7.2, a dependency of `x509-parser`: since
-      # https://github.com/rust-lang/rust/pull/147484 its `Oid::iter` fails with
-      # E0308. Nothing moves this date by itself. To move it, build the targets
-      # with the new date first, and change `simulation-sweep.yml` too. Any later
-      # nightly needs an `asn1-rs` that compiles, or a rustc that accepts 0.7.2.
-      NIGHTLY: nightly-2026-12-28
       TARGETS: fuzz_frame_parser fuzz_hpack_decoder fuzz_udp_flow fuzz_tcp_clienthello fuzz_kawa_h1
     steps:
       - name: Install system dependencies
@@ -1096,26 +1115,25 @@ jobs:
       - name: Checkout sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
-      # No cache: the fuzz crate builds in a `target/` of its own.
+      # No cache: the fuzz crate builds in a `target/` of its own, and with a
+      # nightly that changes every day.
       - name: Install rust nightly
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.NIGHTLY }}
+        uses: dtolnay/rust-toolchain@nightly
 
-      # `+$NIGHTLY` is REQUIRED here: the repo's `rust-toolchain` file pins
+      # `+nightly` is REQUIRED here: the repo's `rust-toolchain` file pins
       # 1.98.0, and that directory override beats the nightly default installed
       # above. Without the explicit toolchain, `cargo install` runs under 1.98.0
       # and cargo-fuzz's locked dep tree (cargo-platform 0.3.3, rust-version
-      # 1.91) fails the MSRV gate. The fuzz steps below use it too.
+      # 1.91) fails the MSRV gate. The fuzz steps below use `cargo +nightly`.
       - name: Install cargo-fuzz
-        run: cargo +"$NIGHTLY" install cargo-fuzz --locked
+        run: cargo +nightly install cargo-fuzz --locked
 
       # The first target builds the proxy with the sanitizer, about 4 min 30 s;
       # each of the others adds a few seconds.
       - name: Build the targets
         run: |
           for target in $TARGETS; do
-            cargo +"$NIGHTLY" fuzz build --fuzz-dir crates/testing/fuzz "$target"
+            cargo +nightly fuzz build --fuzz-dir crates/testing/fuzz "$target"
           done
 
       # A target keeps one CPU busy, so they all run at the same time: one after
@@ -1133,7 +1151,7 @@ jobs:
           set -o pipefail
           declare -A running
           for target in $TARGETS; do
-            (cargo +"$NIGHTLY" fuzz run --fuzz-dir crates/testing/fuzz "$target" -- -close_fd_mask=1 -max_total_time=300 2>&1 \
+            (cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz "$target" -- -close_fd_mask=1 -max_total_time=300 2>&1 \
               | sed -u "s/^/$target: /") &
             running[$target]=$!
           done

@@ -46,7 +46,7 @@ use tokio::{
     runtime::Runtime,
 };
 
-use crate::port_registry::bind_tokio_listener;
+use crate::{port_registry::bind_tokio_listener, threads::ended_cleanly};
 
 /// Response configuration used by the backend thread.
 #[derive(Clone)]
@@ -489,10 +489,8 @@ impl RawH2ResponseBackend {
             // class that motivated `port_registry` in the first place.
             // The thread polls `stop` every ≤500 ms inside its accept
             // loop; we cap the wait conservatively in case it races
-            // a long blocking syscall, and surface a panic payload.
-            if let Err(err) = t.join() {
-                eprintln!("raw h2 response backend thread panicked during shutdown: {err:?}");
-            }
+            // a long blocking syscall.
+            ended_cleanly("RawH2ResponseBackend", t.join());
         }
     }
 }

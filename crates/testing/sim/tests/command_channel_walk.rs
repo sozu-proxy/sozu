@@ -1068,13 +1068,14 @@ impl Worker {
         }
         let _ = self.channel.readable();
         for _ in 0..PATIENCE {
+            let unread = self.channel.front_buf.available_data();
             if let Ok(request) = self.channel.read_message() {
                 self.read(request, main);
                 let answer = self.answer(main, rng);
                 self.queue.push_back(answer);
             } else if self.channel.readiness().is_readable() {
                 let _ = self.channel.readable();
-            } else {
+            } else if self.channel.front_buf.available_data() == unread {
                 return;
             }
         }

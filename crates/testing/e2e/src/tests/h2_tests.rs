@@ -23,13 +23,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::h2_flood_threshold_tests::pump_frames;
 use super::h2_utils::{
     H2_ERROR_ENHANCE_YOUR_CALM, H2_ERROR_FLOW_CONTROL_ERROR, H2_ERROR_FRAME_SIZE_ERROR,
-    H2_ERROR_NO_ERROR, H2_ERROR_REFUSED_STREAM, H2_FLAG_END_STREAM, H2_FRAME_GOAWAY, H2Frame,
-    collect_response_frames, contains_goaway, contains_goaway_with_error, contains_rst_stream,
-    extract_rst_streams, goaway_error_code, h2_handshake, headers_status_matches, log_frames,
-    parse_h2_frames, raw_h2_connection, raw_h2_connection_with_sni, read_all_available,
-    setup_h2_listener_only, setup_h2_test, stream_status_matches, verify_sozu_alive,
+    H2_ERROR_NO_ERROR, H2_ERROR_REFUSED_STREAM, H2_FLAG_ACK, H2_FLAG_END_STREAM, H2_FRAME_GOAWAY,
+    H2_FRAME_PING, H2Frame, collect_response_frames, contains_goaway, contains_goaway_with_error,
+    contains_rst_stream, extract_rst_streams, goaway_error_code, h2_handshake,
+    headers_status_matches, log_frames, parse_h2_frames, raw_h2_connection,
+    raw_h2_connection_with_sni, read_all_available, setup_h2_listener_only, setup_h2_test,
+    stream_status_matches, verify_sozu_alive,
 };
 use crate::{
     mock::{
@@ -42,8 +44,10 @@ use crate::{
         },
     },
     port_registry::{attach_reserved_https_listener, bind_std_listener, bind_tokio_listener},
+    sched::{current_tid, run_queue_delay},
     sozu::worker::Worker,
     tests::{State, provide_port, repeat_until_error_or, tests::create_local_address},
+    threads::ended_cleanly,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::{Response, body::Bytes, service::service_fn};
@@ -144,9 +148,7 @@ impl DisconnectingBackend {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             thread::sleep(Duration::from_millis(100));
-            if let Err(error) = thread.join() {
-                eprintln!("abrupt-close backend thread join failed: {error:?}");
-            }
+            ended_cleanly("DisconnectingBackend", thread.join());
         }
     }
 }
@@ -216,9 +218,7 @@ impl ContentLengthMismatchBackend {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             thread::sleep(Duration::from_millis(100));
-            if let Err(error) = thread.join() {
-                eprintln!("abrupt-close h2 backend thread join failed: {error:?}");
-            }
+            ended_cleanly("ContentLengthMismatchBackend", thread.join());
         }
     }
 }
@@ -2559,11 +2559,15 @@ fn test_h2_te_header_filtering() {
 /// HEADERS+RST_STREAM pairs in a single batched write. Sozu must detect the
 /// flood and respond with GOAWAY(ENHANCE_YOUR_CALM).
 ///
-/// Batched-write pattern (2026-04-25): the pairs go out in one write and the
-/// test then reads deterministically; the detector has the full evidence by
-/// the time we switch modes. Writing them one-by-one with a blanket sleep
-/// raced the server's GOAWAY+FIN against the client's next write (`Broken
-/// pipe`). Every pair is a pre-response reset, so the cap that trips is the
+/// Batched-write pattern (2026-04-25): the pairs go out in one write, so the
+/// client never writes behind the GOAWAY and FIN of the server (`Broken
+/// pipe`). A PING follows them, and the client reads until a GOAWAY or the
+/// acknowledgement of that PING, not for a fixed duration. The pairs take a
+/// debug worker about 0.2 s of CPU, which it can wait several seconds for on a
+/// loaded host. The budget of a worker that answers nothing leaves that wait
+/// out.
+///
+/// Every pair is a pre-response reset, so the cap that trips is the
 /// Rapid Reset one (`h2_max_rst_stream_abusive_lifetime`, 1000, with more
 /// than half of the opened streams reset), well before the per-window
 /// counter (`H2FloodConfig::max_rst_stream_per_window`, 2000).
@@ -2600,15 +2604,41 @@ fn try_h2_rapid_reset_triggers_goaway() -> State {
         batch.extend_from_slice(&H2Frame::headers(stream_id, header_block, true, true).encode());
         batch.extend_from_slice(&H2Frame::rst_stream(stream_id, 0x8).encode()); // CANCEL
     }
+    // Sōzu acknowledges this PING only if it went through every pair without
+    // ending the connection.
+    batch.extend_from_slice(&H2Frame::ping(*b"no limit").encode());
     let write_ok = tls.write_all(&batch).and_then(|_| tls.flush()).is_ok();
     if !write_ok {
         println!("H2 Rapid Reset - batched write failed (peer closed mid-write — valid)");
     }
 
-    // Read response — expect GOAWAY with ENHANCE_YOUR_CALM
-    thread::sleep(Duration::from_millis(500));
-    let response_data = read_all_available(&mut tls, Duration::from_secs(2));
-    let frames = parse_h2_frames(&response_data);
+    // A worker that goes on answers in one of two ways: GOAWAY, or the
+    // acknowledgement of the PING.
+    let answered = |frames: &[(u8, u8, u32, Vec<u8>)]| {
+        contains_goaway(frames)
+            || frames
+                .iter()
+                .any(|(ft, fl, _, _)| *ft == H2_FRAME_PING && *fl & H2_FLAG_ACK != 0)
+    };
+    // Where the two waits overlap, that time is taken out twice, which only
+    // gives a stuck worker longer.
+    let threads = [current_tid(), worker.server_tid];
+    let (sent_at, waited_before) = (Instant::now(), run_queue_delay(&threads));
+    let mut carry = Vec::new();
+    let mut frames = Vec::new();
+    while !answered(&frames)
+        && sent_at
+            .elapsed()
+            .saturating_sub(run_queue_delay(&threads).saturating_sub(waited_before))
+            < Duration::from_millis(2500)
+    {
+        let (slice, slice_start) = (Duration::from_millis(100), Instant::now());
+        frames.extend(pump_frames(&mut tls, &mut carry, slice, answered));
+        // Back early without an answer: the connection has ended.
+        if !answered(&frames) && slice_start.elapsed() < slice {
+            break;
+        }
+    }
 
     println!("H2 Rapid Reset - received {} frames", frames.len());
     for (i, (ft, fl, sid, payload)) in frames.iter().enumerate() {
@@ -5019,7 +5049,7 @@ impl ChunkedBodyValidationBackend {
     fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            ended_cleanly("ChunkedBodyValidationBackend", thread.join());
         }
     }
 }
@@ -5741,7 +5771,7 @@ fn try_h2_to_h1_interims_and_final_in_one_write(interims: &[u16]) -> State {
 
     let still_alive = verify_sozu_alive(front_port);
     stop.store(true, Ordering::Relaxed);
-    let _ = backend.join();
+    ended_cleanly("the backend", backend.join());
     worker.soft_stop();
     let _ = worker.wait_for_server_stop();
 
@@ -8525,7 +8555,7 @@ fn try_h2_default_answer_502_spares_other_streams() -> State {
 
     drop(tls);
     stop.store(true, Ordering::Relaxed);
-    let _ = closer.join();
+    ended_cleanly("closing backend", closer.join());
     worker.soft_stop();
     let success = worker.wait_for_server_stop();
     for backend in backends.iter_mut() {
@@ -9002,9 +9032,7 @@ impl AbruptCloseH2Backend {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             thread::sleep(Duration::from_millis(100));
-            if let Err(error) = thread.join() {
-                eprintln!("abrupt-close h2 backend thread join failed: {error:?}");
-            }
+            ended_cleanly("AbruptCloseH2Backend", thread.join());
         }
     }
 }

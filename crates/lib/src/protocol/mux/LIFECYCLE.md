@@ -300,13 +300,17 @@ Declared in `h2.rs` (`pub enum H2State`):
   (`ConnectionH2::end_discard`), also when its last octets come in the same
   read, as they do over TLS: the rest of the frame never comes, and the other
   streams of a client that only ended its side have their answers to receive.
+  A DATA frame whose stream is removed once that end was read
+  (`ConnectionH2::remove_dead_stream`) is over as soon as it is dropped, because
+  no read is left to find it cut.
   Pinned by
   `a_discarded_field_block_still_in_flight_does_not_spin_the_loop_to_its_limit`,
   `a_discard_with_nothing_to_flush_withdraws_the_write_interest`,
   `a_discard_with_tls_records_pending_keeps_the_write_interest`,
   `the_end_of_a_discard_raises_the_write_interest_its_pass_withdrew`,
-  `a_client_that_ends_inside_a_dropped_frame_has_its_other_answers` and
-  `a_dropped_frame_ends_with_the_last_octets_of_a_tls_client`.
+  `a_client_that_ends_inside_a_dropped_frame_has_its_other_answers`,
+  `a_dropped_frame_ends_with_the_last_octets_of_a_tls_client` and
+  `a_frame_that_is_dropped_behind_the_end_of_its_client_is_over`.
 - **Discard does not skip HPACK.** HPACK field-compression state is scoped to
   the *connection* (RFC 9113 §4.3), not the stream, so the bytes `Discard`
   drops on a refused stream are still a field block the peer's encoder has

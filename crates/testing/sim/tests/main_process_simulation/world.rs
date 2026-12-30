@@ -34,8 +34,8 @@ use crate::{
         is_inheritable,
     },
     objects::{
-        active_listeners, assert_same, clusters, hashes, is_about_listener, label, object, rules,
-        whole,
+        Listener, active_listeners, assert_same, clusters, hashes, is_about_listener, label,
+        object, rules, whole,
     },
     trail::Trail,
     worker::{Exit, Worker, bound_sockets, identities, open_sockets, read_all},
@@ -143,6 +143,14 @@ impl Client {
     }
 }
 
+/// What the main process had when it began to read what its clients ask in a turn.
+struct Reading {
+    /// How many orders it had accepted.
+    earlier_orders: usize,
+    /// The listeners that accept traffic in each configuration that it has had since.
+    always_active: BTreeSet<Listener>,
+}
+
 pub struct World {
     pub machine: Rc<Machine>,
     pub hub: CommandHub,
@@ -172,6 +180,9 @@ pub struct World {
     /// The workers that the main process finds dead as it reads the orders of this turn,
     /// and that it had to take for alive until then.
     unproven: BTreeSet<WorkerId>,
+    /// The workers whose link the main process that left in this turn had closed. The
+    /// new one closes it again, and is owed nothing.
+    closed: BTreeSet<WorkerId>,
     /// Until when the main process launches no worker by itself.
     pause: Option<Duration>,
     /// How many pauses in a row are due to workers that could not start.
@@ -185,6 +196,8 @@ pub struct World {
     fates: Vec<Fate>,
     /// How many of these it had learnt before this turn.
     earlier_fates: usize,
+    /// `None` between two turns.
+    reading: Option<Reading>,
     /// What the clients that listen were told in this turn.
     heard: Vec<(usize, Response)>,
     /// The workers that a client had replaced since the last rest, and how many
@@ -262,12 +275,14 @@ impl World {
             dying: BTreeSet::new(),
             cut_off: BTreeSet::new(),
             unproven: BTreeSet::new(),
+            closed: BTreeSet::new(),
             pause: None,
             false_starts: 0,
             were_there: BTreeSet::new(),
             were_kept: BTreeSet::new(),
             fates: Vec::new(),
             earlier_fates: 0,
+            reading: None,
             heard: Vec::new(),
             upkeep: BTreeSet::new(),
             upgraded: BTreeMap::new(),
@@ -366,7 +381,22 @@ impl World {
     /// The main process accepts an order at the time `now`.
     fn push(&mut self, kind: Kind, requests: Vec<Request>, now: Duration) -> usize {
         self.has_moved = true;
-        self.history.push(kind, requests, now, self.timeout)
+        let order = self.history.push(kind, requests, now, self.timeout);
+        if let Some(reading) = &mut self.reading {
+            let active = active_listeners(&self.history.state);
+            reading
+                .always_active
+                .retain(|listener| active.contains(listener));
+        }
+        order
+    }
+
+    /// The main process is about to read what its clients ask in this turn.
+    fn begin_reading(&mut self) {
+        self.reading = Some(Reading {
+            earlier_orders: self.history.orders.len(),
+            always_active: active_listeners(&self.history.state),
+        });
     }
 
     /// The main process is about to load the saved state that holds `requests`. It loses
@@ -411,6 +441,8 @@ impl World {
         self.doubts = std::mem::replace(&mut self.unsettled, self.hub.unsettled());
         self.check_pace(began);
         self.conclude(began, false);
+        self.closed.clear();
+        self.begin_reading();
         let successor = (flow == ControlFlow::Break(true)).then(|| self.replace_main());
         for fd in self.machine.handed_over.take() {
             // It is closed when its client has left since.
@@ -440,6 +472,7 @@ impl World {
             self.check_count();
         }
         self.collect();
+        self.reading = None;
         self.tell_events();
         self.machine.is_stopping.set(self.stop.is_some());
         if flow == ControlFlow::Break(false) {
@@ -484,6 +517,9 @@ impl World {
             "the main process is replaced while it is told to stop"
         );
         assert_eq!(self.hub.boot_generation, old.boot_generation + 1);
+        let sessions = old.workers.values();
+        let closed = sessions.filter(|session| session.channel_close_handled);
+        self.closed = closed.map(|session| session.id).collect();
         close_descriptors(&mut old);
         let is_busy = self.history.open_entries().next().is_some();
         sometimes!(is_busy, MAIN_UPGRADED);
@@ -696,9 +732,9 @@ impl World {
             }
             RequestType::UpgradeWorker(_) if self.stop.is_some() => return Waiting::TurnedAway,
             RequestType::UpgradeWorker(worker) => {
-                if self.doubts.upgrades_to_retry.contains(worker) {
+                if let Some(replacement) = self.doubts.unfenced_replacements.get(worker) {
                     // It looks for the replacement that it had to kill.
-                    self.unproven.clear();
+                    self.unproven.remove(replacement);
                 }
                 return Waiting::Upgrade(self.upgrade_of(*worker, now));
             }
@@ -862,7 +898,8 @@ impl World {
             // It reads the last answers first. It sees the end in its next turn, or at
             // once if it had something to write to this worker.
             let has_spoken = !is_unread && std::mem::take(&mut worker.has_spoken);
-            if !session.channel_close_handled && (!is_gone || is_unread || has_spoken) {
+            let is_closed = session.channel_close_handled || self.closed.contains(&session.id);
+            if !is_closed && (!is_gone || is_unread || has_spoken) {
                 open.insert(number);
             }
             for order in &self.history.orders[first..] {
@@ -1067,29 +1104,47 @@ impl World {
             });
             old.told_to_listen.is_some() && orders.all(|order| old.done.contains(order))
         } else {
-            let mut wanted = active_listeners(&self.hub.state);
-            // It may still be at the orders that it was launched with, or the main process
-            // may not have sent it yet some that it accepted.
-            let launched_with = old.inbox.iter().filter_map(|order| {
-                let (_, task, _) = parts_of(&order.id);
-                let request = order.content.request_type.as_ref();
-                request.filter(|_| self.tasks[&task] != Task::Upkeep)
-            });
-            let due = old.due.iter();
-            let due = due.map(|entry| self.history.entries[*entry].request());
-            for request in launched_with.chain(due) {
-                if let RequestType::ActivateListener(activate) = request {
-                    wanted.remove(&(activate.proxy, activate.listener_key()));
-                }
-            }
-            // The main process may not know that it died.
-            !old.is_running() || old.paused.is_none() && old.missing(&wanted).is_empty()
+            self.serves(old)
         };
         assert!(
             serves,
             "a client is told that worker {} serves, and it does not: {message}",
             old.id
         );
+    }
+
+    /// Whether the main process, which did not ask the worker `old` to listen again, could
+    /// say in this turn that it serves.
+    ///
+    /// The model does not know between which orders of the turn it decided so. It holds it
+    /// only to the listeners that were active all along. An order of this turn that
+    /// activates one of these changes nothing, and is no excuse.
+    fn serves(&self, old: &Worker) -> bool {
+        let reading = self.reading.as_ref();
+        let reading = reading.expect("the listeners of this turn were not recorded");
+        let mut wanted = reading.always_active.clone();
+        // It may still be at the orders that it was launched with, or the main process
+        // may not have sent it yet some that it accepted.
+        let received = old.inbox.iter().filter_map(|order| {
+            let (_, task, _) = parts_of(&order.id);
+            // The main process undoes nothing by activating a listener.
+            let is_earlier = matches!(
+                self.tasks[&task],
+                Task::Order(order) if order < reading.earlier_orders
+            );
+            order.content.request_type.as_ref().filter(|_| is_earlier)
+        });
+        let earlier = &self.history.orders[..reading.earlier_orders];
+        let earlier = earlier.last().map_or(0, |order| order.entries.end);
+        let due = old.due.iter().filter(|entry| **entry < earlier);
+        let due = due.map(|entry| self.history.entries[*entry].request());
+        for request in received.chain(due) {
+            if let RequestType::ActivateListener(activate) = request {
+                wanted.remove(&(activate.proxy, activate.listener_key()));
+            }
+        }
+        // The main process may not know that it died.
+        !old.is_running() || old.paused.is_none() && old.missing(&wanted).is_empty()
     }
 
     /// The main process keeps none of the listening sockets that a worker gave, and leaves
@@ -1866,4 +1921,172 @@ pub fn parts_of(order: &str) -> (WorkerId, usize, usize) {
         part().parse().expect("the number of a task"),
         part().parse().expect("the index of an entry"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use sozu_command_lib::proto::command::{
+        ActivateListener, DeactivateListener, HttpListenerConfig, ListenerType, SocketAddress,
+        WorkerRequest,
+    };
+
+    use super::*;
+
+    fn address() -> SocketAddress {
+        SocketAddress::new_v4(127, 0, 0, 1, 80)
+    }
+
+    fn activate() -> Request {
+        let activate = ActivateListener {
+            address: address(),
+            proxy: ListenerType::Http.into(),
+            ..Default::default()
+        };
+        RequestType::ActivateListener(activate).into()
+    }
+
+    fn deactivate() -> Request {
+        let deactivate = DeactivateListener {
+            address: address(),
+            proxy: ListenerType::Http.into(),
+            ..Default::default()
+        };
+        RequestType::DeactivateListener(deactivate).into()
+    }
+
+    /// A main process whose only listener accepts traffic if `is_active`, in a turn that
+    /// begins, and a worker that gave the socket of this listener and did not take it back.
+    fn world_with_a_deaf_worker(is_active: bool) -> (World, Worker) {
+        let mut world = World::new(&mut Rng::new(0));
+        let mut state = ConfigState::default();
+        let listener = HttpListenerConfig {
+            address: address(),
+            ..Default::default()
+        };
+        let add = RequestType::AddHttpListener(listener);
+        state.dispatch(&add.into()).expect("a new listener");
+        state.dispatch(&activate()).expect("a known listener");
+        let mut worker = {
+            let mut workers = world.machine.workers.borrow_mut();
+            workers.pop_first().expect("a worker").1
+        };
+        worker.state = state.clone();
+        worker.sockets.clear();
+        worker.inbox.clear();
+        worker.due.clear();
+        if !is_active {
+            state.dispatch(&deactivate()).expect("a known listener");
+        }
+        world.history = History::default();
+        world.history.state = state;
+        world.begin_reading();
+        (world, worker)
+    }
+
+    /// The main process accepts `request`. Returns the order, and its only entry.
+    fn accept(world: &mut World, request: Request) -> (usize, usize) {
+        let order = world.push(Kind::Change, vec![request], Duration::ZERO);
+        (order, world.history.orders[order].entries.start)
+    }
+
+    #[test]
+    fn a_worker_without_the_socket_of_an_active_listener_does_not_serve() {
+        let (world, worker) = world_with_a_deaf_worker(true);
+        assert!(!world.serves(&worker), "nobody asked it to listen again");
+
+        let (world, mut worker) = world_with_a_deaf_worker(false);
+        assert!(world.serves(&worker), "there is nothing to listen on");
+        worker.paused = Some("a handoff".to_owned());
+        assert!(
+            !world.serves(&worker),
+            "it accepts nothing until it resumes"
+        );
+    }
+
+    #[test]
+    fn a_worker_that_is_due_an_activation_serves() {
+        let (mut world, mut worker) = world_with_a_deaf_worker(false);
+        let (order, entry) = accept(&mut world, activate());
+        world.begin_reading();
+        assert!(!world.serves(&worker), "the worker is due nothing");
+        worker.due.push_back(entry);
+        assert!(world.serves(&worker), "it has yet to be sent the order");
+
+        worker.due.clear();
+        let task = world.next_task;
+        worker.inbox.push_back(WorkerRequest {
+            id: format!("{}-{task}-0", worker.id),
+            content: activate(),
+        });
+        world.tasks.insert(task, Task::Order(order));
+        assert!(world.serves(&worker), "it has yet to do the order");
+        world.tasks.insert(task, Task::Upkeep);
+        assert!(!world.serves(&worker), "it has yet to listen again");
+    }
+
+    #[test]
+    fn an_order_of_this_turn_excuses_a_worker_only_if_it_changes_the_listener() {
+        let (mut world, mut worker) = world_with_a_deaf_worker(true);
+        let (order, entry) = accept(&mut world, activate());
+        worker.due.push_back(entry);
+        assert!(!world.serves(&worker), "the listener was active before");
+
+        worker.due.clear();
+        let task = world.next_task;
+        worker.inbox.push_back(WorkerRequest {
+            id: format!("{}-{task}-0", worker.id),
+            content: activate(),
+        });
+        world.tasks.insert(task, Task::Order(order));
+        assert!(!world.serves(&worker), "the same, once it is sent");
+
+        accept(&mut world, deactivate());
+        accept(&mut world, activate());
+        assert!(world.serves(&worker), "it may have been decided in between");
+
+        let (mut world, worker) = world_with_a_deaf_worker(false);
+        accept(&mut world, activate());
+        assert!(world.serves(&worker), "it may have been decided before");
+    }
+
+    #[test]
+    fn a_retry_finds_only_the_replacement_of_its_worker() {
+        let mut world = World::new(&mut Rng::new(0));
+        world.unproven = BTreeSet::from([7]);
+        world.doubts.upgrades_to_retry = BTreeSet::from([0, 2]);
+        world.doubts.unfenced_replacements = BTreeMap::from([(0, 7)]);
+        let mut may_be_refused = |worker| {
+            let request = RequestType::UpgradeWorker(worker).into();
+            match world.main_treats(request, false, Duration::ZERO) {
+                Waiting::Upgrade(upgrade) => upgrade.may_be_refused,
+                _ => panic!("the client waits for its upgrade"),
+            }
+        };
+        assert!(may_be_refused(2), "nobody looked for worker 7 yet");
+        assert!(!may_be_refused(0), "it finds that worker 7 is dead");
+        assert!(!may_be_refused(2), "worker 7 is known to be dead");
+    }
+
+    #[test]
+    fn a_worker_whose_link_was_closed_before_a_main_upgrade_owes_nothing() {
+        let mut world = World::new(&mut Rng::new(0));
+        let (order, entry) = accept(&mut world, activate());
+        let task = world.next_task;
+        world.history.orders[order].task = Some(task);
+        world.tasks.insert(task, Task::Order(order));
+        world.ask_workers(order, &BTreeSet::new());
+        let owes = |world: &World, id: WorkerId| {
+            let number = world.machine.number(id);
+            let reception = &world.history.entries[entry].asked[&number];
+            reception.heard().is_none()
+        };
+        let ids: Vec<_> = world.hub.workers.values().map(|s| s.id).collect();
+        assert!(!ids.is_empty(), "there are workers");
+        assert!(ids.iter().all(|id| owes(&world, *id)), "all were asked");
+
+        world.closed.insert(ids[0]);
+        world.ask_workers(order + 1, &BTreeSet::new());
+        assert!(!owes(&world, ids[0]), "the main process gave its answer up");
+        assert!(ids[1..].iter().all(|id| owes(&world, *id)), "it alone left");
+    }
 }

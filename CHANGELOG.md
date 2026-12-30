@@ -8,11 +8,17 @@
 
 - A worker that dies, or that takes longer than `worker_timeout`, while it applies the configuration file at the start of Sōzu no longer makes the main process forget the listeners and the frontends of that file. From 2.3.0 to 2.3.8, when no other worker had accepted them in time, the worker that replaced a dead one served nothing, and a worker that was only slow served frontends that no command could remove and that made each `sozu reload` fail with `Could not add route`. The main process now undoes at the start what a worker refused and none accepted, and logs how many entries it keeps that no worker confirmed. It also keeps what `saved_state` holds when a worker dies, but still undoes the entries of that file that no worker answers in time.
 
+<!-- changelog-slot:order-behind-a-refused-frame -->
+
+### Fixed
+
+- A worker reads the orders that reach it together with a frame that it refuses, because its length is shorter than the length prefix or because it does not decode. It dropped the refused frame, then left the orders behind it in its buffer until the main process sent something else: they got no answer, and were applied late. Only the main process writes to a worker, and none of its versions is known to write such a frame. The orders behind a short length are affected since 2.0.0, those behind a frame that does not decode since 2.3.0.
+
 <!-- changelog-slot:worker-starts-without-a-listener -->
 
 ### Fixed
 
-- A worker starts from a state that holds a frontend or a certificate whose listener was removed, and gives them to the listener when it is back. In 2.3.8, after `sozu listener <protocol> remove`, a new worker stopped with `found no listener at <address>`: `sozu upgrade` could not replace a worker, and one that died was not replaced as long as the listener was missing.
+- A worker starts from a state that holds a frontend or a certificate whose listener was removed, and gives them to the listener when it is back. In 2.3.8, after `sozu listener <protocol> remove`, a new worker stopped with `found no listener at <address>`: `sozu upgrade` could not replace a worker, and one that died was not replaced as long as the listener was missing
 
 <!-- changelog-slot:goaway-of-an-idle-client -->
 
@@ -1089,7 +1095,7 @@
 
 ### Fixed
 
-- An HTTP/2 client gets its other answers when it ends its side of the connection in the middle of a frame that Sōzu drops. Sōzu drops what still comes for a request that it has reset, such as the rest of an upload whose response was cut, and sends nothing until that frame is over. It waited for the rest of the frame, which never came, and kept the connection for a minute with the default timeouts, also when the client had left.
+- An HTTP/2 client gets its other answers when it ends its side of the connection in the middle of a frame that Sōzu drops. Sōzu drops what still comes for a request that it has reset, such as the rest of an upload whose response was cut, and sends nothing until that frame is over. It waited for the rest of the frame, which never came, and kept the connection for a minute with the default timeouts, also when the client had left. It waited as well when it reset the request only after the client had ended its side, because the backend died in the middle of the response for instance.
 
 <!-- changelog-slot:refused-by-a-backend-that-leaves -->
 

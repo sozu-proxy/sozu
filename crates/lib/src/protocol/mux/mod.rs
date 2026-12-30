@@ -18181,6 +18181,77 @@ mod tests {
         assert!(!h2_stream_data(&received, 3).is_empty(), "the whole page");
     }
 
+    /// The client can also end its connection first, in the middle of a frame that
+    /// Sōzu still wants, and the request can be reset behind that end: here its
+    /// backend dies in the middle of its answer. The rest of the frame is then
+    /// dropped, and no read is left to find that it never comes.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::skip_orphaned_data_payload`, drop the call
+    /// to `ConnectionH2::end_discard`.
+    #[test]
+    fn a_frame_that_is_dropped_behind_the_end_of_its_client_is_over() {
+        const BACKEND: Token = Token(1);
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut client) = h2_mux_past_preface(&pool);
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let mut requests = h2_get_frame(&mut encoder, 1, b"/upload");
+        requests[4] &= !parser::FLAG_END_STREAM;
+        requests.extend(h2_get_frame(&mut encoder, 3, b"/page"));
+        let slots = read_h2_requests(&mut mux, &mut client, &requests, 2);
+        let mut backend = link_to_new_h1_backend(&mut mux, slots[0], BACKEND);
+        backend_reads_request(&mut mux, &mut backend, "/upload");
+
+        // A hundred octets of DATA, of which ten arrive before the end of the client.
+        let mut upload = vec![0, 0, 100, 0, 0, 0, 0, 0, 1];
+        upload.resize(9 + 10, b'd');
+        deliver(&mut mux, Token(0), &mut client, &upload);
+        ready_pass(&mut mux);
+        half_close(&mut mux, &client);
+        let result = counted_ready_pass(&mut mux);
+        assert_eq!(result, (SessionResult::Continue, 0), "an answer is due");
+        assert!(
+            !mux.frontend.has_unread_input() && !mux.frontend.is_discarding(),
+            "premise: the end is read, and the frame is not dropped yet"
+        );
+
+        let cut = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nbody";
+        deliver_to_backend(&mut mux, BACKEND, &mut backend, cut);
+        backend
+            .shutdown(std::net::Shutdown::Both)
+            .expect("the backend must close");
+        mux.update_readiness(BACKEND, Ready::READABLE | Ready::HUP);
+        mux.update_readiness(Token(0), Ready::WRITABLE);
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while h2_reset_codes(&received, 1).is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "premise: the upload must be reset"
+            );
+            assert_eq!(counted_ready_pass(&mut mux), (SessionResult::Continue, 0));
+            drain_into(&mut client, &mut received);
+        }
+
+        answer_with_a_page(&mut mux, slots[1]);
+        mux.update_readiness(Token(0), Ready::WRITABLE);
+        assert_eq!(
+            counted_ready_pass(&mut mux),
+            (SessionResult::Close, 0),
+            "the page is sent, and nothing else is due"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !h2_stream_ended(&received, 3) {
+            assert!(
+                Instant::now() < deadline,
+                "the client must have its answer, got {:?}",
+                h2_frames(&received)
+            );
+            drain_into(&mut client, &mut received);
+        }
+        assert!(!h2_stream_data(&received, 3).is_empty(), "the whole page");
+    }
+
     /// The same end over TLS, where one read answers the last octets of the
     /// client together with its `close_notify`. Those octets were taken for a
     /// frame under way, whose rest was waited for.

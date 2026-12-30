@@ -90,6 +90,15 @@ note = "a worker that stops forgot that a half-closed client had more to read: t
 
 [[seed]]
 harness = "http_session_sim"
+seed = "0xa00000caa"
+steps = 400
+moonpool = "0.9.0"
+commit = "ff1c43940"
+issue = "https://github.com/sozu-proxy/sozu/pull/2219"
+note = "a client half-closed inside an upload that was then reset: its other answers never left"
+
+[[seed]]
+harness = "http_session_sim"
 seed = "0x2187129e1"
 steps = 400
 moonpool = "0.9.0"
@@ -144,6 +153,24 @@ note = "a window shut on an answer that left little by little: the worker counts
 
 [[seed]]
 harness = "http_session_sim"
+seed = "0xa000009a7"
+steps = 400
+moonpool = "0.9.0"
+commit = "ff1c43940"
+issue = "https://github.com/sozu-proxy/sozu/pull/2214"
+note = "a client with a full socket took the end in the turn that closed it: the model had yet to note why"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0xa00000965"
+steps = 400
+moonpool = "0.9.0"
+commit = "ff1c43940"
+issue = "https://github.com/sozu-proxy/sozu/pull/2214"
+note = "two 100 in a row from an HTTP/2 backend: the worker sends one, and the model waited for both"
+
+[[seed]]
+harness = "http_session_sim"
 seed = "0x2cb419526"
 steps = 400
 moonpool = "0.9.0"
@@ -168,3 +195,30 @@ moonpool = "0.9.0"
 commit = "65d2180ca"
 issue = "https://github.com/sozu-proxy/sozu/issues/2202"
 note = "the model forgot that a worker kept after an upgrade had yet to be sent its new listeners"
+
+[[seed]]
+harness = "main_process_simulation"
+seed = "3004717"
+steps = 400
+moonpool = "0.9.0"
+commit = "f250ec10b"
+issue = "https://github.com/sozu-proxy/sozu/issues/2202"
+note = "the model took any retry of an upgrade for the one that finds a replacement dead: it can be refused"
+
+[[seed]]
+harness = "main_process_simulation"
+seed = "3001426"
+steps = 400
+moonpool = "0.9.0"
+commit = "f250ec10b"
+issue = "https://github.com/sozu-proxy/sozu/issues/2202"
+note = "a refused retry taken for the one that finds a replacement dead, with listeners handed over in batches"
+
+[[seed]]
+harness = "main_process_simulation"
+seed = "3003076"
+steps = 400
+moonpool = "0.9.0"
+commit = "f250ec10b"
+issue = "https://github.com/sozu-proxy/sozu/issues/2202"
+note = "the model forgot that the main process had closed the link of a worker before it was replaced"

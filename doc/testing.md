@@ -278,7 +278,8 @@ Notes:
 ## 3. Running the suites
 
 All commands assume `protoc` is installed and the `1.98.0` toolchain pinned by
-`rust-toolchain` (CI exercises stable/beta/nightly on top of that).
+`rust-toolchain`. CI also builds and tests with stable, beta and nightly: `RUSTUP_TOOLCHAIN=beta` before
+a command does it locally, and wins over the file.
 
 ### Full local validation chain
 
@@ -310,8 +311,8 @@ The whole matrix costs about four hours of machines, so CI runs it once per chan
 
 A pull request can therefore be green and fail in the queue, on another crypto provider or another toolchain for
 example, or on a `Dockerfile` that does not build. The queue then takes it out, and the failed job is in the run of
-the `merge_group` event. To see such a failure before the queue does, run the cell locally with its flags, which are
-in the matrix of `pipeline-full`, or `docker build .`.
+the `merge_group` event. To see such a failure before the queue does, run the cell locally with its flags and its
+toolchain (`RUSTUP_TOOLCHAIN`), which are in the matrix of `pipeline-full`, or `docker build .`.
 The first link of the image with link-time optimisation is on the push to `main`. A failure there leaves that commit
 without an image on Docker Hub, and `docker build .` reproduces it.
 `Parity (tests)` holds a pull request to the jobs it has. They repeat all the tests of the initial state but sixteen,
@@ -928,8 +929,7 @@ cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_kawa_h1
 ```
 
 **CI.** The dedicated `fuzz` job (`.github/workflows/ci.yml`; nightly
-toolchain — cargo-fuzz requires it — at the date that `NIGHTLY` pins there and in
-`simulation-sweep.yml`; a comment in `ci.yml` says why and when to move it) installs `cargo-fuzz` and runs the five
+toolchain — cargo-fuzz requires it) installs `cargo-fuzz` and runs the five
 wired targets — `fuzz_frame_parser`, `fuzz_hpack_decoder`,
 `fuzz_udp_flow`, `fuzz_tcp_clienthello`, and `fuzz_kawa_h1` — at the same time, for 300 s each, in every full run (§3),
 uploading any crash artefacts from `crates/testing/fuzz/artifacts/`. Its machine is an `x86_64`
@@ -1146,6 +1146,13 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   `aggregator.rs`. Setup helpers (`setup_sync_test`, `setup_async_test`,
   `create_local_address`, `repeat_until_error_or`) are in `crates/testing/e2e/src/tests/mod.rs`
   and `crates/testing/e2e/src/tests/tests.rs`.
+- **A thread that panics fails nothing by itself.** `Worker::wait_for_server_stop`
+  joins the server thread and panics with its message if it panicked. A mock that
+  joins its own thread passes the result to `ended_cleanly`
+  (`crates/testing/e2e/src/threads.rs`), which does the same and only prints the
+  message while the test already unwinds. A worker that is dropped without
+  `wait_for_server_stop`, a mock that detaches its thread, or a task that a mock
+  starts with `tokio::spawn` still panics unseen.
 - **A latency budget times the scheduler too.** A wall-clock budget on a round
   trip also counts the time each thread on its path spent runnable but waiting
   for a CPU, which on a loaded CI runner can exceed the budget alone. Compare
