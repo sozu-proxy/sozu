@@ -2295,12 +2295,16 @@ impl CommandHub {
         self.server.task_table.put_back(task);
     }
 
-    fn handle_finishing_task(&mut self, task_id: TaskId, task: TaskContainer, timed_out: bool) {
+    fn handle_finishing_task(&mut self, task_id: TaskId, mut task: TaskContainer, timed_out: bool) {
         debug!(
             "Task {}: {:?}",
             if timed_out { "timeout" } else { "finish" },
             task
         );
+        if timed_out {
+            let gatherer = task.job.get_gatherer();
+            self.server.task_table.workers_silent(task_id, gatherer);
+        }
         let client = &mut task
             .job
             .client_token()
@@ -12235,6 +12239,7 @@ pub(super) mod tests {
                             rollback: None,
                             author: None,
                             rollback_ticket: None,
+                            undo_on_silent: None,
                             runtime_only: true,
                         },
                     )),
@@ -12524,8 +12529,10 @@ pub(super) mod tests {
             "reverting A cannot bring the frontend back: B removed it"
         );
 
-        // Sweep 2: B runs out of time as well. Both orders are over.
+        // Sweep 2: B runs out of time as well. Both orders are over. In sweep 3, so are
+        // their undos, which the worker does not answer either.
         hub.finish_ready_tasks(deadline_b + Duration::from_secs(1));
+        hub.finish_ready_tasks(deadline_b + Duration::from_secs(100));
         assert!(
             hub.tasks.is_empty() && hub.server.queued_tasks.is_empty(),
             "both orders are over"
@@ -12640,6 +12647,8 @@ pub(super) mod tests {
         );
 
         hub.finish_ready_tasks(deadline_b + Duration::from_secs(1));
+        // So do the undos, which the worker does not answer either.
+        hub.finish_ready_tasks(deadline_b + Duration::from_secs(100));
         assert!(
             hub.tasks.is_empty() && hub.server.queued_tasks.is_empty(),
             "both orders are over"
@@ -12731,6 +12740,8 @@ pub(super) mod tests {
             "reverting the replayed entry cannot bring the frontend back: the live order removed it"
         );
         hub.finish_ready_tasks(deadline_b + Duration::from_secs(1));
+        // So do the undos, which the worker does not answer either.
+        hub.finish_ready_tasks(deadline_b + Duration::from_secs(100));
         assert!(
             hub.tasks.is_empty() && hub.server.queued_tasks.is_empty(),
             "both are over"

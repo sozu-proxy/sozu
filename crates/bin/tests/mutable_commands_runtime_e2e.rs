@@ -1580,8 +1580,11 @@ fn query_cluster_by_id_fails_when_a_stopped_worker_misses_the_deadline_then_reco
     );
 }
 
+/// The worker adds the frontend late, then removes it: the main process sent the undo
+/// behind the order. Its answer to the snapshot comes after both. A worker started from
+/// the state of the main process then serves the same.
 #[test]
-#[ignore = "process-level: stops the only owned worker, observes a late success, then reconciles with UpgradeWorker"]
+#[ignore = "process-level: stops the only owned worker, observes that it undoes its late success, then replaces it with UpgradeWorker"]
 fn zero_ack_timeout_rolls_back_main_state_and_worker_upgrade_reconciles_a_late_success() {
     let cluster_id = "zero-ack-timeout";
     let (mut instance, _backend, listener_address, frontend) =
@@ -1612,13 +1615,13 @@ fn zero_ack_timeout_rolls_back_main_state_and_worker_upgrade_reconciles_a_late_s
         divergent
             .iter()
             .filter(|(process, _)| process.as_str() != "main")
-            .all(|(_, cluster)| cluster.http_frontends.contains(&frontend)),
-        "the resumed worker must expose the accepted late-success residual"
+            .all(|(_, cluster)| !cluster.http_frontends.contains(&frontend)),
+        "the resumed worker must undo its late success"
     );
-    assert_eq!(
-        http_body(listener_address, HTTP_HOST).as_deref(),
-        Some("zero-ack\n"),
-        "the late worker success must be observable in real routing before recovery"
+    assert!(
+        http_response(listener_address, HTTP_HOST)
+            .is_some_and(|response| response.starts_with("HTTP/1.1 404")),
+        "real routing must follow the undo before the worker is replaced"
     );
 
     let response = send_raw(
@@ -1635,7 +1638,7 @@ fn zero_ack_timeout_rolls_back_main_state_and_worker_upgrade_reconciles_a_late_s
     );
     assert_ne!(
         replacement[0].1, stopped_pid,
-        "recovery must replace the divergent worker process"
+        "upgrade must replace the worker process"
     );
 
     let reconciled = cluster_snapshots(&mut instance, cluster_id);

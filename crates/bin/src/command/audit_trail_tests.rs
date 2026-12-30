@@ -142,9 +142,11 @@ impl Rig {
         }
     }
 
-    /// End every order: those the worker did not answer time out.
+    /// End every order: those the worker did not answer time out, then what it is told to
+    /// undo, which it does not answer either.
     fn end(&mut self) {
         let late = Instant::now() + Duration::from_secs(100_000);
+        self.hub.finish_ready_tasks(late);
         self.hub.finish_ready_tasks(late);
         assert_eq!(self.hub.live_task_count(), 0, "every order ended");
     }

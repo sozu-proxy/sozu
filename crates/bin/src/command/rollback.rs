@@ -52,6 +52,11 @@
 //! so its end says nothing about them. The ledger names them
 //! ([`Unwind::carriers`]), and the undo of the order is sent to them.
 //!
+//! It is also sent to the workers that had not answered the order when its time was over
+//! ([`Unwind::silent`]). The order is still on their channel, and the undo comes behind
+//! it: a worker that was only slow applies both. One that refuses the order refuses the
+//! undo too, in general, and this is no failure.
+//!
 //! Every order that registers here MUST settle, whether it is reverted or
 //! kept, or it holds back the reverts of every older order on its object for
 //! the life of the process. A task that is dropped without finishing releases
@@ -167,13 +172,11 @@ pub(super) fn compute_rollback(request: &RequestType) -> Option<Request> {
 /// never reverts; it is unreachable through the timeout path anyway, since
 /// `has_finished` is already true at `0 >= 0`.
 ///
-/// ACCEPTED RESIDUAL: a slow-but-healthy worker that applies the request and
-/// answers `Ok` AFTER the deadline is invisible — the task is off the in-flight
-/// queue and its late answer is dropped. The main process reverts while that
-/// worker keeps the frontend until it is replaced: a divergence that matches the
-/// `Failure` the client already received. A reload does not end it: the worker
-/// refuses the frontend that it has. The alternative permanently commits an
-/// entry no worker confirmed, which is strictly worse for this incident class.
+/// A slow-but-healthy worker applies the request AFTER the deadline, and its late
+/// answer is dropped. So the inverse goes to every worker that had not answered
+/// ([`Unwind::silent`]): it follows the request on their channel, and they end up
+/// without the entry, as the main process and the `Failure` that the client got say.
+/// Between the two the worker has the entry for a moment.
 ///
 /// The files that a cold start loads have no client: [`Origin`] says what undoes their
 /// entries.
@@ -211,6 +214,21 @@ struct Owed {
     verdict: Verdict,
     /// The workers that got the order from the state of the main process.
     carriers: Vec<WorkerId>,
+    /// The workers that had not answered the order when its time was over. It is still
+    /// on their channel, and they apply it as soon as they go on. Those of a newer order
+    /// that is undone are here too: this one is then undone on them after it. Absent from
+    /// the ledger of a main process that did not keep them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    silent: Vec<WorkerId>,
+}
+
+impl Owed {
+    /// The undo of this order is for `workers` too.
+    fn is_late_on(&mut self, workers: &[WorkerId]) {
+        self.silent.extend(workers);
+        self.silent.sort_unstable();
+        self.silent.dedup();
+    }
 }
 
 /// An inverse [`RollbackLedger::settle`] released, to be dispatched to the
@@ -224,6 +242,9 @@ pub(crate) struct Unwind {
     /// The workers that hold the order although none acknowledged it: they got it
     /// from the state of the main process while it was in flight.
     pub(crate) carriers: Vec<WorkerId>,
+    /// The workers that had not answered the order when its time was over, and that may
+    /// still apply it, or that undo a newer order on the same object.
+    pub(crate) silent: Vec<WorkerId>,
 }
 
 impl Unwind {
@@ -319,6 +340,7 @@ impl RollbackLedger {
             inverse,
             verdict: Verdict::Pending,
             carriers: Vec::new(),
+            silent: Vec::new(),
         });
         debug_assert_eq!(
             self.keys.len(),
@@ -372,7 +394,9 @@ impl RollbackLedger {
 
     /// Settle the claim an ended order holds, with the verdict of
     /// [`should_rollback_fanout`] as `revert`, and return the inverses that may
-    /// be dispatched to the main process state now, newest first.
+    /// be dispatched to the main process state now, newest first. `silent` names the
+    /// workers that had not answered the order: its undo is for them too, now or when it
+    /// is released.
     ///
     /// An order with no claim (no inverse, or received without one from the main
     /// process that this one replaced) reverts on its own.
@@ -381,9 +405,13 @@ impl RollbackLedger {
         ticket: Option<RollbackTicket>,
         inverse: Option<&Request>,
         revert: bool,
+        silent: &[WorkerId],
     ) -> Vec<Unwind> {
         match ticket {
-            Some(ticket) => self.settle(ticket, revert),
+            Some(ticket) => {
+                self.left_unanswered(ticket, silent);
+                self.settle(ticket, revert)
+            }
             None => inverse
                 .filter(|_| revert)
                 .map(|inverse| {
@@ -391,9 +419,19 @@ impl RollbackLedger {
                         inverse: inverse.clone().into(),
                         deferred: false,
                         carriers: Vec::new(),
+                        silent: silent.to_vec(),
                     }]
                 })
                 .unwrap_or_default(),
+        }
+    }
+
+    /// The order that holds `ticket` ends, and the workers `silent` have not answered it.
+    fn left_unanswered(&mut self, ticket: RollbackTicket, silent: &[WorkerId]) {
+        let stack = (self.keys.get(&ticket)).and_then(|key| self.stacks.get_mut(key));
+        let mut stack = stack.into_iter().flatten();
+        if let Some(owed) = stack.find(|owed| owed.ticket == ticket) {
+            owed.is_late_on(silent);
         }
     }
 
@@ -426,12 +464,17 @@ impl RollbackLedger {
         };
 
         // Walk from the newest order to the oldest. `blocked`: a newer order
-        // is still in flight. `superseded`: a newer order was kept.
+        // is still in flight. `superseded`: a newer order was kept. `late`: the
+        // workers that are told to undo a newer order. Such a worker may have
+        // refused that order because it had refused this one: only the undo of
+        // the oldest order leaves it with the object of the main process.
         let mut unwind = Vec::new();
         let mut resolved = vec![false; stack.len()];
         let mut blocked = false;
         let mut superseded = false;
-        for (index, owed) in stack.iter().enumerate().rev() {
+        let mut late = Vec::new();
+        for (index, owed) in stack.iter_mut().enumerate().rev() {
+            owed.is_late_on(&late);
             match owed.verdict {
                 Verdict::Pending => blocked = true,
                 Verdict::Keep => superseded = true,
@@ -439,10 +482,12 @@ impl RollbackLedger {
                 Verdict::Revert if blocked => {}
                 Verdict::Revert => {
                     resolved[index] = true;
+                    late.clone_from(&owed.silent);
                     unwind.extend(owed.inverse.clone().map(|inverse| Unwind {
                         inverse,
                         deferred: owed.ticket != ticket,
                         carriers: owed.carriers.clone(),
+                        silent: owed.silent.clone(),
                     }));
                 }
             }
@@ -622,6 +667,9 @@ pub(super) struct ScatteredEntry {
     /// of a main process that did not hand it over: the entry reverts on its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ticket: Option<RollbackTicket>,
+    /// the workers that have not answered, once the time of the task is over
+    #[serde(skip)]
+    silent: Vec<WorkerId>,
 }
 
 fn is_zero(count: &usize) -> bool {
@@ -748,7 +796,7 @@ impl PerEntryGatherer {
             // revert may have to wait for one.
             unwind.extend(
                 ledger
-                    .settle_order(entry.ticket, entry.rollback.as_ref(), revert)
+                    .settle_order(entry.ticket, entry.rollback.as_ref(), revert, &entry.silent)
                     .into_iter()
                     .map(|unwound| (entry, unwound)),
             );
@@ -815,6 +863,11 @@ impl Gatherer for PerEntryGatherer {
 
     fn on_worker_lost(&mut self, request_id: usize) {
         self.entries.entry(request_id).or_default().lost += 1;
+    }
+
+    fn on_worker_silent(&mut self, request_id: usize, worker_id: WorkerId) {
+        let entry = self.entries.entry(request_id).or_default();
+        entry.silent.push(worker_id);
     }
 
     fn has_finished(&self) -> bool {
@@ -1186,6 +1239,7 @@ mod tests {
                 inverse,
                 deferred,
                 carriers: Vec::new(),
+                silent: Vec::new(),
             }
             .note()
         };
@@ -1368,10 +1422,11 @@ pub(super) mod order_tests {
         proto::command::{
             ActivateListener, Cluster, DeactivateListener, HeaderMatchKind, HeaderPredicate,
             HttpListenerConfig, ListenerType, MetricDetail, MetricDetailStatus, PathRule,
-            RedirectPolicy, ReplaceHttpFrontend, RequestHttpFrontend, RequestTcpFrontend,
-            RequestUdpFrontend, Response, ResponseContent, ResponseStatus, RulePosition, RunState,
-            SetMetricDetail, SocketAddress, UpdateHttpListenerConfig, WorkerMetricDetailStatus,
-            WorkerRequest, WorkerResponse, request::RequestType, response_content::ContentType,
+            RedirectPolicy, RemoveListener, ReplaceHttpFrontend, RequestHttpFrontend,
+            RequestTcpFrontend, RequestUdpFrontend, Response, ResponseContent, ResponseStatus,
+            RulePosition, RunState, SetMetricDetail, SocketAddress, UpdateHttpListenerConfig,
+            WorkerMetricDetailStatus, WorkerRequest, WorkerResponse, request::RequestType,
+            response_content::ContentType,
         },
         ready::Ready,
         response::HttpFrontend,
@@ -2393,6 +2448,8 @@ pub(super) mod order_tests {
         assert_eq!(refused.len(), 1);
         main.answer_to(0, refused, ResponseStatus::Failure);
         main.wait(2 * TIMEOUT);
+        // The undo of the frontends, which it has yet to refuse, is not answered either.
+        main.wait(TIMEOUT + TICK);
 
         assert_eq!(main.hub.live_task_count(), 0);
         assert_eq!(main.hub.rollbacks.live_tickets(), 0);
@@ -2466,6 +2523,8 @@ pub(super) mod order_tests {
                 assert_eq!(orders.len(), 1, "{refused:?}");
                 main.answer_to(0, orders, ResponseStatus::Failure);
                 main.wait(2 * TIMEOUT);
+                // The undo of the frontend is not answered either.
+                main.wait(TIMEOUT + TICK);
 
                 assert_eq!(main.hub.live_task_count(), 0);
                 let state = &main.hub.state;
@@ -2601,6 +2660,8 @@ pub(super) mod order_tests {
             for _ in 0..12 {
                 main.wait(PER_ENTRY);
             }
+            // The undos are not answered either.
+            main.wait(TIMEOUT);
             assert_eq!(main.hub.live_task_count(), 0);
             assert_eq!(main.hub.rollbacks.live_tickets(), 0);
             assert_eq!(main.hub.state.http_listeners.len(), usize::from(!answers));
@@ -3113,7 +3174,8 @@ pub(super) mod order_tests {
     }
 
     /// A worker starts while a replacement is in flight, with the new frontend. When the
-    /// replacement is undone, this worker is told what the state did: the replacement by
+    /// replacement is undone, this worker is told what the state did, and so is the one that
+    /// never answered: the replacement by
     /// the old frontend, or its add when the new one went with its cluster, or the removal
     /// of the new one when the cluster of the old one went. The main process may be
     /// replaced in the meantime (sozu-proxy/sozu#2181).
@@ -3173,12 +3235,13 @@ pub(super) mod order_tests {
 
                     let context = format!("{gone:?} went, HTTPS: {https}");
                     assert_eq!(main.frontends(), left, "{context}");
-                    assert_eq!(asked(&mut main, 0), [], "{context}");
-                    let told: Vec<_> = asked(&mut main, 1)
-                        .into_iter()
-                        .map(|order| order.request_type)
-                        .collect();
-                    assert_eq!(told, std::slice::from_ref(&undone), "{context}");
+                    for worker in [0, 1] {
+                        let told: Vec<_> = asked(&mut main, worker)
+                            .into_iter()
+                            .map(|order| order.request_type)
+                            .collect();
+                        assert_eq!(told, std::slice::from_ref(&undone), "{context}");
+                    }
                     assert_eq!(main.hub.rollbacks.live_tickets(), 0, "{context}");
                 }
             }
@@ -3322,9 +3385,8 @@ pub(super) mod order_tests {
 
     /// A worker that starts while an order is in flight finds it in its first state,
     /// and nobody asks what it makes of the order. When the order is undone, it is on
-    /// that worker too, and on no other: the silent one never said it had it. The
-    /// undo goes on when the main process is replaced. An order that a worker
-    /// accepted stays on both.
+    /// that worker too, and on the silent one, which may still do it. The undo goes on
+    /// when the main process is replaced. An order that a worker accepted stays on both.
     ///
     /// TO SEE THIS RED: delete the call of [`RollbackLedger::worker_started`] in
     /// `Server::launch_worker_awaiting_status`
@@ -3354,7 +3416,9 @@ pub(super) mod order_tests {
                 main.wait(TIMEOUT + PER_ENTRY + TICK);
 
                 assert_eq!(main.frontends(), usize::from(accepted));
-                assert_eq!(asked(&mut main, 0), []);
+                let undo = [Request::from(remove("a.example.com"))];
+                let undone: &[_] = if accepted { &[] } else { &undo };
+                assert_eq!(asked(&mut main, 0), undone, "accepted: {accepted}");
                 if accepted {
                     assert_eq!(asked(&mut main, 1), []);
                     continue;
@@ -3371,9 +3435,10 @@ pub(super) mod order_tests {
     }
 
     /// A worker whose upgrade is aborted has to listen again on what the main state
-    /// holds active. An activation that nobody has answered yet is part of it: when it
-    /// is undone, that worker stops listening. The other orders in flight are not
-    /// undone there, since the worker was not given them again.
+    /// holds active. An activation that this worker refused, and that another one has not
+    /// answered yet, is part of it: when it is undone, that worker stops listening. The
+    /// other orders in flight are not undone there, since the worker refused them and was
+    /// not given them again. The one that said nothing is told to undo both.
     ///
     /// TO SEE THIS RED: delete the call of [`RollbackLedger::worker_listens`] in
     /// `Server::have_worker_listen` (`crates/bin/src/command/server.rs`), or have it
@@ -3381,12 +3446,13 @@ pub(super) mod order_tests {
     #[test]
     fn an_activation_is_undone_on_the_worker_made_to_listen_with_it() {
         let address = SocketAddress::new_v4(127, 0, 0, 1, 8080);
-        let mut main = Supervised::with_workers(1);
+        let mut main = Supervised::with_workers(2);
         main.order(RequestType::AddHttpListener(HttpListenerConfig {
             address,
             ..HttpListenerConfig::default()
         }));
         main.answer(0, ResponseStatus::Ok);
+        main.answer(1, ResponseStatus::Ok);
         let activation = RequestType::ActivateListener(ActivateListener {
             address,
             proxy: ListenerType::Http.into(),
@@ -3395,7 +3461,8 @@ pub(super) mod order_tests {
         });
         main.order(activation.to_owned());
         main.order(add("a.example.com"));
-        assert_eq!(asked(&mut main, 0).len(), 2, "they are never answered");
+        main.answer(0, ResponseStatus::Failure);
+        assert_eq!(asked(&mut main, 1).len(), 2, "they are never answered");
 
         let (server, client) = main.hub.get_client_mut(&main.client).expect("the client");
         upgrade_worker(server, client, 0);
@@ -3410,7 +3477,342 @@ pub(super) mod order_tests {
             to_scm: false,
             interface: None,
         });
+        let mut told = asked(&mut main, 1);
+        assert_eq!(told.len(), 2, "the silent worker undoes both");
+        told.retain(|order| *order != remove("a.example.com").into());
+        assert_eq!(told, [undo.to_owned().into()]);
         assert_eq!(asked(&mut main, 0), [undo.into()]);
+    }
+
+    /// When the main process is replaced, around the deadline of an order.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum HandOver {
+        Never,
+        BeforeTheDeadline,
+        /// From a main process that kept its ledger for itself.
+        BeforeTheDeadlineWithoutClaims,
+        AfterTheDeadline,
+    }
+
+    /// The first of two workers refuses an order, and the second one is late: the time of
+    /// the order is over before it reads it. It is told to undo it, behind it on the same
+    /// channel, whether the client sent the order alone, in a file to reload or in a saved
+    /// state, and when the main process is replaced. The first worker is told nothing. The
+    /// client hears once that its order failed, and the answers of the late worker change
+    /// nothing, whether it did the order or refused both.
+    ///
+    /// TO SEE THIS RED: delete the call of `TaskTable::workers_silent` in
+    /// `CommandHub::handle_finishing_task` (`crates/bin/src/command/server.rs`), or
+    /// answer no `silent` worker in the `None` arm of [`RollbackLedger::settle_order`].
+    #[test]
+    fn an_order_is_undone_on_the_worker_that_is_late() {
+        const LISTENER: &str = "command_socket = \"sozu.sock\"\n\
+             [[listeners]]\nprotocol = \"tcp\"\naddress = \"127.0.0.1:5432\"\n";
+        let removed_listener = RequestType::RemoveListener(RemoveListener {
+            address: SocketAddress::new_v4(127, 0, 0, 1, 5432),
+            proxy: ListenerType::Tcp.into(),
+            interface: None,
+        });
+        for way in ["live", "saved state", "reload"] {
+            for hand_over in [
+                HandOver::Never,
+                HandOver::BeforeTheDeadline,
+                HandOver::BeforeTheDeadlineWithoutClaims,
+                HandOver::AfterTheDeadline,
+            ] {
+                for is_done_late in [true, false] {
+                    let context = format!("{way}, {hand_over:?}, done late: {is_done_late}");
+                    let mut main = Supervised::with_workers(2);
+                    let undo = match way {
+                        "live" => {
+                            main.order(add("a.example.com"));
+                            remove("a.example.com")
+                        }
+                        "saved state" => {
+                            main.replay(&[add("a.example.com")]);
+                            remove("a.example.com")
+                        }
+                        _ => {
+                            main.reload(LISTENER);
+                            removed_listener.to_owned()
+                        }
+                    };
+                    main.answer(0, ResponseStatus::Failure);
+                    if hand_over == HandOver::BeforeTheDeadline {
+                        main = main.upgraded();
+                    }
+                    if hand_over == HandOver::BeforeTheDeadlineWithoutClaims {
+                        main = main.upgraded_with(without_claims);
+                    }
+                    main.wait(TIMEOUT + 2 * PER_ENTRY + TICK);
+                    assert_eq!(main.last_answer().status, ResponseStatus::Failure as i32);
+                    if hand_over == HandOver::AfterTheDeadline {
+                        main = main.upgraded();
+                    }
+
+                    let orders = main.received(1);
+                    let told: Vec<_> = (orders.iter())
+                        .filter_map(|order| order.content.request_type.to_owned())
+                        .filter(|order| !matches!(order, RequestType::ActivateListener(_)))
+                        .collect();
+                    assert_eq!(told.len(), 2, "{context}");
+                    assert_eq!(compute_rollback(&told[0]), Some(undo.to_owned().into()));
+                    assert_eq!(told[1], undo, "{context}");
+                    assert_eq!(asked(&mut main, 0), [], "{context}");
+                    assert_eq!(main.hub.live_task_count(), 1, "it waits for the undo");
+
+                    let before = main.hub.state.hash_state();
+                    let status = if is_done_late {
+                        ResponseStatus::Ok
+                    } else {
+                        ResponseStatus::Failure
+                    };
+                    main.answer_to(1, orders, status);
+                    assert_eq!(main.hub.live_task_count(), 0, "{context}");
+                    assert_eq!(main.answers(), [], "the client was told already");
+                    assert_eq!(main.hub.state.hash_state(), before);
+                    assert_eq!(main.frontends(), 0, "{context}");
+                    assert!(main.hub.state.tcp_listeners.is_empty(), "{context}");
+                    assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+                }
+            }
+        }
+    }
+
+    /// A late worker is told to undo several orders on one frontend, the newest first,
+    /// once all of them are over: it ends with the frontend that it had before. An order
+    /// that comes after the undo is behind it on the channel, and stands.
+    ///
+    /// TO SEE THIS RED: in [`RollbackLedger::settle`], give the older `Unwind` before the
+    /// newer one, or leave `silent` empty for one whose revert is `deferred`.
+    #[test]
+    fn a_late_worker_undoes_the_newest_order_first() {
+        let mut main = Supervised::with_workers(1);
+        main.order(add("a.example.com"));
+        main.wait(TIMEOUT / 2);
+        main.order(remove("a.example.com"));
+        main.wait(TIMEOUT / 2 + TICK);
+        assert_eq!(main.hub.rollbacks.live_tickets(), 2, "the older one waits");
+        main.wait(TIMEOUT / 2);
+        assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+        main.order(add("a.example.com"));
+
+        let orders = main.received(0);
+        let mut late = ConfigState::new();
+        for order in &orders {
+            late.dispatch(&order.content)
+                .expect("the late worker does each order in turn");
+        }
+        let verbs: Vec<_> = orders
+            .iter()
+            .map(|order| order.content.to_owned())
+            .collect();
+        let (add, remove) = (
+            Request::from(add("a.example.com")),
+            Request::from(remove("a.example.com")),
+        );
+        assert_eq!(
+            verbs,
+            [&add, &remove, &add, &remove, &add].map(Clone::clone),
+            "two orders, the undo of each, and the last order"
+        );
+        main.answer_to(0, orders, ResponseStatus::Ok);
+        assert_eq!(late.hash_state(), main.hub.state.hash_state());
+        assert_eq!(main.frontends(), 1);
+        assert_eq!(main.last_answer().status, ResponseStatus::Ok as i32);
+        assert_eq!(main.hub.live_task_count(), 0);
+    }
+
+    /// A worker refuses the removal of a frontend, then is late: it still has to refuse the
+    /// add that follows, since it has the frontend. The undo of that add takes the
+    /// frontend away from it, so the undo of the removal must follow, although it had
+    /// answered the removal in time.
+    ///
+    /// TO SEE THIS RED: delete the call of `Owed::is_late_on` in [`RollbackLedger::settle`].
+    #[test]
+    fn a_late_worker_ends_with_the_frontend_that_it_refused_to_remove() {
+        for first_is_short in [false, true] {
+            let mut main = Supervised::with_workers(1);
+            main.order(add("a.example.com"));
+            let mut late = ConfigState::new();
+            for order in main.received(0) {
+                late.dispatch(&order.content).expect("it has the frontend");
+                main.answer_to(0, vec![order], ResponseStatus::Ok);
+            }
+            if first_is_short {
+                main.replay_as_written(&[remove("a.example.com")]);
+            } else {
+                main.order(remove("a.example.com"));
+            }
+            let refused = main.received(0);
+            main.order(add("a.example.com"));
+            if first_is_short {
+                // The add ends first, and the removal is answered in between.
+                main.wait(TIMEOUT + TICK);
+            }
+            main.answer_to(0, refused, ResponseStatus::Failure);
+            main.wait(TIMEOUT + PER_ENTRY + TICK);
+
+            assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+            assert_eq!(main.frontends(), 1);
+            let orders = main.received(0);
+            assert_eq!(
+                orders.len(),
+                3,
+                "the add, its undo, and that of the removal"
+            );
+            for order in orders {
+                // It refuses what it cannot do.
+                let _ = late.dispatch(&order.content);
+            }
+            assert_eq!(late.hash_state(), main.hub.state.hash_state());
+        }
+    }
+
+    /// Nothing is undone on a late worker when the order stands, or when nothing undoes
+    /// it: another worker accepted the frontend, and the cluster has no inverse. Nor is
+    /// anything sent to a worker that is gone.
+    ///
+    /// TO SEE THIS RED: in [`RollbackLedger::settle`], release the inverse of an order
+    /// that is kept, or drop the `run_state` from `Server::scatter_on_workers`
+    /// (`crates/bin/src/command/server.rs`).
+    #[test]
+    fn a_late_worker_is_told_nothing_of_an_order_that_stands() {
+        let mut main = Supervised::with_workers(2);
+        main.order(add("a.example.com"));
+        main.order(add_cluster("cluster_1"));
+        main.answer(0, ResponseStatus::Ok);
+        main.wait(TIMEOUT + TICK);
+        assert_eq!(asked(&mut main, 1).len(), 2, "the two orders, and no undo");
+        assert_eq!(main.frontends(), 1);
+        assert_eq!(main.hub.live_task_count(), 0);
+
+        let mut main = Supervised::with_workers(2);
+        main.order(add("a.example.com"));
+        main.answer(0, ResponseStatus::Failure);
+        assert_eq!(asked(&mut main, 1).len(), 1, "it is never answered");
+        for worker in main.hub.workers.values_mut().filter(|it| it.id == 1) {
+            worker.run_state = RunState::Stopped;
+        }
+        main.wait(TIMEOUT + TICK);
+        assert_eq!(main.frontends(), 0);
+        assert_eq!(asked(&mut main, 1), []);
+        main.wait(Duration::ZERO);
+        assert_eq!(main.hub.live_task_count(), 0, "nobody is waited for");
+    }
+
+    /// What a cold start keeps, a slow worker keeps: it is told to undo only what the main
+    /// process undoes. That is nothing of a configuration file that no worker refused, the
+    /// listener that another worker refused, with its frontend, and what the saved state
+    /// holds, for which the end of the time is a refusal.
+    ///
+    /// TO SEE THIS RED: in [`PerEntryGatherer::settle`], give no `silent` worker to
+    /// [`RollbackLedger::settle_order`] for another `Origin` than `Client`, or release
+    /// the inverse of an entry that is kept.
+    #[test]
+    fn a_cold_start_undoes_on_a_slow_worker_what_the_main_process_undoes() {
+        const CONFIGURATION: &str = r#"
+            command_socket = "sozu.sock"
+            worker_count = 2
+
+            [[listeners]]
+            protocol = "http"
+            address = "127.0.0.1:8080"
+
+            [clusters.cluster_1]
+            protocol = "http"
+            frontends = [{ address = "127.0.0.1:8080", hostname = "a.example.com" }]
+            backends = [{ address = "127.0.0.1:1026" }]
+            "#;
+        for (is_saved, is_refused, is_undone) in [
+            (false, false, false),
+            (false, true, true),
+            (true, false, true),
+        ] {
+            let mut main = Supervised::with_workers(2);
+            if is_saved {
+                let saved = main.save(&[add("b.example.com")]);
+                let saved = saved.to_str().expect("a UTF-8 path");
+                load_state(&mut main.hub.server, None, saved);
+            } else {
+                main.starts_with(CONFIGURATION);
+            }
+            if is_refused {
+                main.answer(0, ResponseStatus::Failure);
+            }
+            let sent = asked(&mut main, 1);
+            assert_eq!(sent.len(), if is_saved { 1 } else { 5 });
+            main.wait(2 * TIMEOUT);
+
+            let kept = usize::from(!is_undone);
+            assert_eq!(main.frontends(), kept, "{is_saved} {is_refused}");
+            assert_eq!(main.hub.state.http_listeners.len(), kept);
+            // Neither the cluster, nor its backend, nor the activation has an inverse.
+            let mut undone: Vec<_> = (sent.iter().rev())
+                .filter_map(|order| compute_rollback(order.request_type.as_ref()?))
+                .collect();
+            if !is_undone {
+                undone.clear();
+            }
+            assert_eq!(asked(&mut main, 1), undone, "{is_saved} {is_refused}");
+        }
+    }
+
+    /// A late worker that refused the order has nothing to undo, and says so: this is no
+    /// failure. The log only tells of a worker that
+    /// has not answered the undo, after the replacement of the main process too, and of one
+    /// that started with the order and refuses the undo.
+    ///
+    /// TO SEE THIS RED: in `UndoTask::on_finish` (`crates/bin/src/command/requests.rs`),
+    /// count every refusal, or restore the undo of a former main process as a
+    /// `WorkerTask`.
+    #[test]
+    fn a_late_worker_with_nothing_to_undo_is_no_failure() {
+        let log = tempfile::NamedTempFile::new().expect("a log");
+        let target = format!("file://{}", log.path().display());
+        Logger::init("UNDO".to_owned(), "warn", &target, false, None, None, None)
+            .expect("the log is a file");
+        let refused = Some(ResponseStatus::Failure);
+        for (is_new, answer, warned) in [
+            (false, refused, None),
+            (false, None, Some("1 of the 1")),
+            (true, refused, Some("1 of the 1")),
+        ] {
+            for is_upgraded in [false, true] {
+                let mut main = Supervised::with_workers(1);
+                main.order(add("a.example.com"));
+                if is_new {
+                    main.hub
+                        .launch_new_worker(None)
+                        .expect("the system launches a worker");
+                    main.answer(1, ResponseStatus::Ok);
+                    main.answer(0, ResponseStatus::Failure);
+                } else {
+                    main.wait(TIMEOUT + TICK);
+                }
+                if is_upgraded {
+                    main = main.upgraded();
+                }
+                LOGGER.with(|logger| logger.borrow_mut().flush());
+                log.as_file().set_len(0).expect("an empty log");
+                if let Some(status) = answer {
+                    main.answer(usize::from(is_new), status);
+                }
+                main.wait(TIMEOUT + TICK);
+                assert_eq!(main.hub.live_task_count(), 0);
+
+                LOGGER.with(|logger| logger.borrow_mut().flush());
+                let written = std::fs::read_to_string(log.path()).expect("the log");
+                let said: Vec<_> = (written.lines())
+                    .filter(|line| !line.contains("Got a response for an unknown task"))
+                    .collect();
+                assert_eq!(said.len(), usize::from(warned.is_some()), "{written}");
+                assert!(
+                    warned.is_none_or(|warned| written.contains(warned)),
+                    "{written}"
+                );
+            }
+        }
     }
 
     /// The object of an unacknowledged order may be gone when the order is

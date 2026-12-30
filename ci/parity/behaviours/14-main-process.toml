@@ -35,6 +35,11 @@ tests = []
 gap = "The initial state undid it for the main process only. `an_order_is_undone_on_the_worker_that_started_with_it` and `an_activation_is_undone_on_the_worker_made_to_listen_with_it` came with the fix, and the simulation `main_process_simulation` after it."
 
 [[behaviour]]
+name = "An order that is undone is undone on the workers that did not answer in time too"
+tests = []
+gap = "The initial state undid it for the main process only, and a slow worker did it late and kept it. `an_order_is_undone_on_the_worker_that_is_late` and `a_reload_that_a_slow_worker_misses_can_be_sent_again` came with the fix, and a rule of the simulation `main_process_simulation`."
+
+[[behaviour]]
 name = "A removal that a state file holds is undone as a live one is"
 tests = []
 gap = "The initial state kept it, and undid the older orders on the same frontend as if it did not exist. `a_removal_that_a_file_holds_is_undone_like_a_live_one`, `a_removal_that_a_file_holds_outlives_the_undo_of_older_orders` and `an_add_is_undone_on_its_worker_after_a_file_removed_it_in_vain` came with the fix, and the simulation `main_process_simulation` after it."

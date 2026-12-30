@@ -6,8 +6,11 @@
 //! ignored until a restart. A file that no longer loads fails the command, with
 //! an exit status that systemd sees, and the proxy keeps what it runs.
 //!
-//! Spawns the real `sozu` binary (`CARGO_BIN_EXE_sozu`) with one worker and no
-//! listener, and drives it over its command socket.
+//! A reload that a slow worker does not answer in time fails, and the worker undoes
+//! what it applies late: the same reload then succeeds.
+//!
+//! Spawns the real `sozu` binary (`CARGO_BIN_EXE_sozu`) with one worker, and drives it
+//! over its command socket.
 //!
 //! `#[ignore]`d so a contributor's `cargo test` stays fast; CI runs it from its
 //! process-level e2e step (`.github/workflows/ci.yml`). Run it by hand with:
@@ -18,10 +21,16 @@
 
 use std::{
     fs,
+    net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     thread,
     time::{Duration, Instant},
+};
+
+use nix::{
+    sys::signal::{Signal, kill},
+    unistd::Pid,
 };
 
 /// Stops the main process when the test leaves, whichever way it leaves. Its
@@ -62,6 +71,17 @@ impl Proxy {
         let output = self.run(&["cluster", "list"]);
         assert!(output.status.success(), "{}", said(&output));
         said(&output).contains(cluster)
+    }
+
+    /// The process of its only worker.
+    fn worker(&self) -> Pid {
+        let status = self.run(&["status", "--json"]);
+        let status: serde_json::Value =
+            serde_json::from_slice(&status.stdout).expect("the status of the workers");
+        let pid = status["WORKERS"]["vec"][0]["pid"]
+            .as_i64()
+            .expect("one worker");
+        Pid::from_raw(pid.try_into().expect("a process id"))
     }
 }
 
@@ -118,4 +138,69 @@ fn a_plain_reload_applies_the_file_or_fails_and_keeps_what_runs() {
         said(&reload)
     );
     assert!(proxy.serves("added-later"), "the proxy keeps what it runs");
+}
+
+/// The worker sleeps for longer than the time of a reload, then goes on: it does what
+/// the file adds, then what undoes it, which is behind it on its channel. The
+/// main process and the worker then agree, so the same reload succeeds, and so does the
+/// removal of the frontend.
+///
+/// TO SEE THIS RED: delete the call of `TaskTable::workers_silent` in
+/// `CommandHub::handle_finishing_task` (`crates/bin/src/command/server.rs`). Measured:
+/// `Could not add route`.
+#[test]
+#[ignore = "process-level: spawns a real master over a unix socket; run from the dedicated CI step or with --ignored (see module docs)"]
+fn a_reload_that_a_slow_worker_misses_can_be_sent_again() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let file = directory.path().join("config.toml");
+    let port = |at: &str| {
+        let socket = TcpListener::bind(at).expect("a free port");
+        socket.local_addr().expect("its address").port()
+    };
+    let (served, added) = (port("127.0.0.1:0"), port("127.0.0.1:0"));
+    let configuration = |hostnames: &[&str], listeners: &[u16]| {
+        let listeners: String = listeners
+            .iter()
+            .map(|port| {
+                format!("[[listeners]]\nprotocol = \"http\"\naddress = \"127.0.0.1:{port}\"\n")
+            })
+            .collect();
+        let frontends: Vec<_> = hostnames
+            .iter()
+            .map(|name| format!("{{ address = \"127.0.0.1:{served}\", hostname = \"{name}\" }}"))
+            .collect();
+        format!(
+            "command_socket = {:?}\nworker_count = 1\nworker_automatic_restart = false\n\
+             worker_timeout = 2\nctl_command_timeout = 20000\nlog_level = \"error\"\n\
+             {listeners}[clusters.web]\nprotocol = \"http\"\nbackends = []\nfrontends = [{}]\n",
+            directory.path().join("sozu.sock"),
+            frontends.join(", ")
+        )
+    };
+    fs::write(&file, configuration(&["a.example.com"], &[served])).expect("the configuration");
+    let proxy = Proxy::start(&file);
+
+    let changed = configuration(&["a.example.com", "b.example.com"], &[served, added]);
+    fs::write(&file, changed).expect("add a frontend and a listener");
+    let worker = proxy.worker();
+    kill(worker, Signal::SIGSTOP).expect("the worker sleeps");
+    let late = proxy.run(&["reload"]);
+    kill(worker, Signal::SIGCONT).expect("the worker goes on");
+    assert!(!late.status.success(), "nobody answered the reload in time");
+    assert!(said(&late).contains("timed_out: true"), "{}", said(&late));
+
+    let reload = proxy.run(&["reload"]);
+    assert!(reload.status.success(), "{}", said(&reload));
+    let address = format!("127.0.0.1:{served}");
+    let front = ["--address", &address, "--hostname", "b.example.com"];
+    let removal = [&["frontend", "http", "remove"], &front[..], &["id", "web"]].concat();
+    kill(worker, Signal::SIGSTOP).expect("the worker sleeps");
+    let late = proxy.run(&removal);
+    kill(worker, Signal::SIGCONT).expect("the worker goes on");
+    assert!(
+        !late.status.success(),
+        "nobody answered the removal in time"
+    );
+    let removal = proxy.run(&removal);
+    assert!(removal.status.success(), "{}", said(&removal));
 }

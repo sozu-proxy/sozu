@@ -4845,9 +4845,10 @@ the worker, and that is not always the order of the configuration file:
   it was, ahead of the rules added after it. A worker that refuses the removal
   does the same. It refuses it when its router does not hold the rule, because
   the last listener of the address was removed for example, and the rule is in
-  its place again once a listener is added back. A worker that started between
-  the removal and its failure is the exception: it started without the rule,
-  then gets it last, and keeps it there until it is replaced.
+  its place again once a listener is added back. Two workers are the exception:
+  one that started between the removal and its failure, without the rule, and one
+  that only did the removal once its time was over. Each then gets the rule last,
+  and keeps it there until it is replaced.
 
 Keep overlapping `PRE` rules, and overlapping `POST` rules, mutually exclusive, or
 give them a `priority`, rather than relying on their order.
