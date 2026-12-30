@@ -28,6 +28,8 @@
 //! ```
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use std::{
     fs,
     io::{Read, Write},
@@ -40,6 +42,8 @@ use std::{
 };
 
 use sozu_lib::testing::provide_port;
+
+use support::install_executable;
 
 const CONDITION_POLL: Duration = Duration::from_millis(25);
 
@@ -189,14 +193,8 @@ backends = [ {{ address = "127.0.0.1:{backend_port}", backend_id = "pidfile-back
     );
     fs::write(&config_path, &config).expect("write config");
 
-    // A child process writes the copy: this one could leak its descriptor to a
-    // child of another test thread, which would make the copy busy.
     let binary = temp.path().join("sozu");
-    let installed = Command::new("install")
-        .args([Path::new(env!("CARGO_BIN_EXE_sozu")), &binary])
-        .status()
-        .expect("run install");
-    assert!(installed.success(), "could not copy the binary");
+    install_executable(Path::new(env!("CARGO_BIN_EXE_sozu")), &binary).expect("copy the binary");
     let main = Command::new(&binary)
         .args(["start", "-c", config_path.to_str().expect("UTF-8 path")])
         .process_group(0)
