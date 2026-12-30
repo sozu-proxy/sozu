@@ -929,7 +929,8 @@ cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_kawa_h1
 ```
 
 **CI.** The dedicated `fuzz` job (`.github/workflows/ci.yml`; nightly
-toolchain — cargo-fuzz requires it) installs `cargo-fuzz` and runs the five
+toolchain — cargo-fuzz requires it — at the date that `NIGHTLY` pins there and in
+`simulation-sweep.yml`; a comment in `ci.yml` says why and when to move it) installs `cargo-fuzz` and runs the five
 wired targets — `fuzz_frame_parser`, `fuzz_hpack_decoder`,
 `fuzz_udp_flow`, `fuzz_tcp_clienthello`, and `fuzz_kawa_h1` — at the same time, for 300 s each, in every full run (§3),
 uploading any crash artefacts from `crates/testing/fuzz/artifacts/`. Its machine is an `x86_64`
