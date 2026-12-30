@@ -247,8 +247,8 @@ pub mod health_check {
     pub const SUCCESS: &str = "health_check.success";
     pub const FAILURE: &str = "health_check.failure";
     pub const HEALTHY_BACKENDS: &str = "health_check.healthy_backends";
-    /// Probes not sent because the configuration names headers whose values
-    /// this worker does not hold. Neither a success nor a failure.
+    /// Cycles of a cluster that sent no probe because the configuration names headers
+    /// whose values this worker does not hold. Neither a success nor a failure.
     pub const MISSING_SECRET: &str = "health_check.missing_secret";
     /// Cycles of a cluster that sent no probe because this worker cannot build
     /// the TLS client of its health check. Neither a success nor a failure.

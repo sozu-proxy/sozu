@@ -1,7 +1,8 @@
 //! Crypto provider selection.
 //!
 //! - `crypto-aws-lc-rs` (default): [aws-lc-rs](https://github.com/aws/aws-lc-rs),
-//!   which provides the post-quantum hybrid key exchange `X25519MLKEM768`.
+//!   with post-quantum hybrid key exchange (`X25519MLKEM768` and
+//!   `SecP384r1MLKEM1024` by default).
 //!   Needs a C compiler: aws-lc-sys builds a non-FIPS AWS-LC with the `cc`
 //!   crate and pregenerated bindings, keeping `cmake` as a fallback.
 //! - `crypto-ring`: [ring](https://github.com/briansmith/ring).

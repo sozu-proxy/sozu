@@ -15,14 +15,13 @@ The aggregators keep track, for instance, of how many requests were received,
 and how many were sent, by a backend (just an example).
 
 These elements are instantiated in test functions. The current suite covers
-normal traffic-passthrough behaviour plus the protocol corner cases that have
-shown up on `feat/h2-mux`:
+normal traffic-passthrough behaviour plus protocol corner cases:
 
 - HTTP/2 multiplexing: `crates/testing/e2e/src/tests/h2_tests.rs`,
   `h2_correctness_tests.rs`, `h2_priority_rearm_tests.rs`,
   `h2_security_tests.rs`, and the focused
   `h2_security_{parser,session,sni,header_injection}.rs` modules
-  (~130 tests covering desync vectors, HPACK / pseudo-header
+  (covering desync vectors, HPACK / pseudo-header
   validation, RFC 9218 priorities, RFC 9113 §6.8 drain, GOAWAY
   attribution, the H2FloodDetector chokepoint, and the
   CVE-2023-44487 / CVE-2024-27316 / CVE-2025-8671 mitigations).
@@ -43,9 +42,9 @@ shown up on `feat/h2-mux`:
 - Listener live-update: `listener_update_tests.rs`.
 - Hot upgrade discipline: `test_upgrade*` cases (run with
   `cargo test -p sozu-e2e test_upgrade`).
-- Fuzz wrappers: `fuzz_tests.rs` defines `#[ignore]` shims around the
-  `cargo-fuzz` targets — exercise with
-  `cargo test -p sozu-e2e -- --ignored fuzz`.
+- Fuzz wrappers: `fuzz_tests.rs` runs five `cargo-fuzz` targets for ten
+  seconds each, and skips them when the nightly toolchain or `cargo-fuzz` is
+  missing: `cargo test -p sozu-e2e fuzz_tests`.
 - h2spec acceptance: `test_h2spec_conformance` (currently 146/146/0/0 with h2spec 2.6.0).
 
 Mock backends live in `crates/testing/e2e/src/mock/`: `sync_backend.rs`,
@@ -96,7 +95,7 @@ container server; it never turns a missing service into a skipped test.
 | `service-mongodb` | MongoDB `insert_many`, update, sorted reconnect read, database removal |
 | `service-kafka` | One Kafka KRaft broker, keyed batch produce/fetch and exact offsets; no consumer-group coverage |
 | `service-rabbitmq` | RabbitMQ publisher confirms, fresh consumer connection, exact deliveries and acknowledgements |
-| `service-pulsar` | Pulsar standalone, Magnetar 2.2.0 producer/consumer acknowledgements and exact reconnect delivery |
+| `service-pulsar` | Pulsar standalone, Magnetar producer/consumer acknowledgements and exact reconnect delivery |
 | `service-coredns` | CoreDNS authoritative A, AAAA, TXT and NXDOMAIN over raw UDP, flow expiry and listener reactivation |
 
 The MongoDB CI cell uses the hosted `ubuntu-22.04` runner with its Linux 6.8
@@ -110,16 +109,16 @@ round-trip assertions stay unchanged. Use a compatible host kernel for local
 runs too; moving this cell to another runner requires that MongoDB's startup
 check accepts that runner's kernel without bypassing the check.
 
-Pulsar uses Magnetar with its `tokio` and `crypto-ring` features; Magnetar's
-runtime crate also enables `crypto-aws-lc-rs` by default, so the Pulsar test
-process links both rustls providers whichever one Sōzu uses. This focused job
+Pulsar uses Magnetar with its `tokio` and `crypto-aws-lc-rs` features, the
+default provider of `sozu-e2e`, so the Pulsar test process links one rustls
+provider. With `crypto-ring` there, rustls could not choose one. This focused job
 validates that client/provider combination and does not claim coverage for the
 other Sōzu crypto-provider cells. Every service but MongoDB runs on the
 `sozu-e2e` default provider, `crypto-aws-lc-rs`. MongoDB pins ring: its
 driver's `rustls-tls` enables rustls's `ring`, so next to the default the
 process would link both providers, and a provider-less `ClientConfig::builder()`
 panics there. Its cell, like a local run, uses
-`--no-default-features --features crypto-ring,service-mongodb`. Its container becomes ready only after the
+`--no-default-features --features crypto-ring,service-mongodb`. The Pulsar container becomes ready only after the
 broker health endpoint returns the exact `ok` body and the standalone
 `public/default` namespace exists. Kafka speaks the wire protocol through
 `kafka-protocol`, which only encodes and decodes messages: the test frames

@@ -847,9 +847,9 @@ pub struct HttpContext {
     /// that changes the value.
     pub sozu_id_header: String,
     /// Resolved `Location` URL stashed by the routing layer when a frontend
-    /// triggers a permanent redirect (`RedirectPolicy::PERMANENT` or the
-    /// legacy `cluster.https_redirect`). Read by the default-answer 301
-    /// path so the response carries the correct target URL — including
+    /// triggers a redirect (one of the five redirect policies or the legacy
+    /// `cluster.https_redirect`). Read by the 301, 302, 303, 307 and 308
+    /// answers so the response carries the correct target URL — including
     /// optional `cluster.https_redirect_port` and rewrite-template captures.
     /// `None` when the request is not redirecting.
     pub redirect_location: Option<String>,
@@ -883,11 +883,11 @@ pub struct HttpContext {
     /// that defeats the limit. Unused for any other status code.
     pub retry_after_seconds: Option<u32>,
     /// Frontend-supplied template body that overrides the listener /
-    /// cluster default `http.301.redirection` for a single
-    /// `RedirectPolicy::PERMANENT` request. Stashed by the routing layer
-    /// from `RouteResult::redirect_template` and consumed by the 301
-    /// branch of `mux::answers::set_default_answer_with_retry_after`,
-    /// which compiles the body via `HttpAnswers::render_inline_301` and
+    /// cluster default for a single request that a redirect policy answers
+    /// (301, 302, 303, 307 or 308). Stashed by the routing layer
+    /// from `RouteResult::redirect_template` and consumed by
+    /// `mux::answers::set_default_answer_with_retry_after`,
+    /// which compiles the body via `HttpAnswers::render_inline_redirect` and
     /// renders it with the same `(REDIRECT_LOCATION, ROUTE,
     /// REQUEST_ID)` variable schema as the persistent template chain.
     /// `None` falls back to the cluster / listener default. Unused for

@@ -47,6 +47,8 @@ max-backoff-duration = 600_000
 # stops as soon as the broker is lost.
 max-retries = 15
 
+# Optional. Fill in the `dsn` or remove this section: the program does not start
+# with the value below.
 [sentry]
 # The Data Source Name of our API
 dsn = "https://..."

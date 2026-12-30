@@ -16,12 +16,12 @@ for the supervisor side see
 
 ## 1. Patchable Listener Fields
 
-Every `sozu listener {http,https,tcp} update` invocation produces an
+Every `sozu listener {http,https,tcp,udp} update` invocation produces an
 `Update*Listener` request type
 (`UpdateHttpListenerConfig` / `UpdateHttpsListenerConfig` /
-`UpdateTcpListenerConfig` — the payloads of
-`RequestType::UpdateHttpListener`, `RequestType::UpdateHttpsListener` and
-`RequestType::UpdateTcpListener`, dispatched in
+`UpdateTcpListenerConfig` / `UpdateUdpListenerConfig` — the payloads of
+`RequestType::UpdateHttpListener`, `RequestType::UpdateHttpsListener`,
+`RequestType::UpdateTcpListener` and `RequestType::UpdateUdpListener`, dispatched in
 `crates/bin/src/command/requests.rs`). The semantic is
 **preserve on omit**: every CLI flag you do not pass keeps its current
 value on the worker side, so an update is a true patch rather than a full
