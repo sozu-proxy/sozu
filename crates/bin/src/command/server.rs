@@ -4697,19 +4697,41 @@ pub(super) mod tests {
         }
     }
 
+    /// Wait until the script that stands for a worker has made the file `started`.
+    ///
+    /// The main process learns that an `exec` failed only when the channel of
+    /// the worker closes, so a test that answers in place of the worker does
+    /// not notice it.
+    fn wait_until_fixture_started(worker: Pid, started: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !started.exists() {
+            assert_eq!(
+                waitpid(worker, Some(WaitPidFlag::WNOHANG)),
+                Ok(WaitStatus::StillAlive),
+                "the fake worker ended before it ran its script"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "the fake worker did not run its script"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn restored_ready_upgrade_worker_phase_one_runs_its_callback_once() {
         let mut hub = create_test_hub();
         hub.server.config.command_buffer_size = DEFAULT_COMMAND_BUFFER_SIZE;
         hub.server.config.max_command_buffer_size = DEFAULT_MAX_COMMAND_BUFFER_SIZE;
         // `Config::default()` has a zero worker timeout: a readiness task would
-        // expire in the same synthetic sweep. One second gives the manually
-        // driven ACK a positive deadline.
-        hub.server.config.worker_timeout = 1;
+        // expire in the same synthetic sweep. The manually driven ACK needs a
+        // deadline that outlasts the start of the fake worker.
+        hub.server.config.worker_timeout = 60;
         let dir = tempfile::tempdir().expect("could not create fake worker directory");
         let executable = dir.path().join("fake-sozu-worker");
+        let started = dir.path().join("fake-sozu-worker.started");
         let script = dir.path().join("fake-sozu-worker.txt");
-        std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n")
+        std::fs::write(&script, "#!/bin/sh\n: > \"$0.started\"\nexec sleep 30\n")
             .expect("could not write fake worker executable");
         install_executable(&script, &executable)
             .expect("could not make fake worker executable runnable");
@@ -4791,6 +4813,13 @@ pub(super) mod tests {
         assert_eq!(hub.server.workers.len(), 2);
         assert_eq!(hub.server.queued_tasks.len(), 1);
         assert_eq!(hub.tasks.len(), 0);
+        let replacement = hub
+            .server
+            .workers
+            .values()
+            .find_map(|worker| (worker.id == 8).then_some(Pid::from_raw(worker.pid)))
+            .expect("replacement worker should be registered");
+        wait_until_fixture_started(replacement, &started);
         // The replacement has not confirmed readiness: the old worker keeps
         // serving, the new one is NotAnswering, and the client has no terminal
         // success. An in-flight readiness task must refuse an upgrade snapshot.

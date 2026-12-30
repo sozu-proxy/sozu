@@ -1185,7 +1185,10 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   `udp_backend.rs`, `client.rs`, `udp_client.rs`, `https_client.rs`,
   `aggregator.rs`. Setup helpers (`setup_sync_test`, `setup_async_test`,
   `create_local_address`, `repeat_until_error_or`) are in `crates/testing/e2e/src/tests/mod.rs`
-  and `crates/testing/e2e/src/tests/tests.rs`.
+  and `crates/testing/e2e/src/tests/tests.rs`. A mock that polls leaves out a connection at its end,
+  which stays readable for ever. A thread that spins on it takes a CPU from every
+  other test, and on a loaded host it then waits for seconds before it serves the
+  next request.
 - **A thread that panics fails nothing by itself.** `Worker::wait_for_server_stop`
   joins the server thread and panics with its message if it panicked. A mock that
   joins its own thread passes the result to `ended_cleanly`
@@ -1200,7 +1203,10 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   sums it per thread from `/proc/self/task/<tid>/schedstat`, and
   `Worker::server_tid`, `BackendHandle::tid` and `current_tid` name the threads.
   A thread that has ended has no statistics left: `Worker::server_end` holds
-  those of a worker that stopped (`try_issue_810_timeout`).
+  those of a worker that stopped (`try_issue_810_timeout`). The kernel also adds a
+  wait to that total only once it has ended, so a test that gives up on an answer
+  uses `Patience`, which sees a thread that is still queued
+  (`receive_with_patience` in `crates/testing/e2e/src/tests/tests.rs`).
   `try_backend_stop` (`test_issue_806`) is the worked example. A blocked wait (a
   sleep, a timer, a pending connect) is not run-queue time and stays measured.
 - **Know what e2e cannot reach, and write it down.** Some code is unreachable

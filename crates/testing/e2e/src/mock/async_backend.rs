@@ -31,7 +31,8 @@ pub struct BackendHandle<T> {
     waker: UnixStream,
 }
 
-/// Block until `listener`, one of `clients` or `waker` is readable.
+/// Block until `listener`, one of `clients` or `waker` is readable. Each client
+/// comes with whether it had ended before its last pass through the handler.
 ///
 /// The backend thread used to spin on non-blocking `accept`/`read`. A thread
 /// that spins is always runnable, so on a loaded host it notices a request
@@ -41,12 +42,19 @@ pub struct BackendHandle<T> {
 /// soon as bytes arrive, and by `waker` when it is asked to stop (`stop_rx`
 /// is a channel and cannot be polled). Every handler starts with a read, so a
 /// pass with nothing readable did nothing but return, and skipping it changes
-/// no reply. A client at EOF stays readable, so a backend whose peer closed
-/// returns from `poll` at once, as it always looped.
-fn wait_readable(listener: &TcpListener, clients: &[TcpStream], waker: &UnixStream) {
+/// no reply.
+///
+/// A client at EOF stays readable for ever, so it is left out once the handler
+/// could read its end: with it, `poll` never blocks again and the thread spins
+/// until the test stops it. On a loaded host the kernel then lets that thread
+/// wait for seconds at a time, and the next request of the test with it.
+fn wait_readable(listener: &TcpListener, clients: &[(TcpStream, bool)], waker: &UnixStream) {
     let mut fds: Vec<libc::pollfd> = [listener.as_raw_fd(), waker.as_raw_fd()]
         .into_iter()
-        .chain(clients.iter().map(AsRawFd::as_raw_fd))
+        .chain(clients.iter().map(|(client, ended)| match ended {
+            true => -1, // `poll` ignores a negative descriptor
+            false => client.as_raw_fd(),
+        }))
         .map(|fd| libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -98,7 +106,7 @@ impl<A: Aggregator + Send + Sync + 'static> BackendHandle<A> {
                             .0
                             .set_nonblocking(true)
                             .expect("cound not set nonblocking on client");
-                        clients.push(stream.0);
+                        clients.push((stream.0, false));
                     }
                     Err(error) => {
                         if error.kind() != ErrorKind::WouldBlock {
@@ -106,7 +114,8 @@ impl<A: Aggregator + Send + Sync + 'static> BackendHandle<A> {
                         }
                     }
                 }
-                for client in &clients {
+                for (client, ended) in &mut clients {
+                    *ended = matches!(client.peek(&mut [0]), Ok(0));
                     aggregator = handler(client, &thread_name, aggregator);
                 }
                 match stop_rx.try_recv() {
@@ -200,5 +209,53 @@ impl BackendHandle<SimpleAggregator> {
             aggregator.responses_sent += 1;
             aggregator
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::port_registry::provide_port;
+
+    /// To SEE THIS RED: in [`wait_readable`], poll every client, ended or not.
+    #[test]
+    fn a_backend_whose_client_closed_waits_for_the_next_event() {
+        let address = SocketAddr::from(([127, 0, 0, 1], provide_port()));
+        let (passes_tx, passes_rx) = std::sync::mpsc::channel();
+        let mut backend = BackendHandle::spawn_detached_backend(
+            "ENDED-CLIENT",
+            address,
+            SimpleAggregator::default(),
+            Box::new(move |mut stream, _name, aggregator| {
+                let read = stream.read(&mut [0; 16]).map_err(|error| error.kind());
+                // The client ends after this read and before the next `poll`, which
+                // has to report it all the same.
+                if read == Err(ErrorKind::WouldBlock) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                let _ = passes_tx.send(read);
+                aggregator
+            }),
+        );
+
+        let client = TcpStream::connect(address).expect("connect to the backend");
+        thread::sleep(Duration::from_millis(10));
+        drop(client);
+        loop {
+            let read = passes_rx.recv_timeout(Duration::from_secs(30));
+            if read.expect("the backend reads the end of its client") == Ok(0) {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+        let idle_passes = passes_rx.try_iter().count();
+        backend.stop_and_get_aggregator();
+        // A signal can end a `poll` early, and a thread that spins makes thousands.
+        assert!(
+            idle_passes < 10,
+            "{idle_passes} passes on a client that closed"
+        );
     }
 }

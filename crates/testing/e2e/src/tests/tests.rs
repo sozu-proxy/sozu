@@ -25,6 +25,7 @@ use crate::{
     BUFFER_SIZE,
     http_utils::{http_ok_response, http_request, immutable_answer},
     mock::{
+        EVENT_BUDGET,
         aggregator::SimpleAggregator,
         async_backend::BackendHandle as AsyncBackend,
         client::Client,
@@ -33,10 +34,11 @@ use crate::{
             Verifier, build_h2_client, build_h2_or_h1_client, build_https_client,
             resolve_concurrent_requests, resolve_post_request, resolve_request,
         },
+        retry_interrupted,
         sync_backend::Backend as SyncBackend,
     },
     port_registry::bind_std_listener,
-    sched::{current_tid, run_queue_delay},
+    sched::{Patience, current_tid, run_queue_delay},
     sozu::worker::Worker,
     tests::{
         State, provide_port, provide_unbound_port, repeat_until_error_or, setup_async_test,
@@ -146,7 +148,7 @@ where
     let mut accumulated = Vec::new();
     loop {
         let mut buf = [0u8; BUFFER_SIZE];
-        match stream.read(&mut buf) {
+        match retry_interrupted(|| stream.read(&mut buf)) {
             Ok(0) => {
                 return ReadOutcome::Closed(String::from_utf8_lossy(&accumulated).into_owned());
             }
@@ -180,6 +182,60 @@ fn receive_with_deadline(client: &mut Client, timeout: Duration) -> Option<Strin
         _ => None,
     }
 }
+
+/// The first non-empty read from `client`, or `None` once `limit` has passed
+/// without the time that `threads`, those on the path of the answer, waited for a
+/// CPU ([`Patience`]).
+fn receive_with_patience(
+    client: &mut Client,
+    limit: Duration,
+    threads: &[Option<i32>],
+) -> Option<String> {
+    if let Some(stream) = client.stream.as_ref() {
+        stream
+            .set_read_timeout(Some(PATIENCE_SLICE))
+            .expect("could not set read timeout");
+    }
+    let mut patience = Patience::new(limit, threads);
+    loop {
+        // One read each time.
+        match read_until(client, Duration::ZERO, |accumulated| {
+            !accumulated.is_empty()
+        }) {
+            ReadOutcome::Complete(response) => {
+                client.responses_received += 1;
+                return Some(response);
+            }
+            ReadOutcome::TimedOut(_) if patience.is_left() => {}
+            outcome => {
+                println!("{} received no answer: {outcome:?}", client.name);
+                return None;
+            }
+        }
+    }
+}
+
+/// What `event` of a [`SyncBackend`] gives, tried again for as long as
+/// [`Patience`] lasts.
+fn backend_with_patience<T>(
+    threads: &[Option<i32>],
+    mut event: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    let mut patience = Patience::new(EVENT_BUDGET, threads);
+    loop {
+        let asked_at = Instant::now();
+        if let Some(answer) = event() {
+            return Some(answer);
+        }
+        // Back before its own limit: the connection has ended, or there is none.
+        if asked_at.elapsed() < EVENT_BUDGET / 2 || !patience.is_left() {
+            return None;
+        }
+    }
+}
+
+/// How often [`receive_with_patience`] looks at the threads it waits for.
+const PATIENCE_SLICE: Duration = Duration::from_millis(50);
 
 /// How long an assertion that the proxy closed a connection waits for the
 /// half-close. One second is the budget the response assertions of this module
@@ -540,6 +596,11 @@ const RECONNECT_BUDGET: Duration = Duration::from_millis(RECONNECT_BUDGET_MS);
 /// return. Widening this past 10 s would move such a trial into the budget
 /// branch at the cost of a 10 s stall per trial, which is not worth a
 /// wording.
+///
+/// Like the budget, it leaves out what the threads that answer waited for a CPU
+/// ([`receive_with_patience`]). It did not, and three runs of nine failed
+/// on one CPU shared with 30 busy processes, on 2026-12-30: in the one that was
+/// probed the worker stayed runnable, and got no CPU, for more than 20 s.
 const CLIENT_PATIENCE: Duration = Duration::from_millis(RECONNECT_BUDGET_MS * 10);
 
 /// The status line the request after the backend stop must come back with.
@@ -587,9 +648,6 @@ pub fn try_backend_stop(nb_requests: usize, zombie: Option<u32>) -> State {
     client.connect();
     let stream = client.stream.as_ref().expect("the client is connected");
     stream
-        .set_read_timeout(Some(CLIENT_PATIENCE))
-        .expect("could not set read timeout");
-    stream
         .set_write_timeout(Some(CLIENT_PATIENCE))
         .expect("could not set write timeout");
 
@@ -606,6 +664,8 @@ pub fn try_backend_stop(nb_requests: usize, zombie: Option<u32>) -> State {
     // waiting for a CPU is the host's, not sozu's, and is taken out of the
     // budget comparison below (`crate::sched`).
     let path_threads = [current_tid(), worker.server_tid, backend2.tid];
+    // `backend1` answers the warm-up.
+    let answering_threads = [current_tid(), worker.server_tid, backend1.tid, backend2.tid];
     let mut backend1_stopped = false;
     let mut reconnect = None;
     let mut client_completed_requests = true;
@@ -620,7 +680,7 @@ pub fn try_backend_stop(nb_requests: usize, zombie: Option<u32>) -> State {
         // The clock stops on the bytes arriving, before they are printed:
         // under `--nocapture` that `println!` is a write to the terminal and
         // has no business inside a budget written for sozu.
-        let received = client.receive();
+        let received = receive_with_patience(&mut client, CLIENT_PATIENCE, &answering_threads);
         let round_trip = round_trip_start.elapsed();
         let host_delay = run_queue_delay(&path_threads).saturating_sub(run_queue_before);
         let Some(response) = received else {
@@ -1626,21 +1686,25 @@ pub fn try_upgrade_in_flight_request() -> State {
         http_request("GET", "/api", "ping", "localhost"),
     );
 
+    // A worker can wait for a CPU for seconds on a loaded host. The limits below
+    // leave that out.
+    let old_path = [current_tid(), worker.server_tid];
+
     // Establish baseline: full request/response cycle
     backend.connect();
     client.connect();
     client.send();
-    backend.accept(0);
-    backend.receive(0);
+    backend_with_patience(&old_path, || backend.accept(0).then_some(()));
+    backend_with_patience(&old_path, || backend.receive(0));
     backend.send(0);
-    match receive_with_deadline(&mut client, Duration::from_secs(1)) {
+    match receive_with_patience(&mut client, Duration::from_secs(1), &old_path) {
         Some(msg) => println!("baseline response: {msg}"),
         None => return State::Fail,
     }
 
     // Send request that will be in-flight during upgrade
     client.send();
-    backend.receive(0);
+    backend_with_patience(&old_path, || backend.receive(0));
 
     // Trigger upgrade while request is in-flight
     let mut new_worker = worker.upgrade("UPGRADE-INFLIGHT-NEW");
@@ -1648,18 +1712,19 @@ pub fn try_upgrade_in_flight_request() -> State {
 
     // Backend responds — old worker should still forward the in-flight response
     backend.send(0);
-    match receive_with_deadline(&mut client, Duration::from_secs(1)) {
+    match receive_with_patience(&mut client, Duration::from_secs(1), &old_path) {
         Some(msg) => println!("in-flight response after upgrade: {msg}"),
         None => return State::Fail,
     }
 
     // Verify new worker accepts new connections
+    let new_path = [current_tid(), new_worker.server_tid];
     client.connect();
     client.send();
-    backend.accept(1);
-    backend.receive(1);
+    backend_with_patience(&new_path, || backend.accept(1).then_some(()));
+    backend_with_patience(&new_path, || backend.receive(1));
     backend.send(1);
-    match receive_with_deadline(&mut client, Duration::from_secs(1)) {
+    match receive_with_patience(&mut client, Duration::from_secs(1), &new_path) {
         Some(msg) => println!("new worker response: {msg}"),
         None => return State::Fail,
     }
