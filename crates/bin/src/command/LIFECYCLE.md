@@ -554,6 +554,9 @@ A cold start has no client, and undoes less (`Origin`, `ScatteredEntry::is_refus
 - An explicit refusal undoes the entry when no worker accepted it, whatever the others
   did not say. The frontends of a refused listener go with it, unless a worker accepted
   them or another listener has the same address.
+- What the main process undoes is undone on the workers that did not answer in time too
+  (`Unwind::silent`, below). For the saved state, the end of the time is enough: a slow
+  worker stops serving the entries that the main process forgot.
 
 An entry without an inverse, the activation of a listener for example, is judged by the
 rule of a client on every path: its silence must not stand for an acceptance, which would

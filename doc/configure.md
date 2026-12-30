@@ -288,6 +288,10 @@ refused listener. For the others:
 | the workers that had to answer it died    | kept               | kept          |
 | a worker did not answer it in time        | kept               | undone        |
 
+What is undone is also undone on the workers that did not answer in time. A slow worker
+applies the entry late, then removes it. It therefore stops serving the entries of
+`saved_state` that the main process has forgotten.
+
 An entry that is kept goes to the worker that replaces a dead one. The log counts them:
 `kept entries that no worker confirmed: <number>`. Two things follow:
 
@@ -1723,10 +1727,10 @@ Two timeouts can expire during the pause:
   in milliseconds.
 - `worker_timeout`, 10 seconds by default. With a value of 1 or 2 seconds, the
   order can fail with `did not answer in time`. If no worker answered in time, the
-  main process forgets the listener, although the workers add it late: run the
-  command again. If at least one did, it keeps the listener, and a second command
-  fails with `already exists`: look at `sozu listener list` first. The upgrade of a
-  worker can fail too. Keep the default if you use HTTPS.
+  main process forgets the listener, and the workers, which add it late, then remove
+  it: run the command again. If at least one did, it keeps the listener, and a second
+  command fails with `already exists`: look at `sozu listener list` first. The upgrade
+  of a worker can fail too. Keep the default if you use HTTPS.
 
 ##### ALPN matching
 
