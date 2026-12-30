@@ -2654,12 +2654,6 @@ fn try_h1_trailer_fields_dropped(kind: &str, trailers: &str, split: TrailerSplit
     stream
         .write_all(&request.as_bytes()[..cut])
         .expect("write first segment");
-    if cut < request.len() {
-        thread::sleep(Duration::from_millis(100));
-        stream
-            .write_all(&request.as_bytes()[cut..])
-            .expect("write second segment");
-    }
 
     let deadline = Instant::now() + Duration::from_millis(500);
     let mut accepted = false;
@@ -2676,7 +2670,27 @@ fn try_h1_trailer_fields_dropped(kind: &str, trailers: &str, split: TrailerSplit
         return State::Fail;
     }
 
-    let forwarded = backend_drain(&mut backend, 0, Duration::from_millis(300));
+    let mut forwarded = String::new();
+    if cut < request.len() {
+        // The rest leaves once the backend holds the last-chunk line, so Sōzu
+        // has parsed the first segment alone. After a delay instead, a worker
+        // held up for longer reads both at once, and the split is not tested.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !forwarded.ends_with("\r\n0\r\n") && Instant::now() < deadline {
+            forwarded.push_str(&backend.receive(0).unwrap_or_default());
+        }
+        if !forwarded.ends_with("\r\n0\r\n") {
+            println!("{label}: FAIL — the first segment did not reach the backend on its own");
+            worker.soft_stop();
+            worker.wait_for_server_stop();
+            return State::Fail;
+        }
+        stream
+            .write_all(&request.as_bytes()[cut..])
+            .expect("write second segment");
+    }
+
+    forwarded.push_str(&backend_drain(&mut backend, 0, Duration::from_millis(300)));
     backend.send(0);
     println!("{label}: backend received {forwarded:?}");
     drop(stream);
