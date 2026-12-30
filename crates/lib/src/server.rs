@@ -12169,7 +12169,12 @@ mod initial_protected_bootstrap_tests {
     };
 
     use super::*;
-    use crate::testing::{ServerParts, prebuild_server};
+    use crate::{
+        L7ListenerHandler,
+        protocol::kawa_h1::parser::Method,
+        router::NoHeaders,
+        testing::{ServerParts, prebuild_server},
+    };
 
     const CLUSTER: &str = "bootstrap-cluster";
     const HEADER: &str = "X-Synthetic-Bootstrap";
@@ -12880,6 +12885,9 @@ mod initial_protected_bootstrap_tests {
     /// TO SEE THIS RED: in `Server::notify_proxys_inner`, drop the return for the orders
     /// that `ConfigState::waits_for_its_listener` (`crates/command/src/state.rs`) names.
     /// The worker then refuses its state, as every worker that follows it.
+    /// Or empty `retained_frontends` in one of `Server::notify_add_http_listener`,
+    /// `Server::notify_add_https_listener`, `Server::notify_add_tcp_listener` and
+    /// `Server::notify_add_udp_listener`: the listener comes back without its frontend.
     #[test]
     fn a_worker_starts_from_a_state_that_lost_a_listener() {
         let address = SocketAddr::from(([127, 0, 0, 1], 8443));
@@ -12986,6 +12994,35 @@ mod initial_protected_bootstrap_tests {
                 .map(|listener| listener.certificate_summaries.len())
                 .sum();
             assert_eq!(served, usize::from(is_https), "{proxy:?}");
+
+            let key = ListenerKey::from(address);
+            let route_of = |listener: &dyn L7ListenerHandler| {
+                listener
+                    .frontend_from_request("lolcatho.st", "/", &Method::Get, &NoHeaders)
+                    .ok()
+                    .and_then(|route| route.cluster_id)
+            };
+            let cluster = match proxy {
+                ListenerType::Http => {
+                    let http = server.http.borrow();
+                    let token = http.listener_token(&key).expect("the HTTP listener");
+                    let listener = http.get_listener(&token).expect("the HTTP listener");
+                    route_of(&*listener.borrow())
+                }
+                ListenerType::Https => {
+                    let https = server.https.borrow();
+                    let token = https.listener_token(&key).expect("the HTTPS listener");
+                    let listener = https.get_listener(&token).expect("the HTTPS listener");
+                    route_of(&*listener.borrow())
+                }
+                ListenerType::Tcp => server.tcp.borrow().listener_cluster(&key),
+                ListenerType::Udp => server.udp.borrow().listener_cluster(&key),
+            };
+            assert_eq!(
+                cluster.as_deref(),
+                Some(CLUSTER),
+                "{proxy:?}: the listener that is back serves the frontend that was kept"
+            );
         }
     }
 
