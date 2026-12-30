@@ -7571,8 +7571,9 @@ Negotiated cipher suite (rustls):
 Emitted by the rustls handshake driver at `crates/lib/src/protocol/rustls.rs`. Failure
 counters sit next to the tiered log emission in `log_handshake_error` so every
 `warn!`/`error!`/`debug!` about a broken handshake also bumps the matching
-counter. The histogram is recorded at the moment the handshake transitions out
-of `is_handshaking()` (both through the `readable` and `writable` exit paths).
+counter. The histogram is recorded when the session leaves the handshake: rustls
+says that it is complete, and its last flight is written (both through the
+`readable` and `writable` exit paths).
 
 | Metric                                                 | Type    | Scope | Description                                                                                                                                                                                                                   |
 | ------------------------------------------------------ | ------- | ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -7588,7 +7589,7 @@ of `is_handshaking()` (both through the `readable` and `writable` exit paths).
 | `tls.handshake.failed.decrypt_error`                   | counter | proxy | Record failed to decrypt (`DecryptError`) — almost always an attack or a broken middlebox. Logged at `warn!`.                                                                                                                 |
 | `tls.handshake.failed.no_certificates_present`         | counter | proxy | mTLS: peer sent an empty Certificate message (`NoCertificatesPresented`). Logged at `warn!`.                                                                                                                                  |
 | `tls.handshake.failed.other`                           | counter | proxy | Catch-all for local/config/provider failures (`General`, `Other`, `EncryptError`, `FailedToGetRandomBytes`, CRL errors, future rustls variants). Logged at `error!` — these indicate a server-side problem, not a bad client. |
-| `tls.handshake_ms`                                     | time    | proxy | Wall-clock duration in milliseconds from the first TLS byte observed on the socket to the handshake leaving `is_handshaking()`. Histogram — not a counter — so alert rules should use quantiles.                              |
+| `tls.handshake_ms`                                     | time    | proxy | Wall-clock duration in milliseconds from the first TLS byte observed on the socket to the end of the handshake, its last flight written. Histogram — not a counter — so alert rules should use quantiles.                              |
 
 #### TLS certificate expiration
 

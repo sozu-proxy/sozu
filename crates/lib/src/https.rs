@@ -718,9 +718,9 @@ impl<N: Network<Stream: HttpsStream> + 'static> HttpsSession<N> {
 
         // Read before `handshake.session` moves into `FrontRustls` below.
         let mut handshake_event = handshake.frontend_readiness.event;
-        // The client ended its stream with the last flight of its handshake.
-        // `handshake_read` dropped READABLE behind that flight, and no edge
-        // will announce the EOF: it is left to the mux, as
+        // The client ended its stream with the last flight of its handshake, or
+        // behind it while ours waited for room. The handshake dropped READABLE,
+        // and no edge will announce the EOF: it is left to the mux, as
         // `update_readiness_after_read` (`crates/lib/src/protocol/mux/mod.rs`)
         // leaves it to its next pass.
         if handshake_event.is_hup() {
@@ -6204,6 +6204,150 @@ mod tests {
                 "{flight} flight: the head of an answer, and nothing of its body: {kinds:?}"
             );
         }
+    }
+
+    /// The last flight of a TLS 1.2 handshake finds no room. The session stays
+    /// in the handshake until the client has it, then serves its request.
+    ///
+    /// The client offers no ALPN, so it speaks HTTP/1.1.
+    ///
+    /// To SEE THIS RED: remove `|| self.session.wants_write()` from
+    /// `TlsHandshake::writable` (`crates/lib/src/protocol/rustls.rs`), and from
+    /// the `debug_assert!`s below it `&& !self.session.wants_write()`.
+    #[test]
+    fn a_tls12_client_gets_the_last_flight_that_found_no_room() {
+        use std::io::{Read, Write};
+
+        use rustls::{ClientConfig, ClientConnection, version::TLS12};
+
+        use crate::{
+            socket::rustls_read_tests::{AcceptAnyServerCertificate, TEST_SNI},
+            transport::{MemoryNetwork, MemoryTransport},
+            turn::{self, AfterRun, SharedSession},
+        };
+
+        const ROOM: usize = 1 << 16;
+        let crate::testing::ServerParts {
+            sessions,
+            pool,
+            backends,
+            ..
+        } = crate::testing::prebuild_server(16, 16_384, false)
+            .expect("test server parts must build");
+        let address = SocketAddress::new_v4(192, 0, 2, 1, 443);
+        let config = ListenerBuilder::new_https(address)
+            .to_tls(None)
+            .expect("test listener config must build");
+        let held_pool = Rc::downgrade(&pool);
+        let mut proxy = HttpsProxy::new(MemoryNetwork, sessions, pool, backends);
+        proxy
+            .add_listener(config, Token(10))
+            .expect("test listener must be added");
+        proxy
+            .add_certificate(AddCertificate {
+                address,
+                certificate: CertificateAndKey {
+                    certificate: include_str!("../assets/certificate.pem").to_owned(),
+                    key: include_str!("../assets/key.pem").to_owned(),
+                    names: vec![TEST_SNI.to_owned()],
+                    ..Default::default()
+                },
+                expired_at: None,
+            })
+            .expect("test certificate must be added");
+        let listener = proxy.listeners[&Token(10)].clone();
+        let rustls_details = ServerConnection::new(listener.borrow().rustls_details.clone())
+            .expect("a test rustls server session must be created");
+        let peer = StdSocketAddr::from(([203, 0, 113, 1], 50_000));
+        let session = Rc::new(RefCell::new(HttpsSession::new(
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            false,
+            listener,
+            held_pool,
+            Rc::new(RefCell::new(proxy)),
+            address.into(),
+            rustls_details,
+            MemoryTransport {
+                room: ROOM,
+                peer: Some(peer),
+                ..Default::default()
+            },
+            peer,
+            Token(0),
+            Duration::ZERO,
+        )));
+        let config =
+            ClientConfig::builder_with_provider(Arc::new(crate::crypto::default_provider()))
+                .with_protocol_versions(&[&TLS12])
+                .expect("the test provider must support TLS 1.2")
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCertificate))
+                .with_no_client_auth();
+        let name = TEST_SNI.try_into().expect("the test SNI must be a name");
+        let mut client = ClientConnection::new(Arc::new(config), name)
+            .expect("the client session must initialize");
+
+        // The session gets what the client has to send and `events`, then the
+        // client what the session wrote.
+        let shared: SharedSession = session.clone();
+        let turn = |client: &mut ClientConnection, room: usize, events: Ready| {
+            {
+                let mut session = session.borrow_mut();
+                let front = session.state.front_socket();
+                front.room = room;
+                while client.wants_write() {
+                    client
+                        .write_tls(&mut front.arrived)
+                        .expect("a flight must serialize into memory");
+                }
+                session.update_readiness(Token(0), events);
+            }
+            let after = turn::run(&shared);
+            let sent = std::mem::take(&mut session.borrow_mut().state.front_socket().sent);
+            let mut wire = &sent[..];
+            while !wire.is_empty() {
+                client
+                    .read_tls(&mut wire)
+                    .expect("what the session wrote must be readable from memory");
+                client
+                    .process_new_packets()
+                    .expect("what the session wrote must be valid");
+            }
+            after
+        };
+
+        let both = Ready::READABLE | Ready::WRITABLE;
+        assert_eq!(turn(&mut client, ROOM, both), AfterRun::Wait);
+        assert!(
+            client.wants_write(),
+            "premise: the client has its last flight"
+        );
+        assert_eq!(turn(&mut client, 0, Ready::READABLE), AfterRun::Wait);
+        assert!(client.is_handshaking(), "premise: there was no room");
+        assert_eq!(turn(&mut client, ROOM, Ready::WRITABLE), AfterRun::Wait);
+        assert!(
+            !client.is_handshaking(),
+            "the client must get the last flight once there is room"
+        );
+
+        client
+            .writer()
+            .write_all(b"GET / HTTP/1.1\r\nHost: lolcatho.st\r\n\r\n")
+            .expect("the client must take its request");
+        assert_eq!(
+            turn(&mut client, ROOM, Ready::READABLE),
+            AfterRun::Close,
+            "the answer below ends the connection"
+        );
+        let mut answer = [0; 12];
+        client
+            .reader()
+            .read_exact(&mut answer)
+            .expect("the request must be answered");
+        assert_eq!(&answer, b"HTTP/1.1 404", "no frontend has this name");
     }
 
     /// The current process-local value of the gauge `name`, treating an
