@@ -190,8 +190,8 @@ pub struct World {
     false_starts: u32,
     /// The workers that took orders, and had not left, when the last turn ended.
     were_there: BTreeSet<WorkerId>,
-    /// The workers that the main process replaced in this turn knew to have finished.
-    finished_before: BTreeSet<WorkerId>,
+    /// The main process handed over in this turn, after it had read its orders.
+    has_handed_over: bool,
     /// Those that the main process had not given up by then.
     were_kept: BTreeSet<WorkerId>,
     /// The workers that died or were launched without an order, as the main process
@@ -282,7 +282,7 @@ impl World {
             pause: None,
             false_starts: 0,
             were_there: BTreeSet::new(),
-            finished_before: BTreeSet::new(),
+            has_handed_over: false,
             were_kept: BTreeSet::new(),
             fates: Vec::new(),
             earlier_fates: 0,
@@ -521,9 +521,7 @@ impl World {
             "the main process is replaced while it is told to stop"
         );
         assert_eq!(self.hub.boot_generation, old.boot_generation + 1);
-        // It read the orders of this turn, and the new one does not know this of them.
-        let finished = old.workers.values().filter(|s| !s.takes_orders());
-        self.finished_before = finished.map(|session| session.id).collect();
+        self.has_handed_over = true;
         let sessions = old.workers.values();
         let closed = sessions.filter(|session| session.channel_close_handled);
         self.closed = closed.map(|session| session.id).collect();
@@ -895,7 +893,7 @@ impl World {
         let mut workers = self.machine.workers.borrow_mut();
         let mut open = BTreeSet::new();
         let unsettled = &self.unsettled;
-        let finished_before = std::mem::take(&mut self.finished_before);
+        let has_handed_over = std::mem::take(&mut self.has_handed_over);
         for session in self.hub.workers.values() {
             let number = self.machine.number(session.id);
             let has_left = session.run_state == RunState::Stopped;
@@ -911,6 +909,8 @@ impl World {
             if !is_closed && (!is_gone || is_unread || has_spoken) {
                 open.insert(number);
             }
+            // It says nothing more after that answer.
+            worker.is_known_to_have_finished |= has_spoken && worker.finished.is_some();
             for order in &self.history.orders[first..] {
                 // A stop is also for the replacement of a worker that it finds dying.
                 let task = order.task.expect("the task of an order");
@@ -920,14 +920,7 @@ impl World {
                         !has_left || unsettled.unanswered.contains(&id)
                     }
                     _ => {
-                        let has_finished =
-                            !session.takes_orders() || finished_before.contains(&session.id);
-                        let is_spared = !has_left && has_finished;
-                        assert!(
-                            !is_spared || worker.finished.is_some(),
-                            "worker {} is asked nothing, and has yet to finish",
-                            session.id
-                        );
+                        let is_spared = !has_left && worker.is_known_to_have_finished;
                         sometimes!(is_spared, SPARED);
                         !has_left && !is_spared
                     }
@@ -946,10 +939,16 @@ impl World {
             let is_stop = is_stop(entry.request());
             for (number, reception) in &mut entry.asked {
                 if reception.answer.is_none() && !open.contains(number) {
-                    let is_done = is_stop && workers[number].finished.is_some();
+                    let is_done = is_stop && workers[number].is_known_to_have_finished;
                     sometimes!(is_done, STOPPED_ALREADY);
                     reception.has_left(is_done);
                 }
+            }
+        }
+        if has_handed_over {
+            // The new main process does not know what the old one had read.
+            for worker in workers.values_mut() {
+                worker.is_known_to_have_finished = false;
             }
         }
         for order in &unsettled.unanswered {

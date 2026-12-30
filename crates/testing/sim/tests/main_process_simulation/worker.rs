@@ -175,6 +175,8 @@ pub struct Worker {
     /// The order to stop that it answered with `Ok`. It reads and says nothing more, and
     /// one that is replaced can take a while to leave.
     pub finished: Option<String>,
+    /// The main process that runs has read that answer.
+    pub is_known_to_have_finished: bool,
     /// The order to leave its place to another worker.
     pub farewell: Option<String>,
     /// It wrote something that the main process has not read.
@@ -235,6 +237,7 @@ impl Worker {
             unfinished: None,
             draining: None,
             finished: None,
+            is_known_to_have_finished: false,
             farewell: None,
             has_spoken: false,
             events: 0,

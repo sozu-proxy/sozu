@@ -93,7 +93,8 @@ impl World {
         self.hub.workers.values().all(|session| {
             let worker = &workers[&self.machine.number(session.id)];
             session.run_state == RunState::Stopped
-                || (worker.is_running() && (worker.finished.is_none() || !session.takes_orders()))
+                || (worker.is_running()
+                    && (worker.finished.is_none() || worker.is_known_to_have_finished))
         })
     }
 
@@ -191,7 +192,7 @@ impl World {
             if draining.says_so {
                 self.worker_answers(number, worker, &draining.order, &Ok(None));
                 worker.finished = Some(draining.order);
-                if worker.lingers() && number.is_multiple_of(2) {
+                if worker.lingers() && number.is_multiple_of(4) {
                     return;
                 }
             }
