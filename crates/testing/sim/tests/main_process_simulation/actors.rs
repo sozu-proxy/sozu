@@ -369,6 +369,7 @@ impl World {
             reception.answer = Some(Answer {
                 is_read: false,
                 is_ok: outcome.is_ok(),
+                is_of_dead: false,
                 content: outcome.to_owned().ok().flatten(),
             });
         }

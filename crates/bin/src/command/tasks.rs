@@ -107,6 +107,12 @@ pub trait Gatherer {
         Vec::new()
     }
 
+    /// A worker closed before it answered the entry `request_id`. The `Failure` that
+    /// stands for its answer follows, and says nothing about the entry.
+    fn on_worker_lost(&mut self, request_id: usize) {
+        let _ = request_id;
+    }
+
     /// Return true if enough responses has been gathered
     fn has_finished(&self) -> bool;
 
@@ -576,6 +582,17 @@ impl TaskTable {
             return Route::OtherWorker;
         }
         Route::Task(task_id)
+    }
+
+    /// The worker of `request_id` closed before it answered: tell the gatherer.
+    pub(super) fn worker_lost(&mut self, request_id: &str) {
+        let Some((_, task_id, index)) = parse_scatter_request_id(request_id) else {
+            return;
+        };
+        let task = (self.tasks.get_mut(&task_id)).or_else(|| self.queued_tasks.get_mut(&task_id));
+        if let Some(task) = task {
+            task.job.get_gatherer().on_worker_lost(index);
+        }
     }
 
     /// The worker of `request_id` has given its last answer to it.

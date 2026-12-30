@@ -65,7 +65,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 use sozu_command_lib::{
-    proto::command::{Request, ResponseStatus, WorkerResponse, request::RequestType},
+    proto::command::{
+        ListenerType, Request, ResponseStatus, SocketAddress, WorkerResponse, request::RequestType,
+    },
     state::{Undo, rollback_key, rollback_request},
 };
 
@@ -168,10 +170,13 @@ pub(super) fn compute_rollback(request: &RequestType) -> Option<Request> {
 /// ACCEPTED RESIDUAL: a slow-but-healthy worker that applies the request and
 /// answers `Ok` AFTER the deadline is invisible — the task is off the in-flight
 /// queue and its late answer is dropped. The main process reverts while that
-/// worker keeps the frontend until its next restart or state replay: a bounded
-/// divergence that self-heals on replay and matches the `Failure` the client
-/// already received. The alternative — today's behavior — permanently commits an
+/// worker keeps the frontend until it is replaced: a divergence that matches the
+/// `Failure` the client already received. A reload does not end it: the worker
+/// refuses the frontend that it has. The alternative permanently commits an
 /// entry no worker confirmed, which is strictly worse for this incident class.
+///
+/// The files that a cold start loads have no client: [`Origin`] says what undoes their
+/// entries.
 pub(super) fn should_rollback_fanout(
     timed_out: bool,
     expected: usize,
@@ -523,6 +528,30 @@ impl RollbackLedger {
         );
     }
 
+    /// Whether something undoes the order that holds `ticket`.
+    fn has_inverse(&self, ticket: RollbackTicket) -> bool {
+        self.keys
+            .get(&ticket)
+            .and_then(|key| self.stacks.get(key))
+            .is_some_and(|stack| {
+                stack
+                    .iter()
+                    .any(|owed| owed.ticket == ticket && owed.inverse.is_some())
+            })
+    }
+
+    /// The object of the order that holds `ticket`.
+    fn object(&self, ticket: RollbackTicket) -> Option<&str> {
+        self.keys.get(&ticket).map(String::as_str)
+    }
+
+    /// Whether an order on `object` can still be undone: it is in flight, or its undo
+    /// waits for a newer one to end.
+    pub(super) fn can_be_undone(&self, object: &str) -> bool {
+        (self.stacks.get(object).into_iter().flatten())
+            .any(|owed| owed.verdict != Verdict::Keep && owed.inverse.is_some())
+    }
+
     /// How many orders still hold a claim.
     pub(crate) fn live_tickets(&self) -> usize {
         self.keys.len()
@@ -566,8 +595,9 @@ fn adds_a_frontend_to(request: &Request, cluster_id: &str) -> bool {
 /// This gatherer keeps the `DefaultGatherer` behaviour verbatim (it owns one)
 /// and adds a per-entry breakdown keyed by the scatter `request_id`, plus the
 /// inverse request from [`compute_rollback`] captured while the request is
-/// still in hand. [`Self::settle`] then applies the very predicate the live
-/// fan-out uses, [`should_rollback_fanout`], to each entry on its own.
+/// still in hand. [`Self::settle`] then judges each entry on its own: with
+/// [`should_rollback_fanout`], as the live fan-out does, but on fewer answers
+/// for the files of a cold start (see [`Origin`]).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct PerEntryGatherer {
     /// fleet-wide tally, `has_finished` and the response log
@@ -582,6 +612,9 @@ pub(super) struct ScatteredEntry {
     pub(super) expected: usize,
     pub(super) ok: usize,
     pub(super) errors: usize,
+    /// those of `errors` that stand for a worker that closed before it answered
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(super) lost: usize,
     /// inverse of the scattered request; `None` when it has no unambiguous one
     /// (see [`compute_rollback`])
     pub(super) rollback: Option<Request>,
@@ -591,24 +624,125 @@ pub(super) struct ScatteredEntry {
     ticket: Option<RollbackTicket>,
 }
 
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+/// Who asked for a bulk apply path, which decides what undoes an entry that no worker
+/// accepted, beside the explicit refusal of one of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Origin {
+    /// A client, which is told that the entry failed: a worker that died before it
+    /// answered, and the end of the time, undo the entry too.
+    Client,
+    /// The saved state of a cold start: the end of the time undoes it too. A dead worker
+    /// refused nothing, and the one that takes its place needs the entry.
+    SavedState,
+    /// The configuration file of a cold start: nothing else. A worker that is only slow
+    /// applies the entry late.
+    ConfigurationFile,
+}
+
+/// The type and the address of the listener that `inverse` removes, or that serves the
+/// frontend that it removes.
+fn listener_of(inverse: &Request) -> Option<(ListenerType, SocketAddress)> {
+    match inverse.request_type.as_ref()? {
+        RequestType::RemoveListener(remove) => {
+            Some((ListenerType::try_from(remove.proxy).ok()?, remove.address))
+        }
+        RequestType::RemoveHttpFrontend(front)
+        | RequestType::RemoveHttpFrontendWithHeaderPredicates(front) => {
+            Some((ListenerType::Http, front.address))
+        }
+        RequestType::RemoveHttpsFrontend(front)
+        | RequestType::RemoveHttpsFrontendWithHeaderPredicates(front) => {
+            Some((ListenerType::Https, front.address))
+        }
+        RequestType::RemoveTcpFrontend(front) => Some((ListenerType::Tcp, front.address)),
+        RequestType::RemoveUdpFrontend(front) => Some((ListenerType::Udp, front.address)),
+        _ => None,
+    }
+}
+
+impl ScatteredEntry {
+    /// Whether the answers undo this entry of a task that is over.
+    ///
+    /// Without an inverse there is nothing to keep, and the entry must not stand for an
+    /// acceptance: the older orders on its listener would never be undone.
+    fn is_refused(&self, has_inverse: bool, timed_out: bool, origin: Origin) -> bool {
+        debug_assert!(
+            self.lost <= self.errors && self.errors <= self.expected,
+            "a lost worker owed an answer, and counts as an error"
+        );
+        let (lost, timed_out) = match origin {
+            _ if !has_inverse => (0, timed_out),
+            Origin::Client => (0, timed_out),
+            Origin::SavedState => (self.lost, timed_out),
+            Origin::ConfigurationFile => (self.lost, false),
+        };
+        should_rollback_fanout(
+            timed_out,
+            self.expected.saturating_sub(lost),
+            self.ok,
+            self.errors.saturating_sub(lost),
+        )
+    }
+
+    fn adds_a_listener(&self) -> bool {
+        matches!(
+            (self.rollback.as_ref()).and_then(|inverse| inverse.request_type.as_ref()),
+            Some(RequestType::RemoveListener(_))
+        )
+    }
+}
+
+/// What [`PerEntryGatherer::settle`] decided.
+pub(super) struct Settled<'a> {
+    /// The inverses to dispatch now, in order, each with the entry whose end released it.
+    pub(super) unwind: Vec<(&'a ScatteredEntry, Unwind)>,
+    /// The entries that no worker accepted and that are not to be undone, each under its
+    /// object on the [`RollbackLedger`], if it has one. That object can still go: the
+    /// activation of a listener has no inverse, and the undo of the listener ends it.
+    pub(super) unconfirmed: Vec<Option<String>>,
+}
+
 impl PerEntryGatherer {
     /// Settle every entry of a task that is over, reverted or kept, and return
-    /// the inverses that may be dispatched now, in order, each with the entry
-    /// whose end released it. An entry whose revert waits behind a newer order
+    /// the inverses that may be dispatched now, with the entries that stay although no
+    /// worker accepted them. An entry whose revert waits behind a newer order
     /// on its object is reverted when that order ends. The newest entry goes
     /// first, so that none of them waits for a later one of the same task.
     ///
     /// Same safety bound as the live fan-out: an entry at least one worker
     /// applied is never reverted, and an entry whose verb has no unambiguous
-    /// inverse keeps today's best-effort behaviour.
+    /// inverse keeps today's best-effort behaviour. A frontend that no worker accepted
+    /// goes with its listener: every worker will refuse it.
     pub(super) fn settle(
         &self,
         ledger: &mut RollbackLedger,
         timed_out: bool,
-    ) -> Vec<(&ScatteredEntry, Unwind)> {
-        let mut unwind = Vec::new();
+        origin: Origin,
+    ) -> Settled<'_> {
+        let refused_listeners = self.refused_listeners(timed_out, origin);
+        let (mut unwind, mut unconfirmed) = (Vec::new(), Vec::new());
         for entry in self.entries.values().rev() {
-            let revert = should_rollback_fanout(timed_out, entry.expected, entry.ok, entry.errors);
+            let has_inverse = match entry.ticket {
+                Some(ticket) => ledger.has_inverse(ticket),
+                None => entry.rollback.is_some(),
+            };
+            let lost_its_listener = || {
+                (entry.rollback.as_ref())
+                    .and_then(listener_of)
+                    .is_some_and(|listener| refused_listeners.contains(&listener))
+            };
+            let is_unconfirmed = entry.expected > 0 && entry.ok == 0;
+            let revert = entry.is_refused(has_inverse, timed_out, origin)
+                || (is_unconfirmed && lost_its_listener());
+            // The removal of its cluster takes the inverse of a frontend away with it.
+            if is_unconfirmed && !(revert && (has_inverse || entry.rollback.is_some())) {
+                let object = entry.ticket.and_then(|ticket| ledger.object(ticket));
+                unconfirmed.push(object.map(ToOwned::to_owned));
+            }
             // Every entry settles its claim, reverted or kept: a newer order on
             // the same object may be waiting for it, and this entry's own
             // revert may have to wait for one.
@@ -619,16 +753,41 @@ impl PerEntryGatherer {
                     .map(|unwound| (entry, unwound)),
             );
         }
-        unwind
+        Settled {
+            unwind,
+            unconfirmed,
+        }
     }
 
     /// Whether no worker acknowledged one of the changes of a task that is over, also
     /// when its revert waits behind a newer order.
-    pub(super) fn has_refused_change(&self, timed_out: bool) -> bool {
-        self.entries.values().any(|entry| {
-            entry.rollback.is_some()
-                && should_rollback_fanout(timed_out, entry.expected, entry.ok, entry.errors)
-        })
+    pub(super) fn has_refused_change(&self, timed_out: bool, origin: Origin) -> bool {
+        self.entries
+            .values()
+            .any(|entry| entry.rollback.is_some() && entry.is_refused(true, timed_out, origin))
+    }
+
+    /// The addresses, per type, where every listener of this task is refused.
+    fn refused_listeners(
+        &self,
+        timed_out: bool,
+        origin: Origin,
+    ) -> Vec<(ListenerType, SocketAddress)> {
+        let (refused, others): (Vec<_>, Vec<_>) = self
+            .entries
+            .values()
+            .filter(|entry| entry.adds_a_listener())
+            .partition(|entry| entry.is_refused(true, timed_out, origin));
+        let at = |entries: Vec<&ScatteredEntry>| -> Vec<_> {
+            entries
+                .into_iter()
+                .filter_map(|entry| entry.rollback.as_ref().and_then(listener_of))
+                .collect()
+        };
+        let others = at(others);
+        let mut refused = at(refused);
+        refused.retain(|listener| !others.contains(listener));
+        refused
     }
 }
 
@@ -652,6 +811,10 @@ impl Gatherer for PerEntryGatherer {
             .values_mut()
             .filter_map(|entry| entry.ticket.take())
             .collect()
+    }
+
+    fn on_worker_lost(&mut self, request_id: usize) {
+        self.entries.entry(request_id).or_default().lost += 1;
     }
 
     fn has_finished(&self) -> bool {
@@ -1201,6 +1364,7 @@ pub(super) mod order_tests {
     use sozu_command_lib::{
         channel::Channel,
         config::Config,
+        logging::{LOGGER, Logger},
         proto::command::{
             ActivateListener, Cluster, DeactivateListener, HeaderMatchKind, HeaderPredicate,
             HttpListenerConfig, ListenerType, MetricDetail, MetricDetailStatus, PathRule,
@@ -1351,6 +1515,16 @@ pub(super) mod order_tests {
                 .expect("the client is connected");
             let path = path.to_str().expect("a UTF-8 path");
             assert!(load_static_config(server, Some(client), Some(path)));
+        }
+
+        /// The configuration file of a cold start, whose content is `config`, goes to the
+        /// workers.
+        fn starts_with(&mut self, config: &str) {
+            let path = self.files.path().join("sozu.toml");
+            std::fs::write(&path, config).expect("the configuration file");
+            self.hub.server.config =
+                Config::load_from_path(path.to_str().expect("a UTF-8 path")).expect("it loads");
+            load_static_config(&mut self.hub.server, None, None);
         }
 
         /// The orders that the worker launched in position `worker` received since
@@ -1991,6 +2165,461 @@ pub(super) mod order_tests {
         assert!(main.hub.state.http_listeners.is_empty());
         assert_eq!(main.hub.state.clusters.len(), 1);
         assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+    }
+
+    /// A worker can be too slow to answer the configuration of a cold start in time. It
+    /// applies it all the same, so the main process keeps it: the next reload would add
+    /// again a route that the worker has, which refuses it, and the next worker would
+    /// start without it. What a worker refused and none accepted is undone.
+    ///
+    /// TO SEE THIS RED: judge [`Origin::ConfigurationFile`] like [`Origin::Client`] in
+    /// `ScatteredEntry::is_refused`.
+    #[test]
+    fn a_cold_start_keeps_what_a_slow_worker_has_not_answered() {
+        const CONFIGURATION: &str = r#"
+            command_socket = "sozu.sock"
+            worker_count = 1
+
+            [[listeners]]
+            protocol = "http"
+            address = "127.0.0.1:8080"
+
+            [clusters.cluster_1]
+            protocol = "http"
+            frontends = [{ address = "127.0.0.1:8080", hostname = "a.example.com" }]
+            backends = [{ address = "127.0.0.1:1026" }]
+            "#;
+        for refused in [false, true] {
+            let mut main = Supervised::with_workers(1);
+            main.starts_with(CONFIGURATION);
+            if refused {
+                main.answer(0, ResponseStatus::Failure);
+            }
+            let late = main.received(0);
+            main.wait(2 * TIMEOUT);
+            assert_eq!(main.hub.live_task_count(), 0);
+            assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+            assert_eq!(main.frontends(), usize::from(!refused));
+            assert_eq!(main.hub.state.http_listeners.len(), usize::from(!refused));
+            if refused {
+                continue;
+            }
+
+            main.answer_to(0, late, ResponseStatus::Ok);
+            main.reload(CONFIGURATION);
+            let added_again = asked(&mut main, 0).into_iter().any(|order| {
+                matches!(
+                    order.request_type,
+                    Some(RequestType::AddHttpFrontend(_) | RequestType::AddHttpListener(_))
+                )
+            });
+            assert!(!added_again, "the worker has them");
+        }
+    }
+
+    /// A worker that dies during a cold start refused nothing: the main process keeps
+    /// what the configuration file and the saved state hold, for every type of listener,
+    /// and the worker that replaces it starts with all of it. A second worker that is
+    /// slow to answer the configuration file changes nothing. What a worker refused is
+    /// undone although another one died, and so is what a client loads.
+    ///
+    /// TO SEE THIS RED: in `ScatteredEntry::is_refused`, count the lost workers for
+    /// [`Origin::ConfigurationFile`] or for [`Origin::SavedState`], or leave them out for
+    /// [`Origin::Client`].
+    #[test]
+    fn a_cold_start_keeps_what_a_dead_worker_has_not_answered() {
+        const CONFIGURATION: &str = r#"
+            command_socket = "sozu.sock"
+            worker_count = 1
+
+            [[listeners]]
+            protocol = "http"
+            address = "127.0.0.1:8080"
+
+            [[listeners]]
+            protocol = "https"
+            address = "127.0.0.1:8443"
+
+            [[listeners]]
+            protocol = "tcp"
+            address = "127.0.0.1:5432"
+
+            [[listeners]]
+            protocol = "udp"
+            address = "127.0.0.1:5353"
+
+            [clusters.web]
+            protocol = "http"
+            frontends = [
+                { address = "127.0.0.1:8080", hostname = "a.example.com" },
+                { address = "127.0.0.1:8443", hostname = "a.example.com", certificate = "ASSETS/certificate.pem", key = "ASSETS/key.pem", certificate_chain = "ASSETS/certificate_chain.pem" },
+            ]
+            backends = [{ address = "127.0.0.1:1026" }]
+
+            [clusters.tcp]
+            protocol = "tcp"
+            frontends = [{ address = "127.0.0.1:5432" }]
+            backends = [{ address = "127.0.0.1:1027" }]
+
+            [clusters.udp]
+            protocol = "tcp"
+            frontends = [{ address = "127.0.0.1:5353" }]
+            backends = [{ address = "127.0.0.1:1028" }]
+            "#;
+        let assets = concat!(env!("CARGO_MANIFEST_DIR"), "/../lib/assets");
+        let configuration = CONFIGURATION.replace("ASSETS", assets);
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Source {
+            Configuration,
+            SavedState,
+            Client,
+        }
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Other {
+            Absent,
+            Slow,
+            Refuses,
+        }
+        for (source, other) in [
+            (Source::Configuration, Other::Absent),
+            (Source::Configuration, Other::Slow),
+            (Source::Configuration, Other::Refuses),
+            (Source::SavedState, Other::Absent),
+            (Source::SavedState, Other::Refuses),
+            (Source::Client, Other::Absent),
+        ] {
+            let mut main = Supervised::with_workers(if other == Other::Absent { 1 } else { 2 });
+            let path = main.files.path().join("sozu.toml");
+            std::fs::write(&path, &configuration).expect("the configuration file");
+            let config = Config::load_from_path(path.to_str().expect("a UTF-8 path"))
+                .expect("the configuration");
+            match source {
+                Source::Configuration => {
+                    main.hub.server.config = config;
+                    load_static_config(&mut main.hub.server, None, None);
+                }
+                Source::SavedState => {
+                    let entries: Vec<_> = config
+                        .generate_config_messages()
+                        .expect("the orders of the configuration")
+                        .into_iter()
+                        .filter_map(|message| message.content.request_type)
+                        .collect();
+                    let saved = main.save(&entries);
+                    let saved = saved.to_str().expect("a UTF-8 path");
+                    load_state(&mut main.hub.server, None, saved);
+                }
+                Source::Client => main.reload(&configuration),
+            }
+            let loaded = main.hub.state.produce_initial_state();
+            assert_eq!(main.hub.state.count_frontends(), 4);
+
+            let dead = main
+                .hub
+                .workers
+                .iter()
+                .find_map(|(token, worker)| (worker.id == 0).then_some(*token))
+                .expect("the first worker");
+            main.hub.on_worker_channel_closed(&dead, 0);
+            match other {
+                Other::Absent => {}
+                Other::Slow => main.wait(2 * TIMEOUT),
+                Other::Refuses => main.answer(1, ResponseStatus::Failure),
+            }
+            main.wait(Duration::ZERO);
+
+            assert_eq!(main.hub.live_task_count(), 0, "{source:?} {other:?}");
+            assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+            let state = &main.hub.state;
+            if other == Other::Refuses || source == Source::Client {
+                assert_eq!(state.count_frontends(), 0, "{source:?} {other:?}");
+                assert!(state.http_listeners.is_empty() && state.https_listeners.is_empty());
+                assert!(state.tcp_listeners.is_empty() && state.udp_listeners.is_empty());
+            } else {
+                assert_eq!(
+                    state.produce_initial_state(),
+                    loaded,
+                    "{source:?} {other:?}"
+                );
+            }
+        }
+    }
+
+    /// The only worker refuses the listener of a cold start, then answers nothing more. The
+    /// activation that follows has no inverse, and its silence accepts nothing: the
+    /// listener goes, and so does its frontend, which this worker will refuse. The listener
+    /// of another address, and what no answer speaks against, stay.
+    ///
+    /// TO SEE THIS RED: in `ScatteredEntry::is_refused`, drop the arm for an entry that has
+    /// no inverse, and the listener stays. Drop `lost_its_listener` from
+    /// `PerEntryGatherer::settle`, and its frontend stays: a reload that adds the
+    /// listener back would not send it again.
+    #[test]
+    fn a_cold_start_undoes_a_refused_listener_and_its_frontends() {
+        const CONFIGURATION: &str = r#"
+            command_socket = "sozu.sock"
+            worker_count = 1
+
+            [[listeners]]
+            protocol = "http"
+            address = "127.0.0.1:8080"
+
+            [[listeners]]
+            protocol = "http"
+            address = "127.0.0.1:8081"
+
+            [clusters.cluster_1]
+            protocol = "http"
+            frontends = [
+                { address = "127.0.0.1:8080", hostname = "a.example.com" },
+                { address = "127.0.0.1:8080", hostname = "a.example.com", header_predicates = [{ name = "X-Canary", match = "present" }] },
+                { address = "127.0.0.1:8081", hostname = "a.example.com" },
+            ]
+            backends = [{ address = "127.0.0.1:1026" }]
+            "#;
+        let refused_address = SocketAddress::new_v4(127, 0, 0, 1, 8080);
+        let mut main = Supervised::with_workers(1);
+        main.starts_with(CONFIGURATION);
+
+        let refused: Vec<_> = main
+            .received(0)
+            .into_iter()
+            .filter(|order| {
+                matches!(&order.content.request_type,
+                    Some(RequestType::AddHttpListener(listener))
+                        if listener.address == refused_address)
+            })
+            .collect();
+        assert_eq!(refused.len(), 1);
+        main.answer_to(0, refused, ResponseStatus::Failure);
+        main.wait(2 * TIMEOUT);
+
+        assert_eq!(main.hub.live_task_count(), 0);
+        assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+        let state = &main.hub.state;
+        let kept: Vec<_> = state.http_listeners.keys().map(|key| key.address).collect();
+        assert_eq!(kept, [std::net::SocketAddr::from(([127, 0, 0, 1], 8081))]);
+        let kept: Vec<_> = state.http_fronts.values().map(|it| it.address).collect();
+        assert_eq!(kept, [std::net::SocketAddr::from(([127, 0, 0, 1], 8081))]);
+    }
+
+    /// The only worker refuses one listener of a cold start, then answers nothing more. Its
+    /// frontend goes with it, for each type of listener, and those of the others stay. One
+    /// more listener at the same address, on an interface, would serve the frontend: it
+    /// then stays too.
+    ///
+    /// TO SEE THIS RED: answer `None` for the removal of a frontend of one type in
+    /// `listener_of`, or drop `refused.retain` from `PerEntryGatherer::refused_listeners`.
+    #[test]
+    fn a_cold_start_undoes_the_frontends_that_no_listener_serves() {
+        const LISTENERS: [(&str, u16); 4] = [
+            ("http", 8080),
+            ("https", 8443),
+            ("tcp", 5432),
+            ("udp", 5353),
+        ];
+        const CLUSTERS: &str = r#"
+            [clusters.web]
+            protocol = "http"
+            frontends = [
+                { address = "127.0.0.1:8080", hostname = "a.example.com" },
+                { address = "127.0.0.1:8443", hostname = "a.example.com", certificate = "ASSETS/certificate.pem", key = "ASSETS/key.pem", certificate_chain = "ASSETS/certificate_chain.pem" },
+            ]
+            backends = [{ address = "127.0.0.1:1026" }]
+
+            [clusters.tcp]
+            protocol = "tcp"
+            frontends = [{ address = "127.0.0.1:5432" }]
+            backends = [{ address = "127.0.0.1:1027" }]
+
+            [clusters.udp]
+            protocol = "tcp"
+            frontends = [{ address = "127.0.0.1:5353" }]
+            backends = [{ address = "127.0.0.1:1028" }]
+            "#;
+        let assets = concat!(env!("CARGO_MANIFEST_DIR"), "/../lib/assets");
+        let clusters = CLUSTERS.replace("ASSETS", assets);
+        let listener = |(protocol, port): (&str, u16)| {
+            format!("[[listeners]]\nprotocol = \"{protocol}\"\naddress = \"127.0.0.1:{port}\"\n")
+        };
+        for refused in LISTENERS {
+            for has_sibling in [false, true] {
+                let mut main = Supervised::with_workers(1);
+                let mut listeners = LISTENERS.map(listener).concat();
+                if has_sibling {
+                    listeners += &(listener(refused) + "interface = \"lo\"\n");
+                }
+                main.starts_with(&format!(
+                    "command_socket = \"sozu.sock\"\nworker_count = 1\n{listeners}{clusters}"
+                ));
+                let orders = main.received(0).into_iter().filter(|order| {
+                    let (address, interface) = match &order.content.request_type {
+                        Some(RequestType::AddHttpListener(it)) => (it.address, &it.interface),
+                        Some(RequestType::AddHttpsListener(it)) => (it.address, &it.interface),
+                        Some(RequestType::AddTcpListener(it)) => (it.address, &it.interface),
+                        Some(RequestType::AddUdpListener(it)) => (it.address, &it.interface),
+                        _ => return false,
+                    };
+                    address.port == u32::from(refused.1) && interface.is_none()
+                });
+                let orders: Vec<_> = orders.collect();
+                assert_eq!(orders.len(), 1, "{refused:?}");
+                main.answer_to(0, orders, ResponseStatus::Failure);
+                main.wait(2 * TIMEOUT);
+
+                assert_eq!(main.hub.live_task_count(), 0);
+                let state = &main.hub.state;
+                let kept = [
+                    state.http_fronts.len(),
+                    state.https_fronts.len(),
+                    state.tcp_fronts.values().map(Vec::len).sum(),
+                    state.udp_fronts.values().map(Vec::len).sum(),
+                ];
+                let expected = LISTENERS.map(|it| usize::from(it != refused || has_sibling));
+                assert_eq!(kept, expected, "{refused:?}, sibling: {has_sibling}");
+            }
+        }
+    }
+
+    /// The last line of a cold start counts the entries that the state keeps although no
+    /// worker accepted them, and no other one. A worker refuses the listener, its frontend
+    /// and its activation, and accepts the cluster and its backend: nothing unconfirmed is
+    /// kept. That holds when a saved state activates the listener too: its load ends last,
+    /// or first if another worker is silent, since it has fewer entries and less time.
+    ///
+    /// If nobody answers, each line counts for its own load: the five entries of the
+    /// configuration file, and the clusters that only the saved state has. The activation
+    /// that both ask for is in both lines if the saved state ends last.
+    ///
+    /// TO SEE THIS RED: in `revert_unacknowledged`
+    /// (`crates/bin/src/command/requests.rs`), count all of `Settled::unconfirmed`, or
+    /// leave `gone` or `RollbackLedger::can_be_undone` out of `is_kept`. Or say nothing
+    /// for `Origin::SavedState` in `kept_unconfirmed`.
+    #[test]
+    fn a_cold_start_counts_only_the_unconfirmed_entries_that_it_keeps() {
+        const CONFIGURATION: &str = r#"
+            command_socket = "sozu.sock"
+            worker_count = 1
+
+            [[listeners]]
+            protocol = "http"
+            address = "127.0.0.1:8080"
+
+            [clusters.cluster_1]
+            protocol = "http"
+            frontends = [{ address = "127.0.0.1:8080", hostname = "a.example.com" }]
+            backends = [{ address = "127.0.0.1:1026" }]
+            "#;
+        const KEPT: &str = ", kept entries that no worker confirmed: ";
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8080);
+        let listener = RequestType::AddHttpListener(HttpListenerConfig {
+            address,
+            ..HttpListenerConfig::default()
+        });
+        let activation = RequestType::ActivateListener(ActivateListener {
+            address,
+            proxy: ListenerType::Http.into(),
+            from_scm: false,
+            interface: None,
+        });
+        let log = tempfile::NamedTempFile::new().expect("a log");
+        let target = format!("file://{}", log.path().display());
+        Logger::init(
+            "COLD-START".to_owned(),
+            "error",
+            &target,
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("the log is a file");
+        // The number is how many clusters the saved state has, beside the listener.
+        for (workers, saved_clusters, answers, lines) in [
+            (1, None, true, vec![("reverted entries: 2", "")]),
+            (
+                1,
+                Some(0),
+                true,
+                vec![("reverted entries: 1", ""), ("reverted entries: 0", "")],
+            ),
+            (
+                2,
+                Some(0),
+                true,
+                vec![("reverted entries: 0", ""), ("reverted entries: 2", "")],
+            ),
+            (1, None, false, vec![("reverted entries: 0", "5")]),
+            (
+                1,
+                Some(0),
+                false,
+                vec![("reverted entries: 0", ""), ("reverted entries: 0", "5")],
+            ),
+            (
+                1,
+                Some(1),
+                false,
+                vec![("reverted entries: 0", "1"), ("reverted entries: 0", "5")],
+            ),
+            (
+                1,
+                Some(10),
+                false,
+                vec![("reverted entries: 0", "5"), ("reverted entries: 0", "11")],
+            ),
+        ] {
+            let mut main = Supervised::with_workers(workers);
+            main.starts_with(CONFIGURATION);
+            if let Some(clusters) = saved_clusters {
+                let mut entries = vec![listener.to_owned(), activation.to_owned()];
+                entries.extend((0..clusters).map(|cluster| {
+                    RequestType::AddCluster(Cluster {
+                        cluster_id: format!("saved_{cluster}"),
+                        ..Cluster::default()
+                    })
+                }));
+                let saved = main.save(&entries);
+                let saved = saved.to_str().expect("a UTF-8 path");
+                load_state(&mut main.hub.server, None, saved);
+            }
+            if answers {
+                for order in main.received(0) {
+                    let is_accepted = matches!(
+                        order.content.request_type,
+                        Some(RequestType::AddCluster(_) | RequestType::AddBackend(_))
+                    );
+                    let status = if is_accepted {
+                        ResponseStatus::Ok
+                    } else {
+                        ResponseStatus::Failure
+                    };
+                    main.answer_to(0, vec![order], status);
+                }
+            }
+            main.wait(TIMEOUT + TICK);
+            for _ in 0..12 {
+                main.wait(PER_ENTRY);
+            }
+            assert_eq!(main.hub.live_task_count(), 0);
+            assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+            assert_eq!(main.hub.state.http_listeners.len(), usize::from(!answers));
+
+            LOGGER.with(|logger| logger.borrow_mut().flush());
+            let written = std::fs::read_to_string(log.path()).expect("the log");
+            log.as_file().set_len(0).expect("an empty log");
+            let ends: Vec<_> = written
+                .lines()
+                .filter(|line| line.contains("reverted entries: "))
+                .collect();
+            assert_eq!(ends.len(), lines.len(), "{written}");
+            for (end, (reverted, kept)) in ends.into_iter().zip(lines) {
+                assert!(end.contains(reverted), "{end}");
+                let said = end.split_once(KEPT).map_or("", |(_, count)| count);
+                let said = said.split(':').next().unwrap_or_default();
+                assert_eq!(said.trim(), kept, "{end}");
+            }
+        }
     }
 
     /// The activation of a listener has no inverse when it changes nothing, and a

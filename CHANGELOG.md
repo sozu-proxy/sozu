@@ -6,7 +6,13 @@
 
 ### Changed
 
-- A worker that receives an order longer than its `max_command_buffer_size` logs an error and stops, and the main process replaces it. It served on before, but it read no order any more: it kept its configuration as it was, each later order failed after `worker_timeout`, and a soft stop never ended. Its connections are cut without being drained, as when a worker crashes. With `worker_automatic_restart = false` nothing replaces it. The main process gives its own ceiling to each worker, so none of its versions is known to write such an order. Affected since 2.0.0.
+- A worker that receives an order longer than its `max_command_buffer_size` logs an error and stops, and the main process replaces it. It served on before, but it read no order any more: it kept its configuration as it was, each later order failed after `worker_timeout`, and a soft stop never ended. Its connections are cut without being drained, as when a worker crashes. With `worker_automatic_restart = false` nothing replaces it. The main process refuses such an order before it writes it, so none of its versions is known to send one. Affected since 2.0.0.
+
+<!-- changelog-slot:cold-start-keeps-the-configuration -->
+
+### Fixed
+
+- A worker that dies, or that takes longer than `worker_timeout`, while it applies the configuration file at the start of Sōzu no longer makes the main process forget the listeners and the frontends of that file. From 2.3.0 to 2.3.8, when no other worker had accepted them in time, the worker that replaced a dead one served nothing, and a worker that was only slow served frontends that no command could remove and that made each `sozu reload` fail with `Could not add route`. The main process now undoes at the start what a worker refused and none accepted, and logs how many entries it keeps that no worker confirmed. It also keeps what `saved_state` holds when a worker dies, but still undoes the entries of that file that no worker answers in time.
 
 <!-- changelog-slot:order-behind-a-refused-frame -->
 
@@ -1679,7 +1685,8 @@
 ### Upgrade notes
 
 - The certificate served to a name no certificate covers is now different at every start and in every worker. A client or a probe that recognised it by its fingerprint, or pinned it, sees an unknown certificate; recognise `default.invalid` instead, or load a certificate for the names your clients ask for.
-- A client that can use ECDSA now gets an ECDSA certificate for such a name where it got an RSA one. A binary built with `crypto-ring` generates no RSA certificate (*ring* cannot generate an RSA key), so there a TLS 1.2 listener whose `cipher_list` keeps only `ECDHE_RSA` suites, or a client that verifies RSA signatures only, now fails that handshake. Generating the RSA key costs each worker some CPU time once, when it creates its first HTTPS listener (measured on a release build with aws-lc-rs: a worker had used 100 ms of CPU on average, 60 to 170 ms over 20 workers, when its listeners first answered, against 15 ms with the certificate that was compiled in).
+- A client that can use ECDSA now gets an ECDSA certificate for such a name where it got an RSA one. A binary built with `crypto-ring` generates no RSA certificate (*ring* cannot generate an RSA key), so there a TLS 1.2 listener whose `cipher_list` keeps only `ECDHE_RSA` suites, or a client that verifies RSA signatures only, now fails that handshake.
+- A worker serves nothing while it generates the RSA key, once, when it creates its first HTTPS listener. One key takes 120 ms in the median and 693 ms at the 99th percentile with aws-lc-rs, on a loaded machine, and has no bound. `fips` and OpenSSL builds pause too, *ring* ones do not. It happens when a command adds the first HTTPS listener, in every worker at once: declare one in the configuration file to pay at the start instead. It also happens each time that a worker is replaced, `sozu upgrade` included, if the configuration has an HTTPS listener: new connections to that worker wait. A command that adds the first listener can outlast `ctl_command_timeout` (1 second by default) or a short `worker_timeout`. See "The pause while a worker generates its RSA key" in `doc/configure.md`. Its removal is tracked in [#2228](https://github.com/sozu-proxy/sozu/issues/2228).
 <!-- changelog-slot:buffer-slice-editors -->
 
 ### Security
