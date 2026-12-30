@@ -289,6 +289,14 @@ pub const DEFAULT_UDP_MAX_FLOWS: u32 = 0;
 /// maximum time to wait for a worker to respond, until it is deemed NotAnswering (10 seconds)
 pub const DEFAULT_WORKER_TIMEOUT: u32 = 10;
 
+/// how long the command line waits for the next message of the main process, in
+/// milliseconds (30 seconds). The main process says nothing for up to one
+/// `worker_timeout` when a worker does not answer an order, and up to two when it
+/// then has to abort the change of a protected health check, or to confirm that a
+/// worker is gone. The command line waits longer, so that it gets the answer that
+/// names the failure.
+pub const DEFAULT_CTL_COMMAND_TIMEOUT: u64 = 30_000;
+
 /// a name applied to sticky sessions ("SOZUBALANCEID")
 pub const DEFAULT_STICKY_NAME: &str = "SOZUBALANCEID";
 
@@ -6374,7 +6382,9 @@ impl ConfigBuilder {
             connect_timeout: file_config
                 .connect_timeout
                 .unwrap_or(DEFAULT_CONNECT_TIMEOUT),
-            ctl_command_timeout: file_config.ctl_command_timeout.unwrap_or(1_000),
+            ctl_command_timeout: file_config
+                .ctl_command_timeout
+                .unwrap_or(DEFAULT_CTL_COMMAND_TIMEOUT),
             front_timeout: file_config.front_timeout.unwrap_or(DEFAULT_FRONT_TIMEOUT),
             handle_process_affinity: file_config.handle_process_affinity.unwrap_or(false),
             access_logs_target: file_config.access_logs_target.clone(),
@@ -10227,6 +10237,25 @@ mod tests {
         assert!(!is_legacy_numeric_host("dead.beef"));
         assert!(!is_legacy_numeric_host("1..2"));
         assert!(is_legacy_numeric_host("0x7f.1"));
+    }
+
+    /// The main process can wait for a worker twice in a row before it answers
+    /// ([`DEFAULT_CTL_COMMAND_TIMEOUT`]): with the defaults, the command line is
+    /// still there.
+    #[test]
+    fn the_command_line_waits_longer_than_the_main_process_by_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "command_socket = \"/tmp/sozu_test.sock\"\n").expect("write config");
+        let config = Config::load_from_path_for_control(path.to_str().expect("utf-8 path"))
+            .expect("control load");
+
+        let worker_timeout = u64::from(config.worker_timeout) * 1_000;
+        assert!(
+            config.ctl_command_timeout > 2 * worker_timeout,
+            "{} ms is too short for two waits of {worker_timeout} ms",
+            config.ctl_command_timeout
+        );
     }
 
     /// #347: the control commands load the file without resolving backend
