@@ -534,9 +534,19 @@ A cold start has no client, and undoes less (`Origin`, `ScatteredEntry::is_refus
 
 An entry without an inverse, the activation of a listener for example, is judged by the
 rule of a client on every path: its silence must not stand for an acceptance, which would
-keep the listener that the worker refused. The last line of the load counts what the
-state keeps although no worker confirmed it. A load that a client asked for counts a dead
-worker and the end of the time as a refusal, as the `Failure` that the client gets says.
+keep the listener that the worker refused.
+
+The last line of the load counts what the state keeps although no worker confirmed it. It
+leaves out an entry whose undo waits for another load, and an order on a listener that is
+undone, or that the other load added and can still undo: the line of that load counts it.
+
+A load that a client asked for counts a dead worker and the end of the time as a refusal,
+as the `Failure` that the client gets says.
+
+An upgrade of the main process hands over which answers stand for a dead worker
+(`ScatteredEntry::lost`). A main process of an older version does not say it: if a worker
+died during its cold start and the upgrade comes before the end of that load, the next main
+process takes these answers for refusals, and still undoes the entries.
 
 A state can hold frontends and certificates whose listener is gone: the removal of a
 listener keeps them (`https_listener_readdition_restores_frontend_certificate_and_routing`,

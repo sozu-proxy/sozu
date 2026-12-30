@@ -1463,8 +1463,9 @@ impl CommandHub {
     /// only ends through its deadline — which, on the bulk replay paths that
     /// used to scatter with `Timeout::None`, meant never: the client waited
     /// forever. Routed through [`Self::handle_worker_response`] so the
-    /// accounting, the per-entry attribution and the rollback decision are the
-    /// ones a real rejection would have produced.
+    /// accounting and the per-entry attribution are the ones of a real rejection.
+    /// So is the rollback decision, but for the files of a cold start: there a worker
+    /// that is gone refused nothing (`Gatherer::on_worker_lost`, `Origin`).
     pub(super) fn fail_in_flight_requests_of_worker(&mut self, worker_id: WorkerId) {
         let orphaned = self.server.task_table.unanswered_by(worker_id);
         if orphaned.is_empty() {
