@@ -6,7 +6,7 @@
 
 ### Fixed
 
-- An order, a `sozu reload` or a `sozu state load` that no worker answers within its time is now also undone on the workers that were only slow. Since 2.2.1 for an order, and 2.3.0 for a file, the main process undid it for itself alone, and the slow worker applied it later. A frontend that was added this way served requests, no command could remove it, and each later `sozu reload` failed with `Could not add route`. A frontend that was removed this way answered 404 on that worker, although the main process still had it. Both lasted until the worker was replaced.
+- An order, a `sozu reload` or a `sozu state load` that no worker answers within its time is now also undone on the workers that were only slow. Since 2.2.1 for an order, and 2.3.0 for a file, the main process undid it for itself alone, and the slow worker applied it later. A frontend that was added this way served requests, no command could remove it, and, when the configuration file held it, each later `sozu reload` failed with `Could not add route`. A frontend that was removed this way answered 404 on that worker, although the main process still had it. Both lasted until the worker was replaced.
 
 <!-- changelog-slot:cold-start-keeps-the-configuration -->
 

@@ -1,7 +1,8 @@
 # An order that no worker answers in time is undone. The initial state undid it for the
 # main process only: a worker that was slow applied it later and kept it, and this test
 # stated so. The main process and this worker then disagreed until the worker was
-# replaced, and every later reload failed with `Could not add route`.
+# replaced. When the configuration file held the frontend, every later reload failed with
+# `Could not add route`.
 
 [[verdict]]
 was = "1c7aa7ff2f"

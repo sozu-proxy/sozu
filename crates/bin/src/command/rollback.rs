@@ -3484,6 +3484,44 @@ pub(super) mod order_tests {
         assert_eq!(asked(&mut main, 0), [undo.into()]);
     }
 
+    /// The undo of a late order waits for a newer one, and the main process is replaced
+    /// meanwhile: the next one still knows which worker was late. The worker has the
+    /// listener that it added late, and refuses to activate it.
+    ///
+    /// TO SEE THIS RED: put `#[serde(skip)]` on [`Owed::silent`].
+    #[test]
+    fn an_undo_that_waits_keeps_its_late_workers_across_an_upgrade() {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8080);
+        let mut main = Supervised::with_workers(1);
+        main.order(RequestType::AddHttpListener(HttpListenerConfig {
+            address,
+            ..HttpListenerConfig::default()
+        }));
+        main.wait(TIMEOUT / 2);
+        main.order(RequestType::ActivateListener(ActivateListener {
+            address,
+            proxy: ListenerType::Http.into(),
+            from_scm: false,
+            interface: None,
+        }));
+        main.wait(TIMEOUT / 2 + TICK);
+        assert_eq!(main.hub.rollbacks.live_tickets(), 2, "the older one waits");
+
+        let mut main = main.upgraded();
+        let mut orders = main.received(0);
+        assert_eq!(orders.len(), 2, "no undo yet");
+        let activation = orders.split_off(1);
+        main.answer_to(0, orders, ResponseStatus::Ok);
+        main.answer_to(0, activation, ResponseStatus::Failure);
+        assert!(main.hub.state.http_listeners.is_empty());
+        let undo = RequestType::RemoveListener(RemoveListener {
+            address,
+            proxy: ListenerType::Http.into(),
+            interface: None,
+        });
+        assert_eq!(asked(&mut main, 0), [undo.into()]);
+    }
+
     /// When the main process is replaced, around the deadline of an order.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum HandOver {
