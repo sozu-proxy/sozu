@@ -3830,7 +3830,7 @@ struct CancellableH2Backend {
 }
 
 /// Lives as long as the request for "/cancel". The server drops it when Sōzu
-/// closes the connection that carries it, or resets its stream.
+/// closes the HTTP/1.1 connection that carries it.
 struct CancelledRequest(watch::Sender<Seen>);
 
 impl Drop for CancelledRequest {

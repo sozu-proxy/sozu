@@ -563,6 +563,8 @@ fn the_events_tell_of_a_dead_worker_and_of_its_replacement() {
 
     sozu.cli_ok(&["upgrade", "--worker", &relaunched.to_string()]);
     sozu.wait_for_end_of(relaunched);
+    // The worker that replaces it is running, and alone.
+    sozu.worker();
     // An event that must come after all those of the upgrade.
     sozu.cli_ok(&["cluster", "remove", "--id", CLUSTER]);
     events.wait_for("cluster removed");

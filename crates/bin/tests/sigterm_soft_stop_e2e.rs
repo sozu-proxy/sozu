@@ -40,7 +40,7 @@ use std::{
 use nix::{
     sys::{
         signal::{Signal, kill},
-        wait::{WaitPidFlag, WaitStatus, waitpid},
+        wait::{Id, WaitPidFlag, WaitStatus, waitid},
     },
     unistd::Pid,
 };
@@ -120,6 +120,18 @@ fn wait_with_deadline(master: &mut Child, deadline: Duration) -> Option<std::pro
     None
 }
 
+/// The master, killed if the test ends before it: a failed assertion may leave
+/// it running, or suspended. Its worker leaves when their channel closes.
+struct Master(Child);
+
+impl Drop for Master {
+    fn drop(&mut self) {
+        // Nothing is sent once its exit was read.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 #[ignore = "process-level: spawns a real master and worker and binds ephemeral ports; run from the dedicated CI step or with --ignored (see module docs)"]
 fn sigterm_to_master_and_worker_flushes_every_access_log_record() {
@@ -158,18 +170,18 @@ backends = [ {{ address = "127.0.0.1:{backend_port}", backend_id = "sigterm-back
     );
     std::fs::write(&config_path, &config).expect("write config");
 
-    let mut master = Command::new(env!("CARGO_BIN_EXE_sozu"))
-        .env_remove("RUST_LOG")
-        .args(["start", "-c", config_path.to_str().unwrap()])
-        .spawn()
-        .expect("spawn sozu start");
-    let master_pid = master.id();
+    let mut master = Master(
+        Command::new(env!("CARGO_BIN_EXE_sozu"))
+            .env_remove("RUST_LOG")
+            .args(["start", "-c", config_path.to_str().unwrap()])
+            .spawn()
+            .expect("spawn sozu start"),
+    );
+    let master_pid = Pid::from_raw(master.0.id() as i32);
 
     let ready_by = Instant::now() + Duration::from_secs(20);
     while !get(front_port, "/ready") {
         if Instant::now() > ready_by {
-            let _ = master.kill();
-            let _ = master.wait();
             panic!("the proxy never answered on 127.0.0.1:{front_port}");
         }
         thread::sleep(Duration::from_millis(200));
@@ -194,21 +206,24 @@ backends = [ {{ address = "127.0.0.1:{backend_port}", backend_id = "sigterm-back
     // rest of the control group. The main process is suspended in between: it
     // stops the worker as soon as it handles its signal, and the worker could
     // be gone before its own.
-    let master_process = Pid::from_raw(master_pid as i32);
-    kill(master_process, Signal::SIGSTOP).expect("SIGSTOP master");
+    kill(master_pid, Signal::SIGSTOP).expect("SIGSTOP master");
+    // `WNOWAIT` leaves an exit for `Child` to read.
     assert_eq!(
-        waitpid(master_process, Some(WaitPidFlag::WUNTRACED)),
-        Ok(WaitStatus::Stopped(master_process, Signal::SIGSTOP))
+        waitid(
+            Id::Pid(master_pid),
+            WaitPidFlag::WSTOPPED | WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT
+        ),
+        Ok(WaitStatus::Stopped(master_pid, Signal::SIGSTOP))
     );
-    kill(master_process, Signal::SIGTERM).expect("SIGTERM master");
+    kill(master_pid, Signal::SIGTERM).expect("SIGTERM master");
     kill(Pid::from_raw(worker_pid as i32), Signal::SIGTERM).expect("SIGTERM worker");
-    kill(master_process, Signal::SIGCONT).expect("SIGCONT master");
+    kill(master_pid, Signal::SIGCONT).expect("SIGCONT master");
 
-    let status = wait_with_deadline(&mut master, Duration::from_secs(20));
+    let status = wait_with_deadline(&mut master.0, Duration::from_secs(20));
     if status.is_none() {
         let _ = kill(Pid::from_raw(worker_pid as i32), Signal::SIGKILL);
-        let _ = master.kill();
-        let _ = master.wait();
+        let _ = master.0.kill();
+        let _ = master.0.wait();
     }
     // The worker may outlive the master by a moment: wait for it to go.
     let gone_by = Instant::now() + Duration::from_secs(10);
