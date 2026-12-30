@@ -158,6 +158,14 @@
 
 - A `sozu` command whose answer is longer than `max_command_buffer_size` (2 MB by default) says so. The main process closed the connection, and the command said `could not read message on a blocking channel: no byte left to read on the channel`: only the log of the main process told why. A large configuration meets it with `sozu frontend list`. `sozu metrics get` tells why a worker is missing from its totals: the same limit, for example.
 
+<!-- changelog-slot:ctl-command-timeout-default -->
+
+### Changed
+
+- `ctl_command_timeout` defaults to 30 seconds (`30000`), and no longer to 1 second (`1000`). The main process waits up to `worker_timeout`, 10 seconds by default, for a worker to answer an order, so a command could print `Timeout is reached` for an order that succeeded: `sozu listener https add`, for instance, when the workers generate their RSA key. The new default leaves room for two such waits in a row, which the main process needs for a few orders when a worker does not answer, so the command gets the answer that says what failed.
+
+  **Upgrade note.** A command to a main process that does not answer, because it is frozen for instance, now takes 30 seconds to fail instead of 1: check the scripts and the probes that call `sozu`. To get the old value back, set `ctl_command_timeout = 1000` at the top level of the configuration file that the command reads, or give `--timeout 1000` to one command. A file that already sets the key does not change, and `0` still disables the timeout. If you raise `worker_timeout`, keep `ctl_command_timeout` longer than twice that.
+
 <!-- changelog-slot:connection-limit-show -->
 
 ### Fixed

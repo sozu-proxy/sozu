@@ -4,14 +4,14 @@
 //! The main answers a `SoftStop` with a `Processing` at once, then sends the
 //! final `Ok` only once every worker has drained (`StopTask::on_finish`,
 //! `crates/bin/src/command/requests.rs`). The drain lasts as long as the longest
-//! in-flight session. When the CLI read that answer with the default 1 s
-//! `ctl_command_timeout`, it failed with `TimeoutReached(1s)` and disconnected
+//! in-flight session. When the CLI read that answer with a `ctl_command_timeout`
+//! of 1 s, the default of that time, it failed with `TimeoutReached(1s)` and disconnected
 //! while the shutdown went on and succeeded.
 //!
 //! Spawns the real `sozu` binary (`CARGO_BIN_EXE_sozu`) with one worker, an
 //! HTTP listener and an in-test backend that answers `/slow` after 8 seconds.
-//! It sends `GET /slow`, runs `shutdown` with the default timeout once the
-//! backend holds the request, and requires the CLI to succeed with the final
+//! It sends `GET /slow`, runs `shutdown` with a `ctl_command_timeout` of 1 s
+//! once the backend holds the request, and requires the CLI to succeed with the final
 //! stop message, the slow request to complete with a `200` and the main to
 //! exit.
 //!
@@ -35,8 +35,8 @@ use std::{
 
 use sozu_lib::testing::provide_port;
 
-/// How long the backend holds `/slow` before answering: well past the default
-/// 1 s `ctl_command_timeout`.
+/// How long the backend holds `/slow` before answering: well past the 1 s
+/// `ctl_command_timeout` of the configuration.
 const SLOW_RESPONSE_DELAY: Duration = Duration::from_secs(8);
 
 /// Answer every request with an empty `200`, after `SLOW_RESPONSE_DELAY` for
@@ -119,13 +119,15 @@ fn soft_shutdown_reports_success_after_the_drain() {
     let backend_port = spawn_backend(slow_received_tx);
     let front_port = provide_port();
 
-    // No `ctl_command_timeout`: the CLI runs with its 1 s default.
+    // The default `ctl_command_timeout` is longer than the drain, and would
+    // hide a shutdown that applies it.
     let config = format!(
         r#"
 command_socket = "{socket}"
 pid_file_path = "{pid_file}"
 command_buffer_size = 16384
 max_command_buffer_size = 163840
+ctl_command_timeout = 1000
 worker_count = 1
 worker_automatic_restart = false
 handle_process_affinity = false

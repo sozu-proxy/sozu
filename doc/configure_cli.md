@@ -468,8 +468,11 @@ even if the main can proceed with shutdown. Shutdown diagnostics report exits
 proven by a SIGKILL wait status separately from acknowledgements. A soft
 shutdown can wait indefinitely for the drain. `shutdown --hard` skips the
 drain and applies the timeout.
-The commands that apply the timeout wait `--timeout` milliseconds, or `ctl_command_timeout` when
-the flag is absent, and `0` disables that timeout.
+The commands that apply the timeout wait `--timeout` milliseconds, or `ctl_command_timeout` (30000
+by default) when the flag is absent, and `0` disables that timeout. It starts again at each message
+of the main process. When a worker does not answer, a `state load` or a `reload` of more than about
+2000 entries can outlast the default: the main process gives the workers 10 milliseconds more for each
+entry, up to ten times `worker_timeout`.
 
 Overlapping shutdown requests share the active result. A hard shutdown, or a
 second `SIGTERM` during drain, escalates a soft shutdown and applies the hard

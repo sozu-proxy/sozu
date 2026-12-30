@@ -33,12 +33,16 @@ Check out the command line [documentation](./configure_cli.md) for more informat
 ## Upgrade the main process without dropping control commands
 
 After installing a compatible replacement at the running main process's
-executable path, use a command timeout long enough for the replacement to
-prepare and activate:
+executable path, run:
 
 ```bash
-sozu -c config.toml -t 30000 upgrade
+sozu -c config.toml upgrade
 ```
+
+The replacement has one `worker_timeout` to prepare and activate, and the command
+waits for it during `ctl_command_timeout`, 30 seconds by default. If you raise
+`worker_timeout`, keep the second one longer, or give the command a longer
+`--timeout`, in milliseconds.
 
 Main-upgrade protocol v3 transfers command clients, worker sessions, active and
 queued commands, worker-response correlations, buffered IPC data, existing
