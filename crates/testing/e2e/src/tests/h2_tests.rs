@@ -37,8 +37,8 @@ use crate::{
         async_backend::BackendHandle as AsyncBackend,
         h2_backend::H2Backend,
         https_client::{
-            build_h2_client, build_https_client, resolve_concurrent_requests, resolve_post_request,
-            resolve_request, resolve_request_timeout,
+            build_h2_client, build_https_client, format_error_chain, resolve_concurrent_requests,
+            resolve_post_request, resolve_request, resolve_request_timeout,
         },
     },
     port_registry::{attach_reserved_https_listener, bind_std_listener, bind_tokio_listener},
@@ -62,6 +62,7 @@ use sozu_command_lib::{
     scm_socket::Listeners,
     state::ConfigState,
 };
+use tokio::sync::watch;
 
 // ============================================================================
 // Test-specific mock backends
@@ -3608,6 +3609,11 @@ fn try_h2_slow_stream_does_not_block_fast_stream() -> State {
         let slow_uri: hyper::Uri = format!("https://localhost:{front_port}/slow")
             .parse()
             .unwrap();
+        // Open the connection first: the second that the fast stream has is for
+        // the stream, not for the TLS handshake before it.
+        if let Err(e) = client.get(fast_uri.clone()).await {
+            println!("First request failed: {}", format_error_chain(&e));
+        }
         let cf = client.clone();
         let cs = client.clone();
 
@@ -3624,7 +3630,10 @@ fn try_h2_slow_stream_does_not_block_fast_stream() -> State {
                         .unwrap_or_default();
                     Some((s, String::from_utf8(b.to_vec()).unwrap_or_default()))
                 }
-                Err(_) => None,
+                Err(e) => {
+                    println!("Request failed: {}", format_error_chain(&e));
+                    None
+                }
             };
             (r, start.elapsed())
         });
@@ -3641,7 +3650,10 @@ fn try_h2_slow_stream_does_not_block_fast_stream() -> State {
                         .unwrap_or_default();
                     Some((s, String::from_utf8(b.to_vec()).unwrap_or_default()))
                 }
-                Err(_) => None,
+                Err(e) => {
+                    println!("Request failed: {}", format_error_chain(&e));
+                    None
+                }
             };
             (r, start.elapsed())
         });
@@ -3802,20 +3814,37 @@ fn test_h2_1mb_response_flow_control_verified() {
 // Test: RST_STREAM on one stream does not kill concurrent streams
 // ============================================================================
 
-/// An H2 backend that serves fast responses on all paths except "/cancel"
-/// which it responds to after a delay, giving the client time to RST_STREAM it.
+/// What a [`CancellableH2Backend`] has seen.
+#[derive(Default)]
+struct Seen {
+    requests: usize,
+    cancelled: bool,
+}
+
+/// A backend that never answers "/cancel", and answers every other path once
+/// Sōzu has given up on "/cancel".
 struct CancellableH2Backend {
     stop: Arc<AtomicBool>,
-    responses_sent: Arc<AtomicUsize>,
+    seen: watch::Sender<Seen>,
     thread: Option<thread::JoinHandle<()>>,
+}
+
+/// Lives as long as the request for "/cancel". The server drops it when Sōzu
+/// closes the connection that carries it, or resets its stream.
+struct CancelledRequest(watch::Sender<Seen>);
+
+impl Drop for CancelledRequest {
+    fn drop(&mut self) {
+        self.0.send_modify(|seen| seen.cancelled = true);
+    }
 }
 
 impl CancellableH2Backend {
     fn start(address: SocketAddr) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let responses_sent = Arc::new(AtomicUsize::new(0));
+        let seen = watch::Sender::new(Seen::default());
         let stop_clone = stop.clone();
-        let resp_count = responses_sent.clone();
+        let backend_seen = seen.clone();
         let thread = thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new().unwrap();
             rt.block_on(async move {
@@ -3830,24 +3859,26 @@ impl CancellableH2Backend {
                         Ok(Ok(s)) => s,
                         _ => continue,
                     };
-                    let resp_count = resp_count.clone();
+                    let seen = backend_seen.clone();
                     tokio::spawn(async move {
                         let io = TokioIo::new(stream);
                         let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                            let resp_count = resp_count.clone();
+                            let seen = seen.clone();
                             async move {
                                 let path = req.uri().path().to_string();
-                                // Slow path: delay enough for client to cancel
+                                let mut cancelled = seen.subscribe();
+                                seen.send_modify(|seen| seen.requests += 1);
                                 if path.contains("cancel") {
-                                    tokio::time::sleep(Duration::from_secs(10)).await;
+                                    let _request = CancelledRequest(seen);
+                                    std::future::pending::<()>().await;
                                 }
+                                let _ = cancelled.wait_for(|seen| seen.cancelled).await;
                                 let body_text = format!("ok-{path}");
                                 let resp = Response::builder()
                                     .status(200)
                                     .header("content-type", "text/plain")
                                     .body(Full::new(Bytes::from(body_text)))
                                     .unwrap();
-                                resp_count.fetch_add(1, Ordering::Relaxed);
                                 Ok::<_, hyper::Error>(resp)
                             }
                         });
@@ -3860,13 +3891,9 @@ impl CancellableH2Backend {
         });
         Self {
             stop,
-            responses_sent,
+            seen,
             thread: Some(thread),
         }
-    }
-    #[allow(dead_code)]
-    fn get_responses_sent(&self) -> usize {
-        self.responses_sent.load(Ordering::Relaxed)
     }
     fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -3885,8 +3912,12 @@ impl Drop for CancellableH2Backend {
 /// Test that RST_STREAM (cancel) on one stream does not kill other concurrent
 /// streams on the same H2 connection. We open 3 fast streams and 1 cancel
 /// stream concurrently. The fast streams must all complete successfully even
-/// though the cancel stream is aborted.
+/// though the cancel stream is aborted while the backend holds all four.
 fn try_h2_rst_stream_per_stream_independence() -> State {
+    /// How long each step may take. Sōzu gives up on a silent backend after
+    /// 30 s (`back_timeout`).
+    const BUDGET: Duration = Duration::from_secs(10);
+
     let front_port = provide_port();
     let front_address = SocketAddress::new_v4(127, 0, 0, 1, front_port);
     let (config, listeners, state) = Worker::empty_https_config(front_address.clone().into());
@@ -3936,7 +3967,7 @@ fn try_h2_rst_stream_per_stream_independence() -> State {
     let client = build_h2_client();
     let rt = tokio::runtime::Runtime::new().unwrap();
 
-    let results = rt.block_on(async {
+    let (held, results) = rt.block_on(async {
         // Build URIs: 3 fast + 1 cancel
         let fast_uris: Vec<hyper::Uri> = (0..3)
             .map(|i| {
@@ -3949,17 +3980,20 @@ fn try_h2_rst_stream_per_stream_independence() -> State {
             .parse()
             .unwrap();
 
-        // Spawn the cancel request — we abort it after 500ms
+        // The other requests wait for the connection that this one opens: were
+        // it cancelled before the end of the TLS handshake, hyper would drop
+        // the connection and fail them all, and Sōzu would not see a stream.
+        let mut seen = backend.seen.subscribe();
         let cancel_client = client.clone();
         let cancel_handle = tokio::spawn(async move {
-            let fut = cancel_client.get(cancel_uri);
-            // Race the request against a timeout — the timeout triggers
-            // RST_STREAM (via hyper dropping the future)
-            tokio::time::timeout(Duration::from_millis(500), fut).await
+            println!(
+                "Cancel stream ended: {:?}",
+                cancel_client.get(cancel_uri).await
+            );
         });
-
-        // Give the cancel stream a moment to establish
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut held = tokio::time::timeout(BUDGET, seen.wait_for(|seen| seen.requests == 1))
+            .await
+            .is_ok();
 
         // Send the fast requests concurrently
         let fast_futures: Vec<_> = fast_uris
@@ -3979,7 +4013,7 @@ fn try_h2_rst_stream_per_stream_independence() -> State {
                             Some((s, String::from_utf8(b.to_vec()).unwrap_or_default()))
                         }
                         Err(e) => {
-                            println!("Fast request failed: {e}");
+                            println!("Fast request failed: {}", format_error_chain(&e));
                             None
                         }
                     }
@@ -3987,19 +4021,25 @@ fn try_h2_rst_stream_per_stream_independence() -> State {
             })
             .collect();
 
-        let fast_results: Vec<_> = futures::future::join_all(fast_futures).await;
+        // The backend holds the four requests: reset the stream of one, by
+        // dropping its future.
+        held &= tokio::time::timeout(BUDGET, seen.wait_for(|seen| seen.requests == 4))
+            .await
+            .is_ok();
+        cancel_handle.abort();
 
-        // Wait for cancel to complete (it should have timed out)
-        let cancel_result = cancel_handle.await;
-        println!(
-            "Cancel stream result: timeout={:?}",
-            cancel_result.as_ref().map(|r| r.is_err()).unwrap_or(false)
-        );
-
-        fast_results
-            .into_iter()
-            .map(|r| r.unwrap_or(None))
-            .collect::<Vec<_>>()
+        let deadline = tokio::time::Instant::now() + BUDGET;
+        let mut results = Vec::new();
+        for fast in fast_futures {
+            results.push(match tokio::time::timeout_at(deadline, fast).await {
+                Ok(result) => result.unwrap_or(None),
+                Err(_) => {
+                    println!("Fast request not answered {BUDGET:?} after the reset");
+                    None
+                }
+            });
+        }
+        (held, results)
     });
 
     let all_fast_ok = results.iter().enumerate().all(|(i, r)| {
@@ -4019,6 +4059,10 @@ fn try_h2_rst_stream_per_stream_independence() -> State {
     worker.soft_stop();
     let success = worker.wait_for_server_stop();
 
+    if !held {
+        println!("The backend never held the four requests at once");
+        return State::Fail;
+    }
     if success && all_fast_ok {
         State::Success
     } else {
