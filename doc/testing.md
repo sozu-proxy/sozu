@@ -278,7 +278,8 @@ Notes:
 ## 3. Running the suites
 
 All commands assume `protoc` is installed and the `1.98.0` toolchain pinned by
-`rust-toolchain` (CI exercises stable/beta/nightly on top of that).
+`rust-toolchain`. CI also builds and tests with stable, beta and nightly: `RUSTUP_TOOLCHAIN=beta` before
+a command does it locally, and wins over the file.
 
 ### Full local validation chain
 
@@ -310,8 +311,8 @@ The whole matrix costs about four hours of machines, so CI runs it once per chan
 
 A pull request can therefore be green and fail in the queue, on another crypto provider or another toolchain for
 example, or on a `Dockerfile` that does not build. The queue then takes it out, and the failed job is in the run of
-the `merge_group` event. To see such a failure before the queue does, run the cell locally with its flags, which are
-in the matrix of `pipeline-full`, or `docker build .`.
+the `merge_group` event. To see such a failure before the queue does, run the cell locally with its flags and its
+toolchain (`RUSTUP_TOOLCHAIN`), which are in the matrix of `pipeline-full`, or `docker build .`.
 The first link of the image with link-time optimisation is on the push to `main`. A failure there leaves that commit
 without an image on Docker Hub, and `docker build .` reproduces it.
 `Parity (tests)` holds a pull request to the jobs it has. They repeat all the tests of the initial state but sixteen,
