@@ -216,17 +216,22 @@ backends = [{{ address = "{backend}" }}]
         })
     }
 
+    /// The workers that `sozu status` lists.
+    fn workers(&self) -> Option<Vec<serde_json::Value>> {
+        let output = self.cli(&["status", "--json"]);
+        let status: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+        status["WORKERS"]["vec"].as_array().cloned()
+    }
+
     /// Identifier and pid of the only running worker.
     fn worker(&self) -> (u64, i32) {
         wait_until("running worker", || {
-            let output = self.cli(&["status", "--json"]);
-            let status: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-            let mut running = status["WORKERS"]["vec"]
-                .as_array()?
+            let workers = self.workers()?;
+            let mut running = workers
                 .iter()
                 .filter(|worker| worker["run_state"].as_u64() == Some(0));
             let worker = running.next()?;
-            assert!(running.next().is_none(), "one worker: {status}");
+            assert!(running.next().is_none(), "one worker: {workers:?}");
             Some((
                 worker["id"].as_u64()?,
                 i32::try_from(worker["pid"].as_i64()?).ok()?,
@@ -234,13 +239,24 @@ backends = [{{ address = "{backend}" }}]
         })
     }
 
-    /// Kill the worker, and wait for the one that takes its place to answer.
+    /// Wait until the main process forgets a worker. It lists the worker, and
+    /// refuses the changes of every client, until it has confirmed its exit.
+    fn wait_for_end_of(&self, id: u64) {
+        wait_until("confirmed exit of the worker", || {
+            let listed = |worker: &serde_json::Value| worker["id"].as_u64() == Some(id);
+            (!self.workers()?.iter().any(listed)).then_some(())
+        });
+    }
+
+    /// Kill the worker, and wait for its end and for the one that takes its place
+    /// to answer.
     fn replace_worker(&self) {
         let (dead, pid) = self.worker();
         kill(Pid::from_raw(pid), Signal::SIGKILL).expect("kill the worker");
         wait_until("replacement of the worker", || {
             (self.worker().0 != dead).then_some(())
         });
+        self.wait_for_end_of(dead);
         self.request();
     }
 
@@ -546,9 +562,7 @@ fn the_events_tell_of_a_dead_worker_and_of_its_replacement() {
     events.wait_for(&format!("worker={relaunched}"));
 
     sozu.cli_ok(&["upgrade", "--worker", &relaunched.to_string()]);
-    wait_until("end of the upgraded worker", || {
-        (sozu.worker().0 != relaunched).then_some(())
-    });
+    sozu.wait_for_end_of(relaunched);
     // An event that must come after all those of the upgrade.
     sozu.cli_ok(&["cluster", "remove", "--id", CLUSTER]);
     events.wait_for("cluster removed");
