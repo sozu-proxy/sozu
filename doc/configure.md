@@ -1655,7 +1655,10 @@ A worker serves nothing while it generates the RSA key of the default
 certificate: no connection of any protocol moves, and it answers no command. It
 does so once in its life, when it creates its first HTTPS listener, even if that
 listener has a certificate of its own. The other HTTPS listeners cost nothing
-more, nor does one that is removed and added again.
+more, nor does one that is removed and added again. The removal of this pause is
+tracked in [#2228](https://github.com/sozu-proxy/sozu/issues/2228).
+
+Time to generate one key:
 
 | Crypto provider       | Median | 99th percentile | Longest |
 |-----------------------|--------|-----------------|---------|
@@ -1668,7 +1671,8 @@ Measured on 2026-12-30, 1000 keys for each provider in an optimised build, on an
 Intel Core i7-12700H shared with other work (load average 19 to 48 for 20
 threads). These are no bounds: the generation tries random numbers until it finds
 two primes, so its duration varies widely from one key to the next, and it grows
-on a slower or busier processor.
+on a slower or busier processor. The silence that a client sees also includes the
+rest of the work: on the same machine, some lasted more than one second.
 
 The pause happens:
 
@@ -1690,8 +1694,10 @@ Two timeouts can expire during the pause:
   `sozu listener list` before you run it again, or give it a longer `--timeout`,
   in milliseconds.
 - `worker_timeout`, 10 seconds by default. With a value of 1 or 2 seconds, the
-  order can fail with `did not answer in time`, and the main process forgets the
-  listener that the worker adds late: run the command again. The upgrade of a
+  order can fail with `did not answer in time`. If no worker answered in time, the
+  main process forgets the listener, although the workers add it late: run the
+  command again. If at least one did, it keeps the listener, and a second command
+  fails with `already exists`: look at `sozu listener list` first. The upgrade of a
   worker can fail too. Keep the default if you use HTTPS.
 
 ##### ALPN matching
