@@ -413,7 +413,16 @@ impl HttpsStream for SimStream {
 }
 
 impl From<FrontRustls<SimStream>> for Secured {
+    /// # Panics
+    ///
+    /// When the session leaves the handshake while `rustls` still holds the end of it, which
+    /// would then wait for the next thing that the proxy says.
     fn from(front: FrontRustls<SimStream>) -> Self {
+        let is_written = !front.holds_records();
+        assert!(
+            is_written,
+            "a session leaves its handshake before it wrote the end of it"
+        );
         Secured(front)
     }
 }

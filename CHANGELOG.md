@@ -34,6 +34,12 @@
 
 - A worker starts from a state that holds a frontend or a certificate whose listener was removed, and gives them to the listener when it is back. In 2.3.8, after `sozu listener <protocol> remove`, a new worker stopped with `found no listener at <address>`: `sozu upgrade` could not replace a worker, and one that died was not replaced as long as the listener was missing.
 
+<!-- changelog-slot:tls-last-flight -->
+
+### Fixed
+
+- A TLS client gets the end of its handshake as soon as its connection has room for it. When the send buffer of the connection was full at that moment, which is rare, Sōzu kept its last handshake messages and did not send them once there was room again. A TLS 1.2 client did not get the `Finished` of Sōzu until `request_timeout` expired, which also ended its connection. A TLS 1.3 client got its session tickets late, with the next bytes that Sōzu sent it. Affected: 2.3.8 and before.
+
 <!-- changelog-slot:goaway-of-an-idle-client -->
 
 ### Fixed

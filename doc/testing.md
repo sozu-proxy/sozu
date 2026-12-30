@@ -614,8 +614,8 @@ bytes of each record, since the proxy can read none before the whole record is t
 `session_start_walk.rs` has what comes before the first request of an HTTP or HTTPS
 session. Each client knows where its PROXY header, its handshake and its request end,
 and from which byte on it is wrong. So the harness can ask after every call whether the
-session is in the stage that the bytes call for, and whether a client that was wrong or
-late was told so. A client may also break its TLS connection, with a damaged record or
+session is in the stage that the bytes call for, or waits for room to write the end of
+its handshake, and whether a client that was wrong or late was told so. A client may also break its TLS connection, with a damaged record or
 an alert, anywhere up to the answer: that has to close the session at once.
 
 All three also tell the worker to stop (`EventLoop::stop`) in the middle of a header, a

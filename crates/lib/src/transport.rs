@@ -611,6 +611,77 @@ impl Transport for MemoryTransport {
     }
 }
 
+#[cfg(test)]
+impl HttpsStream for MemoryTransport {
+    type Secured = FrontRustls<Self>;
+}
+
+/// A reduced version of the one over a socket ([`SocketHandler`]).
+#[cfg(test)]
+impl Transport for FrontRustls<MemoryTransport> {
+    fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult) {
+        let (size, result, _) = self.read_plaintext(buf);
+        (size, result)
+    }
+
+    fn socket_write(&mut self, buf: &[u8]) -> (usize, SocketResult) {
+        let (size, result, _) = self.write_plaintext(buf);
+        (size, result)
+    }
+
+    fn socket_write_vectored(&mut self, bufs: &[IoSlice]) -> (usize, SocketResult) {
+        let (size, result, _) = self.write_plaintext_vectored(bufs);
+        (size, result)
+    }
+
+    fn socket_wants_write(&self) -> bool {
+        self.holds_records()
+    }
+
+    fn socket_close(&mut self) {
+        self.session.send_close_notify();
+    }
+
+    fn protocol(&self) -> TransportProtocol {
+        match self.session.protocol_version() {
+            Some(rustls::ProtocolVersion::TLSv1_2) => TransportProtocol::Tls1_2,
+            _ => TransportProtocol::Tls1_3,
+        }
+    }
+
+    fn peer_addr(&self) -> Option<SocketAddr> {
+        self.configured_peer
+    }
+
+    fn local_addr(&self) -> Option<SocketAddr> {
+        self.stream.local_addr()
+    }
+
+    fn raw_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.raw_read(buf)
+    }
+
+    fn raw_write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.raw_write(buf)
+    }
+
+    fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.peek(buf)
+    }
+
+    fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        self.stream.shutdown(how)
+    }
+
+    fn connect_outcome(&self) -> io::Result<bool> {
+        self.stream.connect_outcome()
+    }
+
+    fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
+        self.stream.set_nodelay(nodelay)
+    }
+}
+
 /// A network without a kernel, for the tests of the sessions. The dial of an address
 /// succeeds, and the test moves the bytes and raises the events. The dial of a
 /// `unix_path` fails at once: no service listens on one here.
