@@ -615,8 +615,8 @@ jobs:
           - *msrv-full
           - *crypto-ring
     steps: &proc-observer-steps
-      # The prerequisites the `pipeline` cells find baked into the runner image
-      # (ci/runners/Dockerfile) and that a hosted VM may lack: `protoc` for
+      # The prerequisites the `pipeline` cells find in the image of the
+      # self-hosted runners and that a hosted VM may lack: `protoc` for
       # `crates/command/build.rs`, `cmake` for aws-lc, OpenSSL headers for
       # `crypto-openssl`. No target needs h2spec.
       - name: Install build prerequisites
