@@ -2788,6 +2788,12 @@ impl<N: Network> HttpsProxy<N> {
         }
     }
 
+    /// The listener of a slot, for the tests of the worker.
+    #[cfg(test)]
+    pub(crate) fn get_listener(&self, token: &Token) -> Option<Rc<RefCell<HttpsListener>>> {
+        self.listeners.get(token).cloned()
+    }
+
     /// The slab token reserved for the listener at `address`, if this proxy
     /// holds one.
     ///
