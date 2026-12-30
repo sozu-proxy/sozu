@@ -1107,11 +1107,11 @@ jobs:
     timeout-minutes: 30
     env:
       # A dated nightly: this job blocks the merge queue, and a new nightly must
-      # not break it without a change here, as nightly-2026-12-29 would have. The
-      # nightly cells of the matrix follow the current one, block on no failure,
-      # and show such a breakage first. Nothing moves this date by itself. To
-      # move it, build the five targets with the new date, and change
-      # `simulation-sweep.yml` too.
+      # not break it without a change here, as nightly-2026-12-29 did. The nightly
+      # cells of the matrix follow the current one and block on no failure: they
+      # show a breakage of Sōzu or of the dependencies it shares with the fuzz
+      # crate. Nothing moves this date by itself. To move it, build the five
+      # targets with the new date, and change `simulation-sweep.yml` too.
       NIGHTLY: nightly-2026-12-30
       TARGETS: fuzz_frame_parser fuzz_hpack_decoder fuzz_udp_flow fuzz_tcp_clienthello fuzz_kawa_h1
     steps:
