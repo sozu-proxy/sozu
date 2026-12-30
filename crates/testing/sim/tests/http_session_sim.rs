@@ -864,8 +864,8 @@ struct Client {
     served: bool,
     /// The worker closed its session to make room.
     evicted: bool,
-    /// How things stood when the worker let go of the connection.
-    parting: Parting,
+    /// How things stood when the worker let go of the connection, once it did.
+    parting: Option<Parting>,
 }
 
 /// How things stood between the worker and a client when their connection closed.
@@ -1451,7 +1451,7 @@ impl World {
             unsettled: Duration::ZERO,
             served: false,
             evicted: false,
-            parting: Parting::default(),
+            parting: None,
         });
     }
 
@@ -1606,6 +1606,9 @@ impl World {
 
     fn client_receives(&mut self, number: usize, max: usize) -> bool {
         self.notice_failed_dials();
+        // The turn that let go of it may still go on, and the client may learn of it here:
+        // note how things stood before what it receives makes room.
+        self.notice_parting(number);
         // A request that reached a backend after its last words explains what comes.
         for id in self.live_links() {
             if self.links[&id].mute {
@@ -1646,6 +1649,30 @@ impl World {
             self.client_loses_connection(number, ending);
         }
         true
+    }
+
+    /// Note how things stand between the worker and a client that it let go of.
+    fn notice_parting(&mut self, number: usize) {
+        let client = &self.clients[number];
+        let after = self.network.connection(client.id);
+        let before = self.before.get(&client.id);
+        let Some(before) = before.filter(|it| it.held && !after.held) else {
+            return;
+        };
+        if client.parting.is_some() {
+            return;
+        }
+        log!(
+            self,
+            "client {number} is let go: {before:?}, then {after:?}"
+        );
+        let patience = Duration::from_secs(self.config.request_timeout.into());
+        let parting = Parting {
+            choked: before.waits_for_room || after.waits_for_room,
+            deaf: client.work.age() + TICK >= patience,
+            stopping: self.stopping.is_some(),
+        };
+        self.clients[number].parting = Some(parting);
     }
 
     /// What reaches a client that went away resets the connection.
@@ -1847,8 +1874,11 @@ impl World {
                 let lost = place.unwrap_or_else(|| panic!("{id} got another response"));
                 let lost = &exchange.answer.interim[exchange.got.interim..][..lost];
                 // An HTTP/2 backend does not wait for its client, and the worker keeps one
-                // head of each stream. The client may need a 100 all the same.
-                let skipped = lost.is_empty() || (streams && !lost.contains(&100));
+                // head of each stream. The client may need a 100 all the same, and one is
+                // enough: the worker sends one for several that wait.
+                let before = exchange.answer.interim[..exchange.got.interim].last();
+                let continues = before == Some(&100) || !lost.contains(&100);
+                let skipped = lost.is_empty() || (streams && continues);
                 assert!(skipped, "{id}: {lost:?} are lost");
                 exchange.got.interim += lost.len() + 1;
                 assert_sometimes!(exchange.got.interim > 1, "two interim heads come");
@@ -1966,7 +1996,7 @@ impl World {
         // that stops does not wait for the end of a request that it will not serve, and none
         // waits for ever for the client to receive.
         let read = self.network.connection(client.id).read;
-        let Parting { deaf, stopping, .. } = client.parting;
+        let Parting { deaf, stopping, .. } = client.parting.unwrap_or_default();
         let is_last = |stream: &u32| {
             let end = client.peer.end_of(*stream);
             end == Some(read) || (stopping && end.is_some_and(|end| end < read))
@@ -2052,7 +2082,8 @@ impl World {
     /// time is over before the worker greeted it: a worker that stops greets it for that.
     fn check_farewell(&self, number: usize, ending: Ending, waiting: &[usize]) {
         let client = &self.clients[number];
-        if !self.speaks_http2(client) || client.parting.choked {
+        let parting = client.parting.unwrap_or_default();
+        if !self.speaks_http2(client) || parting.choked {
             return;
         }
         let view = self.network.connection(client.id);
@@ -2067,7 +2098,7 @@ impl World {
         }
         let told = client.told.is_some_and(|last| last != EVERY_STREAM);
         let unheard = client.mute || client.left || client.evicted;
-        let stranger = !greeted && (client.silent || !client.parting.stopping);
+        let stranger = !greeted && (client.silent || !parting.stopping);
         assert!(
             told || unheard || stranger || ending == Ending::Reset,
             "client {number} does not know that its connection ends"
@@ -4034,20 +4065,7 @@ impl Harness {
             }
         }
         for number in 0..world.clients.len() {
-            let id = world.clients[number].id;
-            let after = world.network.connection(id);
-            if let Some(before) = before.get(&id).filter(|it| it.held && !after.held) {
-                log!(
-                    world,
-                    "client {number} is let go: {before:?}, then {after:?}"
-                );
-                let patience = Duration::from_secs(world.config.request_timeout.into());
-                world.clients[number].parting = Parting {
-                    choked: before.waits_for_room || after.waits_for_room,
-                    deaf: world.clients[number].work.age() + TICK >= patience,
-                    stopping: world.stopping.is_some(),
-                };
-            }
+            world.notice_parting(number);
         }
         let silence = world.shortest_timeout();
         let clients = world.clients.iter();

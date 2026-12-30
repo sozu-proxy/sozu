@@ -16,7 +16,7 @@ use hyper_util::{
 };
 use tokio::runtime::Runtime;
 
-use crate::port_registry::bind_tokio_listener;
+use crate::{port_registry::bind_tokio_listener, threads::ended_cleanly};
 
 /// One row of the H2 backend's request log. Cardinality tests use this
 /// to assert deep equality on what reached the wire after Sōzu applied
@@ -312,9 +312,7 @@ impl H2Backend {
             // The accept loop polls the stop flag every 50 ms (see the
             // timeout inside `start`) so this join completes within
             // ~100 ms of the stop signal.
-            if let Err(payload) = thread.join() {
-                eprintln!("H2Backend: spawned thread panicked: {payload:?}");
-            }
+            ended_cleanly("H2Backend", thread.join());
         }
     }
 

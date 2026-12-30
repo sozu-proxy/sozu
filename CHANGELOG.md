@@ -7,6 +7,11 @@
 ### Fixed
 
 - A command sent right after `sozu upgrade --worker` no longer fails because of the worker that was replaced. Between the end of its soft stop and the end of its process, that worker still received orders and answered none of them. A query then failed with `worker N closed before answering`, a protected health check was refused because `not every worker confirmed support`, and `sozu shutdown` reported a worker that failed to stop. The same holds for a command sent while `sozu shutdown` waits for the last workers. A command that the main process sends to the worker just before it reads that the soft stop is over can still fail, except an order to stop.
+<!-- changelog-slot:order-behind-a-refused-frame -->
+
+### Fixed
+
+- A worker reads the orders that reach it together with a frame that it refuses, because its length is shorter than the length prefix or because it does not decode. It dropped the refused frame, then left the orders behind it in its buffer until the main process sent something else: they got no answer, and were applied late. Only the main process writes to a worker, and none of its versions is known to write such a frame. The orders behind a short length are affected since 2.0.0, those behind a frame that does not decode since 2.3.0.
 
 <!-- changelog-slot:goaway-of-an-idle-client -->
 
@@ -1083,7 +1088,7 @@
 
 ### Fixed
 
-- An HTTP/2 client gets its other answers when it ends its side of the connection in the middle of a frame that Sōzu drops. Sōzu drops what still comes for a request that it has reset, such as the rest of an upload whose response was cut, and sends nothing until that frame is over. It waited for the rest of the frame, which never came, and kept the connection for a minute with the default timeouts, also when the client had left.
+- An HTTP/2 client gets its other answers when it ends its side of the connection in the middle of a frame that Sōzu drops. Sōzu drops what still comes for a request that it has reset, such as the rest of an upload whose response was cut, and sends nothing until that frame is over. It waited for the rest of the frame, which never came, and kept the connection for a minute with the default timeouts, also when the client had left. It waited as well when it reset the request only after the client had ended its side, because the backend died in the middle of the response for instance.
 
 <!-- changelog-slot:refused-by-a-backend-that-leaves -->
 
