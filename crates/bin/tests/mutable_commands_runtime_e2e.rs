@@ -35,7 +35,10 @@ use std::{
     fs::File,
     io::{ErrorKind, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
-    os::unix::{fs::MetadataExt, process::CommandExt},
+    os::{
+        fd::AsRawFd,
+        unix::{fs::MetadataExt, process::CommandExt},
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -47,7 +50,10 @@ use std::{
 };
 
 use nix::{
-    sys::signal::{Signal, kill},
+    sys::{
+        signal::{Signal, kill},
+        socket::{Shutdown, shutdown},
+    },
     unistd::{Pid, getpgid},
 };
 use sozu_command_lib::{
@@ -2252,6 +2258,9 @@ fn rejected_activate_listener_preserves_inactive_state_and_can_retry() {
         "a refused activation must keep the persisted listener inactive"
     );
 
+    // A child that another test thread forks holds this socket until its `exec`:
+    // closing it here would leave the port listening until then.
+    shutdown(occupied.as_raw_fd(), Shutdown::Both).expect("stop listening on the port");
     drop(occupied);
     assert!(
         TcpStream::connect_timeout(&listener_address, Duration::from_millis(250)).is_err(),
