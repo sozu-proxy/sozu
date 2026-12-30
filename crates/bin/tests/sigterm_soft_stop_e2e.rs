@@ -10,10 +10,12 @@
 //! Spawns the real `sozu` binary (`CARGO_BIN_EXE_sozu`) with one worker, an
 //! HTTP listener and a `file://` access log, proxies requests to an in-test
 //! backend, then signals the master first and the worker second, in the order
-//! systemd uses. It asks the master for its worker (`sozu --json status`)
-//! rather than reading `/proc/<pid>/task/<pid>/children`, which exists only on
-//! kernels built with `CONFIG_PROC_CHILDREN`. Linux-only: it watches the
-//! worker leave through `/proc/<pid>/stat`.
+//! systemd uses, with the master suspended until both signals are sent: both
+//! processes are alive when theirs comes. It asks the master for its worker
+//! (`sozu --json status`) rather than reading
+//! `/proc/<pid>/task/<pid>/children`, which exists only on kernels built with
+//! `CONFIG_PROC_CHILDREN`. Linux-only: it watches the worker leave through
+//! `/proc/<pid>/stat`.
 //!
 //! `#[ignore]`d so a contributor's `cargo test` stays fast; CI runs it from its
 //! process-level e2e step (`.github/workflows/ci.yml`). Run it by hand with:
@@ -36,7 +38,10 @@ use std::{
 };
 
 use nix::{
-    sys::signal::{Signal, kill},
+    sys::{
+        signal::{Signal, kill},
+        wait::{Id, WaitPidFlag, WaitStatus, waitid},
+    },
     unistd::Pid,
 };
 use sozu_lib::testing::provide_port;
@@ -115,6 +120,18 @@ fn wait_with_deadline(master: &mut Child, deadline: Duration) -> Option<std::pro
     None
 }
 
+/// The master, killed if the test ends before it: a failed assertion may leave
+/// it running, or suspended. Its worker leaves when their channel closes.
+struct Master(Child);
+
+impl Drop for Master {
+    fn drop(&mut self) {
+        // Nothing is sent once its exit was read.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 #[ignore = "process-level: spawns a real master and worker and binds ephemeral ports; run from the dedicated CI step or with --ignored (see module docs)"]
 fn sigterm_to_master_and_worker_flushes_every_access_log_record() {
@@ -153,18 +170,18 @@ backends = [ {{ address = "127.0.0.1:{backend_port}", backend_id = "sigterm-back
     );
     std::fs::write(&config_path, &config).expect("write config");
 
-    let mut master = Command::new(env!("CARGO_BIN_EXE_sozu"))
-        .env_remove("RUST_LOG")
-        .args(["start", "-c", config_path.to_str().unwrap()])
-        .spawn()
-        .expect("spawn sozu start");
-    let master_pid = master.id();
+    let mut master = Master(
+        Command::new(env!("CARGO_BIN_EXE_sozu"))
+            .env_remove("RUST_LOG")
+            .args(["start", "-c", config_path.to_str().unwrap()])
+            .spawn()
+            .expect("spawn sozu start"),
+    );
+    let master_pid = Pid::from_raw(master.0.id() as i32);
 
     let ready_by = Instant::now() + Duration::from_secs(20);
     while !get(front_port, "/ready") {
         if Instant::now() > ready_by {
-            let _ = master.kill();
-            let _ = master.wait();
             panic!("the proxy never answered on 127.0.0.1:{front_port}");
         }
         thread::sleep(Duration::from_millis(200));
@@ -186,15 +203,27 @@ backends = [ {{ address = "127.0.0.1:{backend_port}", backend_id = "sigterm-back
     }
 
     // systemd's order for `KillMode=control-group`: the main process, then the
-    // rest of the control group.
-    kill(Pid::from_raw(master_pid as i32), Signal::SIGTERM).expect("SIGTERM master");
+    // rest of the control group. The main process is suspended in between: it
+    // stops the worker as soon as it handles its signal, and the worker could
+    // be gone before its own.
+    kill(master_pid, Signal::SIGSTOP).expect("SIGSTOP master");
+    // `WNOWAIT` leaves an exit for `Child` to read.
+    assert_eq!(
+        waitid(
+            Id::Pid(master_pid),
+            WaitPidFlag::WSTOPPED | WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT
+        ),
+        Ok(WaitStatus::Stopped(master_pid, Signal::SIGSTOP))
+    );
+    kill(master_pid, Signal::SIGTERM).expect("SIGTERM master");
     kill(Pid::from_raw(worker_pid as i32), Signal::SIGTERM).expect("SIGTERM worker");
+    kill(master_pid, Signal::SIGCONT).expect("SIGCONT master");
 
-    let status = wait_with_deadline(&mut master, Duration::from_secs(20));
+    let status = wait_with_deadline(&mut master.0, Duration::from_secs(20));
     if status.is_none() {
         let _ = kill(Pid::from_raw(worker_pid as i32), Signal::SIGKILL);
-        let _ = master.kill();
-        let _ = master.wait();
+        let _ = master.0.kill();
+        let _ = master.0.wait();
     }
     // The worker may outlive the master by a moment: wait for it to go.
     let gone_by = Instant::now() + Duration::from_secs(10);

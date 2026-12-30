@@ -33,6 +33,11 @@ use crate::{
 
 /// `request_timeout` of the listeners, in seconds.
 const REQUEST_TIMEOUT: u32 = 1;
+/// [`REQUEST_TIMEOUT`] for the clients over TLS. It covers their handshake too:
+/// Sōzu closes a connection whose handshake outlasts it, without a 408, as
+/// there is no request to answer. Three handshakes at once can take over a
+/// second on a loaded host.
+const TLS_REQUEST_TIMEOUT: u32 = 3;
 /// How long Sōzu gets to answer a client whose head never ends: well past
 /// `request_timeout`, and short of the default `front_timeout`, 60 s.
 const BUDGET: Duration = Duration::from_secs(10);
@@ -99,7 +104,11 @@ fn trickle_a_head(
 
 /// Have three clients trickle a head that never ends, one of each [`Rank`].
 fn try_heads_that_never_end(protocol: Protocol) -> State {
-    let (worker, front, _) = setup("SLOW-HEAD", protocol, None, Some(REQUEST_TIMEOUT));
+    let request_timeout = match protocol {
+        Protocol::H1 => REQUEST_TIMEOUT,
+        _ => TLS_REQUEST_TIMEOUT,
+    };
+    let (worker, front, _) = setup("SLOW-HEAD", protocol, None, Some(request_timeout));
     let answered = thread::scope(|scope| {
         [Rank::First, Rank::Later, Rank::Pipelined]
             .map(|rank| scope.spawn(move || (rank, trickle_a_head(protocol, front, rank))))

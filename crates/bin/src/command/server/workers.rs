@@ -1468,8 +1468,9 @@ impl CommandHub {
     /// only ends through its deadline — which, on the bulk replay paths that
     /// used to scatter with `Timeout::None`, meant never: the client waited
     /// forever. Routed through [`Self::handle_worker_response`] so the
-    /// accounting, the per-entry attribution and the rollback decision are the
-    /// ones a real rejection would have produced.
+    /// accounting and the per-entry attribution are the ones of a real rejection.
+    /// So is the rollback decision, but for the files of a cold start: there a worker
+    /// that is gone refused nothing (`Gatherer::on_worker_lost`, `Origin`).
     ///
     /// An order to stop is the exception, once the worker has answered another one with
     /// `Ok`: it did stop, and only left before it read this one.
@@ -1492,6 +1493,7 @@ impl CommandHub {
             let response = if obeyed.contains(&id) {
                 WorkerResponse::ok(id)
             } else {
+                self.server.task_table.worker_lost(&id);
                 WorkerResponse::error(id, format!("worker {worker_id} closed before answering"))
             };
             self.handle_worker_response(worker_id, response);
