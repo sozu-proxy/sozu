@@ -324,6 +324,37 @@ goes at a time and the next one measures the latest commit, so when several merg
 the commits in between have no measure: their run is `cancelled`. A regression then shows on the first measured commit
 after it, together with the changes of the commits that were left out.
 
+### Jobs that need a GitHub-hosted VM
+
+The self-hosted runners (label `clever-sozu`) give a job neither `sudo` nor a user namespace. The jobs below need one
+or both, so they run on `ubuntu-latest`. The comment "Where a job runs" in `.github/workflows/ci.yml` covers the
+other jobs of that workflow.
+
+**`proc-observer-e2e` and `proc-observer-full`** run four suites over the nine cells:
+`crates/bin/tests/upgrade_fd_inheritance_e2e.rs`, `crates/bin/tests/mutable_commands_runtime_e2e.rs`,
+`crates/bin/tests/protected_health_check_refusal_e2e.rs` and
+`crates/bin/tests/main_upgrade_compatibility_matrix_e2e.rs`. The cases that start a published release run in the
+`crypto-ring` cell only. These suites read `/proc/<main pid>/...` of the main process,
+which is non-dumpable, so only root of a user namespace can read it. Cargo compiles as the runner user, and each
+compiled test executable then runs through
+`sudo setpriv --reuid <uid> --regid <gid> --clear-groups --inh-caps +sys_admin --ambient-caps +sys_admin unshare --user --map-root-user -- <executable>`,
+in three stages:
+
+1. `setpriv` switches from root to the runner's UID and GID and keeps one capability, `CAP_SYS_ADMIN`. Ubuntu's
+   AppArmor policy lets an unconfined process that holds it create a user namespace.
+2. `unshare` creates that namespace and maps the runner, and no other user, to its root. The files the runner owns
+   stay reachable, and `CAP_SYS_ADMIN` is lost in the initial namespace. Under a bare `sudo`,
+   `--map-current-user` would map the root of the machine instead, and the test could not reach the files of the runner.
+3. The test runs as root of the namespace, with capabilities that are valid only there, such as `CAP_SYS_PTRACE`.
+
+Before any Cargo command, the step `Probe the observer user namespace boundary` runs a small script through the same
+wrapper. The script checks that it has UID and GID 0, that each of its two ID maps holds the runner's ID alone, and
+that it can create a nested user namespace, as some of the tests do. If a check fails, the job fails: nothing is
+skipped and there is no fallback.
+
+**`systemd-hardening`** runs `os-build/systemd/test-hardening.sh`, which installs the packaged units with the
+`hardening.conf` drop-in and drives them with `systemctl`. That needs `sudo` and a machine that systemd booted.
+
 ### Targeted runs
 
 ```bash
