@@ -446,7 +446,9 @@ impl TryFrom<&AddCertificate> for CertifiedKeyWrapper {
     type Error = CertificateResolverError;
 
     fn try_from(add: &AddCertificate) -> Result<Self, Self::Error> {
-        let cert = add.certificate.clone();
+        let mut cert = add.certificate.clone();
+        // The main process has cleaned what it sends, unless it runs an older release.
+        let ignored = cert.keep_certificates();
 
         let pem =
             parse_pem(cert.certificate.as_bytes()).map_err(CertificateResolverError::ParsePem)?;
@@ -485,6 +487,14 @@ impl TryFrom<&AddCertificate> for CertifiedKeyWrapper {
             .unwrap_or(x509.validity().not_after.timestamp());
 
         let fingerprint = Fingerprint(Sha256::digest(&pem.contents).iter().cloned().collect());
+        if !ignored.is_empty() {
+            warn!(
+                "{} certificate {}: {}",
+                log_module_context!(),
+                fingerprint,
+                ignored
+            );
+        }
 
         // The leaf is at index 0; chain entries follow. ACME clients
         // emitting `fullchain.pem` (Certbot default, lego, acme.sh)
@@ -500,9 +510,14 @@ impl TryFrom<&AddCertificate> for CertifiedKeyWrapper {
         let mut dropped_duplicates = 0usize;
         for cert in &cert.certificate_chain {
             for split_pem in split_certificate_chain(cert.to_owned()) {
-                let chain_link = parse_pem(split_pem.as_bytes())
-                    .map_err(CertificateResolverError::ParsePem)?
-                    .contents;
+                let chain_link =
+                    parse_pem(split_pem.as_bytes()).map_err(CertificateResolverError::ParsePem)?;
+                // The chain goes to every client. The blocks above are certificates
+                // already: this holds whatever becomes of the way they are cut.
+                if chain_link.label != "CERTIFICATE" {
+                    continue;
+                }
+                let chain_link = chain_link.contents;
 
                 if chain_link == leaf_der {
                     dropped_duplicates += 1;
@@ -2289,12 +2304,13 @@ mod tests {
     // Default certificate
 
     /// How a test handshake departs from the defaults: the cipher suites the
-    /// server keeps (as a listener's `cipher_list` does), and the signature
-    /// schemes the client says it verifies.
+    /// server keeps (as a listener's `cipher_list` does), the signature
+    /// schemes the client says it verifies, and the chain of the certificate.
     #[derive(Default)]
     struct Peers {
         server_suites: Option<fn(&rustls::SupportedCipherSuite) -> bool>,
         client_schemes: Option<fn(&rustls::SignatureScheme) -> bool>,
+        chain: Vec<String>,
     }
 
     /// `AcceptAnyServerCertificate`, verifying only the schemes `.0` keeps.
@@ -2379,6 +2395,7 @@ mod tests {
                     certificate: include_str!("../assets/certificate.pem").to_owned(),
                     key: include_str!("../assets/key.pem").to_owned(),
                     names: vec!["lolcatho.st".to_owned()],
+                    certificate_chain: peers.chain.to_owned(),
                     ..Default::default()
                 },
                 expired_at: None,
@@ -2463,6 +2480,62 @@ mod tests {
         rustls::pki_types::CertificateDer::pem_slice_iter(pem.as_bytes())
             .collect::<Result<_, _>>()
             .expect("test PEM must parse")
+    }
+
+    /// A private key in the chain never reaches a client: the handshake gives the leaf
+    /// and the intermediate, whatever the kind and the place of the other blocks, and
+    /// also when one entry holds them all, as a state saved by 2.3.8 has it.
+    ///
+    /// TO SEE THIS RED: remove both the call to `without_other_blocks` in
+    /// `split_certificate_chain_and_tell` (`crates/command/src/certificate.rs`) and the
+    /// check of the label in `CertifiedKeyWrapper::try_from`. The client then gets the
+    /// key in place of the intermediate.
+    #[test]
+    fn a_private_key_in_the_chain_is_not_sent_to_the_clients() {
+        use base64::Engine;
+
+        let generated = crate::crypto::generate_p256_pkcs8().expect("a throwaway key");
+        let key = generated.secret_pkcs8_der();
+        let block = |label: &str| {
+            let body = base64::engine::general_purpose::STANDARD.encode(key);
+            format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n")
+        };
+        let leaf = include_str!("../assets/certificate.pem");
+        let intermediate = include_str!("../assets/tests/certificate-1y.pem");
+        let expected: Vec<_> = [leaf, intermediate].into_iter().flat_map(der_of).collect();
+
+        for label in [
+            "PRIVATE KEY",
+            "RSA PRIVATE KEY",
+            "EC PRIVATE KEY",
+            "ENCRYPTED PRIVATE KEY",
+            "EC PARAMETERS",
+            "TRUSTED CERTIFICATE",
+        ] {
+            let other = block(label);
+            for chain in [
+                vec![format!("{other}{intermediate}")],
+                vec![format!("{leaf}{other}{intermediate}")],
+                vec![other.to_owned(), intermediate.to_owned()],
+                vec![format!("{intermediate}{other}")],
+            ] {
+                for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
+                    let peers = Peers {
+                        chain: chain.to_owned(),
+                        ..Default::default()
+                    };
+                    let served =
+                        handshake("lolcatho.st", version, &peers).expect("the handshake completes");
+                    assert!(
+                        served
+                            .iter()
+                            .all(|sent| !sent.windows(key.len()).any(|bytes| bytes == key)),
+                        "{version:?}: a {label} block was sent"
+                    );
+                    assert_eq!(served, expected, "{version:?}, {label}");
+                }
+            }
+        }
     }
 
     /// A client whose SNI no certificate covers gets a certificate this
@@ -2769,7 +2842,7 @@ mod tests {
                         | TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
                 )
             }),
-            client_schemes: None,
+            ..Default::default()
         };
         let ecdhe_ecdsa_only = Peers {
             server_suites: Some(|suite| {
@@ -2780,10 +2853,9 @@ mod tests {
                         | TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
                 )
             }),
-            client_schemes: None,
+            ..Default::default()
         };
         let verifies_rsa_only = Peers {
-            server_suites: None,
             client_schemes: Some(|scheme| {
                 matches!(
                     scheme,
@@ -2795,6 +2867,7 @@ mod tests {
                         | rustls::SignatureScheme::RSA_PKCS1_SHA512
                 )
             }),
+            ..Default::default()
         };
         let rsa_or_failure = if rsa { Some(RSA_ENCRYPTION) } else { None };
         // (label, version, peers, public key algorithm served, None: the

@@ -10,8 +10,8 @@ use std::{
 
 use sozu_command_lib::{
     certificate::{
-        CertificateError, Fingerprint, calculate_fingerprint, get_cn_and_san_attributes, parse_pem,
-        parse_x509, split_certificate_chain,
+        CertificateError, Fingerprint, IgnoredBlocks, calculate_fingerprint,
+        get_cn_and_san_attributes, parse_pem, parse_x509, split_certificate_chain_and_tell,
     },
     proto::command::CertificateAndKey,
 };
@@ -176,21 +176,29 @@ async fn load(
     path: &Path,
     accepted: Option<&Metadata>,
 ) -> Result<Option<(CertificateAndKey, Metadata)>, Error> {
-    let Some(certificate_and_key) = read(path, accepted).await? else {
+    let Some((certificate_and_key, ignored)) = read(path, accepted).await? else {
         return Ok(None);
     };
     let metadata = metadata(path.to_owned(), &certificate_and_key)?;
+    // Once, and not at each interval.
+    if !ignored.is_empty() && accepted != Some(&metadata) {
+        warn!(
+            path = path.display().to_string(),
+            "Certificate file: {ignored}"
+        );
+    }
 
     Ok(Some((certificate_and_key, metadata)))
 }
 
 /// Read the certificate, the key and the options of one directory. `None` when
-/// it holds neither the first nor the second.
+/// it holds neither the first nor the second. With it, what its file held that is not a
+/// certificate.
 #[tracing::instrument(skip(accepted))]
 pub async fn read(
     path: &Path,
     accepted: Option<&Metadata>,
-) -> Result<Option<CertificateAndKey>, Error> {
+) -> Result<Option<(CertificateAndKey, IgnoredBlocks)>, Error> {
     // ---------------------------------------------------------------------------------
     // Retrieve name of the current directory
     let name = path
@@ -206,8 +214,8 @@ pub async fn read(
 
     // ---------------------------------------------------------------------------------
     // Load certificates, key and optional options
-    let certificates = match fs::read_to_string(&certificates_path).await {
-        Ok(certificates) => split_certificate_chain(certificates),
+    let (certificates, ignored) = match fs::read_to_string(&certificates_path).await {
+        Ok(certificates) => split_certificate_chain_and_tell(certificates),
         Err(_) if is_absent(&certificates_path).await && is_absent(&key_path).await => {
             return Ok(None);
         }
@@ -246,13 +254,14 @@ pub async fn read(
     let x509 = parse_x509(&pem.contents).map_err(Error::ParseX509)?;
     let names = get_cn_and_san_attributes(&x509);
 
-    Ok(Some(CertificateAndKey {
+    let certificate_and_key = CertificateAndKey {
         certificate,
         certificate_chain,
         key,
         versions,
         names: names.into_iter().collect(),
-    }))
+    };
+    Ok(Some((certificate_and_key, ignored)))
 }
 
 /// Whether nothing has this name: neither a file that cannot be read, nor a link
@@ -309,6 +318,17 @@ mod tests {
     /// if any, holds `options`, what it logs at the next interval, when nothing
     /// changed, and the versions of the certificate it sends.
     async fn log_of_two_lookups(options: Option<&str>) -> (String, String, Vec<i32>) {
+        let certificate = include_str!("../../../../../lib/assets/local-certificate.pem");
+        let (first, second, sent) = two_lookups(certificate, options).await;
+        let versions = sent.into_iter().flat_map(|sent| sent.versions).collect();
+        (first, second, versions)
+    }
+
+    /// [`log_of_two_lookups`] of this `certificate`, with what the connector sends.
+    async fn two_lookups(
+        certificate: &str,
+        options: Option<&str>,
+    ) -> (String, String, Vec<CertificateAndKey>) {
         #[derive(Clone, Default)]
         struct Lines(Arc<Mutex<Vec<u8>>>);
         impl io::Write for Lines {
@@ -327,7 +347,6 @@ mod tests {
         let directory = tempfile::tempdir().expect("a directory");
         let app = directory.path().join("app");
         fs::create_dir(&app).expect("the directory of the certificate");
-        let certificate = include_str!("../../../../../lib/assets/local-certificate.pem");
         let key = include_str!("../../../../../lib/assets/local-key.pem");
         fs::write(app.join("app.crt"), certificate).expect("the certificate");
         fs::write(app.join("app.key"), key).expect("the key");
@@ -344,7 +363,7 @@ mod tests {
         let _logged = tracing::subscriber::set_default(subscriber);
         let listener = "127.0.0.1:8443".parse().expect("an address");
         let mut known = HashMap::new();
-        let mut versions = Vec::new();
+        let mut sent = Vec::new();
         let mut logs = Vec::new();
         for _ in 0..2 {
             let pki = find(directory.path(), &known)
@@ -356,14 +375,48 @@ mod tests {
                 let RequestType::AddCertificate(add) = request else {
                     panic!("the certificate is new, got {request:?}");
                 };
-                versions.extend(add.certificate.versions);
+                sent.push(add.certificate);
             }
             known = pki.metadata;
             let logged = std::mem::take(&mut *lines.0.lock().expect("the captured lines"));
             logs.push(String::from_utf8(logged).expect("text"));
         }
         let [first, second] = logs.try_into().expect("two lookups");
-        (first, second, versions)
+        (first, second, sent)
+    }
+
+    /// The file of the certificate may also hold its private key, as the ones of several
+    /// tools do. The connector sends the certificates and leaves the key out, wherever it
+    /// is, and says so once.
+    ///
+    /// TO SEE THIS RED: remove the call to `without_other_blocks` in
+    /// `split_certificate_chain_and_tell` (`crates/command/src/certificate.rs`).
+    #[tokio::test]
+    async fn a_private_key_in_the_certificate_file_is_not_sent() {
+        let leaf = include_str!("../../../../../lib/assets/local-certificate.pem");
+        let intermediate = include_str!("../../../../../lib/assets/certificate.pem");
+        let key = include_str!("../../../../../lib/assets/local-key.pem");
+        for file in [
+            format!("{leaf}{key}{intermediate}"),
+            format!("{key}{leaf}{intermediate}"),
+            format!("{leaf}{intermediate}{key}"),
+        ] {
+            let (first, second, sent) = two_lookups(&file, None).await;
+            let [sent] = sent.as_slice() else {
+                panic!("one certificate is sent, got {}", sent.len());
+            };
+            // The text that comes before the certificate in the fixture goes too.
+            let start = leaf.find("-----BEGIN").expect("a certificate");
+            assert_eq!(sent.certificate.trim(), leaf[start..].trim());
+            let chain: Vec<_> = sent.certificate_chain.iter().map(|c| c.trim()).collect();
+            assert_eq!(chain, [intermediate.trim()]);
+            assert!(first.contains("ignored 1 private key(s)"), "{first}");
+            assert!(
+                first.contains("WARN") && !first.contains("BEGIN"),
+                "{first}"
+            );
+            assert!(!second.contains("ignored"), "{second}");
+        }
     }
 
     /// The versions of `options.json` go to Sōzu, which does not apply them:
