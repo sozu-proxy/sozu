@@ -1,6 +1,6 @@
 [Unit]
 Description = Transmit requests to Sōzu, consuming a pulsar topic
-Documentation = https://github.com/cleverCloud/sozu-pulsar-connector
+Documentation = https://github.com/sozu-proxy/sozu/tree/main/crates/connectors/pulsar
 After = network-online.target local-fs.target remote-fs.target time-sync.target sozu.service
 Requires = network-online.target local-fs.target remote-fs.target time-sync.target sozu.service
 

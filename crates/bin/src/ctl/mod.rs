@@ -25,7 +25,7 @@ use sozu_lib::protocol::kawa_h1::answers::HttpAnswers;
 
 use crate::{
     cli::{self, *},
-    command::answer_pages,
+    command::{answer_pages, without_header_files},
     util::{UtilError, get_config_file_path},
 };
 
@@ -310,9 +310,12 @@ fn check_log_targets(config: &Config) -> Result<(), LogError> {
 /// configuration is not valid. A frontend whose `redirect_template` does not
 /// compile is served, and answers the page every other redirect of its status
 /// gets: the check names the template and still finds the configuration valid.
+///
+/// A cluster with a health check header in a `value_file` yields no order, so
+/// the pages are read without these references, as the proxy does.
 fn check_answer_pages(config: &Config) -> Result<(), CtlError> {
     let mut refused = 0;
-    for message in config
+    for message in without_header_files(config, false)
         .generate_config_messages()
         .map_err(CtlError::LoadConfig)?
     {

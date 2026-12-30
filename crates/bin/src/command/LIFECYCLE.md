@@ -104,10 +104,31 @@ turn:
   in-flight requests with synthetic
   failures (`CommandHub::on_worker_channel_closed`). A repeated close finds
   no route left, because a synthetic failure is a terminal answer and a
-  `Stopped` worker is never sent another request. Each task turns them into the
-  client answer it would give a real rejection: an old worker that closes
+  `Stopped` worker is never sent another request. Each task turns these failures
+  into the client answer it would give a real rejection: an old worker that closes
   before answering the `SoftStop` of an `upgrade --worker` fails that
   upgrade (§4).
+
+  A worker that answers a `SoftStop` or a `HardStop` with `Ok` exits without
+  reading its channel again, and the main can see that channel close much later.
+  `CommandHub::handle_worker_response` marks its session when it reads that answer,
+  whether or not a task still waits for it, and from then on
+  `WorkerSession::takes_orders` (`crates/bin/src/command/sessions.rs`) is false:
+  neither a broadcast, nor an order for this worker, nor a phase of a protected
+  health check change is sent to it, and nobody counts on its answer. A worker that
+  drains still takes them all. The stop of the whole service is the exception:
+  it also goes to a marked worker, unless its session is already `Stopped`, because
+  nothing proves yet that its process is gone. A stop for one worker, the last step of an
+  `upgrade --worker`, is not sent to a marked one.
+  When the marked worker closes its channel, the orders to stop that it left
+  unanswered end with `Ok`, and any other with a failure. An order that was already
+  written to the worker, or waited in its queue, when the main read the `Ok` thus still
+  fails. A main upgrade hands the ids of the orders to stop over, so the new main
+  recognises an answer that it reads itself, unless the old main is a version that hands
+  no ids over. It does not hand the mark over: until the
+  new main sees the end of the channel, a worker that the old one had marked gets orders
+  again, and they fail. A protected health check change that is under way when one of its
+  workers finishes fails, as it does when that worker dies.
 - serves the audit-event subscribers (`sozu events`). Audit events
   are queued on `Server::pending_audit_events` and reach the subscribers only
   through `CommandHub::flush_pending_audit_events`, which the loop calls right
@@ -254,7 +275,9 @@ handle, recover through the service supervisor.
 A failed worker stop, including a synthetic failure on channel close or
 queue failure, makes the shared terminal status a failure even when the
 main can exit. This includes failures recorded before soft-to-hard
-escalation. The supervisor logs failed worker IDs and reports exits
+escalation. A worker that had answered an earlier order to stop with `Ok`, that of
+an `upgrade --worker` for instance, and closes before it reads this one, counts as
+stopped (§1.2). The supervisor logs failed worker IDs and reports exits
 confirmed by a SIGKILL wait status separately from acknowledgements. A
 hard-stop deadline still yields a failure. A hard-stop retry after the
 previous attempt has replied can succeed by confirming a retained child's

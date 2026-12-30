@@ -59,15 +59,15 @@ export LIBZ_SYS_STATIC=1
 # has it as its provider gets them.
 # After each build, the texts of what the binary links, from the same features.
 %if %{with crypto_aws_lc_rs}
-cargo build -p sozu --release --no-default-features --features jemallocator,simd,crypto-aws-lc-rs,connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar
+cargo build -p sozu --release --locked --no-default-features --features jemallocator,simd,crypto-aws-lc-rs,connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar
 python3 os-build/third_party_licenses.py --features jemallocator,simd,crypto-aws-lc-rs,connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar --output target/THIRD-PARTY-LICENSES.txt
 %endif
 %if %{with crypto_ring}
-cargo build -p sozu --release --no-default-features --features jemallocator,simd,crypto-ring
+cargo build -p sozu --release --locked --no-default-features --features jemallocator,simd,crypto-ring
 python3 os-build/third_party_licenses.py --features jemallocator,simd,crypto-ring --output target/THIRD-PARTY-LICENSES.txt
 %endif
 %if %{with crypto_openssl}
-cargo build -p sozu --release --no-default-features --features jemallocator,simd,crypto-openssl
+cargo build -p sozu --release --locked --no-default-features --features jemallocator,simd,crypto-openssl
 python3 os-build/third_party_licenses.py --features jemallocator,simd,crypto-openssl --output target/THIRD-PARTY-LICENSES.txt
 %endif
 
