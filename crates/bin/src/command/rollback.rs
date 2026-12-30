@@ -2485,13 +2485,16 @@ pub(super) mod order_tests {
     /// worker accepted them, and no other one. A worker refuses the listener, its frontend
     /// and its activation, and accepts the cluster and its backend: nothing unconfirmed is
     /// kept. That holds when a saved state activates the listener too: its load ends last,
-    /// or first if another worker is silent, since it has fewer entries and less time. If
-    /// nobody answers, the five entries of the configuration file are kept, and counted
-    /// once.
+    /// or first if another worker is silent, since it has fewer entries and less time.
+    ///
+    /// If nobody answers, each line counts for its own load: the five entries of the
+    /// configuration file, and the clusters that only the saved state has. The activation
+    /// that both ask for is in both lines if the saved state ends last.
     ///
     /// TO SEE THIS RED: in `revert_unacknowledged`
     /// (`crates/bin/src/command/requests.rs`), count all of `Settled::unconfirmed`, or
-    /// leave `gone` or `RollbackLedger::can_be_undone` out of `is_kept`.
+    /// leave `gone` or `RollbackLedger::can_be_undone` out of `is_kept`. Or say nothing
+    /// for `Origin::SavedState` in `kept_unconfirmed`.
     #[test]
     fn a_cold_start_counts_only_the_unconfirmed_entries_that_it_keeps() {
         const CONFIGURATION: &str = r#"
@@ -2531,32 +2534,52 @@ pub(super) mod order_tests {
             None,
         )
         .expect("the log is a file");
-        for (workers, has_saved_state, answers, lines) in [
-            (1, false, true, vec![("reverted entries: 2", "")]),
+        // The number is how many clusters the saved state has, beside the listener.
+        for (workers, saved_clusters, answers, lines) in [
+            (1, None, true, vec![("reverted entries: 2", "")]),
             (
                 1,
-                true,
+                Some(0),
                 true,
                 vec![("reverted entries: 1", ""), ("reverted entries: 0", "")],
             ),
             (
                 2,
-                true,
+                Some(0),
                 true,
                 vec![("reverted entries: 0", ""), ("reverted entries: 2", "")],
             ),
-            (1, false, false, vec![("reverted entries: 0", "5")]),
+            (1, None, false, vec![("reverted entries: 0", "5")]),
             (
                 1,
-                true,
+                Some(0),
                 false,
                 vec![("reverted entries: 0", ""), ("reverted entries: 0", "5")],
+            ),
+            (
+                1,
+                Some(1),
+                false,
+                vec![("reverted entries: 0", "1"), ("reverted entries: 0", "5")],
+            ),
+            (
+                1,
+                Some(10),
+                false,
+                vec![("reverted entries: 0", "5"), ("reverted entries: 0", "11")],
             ),
         ] {
             let mut main = Supervised::with_workers(workers);
             main.starts_with(CONFIGURATION);
-            if has_saved_state {
-                let saved = main.save(&[listener.to_owned(), activation.to_owned()]);
+            if let Some(clusters) = saved_clusters {
+                let mut entries = vec![listener.to_owned(), activation.to_owned()];
+                entries.extend((0..clusters).map(|cluster| {
+                    RequestType::AddCluster(Cluster {
+                        cluster_id: format!("saved_{cluster}"),
+                        ..Cluster::default()
+                    })
+                }));
+                let saved = main.save(&entries);
                 let saved = saved.to_str().expect("a UTF-8 path");
                 load_state(&mut main.hub.server, None, saved);
             }
@@ -2574,8 +2597,10 @@ pub(super) mod order_tests {
                     main.answer_to(0, vec![order], status);
                 }
             }
-            main.wait(TIMEOUT + PER_ENTRY + TICK);
-            main.wait(TIMEOUT);
+            main.wait(TIMEOUT + TICK);
+            for _ in 0..12 {
+                main.wait(PER_ENTRY);
+            }
             assert_eq!(main.hub.live_task_count(), 0);
             assert_eq!(main.hub.rollbacks.live_tickets(), 0);
             assert_eq!(main.hub.state.http_listeners.len(), usize::from(!answers));

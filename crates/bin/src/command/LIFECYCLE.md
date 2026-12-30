@@ -539,6 +539,8 @@ keep the listener that the worker refused.
 The last line of the load counts what the state keeps although no worker confirmed it. It
 leaves out an entry whose undo waits for another load, and an order on a listener that is
 undone, or that the other load added and can still undo: the line of that load counts it.
+Each line counts for its own load: the activation of a listener that both files ask for is
+in both lines when the saved state ends last. The two numbers do not add up to a total.
 
 A load that a client asked for counts a dead worker and the end of the time as a refusal,
 as the `Failure` that the client gets says.
