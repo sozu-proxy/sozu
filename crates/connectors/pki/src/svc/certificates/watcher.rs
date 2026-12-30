@@ -915,6 +915,42 @@ mod tests {
         assert_eq!(bench.held(), HashSet::from([fingerprint(SECOND)]));
     }
 
+    /// Sōzu sends the chain in the order of the file.
+    #[tokio::test]
+    async fn a_change_of_the_order_of_the_chain_is_sent() {
+        let mut bench = Bench::start(&[("first", FIRST)]).await;
+
+        for chain in [[SECOND, RENEWED], [RENEWED, SECOND]] {
+            let [one, two] = chain.map(|(certificate, _)| certificate);
+            fs::write(
+                bench.file("first", "crt"),
+                format!("{}\n{one}\n{two}", FIRST.0),
+            )
+            .expect("to write the chain");
+            bench.requests();
+            bench.lookup().await;
+            assert_eq!(bench.requests(), accepted(&["ReplaceCertificate"]));
+
+            let held: Vec<_> = {
+                let run = bench.run();
+                let certificates = run.state.certificates.values();
+                certificates
+                    .flat_map(|certificates| certificates.values())
+                    .flat_map(|certificate| &certificate.certificate_chain)
+                    .map(|certificate| {
+                        sozu_command_lib::certificate::calculate_fingerprint(certificate.as_bytes())
+                            .expect("a certificate")
+                    })
+                    .map(Fingerprint)
+                    .collect()
+            };
+            assert_eq!(held, chain.map(fingerprint));
+        }
+
+        bench.lookup().await;
+        assert_eq!(bench.requests(), []);
+    }
+
     /// The error of one directory ended the lookup, for all the others too.
     #[tokio::test]
     async fn a_broken_chain_stops_no_other_certificate() {
