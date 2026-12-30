@@ -234,7 +234,7 @@ fn in_progress_tcp_connect_stays_in_flight_until_resolved_or_timed_out() {
         .outcomes
         .insert(addr_1, Outcome::Connected);
     checker.ready(tok_1);
-    checker.poll(&backends, &net, start + Duration::from_secs(2));
+    checker.poll(&backends, &net, start + Duration::from_millis(1500));
 
     assert!(net.state.borrow().active.is_empty());
     assert_eq!(net.state.borrow().deregistered, vec![addr_2, addr_1]);
@@ -261,5 +261,9 @@ fn in_progress_tcp_connect_stays_in_flight_until_resolved_or_timed_out() {
     assert!(
         !is_healthy(&backends, cluster, "b1"),
         "connect that remains Ok(false) past timeout must fail"
+    );
+    assert!(
+        net.state.borrow().active.is_empty(),
+        "a probe that timed out must be deregistered"
     );
 }
