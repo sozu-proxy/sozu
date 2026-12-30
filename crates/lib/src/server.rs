@@ -2306,6 +2306,16 @@ impl Server {
             rollback = rollback_candidate;
         }
 
+        // The main process keeps the frontends and the certificates of a listener that
+        // was removed. This worker holds them like the others, until it comes back.
+        if initial_replay
+            && let Some(request_type) = &request.content.request_type
+            && self.config_state.waits_for_its_listener(request_type)
+        {
+            debug!("{} waits for its listener", request.id);
+            return Ok(());
+        }
+
         let req_id = request.id.clone();
 
         match request.content.request_type {
@@ -12147,17 +12157,24 @@ mod initial_protected_bootstrap_tests {
 
     use sozu_command::{
         channel::Channel,
+        config::ListenerBuilder,
         proto::command::{
-            CountRequests, HealthCheckConfig, HealthCheckHeader, HealthCheckHeaderValue,
-            InitialState, LoadBalancingParams, ProtectedHealthCheckOrder,
-            ProtectedHealthCheckPhase, QueryProtectedHealthCheckSupport, SetProtectedHealthCheck,
-            Status,
+            AddCertificate, CertificateAndKey, CountRequests, HealthCheckConfig, HealthCheckHeader,
+            HealthCheckHeaderValue, InitialState, LoadBalancingParams, PathRule,
+            ProtectedHealthCheckOrder, ProtectedHealthCheckPhase, QueryCertificatesFilters,
+            QueryProtectedHealthCheckSupport, RemoveListener, RequestHttpFrontend,
+            RequestTcpFrontend, RequestUdpFrontend, SetProtectedHealthCheck, Status,
         },
         secret::{FingerprintKey, ProtectedHeader, SecretValue, Zeroizing},
     };
 
     use super::*;
-    use crate::testing::{ServerParts, prebuild_server};
+    use crate::{
+        L7ListenerHandler,
+        protocol::kawa_h1::parser::Method,
+        router::NoHeaders,
+        testing::{ServerParts, prebuild_server},
+    };
 
     const CLUSTER: &str = "bootstrap-cluster";
     const HEADER: &str = "X-Synthetic-Bootstrap";
@@ -12859,6 +12876,154 @@ mod initial_protected_bootstrap_tests {
                 .contains("Could not activate HTTP listener"),
             "{error}"
         );
+    }
+
+    /// The state keeps the frontends and the certificates of a listener that was removed:
+    /// they serve again once it is added back. A worker that starts from such a state
+    /// holds them the same way, for each type of listener.
+    ///
+    /// TO SEE THIS RED: in `Server::notify_proxys_inner`, drop the return for the orders
+    /// that `ConfigState::waits_for_its_listener` (`crates/command/src/state.rs`) names.
+    /// The worker then refuses its state, as every worker that follows it.
+    /// Or empty `retained_frontends` in one of `Server::notify_add_http_listener`,
+    /// `Server::notify_add_https_listener`, `Server::notify_add_tcp_listener` and
+    /// `Server::notify_add_udp_listener`: the listener comes back without its frontend.
+    #[test]
+    fn a_worker_starts_from_a_state_that_lost_a_listener() {
+        let address = SocketAddr::from(([127, 0, 0, 1], 8443));
+        let http_frontend = RequestHttpFrontend {
+            cluster_id: Some(CLUSTER.to_owned()),
+            address: address.into(),
+            hostname: "lolcatho.st".to_owned(),
+            path: PathRule::prefix("/"),
+            ..Default::default()
+        };
+        let certificate = AddCertificate {
+            address: address.into(),
+            certificate: CertificateAndKey {
+                certificate: include_str!("../assets/certificate.pem").to_owned(),
+                key: include_str!("../assets/key.pem").to_owned(),
+                ..Default::default()
+            },
+            expired_at: None,
+        };
+        let http = ListenerBuilder::new_http(address.into()).to_http(None);
+        let https = ListenerBuilder::new_https(address.into()).to_tls(None);
+        let tcp = ListenerBuilder::new_tcp(address.into()).to_tcp(None);
+        let udp = ListenerBuilder::new_udp(address.into()).to_udp(None);
+        let cases = [
+            (
+                ListenerType::Http,
+                RequestType::AddHttpListener(http.expect("an HTTP listener")),
+                vec![RequestType::AddHttpFrontend(http_frontend.to_owned())],
+            ),
+            (
+                ListenerType::Https,
+                RequestType::AddHttpsListener(https.expect("an HTTPS listener")),
+                vec![
+                    RequestType::AddCertificate(certificate),
+                    RequestType::AddHttpsFrontend(http_frontend),
+                ],
+            ),
+            (
+                ListenerType::Tcp,
+                RequestType::AddTcpListener(tcp.expect("a TCP listener")),
+                vec![RequestType::AddTcpFrontend(RequestTcpFrontend {
+                    cluster_id: CLUSTER.to_owned(),
+                    address: address.into(),
+                    ..Default::default()
+                })],
+            ),
+            (
+                ListenerType::Udp,
+                RequestType::AddUdpListener(udp.expect("a UDP listener")),
+                vec![RequestType::AddUdpFrontend(RequestUdpFrontend {
+                    cluster_id: CLUSTER.to_owned(),
+                    address: address.into(),
+                    ..Default::default()
+                })],
+            ),
+        ];
+        for (proxy, add_listener, dependants) in cases {
+            let mut state = ConfigState::new();
+            let cluster = RequestType::AddCluster(Cluster {
+                cluster_id: CLUSTER.to_owned(),
+                ..Default::default()
+            });
+            let remove_listener = RequestType::RemoveListener(RemoveListener {
+                address: address.into(),
+                proxy: proxy.into(),
+                interface: None,
+            });
+            let orders = [cluster, add_listener.to_owned()]
+                .into_iter()
+                .chain(dependants)
+                .chain([remove_listener]);
+            for order in orders {
+                state.dispatch(&order.into()).expect("the state takes it");
+            }
+
+            let (result, mut peer) = replay_before_status(state.produce_initial_state());
+            let mut server =
+                result.unwrap_or_else(|error| panic!("{proxy:?}: no worker starts: {error}"));
+            let ready = peer.read_message_blocking_timeout(Some(DEADLINE));
+            assert_eq!(ready.expect("an answer"), WorkerResponse::ok("st"));
+            assert_eq!(
+                server.config_state.produce_initial_state(),
+                state.produce_initial_state(),
+                "{proxy:?}: the worker holds what the main process holds"
+            );
+
+            let is_https = proxy == ListenerType::Https;
+            let added = run(&mut server, request("again", add_listener));
+            assert_eq!(added, WorkerResponse::ok("again"), "{proxy:?}");
+            let query = RequestType::QueryCertificatesFromWorkers(QueryCertificatesFilters {
+                domain: None,
+                fingerprint: None,
+            });
+            let Some(ContentType::CertificatesByAddress(served)) =
+                run(&mut server, request("certificates", query))
+                    .content
+                    .and_then(|content| content.content_type)
+            else {
+                panic!("the worker lists the certificates that it serves");
+            };
+            let served: usize = served
+                .certificates
+                .iter()
+                .map(|listener| listener.certificate_summaries.len())
+                .sum();
+            assert_eq!(served, usize::from(is_https), "{proxy:?}");
+
+            let key = ListenerKey::from(address);
+            let route_of = |listener: &dyn L7ListenerHandler| {
+                listener
+                    .frontend_from_request("lolcatho.st", "/", &Method::Get, &NoHeaders)
+                    .ok()
+                    .and_then(|route| route.cluster_id)
+            };
+            let cluster = match proxy {
+                ListenerType::Http => {
+                    let http = server.http.borrow();
+                    let token = http.listener_token(&key).expect("the HTTP listener");
+                    let listener = http.get_listener(&token).expect("the HTTP listener");
+                    route_of(&*listener.borrow())
+                }
+                ListenerType::Https => {
+                    let https = server.https.borrow();
+                    let token = https.listener_token(&key).expect("the HTTPS listener");
+                    let listener = https.get_listener(&token).expect("the HTTPS listener");
+                    route_of(&*listener.borrow())
+                }
+                ListenerType::Tcp => server.tcp.borrow().listener_cluster(&key),
+                ListenerType::Udp => server.udp.borrow().listener_cluster(&key),
+            };
+            assert_eq!(
+                cluster.as_deref(),
+                Some(CLUSTER),
+                "{proxy:?}: the listener that is back serves the frontend that was kept"
+            );
+        }
     }
 
     #[test]

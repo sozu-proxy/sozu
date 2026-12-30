@@ -3903,6 +3903,39 @@ impl ConfigState {
         }
     }
 
+    /// Whether `request` adds a frontend or a certificate to an address where this state
+    /// holds no listener that takes it. The state keeps both when their listener is
+    /// removed, and a worker gives them to the listener that comes back
+    /// (`Server::notify_add_https_listener`, `crates/lib/src/server.rs`).
+    pub fn waits_for_its_listener(&self, request: &RequestType) -> bool {
+        fn is_absent<T>(listeners: &BTreeMap<ListenerKey, T>, address: SocketAddress) -> bool {
+            let address = SocketAddr::from(address);
+            !listeners.keys().any(|key| key.address == address)
+        }
+        match request {
+            RequestType::AddHttpFrontend(front)
+            | RequestType::AddHttpFrontendWithSilentClose(front)
+            | RequestType::AddHttpFrontendWithAnswer(front)
+            | RequestType::AddHttpFrontendWithPriority(front)
+            | RequestType::AddHttpFrontendWithExtendedRedirect(front)
+            | RequestType::AddHttpFrontendWithHeaderPredicates(front) => {
+                is_absent(&self.http_listeners, front.address)
+            }
+            RequestType::AddHttpsFrontend(front)
+            | RequestType::AddHttpsFrontendWithSilentClose(front)
+            | RequestType::AddHttpsFrontendWithAnswer(front)
+            | RequestType::AddHttpsFrontendWithPriority(front)
+            | RequestType::AddHttpsFrontendWithExtendedRedirect(front)
+            | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => {
+                is_absent(&self.https_listeners, front.address)
+            }
+            RequestType::AddCertificate(add) => is_absent(&self.https_listeners, add.address),
+            RequestType::AddTcpFrontend(front) => is_absent(&self.tcp_listeners, front.address),
+            RequestType::AddUdpFrontend(front) => is_absent(&self.udp_listeners, front.address),
+            _ => false,
+        }
+    }
+
     /// Why `request` would have a cluster that serves a TCP frontend read
     /// `load_metric = "REQUESTS"`, which no TCP session counts
     /// (`sozu_command::config::TCP_CLUSTER_REQUESTS_METRIC`, #1983), in either
