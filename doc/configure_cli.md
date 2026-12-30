@@ -213,6 +213,10 @@ sozu --config /etc/sozu/config.toml listener https add --address 0.0.0.0:443
 sozu --config /etc/sozu/config.toml listener https activate --address 0.0.0.0:443
 ```
 
+The first HTTPS listener of a worker stops its traffic for a fraction of a second or
+more, while it generates a key: see "The pause while a worker generates its RSA key"
+in [`configure.md`](./configure.md).
+
 It accepts TLS 1.2 and TLS 1.3. To choose, give one `--tls-versions` per
 version, `TLS_V12` or `TLS_V13`:
 
