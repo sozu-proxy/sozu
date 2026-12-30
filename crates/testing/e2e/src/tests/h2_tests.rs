@@ -2612,7 +2612,8 @@ fn try_h2_rapid_reset_triggers_goaway() -> State {
         println!("H2 Rapid Reset - batched write failed (peer closed mid-write — valid)");
     }
 
-    // One of two answers always comes: GOAWAY, or the acknowledgement of the PING.
+    // A worker that goes on answers in one of two ways: GOAWAY, or the
+    // acknowledgement of the PING.
     let answered = |frames: &[(u8, u8, u32, Vec<u8>)]| {
         contains_goaway(frames)
             || frames
@@ -2631,8 +2632,12 @@ fn try_h2_rapid_reset_triggers_goaway() -> State {
             .saturating_sub(run_queue_delay(&threads).saturating_sub(waited_before))
             < Duration::from_millis(2500)
     {
-        let slice = Duration::from_millis(100);
+        let (slice, slice_start) = (Duration::from_millis(100), Instant::now());
         frames.extend(pump_frames(&mut tls, &mut carry, slice, answered));
+        // Back early without an answer: the connection has ended.
+        if !answered(&frames) && slice_start.elapsed() < slice {
+            break;
+        }
     }
 
     println!("H2 Rapid Reset - received {} frames", frames.len());
