@@ -16,10 +16,10 @@ use sozu_command_lib::{
 
 use crate::{
     BACK_IN_PLACE, EXPIRED, HELD_BACK, KEPT_AT_START, LEFT_UNANSWERED, MIXED, REFUSED_BY_ALL,
-    SUPERSEDED,
+    SUPERSEDED, UNDONE_BEHIND, UNDONE_LATE,
     files::reloaded,
     machine::{Event, Machine},
-    objects::{Undo, are_alike, label, object, rules, subject, touched},
+    objects::{Undo, are_alike, label, object, rules, subject, touched, whole},
 };
 
 /// The task that waits for the workers to stop, then for the end of their processes.
@@ -76,6 +76,9 @@ pub struct Entry {
     /// Whether a worker acknowledged it, once the main process has concluded.
     verdict: Option<bool>,
     pub is_undone: bool,
+    /// The workers that had not answered when its time was over. They may do it later, so
+    /// they are told to undo it if it is undone.
+    silent: BTreeSet<u32>,
     /// The workers that were told to undo it.
     undone_on: BTreeSet<u32>,
 }
@@ -92,13 +95,21 @@ impl Entry {
     }
 
     /// The worker that made this of it may differ from the main process on what it
-    /// touches: it did not do what stands, or it did what was undone. It may also have
-    /// kept a listener. The main process, which forgot this listener, then has nothing
-    /// left to undo.
-    fn excuses(&self, reception: &Reception) -> bool {
+    /// touches: it did not do what stands, or it did what was undone, unless it had not
+    /// answered in time: it is then told to undo it. It may also have kept a listener. The
+    /// main process, which forgot this listener, then has nothing left to undo.
+    fn excuses(&self, number: u32, reception: &Reception) -> bool {
         let request = &self.request.request_type;
-        reception.is_applied == Some(self.is_undone)
+        let is_to_undo = self.is_undone && self.silent.contains(&number);
+        (reception.is_applied == Some(self.is_undone) && !is_to_undo)
             || (self.is_undone && matches!(request, Some(RequestType::RemoveListener(_))))
+    }
+
+    /// Whether the worker `number` may hold it although it was not late, and nobody
+    /// acknowledged it: it got it from the main process, or was made to listen again.
+    fn came_with_the_state(&self, number: u32) -> bool {
+        !self.asked.contains_key(&number)
+            || matches!(self.request(), RequestType::ActivateListener(_))
     }
 
     /// Whether the main process, which no client waits for as it starts, keeps this change
@@ -308,6 +319,7 @@ impl History {
                 asked: BTreeMap::new(),
                 verdict: None,
                 is_undone: false,
+                silent: BTreeSet::new(),
                 undone_on: BTreeSet::new(),
             });
         }
@@ -408,7 +420,12 @@ impl History {
                             errors += 1;
                             is_refused = true;
                         }
-                        None => machine.is_unsound(*number),
+                        None => {
+                            machine.is_unsound(*number);
+                            if is_expired {
+                                entry.silent.insert(*number);
+                            }
+                        }
                     }
                 }
                 sometimes!(is_acknowledged && is_refused, MIXED);
@@ -506,12 +523,31 @@ impl History {
     }
 
     /// The main process tells the worker `number` to undo a change with `request`.
-    /// Returns whether it should.
+    /// Returns whether it should: this worker got the change from the main process, or was
+    /// late for it or for a newer one on the same object.
     pub fn undo_on(&mut self, number: u32, request: &RequestType) -> bool {
-        let undone = object(request);
-        self.entries.iter_mut().any(|entry| {
-            entry.is_undone && entry.object() == undone && entry.undone_on.insert(number)
-        })
+        let undone = object(request).expect("the undo of a change");
+        let is_late = |entry: &Entry| {
+            let subject = entry.subject.as_ref();
+            subject.is_some_and(|(subject, _)| subject == whole(&undone))
+                && entry.silent.contains(&number)
+        };
+        let last_late = self.entries.iter().rposition(is_late);
+        let told = (self.entries.iter_mut().enumerate()).find(|(place, entry)| {
+            entry.is_undone
+                && entry.object().as_ref() == Some(&undone)
+                && (last_late >= Some(*place) || entry.came_with_the_state(number))
+                && !entry.undone_on.contains(&number)
+        });
+        let Some((_, entry)) = told else {
+            return false;
+        };
+        entry.undone_on.insert(number);
+        let reception = entry.asked.get(&number);
+        sometimes!(reception.is_none(), UNDONE_LATE);
+        let is_yet_to_come = reception.is_some_and(|reception| reception.is_applied.is_none());
+        sometimes!(is_yet_to_come, UNDONE_BEHIND);
+        true
     }
 
     /// The objects on which each worker may differ from the main process, because they
@@ -528,7 +564,7 @@ impl History {
                 let _ = state.dispatch(&entry.request);
             }
             for (number, reception) in &entry.asked {
-                if entry.excuses(reception) {
+                if entry.excuses(*number, reception) {
                     let names = reception.touched.union(&touched).cloned();
                     excused.entry(*number).or_default().extend(names);
                 }

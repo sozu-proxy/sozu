@@ -19,7 +19,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [Command protocol](#command-protocol) | 16 | 141 | 3 |  | 1 |
 | [Configuration state](#configuration-state) | 16 | 176 | 12 | 6 | 5 |
 | [Protected health-check headers](#protected-health-check-headers) | 10 | 180 | 3 |  | 1 |
-| [Main process](#main-process) | 37 | 232 | 32 |  | 17 |
+| [Main process](#main-process) | 38 | 232 | 32 |  | 18 |
 | [Hot upgrade](#hot-upgrade) | 11 | 106 | 40 |  | 4 |
 | [Command line](#command-line) | 14 | 49 | 13 |  | 5 |
 | [`sozu top`](#sozu-top) | 9 | 52 | 2 |  |  |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1377 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1378 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -181,6 +181,7 @@ The supervisor: it validates a request, spreads it over the workers, gathers the
 | A change no worker accepted is reverted; one acknowledgement keeps it<br><sub>`sozu::command::requests::rollback_predicate_tests::*`</sub><br><sub>`sozu::command::rollback::tests::*`</sub><br><sub>`sozu::command::server::tests::*unwind*`</sub><br><sub>`sozu::command::server::tests::stacked_unacknowledged_orders_*`</sub><br><sub>`sozu::command::server::tests::cancelling_*`</sub> | 21 |  |  |  |
 | The undo of an order leaves alone what a worker accepted since<br><sub>**Gap:** The initial state took back a listener although a worker had accepted a later order on it, and put back the frontend of a cluster that was gone. `a_listener_stands_once_a_worker_accepted_a_later_order_on_it` and `a_failed_removal_does_not_bring_back_the_frontend_of_a_removed_cluster` came with the fix, and the simulation `main_process_simulation` after it.</sub> |  |  |  |  |
 | An order that is undone is undone on the workers that started with it too<br><sub>**Gap:** The initial state undid it for the main process only. `an_order_is_undone_on_the_worker_that_started_with_it` and `an_activation_is_undone_on_the_worker_made_to_listen_with_it` came with the fix, and the simulation `main_process_simulation` after it.</sub> |  |  |  |  |
+| An order that is undone is undone on the workers that did not answer in time too<br><sub>**Gap:** The initial state undid it for the main process only, and a slow worker did it late and kept it. `an_order_is_undone_on_the_worker_that_is_late` and `a_reload_that_a_slow_worker_misses_can_be_sent_again` came with the fix, and a rule of the simulation `main_process_simulation`.</sub> |  |  |  |  |
 | A removal that a state file holds is undone as a live one is<br><sub>**Gap:** The initial state kept it, and undid the older orders on the same frontend as if it did not exist. `a_removal_that_a_file_holds_is_undone_like_a_live_one`, `a_removal_that_a_file_holds_outlives_the_undo_of_older_orders` and `an_add_is_undone_on_its_worker_after_a_file_removed_it_in_vain` came with the fix, and the simulation `main_process_simulation` after it.</sub> |  |  |  |  |
 | Whatever its workers and its clients do, the workers end up with the configuration of the main process<br><sub>**Gap:** Each test of the initial state plays a few orders. The simulation `main_process_simulation` plays random series of them since, with refusals, deaths, upgrades, stops and restarts.</sub> |  |  |  |  |
 | A gathered answer is a success only when every worker answered it<br><sub>`sozu::command::requests::query_clusters_completion_tests::*`</sub><br><sub>`sozu::command::requests::close_sessions_outcome_tests::*`</sub><br><sub>`sozu::command::requests::replayed_runtime_order_tests::*`</sub><br><sub>`sozu::command::requests::mutating_verb_policy_tests::*`</sub><br><sub>`sozu::command::server::tests::only_the_destination_worker_can_answer_*`</sub><br><sub>`sozu::command::server::tests::handle_finishing_task_*`</sub><br><sub>`sozu::command::server::tests::a_request_that_cannot_be_queued_*`</sub><br><sub>`sozu::command::server::tests::reversible_ops_*`</sub><br><sub>`soft_stop_waits_for_drain_e2e::*`</sub> | 22 | 1 |  |  |

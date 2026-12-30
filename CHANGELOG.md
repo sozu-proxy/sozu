@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:undo-on-silent-workers -->
+
+### Fixed
+
+- An order, a `sozu reload` or a `sozu state load` that no worker answers within its time is now also undone on the workers that were only slow. Since 2.2.1 for an order, and 2.3.0 for a file, the main process undid it for itself alone, and the slow worker applied it later. A frontend that was added this way served requests, no command could remove it, and, when the configuration file held it, each later `sozu reload` failed with `Could not add route`. A frontend that was removed this way answered 404 on that worker, although the main process still had it. Both lasted until the worker was replaced.
+
+  The same holds at the start of Sōzu for the entries of `saved_state` that no worker answers in time. The main process already forgot them, but a slow worker went on serving them until it was replaced. It now stops serving them. See "When a worker does not answer at the start" in `doc/configure.md`.
 <!-- changelog-slot:upgrade-says-why-the-new-binary-did-not-start -->
 
 ### Fixed
