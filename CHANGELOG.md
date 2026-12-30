@@ -9,6 +9,12 @@
 - An order, a `sozu reload` or a `sozu state load` that no worker answers within its time is now also undone on the workers that were only slow. Since 2.2.1 for an order, and 2.3.0 for a file, the main process undid it for itself alone, and the slow worker applied it later. A frontend that was added this way served requests, no command could remove it, and, when the configuration file held it, each later `sozu reload` failed with `Could not add route`. A frontend that was removed this way answered 404 on that worker, although the main process still had it. Both lasted until the worker was replaced.
 
   The same holds at the start of Sōzu for the entries of `saved_state` that no worker answers in time. The main process already forgot them, but a slow worker went on serving them until it was replaced. It now stops serving them. See "When a worker does not answer at the start" in `doc/configure.md`.
+<!-- changelog-slot:upgrade-says-why-the-new-binary-did-not-start -->
+
+### Fixed
+
+- `sozu upgrade` says why the new main process did not start when the new binary passes the check that opens the upgrade and can then not be executed, for instance because it is open for writing at that moment: `Could not start a new main process: could not execute /usr/bin/sozu: Text file busy (os error 26)`. It said `no byte left to read on the channel`, and a panic (`entered unreachable code`) followed the reason in the log. The running main process keeps serving in both cases.
+- The upgrade guide from 1.x no longer suggests `cp new-sozu /usr/bin/sozu` to install the new binary while Sōzu runs: `cp` cannot write over a binary that runs. It gives a rename instead.
 
 <!-- changelog-slot:order-after-worker-upgrade -->
 

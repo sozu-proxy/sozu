@@ -50,6 +50,26 @@ in Sōzu the certificate it had: a renewal may be writing it. The connector logs
 an error with the path and the cause at each check until it can load it, and
 goes on with the other directories.
 
+If the pki directory becomes empty while the connector runs, the connector removes
+from Sōzu every certificate that it sent. This is what a volume that is no longer
+mounted looks like. Name as `pki` a directory inside the volume, not its mount
+point: when the volume is not mounted, that directory does not exist, and the
+connector logs an error and changes nothing until it is back. A link in the pki
+directory whose target is gone counts as a removed directory: its certificate is
+removed.
+
+The connector forgets what it sent when it stops. Changes made while it is stopped
+are not all applied:
+
+- a certificate whose directory was removed stays in Sōzu;
+- a renewed certificate is added and the old one stays. Sōzu serves the one that
+  expires last;
+- a chain that changed under the same certificate is not loaded.
+
+To remove a certificate that stayed, find its fingerprint with
+`sozu --config <file> certificate list`, then run
+`sozu --config <file> certificate remove --address <listener> --fingerprint <hex>`.
+
 When Sōzu restarted since the last check, the connector sends it every
 certificate again, because a Sōzu without a saved state has lost them, and
 removes the ones deleted from the directory in the meantime. Until that check,

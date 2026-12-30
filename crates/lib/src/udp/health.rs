@@ -565,10 +565,15 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
                 continue;
             }
             let success = match &mut probe.socket {
-                // A writable, error-free connected TCP socket = probe success. A
-                // refused/aborted connect, or one whose 3-way handshake never
-                // completed, is a failure.
-                ProbeSocket::Tcp(stream) => matches!(stream.connect_outcome(), Ok(true)),
+                // `connect_outcome` returns `Ok(true)` once connected, `Ok(false)`
+                // while the 3-way handshake is still in progress (early/spurious
+                // readiness), and `Err(_)` when the connect failed. Keep an
+                // in-progress connect in flight until a later edge or timeout.
+                ProbeSocket::Tcp(stream) => match stream.connect_outcome() {
+                    Ok(true) => true,
+                    Ok(false) => continue,
+                    Err(_) => false,
+                },
                 // ANY readable reply on the connected UDP probe socket within the
                 // timeout is success; a `WouldBlock` here means the readiness was
                 // spurious (no datagram yet) — leave it in flight to either read

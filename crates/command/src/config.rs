@@ -3809,7 +3809,7 @@ impl FileHealthCheckConfig {
         // [`Self::to_parts`].
         if !self.headers.is_empty() {
             return Err(
-                "health check headers from the configuration file are not available yet: their values need the protected channel",
+                "health check headers from the configuration file hold `value_file` references, which this conversion would lose: use `to_parts`",
             );
         }
         self.to_parts().map(|(config, _)| config)
@@ -11926,7 +11926,7 @@ mod tests {
         assert_eq!(
             file.to_proto(),
             Err(
-                "health check headers from the configuration file are not available yet: their values need the protected channel"
+                "health check headers from the configuration file hold `value_file` references, which this conversion would lose: use `to_parts`"
             )
         );
 
