@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:cold-start-keeps-the-configuration -->
+
+### Fixed
+
+- A worker that dies, or that takes longer than `worker_timeout`, while it applies the configuration file at the start of Sōzu no longer makes the main process forget the listeners and the frontends of that file. From 2.3.0 to 2.3.8, when no other worker had accepted them in time, the worker that replaced a dead one served nothing, and a worker that was only slow served frontends that no command could remove and that made each `sozu reload` fail with `Could not add route`. The main process now undoes at the start what a worker refused and none accepted, and logs how many entries it keeps that no worker confirmed. It also keeps what `saved_state` holds when a worker dies, but still undoes the entries of that file that no worker answers in time.
+
 <!-- changelog-slot:order-behind-a-refused-frame -->
 
 ### Fixed

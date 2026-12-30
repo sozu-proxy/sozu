@@ -1106,6 +1106,13 @@ jobs:
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 30
     env:
+      # A dated nightly: this job blocks the merge queue, and a new nightly must
+      # not break it without a change here, as nightly-2026-12-29 did. The nightly
+      # cells of the matrix follow the current one and block on no failure: they
+      # show a breakage of Sōzu or of the dependencies it shares with the fuzz
+      # crate. Nothing moves this date by itself. To move it, build the five
+      # targets with the new date, and change `simulation-sweep.yml` too.
+      NIGHTLY: nightly-2026-12-30
       TARGETS: fuzz_frame_parser fuzz_hpack_decoder fuzz_udp_flow fuzz_tcp_clienthello fuzz_kawa_h1
     steps:
       - name: Install system dependencies
@@ -1115,25 +1122,26 @@ jobs:
       - name: Checkout sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
-      # No cache: the fuzz crate builds in a `target/` of its own, and with a
-      # nightly that changes every day.
+      # No cache: the fuzz crate builds in a `target/` of its own.
       - name: Install rust nightly
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.NIGHTLY }}
 
-      # `+nightly` is REQUIRED here: the repo's `rust-toolchain` file pins
+      # `+$NIGHTLY` is REQUIRED here: the repo's `rust-toolchain` file pins
       # 1.98.0, and that directory override beats the nightly default installed
       # above. Without the explicit toolchain, `cargo install` runs under 1.98.0
       # and cargo-fuzz's locked dep tree (cargo-platform 0.3.3, rust-version
-      # 1.91) fails the MSRV gate. The fuzz steps below use `cargo +nightly`.
+      # 1.91) fails the MSRV gate. The fuzz steps below use it too.
       - name: Install cargo-fuzz
-        run: cargo +nightly install cargo-fuzz --locked
+        run: cargo +"$NIGHTLY" install cargo-fuzz --locked
 
       # The first target builds the proxy with the sanitizer, about 4 min 30 s;
       # each of the others adds a few seconds.
       - name: Build the targets
         run: |
           for target in $TARGETS; do
-            cargo +nightly fuzz build --fuzz-dir crates/testing/fuzz "$target"
+            cargo +"$NIGHTLY" fuzz build --fuzz-dir crates/testing/fuzz "$target"
           done
 
       # A target keeps one CPU busy, so they all run at the same time: one after
@@ -1151,7 +1159,7 @@ jobs:
           set -o pipefail
           declare -A running
           for target in $TARGETS; do
-            (cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz "$target" -- -close_fd_mask=1 -max_total_time=300 2>&1 \
+            (cargo +"$NIGHTLY" fuzz run --fuzz-dir crates/testing/fuzz "$target" -- -close_fd_mask=1 -max_total_time=300 2>&1 \
               | sed -u "s/^/$target: /") &
             running[$target]=$!
           done

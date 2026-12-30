@@ -123,6 +123,7 @@ const RELOADED: &str = "a reload replaces a frontend that changed in its file";
 const HELD_FOR_A_SKIP: &str = "a reload that skips a frontend holds a risky replacement back";
 const FOLLOWED: &str = "the file of the saved state follows the changes of the clients";
 const KEPT: &str = "a state file that was not all loaded is kept beside the new one";
+const KEPT_AT_START: &str = "a change of a file that no worker acknowledges stays at the start";
 const SAVED_LAST: &str = "the main process stops with a change that it has yet to save";
 const LEFT_UNANSWERED: &str = "the main process stops before the order of a client is over";
 const LEASED_BY_SOME: &str = "some workers take a lease that another one refuses";
@@ -291,6 +292,7 @@ impl Model for World {
             SUPERSEDED,
             BACK_IN_PLACE,
             UNDONE_LATE,
+            KEPT_AT_START,
             NEVER_ANSWERED,
             UPGRADED,
             LISTENS_AGAIN,
