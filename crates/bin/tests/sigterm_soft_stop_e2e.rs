@@ -10,10 +10,12 @@
 //! Spawns the real `sozu` binary (`CARGO_BIN_EXE_sozu`) with one worker, an
 //! HTTP listener and a `file://` access log, proxies requests to an in-test
 //! backend, then signals the master first and the worker second, in the order
-//! systemd uses. It asks the master for its worker (`sozu --json status`)
-//! rather than reading `/proc/<pid>/task/<pid>/children`, which exists only on
-//! kernels built with `CONFIG_PROC_CHILDREN`. Linux-only: it watches the
-//! worker leave through `/proc/<pid>/stat`.
+//! systemd uses, with the master suspended until both signals are sent: both
+//! processes are alive when theirs comes. It asks the master for its worker
+//! (`sozu --json status`) rather than reading
+//! `/proc/<pid>/task/<pid>/children`, which exists only on kernels built with
+//! `CONFIG_PROC_CHILDREN`. Linux-only: it watches the worker leave through
+//! `/proc/<pid>/stat`.
 //!
 //! `#[ignore]`d so a contributor's `cargo test` stays fast; CI runs it from its
 //! process-level e2e step (`.github/workflows/ci.yml`). Run it by hand with:
@@ -36,7 +38,10 @@ use std::{
 };
 
 use nix::{
-    sys::signal::{Signal, kill},
+    sys::{
+        signal::{Signal, kill},
+        wait::{WaitPidFlag, WaitStatus, waitpid},
+    },
     unistd::Pid,
 };
 use sozu_lib::testing::provide_port;
@@ -186,9 +191,18 @@ backends = [ {{ address = "127.0.0.1:{backend_port}", backend_id = "sigterm-back
     }
 
     // systemd's order for `KillMode=control-group`: the main process, then the
-    // rest of the control group.
-    kill(Pid::from_raw(master_pid as i32), Signal::SIGTERM).expect("SIGTERM master");
+    // rest of the control group. The main process is suspended in between: it
+    // stops the worker as soon as it handles its signal, and the worker could
+    // be gone before its own.
+    let master_process = Pid::from_raw(master_pid as i32);
+    kill(master_process, Signal::SIGSTOP).expect("SIGSTOP master");
+    assert_eq!(
+        waitpid(master_process, Some(WaitPidFlag::WUNTRACED)),
+        Ok(WaitStatus::Stopped(master_process, Signal::SIGSTOP))
+    );
+    kill(master_process, Signal::SIGTERM).expect("SIGTERM master");
     kill(Pid::from_raw(worker_pid as i32), Signal::SIGTERM).expect("SIGTERM worker");
+    kill(master_process, Signal::SIGCONT).expect("SIGCONT master");
 
     let status = wait_with_deadline(&mut master, Duration::from_secs(20));
     if status.is_none() {
