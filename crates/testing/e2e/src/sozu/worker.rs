@@ -1,8 +1,9 @@
 use std::{
     net::SocketAddr,
     os::unix::prelude::{AsRawFd, FromRawFd, IntoRawFd},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use mio::net::UnixStream;
@@ -26,7 +27,24 @@ use sozu_lib as sozu;
 use crate::port_registry::{
     attach_reserved_http_listener, attach_reserved_https_listener, attach_reserved_tcp_listener,
 };
-use crate::{sched::current_tid, sozu::command_id::CommandID};
+use crate::{
+    sched::{current_tid, run_queue_delay},
+    sozu::command_id::CommandID,
+    threads::ended_cleanly,
+};
+
+/// When a server had stopped, as its own thread saw it.
+///
+/// The kernel forgets a thread when it ends, so only the thread itself can give
+/// its total. A thread that joins it also wakes later: after the destructors of
+/// the thread's locals, and once it gets a CPU of its own.
+pub struct ServerEnd {
+    /// `Server::run` had returned and the server was dropped.
+    pub at: Instant,
+    /// What the thread had waited for a CPU since it started, see
+    /// [`run_queue_delay`].
+    pub run_queue_delay: Duration,
+}
 
 /// Handle to a detached thread where a Sozu worker runs
 pub struct Worker {
@@ -41,6 +59,8 @@ pub struct Worker {
     /// Kernel id of the thread running the server, for
     /// [`run_queue_delay`](crate::sched::run_queue_delay).
     pub server_tid: Option<i32>,
+    /// Set once the server has stopped, never if its thread panicked.
+    pub server_end: Arc<OnceLock<ServerEnd>>,
 }
 
 /// Used to remove the CLOEXEC flag of socket
@@ -249,6 +269,8 @@ impl Worker {
 
         println!("Setting up logging");
 
+        let server_end = Arc::new(OnceLock::new());
+        let thread_server_end = server_end.clone();
         let (tid_tx, tid_rx) = std::sync::mpsc::sync_channel(1);
         let server_job = thread::spawn(move || {
             let _ = tid_tx.send(current_tid());
@@ -279,6 +301,14 @@ impl Worker {
                 server.replace_system_roots(roots);
             }
             server.run();
+            drop(server);
+            // In this order, `at` covers every wait that the total counts.
+            let run_queue_delay = run_queue_delay(&[current_tid()]);
+            let at = Instant::now();
+            let _ = thread_server_end.set(ServerEnd {
+                at,
+                run_queue_delay,
+            });
             println!("{thread_name} STOPPED");
         });
 
@@ -292,6 +322,7 @@ impl Worker {
             command_id: CommandID::new(),
             server_job,
             server_tid: tid_rx.recv().ok().flatten(),
+            server_end,
         }
     }
 
@@ -427,28 +458,20 @@ impl Worker {
         self.send_proxy_request_type(RequestType::SoftStop(SoftStop {}));
     }
 
+    /// Wait for the server thread to end, then release the scm sockets.
+    ///
+    /// Panics with the message of the server thread if that one panicked,
+    /// whether it did before this call or during it. The answer is `false` only
+    /// for a caller that already unwinds, see [`ended_cleanly`].
+    #[track_caller]
     pub fn wait_for_server_stop(self) -> bool {
-        let result = if self.server_job.is_finished() {
-            println!("already finished...");
-            true
-        } else {
-            println!("waiting...");
-            match self.server_job.join() {
-                Ok(_) => {
-                    println!("finished!");
-                    true
-                }
-                Err(error) => {
-                    println!("could not join: {error:#?}");
-                    false
-                }
-            }
-        };
+        println!("waiting...");
+        let joined = self.server_job.join();
         unsafe {
             UnixStream::from_raw_fd(self.scm_main_to_worker.fd);
             UnixStream::from_raw_fd(self.scm_worker_to_main.fd);
         }
-        result
+        ended_cleanly(&self.name, joined)
     }
 
     pub fn default_cluster<S: Into<String>>(cluster_id: S) -> Cluster {
@@ -526,5 +549,72 @@ impl Worker {
             unix_path: None,
             max_connections: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use super::*;
+
+    /// A worker whose server has stopped and whose thread panics `after` that.
+    fn panicking_worker(after: Duration) -> Worker {
+        let (config, listeners, state) = Worker::empty_config();
+        let mut worker = Worker::start_new_worker("PANICKING", config, &listeners, state);
+        worker.hard_stop();
+        std::mem::replace(&mut worker.server_job, thread::spawn(|| ()))
+            .join()
+            .expect("the server stops");
+        worker.server_job = thread::spawn(move || {
+            thread::sleep(after);
+            panic!("the cause of the panic");
+        });
+        worker
+    }
+
+    fn panic_message_of_the_stop(worker: Worker) -> String {
+        *catch_unwind(AssertUnwindSafe(|| worker.wait_for_server_stop()))
+            .expect_err("the panic of the worker must fail the test")
+            .downcast::<String>()
+            .expect("a formatted message")
+    }
+
+    #[test]
+    fn a_worker_that_had_already_panicked_is_not_a_clean_stop() {
+        let worker = panicking_worker(Duration::ZERO);
+        while !worker.server_job.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let message = panic_message_of_the_stop(worker);
+        assert!(message.contains("PANICKING"), "{message}");
+        assert!(message.contains("the cause of the panic"), "{message}");
+    }
+
+    #[test]
+    fn a_worker_that_panics_during_the_wait_is_not_a_clean_stop() {
+        let message = panic_message_of_the_stop(panicking_worker(Duration::from_millis(200)));
+        assert!(message.contains("the cause of the panic"), "{message}");
+    }
+
+    /// A panic in a destructor that runs because of another one aborts the
+    /// process, and every test with it.
+    #[test]
+    fn a_stop_during_another_panic_does_not_panic_again() {
+        struct StopOnDrop<'a>(Option<Worker>, &'a mut Option<bool>);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                *self.1 = self.0.take().map(Worker::wait_for_server_stop);
+            }
+        }
+
+        let worker = panicking_worker(Duration::ZERO);
+        let mut stopped = None;
+        let first = catch_unwind(AssertUnwindSafe(|| {
+            let _stop = StopOnDrop(Some(worker), &mut stopped);
+            panic!("the first panic");
+        }));
+        assert!(first.is_err());
+        assert_eq!(stopped, Some(false));
     }
 }

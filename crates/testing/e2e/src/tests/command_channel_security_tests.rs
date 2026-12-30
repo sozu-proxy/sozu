@@ -54,11 +54,11 @@ use crate::sozu::worker::Worker;
 /// `wait_for_server_stop()` returns `true` without the thread having
 /// panicked.
 ///
-/// Pre-fix, this test would either:
-/// - panic the worker thread on the bogus delimiter and
-///   `wait_for_server_stop()` would observe a join error, or
-/// - hang forever because the bad bytes were never consumed and the
-///   follow-up `SoftStop` was never decoded.
+/// A regression shows in one of two ways:
+/// - the worker thread panics on the bogus delimiter, its channel closes and
+///   the read of the answer to `Status` fails, or
+/// - the worker leaves the `Status` behind the bogus delimiter unread, and
+///   that read waits for ever.
 #[test]
 fn channel_short_delimiter_does_not_panic_worker() {
     let (config, listeners, state) = Worker::empty_config();
@@ -72,10 +72,11 @@ fn channel_short_delimiter_does_not_panic_worker() {
     Write::write_all(&mut worker.command_channel.sock, &bogus)
         .expect("raw write of the bogus delimiter must succeed at the syscall layer");
 
-    // Give the worker a moment to read + reject + consume the bad frame.
-    // The fix drops `delimiter_size()` bytes from the front buffer
-    // so the channel resyncs on the next inbound frame.
-    thread::sleep(Duration::from_millis(200));
+    // The answer to an order behind the bad prefix proves that the worker read
+    // the prefix, dropped its `delimiter_size()` bytes and lives on, whether
+    // the two reach it in one read or in two.
+    worker.send_proxy_request_type(RequestType::Status(Status {}));
+    worker.read_to_last();
 
     assert!(
         !worker.server_job.is_finished(),

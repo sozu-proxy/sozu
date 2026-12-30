@@ -237,10 +237,9 @@ fn confirm_open_and_idle(client: &mut Client, window: Duration) -> Result<(), St
 /// Wait up to `timeout` for a worker thread to end, then join it.
 ///
 /// [`Worker::wait_for_server_stop`] is `JoinHandle::join`, which blocks until
-/// the thread ends and returns `Err` only when it *panicked*: a worker that
+/// the thread ends and fails only when it *panicked*: a worker that
 /// simply never terminates does not fail a test, it hangs the process until
-/// the harness kills it. Polling `JoinHandle::is_finished` — the call
-/// `wait_for_server_stop` already makes before joining — bounds that, and the
+/// the harness kills it. Polling `JoinHandle::is_finished` bounds that, and the
 /// join that follows is then known not to block. That join is also the only
 /// site reclaiming the worker's two scm `UnixStream`s, since `Worker` has no
 /// `Drop` impl.
@@ -660,8 +659,8 @@ pub fn try_backend_stop(nb_requests: usize, zombie: Option<u32>) -> State {
     let backend2_served = served(&backend2_aggregator);
 
     if !success {
-        // `wait_for_server_stop` is false only when joining the worker
-        // thread returns `Err`, i.e. the worker panicked.
+        // `wait_for_server_stop` is false only when the worker panicked
+        // while this thread already unwinds.
         println!("the worker thread did not join cleanly");
         return State::Fail;
     }
@@ -801,45 +800,39 @@ pub fn try_h1_idle_connection_zombie_metric_increments() -> State {
     }
 }
 
-/// Wall-clock budget for a soft-stop with one idle keep-alive session.
+/// Budget for a soft stop with one idle keep-alive session, from the `SoftStop`
+/// order until the worker has dropped its `Server`.
 ///
-/// The shutdown path is quantised by two independent 100 ms grids, so this
-/// is an integer number of those ticks rather than a round number raised
-/// until it passed.
+/// A healthy stop waits for nothing. The worker closes the session on the turn
+/// that reads the order, and a session that it has to ask again costs a turn of
+/// 100 ms (`CLOSING_TICK`, `crates/lib/src/turn.rs`). None did in the 1100 stops
+/// measured on 2026-12-29, isolated and under load: from the order read to the
+/// end of `Server::run` they took under 1 ms at the median, and were blocked for
+/// 4 ms at most.
 ///
-/// * `Server::reset_loop_time_and_get_timeout` (`crates/lib/src/server.rs`) clamps
-///   the poll timeout to a 100 ms `shutdown_tick` for as long as
-///   `shutting_down.is_some()`, and the run loop calls `shut_down_sessions`
-///   once per iteration. Every iteration the loop needs after the first
-///   therefore costs up to one full 100 ms `poll()` block.
-/// * The timer wheel's default `tick_ms` is 100 ms (`Builder::default`,
-///   `crates/lib/src/timer.rs`) and `duration_to_tick` rounds to the NEAREST tick,
-///   so any timer-driven step is displaced from the caller's deadline by
-///   `(delay_ms + tick_ms / 2) mod tick_ms`, spanning `[0, 99]` ms.
+/// The rest is the CPU time that dropping the `Server` takes, 20 to 50 ms
+/// depending on the load of the host: its command channel erases two buffers
+/// of 1 MB (`Buffer::drop`, `crates/command/src/buffer/growable.rs`), byte by
+/// byte in a build without optimization.
 ///
-/// One tick is the indivisible unit of this measurement, and the historical
-/// `Duration::from_millis(100)` bound was exactly one tick: it allowed the
-/// loop zero re-polls and zero grid displacement, which is why it reddened
-/// on contended GitHub runners while every failing iteration still reported
-/// a correct proxy exchange (issue #1376). One tick per mechanism that can
-/// consume one:
+/// What is compared against the budget is the elapsed time less what the
+/// worker thread spent runnable but waiting for a CPU
+/// (`crate::sched::run_queue_delay`). With several busy threads per CPU, those
+/// tens of milliseconds of work alone wait for hundreds: the raw time of a
+/// correct stop went over 300 ms in most trials, up to 1.5 s. A blocked wait, a
+/// session that waits for its timeout or a turn that waits for its tick, is not
+/// run-queue time, so it stays in the comparison.
 ///
-/// * 100 ms — the `poll()` block the loop re-enters when the first
-///   `shut_down_sessions()` pass cannot yet close the session;
-/// * 100 ms — timer-wheel grid displacement, up to `tick_ms - 1` = 99 ms;
-/// * 100 ms — scheduler slack: a 100 ms `poll()` on a contended 4-vCPU
-///   runner returns late by up to its own quantum.
+/// 300 ms is 1/33 of `DEFAULT_REQUEST_TIMEOUT` (10 s) and 1/200 of
+/// `DEFAULT_FRONT_TIMEOUT` (60 s): a shutdown that waits for a session timeout,
+/// which is what issue 810 is about, misses it by far. So does one that waits
+/// for three more turns.
 ///
-/// 3 x 100 ms = 300 ms. That is 1/33 of `DEFAULT_REQUEST_TIMEOUT` (10 s)
-/// and 1/200 of `DEFAULT_FRONT_TIMEOUT` (60 s), so the bound still
-/// discriminates what issue 810 is about: a shutdown that waits for a
-/// session timeout misses it by two orders of magnitude, not by a tick.
-///
-/// To SEE THIS RED: insert `thread::sleep(Duration::from_millis(500))`
-/// immediately after `let start = Instant::now()` in
-/// [`try_issue_810_timeout`]. Measured 2026-09-20:
-/// `issue 810: shutdown took 500.17227ms, budget 300ms`, failing on the
-/// first of the 100 iterations.
+/// To SEE THIS RED: make `Mux::shutting_down`
+/// (`crates/lib/src/protocol/mux/mod.rs`) answer `false` for a
+/// `Connection::H1`. Measured 2026-12-29 on the first of the 100 iterations:
+/// `issue 810: shutdown took 59.6s (60.3s less 0.7s of run-queue wait)`, and
+/// 57.6 s of 60.5 s with 160 busy threads on 20 CPUs.
 const ISSUE_810_SHUTDOWN_BUDGET: Duration = Duration::from_millis(300);
 
 pub fn try_issue_810_timeout() -> State {
@@ -871,10 +864,21 @@ pub fn try_issue_810_timeout() -> State {
     backend.send(0);
     client.receive();
 
-    worker.soft_stop();
+    // Only the wait of the worker is taken out. This thread can wait for a CPU
+    // while the worker runs, once the order has woken it: to take that out too
+    // would hide as much of the stop.
     let start = Instant::now();
+    let server_waited = run_queue_delay(&[worker.server_tid]);
+    let server_end = worker.server_end.clone();
+    worker.soft_stop();
     let success = worker.wait_for_server_stop();
-    let duration = Instant::now().duration_since(start);
+    let Some(end) = server_end.get() else {
+        println!("the worker thread ended before its server stopped");
+        return State::Fail;
+    };
+    let host_delay = end.run_queue_delay.saturating_sub(server_waited);
+    let duration = end.at.saturating_duration_since(start);
+    let sozu_duration = duration.saturating_sub(host_delay);
 
     println!(
         "{} sent: {}, received: {}",
@@ -900,9 +904,13 @@ pub fn try_issue_810_timeout() -> State {
         && backend.requests_received == 1
         && backend.responses_sent == 1;
 
-    println!("issue 810: shutdown took {duration:?}, budget {ISSUE_810_SHUTDOWN_BUDGET:?}");
+    println!(
+        "issue 810: shutdown took {sozu_duration:?} \
+         ({duration:?} less {host_delay:?} of run-queue wait), \
+         budget {ISSUE_810_SHUTDOWN_BUDGET:?}"
+    );
 
-    if !success || !proxied || duration > ISSUE_810_SHUTDOWN_BUDGET {
+    if !success || !proxied || sozu_duration > ISSUE_810_SHUTDOWN_BUDGET {
         State::Fail
     } else {
         State::Success
@@ -2773,6 +2781,9 @@ fn try_https_redirect() -> State {
     let expected_answer = format!("{answer_301_prefix}https://example.com/redirected?true\r\n\r\n");
     assert_eq!(answer, Some(expected_answer));
 
+    worker.hard_stop();
+    worker.wait_for_server_stop();
+
     State::Success
 }
 
@@ -3912,6 +3923,9 @@ fn try_wildcard() -> State {
     backend1.send(0);
     let response = client.receive();
     println!("response: {response:?}");
+
+    worker.hard_stop();
+    worker.wait_for_server_stop();
 
     State::Success
 }

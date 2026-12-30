@@ -46,6 +46,7 @@ use crate::{
         State, repeat_until_error_or,
         tests::{create_local_address, create_unbound_local_address},
     },
+    threads::ended_cleanly,
 };
 
 const CLUSTER: &str = "cluster_0";
@@ -141,7 +142,7 @@ impl Drop for CountingBackend {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            ended_cleanly("CountingBackend", thread.join());
         }
     }
 }

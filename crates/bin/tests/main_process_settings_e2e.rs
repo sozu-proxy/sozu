@@ -21,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -32,6 +32,7 @@ use nix::{
     sys::signal::{Signal, kill},
     unistd::Pid,
 };
+use sozu_lib::testing::provide_port;
 
 /// The host of the only frontend of the configuration, and the path of the
 /// requests these tests send.
@@ -49,23 +50,6 @@ fn wait_until<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
         thread::sleep(Duration::from_millis(50));
     }
     panic!("no {what} after 20 seconds");
-}
-
-/// An address that no other test of this file got. The port is free again as soon as it
-/// is known, so the system can give it twice. Two Sōzu would then share it, since their
-/// listeners set `SO_REUSEPORT`, and each would answer some requests of the other.
-fn free_address() -> SocketAddr {
-    static GIVEN: Mutex<Vec<SocketAddr>> = Mutex::new(Vec::new());
-    let mut given = GIVEN.lock().expect("the addresses already given");
-    loop {
-        let address = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .and_then(|listener| listener.local_addr())
-            .expect("a free port");
-        if !given.contains(&address) {
-            given.push(address);
-            return address;
-        }
-    }
 }
 
 /// A backend that answers every request with its name.
@@ -137,7 +121,7 @@ impl Sozu {
     fn start(keys: &str) -> Self {
         let directory = tempfile::tempdir().expect("a directory");
         let backend = HttpBackend::start("configured backend");
-        let listener = free_address();
+        let listener = SocketAddr::from((Ipv4Addr::LOCALHOST, provide_port()));
         let config = directory.path().join("config.toml");
         std::fs::write(
             &config,

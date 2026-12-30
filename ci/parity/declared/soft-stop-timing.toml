@@ -1,0 +1,11 @@
+# `test_issue_810_timeout` compared the raw time of a soft stop with its budget,
+# and failed when the host was busy. It takes out what the threads waited for a
+# CPU, as `test_issue_806` does, and stops the clock when the worker has dropped
+# its server. The budget stays at 300 ms.
+
+[[verdict]]
+was = "7c8541eb26"
+text = "fails if !success||!proxied||duration>ISSUE_810_SHUTDOWN_BUDGET"
+now = "fails if !success||!proxied||sozu_duration>ISSUE_810_SHUTDOWN_BUDGET"
+reason = "The budget applies to the time that Sōzu takes, without the run-queue delay of the host. A session that waits for a timeout, or for three more turns, still fails."
+agreed = "Florentin Dubois (FlorentinDUBOIS), asked about this change (2026-12-29)"

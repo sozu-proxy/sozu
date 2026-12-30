@@ -45,6 +45,7 @@ use crate::{
     port_registry::bind_std_listener,
     sozu::worker::Worker,
     tests::{State, repeat_until_error_or, tests::create_local_address},
+    threads::ended_cleanly,
 };
 
 const CLUSTER: &str = "tcp_load_metric";
@@ -101,7 +102,7 @@ impl Drop for HoldingBackend {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            ended_cleanly("HoldingBackend", thread.join());
         }
     }
 }

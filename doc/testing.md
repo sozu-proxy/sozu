@@ -278,7 +278,8 @@ Notes:
 ## 3. Running the suites
 
 All commands assume `protoc` is installed and the `1.98.0` toolchain pinned by
-`rust-toolchain` (CI exercises stable/beta/nightly on top of that).
+`rust-toolchain`. CI also builds and tests with stable, beta and nightly: `RUSTUP_TOOLCHAIN=beta` before
+a command does it locally, and wins over the file.
 
 ### Full local validation chain
 
@@ -310,8 +311,8 @@ The whole matrix costs about four hours of machines, so CI runs it once per chan
 
 A pull request can therefore be green and fail in the queue, on another crypto provider or another toolchain for
 example, or on a `Dockerfile` that does not build. The queue then takes it out, and the failed job is in the run of
-the `merge_group` event. To see such a failure before the queue does, run the cell locally with its flags, which are
-in the matrix of `pipeline-full`, or `docker build .`.
+the `merge_group` event. To see such a failure before the queue does, run the cell locally with its flags and its
+toolchain (`RUSTUP_TOOLCHAIN`), which are in the matrix of `pipeline-full`, or `docker build .`.
 The first link of the image with link-time optimisation is on the push to `main`. A failure there leaves that commit
 without an image on Docker Hub, and `docker build .` reproduces it.
 `Parity (tests)` holds a pull request to the jobs it has. They repeat all the tests of the initial state but sixteen,
@@ -966,7 +967,9 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   registry. Hardcoded ports collide under parallel test execution, and so
   do counters that restart at the same value in every process. Unit tests in
   `crates/lib/` use `sozu_lib::testing::provide_port()`, which hands out ports from
-  12000–19999. Both allocators pass every port through
+  12000–19999. So does a process-level test in `crates/bin/tests/` for a port that its
+  Sōzu binds: a port learnt by binding port 0 and releasing it can be given
+  again, to another test or to a backend, before Sōzu binds it. Both allocators pass every port through
   `sozu_lib::testing::reserve_port()`, which keeps it reserved while the
   process reserves its next 255 ports (a bound kept on the descriptors it
   costs): a non-listening TCP socket, bound exclusively before
@@ -1143,12 +1146,21 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   `aggregator.rs`. Setup helpers (`setup_sync_test`, `setup_async_test`,
   `create_local_address`, `repeat_until_error_or`) are in `crates/testing/e2e/src/tests/mod.rs`
   and `crates/testing/e2e/src/tests/tests.rs`.
+- **A thread that panics fails nothing by itself.** `Worker::wait_for_server_stop`
+  joins the server thread and panics with its message if it panicked. A mock that
+  joins its own thread passes the result to `ended_cleanly`
+  (`crates/testing/e2e/src/threads.rs`), which does the same and only prints the
+  message while the test already unwinds. A worker that is dropped without
+  `wait_for_server_stop`, a mock that detaches its thread, or a task that a mock
+  starts with `tokio::spawn` still panics unseen.
 - **A latency budget times the scheduler too.** A wall-clock budget on a round
   trip also counts the time each thread on its path spent runnable but waiting
   for a CPU, which on a loaded CI runner can exceed the budget alone. Compare
   the round trip less that wait instead: `run_queue_delay` (`crates/testing/e2e/src/sched.rs`)
   sums it per thread from `/proc/self/task/<tid>/schedstat`, and
   `Worker::server_tid`, `BackendHandle::tid` and `current_tid` name the threads.
+  A thread that has ended has no statistics left: `Worker::server_end` holds
+  those of a worker that stopped (`try_issue_810_timeout`).
   `try_backend_stop` (`test_issue_806`) is the worked example. A blocked wait (a
   sleep, a timer, a pending connect) is not run-queue time and stays measured.
 - **Know what e2e cannot reach, and write it down.** Some code is unreachable

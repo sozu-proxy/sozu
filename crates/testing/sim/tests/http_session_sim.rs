@@ -680,8 +680,9 @@ impl Exchange {
         );
     }
 
-    /// Sōzu answered by itself. It needs a reason to.
-    fn check_default_answer(&self, id: usize, status: u16, streams: bool) {
+    /// Sōzu answered by itself. It needs a reason to. `flooded` says whether a head that fits
+    /// in no buffer may have come in place of the answer.
+    fn check_default_answer(&self, id: usize, status: u16, streams: bool, flooded: bool) {
         let excused = |excuse| self.excuses.contains(&excuse);
         let silence = excused(Excuse::Silence) && !self.in_hand;
         let allowed = match status {
@@ -695,7 +696,10 @@ impl Exchange {
                     || excused(Excuse::Babble)
                     || (streams && (silence || excused(Excuse::LongAnswer)))
             }
-            507 => !streams && excused(Excuse::LongAnswer),
+            507 => {
+                let another = flooded && excused(Excuse::Babble);
+                !streams && (excused(Excuse::LongAnswer) || another)
+            }
             429 => excused(Excuse::Crowd),
             503 => {
                 excused(Excuse::BackendFailed)
@@ -860,8 +864,8 @@ struct Client {
     served: bool,
     /// The worker closed its session to make room.
     evicted: bool,
-    /// How things stood when the worker let go of the connection.
-    parting: Parting,
+    /// How things stood when the worker let go of the connection, once it did.
+    parting: Option<Parting>,
 }
 
 /// How things stood between the worker and a client when their connection closed.
@@ -978,9 +982,14 @@ struct Link {
     patient: bool,
     spent: Option<Spent>,
     /// The worker took what the backend said out of turn for the answer to a request that
-    /// left at the same time. Nothing tells it since: each request gets the answer to the
+    /// was on its way. Nothing tells it since: each request gets the answer to the
     /// one before.
     misled: bool,
+    /// Once the worker has read that much there, a head that fits in no buffer has filled
+    /// one, on a connection where it was misled.
+    flooded_at: Option<usize>,
+    /// A request that this head does not answer had the 507 that it gives. There is one.
+    flood_told: bool,
     /// The backend received the end of the connection.
     ended: bool,
     /// The backend ended its stream. It still receives.
@@ -1013,7 +1022,8 @@ impl Link {
 
     /// Make a head of an answer as long as it was planned ([`Exchange::stretch`]). The worker
     /// gives up on the answer when the head does not fit in a buffer, and on the connection
-    /// too over HTTP/1.1: what comes there is the rest of that head.
+    /// too over HTTP/1.1: what comes there is the rest of that head. Where it was misled,
+    /// the next request may have left before that head came ([`Link::flooded_at`]).
     fn stretch(
         &mut self,
         exchange: &mut Exchange,
@@ -1032,14 +1042,21 @@ impl Link {
             return;
         }
         exchange.excuses.insert(Excuse::LongAnswer);
-        if self.version == Version::Http1 {
+        if self.misled {
+            // The worker does not keep the version that a head starts with, nor its space.
+            let filled = self.peer.written() + start[0].len() + 1 + buffer_size;
+            self.flooded_at.get_or_insert(filled);
+        } else if self.version == Version::Http1 {
             self.spent = Some(Spent {
-                why: "a head came on it that fits in no buffer",
+                why: LONG_HEAD,
                 known_at: Some(0),
             });
         }
     }
 }
+
+/// Why a connection takes no other request behind a head that fits in no buffer.
+const LONG_HEAD: &str = "a head came on it that fits in no buffer";
 
 /// A connection that can take no other request.
 #[derive(Clone, Copy, Debug)]
@@ -1434,7 +1451,7 @@ impl World {
             unsettled: Duration::ZERO,
             served: false,
             evicted: false,
-            parting: Parting::default(),
+            parting: None,
         });
     }
 
@@ -1589,6 +1606,9 @@ impl World {
 
     fn client_receives(&mut self, number: usize, max: usize) -> bool {
         self.notice_failed_dials();
+        // The turn that let go of it may still go on, and the client may learn of it here:
+        // note how things stood before what it receives makes room.
+        self.notice_parting(number);
         // A request that reached a backend after its last words explains what comes.
         for id in self.live_links() {
             if self.links[&id].mute {
@@ -1629,6 +1649,30 @@ impl World {
             self.client_loses_connection(number, ending);
         }
         true
+    }
+
+    /// Note how things stand between the worker and a client that it let go of.
+    fn notice_parting(&mut self, number: usize) {
+        let client = &self.clients[number];
+        let after = self.network.connection(client.id);
+        let before = self.before.get(&client.id);
+        let Some(before) = before.filter(|it| it.held && !after.held) else {
+            return;
+        };
+        if client.parting.is_some() {
+            return;
+        }
+        log!(
+            self,
+            "client {number} is let go: {before:?}, then {after:?}"
+        );
+        let patience = Duration::from_secs(self.config.request_timeout.into());
+        let parting = Parting {
+            choked: before.waits_for_room || after.waits_for_room,
+            deaf: client.work.age() + TICK >= patience,
+            stopping: self.stopping.is_some(),
+        };
+        self.clients[number].parting = Some(parting);
     }
 
     /// What reaches a client that went away resets the connection.
@@ -1779,11 +1823,25 @@ impl World {
         client.silent |= client.idle(number, &self.exchanges) >= silence;
     }
 
+    /// Whether the worker read a buffer of a head that fits in none, on a connection where
+    /// it was misled.
+    fn is_flooded(&self, link: ConnectionId) -> bool {
+        let read = self.network.connection(link).read;
+        self.links[&link].flooded_at.is_some_and(|at| read >= at)
+    }
+
     /// A client received a piece of the response to one of its requests.
     fn response_part(&mut self, client: usize, stream: u32, id: usize, part: Part) {
         let answered = self.is_answered(id);
+        let cluster = self.exchanges[id].cluster;
+        // The head that answers another request may give this one its 507.
+        let mut links = self.links.iter();
+        let flood = links.find(|(link_id, link)| {
+            let there = link.client == Some(client) && Some(link.cluster) == cluster;
+            there && !link.flood_told && self.is_flooded(**link_id)
+        });
+        let flood = flood.map(|(link_id, _)| *link_id);
         let exchange = &mut self.exchanges[id];
-        let cluster = exchange.cluster;
         let streams = cluster.is_some_and(|it| self.versions[it] == Version::Http2);
         exchange.quiet = self.clients[client].work.age();
         exchange.still = exchange.quiet;
@@ -1816,8 +1874,11 @@ impl World {
                 let lost = place.unwrap_or_else(|| panic!("{id} got another response"));
                 let lost = &exchange.answer.interim[exchange.got.interim..][..lost];
                 // An HTTP/2 backend does not wait for its client, and the worker keeps one
-                // head of each stream. The client may need a 100 all the same.
-                let skipped = lost.is_empty() || (streams && !lost.contains(&100));
+                // head of each stream. The client may need a 100 all the same, and one is
+                // enough: the worker sends one for several that wait.
+                let before = exchange.answer.interim[..exchange.got.interim].last();
+                let continues = before == Some(&100) || !lost.contains(&100);
+                let skipped = lost.is_empty() || (streams && continues);
                 assert!(skipped, "{id}: {lost:?} are lost");
                 exchange.got.interim += lost.len() + 1;
                 assert_sometimes!(exchange.got.interim > 1, "two interim heads come");
@@ -1843,7 +1904,13 @@ impl World {
                         0
                     }
                     None => {
-                        exchange.check_default_answer(id, own, streams);
+                        exchange.check_default_answer(id, own, streams, flood.is_some());
+                        if own == 507
+                            && !exchange.excuses.contains(&Excuse::LongAnswer)
+                            && let Some(link) = flood.and_then(|link| self.links.get_mut(&link))
+                        {
+                            link.flood_told = true;
+                        }
                         assert_sometimes!(own == 400, "a broken request gets a 400");
                         assert_sometimes!(own == 404, "a host that nobody serves gets a 404");
                         assert_sometimes!(own == 408, "a request that never ends gets a 408");
@@ -1929,7 +1996,7 @@ impl World {
         // that stops does not wait for the end of a request that it will not serve, and none
         // waits for ever for the client to receive.
         let read = self.network.connection(client.id).read;
-        let Parting { deaf, stopping, .. } = client.parting;
+        let Parting { deaf, stopping, .. } = client.parting.unwrap_or_default();
         let is_last = |stream: &u32| {
             let end = client.peer.end_of(*stream);
             end == Some(read) || (stopping && end.is_some_and(|end| end < read))
@@ -2015,7 +2082,8 @@ impl World {
     /// time is over before the worker greeted it: a worker that stops greets it for that.
     fn check_farewell(&self, number: usize, ending: Ending, waiting: &[usize]) {
         let client = &self.clients[number];
-        if !self.speaks_http2(client) || client.parting.choked {
+        let parting = client.parting.unwrap_or_default();
+        if !self.speaks_http2(client) || parting.choked {
             return;
         }
         let view = self.network.connection(client.id);
@@ -2030,7 +2098,7 @@ impl World {
         }
         let told = client.told.is_some_and(|last| last != EVERY_STREAM);
         let unheard = client.mute || client.left || client.evicted;
-        let stranger = !greeted && (client.silent || !client.parting.stopping);
+        let stranger = !greeted && (client.silent || !parting.stopping);
         assert!(
             told || unheard || stranger || ending == Ending::Reset,
             "client {number} does not know that its connection ends"
@@ -2286,6 +2354,8 @@ impl World {
             patient: self.random.random_bool(0.5),
             spent: None,
             misled: false,
+            flooded_at: None,
+            flood_told: false,
             ended: false,
             mute: false,
             dead: false,
@@ -2572,6 +2642,9 @@ impl World {
         let babbled = link.spoiled.is_some() && link.version == Version::Http1;
         if babbled {
             exchange.excuses.insert(Excuse::Babble);
+            // It left before the worker had to know, so its answer comes behind the bytes
+            // that answer nothing.
+            link.misled = true;
         }
         let again = link.version == Version::Http1 && stream > 0 && exchange.can_come_twice();
         if (link.mute && !again) || link.spoiled.is_some() {
@@ -3992,20 +4065,7 @@ impl Harness {
             }
         }
         for number in 0..world.clients.len() {
-            let id = world.clients[number].id;
-            let after = world.network.connection(id);
-            if let Some(before) = before.get(&id).filter(|it| it.held && !after.held) {
-                log!(
-                    world,
-                    "client {number} is let go: {before:?}, then {after:?}"
-                );
-                let patience = Duration::from_secs(world.config.request_timeout.into());
-                world.clients[number].parting = Parting {
-                    choked: before.waits_for_room || after.waits_for_room,
-                    deaf: world.clients[number].work.age() + TICK >= patience,
-                    stopping: world.stopping.is_some(),
-                };
-            }
+            world.notice_parting(number);
         }
         let silence = world.shortest_timeout();
         let clients = world.clients.iter();
@@ -4025,6 +4085,15 @@ impl Harness {
             if choked && all && client.idle(number, &world.exchanges) < silence {
                 world.clients[number].forget_silence();
             }
+        }
+        let known = |link: &Link| link.spent.is_some_and(|it| it.known_at.is_some());
+        let links = world.links.iter();
+        let flooded = links.filter(|(id, link)| !known(link) && world.is_flooded(**id));
+        let flooded: Vec<ConnectionId> = flooded.map(|(id, _)| *id).collect();
+        for id in flooded {
+            let known_at = Some(written(world, id));
+            let why = LONG_HEAD;
+            world.link(id).spent = Some(Spent { why, known_at });
         }
         for (id, before) in spent {
             let written = written(world, id);

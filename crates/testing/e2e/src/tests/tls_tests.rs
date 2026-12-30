@@ -42,6 +42,7 @@ use crate::{
     port_registry::bind_std_listener,
     sozu::worker::Worker,
     tests::{State, provide_port, repeat_until_error_or, tests::create_local_address},
+    threads::ended_cleanly,
 };
 
 const PUSHER_CONNECTION_ESTABLISHED: &str =
@@ -126,7 +127,7 @@ impl BlockingHttpBackend {
     fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            ended_cleanly("BlockingHttpBackend", thread.join());
         }
     }
 }
@@ -1875,7 +1876,7 @@ fn try_idle_h2_backend_protocol_error_answers_at_once(error: BackendProtocolErro
     let answered = received.starts_with(b"HTTP/1.1 5");
     drop(stream);
     stop.store(true, Ordering::SeqCst);
-    let _ = backend.join();
+    ended_cleanly("the backend", backend.join());
 
     worker.soft_stop();
     let stopped = worker.wait_for_server_stop();
@@ -1987,7 +1988,7 @@ impl SilentBackend {
 impl Drop for SilentBackend {
     fn drop(&mut self) {
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            ended_cleanly("SilentBackend", thread.join());
         }
     }
 }
@@ -2208,7 +2209,7 @@ impl StreamingBackend {
 impl Drop for StreamingBackend {
     fn drop(&mut self) {
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            ended_cleanly("StreamingBackend", thread.join());
         }
     }
 }

@@ -1140,6 +1140,79 @@ fn test_h2_half_close_with_the_handshake_closes_at_once() {
     );
 }
 
+/// The client half-closes in the middle of a DATA frame of its upload, with
+/// another request under way. The backend of the upload then dies in the middle
+/// of its answer, and sozu resets that stream. The rest of the frame never
+/// comes, so the other answer does not wait for it: it goes to the client when
+/// its backend gives it, and the connection ends behind it. Sozu used to keep
+/// both until the frontend timeout, 60 s here.
+fn try_h2_half_close_inside_an_upload_that_is_reset() -> State {
+    let (worker, mut backend, front) = setup("H2-COR-HALF-CLOSE-UPLOAD");
+    let mut tls = raw_h2_connection(front);
+    h2_handshake(&mut tls);
+    let mut ask = |bytes: &[u8]| {
+        tls.write_all(bytes).expect("sozu must take these bytes");
+        tls.flush().expect("sozu must take these bytes");
+    };
+    ask(&H2Frame::headers(1, request(GET, "/page"), true, true).encode());
+    let mut asked = accept(&mut backend, 0) && receive(&mut backend, 0, "/page", BUDGET);
+    ask(&H2Frame::headers(3, request(POST, "/upload"), true, false).encode());
+    asked &= accept(&mut backend, 1) && receive(&mut backend, 1, "/upload", BUDGET);
+    let upload = H2Frame::data(3, vec![b'd'; 100], true).encode();
+    ask(&upload[..upload.len() / 2]);
+    tls.sock
+        .shutdown(Shutdown::Write)
+        .expect("the client must be able to half-close");
+    // Sozu reads that end before the stream is reset.
+    thread::sleep(Duration::from_millis(200));
+
+    send(
+        &mut backend,
+        1,
+        "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\ncut",
+    );
+    backend.close(1);
+    let is_reset = |frames: &[RawFrame]| extract_rst_streams(frames).iter().any(|it| it.0 == 3);
+    let reset = frames_until(&mut tls, &is_reset);
+
+    send(
+        &mut backend,
+        0,
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npage",
+    );
+    let answered_at = Instant::now();
+    // To the end of the connection, or for `BUDGET`.
+    let frames = frames_until(&mut tls, &|_| false);
+    let kept_for = answered_at.elapsed();
+    println!("the client received {reset:?}, then {frames:?}, and nothing after {kept_for:?}");
+    drop(tls);
+    finish(
+        worker,
+        "a half-close inside an upload that is reset",
+        &[
+            ("the backend got both requests", asked),
+            ("the upload is reset", is_reset(&reset)),
+            ("the page comes", body_of(&frames, 1) == "page"),
+            ("the connection ends", kept_for < Duration::from_secs(2)),
+        ],
+    )
+}
+
+/// TO SEE THIS RED: in `ConnectionH2::skip_orphaned_data_payload`
+/// (`crates/lib/src/protocol/mux/h2.rs`), drop the call to
+/// `ConnectionH2::end_discard`.
+#[test]
+fn test_h2_half_close_inside_an_upload_that_is_reset_leaves_the_other_answers() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "H2 correctness: a half-close inside an upload that is reset",
+            try_h2_half_close_inside_an_upload_that_is_reset
+        ),
+        State::Success
+    );
+}
+
 /// M4 (bidirectional reap): window-stall reaping is direction-agnostic, so a
 /// request UPLOAD stalled against a slow H2 backend (`Position::Client`) is
 /// reaped too. A real H2 backend (`cluster.http2 = true`) advertises

@@ -90,6 +90,15 @@ note = "a worker that stops forgot that a half-closed client had more to read: t
 
 [[seed]]
 harness = "http_session_sim"
+seed = "0xa00000caa"
+steps = 400
+moonpool = "0.9.0"
+commit = "ff1c43940"
+issue = "https://github.com/sozu-proxy/sozu/pull/2219"
+note = "a client half-closed inside an upload that was then reset: its other answers never left"
+
+[[seed]]
+harness = "http_session_sim"
 seed = "0x2187129e1"
 steps = 400
 moonpool = "0.9.0"
@@ -144,12 +153,39 @@ note = "a window shut on an answer that left little by little: the worker counts
 
 [[seed]]
 harness = "http_session_sim"
+seed = "0xa000009a7"
+steps = 400
+moonpool = "0.9.0"
+commit = "ff1c43940"
+issue = "https://github.com/sozu-proxy/sozu/pull/2214"
+note = "a client with a full socket took the end in the turn that closed it: the model had yet to note why"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0xa00000965"
+steps = 400
+moonpool = "0.9.0"
+commit = "ff1c43940"
+issue = "https://github.com/sozu-proxy/sozu/pull/2214"
+note = "two 100 in a row from an HTTP/2 backend: the worker sends one, and the model waited for both"
+
+[[seed]]
+harness = "http_session_sim"
 seed = "0x2cb419526"
 steps = 400
 moonpool = "0.9.0"
 commit = "762ef34a4"
 issue = "https://github.com/sozu-proxy/sozu/issues/2179"
 note = "SETTINGS from a client whose socket was full: the backend that had hung up was closed half read"
+
+[[seed]]
+harness = "http_session_sim"
+seed = "0x522e0e309"
+steps = 400
+moonpool = "0.9.0"
+commit = "ab523985a"
+issue = "https://github.com/sozu-proxy/sozu/pull/2212"
+note = "a head too long came behind bytes that passed for an answer: the next request had already left"
 
 [[seed]]
 harness = "main_process_simulation"
