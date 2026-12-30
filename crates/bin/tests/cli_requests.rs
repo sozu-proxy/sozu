@@ -687,6 +687,43 @@ fn refreshed_metrics_take_the_place_of_the_last_ones_on_a_terminal() {
     );
 }
 
+/// The main process gives a worker ten seconds to answer, so a command without
+/// `--timeout` waits for more than the second it used to: it printed `Timeout is
+/// reached` for an order that succeeded.
+///
+/// TO SEE THIS RED: set `DEFAULT_CTL_COMMAND_TIMEOUT`
+/// (`crates/command/src/config.rs`) to 1000. Measured: `Timeout is reached: 1s`.
+#[test]
+fn a_command_waits_for_an_order_that_takes_more_than_a_second() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let socket = directory.path().join("command.sock");
+    let config = directory.path().join("config.toml");
+    fs::write(&config, format!("command_socket = {socket:?}\n")).expect("write the configuration");
+    let listener = UnixListener::bind(&socket).expect("hold the command socket");
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept the command");
+        let mut channel: Channel<Response, Request> =
+            Channel::new(UnixStream::from_std(stream), 16_384, 163_840);
+        channel.blocking().expect("a blocking channel");
+        channel.read_message().expect("the request of the command");
+        let processing = Response::new(ResponseStatus::Processing, "processing".into(), None);
+        channel.write_message(&processing).expect("a first answer");
+        thread::sleep(Duration::from_millis(1_500));
+        // Fails if the command has left, which the test sees by itself.
+        let _ = channel.write_message(&Response::new(ResponseStatus::Ok, "done".into(), None));
+    });
+
+    let output = Command::new(env!("CARGO_BIN_EXE_sozu"))
+        .arg("--config")
+        .arg(&config)
+        .args(["listener", "https", "add", "--address", "127.0.0.1:8443"])
+        .output()
+        .expect("run sozu");
+    let said = [output.stdout.as_slice(), &output.stderr].concat();
+    let said = String::from_utf8_lossy(&said);
+    assert!(output.status.success(), "the command gave up: {said}");
+}
+
 /// A command that Sōzu refuses to send, or cannot finish, says why. Whatever the
 /// reason, it asked to choose between two arguments: `Please provide either one,
 /// cluster not found OR a`.

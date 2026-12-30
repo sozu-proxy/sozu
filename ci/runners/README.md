@@ -1,12 +1,20 @@
 # Sōzu self-hosted GitHub Actions runner image
 
+**No workflow uses this directory.** It describes the runners that ran on a Clever Kubernetes
+Engine (CKE) cluster, under the labels `sozu-general` and `sozu-bench`. The cluster was deleted, and
+[#1948](https://github.com/sozu-proxy/sozu/pull/1948) moved the jobs away on 2026-12-03. The
+self-hosted jobs of today ask for the label `clever-sozu`, whose machines are not described in this
+repository: the comment "Where a job runs" in `.github/workflows/ci.yml` says which jobs of that workflow they
+take, and `benchmarks.yml`, `grpc-e2e.yml` and `simulation-sweep.yml` use them too.
+What follows describes those CKE runners, and the jobs of today that need a GitHub-hosted machine.
+
 `Dockerfile` extends the upstream Actions Runner Controller (ARC) default runner image
 (`ghcr.io/actions/actions-runner:latest`, runner UID `1001`, home `/home/runner`) with the
-system packages and Rust toolchains that the pipeline jobs of `.github/workflows/ci.yml` currently
-install on every run: `protobuf-compiler`, `cmake`, h2spec `2.6.0`, and the four toolchains
+system packages and Rust toolchains that the pipeline jobs of `.github/workflows/ci.yml`
+installed on every run: `protobuf-compiler`, `cmake`, h2spec `2.6.0`, and the four toolchains
 `1.98.0` (default, matches `rust-toolchain`), `stable`, `beta`, and `nightly` (with `clippy` on
 all four and `rustfmt` on `nightly`). Baking these in removes that per-run install cost from
-every CI job that runs on the CKE-hosted runners. The image also has Go, which builds the FIPS
+every CI job that ran on the CKE-hosted runners. The image also has Go, which builds the FIPS
 module of AWS-LC for the `fips` feature.
 
 ## What does not run on these runners
@@ -65,22 +73,14 @@ The `kawa-aarch64` job of `ci.yml`, which needs an ARM machine, and the jobs of
 ## Image reference
 
 ```
-ghcr.io/sozu-proxy/sozu-ci-runner:latest
+clevercloud/sozu-ci-runner@sha256:ced2e7e53baecea7d44c610502ed83976d0880adf650600d7def9196fc06af21
 ```
 
-The canonical location is GHCR under the `sozu-proxy` org, alongside the upstream repo. ARC
-scale-set manifests under `ci/runners/arc/` reference this exact tag in
-`template.spec.containers[0].image`. As of this writing the image has only been built and
-smoke-tested locally (`sozu-ci-runner:local`); nothing has been pushed to GHCR yet — see "Pushing
-to GHCR" below.
-
-Tagging scheme: `latest` always points at the most recently pushed build and is mutable, so any
-consumer pulling it should expect `imagePullPolicy: Always` semantics. Until a dedicated
-build-and-push workflow exists, a maintainer rebuilds and pushes by hand whenever `Dockerfile`
-changes or the toolchains it pins (`rust-toolchain`, `ci.yml`'s matrix, h2spec version) drift. A
-future automated workflow may additionally tag pushes with the commit SHA or a date-based tag for
-rollback; `latest` is the only tag that can be assumed to exist today. The upstream base image
-(`ghcr.io/actions/actions-runner:latest`) is itself a mutable `latest` tag, so a rebuild can pick
+The image is on Docker Hub. Both scale-set manifests, `ci/runners/arc/values-general.yaml` and
+`ci/runners/arc/values-bench.yaml`, name it by this digest in `template.spec.containers[0].image`, so
+a new build changes nothing until they name its digest. No workflow builds it: a maintainer built
+and pushed it by hand. The upstream base image
+(`ghcr.io/actions/actions-runner:latest`) is a mutable `latest` tag, so a rebuild can pick
 up an unreviewed upstream change; pinning it to a digest is a possible future hardening step, not
 done here.
 
@@ -105,24 +105,18 @@ docker run --rm sozu-ci-runner:local bash -lc \
 Expected: four `rustc X.Y.Z` lines (one per toolchain, `1.98.0` exact for the default), plus
 clippy/fmt/h2spec/protoc/cmake version output, with no error.
 
-## Pushing to GHCR
+## Pushing to Docker Hub
 
-Pushing requires a GHCR-scoped token with `write:packages` on the `sozu-proxy` org. Never hardcode
-that token in this repo or in the image. Two supported ways to push:
+Pushing requires a Docker Hub account with write access to the `clevercloud` organisation. Never
+hardcode its credentials in this repository or in the image.
 
-1. **Interactively**, for a manual rebuild:
+```bash
+docker login -u <your-docker-hub-username>
+docker tag sozu-ci-runner:local clevercloud/sozu-ci-runner:latest
+docker push clevercloud/sozu-ci-runner:latest
+```
 
-   ```bash
-   docker login ghcr.io -u <your-github-username>
-   docker tag sozu-ci-runner:local ghcr.io/sozu-proxy/sozu-ci-runner:latest
-   docker push ghcr.io/sozu-proxy/sozu-ci-runner:latest
-   ```
-
-2. **From a dedicated build-and-push GitHub Actions workflow**, authenticating with a repo/org
-   Actions secret (e.g. `GITHUB_TOKEN` with `packages: write` permission, or a dedicated PAT).
-   That workflow does not exist yet — building and wiring it up is out of scope for this change.
-   The runner operations runbook (not yet written) documents the full operational procedure,
-   including when and how this image gets rebuilt and republished.
+`docker push` prints the digest of the image. Write it in the two manifests of `ci/runners/arc/`.
 
 ## Docker-in-Docker: explicitly out of scope here
 
