@@ -492,11 +492,14 @@ pub(super) mod tests {
 
         fn launch_new_main(
             &self,
-            _executable_path: &str,
+            executable_path: &str,
             upgrade_data: &UpgradeData,
         ) -> Result<NewMain, UpgradeError> {
             if self.upgrade_failure.get() == Some(UpgradeFailure::Launch) {
-                return Err(UpgradeError::Fork(Errno::EAGAIN));
+                return Err(UpgradeError::LaunchNewMain {
+                    executable_path: executable_path.to_owned(),
+                    error: IoError::from(Errno::EAGAIN),
+                });
             }
             let (confirmation, mut candidate) =
                 Channel::generate(4096, 65536).expect("a pair of channels");

@@ -560,7 +560,7 @@ pub(crate) fn fork_main_into_worker(
             // `O_PATH` on `/proc/self/exe`) so that a worker spawn after
             // the on-disk binary at `executable_path` was replaced still
             // execs the **original** inode the master was started from —
-            // race-free against `cp new-sozu /usr/bin/sozu` between master
+            // race-free against a package upgrade between master
             // startup and worker auto-restart. The forked child inherits
             // the parent's mmap'd image, so `/proc/self/exe` in the child
             // resolves to the same original inode.

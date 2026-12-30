@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:upgrade-says-why-the-new-binary-did-not-start -->
+
+### Fixed
+
+- `sozu upgrade` says why the new main process did not start when the new binary passes the check that opens the upgrade and can then not be executed, for instance because it is open for writing at that moment: `Could not start a new main process: could not execute /usr/bin/sozu: Text file busy (os error 26)`. It said `no byte left to read on the channel`, and a panic (`entered unreachable code`) followed the reason in the log. The running main process keeps serving in both cases.
+- The upgrade guide from 1.x no longer suggests `cp new-sozu /usr/bin/sozu` to install the new binary while Sōzu runs: `cp` cannot write over a binary that runs. It gives a rename instead.
+
 <!-- changelog-slot:order-after-worker-upgrade -->
 
 ### Fixed
