@@ -998,6 +998,11 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   its accepted protocol and temporary log path from its invocation path.
   Keep its Git executable bit and the protocol-2/3 assertions intact so the
   tests can run in parallel without an inherited writer for the fixture.
+  A process-level test in `crates/bin/tests/` that needs its own copy of the
+  binary, or a script in its place, makes it with `install_executable`
+  (`crates/bin/tests/support/mod.rs`), whose child process does the writing.
+  `std::fs::copy` and `std::fs::write` do not give a file that can be
+  executed safely.
 - **Always drain with a `loop_read_*` helper when asserting on TCP responses.** A
   single `read()` sees one TCP segment under load — your assertion races the
   network. Use the looping readers (`Client::receive_until_eof`,

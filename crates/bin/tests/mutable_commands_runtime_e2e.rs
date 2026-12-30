@@ -28,15 +28,14 @@
 //! ```
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{ErrorKind, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
-    os::unix::{
-        fs::{MetadataExt, PermissionsExt},
-        process::CommandExt,
-    },
+    os::unix::{fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -67,6 +66,8 @@ use sozu_command_lib::{
     state::ConfigState,
 };
 use sozu_lib::testing::provide_port;
+
+use support::install_executable;
 
 const COMMAND_BUFFER_SIZE: u64 = 16_384;
 const MAX_COMMAND_BUFFER_SIZE: u64 = 163_840;
@@ -390,14 +391,12 @@ impl Instance {
     fn start_with_binary(worker_count: u16, worker_timeout: u32, source_binary: &Path) -> Self {
         let temp = tempfile::tempdir().expect("create mutable-command tempdir");
         let installed_binary = temp.path().join("sozu-installed");
-        std::fs::copy(source_binary, &installed_binary).unwrap_or_else(|error| {
+        install_executable(source_binary, &installed_binary).unwrap_or_else(|error| {
             panic!(
                 "copy Sōzu binary {} into private fixture: {error}",
                 source_binary.display()
             )
         });
-        std::fs::set_permissions(&installed_binary, std::fs::Permissions::from_mode(0o755))
-            .expect("make private Sōzu binary executable");
         let config_path = temp.path().join("runtime.toml");
         let socket_path = temp.path().join("sozu.sock");
         let pid_path = temp.path().join("sozu.pid");
@@ -490,14 +489,12 @@ activate_listeners = false
 
     fn install_upgrade_binary(&self, source_binary: &Path) {
         let staged = self._temp.path().join("sozu-upgrade-staged");
-        std::fs::copy(source_binary, &staged).unwrap_or_else(|error| {
+        install_executable(source_binary, &staged).unwrap_or_else(|error| {
             panic!(
                 "stage Sōzu upgrade binary {} in private fixture: {error}",
                 source_binary.display()
             )
         });
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
-            .expect("make staged Sōzu upgrade binary executable");
         std::fs::rename(&staged, &self.installed_binary)
             .expect("atomically install private Sōzu upgrade binary");
     }
