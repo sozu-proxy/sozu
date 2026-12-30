@@ -1,0 +1,11 @@
+# `FileHealthCheckConfig::to_proto` still refuses a health check whose headers
+# take their values from files. Its error said that these headers were "not
+# available yet", which stopped being true when the main process began to apply
+# them. The test that holds the refusal quotes the error, so it changes with it.
+
+[[verdict]]
+was = "b096aedc56"
+text = "assert_eq!(file.to_proto(), Err(\"health check headers from the configuration file are not available yet: their values need the protected channel\"))"
+now = "assert_eq!(file.to_proto(), Err(\"health check headers from the configuration file hold `value_file` references, which this conversion would lose: use `to_parts`\"))"
+reason = "The headers are available: the main process reads the files and applies the values. The refusal is the same, and its text now says why this conversion refuses and which one to call."
+agreed = "Florentin Dubois (FlorentinDUBOIS), asked about this change (2026-12-30)"
