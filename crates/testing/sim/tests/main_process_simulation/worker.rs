@@ -172,9 +172,9 @@ pub struct Worker {
     /// The order it said that it was at work on.
     pub unfinished: Option<(String, Outcome)>,
     pub draining: Option<Draining>,
-    /// It said that it is done with an order to stop. It reads nothing more, and one that
-    /// is replaced can take a while to leave.
-    pub has_finished: bool,
+    /// The order to stop that it answered with `Ok`. It reads and says nothing more, and
+    /// one that is replaced can take a while to leave.
+    pub finished: Option<String>,
     /// The order to leave its place to another worker.
     pub farewell: Option<String>,
     /// It wrote something that the main process has not read.
@@ -234,7 +234,7 @@ impl Worker {
             has_answered: false,
             unfinished: None,
             draining: None,
-            has_finished: false,
+            finished: None,
             farewell: None,
             has_spoken: false,
             events: 0,
@@ -392,13 +392,25 @@ impl Worker {
         missing
     }
 
+    /// Whether it runs, but only because it has yet to leave: it said that it is done with
+    /// the order that has it replaced, and accepts nothing.
+    pub fn lingers(&self) -> bool {
+        self.is_running()
+            && self.finished.is_some()
+            && self.finished == self.farewell
+            && self.sockets.is_empty()
+            && self.handoff.is_none()
+            && self.draining.is_none()
+            && self.unfinished.is_none()
+    }
+
     /// Whether it still has something to do.
     pub fn is_busy(&self) -> bool {
         let is_leaving = |draining: &Draining| !draining.is_endless;
         self.is_running()
             && !self.is_frozen
             && (!self.inbox.is_empty()
-                || self.has_finished
+                || self.finished.is_some()
                 || self.unfinished.is_some()
                 || self.draining.as_ref().is_some_and(is_leaving))
     }
@@ -438,6 +450,11 @@ impl Worker {
     }
 
     fn say(&mut self, response: WorkerResponse) {
+        assert!(
+            self.finished.is_none(),
+            "worker {} has finished, and says {response:?}",
+            self.id
+        );
         if let Some(channel) = &mut self.channel {
             write(channel, &response);
             self.has_spoken = true;

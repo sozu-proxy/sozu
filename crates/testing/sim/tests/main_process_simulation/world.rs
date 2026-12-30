@@ -906,7 +906,7 @@ impl World {
                     _ => {
                         let is_spared = !has_left && !session.takes_orders();
                         assert!(
-                            !is_spared || worker.has_finished,
+                            !is_spared || worker.finished.is_some(),
                             "worker {} is asked nothing, and has yet to finish",
                             session.id
                         );
@@ -928,7 +928,7 @@ impl World {
             let is_stop = is_stop(entry.request());
             for (number, reception) in &mut entry.asked {
                 if reception.answer.is_none() && !open.contains(number) {
-                    let is_done = is_stop && workers[number].has_finished;
+                    let is_done = is_stop && workers[number].finished.is_some();
                     sometimes!(is_done, STOPPED_ALREADY);
                     reception.has_left(is_done);
                 }
@@ -1044,8 +1044,8 @@ impl World {
             let mut old = workers.values().filter(|w| w.id == upgrade.worker);
             let old = old.next().expect("a worker to replace");
             assert!(
-                !old.is_running() || old.has_finished,
-                "the old worker still serves"
+                !old.is_running() || old.lingers(),
+                "the old worker still runs"
             );
             let is_over = match &old.farewell {
                 Some(order) => old.done.contains(order),
@@ -1367,11 +1367,7 @@ impl World {
             return ResponseStatus::Failure;
         }
         let workers = self.machine.workers.borrow();
-        let mut workers = workers.values();
-        assert!(
-            workers.all(|worker| !worker.is_running() || worker.has_finished),
-            "a worker serves"
-        );
+        assert!(!workers.values().any(|w| w.is_running()), "a worker runs");
         ResponseStatus::Ok
     }
 
