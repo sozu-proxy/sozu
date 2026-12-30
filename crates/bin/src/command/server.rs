@@ -2537,6 +2537,8 @@ pub struct Unsettled {
     /// Those of them that may listen on nothing, and are asked to listen again as
     /// soon as they answer.
     pub deaf_workers: BTreeSet<WorkerId>,
+    /// Among `upgrades_to_retry`, the workers whose replacement may still run, with this replacement.
+    pub unfenced_replacements: BTreeMap<WorkerId, WorkerId>,
     /// The orders that change a listener are turned away: a worker hands its listening
     /// sockets over in several messages, or a replacement may still hold them.
     pub holds_listener_set: bool,
@@ -2655,7 +2657,12 @@ impl Server {
             .values()
             .filter(|worker| worker.is_active() && worker.listener_handoff_recovery.is_some())
             .map(|worker| worker.id);
-        let retained_replacements = self.listener_handoff_replacements.keys().copied();
+        let unfenced_replacements: BTreeMap<_, _> = self
+            .listener_handoff_replacements
+            .iter()
+            .filter(|(worker_id, _)| !self.worker_upgrade_in_flight(**worker_id))
+            .map(|(worker_id, replacement)| (*worker_id, replacement.worker_id))
+            .collect();
         let deaf_workers = self
             .workers
             .values()
@@ -2682,9 +2689,10 @@ impl Server {
                 .map(|worker| worker.id)
                 .collect(),
             upgrades_to_retry: sources_in_doubt
-                .chain(retained_replacements)
                 .filter(|worker_id| !self.worker_upgrade_in_flight(*worker_id))
+                .chain(unfenced_replacements.keys().copied())
                 .collect(),
+            unfenced_replacements,
             deaf_workers,
             holds_listener_set: self.listener_handoff_holds_listener_set(),
             is_stopping: self.pending_stop.is_some(),
@@ -5144,10 +5152,13 @@ pub(super) mod tests {
             ))
         ));
         assert!(drain_worker_requests(&mut hub.server, &mut fixture.source_peer).is_empty());
+        let unfenced = hub.unsettled().unfenced_replacements;
+        assert_eq!(unfenced, BTreeMap::from([(7, 8)]));
 
         let (server, client) = hub.get_client_mut(&token).unwrap();
         server.handle_client_request(client, RequestType::UpgradeWorker(7).into());
         assert!(hub.server.worker_upgrade_in_flight(7));
+        assert!(hub.unsettled().unfenced_replacements.is_empty());
         assert!(drain_worker_requests(&mut hub.server, &mut fixture.source_peer).is_empty());
 
         LegacyReplacementFixture::end_child(fixture.child);

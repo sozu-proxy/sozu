@@ -81,7 +81,7 @@ fn get_root_header_block() -> Vec<u8> {
 
 /// Read frames into `carry` until `done` holds for the frames seen so far or
 /// `budget` elapses, and return them all.
-fn pump_frames<F>(
+pub(super) fn pump_frames<F>(
     tls: &mut TlsStream,
     carry: &mut Vec<u8>,
     budget: Duration,
