@@ -7,13 +7,13 @@
 [package]
 name = "sozu-pulsar-connector"
 description = "Consume Sōzu configuration requests from Apache Pulsar and send them to Sōzu in batches"
-homepage = "https://github.com/CleverCloud/sozu-pulsar-connector"
-documentation = "https://github.com/CleverCloud/sozu-pulsar-connector/blob/main/README.md"
+homepage = "https://sozu.io"
+documentation = "https://docs.rs/sozu-pulsar-connector"
 version = "2.3.8"
 rust-version = "1.98.0"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/CleverCloud/sozu-pulsar-connector"
+repository = "https://github.com/sozu-proxy/sozu"
 authors = ["Emmanuel Bosquet <emmanuel.bosquet@clever-cloud.com>", "Florentin Dubois <florentin.dubois@clever-cloud.com>"]
 
 [dependencies]

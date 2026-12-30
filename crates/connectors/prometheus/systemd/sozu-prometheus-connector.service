@@ -1,6 +1,6 @@
 [Unit]
 Description = Expose Sōzu internal metrics in Prometheus format
-Documentation = https://github.com/cleverCloud/sozu-prometheus-connector
+Documentation = https://github.com/sozu-proxy/sozu/tree/main/crates/connectors/prometheus
 After = network-online.target local-fs.target remote-fs.target time-sync.target
 Requires = network-online.target local-fs.target remote-fs.target time-sync.target
 

@@ -1,7 +1,9 @@
 //! Regression guards on the package recipes: none installs a private key of
 //! the repository, none builds more than the `sozu` package, each builds the
 //! vector scan of the HTTP/1 parser, and those with aws-lc-rs build the connector
-//! and exporter commands.
+//! and exporter commands. Each builds the locked dependencies, and the Arch recipe
+//! installs files that exist. The last one is on the CI: it runs the tests that
+//! `cargo test` ignores.
 //!
 //! # Private keys
 //!
@@ -352,6 +354,117 @@ fn every_package_recipe_builds_the_sozu_package_alone() {
             );
         }
     }
+}
+
+/// Every `cargo build` of a recipe builds the versions of `Cargo.lock`, which CI
+/// tested, and stops when the lockfile does not match the manifests.
+///
+/// TO SEE THIS RED: take `--locked` out of one build of `os-build/linux-rpm/sozu.spec`,
+/// where all three lacked it up to 2.3.8.
+#[test]
+fn every_package_recipe_builds_the_locked_dependencies() {
+    for recipe in RECIPES {
+        let text = fs::read_to_string(repository().join(recipe))
+            .unwrap_or_else(|error| panic!("read {recipe}: {error}"));
+        for arguments in cargo_builds(&text) {
+            assert!(
+                arguments
+                    .iter()
+                    .any(|argument| argument == "--locked" || argument == "--frozen"),
+                "{recipe}: neither --locked nor --frozen: cargo build {}",
+                arguments.join(" ")
+            );
+        }
+    }
+}
+
+/// The files that `package()` of the Arch recipe takes from the source tree are
+/// in it. The recipe has no other source than the repository, and works from its
+/// root.
+///
+/// TO SEE THIS RED: install `$srcdir/config.toml` again, as the recipe did up to
+/// 2.3.8 although nothing puts a file there.
+#[test]
+fn the_arch_recipe_installs_files_that_exist() {
+    let recipe = "os-build/archlinux/PKGBUILD";
+    let text = fs::read_to_string(repository().join(recipe))
+        .unwrap_or_else(|error| panic!("read {recipe}: {error}"));
+    let mut installed = BTreeSet::new();
+    for line in text.lines() {
+        let Some((_, command)) = line.split_once("install -Dm") else {
+            continue;
+        };
+        let source = command
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_else(|| panic!("no source: {line}"))
+            .trim_matches('"');
+        // What the build leaves.
+        if source.starts_with("target/") {
+            continue;
+        }
+        // The loop over the default pages.
+        for page in ["404.html", "503.html"] {
+            installed.insert(source.replace("$file", page));
+        }
+    }
+    assert!(
+        installed.contains("os-build/config.toml"),
+        "the configuration file of the packages: {installed:?}"
+    );
+    for source in installed {
+        assert!(
+            repository().join(&source).is_file(),
+            "{recipe} installs {source}, which the repository does not have"
+        );
+    }
+}
+
+/// A step of `ci.yml` runs ignored tests of each file of `crates/bin/tests/` that
+/// has one. `cargo test` skips such a test unless it is asked for. A step may choose
+/// among the tests of a file, and this test does not say which ones it runs.
+///
+/// TO SEE THIS RED: take the line of `events_socket_e2e` out of
+/// `.github/workflows/ci.yml`, where it was missing until 3.0.0.
+#[test]
+fn ci_runs_every_test_file_with_an_ignored_test() {
+    let workflow = fs::read_to_string(repository().join(".github/workflows/ci.yml"))
+        .expect("read the CI workflow");
+    // The commands that run ignored tests: `--test <name>` of `cargo test`, or the
+    // executable that a job without Cargo gets as `$<NAME>_EXE`.
+    let commands: Vec<&str> = workflow
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter(|line| line.contains("--ignored") || line.contains("--include-ignored"))
+        .filter(|line| !line.contains("--list"))
+        .collect();
+    let mut ignored = 0;
+    for entry in fs::read_dir(repository().join("crates/bin/tests")).expect("the test directory") {
+        let path = entry.expect("an entry of the test directory").path();
+        if path.extension().is_none_or(|extension| extension != "rs") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).expect("read a test file");
+        if !text
+            .lines()
+            .any(|line| line.trim_start().starts_with("#[ignore"))
+        {
+            continue;
+        }
+        ignored += 1;
+        let name = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .expect("the name of a test file");
+        let executable = format!("\"${}_EXE\"", name.to_uppercase());
+        assert!(
+            commands.iter().any(|command| {
+                command.contains(&format!("--test {name} ")) || command.contains(&executable)
+            }),
+            "no step of ci.yml runs the ignored tests of {name}"
+        );
+    }
+    assert!(ignored > 0, "the test files with an ignored test");
 }
 
 /// Whether a `cargo build` with these arguments has `feature`, one of the default

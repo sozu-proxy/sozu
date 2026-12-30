@@ -39,7 +39,7 @@ use sozu_command_lib::{
     sd_notify,
 };
 
-pub(crate) use self::requests::{answer_pages, rfc3339_utc};
+pub(crate) use self::requests::{answer_pages, rfc3339_utc, without_header_files};
 use self::server::{HubError, ServerError};
 use crate::{
     cli::Args,
