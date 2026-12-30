@@ -192,10 +192,10 @@ fn states_its_length(rendered: &DefaultAnswerStream) -> bool {
 /// `front` and `back` are the request and the response that the answer ends or
 /// replaces: a 400 and a 413 say where the parser stopped on the first, a 502
 /// and a 507 where it stopped on the second ([`ParseDetail`]). `elapsed` is the
-/// timeout behind a 408 or a 504. The 301 redirect and 401 unauthorized
+/// timeout behind a 408 or a 504. The redirect and 401 unauthorized
 /// variants take the caller-supplied context (the `Location` URL and the
 /// `WWW-Authenticate` realm respectively) so the routing layer can drive both
-/// `https_redirect` and the explicit `RedirectPolicy::PERMANENT` /
+/// `https_redirect` and the explicit redirect (301, 302, 303, 307, 308) and
 /// `RedirectPolicy::UNAUTHORIZED` policies through the same chokepoint.
 fn default_answer_for_code(
     code: u16,

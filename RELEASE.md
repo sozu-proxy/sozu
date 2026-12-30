@@ -39,6 +39,25 @@ published-release gate, require a successful full hot upgrade from any
 published version that supports the worker pidfd handoff. Keep the 2.2.1
 refusal and 2.3.1 saved-state metadata coverage.
 
+No CI test upgrades from 2.3.8, the first published release whose hot upgrade
+is supported: CI only holds the refusals of 2.3.6, 2.3.1 and 2.2.1 and the upgrade
+between two builds of the same commit. Run it by hand for each release. Verify
+the 2.3.8 archive against its `SHA256SUMS`, start its binary from a path of its
+own with two workers, and keep requests going through it. Then install the
+release candidate at that path and upgrade:
+
+```sh
+cat /path/to/sozu.pid # `pid_file_path` of config.toml
+/path/to/sozu -c config.toml status
+install -m 755 target/release/sozu /path/to/sozu
+/path/to/sozu -c config.toml -t 30000 upgrade
+/path/to/sozu -c config.toml status
+cat /path/to/sozu.pid
+```
+
+The upgrade must succeed, the main process must have another pid, both workers
+another id and another pid, and no request may fail.
+
 Record the tested source SHA, binary checksums, platform and supervisor.
 Document controlled restart or rolling replacement steps for unsupported
 handoffs. Reprovision the exact ordered protected health-check headers when
@@ -50,7 +69,7 @@ explicitly accepted controlled restart procedure for that deployment.
 
 ### Update the changelog
 
-Move the contents of `## [Unreleased]` into a new `## X.Y.Z - DATE` release section and reset the unreleased block. Do this **before** pushing the tag — the release workflow's `awk` extractor at `.github/workflows/release.yml` keys off the `## <version>` heading (the `## X.Y.Z - DATE` form used by every released section; a bracketed `## [X.Y.Z]` is also accepted) and reads until the next `## ` heading or an exact `<!-- release-notes:end -->` line. For a long changelog, put a concise release summary and a link to the complete tagged changelog before that boundary, and preserve the detailed entries below it. GitHub release bodies are limited to 125000 characters; the workflow fails explicitly above that limit. If the section is missing, the draft release body falls back to a placeholder and the workflow emits a `::warning::`.
+Move the contents of `## [Unreleased]` into a new `## X.Y.Z - DATE` release section and reset the unreleased block. Do this **before** pushing the tag — the release workflow's `awk` extractor at `.github/workflows/release.yml` keys off the `## <version>` heading (the `## X.Y.Z - DATE` form used by every released section; a bracketed `## [X.Y.Z]` is also accepted) and reads until the next `## ` heading or an exact `<!-- release-notes:end -->` line. For a long changelog, put a concise release summary and a link to the complete tagged changelog before that boundary, and preserve the detailed entries below it. Do the same move in `crates/client/CHANGELOG.md` and `crates/connectors/prometheus/CHANGELOG.md`, which have an unreleased section of their own. GitHub release bodies are limited to 125000 characters; the workflow fails explicitly above that limit. If the section is missing, the draft release body falls back to a placeholder and the workflow emits a `::warning::`.
 
 ## Publish the new version
 
@@ -117,4 +136,4 @@ Update related projects to use the latest version of `sozu-command-lib`:
 - [clever-operator](https://github.com/CleverCloud/clever-operator)
 - [sozu-acme](https://github.com/sozu-proxy/sozu-acme)
 - [sozu-demo](https://github.com/sozu-proxy/sozu-demo)
-- the family of `sozu-*-connector` and `sozu-*-discovery` repositories under `CleverCloud`
+- the `sozu-*-discovery` repositories under `CleverCloud`

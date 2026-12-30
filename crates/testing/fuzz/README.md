@@ -147,8 +147,8 @@ Source: `crates/testing/fuzz/fuzz_targets/fuzz_udp_flow.rs`.
 
 Drives [`UdpManager`](../../lib/src/protocol/udp/manager.rs) — the sans-io UDP
 load-balancing core (issue #1273) — through an arbitrary sequence of
-client/backend datagrams, control-plane reconfig events, backend
-resolutions, and clock advances, fully draining `poll_output` after every
+client/backend datagrams, control-plane reconfig events, changes of
+the backend set, and clock advances, fully draining `poll_output` after every
 step. It also exercises `SourceTupleExtractor::flow_key` and the PPv2
 `dgram_header` / `prepend_dgram_header` builders directly on arbitrary
 bytes and addresses. The core is pure sans-io (no socket, no
@@ -338,7 +338,7 @@ being a direct wire encoding.
 
 | Seed | Regression |
 |---|---|
-| `crash-b7157bd6-message-len-zero-under-delimiter-regression` | The `5af7daea` reintroduction test for this changeset: with the `MessageLengthUnderDelimiter` guard removed, this 6-byte input (`[0, 0, 0, 0, 5, 9]` — an 8-byte all-zero delimiter, i.e. a declared `message_len = 0`) makes `try_read_delimited_message` fall through to the decode branch and trip its own `debug_assert!("decode path requires a frame at least as large as its delimiter")` at `crates/command/src/channel.rs:589` (found at run #295, under a second). Replayed against the restored fix it decodes cleanly to `Err(MessageLengthUnderDelimiter { message_len: 0, .. })`. In a release build with debug assertions compiled out — `cargo fuzz` never runs one, since `cargo-fuzz` unconditionally injects `-Cdebug-assertions`, but a plain `cargo build --release`/`cargo test --release` does, and this workspace's root `[profile.release]` sets no `debug-assertions` override — the same missing check instead reaches the raw slice at `crates/command/src/channel.rs:607` (`Rx::decode(&buffer[delimiter_size()..message_len])`) and panics with the original 2026-05-20 report's own message, `slice index starts at 8 but ends at 0`: Rust's slice-range check is a language-level memory-safety invariant, not a debug-only gate, so this is a reachable-input DoS in every build profile — confirmed first-hand with a scratch `--release` test (reverted before commit), not merely inferred. See this changeset's report for the full red/green transcript. |
+| `crash-b7157bd6-message-len-zero-under-delimiter-regression` | The `5af7daea` reintroduction test for this changeset: with the `MessageLengthUnderDelimiter` guard removed, this 6-byte input (`[0, 0, 0, 0, 5, 9]` — an 8-byte all-zero delimiter, i.e. a declared `message_len = 0`) makes `Channel::try_read_delimited_message` (`crates/command/src/channel.rs`) fall through to the decode branch and trip its own `debug_assert!("decode path requires a frame at least as large as its delimiter")` (found at run #295, under a second). Replayed against the restored fix it decodes cleanly to `Err(MessageLengthUnderDelimiter { message_len: 0, .. })`. In a release build with debug assertions compiled out — `cargo fuzz` never runs one, since `cargo-fuzz` unconditionally injects `-Cdebug-assertions`, but a plain `cargo build --release`/`cargo test --release` does, and this workspace's root `[profile.release]` sets no `debug-assertions` override — the same missing check instead reaches the raw slice of the same function (`Rx::decode(&buffer[delimiter_size()..message_len])`) and panics with the original 2026-05-20 report's own message, `slice index starts at 8 but ends at 0`: Rust's slice-range check is a language-level memory-safety invariant, not a debug-only gate, so this is a reachable-input DoS in every build profile — confirmed first-hand with a scratch `--release` test (reverted before commit), not merely inferred. See this changeset's report for the full red/green transcript. |
 
 ### 2.6 `fuzz_kawa_h1`
 
@@ -380,6 +380,7 @@ Then from the repository root:
 ```bash
 cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_frame_parser
 cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_hpack_decoder
+cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_hpack_roundtrip
 cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_udp_flow
 cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_tcp_clienthello
 cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_command_channel
@@ -405,9 +406,9 @@ the test logs a skip notice and returns cleanly so the rest of the e2e
 suite still runs. `fuzz_kawa_h1` does too on a processor without a vector scan.
 The five wrappers are ordinary `#[test]` functions — not
 `#[ignore]`d — so they already run as part of a plain
-`cargo test -p sozu-e2e`. `fuzz_command_channel` is not yet one of them
-(see §2.5 / §6.1) — run it directly with the command above. To run the
-existing wrappers only:
+`cargo test -p sozu-e2e`. `fuzz_command_channel` and `fuzz_hpack_roundtrip`
+are not yet among them (see §6.1) — run them directly with the commands
+above. To run the existing wrappers only:
 
 ```bash
 cargo test -p sozu-e2e fuzz

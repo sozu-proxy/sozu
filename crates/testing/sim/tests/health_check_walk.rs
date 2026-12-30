@@ -828,12 +828,8 @@ impl Walked for Checks {
             Action::Exchange => (0..=cx.rng().below(8)).for_each(|_| self.network.step()),
             Action::Listen => self.worker.listen(),
             Action::Wake => {
-                let mut probes = self.model.probes.to_owned();
-                // The prober of UDP clusters takes a connection that is still being
-                // made for a failure, and no system announces one.
-                probes.retain(|probe| probe.prober == Prober::Check || probe.is_ping());
                 let token = |probe: &model::Probe| self.network.token(probe.connection);
-                if let Some(token) = cx.rng().pick(&probes).and_then(token) {
+                if let Some(token) = cx.rng().pick(&self.model.probes).and_then(token) {
                     self.worker.wake(token);
                 }
             }

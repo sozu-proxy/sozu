@@ -6,14 +6,16 @@ system packages and Rust toolchains that the pipeline jobs of `.github/workflows
 install on every run: `protobuf-compiler`, `cmake`, h2spec `2.6.0`, and the four toolchains
 `1.98.0` (default, matches `rust-toolchain`), `stable`, `beta`, and `nightly` (with `clippy` on
 all four and `rustfmt` on `nightly`). Baking these in removes that per-run install cost from
-every CI job that runs on the CKE-hosted runners.
+every CI job that runs on the CKE-hosted runners. The image also has Go, which builds the FIPS
+module of AWS-LC for the `fips` feature.
 
 ## What does not run on these runners
 
-Three process-level suites, `upgrade_fd_inheritance_e2e`, `mutable_commands_runtime_e2e`
-(including its published 2.3.1 case) and `protected_health_check_refusal_e2e` (including its
-published 2.3.1 refusal case), read `/proc/<main pid>/...` of the hardened (non-dumpable)
-main, which only a root of a user namespace can do. The protected health-check suite needs the
+Four process-level suites, `upgrade_fd_inheritance_e2e`, `mutable_commands_runtime_e2e`
+(including its published 2.3.1 case), `protected_health_check_refusal_e2e` (including its
+published 2.3.1 refusal case) and `main_upgrade_compatibility_matrix_e2e`, read
+`/proc/<main pid>/...` of the hardened (non-dumpable) main, which only a root of a user namespace
+can do. The protected health-check suite needs the
 same observer to prove that a header value read from a `value_file` leaves no trace in the
 output, logs, listings or saved state of the main and its workers. Each compiled test executable
 therefore runs as root of a private user namespace in the `proc-observer-e2e`
@@ -57,7 +59,8 @@ which component of its kernel policy does so is not established, so none is name
 needs `sudo` and systemd as PID 1. The `systemd-hardening` job of `.github/workflows/ci.yml` runs
 it on a GitHub-hosted `ubuntu-latest` VM, with a binary it compiles there.
 
-Every other suite stays on these runners.
+The `kawa-aarch64` job of `ci.yml`, which needs an ARM machine, and the jobs of
+`.github/workflows/protocol-services.yml` run on GitHub-hosted machines too.
 
 ## Image reference
 

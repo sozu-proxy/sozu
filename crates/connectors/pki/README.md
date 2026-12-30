@@ -27,6 +27,8 @@ Set the values. You can set these things:
 - the metrics server's address
 - the path to Sōzu's configuration
 - the address of the HTTPS listener where Sōzu will load it's certificates
+- the `[sentry]` section, which is optional: fill in its `dsn` or remove it, the
+  connector does not start with the `https://...` of the example
 
 Without `--config`, the connector looks for a file named `config.toml` in these
 directories: `/usr/share/sozu-pki-connector`, `/etc/sozu-pki-connector`,
