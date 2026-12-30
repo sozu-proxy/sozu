@@ -180,6 +180,9 @@ pub struct World {
     /// The workers that the main process finds dead as it reads the orders of this turn,
     /// and that it had to take for alive until then.
     unproven: BTreeSet<WorkerId>,
+    /// The workers whose link the main process that left in this turn had closed. The
+    /// new one closes it again, and is owed nothing.
+    closed: BTreeSet<WorkerId>,
     /// Until when the main process launches no worker by itself.
     pause: Option<Duration>,
     /// How many pauses in a row are due to workers that could not start.
@@ -272,6 +275,7 @@ impl World {
             dying: BTreeSet::new(),
             cut_off: BTreeSet::new(),
             unproven: BTreeSet::new(),
+            closed: BTreeSet::new(),
             pause: None,
             false_starts: 0,
             were_there: BTreeSet::new(),
@@ -437,6 +441,7 @@ impl World {
         self.doubts = std::mem::replace(&mut self.unsettled, self.hub.unsettled());
         self.check_pace(began);
         self.conclude(began, false);
+        self.closed.clear();
         self.begin_reading();
         let successor = (flow == ControlFlow::Break(true)).then(|| self.replace_main());
         for fd in self.machine.handed_over.take() {
@@ -512,6 +517,9 @@ impl World {
             "the main process is replaced while it is told to stop"
         );
         assert_eq!(self.hub.boot_generation, old.boot_generation + 1);
+        let sessions = old.workers.values();
+        let closed = sessions.filter(|session| session.channel_close_handled);
+        self.closed = closed.map(|session| session.id).collect();
         close_descriptors(&mut old);
         let is_busy = self.history.open_entries().next().is_some();
         sometimes!(is_busy, MAIN_UPGRADED);
@@ -724,9 +732,9 @@ impl World {
             }
             RequestType::UpgradeWorker(_) if self.stop.is_some() => return Waiting::TurnedAway,
             RequestType::UpgradeWorker(worker) => {
-                if self.doubts.upgrades_to_retry.contains(worker) {
+                if let Some(replacement) = self.doubts.unfenced_replacements.get(worker) {
                     // It looks for the replacement that it had to kill.
-                    self.unproven.clear();
+                    self.unproven.remove(replacement);
                 }
                 return Waiting::Upgrade(self.upgrade_of(*worker, now));
             }
@@ -890,7 +898,8 @@ impl World {
             // It reads the last answers first. It sees the end in its next turn, or at
             // once if it had something to write to this worker.
             let has_spoken = !is_unread && std::mem::take(&mut worker.has_spoken);
-            if !session.channel_close_handled && (!is_gone || is_unread || has_spoken) {
+            let is_closed = session.channel_close_handled || self.closed.contains(&session.id);
+            if !is_closed && (!is_gone || is_unread || has_spoken) {
                 open.insert(number);
             }
             for order in &self.history.orders[first..] {
@@ -2038,5 +2047,46 @@ mod tests {
         let (mut world, worker) = world_with_a_deaf_worker(false);
         accept(&mut world, activate());
         assert!(world.serves(&worker), "it may have been decided before");
+    }
+
+    #[test]
+    fn a_retry_finds_only_the_replacement_of_its_worker() {
+        let mut world = World::new(&mut Rng::new(0));
+        world.unproven = BTreeSet::from([7]);
+        world.doubts.upgrades_to_retry = BTreeSet::from([0, 2]);
+        world.doubts.unfenced_replacements = BTreeMap::from([(0, 7)]);
+        let mut may_be_refused = |worker| {
+            let request = RequestType::UpgradeWorker(worker).into();
+            match world.main_treats(request, false, Duration::ZERO) {
+                Waiting::Upgrade(upgrade) => upgrade.may_be_refused,
+                _ => panic!("the client waits for its upgrade"),
+            }
+        };
+        assert!(may_be_refused(2), "nobody looked for worker 7 yet");
+        assert!(!may_be_refused(0), "it finds that worker 7 is dead");
+        assert!(!may_be_refused(2), "worker 7 is known to be dead");
+    }
+
+    #[test]
+    fn a_worker_whose_link_was_closed_before_a_main_upgrade_owes_nothing() {
+        let mut world = World::new(&mut Rng::new(0));
+        let (order, entry) = accept(&mut world, activate());
+        let task = world.next_task;
+        world.history.orders[order].task = Some(task);
+        world.tasks.insert(task, Task::Order(order));
+        world.ask_workers(order, &BTreeSet::new());
+        let owes = |world: &World, id: WorkerId| {
+            let number = world.machine.number(id);
+            let reception = &world.history.entries[entry].asked[&number];
+            reception.heard().is_none()
+        };
+        let ids: Vec<_> = world.hub.workers.values().map(|s| s.id).collect();
+        assert!(!ids.is_empty(), "there are workers");
+        assert!(ids.iter().all(|id| owes(&world, *id)), "all were asked");
+
+        world.closed.insert(ids[0]);
+        world.ask_workers(order + 1, &BTreeSet::new());
+        assert!(!owes(&world, ids[0]), "the main process gave its answer up");
+        assert!(ids[1..].iter().all(|id| owes(&world, *id)), "it alone left");
     }
 }
