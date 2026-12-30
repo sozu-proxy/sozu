@@ -90,6 +90,15 @@ note = "a worker that stops forgot that a half-closed client had more to read: t
 
 [[seed]]
 harness = "http_session_sim"
+seed = "0xa00000caa"
+steps = 400
+moonpool = "0.9.0"
+commit = "ff1c43940"
+issue = "https://github.com/sozu-proxy/sozu/pull/2219"
+note = "a client half-closed inside an upload that was then reset: its other answers never left"
+
+[[seed]]
+harness = "http_session_sim"
 seed = "0x2187129e1"
 steps = 400
 moonpool = "0.9.0"
