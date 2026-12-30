@@ -40,6 +40,7 @@ use sozu_command_lib::{
 use crate::command::{
     paths::Peer,
     server::{ClientId, MessageClient, PeerCred, WorkerId},
+    tasks::RequestId,
     upgrade::LegacySerializedWorkerSession,
 };
 
@@ -923,6 +924,13 @@ pub struct WorkerSession<S: ChannelStream = MioUnixStream> {
     /// The main ordered this worker to stop: its end is no event of its own
     /// (`Server::announce_dead_worker`, `crates/bin/src/command/server/workers.rs`).
     pub(super) stop_requested: bool,
+    /// The `SoftStop` and `HardStop` orders it was sent. It answers `Ok` to one of them
+    /// only, the last that it read, and the task that sent it can be over by then.
+    pub(super) stop_orders: Vec<RequestId>,
+    /// The worker answered one of `stop_orders` with `Ok`: it exits and reads no other
+    /// order ([`Self::takes_orders`]). Never part of a snapshot: a main started by an
+    /// upgrade learns it from the end of the command channel.
+    pub(super) stop_finished: bool,
     pub token: Token,
 }
 
@@ -952,6 +960,8 @@ pub struct WorkerSessionSnapshot {
     has_exit_handle: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     stop_requested: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    stop_orders: Vec<RequestId>,
     scm_fd: RawFd,
     token: usize,
     requires_post_commit_tick: bool,
@@ -1039,6 +1049,7 @@ pub struct PausedWorkerSession<S: ChannelStream = MioUnixStream> {
     process_stop_proven: bool,
     pub(crate) exit_handle: Option<OwnedFd>,
     stop_requested: bool,
+    stop_orders: Vec<RequestId>,
     scm_fd: OwnedFd,
     token: Token,
     requires_post_commit_tick: bool,
@@ -1104,6 +1115,8 @@ impl<S: ChannelStream> PausedWorkerSession<S> {
             listener_handoff_recovery: None,
             channel_close_handled: false,
             stop_requested: self.stop_requested,
+            stop_orders: self.stop_orders,
+            stop_finished: false,
             token: self.token,
         })
     }
@@ -1214,6 +1227,8 @@ impl<S: ChannelStream> WorkerSession<S> {
             listener_handoff_recovery: None,
             channel_close_handled: false,
             stop_requested: false,
+            stop_orders: Vec::new(),
+            stop_finished: false,
             token,
         }
     }
@@ -1231,6 +1246,7 @@ impl<S: ChannelStream> WorkerSession<S> {
             process_stop_proven: self.exit_is_confirmed(),
             has_exit_handle: self.exit_handle.is_some() && !self.exit_is_confirmed(),
             stop_requested: self.stop_requested,
+            stop_orders: self.stop_orders.clone(),
             scm_fd: self
                 .scm_fd()
                 .expect("only sessions with an SCM descriptor are snapshotted"),
@@ -1289,6 +1305,7 @@ impl<S: ChannelStream> WorkerSession<S> {
             process_stop_proven,
             exit_handle: None,
             stop_requested: snapshot.stop_requested,
+            stop_orders: snapshot.stop_orders,
             scm_fd: received_scm_fd,
             token: Token(snapshot.token),
             requires_post_commit_tick: snapshot.requires_post_commit_tick,
@@ -1356,6 +1373,7 @@ impl WorkerSession {
             process_stop_proven: false,
             exit_handle: None,
             stop_requested: worker.run_state == RunState::Stopping,
+            stop_orders: Vec::new(),
             scm_fd: received_scm_fd,
             token,
             requires_post_commit_tick: true,
@@ -1525,6 +1543,20 @@ impl<S: ChannelStream> WorkerSession<S> {
 
     pub fn is_active(&self) -> bool {
         self.run_state != RunState::Stopping && self.run_state != RunState::Stopped
+    }
+
+    /// Whether the worker can still answer an order. One that drains its sessions
+    /// (`RunState::Stopping`) does. One that answered `Ok` to an order to stop does
+    /// not: it exits without reading its channel again (`Server::run`,
+    /// `crates/lib/src/server.rs`), and the main may learn of its end much later.
+    pub(super) fn takes_orders(&self) -> bool {
+        self.run_state != RunState::Stopped && !self.stop_finished
+    }
+
+    /// Learn from an answer of the worker that it has finished to stop.
+    pub(super) fn heed_stop_answer(&mut self, response: &WorkerResponse) {
+        self.stop_finished |=
+            response.status == ResponseStatus::Ok as i32 && self.stop_orders.contains(&response.id);
     }
 
     pub(super) fn stop_is_unconfirmed(&self) -> bool {
@@ -2883,6 +2915,7 @@ mod tests {
         let mut worker = WorkerSession::new(channel, 17, 4242, Token(91), scm_socket);
         worker.run_state = RunState::Stopping;
         worker.stop_requested = true;
+        worker.stop_orders.push("7-1-0".to_owned());
         worker.pending.extend([
             worker_request("first"),
             worker_request("second"),
@@ -2949,7 +2982,7 @@ mod tests {
             "PREPARED registration must not change SCM blocking mode"
         );
 
-        let restored = paused
+        let mut restored = paused
             .resume()
             .expect("COMMIT should activate the received SCM descriptor");
         assert!(
@@ -2962,6 +2995,16 @@ mod tests {
         assert!(
             restored.stop_requested,
             "the new main knows that the worker was told to stop"
+        );
+        assert!(restored.takes_orders(), "it still drains");
+        restored.heed_stop_answer(&response);
+        assert!(restored.takes_orders(), "it answered another order");
+        restored.heed_stop_answer(&WorkerResponse::processing("7-1-0"));
+        assert!(restored.takes_orders(), "it is not done");
+        restored.heed_stop_answer(&WorkerResponse::ok("7-1-0"));
+        assert!(
+            !restored.takes_orders(),
+            "the new main knows the order that this worker answers"
         );
         assert_eq!(restored.token, Token(91));
         assert_eq!(restored.scm_fd(), Some(received_scm_fd));

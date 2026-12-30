@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:order-after-worker-upgrade -->
+
+### Fixed
+
+- A command sent right after `sozu upgrade --worker` no longer fails because of the worker that was replaced. Between the end of its soft stop and the end of its process, that worker still received orders and answered none of them. A query then failed with `worker N closed before answering`, a protected health check was refused because `not every worker confirmed support`, and `sozu shutdown` reported a worker that failed to stop. The same holds for a command sent while `sozu shutdown` waits for the last workers. A command that the main process sends to the worker just before it reads that the soft stop is over can still fail, except the stop of the service.
 <!-- changelog-slot:cold-start-keeps-the-configuration -->
 
 ### Fixed
