@@ -40,7 +40,7 @@ use sozu_command_lib::{
     proto::display::{format_request_type, forwarded_headers_label},
     response::HttpFrontend,
     sd_notify,
-    state::{ConfigState, Undo, validate_replaced_position},
+    state::{ConfigState, Undo, rollback_key, validate_replaced_position},
 };
 use sozu_lib::{
     ListenerError, clock,
@@ -56,7 +56,7 @@ use tempfile::NamedTempFile;
 #[cfg(test)]
 use crate::command::rollback::compute_rollback;
 use crate::command::{
-    rollback::{PerEntryGatherer, RollbackTicket, Unwind, should_rollback_fanout},
+    rollback::{Origin, PerEntryGatherer, RollbackTicket, Unwind, should_rollback_fanout},
     saved_state::next_saved_order,
     server::{
         MessageClient, PendingStop, REAP_POLL_INTERVAL, Server, ServerState, StopOutcome, WorkerId,
@@ -3335,7 +3335,12 @@ impl GatheringTask for LoadStaticConfigTask {
         // The reload path had the same hole as the replay path — an entry the
         // whole fleet rejected stayed in the main-process state and was
         // re-persisted by the next `SaveState`.
-        let reverted = revert_unacknowledged(server, &self.gatherer, timed_out);
+        let origin = match self.client_token {
+            Some(_) => Origin::Client,
+            None => Origin::ConfigurationFile,
+        };
+        let (reverted, kept) = revert_unacknowledged(server, &self.gatherer, timed_out, origin);
+        let kept = kept_unconfirmed(kept, origin);
         server.mark_state_changed(self.client_token.is_some());
         // Snapshot the failure tally before the loop consumes `responses`; the
         // failure-message list built below must contain exactly one entry per
@@ -3379,11 +3384,12 @@ impl GatheringTask for LoadStaticConfigTask {
             }
             client.finish_failure(format!(
                 "\nloading static configuration failed: {} OK, {} errors, timed_out: {}, \
-                 reverted entries: {}{}:\n- {}",
+                 reverted entries: {}{}{}:\n- {}",
                 self.gatherer.inner.ok,
                 self.gatherer.inner.errors,
                 timed_out,
                 reverted,
+                kept,
                 self.frontends,
                 messages.join("\n- ")
             ));
@@ -5255,19 +5261,28 @@ fn unix_now() -> i64 {
 /// a newer order on its object is reverted when that order ends, and is not
 /// counted: the revert this call releases on behalf of an older order is
 /// logged but belongs to that order's count, which is already closed.
+///
+/// The second number is how many entries the state keeps although no worker accepted
+/// them. An entry whose revert waits is not one of them, nor is an order on a listener
+/// that is undone, or that another load added and can still undo: that load counts it.
 fn revert_unacknowledged(
     server: &mut Server,
     gatherer: &PerEntryGatherer,
     timed_out: bool,
-) -> usize {
+    origin: Origin,
+) -> (usize, usize) {
     let mut reverted = 0usize;
     let mut undone = Vec::new();
-    for (entry, mut unwound) in gatherer.settle(&mut server.rollbacks, timed_out) {
+    let mut gone = HashSet::new();
+    let settled = gatherer.settle(&mut server.rollbacks, timed_out, origin);
+    for (entry, mut unwound) in settled.unwind {
+        let object = rollback_key(&unwound.inverse.request);
         // Counts only, never request content: a `RequestHttpFrontend`
         // rendering carries the operator-supplied hostname.
         match server.state.undo(&unwound.inverse) {
             Ok(Some(applied)) => {
                 reverted += usize::from(!unwound.deferred);
+                gone.extend(object);
                 align_protected_journal(server, &applied);
                 unwound.inverse.request = applied;
                 undone.push(unwound);
@@ -5295,7 +5310,21 @@ fn revert_unacknowledged(
             timed_out
         );
     }
-    reverted
+    let is_kept = |object: &&Option<String>| {
+        (object.as_ref())
+            .is_none_or(|object| !gone.contains(object) && !server.rollbacks.can_be_undone(object))
+    };
+    (reverted, settled.unconfirmed.iter().filter(is_kept).count())
+}
+
+/// What the last line of a cold start says of the `kept` entries that the state keeps
+/// although no worker accepted them. A client is told what was undone, and nothing else.
+fn kept_unconfirmed(kept: usize, origin: Origin) -> String {
+    match kept {
+        0 => String::new(),
+        _ if origin == Origin::Client => String::new(),
+        _ => format!(", kept entries that no worker confirmed: {kept}"),
+    }
 }
 
 /// Extra deadline granted per scattered entry by [`bulk_replay_timeout`].
@@ -7226,10 +7255,10 @@ impl GatheringTask for LoadStateTask {
         timed_out: bool,
     ) {
         let Self {
+            client_token,
             author,
             gatherer,
             path,
-            ..
         } = *self;
         let ok = gatherer.inner.ok;
         let errors = gatherer.inner.errors;
@@ -7246,9 +7275,14 @@ impl GatheringTask for LoadStateTask {
         // main process does not keep — and `SaveState` does not re-persist — an
         // entry the whole fleet refused. Runs before `update_counts` so the
         // frontend/backend gauges reflect the reverted state.
-        let reverted = revert_unacknowledged(server, &gatherer, timed_out);
+        let origin = match client_token {
+            Some(_) => Origin::Client,
+            None => Origin::SavedState,
+        };
+        let (reverted, kept) = revert_unacknowledged(server, &gatherer, timed_out, origin);
+        let kept = kept_unconfirmed(kept, origin);
         server.update_counts();
-        if reverted > 0 || gatherer.has_refused_change(timed_out) {
+        if reverted > 0 || gatherer.has_refused_change(timed_out, origin) {
             server.note_state_file(Path::new(&path), false);
         }
         server.mark_state_changed(author.is_some());
@@ -7299,7 +7333,7 @@ impl GatheringTask for LoadStateTask {
         // reads this text to tell a refusal from a deadline.
         client.finish_failure(format!(
             "loading state: {ok} ok messages, {errors} errors, timed out: {timed_out}, \
-             reverted entries: {reverted}"
+             reverted entries: {reverted}{kept}"
         ));
     }
 }
