@@ -1953,12 +1953,18 @@ pub fn parts_of(order: &str) -> (WorkerId, usize, usize) {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        net::UdpSocket,
+        panic::{AssertUnwindSafe, catch_unwind},
+    };
+
     use sozu_command_lib::proto::command::{
         ActivateListener, DeactivateListener, HttpListenerConfig, ListenerType, SocketAddress,
         WorkerRequest,
     };
 
     use super::*;
+    use crate::worker::Draining;
 
     fn address() -> SocketAddress {
         SocketAddress::new_v4(127, 0, 0, 1, 80)
@@ -2116,5 +2122,86 @@ mod tests {
         world.ask_workers(order + 1, &BTreeSet::new());
         assert!(!owes(&world, ids[0]), "the main process gave its answer up");
         assert!(ids[1..].iter().all(|id| owes(&world, *id)), "it alone left");
+    }
+
+    /// What the panic of `check` says.
+    fn refusal(check: impl FnOnce()) -> String {
+        let panic = catch_unwind(AssertUnwindSafe(check)).expect_err("a panic");
+        match panic.downcast::<String>() {
+            Ok(message) => *message,
+            Err(panic) => (*panic.downcast::<&str>().expect("a message")).to_owned(),
+        }
+    }
+
+    #[test]
+    fn an_upgrade_does_not_succeed_while_the_old_worker_serves() {
+        let mut world = World::new(&mut Rng::new(0));
+        let old = world.kept().next().expect("a worker");
+        let upgrade = world.upgrade_of(old, Duration::ZERO);
+        let change = |change: &dyn Fn(&mut Worker)| {
+            let mut workers = world.machine.workers.borrow_mut();
+            let worker = workers.get_mut(&world.machine.number(old));
+            change(worker.expect("the old worker"));
+        };
+        let refusal =
+            || refusal(|| world.check_upgrade(&upgrade, ResponseStatus::Ok, "was already stopped"));
+        let runs = "the old worker still runs";
+        let farewell = || Some("a farewell".to_owned());
+
+        assert_eq!(refusal(), runs, "nobody told it to leave");
+        change(&|worker| {
+            worker.farewell = farewell();
+            worker.drain(Draining {
+                order: "a farewell".to_owned(),
+                says_so: true,
+                is_endless: false,
+            });
+        });
+        assert_eq!(refusal(), runs, "it drains");
+        change(&|worker| {
+            worker.draining = None;
+            worker.finished = Some("another order".to_owned());
+        });
+        assert_eq!(refusal(), runs, "it answered another order");
+        change(&|worker| {
+            worker.finished = farewell();
+            let socket = UdpSocket::bind("127.0.0.1:0").expect("a free port");
+            let address = socket.local_addr().expect("its address");
+            let listener = (ListenerType::Udp.into(), address.into());
+            worker.sockets.insert(listener, socket.into());
+        });
+        assert_eq!(refusal(), runs, "it still listens");
+        change(&|worker| worker.sockets.clear());
+        assert_ne!(refusal(), runs, "it only has to leave");
+    }
+
+    #[test]
+    fn the_service_does_not_stop_while_a_worker_runs() {
+        let mut world = World::new(&mut Rng::new(0));
+        let order = world.push(Kind::Stop { is_hard: false }, vec![], Duration::ZERO);
+        world.history.orders[order].tally = Some(Tally {
+            is_complete: true,
+            ..Tally::default()
+        });
+        world.stop = Some(Stop {
+            is_hard: false,
+            orders: vec![order],
+            lost: BTreeSet::new(),
+            is_given_up: false,
+            is_over: false,
+        });
+        for worker in world.machine.workers.borrow_mut().values_mut() {
+            worker.sockets.clear();
+            worker.farewell = Some("a farewell".to_owned());
+            worker.finished = worker.farewell.to_owned();
+        }
+        let refusal = refusal(|| {
+            world.end_of_stop("");
+        });
+        assert_eq!(refusal, "a worker runs");
+        for worker in world.machine.workers.borrow_mut().values_mut() {
+            worker.leave(Duration::ZERO);
+        }
+        assert_eq!(world.end_of_stop(""), ResponseStatus::Ok);
     }
 }
