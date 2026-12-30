@@ -4,7 +4,8 @@
 
 ## Status
 
-The connector is under development, it is not yet ready for production.
+The connector is ready for production. [Updates](#updates) says what it does not
+catch up on when it starts.
 
 Building from source requires Rust 1.98.0 and `protoc`. The connector uses the Sōzu 2.3.8 command protocol.
 
@@ -40,8 +41,9 @@ them: a key of a later file replaces the same key of an earlier one. With
 ## Updates
 
 At each `interval`, the connector sends Sōzu the certificates that were added,
-renewed or deleted in the pki directory since the last check. A request that
-Sōzu refuses is sent again at the next one.
+renewed or deleted in the pki directory since the last check, and those whose
+chain or `options.json` changed. A request that Sōzu refuses is sent again at the
+next one.
 
 A certificate is deleted when its directory is removed, or holds neither the
 `.crt` nor the `.key` any more. A directory that has one of them and cannot be
@@ -50,13 +52,13 @@ in Sōzu the certificate it had: a renewal may be writing it. The connector logs
 an error with the path and the cause at each check until it can load it, and
 goes on with the other directories.
 
-If the pki directory becomes empty while the connector runs, the connector removes
-from Sōzu every certificate that it sent. This is what a volume that is no longer
-mounted looks like. Name as `pki` a directory inside the volume, not its mount
-point: when the volume is not mounted, that directory does not exist, and the
-connector logs an error and changes nothing until it is back. A link in the pki
-directory whose target is gone counts as a removed directory: its certificate is
-removed.
+An empty pki directory means that no certificate is wanted: if it becomes empty
+while the connector runs, the connector removes from Sōzu every certificate that
+it sent. The mount point of a volume that is no longer mounted is empty too. Name
+as `pki` a directory inside the volume, not its mount point: when the volume is
+not mounted, that directory does not exist, and the connector logs an error and
+changes nothing until it is back. A link in the pki directory whose target is gone
+counts as a removed directory: its certificate is removed.
 
 The connector forgets what it sent when it stops. Changes made while it is stopped
 are not all applied:
@@ -74,7 +76,9 @@ When Sōzu restarted since the last check, the connector sends it every
 certificate again, because a Sōzu without a saved state has lost them, and
 removes the ones deleted from the directory in the meantime. Until that check,
 HTTPS clients are served the default certificate of Sōzu. To avoid it, have
-Sōzu save its state (`saved_state` and `automatic_state_save`).
+Sōzu save its state (`saved_state` and `automatic_state_save`). With a saved
+state, a chain that changed under the same certificate since the last check before
+the restart is not loaded.
 
 An `options.json` beside a certificate, a list of TLS versions, has no effect:
 the TLS versions are those of the HTTPS listener (`tls_versions` in the

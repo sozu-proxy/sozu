@@ -64,7 +64,8 @@ pub struct Metadata {
     pub fingerprint: Fingerprint,
     pub names: HashSet<String>,
     pub path: PathBuf,
-    pub chain_fingerprints: HashSet<Fingerprint>,
+    /// In the order of the file, which is the one Sōzu sends the chain in
+    pub chain_fingerprints: Vec<Fingerprint>,
     /// The TLS versions of `options.json`
     pub versions: Vec<i32>,
 }
@@ -75,7 +76,7 @@ impl Metadata {
         path: PathBuf,
         fingerprint: Fingerprint,
         names: HashSet<String>,
-        chain_fingerprints: HashSet<Fingerprint>,
+        chain_fingerprints: Vec<Fingerprint>,
         versions: Vec<i32>,
     ) -> Self {
         Self {
@@ -282,9 +283,9 @@ pub fn metadata(path: PathBuf, certificate_and_key: &CertificateAndKey) -> Resul
         .map(Fingerprint)
         .map_err(|err| Error::Fingerprint(err.into()))?;
 
-    let mut chain_fingerprints = HashSet::new();
+    let mut chain_fingerprints = Vec::new();
     for certificate in &certificate_and_key.certificate_chain {
-        chain_fingerprints.insert(
+        chain_fingerprints.push(
             calculate_fingerprint(certificate.as_bytes())
                 .map(Fingerprint)
                 .map_err(|err| Error::Fingerprint(err.into()))?,
