@@ -17,6 +17,8 @@ listening-address = "127.0.0.1:3000"
 # Path to Sōzu's configuration file
 configuration = "path/to/sozu/config.toml"
 
+# Optional. Fill in the `dsn` or remove this section: the program does not start
+# with the value below.
 [sentry]
 # The Data Source Name of our API
 dsn = "https://..."

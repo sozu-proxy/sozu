@@ -853,9 +853,9 @@ pub struct ConnectionH2 {
     /// `kawa::h2::header_block` for why, and LIFECYCLE.md invariant 24 for
     /// the bugs the two splits close.
     pub zero: GenericHttpStream,
-    /// The single ordered output queue: every control frame, and the unsent
-    /// rest of the one stream frame a partial write cut, each queued whole.
-    /// Stream transmits send it first. See `h2_output.rs`.
+    /// The single ordered output queue, sent before any stream frame: each control
+    /// frame, the unsent rest of the one stream frame a partial write cut, and the
+    /// frames a SETTINGS ACK must not overtake, all whole. See `h2_output.rs`.
     output: h2_output::H2Output,
     /// READABLE interest was withdrawn because [`Self::output`] reached the
     /// read cap (`Self::output_read_cap`), and is restored once it drains
@@ -2882,8 +2882,8 @@ impl ConnectionH2 {
         self.now = context.now;
         self.prune_inactive_streams_while_closing(context);
         // Pass 4 Medium #3: per-stream idle guard. Slow-multiplex Slowloris
-        // sends one byte or a control frame per stream just often enough to
-        // reset the connection-level timer; per-stream deadlines catch it.
+        // sends DATA or HEADERS on one stream just often enough to reset the
+        // connection-level timer for all; per-stream deadlines catch it.
         self.cancel_timed_out_streams(context, endpoint);
 
         // RFC 9113 §6.5: check if peer has timed out on SETTINGS ACK
@@ -4485,7 +4485,7 @@ impl ConnectionH2 {
     /// Evict every per-stream piece of state carried by this `ConnectionH2`.
     ///
     /// **Invariant**: `stream_table` (wire map, `rst_sent`,
-    /// `stream_last_activity_at`, `stream_fc_stalled_since`,
+    /// `stream_last_activity_at`, `idle_grace`, `stream_fc_stalled_since`,
     /// `stream_fc_stalled_progress`, `expect_read`/`expect_write`) and
     /// `prioriser` MUST be emptied of `stream_id` here. `prioriser` is the
     /// only per-stream cache not folded into [`h2_stream_table::H2StreamTable`]
@@ -5651,12 +5651,12 @@ impl ConnectionH2 {
     /// or than what `Self::set_idle_deadline` gave them.
     ///
     /// A stream is considered idle when no meaningful application data (non-empty
-    /// DATA frames or HEADERS) has been received since the last activity timestamp
-    /// in `H2StreamTable::stream_last_activity_at`.
+    /// DATA frames or HEADERS) has moved in either direction since the last activity
+    /// timestamp in `H2StreamTable::stream_last_activity_at`.
     ///
     /// Mitigates slow-multiplex Slowloris (Pass 4 Medium #3): the connection-level
-    /// idle timer resets on every frame, so a peer sending periodic control frames
-    /// can pin `max_concurrent_streams` slots for the full nominal connection timeout.
+    /// idle timer resets on DATA or HEADERS of any stream, so a peer that keeps one
+    /// stream active can pin `max_concurrent_streams` slots for as long as it does.
     /// Per-stream idle deadlines guarantee each stream terminates if it stops making
     /// forward progress, regardless of connection-level liveness.
     ///

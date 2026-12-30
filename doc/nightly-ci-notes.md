@@ -1,15 +1,15 @@
 # Nightly CI matrix — allowed-to-fail notes
 
-The CI matrix (`ci.yml`) includes `rust: nightly` with `experimental: true` / `continue-on-error: true`, making it non-blocking for PR merges: a nightly cell that fails is accepted. One that reaches its time limit is `cancelled`, which `merge-gate` refuses. Both nightly cells, this one and `proc-observer-nightly`, run in the merge queue and not on a pull request ([`testing.md`](testing.md), §3, *What CI runs, and when*).
+The CI matrix (`ci.yml`) includes a `nightly` cell (`toolchain: nightly`) with `experimental: true` / `continue-on-error: true`, making it non-blocking for PR merges: a nightly cell that fails is accepted. One that reaches its time limit is `cancelled`, which `merge-gate` refuses. Both nightly cells, this one and `proc-observer-nightly`, run in the merge queue and not on a pull request ([`testing.md`](testing.md), §3, *What CI runs, and when*).
 
-## Current status (2026-12-29)
+## Current status (2026-12-30)
 
-**Classification: one nightly rejected a dependency, and no failure of Sōzu itself is known.**
+**Classification: green. No failure of Sōzu itself is known.**
 
-`asn1-rs` 0.7.2, which `x509-parser` needs, fails with `E0308` in nightly-2026-12-29 (`543beefeb`):
-<https://github.com/rust-lang/rust/pull/147484> changed how the branches of an `if` / `else if` are typed.
-<https://github.com/rust-lang/rust/pull/168345> reverted it on 2026-12-29, after that nightly. Both nightly
-cells stop at their build with that nightly.
+Both nightly cells pass with nightly-2026-12-30 (`86e1353db`). They stopped at their build with the one before,
+nightly-2026-12-29 (`543beefeb`), which rejects `asn1-rs` 0.7.2, a dependency of `x509-parser`, with `E0308`:
+<https://github.com/rust-lang/rust/pull/147484> changed how the branches of an `if` / `else if` are typed, and
+<https://github.com/rust-lang/rust/pull/168345> reverted it on 2026-12-29. `asn1-rs` did not change.
 
 Each job of the matrix sets `RUSTUP_TOOLCHAIN`, which wins over `rust-toolchain`, and a step fails if
 `cargo` or `rustc` is not that of the cell. A run without that step compiled its `stable`, `beta` and

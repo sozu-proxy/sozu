@@ -248,7 +248,7 @@ pub fn ctl(args: cli::Args) -> Result<(), CtlError> {
     }
 
     // A `--header-file` the CLI can refuse by itself is refused before it
-    // connects, opens a file or reads standard input.
+    // connects, opens that file or reads standard input.
     if let SubCmd::Cluster {
         cmd:
             ClusterCmd::HealthCheck {

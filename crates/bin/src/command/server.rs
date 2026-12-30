@@ -116,7 +116,7 @@ const EVENTS_LISTENER_TOKEN: Token = Token(usize::MAX - 1);
 /// An explicit allow-list, never a range test: `REMOVED_BACKEND_HAS_NO_CONNECTIONS`
 /// is tag 3, which sits *inside* the historical 0..3 backend block, and it is
 /// emitted from `impl Drop for Backend` with no cluster at all. The
-/// control-plane audit kinds (4..26, 30) belong to the `SubscribeEvents` bus
+/// control-plane audit kinds (4..26, 30, 31) belong to the `SubscribeEvents` bus
 /// and must never reach a consumer that asked only for backend health.
 const EVENTS_SOCKET_KINDS: [EventKind; 6] = [
     EventKind::BackendDown,

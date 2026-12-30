@@ -1065,8 +1065,8 @@ pub trait L7ListenerHandler {
 
     /// Per-stream idle timeout for H2 connections. An open stream that makes
     /// no forward progress for this duration is cancelled (RST_STREAM / CANCEL).
-    /// Mitigates slow-multiplex Slowloris where a client keeps connection-level
-    /// activity high (resetting the connection idle timer on every frame) while
+    /// Mitigates slow-multiplex Slowloris where a client keeps the connection active
+    /// (DATA or HEADERS on one stream reset the connection idle timer) while
     /// pinning streams for the full nominal connection timeout.
     ///
     /// Listeners inherit `max(30s, back_timeout)` when `h2_stream_idle_timeout_seconds`
