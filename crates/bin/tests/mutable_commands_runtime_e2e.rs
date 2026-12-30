@@ -36,14 +36,15 @@ use std::{
     io::{ErrorKind, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
     os::{
-        fd::AsRawFd,
-        unix::{fs::MetadataExt, process::CommandExt},
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{fs::MetadataExt, net::UnixStream, process::CommandExt},
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -391,10 +392,15 @@ impl Instance {
     }
 
     fn start_with_worker_timeout(worker_count: u16, worker_timeout: u32) -> Self {
-        Self::start_with_binary(worker_count, worker_timeout, Path::new(sozu_bin()))
+        Self::start_with_binary(worker_count, worker_timeout, false, Path::new(sozu_bin()))
     }
 
-    fn start_with_binary(worker_count: u16, worker_timeout: u32, source_binary: &Path) -> Self {
+    fn start_with_binary(
+        worker_count: u16,
+        worker_timeout: u32,
+        automatic_restart: bool,
+        source_binary: &Path,
+    ) -> Self {
         let temp = tempfile::tempdir().expect("create mutable-command tempdir");
         let installed_binary = temp.path().join("sozu-installed");
         install_executable(source_binary, &installed_binary).unwrap_or_else(|error| {
@@ -416,7 +422,7 @@ pid_file_path = "{}"
 command_buffer_size = {COMMAND_BUFFER_SIZE}
 max_command_buffer_size = {MAX_COMMAND_BUFFER_SIZE}
 worker_count = {worker_count}
-worker_automatic_restart = false
+worker_automatic_restart = {automatic_restart}
 worker_timeout = {worker_timeout}
 ctl_command_timeout = 15000
 handle_process_affinity = false
@@ -2742,7 +2748,8 @@ fn published_2_3_1_certificate_metadata_loss_is_bounded_to_the_first_upgrade() {
             .expect("build certificate compatibility state");
     }
 
-    let mut instance = Instance::start_with_binary(1, DEFAULT_WORKER_TIMEOUT, &legacy_binary);
+    let mut instance =
+        Instance::start_with_binary(1, DEFAULT_WORKER_TIMEOUT, false, &legacy_binary);
     instance.load_state(&legacy_state);
     let legacy_worker =
         worker_serving_certificate_fingerprints(&mut instance, listener, HTTPS_HOST);
@@ -3573,4 +3580,473 @@ fn udp_listener_readdition_restores_frontend_and_routing() {
     assert_roundtrip("UDP route after listener re-addition", payload, || {
         udp_roundtrip(listener_address, payload)
     });
+}
+
+/// An HTTP backend that never answers `/held`, and tells `held` that it has one.
+fn spawn_holding_http_backend(held: mpsc::Sender<()>) -> u16 {
+    let listener = TcpListener::bind((HOST, 0)).expect("bind the HTTP backend");
+    let port = listener.local_addr().expect("its address").port();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let held = held.clone();
+            thread::spawn(move || {
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => request.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                if request.starts_with(b"GET /held ") {
+                    let _ = held.send(());
+                    // Until the worker closes the connection.
+                    let _ = stream.read(&mut chunk);
+                    return;
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nserved\n",
+                );
+            });
+        }
+    });
+    port
+}
+
+/// A TCP backend that sends back what it gets for as long as a session lasts.
+fn spawn_echo_backend() -> u16 {
+    let listener = TcpListener::bind((HOST, 0)).expect("bind the TCP backend");
+    let port = listener.local_addr().expect("its address").port();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            thread::spawn(move || {
+                let mut chunk = [0u8; 128];
+                while let Ok(read @ 1..) = stream.read(&mut chunk) {
+                    if stream.write_all(&chunk[..read]).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+/// A UDP backend that answers each datagram with the port it comes from, which
+/// names the flow that the worker keeps for the client.
+fn spawn_udp_flow_backend() -> u16 {
+    let socket = UdpSocket::bind((HOST, 0)).expect("bind the UDP backend");
+    let port = socket.local_addr().expect("its address").port();
+    thread::spawn(move || {
+        let mut datagram = [0u8; 128];
+        while let Ok((_, flow)) = socket.recv_from(&mut datagram) {
+            let _ = socket.send_to(flow.port().to_string().as_bytes(), flow);
+        }
+    });
+    port
+}
+
+/// A Sōzu that serves HTTP, HTTPS, TCP and UDP.
+struct Serving {
+    instance: Instance,
+    http: SocketAddr,
+    https: SocketAddr,
+    tcp: SocketAddr,
+    udp: SocketAddr,
+    held: mpsc::Receiver<()>,
+}
+
+impl Serving {
+    fn start(worker_count: u16, automatic_restart: bool) -> Self {
+        let (held_tx, held) = mpsc::channel();
+        let address = || SocketAddr::from(([127, 0, 0, 1], provide_port()));
+        let (http, https, tcp, udp) = (address(), address(), address(), address());
+        let mut https_frontend = http_frontend(https.into(), "web");
+        https_frontend.hostname = HTTPS_HOST.to_owned();
+        let backend = |cluster_id: &str, port: u16| {
+            RequestType::AddBackend(AddBackend {
+                cluster_id: cluster_id.to_owned(),
+                backend_id: cluster_id.to_owned(),
+                address: SocketAddr::from(([127, 0, 0, 1], port)).into(),
+                ..Default::default()
+            })
+        };
+        let mut requests: Vec<RequestType> = ["web", "stream", "datagram"]
+            .map(|cluster_id| {
+                RequestType::AddCluster(Cluster {
+                    cluster_id: cluster_id.to_owned(),
+                    ..Default::default()
+                })
+            })
+            .into();
+        requests.extend([
+            RequestType::AddHttpListener(
+                ListenerBuilder::new_http(http.into())
+                    .to_http(None)
+                    .expect("an HTTP listener"),
+            ),
+            RequestType::AddHttpsListener(
+                ListenerBuilder::new_https(https.into())
+                    .to_tls(None)
+                    .expect("an HTTPS listener"),
+            ),
+            RequestType::AddTcpListener(
+                ListenerBuilder::new_tcp(tcp.into())
+                    .to_tcp(None)
+                    .expect("a TCP listener"),
+            ),
+            RequestType::AddUdpListener(
+                ListenerBuilder::new_udp(udp.into())
+                    .to_udp(None)
+                    .expect("a UDP listener"),
+            ),
+            RequestType::AddHttpFrontend(http_frontend(http.into(), "web")),
+            RequestType::AddHttpsFrontend(https_frontend),
+            RequestType::AddTcpFrontend(RequestTcpFrontend {
+                cluster_id: "stream".to_owned(),
+                address: tcp.into(),
+                ..Default::default()
+            }),
+            RequestType::AddUdpFrontend(RequestUdpFrontend {
+                cluster_id: "datagram".to_owned(),
+                address: udp.into(),
+                ..Default::default()
+            }),
+            backend("web", spawn_holding_http_backend(held_tx)),
+            backend("stream", spawn_echo_backend()),
+            backend("datagram", spawn_udp_flow_backend()),
+            RequestType::AddCertificate(AddCertificate {
+                address: https.into(),
+                certificate: CertificateAndKey {
+                    certificate: include_str!("../../lib/assets/certificate.pem").to_owned(),
+                    key: include_str!("../../lib/assets/key.pem").to_owned(),
+                    names: vec![HTTPS_HOST.to_owned()],
+                    ..Default::default()
+                },
+                expired_at: None,
+            }),
+        ]);
+        requests.extend(
+            [
+                (http, ListenerType::Http),
+                (https, ListenerType::Https),
+                (tcp, ListenerType::Tcp),
+                (udp, ListenerType::Udp),
+            ]
+            .map(|(address, proxy)| {
+                RequestType::ActivateListener(ActivateListener {
+                    address: address.into(),
+                    proxy: proxy as i32,
+                    from_scm: false,
+                    interface: None,
+                })
+            }),
+        );
+        let mut instance = Instance::start_with_binary(
+            worker_count,
+            DEFAULT_WORKER_TIMEOUT,
+            automatic_restart,
+            Path::new(sozu_bin()),
+        );
+        for request in requests {
+            send_ok(&mut instance, request);
+        }
+        let serving = Self {
+            instance,
+            http,
+            https,
+            tcp,
+            udp,
+            held,
+        };
+        serving.wait_until_served("the first requests");
+        serving
+    }
+
+    fn wait_until_served(&self, stage: &str) {
+        let limit = Duration::from_secs(20);
+        wait_until(&format!("{stage}: HTTP"), limit, || {
+            http_body(self.http, HTTP_HOST).filter(|body| body == "served\n")
+        });
+        wait_until(&format!("{stage}: HTTPS"), limit, || {
+            https_body(self.https, HTTPS_HOST).filter(|body| body == "served\n")
+        });
+        wait_until(&format!("{stage}: TCP"), limit, || {
+            tcp_exchange(&mut TcpStream::connect(self.tcp).ok()?).then_some(())
+        });
+        wait_until(&format!("{stage}: UDP"), limit, || {
+            udp_flow(&UdpSocket::bind((HOST, 0)).ok()?, self.udp)
+        });
+    }
+
+    /// Gives the worker the head of a frame that is longer than its channel can
+    /// take, on the end of that channel that the main process holds.
+    fn send_oversized_frame(&self, worker_pid: u32) {
+        let mut channel = main_end_of_command_channel(self.instance.main_pid(), worker_pid);
+        let too_long = MAX_COMMAND_BUFFER_SIZE + 1;
+        channel
+            .write_all(&too_long.to_le_bytes())
+            .expect("the socket has room");
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.instance._temp.path().join("sozu.log"))
+            .expect("read the log of Sōzu")
+    }
+}
+
+fn tcp_exchange(stream: &mut TcpStream) -> bool {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut answer = [0u8; 4];
+    stream.write_all(b"ping").is_ok()
+        && stream.read_exact(&mut answer).is_ok()
+        && &answer == b"ping"
+}
+
+/// The port from which the backend gets the datagrams of `client`.
+fn udp_flow(client: &UdpSocket, listener: SocketAddr) -> Option<u16> {
+    client
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .ok()?;
+    client.send_to(b"which flow?", listener).ok()?;
+    let mut answer = [0u8; 16];
+    let (read, _) = client.recv_from(&mut answer).ok()?;
+    std::str::from_utf8(&answer[..read]).ok()?.parse().ok()
+}
+
+/// A copy of the descriptor `fd` of a process that the fixture started. The
+/// kernel gives it because the fixture owns the user namespace in which that
+/// process runs (`observable_main_command`).
+fn copy_of_descriptor(process: &OwnedFd, fd: i32) -> Option<File> {
+    // SAFETY: the call takes integers only, and the descriptor that it returns
+    // is new and owned by nothing else.
+    unsafe {
+        let copy = libc::syscall(libc::SYS_pidfd_getfd, process.as_raw_fd(), fd, 0) as i32;
+        (copy >= 0).then(|| File::from_raw_fd(copy))
+    }
+}
+
+fn pidfd(pid: u32) -> OwnedFd {
+    // SAFETY: as in `copy_of_descriptor`.
+    unsafe {
+        let process = libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32;
+        assert!(process >= 0, "{}", std::io::Error::last_os_error());
+        OwnedFd::from_raw_fd(process)
+    }
+}
+
+/// A copy of the end that the main process holds of the command channel of a
+/// worker.
+fn main_end_of_command_channel(main_pid: u32, worker_pid: u32) -> UnixStream {
+    let inode = |socket: &File| socket.metadata().expect("its inode").ino().to_string();
+    let arguments = std::fs::read(format!("/proc/{worker_pid}/cmdline")).expect("its arguments");
+    let arguments: Vec<_> = arguments.split(|byte| *byte == 0).collect();
+    let flag = arguments.iter().position(|argument| *argument == b"--fd");
+    let worker_fd = arguments[flag.expect("a worker has the flag --fd") + 1];
+    let worker_fd = std::str::from_utf8(worker_fd).expect("a number");
+    let worker_end = copy_of_descriptor(&pidfd(worker_pid), worker_fd.parse().expect("a number"))
+        .unwrap_or_else(|| panic!("its channel: {}", std::io::Error::last_os_error()));
+    let worker_end = inode(&worker_end);
+
+    // `ss` ends each line with the inode of the socket, `*`, and that of its peer.
+    let sockets = Command::new("ss")
+        .args(["--unix", "--numeric", "--no-header"])
+        .output()
+        .expect("run ss");
+    let sockets = String::from_utf8_lossy(&sockets.stdout).into_owned();
+    let main_end = sockets
+        .lines()
+        .find_map(|line| {
+            let columns: Vec<_> = line.split_whitespace().collect();
+            let [.., inode, _, peer] = columns[..] else {
+                return None;
+            };
+            (peer == worker_end).then(|| inode.to_owned())
+        })
+        .expect("the peer of the command channel");
+    let main = pidfd(main_pid);
+    let main_end = (0..1024)
+        .filter_map(|fd| copy_of_descriptor(&main, fd))
+        .find(|copy| inode(copy) == main_end)
+        .expect("the main process holds the peer");
+    UnixStream::from(OwnedFd::from(main_end))
+}
+
+/// The bytes that a connection still delivers, and how long it takes to end.
+fn end_of(mut connection: impl Read + Send + 'static) -> JoinHandle<(Vec<u8>, Instant)> {
+    thread::spawn(move || {
+        let mut received = Vec::new();
+        // A reset is an end too.
+        let _ = connection.read_to_end(&mut received);
+        (received, Instant::now())
+    })
+}
+
+/// A frame over the ceiling of a worker's command channel ends that worker, and
+/// the main process replaces it. The requests and sessions in flight are cut
+/// without an answer, not drained, and the replacement serves the same
+/// listeners.
+///
+/// TO SEE THIS RED: in `Server::read_channel_messages_and_notify`
+/// (`crates/lib/src/server.rs`), remove the arm of
+/// `ChannelError::MessageTooLarge`. The worker then stays, and reads no order.
+#[test]
+#[ignore = "local process-level: spawns a real master and worker and hands the worker a frame that it cannot read"]
+fn a_worker_that_cannot_read_an_order_is_replaced_and_its_connections_are_cut() {
+    let mut serving = Serving::start(1, true);
+    let workers = worker_records(&mut serving.instance);
+    let [(old_id, old_pid)] = workers[..] else {
+        panic!("one worker expected: {workers:?}");
+    };
+
+    let mut http = TcpStream::connect(serving.http).expect("connect to HTTP");
+    let limit = Some(Duration::from_secs(20));
+    http.set_read_timeout(limit).expect("a socket takes it");
+    write!(http, "GET /held HTTP/1.1\r\nHost: {HTTP_HOST}\r\n\r\n").expect("send the request");
+    let mut https = Command::new("openssl")
+        .args(["s_client", "-quiet", "-connect", &serving.https.to_string()])
+        .args(["-servername", HTTPS_HOST])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("run openssl");
+    let mut https_request = https.stdin.take().expect("piped");
+    write!(
+        https_request,
+        "GET /held HTTP/1.1\r\nHost: {HTTPS_HOST}\r\n\r\n"
+    )
+    .expect("send the request");
+    for _ in 0..2 {
+        let held = serving.held.recv_timeout(Duration::from_secs(10));
+        held.expect("the backend holds both requests");
+    }
+    let mut tcp = TcpStream::connect(serving.tcp).expect("connect to TCP");
+    assert!(tcp_exchange(&mut tcp), "the TCP session is open");
+    tcp.set_read_timeout(limit).expect("a socket takes it");
+    let udp = UdpSocket::bind((HOST, 0)).expect("a UDP client");
+    let old_flow = udp_flow(&udp, serving.udp).expect("the UDP flow is open");
+
+    let ends = [
+        ("HTTP", end_of(http)),
+        ("HTTPS", end_of(https.stdout.take().expect("piped"))),
+        ("TCP", end_of(tcp)),
+    ];
+    let sent_at = Instant::now();
+    serving.send_oversized_frame(old_pid);
+
+    let mut refused = 0;
+    wait_until(
+        "HTTP from the replacement",
+        Duration::from_secs(20),
+        || match TcpStream::connect(serving.http) {
+            Ok(_) => http_body(serving.http, HTTP_HOST).filter(|body| body == "served\n"),
+            Err(_) => {
+                refused += 1;
+                None
+            }
+        },
+    );
+    println!(
+        "HTTP served again after {:?}, {refused} connections refused before",
+        sent_at.elapsed()
+    );
+    for (protocol, end) in ends {
+        let (received, ended_at) = end.join().expect("the client thread");
+        println!("{protocol} cut after {:?}", ended_at - sent_at);
+        assert!(
+            ended_at - sent_at < Duration::from_secs(10),
+            "{protocol} stayed open"
+        );
+        assert!(
+            received.is_empty(),
+            "{protocol} got {:?}",
+            String::from_utf8_lossy(&received)
+        );
+    }
+    drop(https_request);
+    let _ = https.wait();
+    serving.wait_until_served("the replacement");
+    let new_flow = wait_until("the UDP client again", Duration::from_secs(20), || {
+        udp_flow(&udp, serving.udp)
+    });
+    assert_ne!(new_flow, old_flow, "the flow of the old worker is lost");
+
+    let workers = worker_records(&mut serving.instance);
+    let [(new_id, new_pid)] = workers[..] else {
+        panic!("one worker expected: {workers:?}");
+    };
+    assert_ne!((new_id, new_pid), (old_id, old_pid));
+    let log = serving.log();
+    assert!(
+        log.contains("this worker can read no further order and stops"),
+        "{log}"
+    );
+}
+
+/// With `worker_automatic_restart = false` nothing takes the place of a worker
+/// that leaves: the others serve every new connection, and only the connections
+/// of that worker are cut.
+#[test]
+#[ignore = "local process-level: spawns a real master and two workers and hands one a frame that it cannot read"]
+fn the_other_workers_serve_on_when_one_cannot_read_an_order() {
+    const SESSIONS: usize = 24;
+    let mut serving = Serving::start(2, false);
+    let workers = worker_records(&mut serving.instance);
+    let mut sessions: Vec<TcpStream> = (0..SESSIONS)
+        .map(|_| TcpStream::connect(serving.tcp).expect("connect to TCP"))
+        .collect();
+    assert!(sessions.iter_mut().all(tcp_exchange));
+
+    serving.send_oversized_frame(workers[0].1);
+    wait_until("one worker less", Duration::from_secs(20), || {
+        (worker_records(&mut serving.instance) == workers[1..]).then_some(())
+    });
+    wait_until("its exit", Duration::from_secs(20), || {
+        (!Path::new(&format!("/proc/{}", workers[0].1)).exists()).then_some(())
+    });
+
+    let kept = sessions
+        .iter_mut()
+        .filter_map(|s| tcp_exchange(s).then_some(()))
+        .count();
+    println!("{kept} TCP sessions of {SESSIONS} are still open");
+    // The kernel spreads the connections over the listening sockets of the two
+    // workers.
+    assert!((1..SESSIONS).contains(&kept), "{kept} sessions kept");
+    for _ in 0..SESSIONS {
+        assert_eq!(
+            http_body(serving.http, HTTP_HOST).as_deref(),
+            Some("served\n")
+        );
+        let mut session = TcpStream::connect(serving.tcp).expect("connect to TCP");
+        assert!(tcp_exchange(&mut session));
+    }
+    serving.wait_until_served("the worker left");
+}
+
+/// The same with a single worker: the main process goes on, and nothing listens.
+#[test]
+#[ignore = "local process-level: spawns a real master and worker and hands the worker a frame that it cannot read"]
+fn nothing_serves_when_the_only_worker_leaves_without_a_restart() {
+    let mut serving = Serving::start(1, false);
+    let workers = worker_records(&mut serving.instance);
+    serving.send_oversized_frame(workers[0].1);
+    wait_until("no worker", Duration::from_secs(20), || {
+        worker_records(&mut serving.instance)
+            .is_empty()
+            .then_some(())
+    });
+    for listener in [serving.http, serving.https, serving.tcp] {
+        wait_until("a refused connection", Duration::from_secs(20), || {
+            TcpStream::connect(listener)
+                .is_err_and(|error| error.kind() == ErrorKind::ConnectionRefused)
+                .then_some(())
+        });
+    }
+    let udp = UdpSocket::bind((HOST, 0)).expect("a UDP client");
+    assert_eq!(udp_flow(&udp, serving.udp), None);
+    assert!(worker_records(&mut serving.instance).is_empty());
 }

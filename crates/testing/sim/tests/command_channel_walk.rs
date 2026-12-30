@@ -11,8 +11,10 @@
 //! 4. A message over the ceiling of its sender is refused there: a client reads a
 //!    failure in the place of the answer to its order, and nothing in that of a
 //!    step before it. One over the ceiling of its receiver closes the
-//!    connection, and so does a client that does not read its answers. Nothing
-//!    else closes a connection whose two ends are there and whose socket works.
+//!    connection, and so does a client that does not read its answers. A worker
+//!    then answers the orders ahead of it, as far as its socket has room, and
+//!    takes nothing behind it. Nothing else closes a connection whose two ends
+//!    are there and whose socket works.
 //! 5. The main process reads what a worker wrote before it left, and a client what
 //!    the main process wrote.
 //! 6. An event is dropped only when the queue of its reader has no place for it.
@@ -91,6 +93,7 @@ const REPLACED: &str = "a failure takes the place of an answer over the ceiling"
 const UNREAD: &str = "a client is cut off for not reading its answers";
 const OVER: &str = "a client is cut off for a message over the ceiling";
 const SKIPPED: &str = "a message is read behind a frame that holds none";
+const STOPPED: &str = "a worker leaves on a length over the ceiling, and answers first";
 const DROPPED: &str = "an event is dropped";
 const LAST_WORDS: &str = "a worker leaves before its messages are read";
 const RESET: &str = "an end leaves without having read everything";
@@ -282,6 +285,8 @@ struct Frame {
     len: usize,
     /// Where it ends among the bytes sent this way.
     end: u64,
+    /// A length over the ceiling of the receiver, which reads nothing behind it.
+    is_last: bool,
 }
 
 impl Flow {
@@ -313,12 +318,23 @@ impl Flow {
     fn push(&mut self, text: Option<String>, len: usize) {
         self.bytes += len as u64;
         let end = self.bytes;
-        self.owed.push_back(Frame { text, len, end });
+        self.owed.push_back(Frame {
+            text,
+            len,
+            end,
+            is_last: false,
+        });
     }
 
-    /// The next message, whatever comes before it.
+    /// The next message, whatever comes before it, unless nothing is read behind
+    /// that.
     fn next(&self) -> Option<&Frame> {
-        self.owed.iter().find(|frame| frame.text.is_some())
+        let mut read = self.owed.iter().take_while(|frame| !frame.is_last);
+        read.find(|frame| frame.text.is_some())
+    }
+
+    fn is_cut(&self) -> bool {
+        self.owed.iter().any(|frame| frame.is_last)
     }
 
     /// Whether the receiver read all the messages that end within these bytes.
@@ -343,7 +359,11 @@ impl Flow {
     fn read(&mut self, text: &str) {
         while self.starts_with_noise() {
             sometimes!(true, SKIPPED);
-            self.owed.pop_front();
+            let noise = self.owed.pop_front();
+            assert!(
+                noise.is_some_and(|frame| !frame.is_last),
+                "{text:?} is read behind a length over the ceiling"
+            );
         }
         let next = self.owed.pop_front().and_then(|frame| frame.text);
         assert_eq!(
@@ -661,6 +681,27 @@ impl Main {
             self.log.push(Event::Sent { by, text, len });
         } else {
             self.log.push(Event::Refused { by, len });
+        }
+        if let Session::Worker(worker) = session
+            && self.rng.chance(1, 8)
+        {
+            // No main process writes such a length. It goes between two orders:
+            // the one before it is whole in the channel, and none is parked.
+            let channel = &mut worker.channel;
+            channel.back_buf.shift();
+            let in_channel = channel.sock.written() + channel.back_buf.available_data() as u64;
+            let has_room = channel.back_buf.available_space() >= delimiter_size();
+            if has_room && in_channel == self.to_peer.bytes {
+                let too_long = max + 1 + self.rng.index(5).unwrap_or(0);
+                let noise: Vec<u8> = too_long.to_le_bytes().into();
+                let written = channel.back_buf.write_all(&noise);
+                written.expect("there is room");
+                channel.interest.insert(Ready::WRITABLE);
+                self.to_peer.push(None, noise.len());
+                let frame = self.to_peer.owed.back_mut().expect("it was just pushed");
+                frame.is_last = true;
+                self.log.push(Event::Noise(noise));
+            }
         }
     }
 
@@ -1007,7 +1048,8 @@ impl Worker {
     fn answer_initial(&mut self, main: &RefCell<Main>, rng: &mut Rng) -> bool {
         let is_idle = {
             let main = main.borrow();
-            main.session.is_some() && main.to_peer.next().is_none()
+            let to_peer = &main.to_peer;
+            main.session.is_some() && to_peer.next().is_none() && !to_peer.is_cut()
         };
         if is_idle {
             return true;
@@ -1048,7 +1090,9 @@ impl Worker {
             if self.channel.readiness() == Ready::EMPTY {
                 return true;
             }
-            self.read_requests(main, rng);
+            if self.read_requests(main, rng) {
+                return false;
+            }
             self.wait_for_room();
             self.send_queue();
         }
@@ -1062,24 +1106,49 @@ impl Worker {
     }
 
     /// `Server::read_channel_messages_and_notify`.
-    fn read_requests(&mut self, main: &RefCell<Main>, rng: &mut Rng) {
+    fn read_requests(&mut self, main: &RefCell<Main>, rng: &mut Rng) -> bool {
         if !self.channel.readiness().is_readable() {
-            return;
+            return false;
         }
         let _ = self.channel.readable();
         for _ in 0..PATIENCE {
             let unread = self.channel.front_buf.available_data();
-            if let Ok(request) = self.channel.read_message() {
-                self.read(request, main);
-                let answer = self.answer(main, rng);
-                self.queue.push_back(answer);
-            } else if self.channel.readiness().is_readable() {
-                let _ = self.channel.readable();
-            } else if self.channel.front_buf.available_data() == unread {
-                return;
+            match self.channel.read_message() {
+                Ok(request) => {
+                    self.read(request, main);
+                    let answer = self.answer(main, rng);
+                    self.queue.push_back(answer);
+                }
+                Err(ChannelError::MessageTooLarge { .. }) => {
+                    let has_answers = !self.queue.is_empty();
+                    self.send_queue();
+                    self.check_last_words(&main.borrow().to_peer, has_answers);
+                    return true;
+                }
+                Err(_) if self.channel.readiness().is_readable() => {
+                    let _ = self.channel.readable();
+                }
+                Err(_) if self.channel.front_buf.available_data() == unread => return false,
+                Err(_) => {}
             }
         }
         panic!("the worker never stops reading");
+    }
+
+    /// It leaves on a length over the ceiling. What it read before that was
+    /// checked one by one.
+    fn check_last_words(&mut self, orders: &Flow, has_answers: bool) {
+        assert!(
+            orders.is_cut() && orders.next().is_none(),
+            "the worker leaves and never read {:?}",
+            orders.next()
+        );
+        let waits = !self.queue.is_empty() || self.channel.back_buf.available_data() > 0;
+        assert!(
+            !waits || !self.channel.sock.state().is_writable(),
+            "the worker leaves with answers to send, and there is room"
+        );
+        sometimes!(has_answers, STOPPED);
     }
 
     /// `Server::send_queue`.
@@ -1730,6 +1799,7 @@ impl Model for CommandChannel {
             UNREAD,
             OVER,
             SKIPPED,
+            STOPPED,
             DROPPED,
             LAST_WORDS,
             RESET,

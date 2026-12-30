@@ -93,7 +93,8 @@ Each frame on the wire is:
   configured via the `max_command_buffer_size` global TOML key) to
   defeat allocation-pressure attacks. Frames declaring a length above
   the cap are rejected with `MessageTooLarge`: the master logs an error
-  and closes the connection (see
+  and closes the connection, and a worker that gets one from the master
+  logs an error and stops (see
   [`configure_admin_ops.md`](configure_admin_ops.md) §5.2).
 
 The reference Rust implementation lives at
