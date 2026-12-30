@@ -5573,6 +5573,7 @@ dependencies = [
 name = "sozu-command-lib"
 version = "2.3.8"
 dependencies = [
+ "base64 0.23.1",
  "getrandom 0.4.4",
  "hex",
  "hmac",

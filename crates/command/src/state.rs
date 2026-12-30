@@ -15,7 +15,7 @@ use prost::{Message, UnknownEnumValue};
 
 use crate::{
     ObjectKind,
-    certificate::{CertificateError, Fingerprint, calculate_fingerprint},
+    certificate::{CertificateError, Fingerprint, IgnoredBlocks, calculate_fingerprint},
     config::{validate_answer_policy, validate_sni_pattern},
     listener_key::{InterfaceError, ListenerKey, validate_listener_interface},
     proto::{
@@ -2205,7 +2205,9 @@ impl ConfigState {
         let address = validated_listener_key(listener.listener_key())?;
         let before = self.https_listeners.len();
         match self.https_listeners.entry(address.clone()) {
-            BTreeMapEntry::Vacant(vacant_entry) => vacant_entry.insert(listener.clone()),
+            BTreeMapEntry::Vacant(vacant_entry) => {
+                vacant_entry.insert(listener.clone()).keep_certificates();
+            }
             BTreeMapEntry::Occupied(_) => {
                 debug_assert_eq!(
                     self.https_listeners.len(),
@@ -3159,7 +3161,35 @@ impl ConfigState {
         self.remove_frontend_from(front, ObjectKind::HttpsFrontend)
     }
 
+    /// Leave only certificates in the certificates and the chains of a state that was not
+    /// built by [`ConfigState::dispatch`]: the one of a main process that a hot upgrade
+    /// replaces, which may have accepted a chain with a private key in it.
+    ///
+    /// Each object that needed it is named, with what it lost.
+    pub fn keep_certificates(&mut self) -> Vec<(String, IgnoredBlocks)> {
+        let certificates = self
+            .certificates
+            .values_mut()
+            .flat_map(|certificates| certificates.iter_mut())
+            .map(|(fingerprint, certificate)| {
+                let ignored = certificate.keep_certificates();
+                (format!("certificate {fingerprint}"), ignored)
+            });
+        let listeners = self.https_listeners.values_mut().map(|listener| {
+            let ignored = listener.keep_certificates();
+            (format!("HTTPS listener {}", listener.address), ignored)
+        });
+        certificates
+            .chain(listeners)
+            .filter(|(_, ignored)| !ignored.is_empty())
+            .collect()
+    }
+
     fn add_certificate(&mut self, add: &AddCertificate) -> Result<(), StateError> {
+        let mut add = add.clone();
+        // What the state holds is shown, saved and handed over. The main process has
+        // warned already (`keep_certificates`, `crates/bin/src/command/requests.rs`).
+        add.certificate.keep_certificates();
         let fingerprint = add
             .certificate
             .fingerprint()
@@ -3199,7 +3229,6 @@ impl ConfigState {
         // rejected add -- the same "mutate before the fallible step" defect
         // class as sozu-proxy/sozu#1404's `replace_certificate`, found while
         // adding certificate coverage to `check_invariants` for that issue.
-        let mut add = add.clone();
         add.certificate
             .apply_overriding_names()
             .map_err(StateError::AddCertificate)?;
@@ -3339,6 +3368,7 @@ impl ConfigState {
         }
 
         let mut new_certificate = replace.new_certificate.to_owned();
+        new_certificate.keep_certificates();
         new_certificate
             .apply_overriding_names()
             .map_err(|error| StateError::ReplaceCertificate(error.to_string()))?;
@@ -7491,6 +7521,91 @@ pub(crate) mod tests {
             ordered_fingerprints(&state, address),
             vec![fingerprint_b, fingerprint_c],
             "an already-stored replacement keeps B in place while removing A"
+        );
+    }
+
+    /// A private key in a certificate or in its chain is neither shown, nor saved, nor
+    /// given to a worker, whichever way it came: an order, or the state of a main process
+    /// that a hot upgrade replaces, which is deserialized as it is.
+    ///
+    /// TO SEE THIS RED: remove `keep_certificates` from `add_certificate`,
+    /// `replace_certificate`, `add_https_listener` or `ConfigState::keep_certificates`.
+    #[test]
+    fn a_private_key_in_a_chain_does_not_enter_the_state() {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8443);
+        let (good, other) = distinct_test_certificates();
+        let key = other.key.to_owned();
+        let link = include_str!("../assets/certificate.pem");
+        let bad = CertificateAndKey {
+            certificate: format!("{key}{}", good.certificate),
+            certificate_chain: vec![format!("{key}{link}")],
+            ..good.to_owned()
+        };
+        let listener = HttpsListenerConfig {
+            address,
+            certificate: Some(bad.certificate.to_owned()),
+            certificate_chain: bad.certificate_chain.to_owned(),
+            ..Default::default()
+        };
+        // The hot upgrade hands over the state itself, the rest is made from it.
+        let shows_the_key = |state: &ConfigState| {
+            let shown = serde_json::to_string(state).expect("JSON");
+            let body = key.lines().nth(1).expect("the first line of the key");
+            shown.contains(body)
+        };
+
+        let mut added = ConfigState::new();
+        added
+            .dispatch(&RequestType::add_https_listener(listener.to_owned()).into())
+            .expect("the listener");
+        added
+            .add_certificate(&AddCertificate {
+                address,
+                certificate: bad.to_owned(),
+                expired_at: None,
+            })
+            .expect("the certificate");
+        assert!(!shows_the_key(&added));
+
+        let mut replaced = ConfigState::new();
+        replaced
+            .add_certificate(&AddCertificate {
+                address,
+                certificate: other.to_owned(),
+                expired_at: None,
+            })
+            .expect("the certificate");
+        replaced
+            .replace_certificate(&ReplaceCertificate {
+                address,
+                new_certificate: bad.to_owned(),
+                old_fingerprint: other.fingerprint().expect("a certificate").to_string(),
+                new_expired_at: None,
+            })
+            .expect("the replacement");
+        assert!(!shows_the_key(&replaced));
+
+        let mut restored = added.to_owned();
+        for certificate in restored
+            .certificates
+            .values_mut()
+            .flat_map(HashMap::values_mut)
+        {
+            certificate.certificate_chain = bad.certificate_chain.to_owned();
+        }
+        for held in restored.https_listeners.values_mut() {
+            held.certificate_chain = bad.certificate_chain.to_owned();
+        }
+        assert!(shows_the_key(&restored), "premise: the state shows it");
+        let ignored = restored.keep_certificates();
+        assert_eq!(ignored.len(), 2, "the certificate and the listener");
+        assert!(ignored.iter().all(|(_, ignored)| ignored.private_keys == 1));
+        let fingerprint = good.fingerprint().expect("a certificate").to_string();
+        assert!(ignored[0].0.contains(&fingerprint));
+        assert!(!shows_the_key(&restored));
+        assert_eq!(
+            restored, added,
+            "a saved chain and an order give the same state"
         );
     }
 

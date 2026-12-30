@@ -3252,6 +3252,7 @@ pub fn load_static_config(
         // `return_processing`: at startup there is no client (`client == None`,
         // see the audit comment above) and the processing line goes nowhere.
         if let Some(reason) = request.request_type.as_mut().and_then(|request_type| {
+            keep_certificates(request_type);
             salt_cluster_credentials(&server.state, request_type)
                 .and_then(|()| validate_request(request_type, RequestOrigin::Authored))
                 .and_then(|()| validate_authored_tcp_load_metric(&server.state, request_type))
@@ -5166,6 +5167,39 @@ fn salt_cluster_credentials(state: &ConfigState, request: &mut RequestType) -> R
         .map_err(|error| format!("could not draw a Basic-auth salt: {error}"))
 }
 
+/// Leave only certificates in the certificate and the chain that `request` carries, with a
+/// warning, before the order is recorded and sent to the workers: what is in the chain is
+/// sent to the clients. The command, the configuration file and the connectors do it for
+/// what they read; this is for any other client, and for a saved state.
+fn keep_certificates(request: &mut RequestType) {
+    let (place, ignored) = match request {
+        RequestType::AddCertificate(add) => {
+            let ignored = add.certificate.keep_certificates();
+            (certificate_place(&add.certificate), ignored)
+        }
+        RequestType::ReplaceCertificate(replace) => {
+            let ignored = replace.new_certificate.keep_certificates();
+            (certificate_place(&replace.new_certificate), ignored)
+        }
+        RequestType::AddHttpsListener(listener)
+        | RequestType::AddHttpsListenerWithClientAuth(listener) => (
+            format!("HTTPS listener {}", listener.address),
+            listener.keep_certificates(),
+        ),
+        _ => return,
+    };
+    if !ignored.is_empty() {
+        warn!("{}: {}", place, ignored);
+    }
+}
+
+fn certificate_place(certificate: &CertificateAndKey) -> String {
+    certificate.fingerprint().map_or_else(
+        |_| "a certificate that does not parse".to_owned(),
+        |fingerprint| format!("certificate {fingerprint}"),
+    )
+}
+
 /// sozu#1301 + sozu#1313 + sozu#1418: the single pre-dispatch validation every
 /// master apply path — [`worker_request`], [`load_state`] and
 /// [`load_static_config`] — runs before mutating `ConfigState`.
@@ -5508,6 +5542,7 @@ pub fn worker_request(
         .request_type
         .as_mut()
         .map_or(Ok(()), |request_type| {
+            keep_certificates(request_type);
             salt_cluster_credentials(&server.state, request_type)
         });
     // Fingerprint the salted request: an unsalted Basic-auth digest in the
@@ -7038,6 +7073,9 @@ fn load_state_from(
         // Basic-auth entries: salt them here, reusing the salt the
         // state already holds when it verifies the same password.
         // A dump that already carries salted entries keeps them.
+        if let Some(request_type) = request.content.request_type.as_mut() {
+            keep_certificates(request_type);
+        }
         if let Some(request_type) = request.content.request_type.as_mut()
             && let Err(reason) = salt_cluster_credentials(&server.state, request_type)
         {
@@ -12189,7 +12227,7 @@ mod listed_key_tests {
         config::ListenerBuilder,
         proto::command::{
             AddCertificate, CertificateAndKey, ListListeners, QueryCertificatesFilters,
-            ResponseStatus, SocketAddress, request::RequestType,
+            ReplaceCertificate, ResponseStatus, SocketAddress, request::RequestType,
         },
     };
 
@@ -12270,6 +12308,94 @@ mod listed_key_tests {
                 assert!(answer.contains("BEGIN CERTIFICATE"), "{order:?} of {uid:?}");
             }
         }
+    }
+    /// The order that the main process records and sends to the workers holds no private
+    /// key in a chain, nor in a certificate, whoever sent it.
+    ///
+    /// TO SEE THIS RED: remove an arm of `keep_certificates`
+    /// (`crates/bin/src/command/requests.rs`).
+    #[test]
+    fn a_private_key_in_a_chain_is_not_sent_to_the_workers() {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8443);
+        let combined = format!("{KEY}{CERTIFICATE}");
+        let certificate = CertificateAndKey {
+            certificate: combined.to_owned(),
+            certificate_chain: vec![combined.to_owned()],
+            ..Default::default()
+        };
+        let mut listener = ListenerBuilder::new_https(address)
+            .to_tls(None)
+            .expect("a listener");
+        listener.certificate = Some(combined.to_owned());
+        listener.certificate_chain = vec![combined];
+        for mut order in [
+            RequestType::AddCertificate(AddCertificate {
+                address,
+                certificate: certificate.to_owned(),
+                expired_at: None,
+            }),
+            RequestType::ReplaceCertificate(ReplaceCertificate {
+                address,
+                new_certificate: certificate,
+                old_fingerprint: String::new(),
+                new_expired_at: None,
+            }),
+            RequestType::AddHttpsListener(listener.to_owned()),
+            RequestType::AddHttpsListenerWithClientAuth(listener),
+        ] {
+            super::keep_certificates(&mut order);
+            let sent = serde_json::to_string(&order).expect("the order");
+            assert!(!sent.contains("PRIVATE KEY"), "{order:?}");
+            assert_eq!(sent.matches("BEGIN CERTIFICATE").count(), 2, "{order:?}");
+        }
+    }
+
+    /// A private key alone where a certificate belongs is held, shown and saved nowhere.
+    /// A certificate is refused, as it was, also with `names`, which spare the main process
+    /// from reading it. A listener is added all the same, as it was: it does not serve
+    /// this field by itself.
+    ///
+    /// TO SEE THIS RED: in `keep_certificates` (`crates/command/src/certificate.rs`), change
+    /// the certificate only when some of it is left.
+    #[test]
+    fn a_private_key_alone_is_not_taken_for_a_certificate() {
+        let (mut hub, _dir) = create_test_hub();
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8443);
+        let mut listener = ListenerBuilder::new_https(address)
+            .to_tls(None)
+            .expect("a listener");
+        listener.certificate = Some(KEY.to_owned());
+        let certificate = AddCertificate {
+            address,
+            certificate: CertificateAndKey {
+                certificate: KEY.to_owned(),
+                key: KEY.to_owned(),
+                names: vec!["www.example.com".to_owned()],
+                ..Default::default()
+            },
+            expired_at: None,
+        };
+        for (order, status) in [
+            (RequestType::AddHttpsListener(listener), None),
+            (
+                RequestType::AddCertificate(certificate),
+                Some(ResponseStatus::Failure),
+            ),
+        ] {
+            let (mut client, _peer) = test_client_of(Some(0));
+            hub.server.handle_client_request(&mut client, order.into());
+            let answers = queued_responses(&client);
+            let answer = serde_json::to_string(&answers).expect("the answers");
+            assert!(!answer.contains("PRIVATE KEY"), "{answer}");
+            if let Some(status) = status {
+                assert_eq!(answers.last().expect("an answer").status(), status);
+            }
+        }
+        let state = &hub.server.state;
+        assert_eq!(state.list_listeners().https_listeners.len(), 1);
+        assert!(state.get_certificates(Default::default()).is_empty());
+        let held = serde_json::to_string(state).expect("the state");
+        assert!(!held.contains("PRIVATE KEY"), "{held}");
     }
 }
 

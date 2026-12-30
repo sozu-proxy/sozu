@@ -9,6 +9,24 @@
 - An order, a `sozu reload` or a `sozu state load` that no worker answers within its time is now also undone on the workers that were only slow. Since 2.2.1 for an order, and 2.3.0 for a file, the main process undid it for itself alone, and the slow worker applied it later. A frontend that was added this way served requests, no command could remove it, and, when the configuration file held it, each later `sozu reload` failed with `Could not add route`. A frontend that was removed this way answered 404 on that worker, although the main process still had it. Both lasted until the worker was replaced.
 
   The same holds at the start of Sōzu for the entries of `saved_state` that no worker answers in time. The main process already forgot them, but a slow worker went on serving them until it was replaced. It now stops serving them. See "When a worker does not answer at the start" in `doc/configure.md`.
+<!-- changelog-slot:only-certificates-in-a-chain -->
+
+### Security
+
+- Sōzu no longer sends to TLS clients a private key that is in a certificate chain. When the chain given to it (`certificate_chain`, `--certificate-chain`, the `.crt` file of the PKI connector, an `AddCertificate` or `ReplaceCertificate` order, a saved state) had a private key before one of its certificates, Sōzu took the key for a certificate: each handshake that used this certificate sent the key to the client, whoever it was, and not the certificate that followed the key. The key was also in the chain that `sozu certificate list` shows and that a saved state holds. Files that hold a certificate, its key and an intermediate certificate, in that order, are the usual case.
+
+  Releases 0.14.0 to 2.3.8 are affected. A chain that holds certificates only is not, nor is a private key given as `key`. One that is in the file given as `certificate`, after the certificate, was not sent to the clients, but `sozu certificate list` and the saved state show it.
+
+  To know whether you were affected, look for `PRIVATE KEY` in the chain files, in the saved state, and in what `sozu --json certificate list` answers, in the `certificate_chain` fields. From outside, with the old release still running, `openssl s_client -connect <address>:443 -servername <name> -showcerts </dev/null` fails to read the certificates of the server when one of them is a key, or shows a chain without its intermediate certificate.
+
+  If you were, consider the key public: upgrade, or take the key out of the chain. Then make a new key and a new certificate, and have the old certificate revoked. The upgrade alone does not make the old key safe, and a worker of the old release sends the key until it is replaced: check with `sozu status` that none is left.
+
+  Sōzu now keeps the `CERTIFICATE` blocks of a chain and leaves out the others, with a warning that names the file or the fingerprint of the certificate, and shows nothing of what it left out. After `sozu upgrade`, it does so for the certificates that it already holds, and the new workers serve the right chains. A chain that needed this gains the intermediate certificate it lacked.
+
+### Fixed
+
+- A `certificate` file that has a private key, or another block, before the certificate loads. It was refused. When a file has other blocks than certificates, what Sōzu shows and saves as the certificate is now only the certificate that it uses, and it warns of the others.
+
 <!-- changelog-slot:upgrade-says-why-the-new-binary-did-not-start -->
 
 ### Fixed

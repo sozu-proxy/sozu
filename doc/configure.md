@@ -1474,6 +1474,12 @@ Sōzu supports the following certificate and key types:
 All certificate files must be PEM-encoded. The `certificate_chain` should
 contain intermediate CA certificates (not the root CA).
 
+Everything in the `certificate_chain` is sent to the clients, so Sōzu keeps its
+`CERTIFICATE` blocks and leaves out any other, with a warning: a private key
+does not belong there. Releases 0.14.0 to 2.3.8 could send such a key to the
+clients. If one of them served a chain that holds a private key, replace the key
+and have its certificate revoked.
+
 Runtime `AddCertificate` and `ReplaceCertificate` commands validate the PEM,
 signing-key buildability, demonstrable certificate/key consistency and every
 normalised SNI name before the main process records the command. Workers run the

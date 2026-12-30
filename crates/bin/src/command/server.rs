@@ -1298,9 +1298,10 @@ impl CommandHub {
             next_task_id,
             next_worker_id,
             workers,
-            state,
+            mut state,
             boot_generation,
         } = upgrade_data;
+        keep_certificates_of(&mut state);
 
         usize::try_from(config.command_buffer_size).map_err(|_| {
             HubError::InvalidUpgradeSnapshot("command buffer size exceeds usize".to_owned())
@@ -1520,13 +1521,14 @@ impl CommandHub {
             tasks,
             queued_tasks,
             pending_audit_events,
-            state,
+            mut state,
             boot_generation,
             events_socket_fd,
             events_sequence,
             rollbacks,
             loaded_state_file,
         } = upgrade_data.into_snapshot()?;
+        keep_certificates_of(&mut state);
 
         if workers.iter().any(|worker| {
             worker.needs_exit_handle() && (!cfg!(target_os = "linux") || !worker.has_exit_handle())
@@ -2734,6 +2736,15 @@ impl Server {
 
 /// The rights that an audit log file can have.
 const AUDIT_FILE_MODE: u32 = 0o640;
+
+/// Leave only certificates in the chains of the state of the main process that this one
+/// replaces. An older release kept a private key found there, showed it, saved it, and
+/// its workers sent it to the clients. The workers that replace them start from this state.
+fn keep_certificates_of(state: &mut ConfigState) {
+    for (place, ignored) in state.keep_certificates() {
+        warn!("{} of the previous main process: {}", place, ignored);
+    }
+}
 
 /// Open the dedicated audit log file with `O_APPEND | O_CREAT` semantics
 /// and owner/group-only mode `0o640`. Group-readable lets an `audit` group
@@ -4214,6 +4225,49 @@ pub(super) mod tests {
     fn new_main_process(wire: serde_json::Value) -> Result<PausedCommandHub, HubError> {
         let data = serde_json::from_value(wire).expect("a snapshot");
         CommandHub::prepare_from_upgrade_data(data, None, Vec::new())
+    }
+
+    /// A main process of 2.3.8 hands over the chains it accepted, with the private key that
+    /// one of them may hold. The new one drops the key and keeps the certificates, for the
+    /// workers that it starts.
+    ///
+    /// TO SEE THIS RED: remove the call to `keep_certificates_of` from
+    /// `CommandHub::prepare_with_system`.
+    #[test]
+    fn a_private_key_in_a_chain_does_not_go_through_a_main_upgrade() {
+        use sozu_command_lib::proto::command::{AddCertificate, CertificateAndKey};
+
+        let certificate = include_str!("../../../lib/assets/tests/certificate-1y.pem");
+        let key = include_str!("../../../lib/assets/tests/key-1y.pem");
+        let link = include_str!("../../../lib/assets/certificate.pem");
+        let wire = handed_over(|hub| {
+            let order = RequestType::AddCertificate(AddCertificate {
+                address: SocketAddress::new_v4(127, 0, 0, 1, 8443),
+                certificate: CertificateAndKey {
+                    certificate: certificate.to_owned(),
+                    certificate_chain: vec![link.to_owned()],
+                    key: key.to_owned(),
+                    ..Default::default()
+                },
+                expired_at: None,
+            });
+            let state = &mut hub.server.state;
+            state.dispatch(&order.into()).expect("the certificate");
+        });
+        let in_json = |text: &str| {
+            let quoted = serde_json::to_string(text).expect("JSON");
+            quoted.trim_matches('"').to_owned()
+        };
+        let wire = wire.to_string();
+        assert_eq!(wire.matches(&in_json(link)).count(), 1);
+        let wire = wire.replace(&in_json(link), &in_json(&format!("{key}{link}")));
+        let hub = new_main_process(serde_json::from_str(&wire).expect("a snapshot"))
+            .expect("the new main process");
+        let held = hub.server.state.get_certificates(Default::default());
+        let held = held.values().next().expect("the certificate");
+        assert_eq!(held.certificate, certificate);
+        let chain: Vec<_> = held.certificate_chain.iter().map(|c| c.trim()).collect();
+        assert_eq!(chain, [link.trim()]);
     }
 
     /// A reader of the events socket takes a `sequence` that goes back for a publisher that

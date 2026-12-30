@@ -61,7 +61,7 @@ use std::{
 
 use crate::{
     ObjectKind,
-    certificate::split_certificate_chain,
+    certificate::{keep_certificates, split_certificate_chain_and_tell},
     listener_key::{InterfaceError, ListenerKey, validate_listener_interface},
     logging::{AccessLogFormat, LogSpecParseError, read_logging_spec},
     proto::command::{
@@ -118,6 +118,15 @@ fn collect_warnings<T>(load: impl FnOnce() -> T) -> (T, Vec<String>) {
         "the warnings of a load stay kept until it ends"
     );
     (loaded, kept.unwrap_or_default())
+}
+
+/// The certificates of the `certificate` file at `path`, without the key that it may hold.
+fn only_certificates(path: &str, mut certificate: String) -> String {
+    let ignored = keep_certificates(&mut certificate, &mut Vec::new());
+    if !ignored.is_empty() {
+        warn!("certificate {}: {}", path, ignored);
+    }
+    certificate
 }
 
 /// Warn, in one line, of the `keys` of `place` that are set and do nothing
@@ -2133,6 +2142,7 @@ impl ListenerBuilder {
                     e
                 })
                 .ok()
+                .map(|certificate| only_certificates(path, certificate))
         });
         let certificate_chain = self
             .certificate_chain
@@ -2145,7 +2155,14 @@ impl ListenerBuilder {
                     })
                     .ok()
             })
-            .map(split_certificate_chain)
+            .map(|chain| {
+                let (chain, ignored) = split_certificate_chain_and_tell(chain);
+                if !ignored.is_empty() {
+                    let path = self.certificate_chain.as_deref().unwrap_or_default();
+                    warn!("certificate chain {}: {}", path, ignored);
+                }
+                chain
+            })
             .unwrap_or_default();
 
         // mTLS: load the trusted-CA and CRL PEM bundles from disk, inlining
@@ -3124,7 +3141,7 @@ impl FileClusterFrontendConfig {
             None => None,
             Some(path) => {
                 let certificate = Config::load_file(path)?;
-                Some(certificate)
+                Some(only_certificates(path, certificate))
             }
         };
 
@@ -3132,7 +3149,12 @@ impl FileClusterFrontendConfig {
             None => None,
             Some(path) => {
                 let certificate_chain = Config::load_file(path)?;
-                Some(split_certificate_chain(certificate_chain))
+                let (certificate_chain, ignored) =
+                    split_certificate_chain_and_tell(certificate_chain);
+                if !ignored.is_empty() {
+                    warn!("certificate chain {}: {}", path, ignored);
+                }
+                Some(certificate_chain)
             }
         };
 
@@ -15413,6 +15435,70 @@ backends = []
             KEPT_WARNINGS.with_borrow(Option::is_none),
             "a warning written after the load goes to the logger"
         );
+    }
+
+    /// A private key in the chain of a frontend or of a listener is left out of what the
+    /// file gives, and so is one in `certificate`, with a warning that names the file and
+    /// shows nothing of the key.
+    ///
+    /// TO SEE THIS RED: remove the call to `without_other_blocks` in
+    /// `split_certificate_chain_and_tell` (`crates/command/src/certificate.rs`).
+    #[test]
+    fn a_private_key_in_a_chain_file_is_left_out_with_a_warning() {
+        let leaf = include_str!("../assets/certificate.pem");
+        let key = include_str!("../assets/key.pem");
+        let link = include_str!("../../lib/assets/tests/certificate-1y.pem");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).expect("write a file");
+            path.to_str().expect("utf-8 path").to_owned()
+        };
+        let certificate = write("combined.pem", &format!("{key}{leaf}"));
+        let key_path = write("key.pem", key);
+        let chain = write("chain.pem", &format!("{key}{link}"));
+        let files = format!(
+            "certificate = {certificate:?}\nkey = {key_path:?}\ncertificate_chain = {chain:?}\n"
+        );
+        let config = write(
+            "config.toml",
+            &format!(
+                "[[listeners]]\nprotocol = \"https\"\naddress = \"127.0.0.1:8443\"\n{files}\
+                 [clusters.app]\nprotocol = \"http\"\nbackends = []\n\
+                 [[clusters.app.frontends]]\naddress = \"127.0.0.1:8443\"\n\
+                 hostname = \"app.test\"\n{files}"
+            ),
+        );
+        let (loaded, warnings) = Config::load_from_path_with_warnings(&config);
+        let config = loaded.expect("the file loads");
+        let warnings: Vec<_> = warnings
+            .iter()
+            .filter(|warning| warning.contains("ignored 1 private key(s)"))
+            .collect();
+        assert_eq!(warnings.len(), 2, "the listener and the frontend");
+        assert!(warnings.iter().all(|warning| warning.contains(&chain)));
+        let body = key.lines().nth(1).expect("the first line of the key");
+        assert!(warnings.iter().all(|warning| !warning.contains(body)));
+
+        let listener = &config.https_listeners[0];
+        assert_eq!(
+            listener.certificate.as_deref().map(str::trim),
+            Some(leaf.trim())
+        );
+        assert_eq!(listener.certificate_chain.len(), 1);
+        assert_eq!(listener.certificate_chain[0].trim(), link.trim());
+        let sent = config
+            .generate_config_messages()
+            .expect("the orders")
+            .into_iter()
+            .find_map(|order| match order.content.request_type {
+                Some(RequestType::AddCertificate(add)) => Some(add.certificate),
+                _ => None,
+            })
+            .expect("the certificate of the frontend");
+        assert_eq!(sent.certificate.trim(), leaf.trim());
+        assert_eq!(sent.certificate_chain.len(), 1);
+        assert_eq!(sent.certificate_chain[0].trim(), link.trim());
     }
 
     /// A `saved_state` that no test of another process creates.
