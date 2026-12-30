@@ -1247,7 +1247,7 @@ pub struct HttpFrontendArgs {
     pub path_regex: Option<String>,
     #[clap(
         long = "path-equals",
-        help = "the frontend URL path should equal this regex"
+        help = "the frontend URL path should equal this value exactly, query string included"
     )]
     pub path_equals: Option<String>,
     #[clap(
@@ -1400,7 +1400,7 @@ pub enum HttpFrontendCmd {
         path_regex: Option<String>,
         #[clap(
             long = "path-equals",
-            help = "the frontend URL path should equal this regex"
+            help = "the frontend URL path should equal this value exactly, query string included"
         )]
         path_equals: Option<String>,
         #[clap(
@@ -1619,7 +1619,7 @@ pub enum HttpListenerCmd {
         back_timeout: Option<u32>,
         #[clap(
             long = "request-timeout",
-            help = "maximum time to receive a request since the connection started"
+            help = "maximum time to receive the head of an HTTP/1.1 request, in seconds"
         )]
         request_timeout: Option<u32>,
         #[clap(
@@ -1726,7 +1726,7 @@ pub enum HttpListenerCmd {
         connect_timeout: Option<u32>,
         #[clap(
             long = "request-timeout",
-            help = "maximum time to receive a complete request, in seconds"
+            help = "maximum time to receive the head of an HTTP/1.1 request, in seconds"
         )]
         request_timeout: Option<u32>,
 
@@ -1974,7 +1974,7 @@ pub enum HttpsListenerCmd {
         back_timeout: Option<u32>,
         #[clap(
             long = "request-timeout",
-            help = "maximum time to receive a request since the connection started"
+            help = "maximum time for the TLS handshake, then for the head of an HTTP/1.1 request, in seconds"
         )]
         request_timeout: Option<u32>,
         #[clap(
@@ -2076,7 +2076,7 @@ pub enum HttpsListenerCmd {
         connect_timeout: Option<u32>,
         #[clap(
             long = "request-timeout",
-            help = "maximum time to receive a complete request, in seconds"
+            help = "maximum time for the TLS handshake, then for the head of an HTTP/1.1 request, in seconds"
         )]
         request_timeout: Option<u32>,
 

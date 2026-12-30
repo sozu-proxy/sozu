@@ -3430,6 +3430,51 @@ mod tests {
         );
     }
 
+    /// A worker that has finished its soft stop will answer nothing: neither the query of
+    /// a client nor a protected change waits for it. One that drains is asked like the
+    /// others.
+    ///
+    /// TO SEE THIS RED: have `Server::is_worker_reachable`
+    /// (`crates/bin/src/command/server/workers.rs`) take any worker that is not
+    /// `RunState::Stopped`.
+    #[test]
+    fn a_worker_that_finished_its_soft_stop_is_not_asked_for_its_support() {
+        for has_finished in [false, true] {
+            let mut rig = rig(2);
+            for worker in rig.hub.server.workers.values_mut() {
+                let is_old = worker.id == 0;
+                worker.run_state = if is_old {
+                    RunState::Stopping
+                } else {
+                    RunState::Running
+                };
+            }
+            if has_finished {
+                rig.hub.server.scatter(
+                    RequestType::SoftStop(Default::default()).into(),
+                    Box::new(ReleaseTask::default()),
+                    Timeout::Default,
+                    Some(0),
+                );
+                rig.pump();
+                rig.workers[0].predates_protocol = true;
+            }
+
+            let (server, client) = rig.hub.get_client_mut(&rig.client).expect("the client");
+            begin_capability_query(server, client);
+            rig.pump();
+            assert_eq!(rig.final_status(), Some(ResponseStatus::Ok));
+            rig.begin(order(&[("Authorization", SECRET)]));
+            rig.pump();
+            let ended = rig.responses();
+            let ended = ended.iter().filter(|r| r.status() == ResponseStatus::Ok);
+            assert_eq!(ended.count(), 2, "{:?}", rig.responses());
+            let asked = rig.workers[0].sequence.contains(&"Query");
+            assert_eq!(asked, !has_finished);
+            assert!(rig.workers[1].held_values().is_some());
+        }
+    }
+
     #[test]
     fn the_capability_query_is_positive_only_when_every_worker_answers_and_changes_nothing() {
         let mut rig = rig(2);

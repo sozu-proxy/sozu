@@ -2970,7 +2970,7 @@ pub(crate) fn notify_ready() {
 /// `config` without the health check headers that come from files. A cold
 /// start also drops the health check of those clusters: no probe may exist
 /// before the protected change gives it its metadata and its values together.
-fn without_header_files(config: &Config, cold: bool) -> Config {
+pub(crate) fn without_header_files(config: &Config, cold: bool) -> Config {
     let mut stripped = config.clone();
     for cluster in stripped.clusters.values_mut() {
         let (health_check, files) = match cluster {

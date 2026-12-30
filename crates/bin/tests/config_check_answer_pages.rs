@@ -319,3 +319,44 @@ fn the_packaged_units_start_the_proxy_whatever_the_check_finds() {
         );
     }
 }
+
+/// A health check whose headers take their values from files is part of a valid
+/// configuration: the start reads the files itself, and `config check` opens none.
+///
+/// TO SEE THIS RED: give `config` itself to `generate_config_messages` in
+/// `check_answer_pages` (`crates/bin/src/ctl/mod.rs`). The cluster then yields no
+/// order, and the check refuses a file that the proxy loads.
+#[test]
+fn config_check_accepts_a_health_check_header_from_a_file() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    for (protocol, hostname) in [("http", ", hostname = \"app.test\""), ("tcp", "")] {
+        let output = config_check(
+            directory.path(),
+            &format!(
+                r#"
+[[listeners]]
+protocol = "{protocol}"
+address = "127.0.0.1:8080"
+
+[clusters.app]
+protocol = "{protocol}"
+frontends = [{{ address = "127.0.0.1:8080"{hostname} }}]
+backends = [{{ address = "127.0.0.1:1026" }}]
+
+[clusters.app.health_check]
+uri = "/health"
+
+[[clusters.app.health_check.headers]]
+name = "Authorization"
+value_file = "/run/secrets/sozu-probe-authorization"
+"#
+            ),
+            &[],
+        );
+        assert!(
+            output.status.success(),
+            "{protocol}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

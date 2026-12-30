@@ -9,6 +9,11 @@
 - `sozu upgrade` says why the new main process did not start when the new binary passes the check that opens the upgrade and can then not be executed, for instance because it is open for writing at that moment: `Could not start a new main process: could not execute /usr/bin/sozu: Text file busy (os error 26)`. It said `no byte left to read on the channel`, and a panic (`entered unreachable code`) followed the reason in the log. The running main process keeps serving in both cases.
 - The upgrade guide from 1.x no longer suggests `cp new-sozu /usr/bin/sozu` to install the new binary while Sōzu runs: `cp` cannot write over a binary that runs. It gives a rename instead.
 
+<!-- changelog-slot:order-after-worker-upgrade -->
+
+### Fixed
+
+- A command sent right after `sozu upgrade --worker` no longer fails because of the worker that was replaced. Between the end of its soft stop and the end of its process, that worker still received orders and answered none of them. A query then failed with `worker N closed before answering`, a protected health check was refused because `not every worker confirmed support`, and `sozu shutdown` reported a worker that failed to stop. The same holds for a command sent while `sozu shutdown` waits for the last workers. A command that the main process sends to the worker just before it reads that the soft stop is over can still fail, except the stop of the service.
 <!-- changelog-slot:cold-start-keeps-the-configuration -->
 
 ### Fixed
@@ -296,6 +301,15 @@
 ### Security
 
 - The command socket has its mode (`command_socket_mode`, `"0600"` by default) before it accepts a connection. Sōzu created it with the rights that its umask leaves, listened, and only then set the mode. For the few microseconds in between, a local account that the mode keeps out could connect if the umask of Sōzu let it write, and it kept its connection, with every right of a client of this socket. The usual umask, `0022`, which systemd gives to its services, lets nobody else write, so such an installation was not exposed. It took a umask of `0002` and an account of the group of the socket, or a umask of `0000`. The events socket (`events_socket`, new in this release) has its mode first too.
+
+<!-- changelog-slot:package-recipes -->
+
+### Fixed
+
+- The Arch recipe installs the configuration file of the packages, `os-build/config.toml`. It named a file that nothing provides, so `makepkg` could not end. It also takes the sources over `https`, because GitHub no longer serves `git://`, names `git` among what the build needs, and gives the licence of Sōzu, `AGPL-3.0-only`.
+- The RPM is built from the versions of `Cargo.lock` (`--locked`), as the archives, the Docker image and the Arch package are.
+- `sozu frontend http|https add`, `replace` and `remove` say in their help that `--path-equals` compares the path and its query string exactly: they called it a regex. `sozu listener http|https add` and `update` say that `--request-timeout` bounds the head of an HTTP/1.1 request, and the TLS handshake before it, not the whole request.
+- On crates.io, `sozu-client` and the three connectors link to the repository of Sōzu, where their code now is.
 
 <!-- changelog-slot:packages-without-test-hooks -->
 

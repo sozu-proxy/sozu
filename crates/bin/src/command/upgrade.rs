@@ -3588,9 +3588,12 @@ pub(crate) mod tests {
 
     /// Runs the `StopOldActivateNew` completion of `upgrade --worker 11` (new
     /// worker 12) over `responses` and returns the single terminal answer its
-    /// client receives. The arm reads no worker session, so no worker process
-    /// is registered.
-    fn finish_stop_old_activate_new(responses: Vec<(WorkerId, WorkerResponse)>) -> Response {
+    /// client receives, at the deadline if it `timed_out`. The arm reads no
+    /// worker session, so no worker process is registered.
+    fn finish_stop_old_activate_new(
+        timed_out: bool,
+        responses: Vec<(WorkerId, WorkerResponse)>,
+    ) -> Response {
         let mut hub = test_hub();
         let (channel, mut peer): (Channel<Response, Request>, Channel<Request, Response>) =
             Channel::generate_nonblocking(4096, 65536).expect("create client channels");
@@ -3619,7 +3622,7 @@ pub(crate) mod tests {
             responses,
         });
 
-        task.on_finish(&mut hub.server, &mut Some(&mut client), false);
+        task.on_finish(&mut hub.server, &mut Some(&mut client), timed_out);
 
         client.channel.handle_events(Ready::WRITABLE);
         client.channel.run().expect("client response should flush");
@@ -3640,18 +3643,21 @@ pub(crate) mod tests {
     /// for it. The client used to read "Upgrade successful".
     #[test]
     fn upgrade_worker_reports_an_old_worker_closing_before_its_soft_stop_as_a_failure() {
-        let response = finish_stop_old_activate_new(vec![
-            (
-                11,
-                worker_response(
-                    "UPGRADE-11-0",
-                    ResponseStatus::Failure,
-                    "worker 11 closed before answering",
+        let response = finish_stop_old_activate_new(
+            false,
+            vec![
+                (
+                    11,
+                    worker_response(
+                        "UPGRADE-11-0",
+                        ResponseStatus::Failure,
+                        "worker 11 closed before answering",
+                    ),
                 ),
-            ),
-            (12, worker_response("UPGRADE-12-1", ResponseStatus::Ok, "")),
-            (12, worker_response("UPGRADE-12-2", ResponseStatus::Ok, "")),
-        ]);
+                (12, worker_response("UPGRADE-12-1", ResponseStatus::Ok, "")),
+                (12, worker_response("UPGRADE-12-2", ResponseStatus::Ok, "")),
+            ],
+        );
 
         assert_eq!(
             response.status,
@@ -3675,18 +3681,21 @@ pub(crate) mod tests {
     /// reported as "finished activation of new worker".
     #[test]
     fn upgrade_worker_reports_a_failed_new_worker_activation_as_a_failure() {
-        let response = finish_stop_old_activate_new(vec![
-            (11, worker_response("UPGRADE-11-0", ResponseStatus::Ok, "")),
-            (12, worker_response("UPGRADE-12-1", ResponseStatus::Ok, "")),
-            (
-                12,
-                worker_response(
-                    "UPGRADE-12-2",
-                    ResponseStatus::Failure,
-                    "could not activate listener 127.0.0.1:8080",
+        let response = finish_stop_old_activate_new(
+            false,
+            vec![
+                (11, worker_response("UPGRADE-11-0", ResponseStatus::Ok, "")),
+                (12, worker_response("UPGRADE-12-1", ResponseStatus::Ok, "")),
+                (
+                    12,
+                    worker_response(
+                        "UPGRADE-12-2",
+                        ResponseStatus::Failure,
+                        "could not activate listener 127.0.0.1:8080",
+                    ),
                 ),
-            ),
-        ]);
+            ],
+        );
 
         assert_eq!(
             response.status,
@@ -3706,13 +3715,30 @@ pub(crate) mod tests {
         );
     }
 
+    /// The old worker can drain its sessions for longer than the client waits, after a
+    /// handoff in several messages. The client is never told that the upgrade succeeded.
+    ///
+    /// TO SEE THIS RED: in the `StopOldActivateNew` arm of `UpgradeWorkerTask::on_finish`,
+    /// do not look at `timed_out`.
+    #[test]
+    fn upgrade_worker_reports_an_old_worker_that_drains_at_the_deadline_as_a_failure() {
+        let response = finish_stop_old_activate_new(true, vec![]);
+
+        assert_eq!(response.status(), ResponseStatus::Failure, "{response:?}");
+        let reason = "worker 11 did not confirm completion of its soft stop";
+        assert!(response.message.contains(reason), "{response:?}");
+    }
+
     #[test]
     fn upgrade_worker_reports_success_when_both_workers_answer_ok() {
-        let response = finish_stop_old_activate_new(vec![
-            (11, worker_response("UPGRADE-11-0", ResponseStatus::Ok, "")),
-            (12, worker_response("UPGRADE-12-1", ResponseStatus::Ok, "")),
-            (12, worker_response("UPGRADE-12-2", ResponseStatus::Ok, "")),
-        ]);
+        let response = finish_stop_old_activate_new(
+            false,
+            vec![
+                (11, worker_response("UPGRADE-11-0", ResponseStatus::Ok, "")),
+                (12, worker_response("UPGRADE-12-1", ResponseStatus::Ok, "")),
+                (12, worker_response("UPGRADE-12-2", ResponseStatus::Ok, "")),
+            ],
+        );
 
         assert_eq!(response.status, ResponseStatus::Ok as i32, "{response:?}");
         assert_eq!(
