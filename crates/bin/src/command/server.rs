@@ -2891,9 +2891,9 @@ impl Server {
     /// stopped replacements with usable command channels if they may still
     /// serve. Stopped, never-activated batched replacements go straight to
     /// the process exit check in `StopTask::on_finish`
-    /// (`crates/bin/src/command/requests.rs`). Any other order, targeted or not, needs a
-    /// worker that still takes orders (`WorkerSession::takes_orders`,
-    /// `crates/bin/src/command/sessions.rs`).
+    /// (`crates/bin/src/command/requests.rs`). Any other order, one to stop that names its
+    /// worker included, needs a worker that still takes orders
+    /// (`WorkerSession::takes_orders`, `crates/bin/src/command/sessions.rs`).
     pub fn scatter_on(
         &mut self,
         request: Request,
@@ -2923,8 +2923,8 @@ impl Server {
                         && !worker.exit_is_confirmed()
                         && Self::command_channel_open(worker)
                 }
-                // One that has finished is asked too, whatever else it is spared: its
-                // process may be there. The end of its channel is its answer
+                // One that has finished is asked too, though it is asked nothing else:
+                // its process may be there. The end of its channel is its answer
                 // (`CommandHub::fail_in_flight_requests_of_worker`).
                 None => worker.run_state != RunState::Stopped,
             },
@@ -6788,6 +6788,75 @@ pub(super) mod tests {
             let answer = client_peer.read_message().expect("the query is over");
             assert_eq!(answer.status(), ResponseStatus::Ok, "{answer:?}");
         }
+    }
+
+    /// A worker says at once that its soft stop is in progress. It then drains, and still
+    /// takes every order.
+    ///
+    /// TO SEE THIS RED: in `WorkerSession::heed_stop_answer`
+    /// (`crates/bin/src/command/sessions.rs`), do not look at the status.
+    #[test]
+    fn a_worker_whose_soft_stop_is_in_progress_still_takes_orders() {
+        use sozu_command_lib::proto::command::QueryClustersHashes;
+
+        let mut fixture = upgrade_readiness_fixture();
+        let hub = &mut fixture.hub;
+        next_listener_handoff_order(hub, &mut fixture._new_side);
+        hub.handle_worker_response(8, status_answer(&fixture.readiness_id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+        let farewell = next_listener_handoff_order(hub, &mut fixture.old_side);
+        hub.handle_worker_response(7, WorkerResponse::processing(&farewell.id));
+        assert!(hub.server.is_worker_reachable(7));
+
+        let (token, _client) = register_observable_client(hub);
+        let (server, client) = hub.get_client_mut(&token).expect("client");
+        let query = RequestType::QueryClustersHashes(QueryClustersHashes {});
+        server.handle_client_request(client, query.to_owned().into());
+        let asked = next_listener_handoff_order(hub, &mut fixture.old_side);
+        assert_eq!(asked.content.request_type, Some(query));
+
+        hub.handle_worker_response(7, WorkerResponse::ok(&farewell.id));
+        assert!(!hub.server.is_worker_reachable(7));
+    }
+
+    /// A worker that has finished its stop did not do what it was asked before, and did
+    /// not read: only the orders to stop end with `Ok`.
+    ///
+    /// TO SEE THIS RED: in `CommandHub::fail_in_flight_requests_of_worker`
+    /// (`crates/bin/src/command/server/workers.rs`), answer `Ok` to every order of a
+    /// worker that has finished.
+    #[test]
+    fn an_order_that_a_finished_worker_left_unread_fails() {
+        let mut fixture = upgrade_readiness_fixture();
+        let hub = &mut fixture.hub;
+        next_listener_handoff_order(hub, &mut fixture._new_side);
+        hub.handle_worker_response(8, status_answer(&fixture.readiness_id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+        let farewell = next_listener_handoff_order(hub, &mut fixture.old_side);
+
+        let (token, mut client_peer) = register_observable_client(hub);
+        let (server, client) = hub.get_client_mut(&token).expect("client");
+        let change = RequestType::AddCluster(Cluster {
+            cluster_id: "red".to_owned(),
+            ..Default::default()
+        });
+        server.handle_client_request(client, change.into());
+        next_listener_handoff_order(hub, &mut fixture.old_side);
+        let to_new = next_listener_handoff_order(hub, &mut fixture._new_side);
+        hub.handle_worker_response(8, WorkerResponse::ok(&to_new.id));
+        hub.handle_worker_response(7, WorkerResponse::ok(&farewell.id));
+        hub.on_worker_channel_closed(&fixture.old_token, 7);
+
+        hub.finish_ready_tasks(Instant::now());
+        flush_client_responses(hub, token, &mut client_peer);
+        let progress = client_peer.read_message().expect("the change is accepted");
+        assert_eq!(progress.status(), ResponseStatus::Processing);
+        let answer = client_peer.read_message().expect("the change is over");
+        assert_eq!(answer.status(), ResponseStatus::Failure, "{answer:?}");
+        assert!(
+            answer.message.contains("worker 7 closed before answering"),
+            "{answer:?}"
+        );
     }
 
     /// The old worker of an upgrade that has finished exits without an answer to the stop

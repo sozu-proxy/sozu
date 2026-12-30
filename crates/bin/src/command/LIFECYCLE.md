@@ -116,13 +116,16 @@ turn:
   `WorkerSession::takes_orders` (`crates/bin/src/command/sessions.rs`) is false:
   neither a broadcast, nor an order for this worker, nor a phase of a protected
   health check change is sent to it, and nobody counts on its answer. A worker that
-  drains still takes them all. An order to stop is the exception: it goes to each
-  worker that is not `Stopped`, because nothing proves yet that its process is gone.
+  drains still takes them all. The stop of the whole service is the exception:
+  it also goes to a marked worker, unless its session is already `Stopped`, because
+  nothing proves yet that its process is gone. A stop for one worker, the last step of an
+  `upgrade --worker`, is not sent to a marked one.
   When the marked worker closes its channel, the orders to stop that it left
   unanswered end with `Ok`, and any other with a failure. An order that was already
   written to the worker, or waited in its queue, when the main read the `Ok` thus still
   fails. A main upgrade hands the ids of the orders to stop over, so the new main
-  recognises an answer that it reads itself. It does not hand the mark over: until the
+  recognises an answer that it reads itself, unless the old main is a version that hands
+  no ids over. It does not hand the mark over: until the
   new main sees the end of the channel, a worker that the old one had marked gets orders
   again, and they fail. A protected health check change that is under way when one of its
   workers finishes fails, as it does when that worker dies.
