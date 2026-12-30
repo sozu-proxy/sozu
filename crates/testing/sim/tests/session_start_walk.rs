@@ -10,7 +10,9 @@
 //! # What must hold
 //!
 //! 1. **Stages.** Once no event is left, a session is in the stage that the bytes of its
-//!    client call for, and it read all of them. It is never ahead of them.
+//!    client call for, and it read all of them. It is never ahead of them. It is behind
+//!    them in one case: it stays in the handshake as long as its client has no room for the
+//!    end of it, and only then.
 //! 2. **Nothing is lost on the way.** However its bytes are cut, a client gets the answer
 //!    to its request. The backend is called once, after the head of the request, and it is
 //!    told the addresses that the PROXY header gives.
@@ -21,6 +23,7 @@
 //!    way.
 //! 4. **Time.** A client without a request has `request_timeout`. That time runs from the
 //!    accept, or from the end of the handshake, whatever comes before the request. The
+//!    handshake ends once Sōzu wrote all of it: until then the first of these times runs. The
 //!    session stays longer only for its last word: a page that its client takes slowly, or
 //!    what the client still sends behind that page.
 //! 5. **A session closes for a reason**: a client that left, that was wrong or that was
@@ -40,9 +43,9 @@
 //! so it learns only then that the connection broke. A session that has ended its side
 //! drops what its client still sends, whatever it is.
 //!
-//! The tickets of TLS 1.3 that a socket has no room for leave with the next thing that
-//! Sōzu says. When that is the end of an idle client of HTTP/2, this one stays for as long
-//! again. The sockets of Linux always have room for them.
+//! A client of TLS 1.3 that has no room for its tickets waits for its answer until it makes
+//! some. When its time ends before, it is closed without a word, though it asked in time.
+//! The sockets of Linux always have room for them.
 //!
 //! # What it does not see
 //!
@@ -1306,9 +1309,6 @@ struct Session {
     since: Duration,
     /// When it came to its last stage.
     began: Duration,
-    /// Whether its socket had no room for the tickets behind its handshake. They leave
-    /// with the next thing that it says.
-    owes_tickets: bool,
     /// When it sent its settings to a client of HTTP/2, which has to acknowledge them.
     settings: Option<Duration>,
     /// When it was last given an event, or a timer that did not close it.
@@ -1439,6 +1439,7 @@ struct Worker {
 const JOINED: &str = "the bytes behind a PROXY header came with it";
 const EARLY: &str = "a request came with the end of the handshake";
 const ASKED_AGAIN: &str = "a proxy asked for a second ClientHello";
+const UNFINISHED: &str = "a session waits for room to write the end of its handshake";
 const PIECES: &str = "a session waits for the rest of an HTTP/2 preface";
 const HURRIED: &str = "a client ended its stream with the end of its handshake";
 const LEFT: &str = "a client that ended its stream got its answer";
@@ -1537,7 +1538,6 @@ impl Worker {
             stage,
             since: now,
             began: now,
-            owes_tickets: false,
             settings: None,
             served: now,
             spoke: now,
@@ -1716,7 +1716,6 @@ impl Worker {
             session.began = now;
             if before.stage == Stage::Handshake {
                 session.since = now;
-                session.owes_tickets = view.waits_for_room;
             }
             match (&service.tls, client.http2) {
                 (Some(_), true) => expected.push(names::http::ALPN_H2),
@@ -1733,7 +1732,7 @@ impl Worker {
             None => session.since + self.request_timeout,
         };
         let speaks_http2 = client.http2 && session.stage == Stage::Http;
-        if client.greeting.is_some_and(|end| view.read >= end) {
+        if speaks_http2 && client.greeting.is_some_and(|end| view.read >= end) {
             session.settings.get_or_insert(now);
         }
         let is_settled = client.settings.is_some_and(|end| before.read >= end);
@@ -1768,9 +1767,9 @@ impl Worker {
         }
         if is_late && stage.is_some() && session.called.is_none() {
             // After its time, a session stays to write what its client has no room for, or
-            // makes room for at that very moment, and the tickets that it owes. It also stays
-            // to read what still comes behind its last word. It has as long again.
-            let had_more = before.waits || before.news || session.owes_tickets;
+            // makes room for at that very moment. It also stays to read what still comes
+            // behind its last word. It has as long again.
+            let had_more = before.waits || before.news;
             let is_slow = view.waits_for_room || (had_more && view.written > before.written);
             assert!(
                 session.stage == Stage::Http && (is_slow || view.send_ended),
@@ -1781,7 +1780,6 @@ impl Worker {
         if view.written > before.written {
             session.spoke = now;
         }
-        session.owes_tickets &= enters_http || view.written == before.written;
 
         let fault = client.hinted(arrived);
         let is_broken = fault.is_some_and(Fault::breaks);
@@ -1825,7 +1823,7 @@ impl Worker {
             };
             let excuse = if is_late {
                 Some((LATE, late))
-            } else if let Some(fault @ Fault::NotHttp) = wrong {
+            } else if let (Stage::Http, Some(fault @ Fault::NotHttp)) = (session.stage, wrong) {
                 Some((WRONG, Some(fault.told(client.http2))))
             } else if session.called.is_none() && is_stopping && client.http2 {
                 Some((STOPPED, None))
@@ -1961,7 +1959,15 @@ impl Worker {
             let view = self.network.connection(client.id);
             let arrived = client.sent;
             let sleeps = format!("client {who} sleeps: {session:?}, {client:?}, {view:?}");
-            let due = client.stage(arrived, service);
+            let mut due = client.stage(arrived, service);
+            // Its client said all of its handshake, and has no room for the end of the other
+            // side. `Secured` checks that a session goes on only once that is written.
+            let is_said = client.handshake.is_some_and(|end| arrived >= end);
+            let is_unfinished = is_said && session.stage == Stage::Handshake && view.waits_for_room;
+            if is_unfinished {
+                due = Stage::Handshake;
+                sometimes!(true, UNFINISHED);
+            }
             assert_eq!(session.stage, due, "{sleeps}");
             let is_excused = session.excuse.is_some() || client.hinted(arrived).is_some();
             // The sniff looks at the bytes, and leaves them where they are. A flight of the
@@ -1974,9 +1980,14 @@ impl Worker {
             assert!(!client.reset, "{sleeps}, and it is gone");
             let shown = client.shown(arrived);
             // A session does not open what comes behind its own end, nor, with HTTP/1.1, what
-            // comes behind a request before it answered.
-            let is_busy = !client.http2 && is_answering && view.waits_for_room;
-            let is_closed_to = |fault: Fault| fault.breaks() && (view.send_ended || is_busy);
+            // comes behind a request before it answered. It refuses a protocol at the end of the
+            // handshake.
+            let is_busy = is_unfinished && client.shown(view.read).is_none()
+                || !client.http2 && is_answering && view.waits_for_room;
+            let is_closed_to = |fault: Fault| match fault {
+                Fault::OnlyHttp2 => is_unfinished,
+                _ => fault.breaks() && (view.send_ended || is_busy),
+            };
             assert!(
                 shown.is_none_or(|fault| fault == Fault::NotHttp || is_closed_to(fault)),
                 "{sleeps}, and it is wrong"
@@ -1986,7 +1997,8 @@ impl Worker {
                 !client.ended || is_whole || is_excused || view.waits_for_room,
                 "{sleeps}, and it left"
             );
-            let has_asked = client.head.is_some_and(|end| view.read >= end) && shown.is_none();
+            let has_head = client.head.is_some_and(|end| view.read >= end);
+            let has_asked = due == Stage::Http && has_head && shown.is_none();
             assert!(
                 !has_asked || is_excused || session.called.is_some(),
                 "{sleeps}, and no backend is called"
@@ -2009,8 +2021,9 @@ impl Worker {
         let world = self.world.borrow();
         for (who, session) in &self.live {
             let client = &world.clients[who];
-            // It hears a page as soon as the proxy knows enough.
+            // It hears a page as soon as the proxy knows enough, once it speaks HTTP.
             let is_told = session.excuse.is_some() || client.hinted(client.sent).is_some();
+            let is_told = is_told && session.stage == Stage::Http;
             let deadline = match session.called {
                 Some(_) => session.served + LONG,
                 None if is_told => session.served + self.request_timeout.max(SETTINGS_TIMEOUT),
@@ -2336,6 +2349,7 @@ impl Model for Worker {
             JOINED,
             EARLY,
             ASKED_AGAIN,
+            UNFINISHED,
             PIECES,
             HURRIED,
             LEFT,

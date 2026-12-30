@@ -512,7 +512,8 @@ upgrades only once rustls has nothing left to write (`TlsHandshake::writable`).
 The mux frontend starts without WRITABLE interest, so a flight that found the
 send buffer full would stay in rustls: until `request_timeout` with TLS 1.2,
 whose client usually sends nothing before it has that `Finished`, and until the
-next write with TLS 1.3.
+next write with TLS 1.3. `request_timeout`, counted from the accept, bounds this
+wait.
 
 At the upgrade, `upgraded_frontend_events` (`crates/lib/src/https.rs`) arms the
 mux frontend for WRITABLE, and for READABLE only when the handshake still held
