@@ -66,7 +66,7 @@ use crate::command::{
     },
     tasks::{
         DefaultGatherer, ElapsedSnapshot, Gatherer, GatheringTask, TaskRestoreTiming, TaskSnapshot,
-        TaskSnapshotError, TaskSnapshotTiming, Timeout,
+        TaskSnapshotError, TaskSnapshotTiming, Timeout, parse_scatter_request_id,
     },
     upgrade::upgrade_worker,
 };
@@ -301,6 +301,10 @@ pub(crate) struct WorkerTaskSnapshot {
     /// after a change: the order then counts as one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) runtime_only: bool,
+    /// There for an [`UndoTask`] only: what its `silent` holds. A main process that does
+    /// not know the field takes the undo for an order whose client left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) undo_on_silent: Option<BTreeSet<(WorkerId, usize)>>,
 }
 
 #[cfg(test)]
@@ -358,6 +362,11 @@ impl RequestTaskSnapshot {
                 reload: None,
                 notify_ready: false,
             }),
+            Self::Worker(mut snapshot) if snapshot.undo_on_silent.is_some() => Box::new(UndoTask {
+                silent: snapshot.undo_on_silent.take().unwrap_or_default(),
+                gatherer: snapshot.gatherer,
+                started_at: snapshot.started_at.restore(timing)?,
+            }),
             Self::Worker(snapshot) => {
                 let WorkerTaskSnapshot {
                     client_token,
@@ -371,6 +380,7 @@ impl RequestTaskSnapshot {
                     author,
                     rollback_ticket,
                     runtime_only,
+                    undo_on_silent: _,
                 } = *snapshot;
                 Box::new(WorkerTask {
                     client_token: Token(client_token),
@@ -5824,6 +5834,7 @@ impl GatheringTask for WorkerTask {
                 author: self.author.clone(),
                 rollback_ticket: self.rollback_ticket,
                 runtime_only: self.runtime_only,
+                undo_on_silent: None,
             })),
         )))
     }
@@ -5915,18 +5926,19 @@ impl GatheringTask for WorkerTask {
         // answers nothing at all) — revert the main process's own state with the
         // precomputed inverse. A mixed result (`ok > 0`) is deliberately left
         // as-is to avoid diverging the main process from the workers that did
-        // accept. See [`should_rollback_fanout`] for both triggers and for the
-        // accepted late-`Ok` residual on the timeout path. The order always
-        // settles its claim on the ledger, kept or reverted: a newer order on
+        // accept. See [`should_rollback_fanout`] for both triggers. The workers
+        // that did not answer in time are told to undo the order, which they may
+        // still apply. The order always settles its claim on the ledger, kept or reverted: a newer order on
         // the same object may still be in flight, and then this revert waits
         // for it and runs after its own, newest first.
         let revert = should_rollback_fanout(timed_out, expected, ok, errors);
         let mut undone = Vec::new();
-        for mut unwound in
-            server
-                .rollbacks
-                .settle_order(self.rollback_ticket, self.rollback.as_ref(), revert)
-        {
+        for mut unwound in server.rollbacks.settle_order(
+            self.rollback_ticket,
+            self.rollback.as_ref(),
+            revert,
+            &self.gatherer.silent,
+        ) {
             let note = unwound.note();
             match server.state.undo(&unwound.inverse) {
                 // Counts only, never request content: a `RequestHttpFrontend`
@@ -6017,18 +6029,25 @@ fn failure_of(mut answers: Vec<String>, gatherer: &DefaultGatherer, timed_out: b
 
 /// The main process state no longer holds the orders of `undone`, which nobody
 /// acknowledged. Undo each one, in the same order, on the workers that got it from
-/// that state.
+/// that state, and on those that had not answered it: the undo reaches these behind the
+/// order, on the same channel.
 fn undo_on_carriers(server: &mut Server, undone: Vec<Unwind>) {
-    if undone.iter().all(|unwound| unwound.carriers.is_empty()) {
+    let is_nowhere = |unwound: &Unwind| unwound.carriers.is_empty() && unwound.silent.is_empty();
+    if undone.iter().all(is_nowhere) {
         return;
     }
+    let silent = (undone.iter().enumerate())
+        .flat_map(|(index, unwound)| unwound.silent.iter().map(move |worker| (*worker, index)))
+        .collect();
     let task = UndoTask {
         gatherer: DefaultGatherer::default(),
         started_at: server.now(),
+        silent,
     };
     let task = server.new_task(Box::new(task), Timeout::Default);
     for (index, unwound) in undone.into_iter().enumerate() {
-        server.scatter_on_workers(unwound.inverse.request, task, index, &unwound.carriers);
+        let workers = [unwound.carriers, unwound.silent].concat();
+        server.scatter_on_workers(unwound.inverse.request, task, index, &workers);
     }
 }
 
@@ -6038,6 +6057,22 @@ fn undo_on_carriers(server: &mut Server, undone: Vec<Unwind>) {
 struct UndoTask {
     gatherer: DefaultGatherer,
     started_at: Instant,
+    /// The workers that had not answered an order, with the index of its undo here. Such
+    /// a worker may refuse the order as well, and then has nothing to undo.
+    silent: BTreeSet<(WorkerId, usize)>,
+}
+
+impl UndoTask {
+    /// How many workers refused an undo because they do not have the order.
+    fn had_nothing_to_undo(&self) -> usize {
+        let is_of_silent = |response: &WorkerResponse| {
+            parse_scatter_request_id(&response.id)
+                .is_some_and(|(worker, _, index)| self.silent.contains(&(worker, index)))
+        };
+        (self.gatherer.responses.iter())
+            .filter(|(_, response)| response.is_failure() && is_of_silent(response))
+            .count()
+    }
 }
 
 impl GatheringTask for UndoTask {
@@ -6066,6 +6101,7 @@ impl GatheringTask for UndoTask {
                 rollback_ticket: None,
                 // The state holds the revert already.
                 runtime_only: true,
+                undo_on_silent: Some(self.silent.clone()),
             })),
         )))
     }
@@ -6082,11 +6118,12 @@ impl GatheringTask for UndoTask {
             expected_responses,
             ..
         } = self.gatherer;
-        if timed_out || errors > 0 {
+        let undone = ok + self.had_nothing_to_undo();
+        if undone < expected_responses {
             warn!(
-                "rollback: {} of {} orders were not undone on the workers that started with them \
-                 (errors={}, timed_out={})",
-                expected_responses.saturating_sub(ok),
+                "rollback: {} of the {} undos sent to the workers that may hold the orders were \
+                 not confirmed (errors={}, timed_out={})",
+                expected_responses - undone,
                 expected_responses,
                 errors,
                 timed_out
@@ -12620,6 +12657,7 @@ mod upgrade_task_snapshot_tests {
                         errors: 2,
                         responses: Vec::new(),
                         expected_responses: 4,
+                        silent: Vec::new(),
                     },
                     main_process_response: Some(ResponseContent::default()),
                 }),

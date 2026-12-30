@@ -288,6 +288,10 @@ refused listener. For the others:
 | the workers that had to answer it died    | kept               | kept          |
 | a worker did not answer it in time        | kept               | undone        |
 
+What is undone is also undone on the workers that did not answer in time. A slow worker
+applies the entry late, then removes it. It therefore stops serving the entries of
+`saved_state` that the main process has forgotten.
+
 An entry that is kept goes to the worker that replaces a dead one. The log counts them:
 `kept entries that no worker confirmed: <number>`. Two things follow:
 
@@ -1723,10 +1727,10 @@ Two timeouts can expire during the pause:
   before you run it again.
 - `worker_timeout`, 10 seconds by default. With a value of 1 or 2 seconds, the
   order can fail with `did not answer in time`. If no worker answered in time, the
-  main process forgets the listener, although the workers add it late: run the
-  command again. If at least one did, it keeps the listener, and a second command
-  fails with `already exists`: look at `sozu listener list` first. The upgrade of a
-  worker can fail too. Keep the default if you use HTTPS.
+  main process forgets the listener, and the workers, which add it late, then remove
+  it: run the command again. If at least one did, it keeps the listener, and a second
+  command fails with `already exists`: look at `sozu listener list` first. The upgrade
+  of a worker can fail too. Keep the default if you use HTTPS.
 
 ##### ALPN matching
 
@@ -4925,9 +4929,10 @@ the worker, and that is not always the order of the configuration file:
   it was, ahead of the rules added after it. A worker that refuses the removal
   does the same. It refuses it when its router does not hold the rule, because
   the last listener of the address was removed for example, and the rule is in
-  its place again once a listener is added back. A worker that started between
-  the removal and its failure is the exception: it started without the rule,
-  then gets it last, and keeps it there until it is replaced.
+  its place again once a listener is added back. Two workers are the exception:
+  one that started between the removal and its failure, without the rule, and one
+  that only did the removal once its time was over. Each then gets the rule last,
+  and keeps it there until it is replaced.
 
 Keep overlapping `PRE` rules, and overlapping `POST` rules, mutually exclusive, or
 give them a `priority`, rather than relying on their order.
@@ -7608,8 +7613,9 @@ Negotiated cipher suite (rustls):
 Emitted by the rustls handshake driver at `crates/lib/src/protocol/rustls.rs`. Failure
 counters sit next to the tiered log emission in `log_handshake_error` so every
 `warn!`/`error!`/`debug!` about a broken handshake also bumps the matching
-counter. The histogram is recorded at the moment the handshake transitions out
-of `is_handshaking()` (both through the `readable` and `writable` exit paths).
+counter. The histogram is recorded when the session leaves the handshake: rustls
+says that it is complete, and its last flight is written (both through the
+`readable` and `writable` exit paths).
 
 | Metric                                                 | Type    | Scope | Description                                                                                                                                                                                                                   |
 | ------------------------------------------------------ | ------- | ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -7625,7 +7631,7 @@ of `is_handshaking()` (both through the `readable` and `writable` exit paths).
 | `tls.handshake.failed.decrypt_error`                   | counter | proxy | Record failed to decrypt (`DecryptError`) — almost always an attack or a broken middlebox. Logged at `warn!`.                                                                                                                 |
 | `tls.handshake.failed.no_certificates_present`         | counter | proxy | mTLS: peer sent an empty Certificate message (`NoCertificatesPresented`). Logged at `warn!`.                                                                                                                                  |
 | `tls.handshake.failed.other`                           | counter | proxy | Catch-all for local/config/provider failures (`General`, `Other`, `EncryptError`, `FailedToGetRandomBytes`, CRL errors, future rustls variants). Logged at `error!` — these indicate a server-side problem, not a bad client. |
-| `tls.handshake_ms`                                     | time    | proxy | Wall-clock duration in milliseconds from the first TLS byte observed on the socket to the handshake leaving `is_handshaking()`. Histogram — not a counter — so alert rules should use quantiles.                              |
+| `tls.handshake_ms`                                     | time    | proxy | Wall-clock duration in milliseconds from the first TLS byte observed on the socket to the end of the handshake, its last flight written. Histogram — not a counter — so alert rules should use quantiles.                              |
 
 #### TLS certificate expiration
 

@@ -324,6 +324,37 @@ goes at a time and the next one measures the latest commit, so when several merg
 the commits in between have no measure: their run is `cancelled`. A regression then shows on the first measured commit
 after it, together with the changes of the commits that were left out.
 
+### Jobs that need a GitHub-hosted VM
+
+The self-hosted runners (label `clever-sozu`) give a job neither `sudo` nor a user namespace. The jobs below need one
+or both, so they run on `ubuntu-latest`. The comment "Where a job runs" in `.github/workflows/ci.yml` covers the
+other jobs of that workflow.
+
+**`proc-observer-e2e` and `proc-observer-full`** run four suites over the nine cells:
+`crates/bin/tests/upgrade_fd_inheritance_e2e.rs`, `crates/bin/tests/mutable_commands_runtime_e2e.rs`,
+`crates/bin/tests/protected_health_check_refusal_e2e.rs` and
+`crates/bin/tests/main_upgrade_compatibility_matrix_e2e.rs`. The cases that start a published release run in the
+`crypto-ring` cell only. These suites read `/proc/<main pid>/...` of the main process,
+which is non-dumpable, so only root of a user namespace can read it. Cargo compiles as the runner user, and each
+compiled test executable then runs through
+`sudo setpriv --reuid <uid> --regid <gid> --clear-groups --inh-caps +sys_admin --ambient-caps +sys_admin unshare --user --map-root-user -- <executable>`,
+in three stages:
+
+1. `setpriv` switches from root to the runner's UID and GID and keeps one capability, `CAP_SYS_ADMIN`. Ubuntu's
+   AppArmor policy lets an unconfined process that holds it create a user namespace.
+2. `unshare` creates that namespace and maps the runner, and no other user, to its root. The files the runner owns
+   stay reachable, and `CAP_SYS_ADMIN` is lost in the initial namespace. Under a bare `sudo`,
+   `--map-current-user` would map the root of the machine instead, and the test could not reach the files of the runner.
+3. The test runs as root of the namespace, with capabilities that are valid only there, such as `CAP_SYS_PTRACE`.
+
+Before any Cargo command, the step `Probe the observer user namespace boundary` runs a small script through the same
+wrapper. The script checks that it has UID and GID 0, that each of its two ID maps holds the runner's ID alone, and
+that it can create a nested user namespace, as some of the tests do. If a check fails, the job fails: nothing is
+skipped and there is no fallback.
+
+**`systemd-hardening`** runs `os-build/systemd/test-hardening.sh`, which installs the packaged units with the
+`hardening.conf` drop-in and drives them with `systemctl`. That needs `sudo` and a machine that systemd booted.
+
 ### Targeted runs
 
 ```bash
@@ -614,8 +645,8 @@ bytes of each record, since the proxy can read none before the whole record is t
 `session_start_walk.rs` has what comes before the first request of an HTTP or HTTPS
 session. Each client knows where its PROXY header, its handshake and its request end,
 and from which byte on it is wrong. So the harness can ask after every call whether the
-session is in the stage that the bytes call for, and whether a client that was wrong or
-late was told so. A client may also break its TLS connection, with a damaged record or
+session is in the stage that the bytes call for, or waits for room to write the end of
+its handshake, and whether a client that was wrong or late was told so. A client may also break its TLS connection, with a damaged record or
 an alert, anywhere up to the answer: that has to close the session at once.
 
 All three also tell the worker to stop (`EventLoop::stop`) in the middle of a header, a
@@ -999,11 +1030,15 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   its accepted protocol and temporary log path from its invocation path.
   Keep its Git executable bit and the protocol-2/3 assertions intact so the
   tests can run in parallel without an inherited writer for the fixture.
-  A process-level test in `crates/bin/tests/` that needs its own copy of the
-  binary, or a script in its place, makes it with `install_executable`
+  A test of the `sozu` crate that needs its own copy of the binary, or a
+  script in its place, makes it with `install_executable`
   (`crates/bin/tests/support/mod.rs`), whose child process does the writing.
   `std::fs::copy` and `std::fs::write` do not give a file that can be
   executed safely.
+- **Shut a listening socket down before expecting its port to be closed.** A
+  fork inherits listening sockets too, and the port stays open until the
+  child's `exec`, whatever the test drops. `shutdown` acts on the socket
+  itself, so it stops listening for every process that holds it.
 - **Always drain with a `loop_read_*` helper when asserting on TCP responses.** A
   single `read()` sees one TCP segment under load — your assertion races the
   network. Use the looping readers (`Client::receive_until_eof`,

@@ -2301,12 +2301,16 @@ impl CommandHub {
         self.server.task_table.put_back(task);
     }
 
-    fn handle_finishing_task(&mut self, task_id: TaskId, task: TaskContainer, timed_out: bool) {
+    fn handle_finishing_task(&mut self, task_id: TaskId, mut task: TaskContainer, timed_out: bool) {
         debug!(
             "Task {}: {:?}",
             if timed_out { "timeout" } else { "finish" },
             task
         );
+        if timed_out {
+            let gatherer = task.job.get_gatherer();
+            self.server.task_table.workers_silent(task_id, gatherer);
+        }
         let client = &mut task
             .job
             .client_token()
@@ -3557,12 +3561,16 @@ impl Debug for Server {
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/mod.rs"]
+mod test_support;
+
+#[cfg(test)]
 pub(super) mod tests {
     use std::{net::Shutdown, os::fd::IntoRawFd};
 
     use mio::unix::SourceFd;
 
-    use super::{workers::SPAWN_RETRY_INTERVAL, *};
+    use super::{test_support::install_executable, workers::SPAWN_RETRY_INTERVAL, *};
     use crate::{
         command::{
             sessions::OptionalClient,
@@ -4646,9 +4654,10 @@ pub(super) mod tests {
         hub.server.config.worker_timeout = 1;
         let dir = tempfile::tempdir().expect("could not create fake worker directory");
         let executable = dir.path().join("fake-sozu-worker");
-        std::fs::write(&executable, "#!/bin/sh\nexec sleep 30\n")
+        let script = dir.path().join("fake-sozu-worker.txt");
+        std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n")
             .expect("could not write fake worker executable");
-        std::fs::set_permissions(&executable, Permissions::from_mode(0o755))
+        install_executable(&script, &executable)
             .expect("could not make fake worker executable runnable");
         hub.server.executable_path = executable.to_string_lossy().into_owned();
 
@@ -4939,10 +4948,11 @@ pub(super) mod tests {
 
             let dir = tempfile::tempdir().expect("worker wrapper directory");
             let wrapper = dir.path().join("worker");
+            let script = dir.path().join("worker.txt");
             let executable = std::env::current_exe().expect("test executable");
             let executable = executable.to_string_lossy().replace('\'', "'\"'\"'");
             std::fs::write(
-                &wrapper,
+                &script,
                 format!(
                     "#!/bin/sh\nexport SOZU_TEST_LEGACY_WORKER_ARGS=\"$*\"\nexec '{executable}' --exact {}\n",
                     concat!(module_path!(), "::legacy_replacement_denies_incomplete_fanout")
@@ -4952,8 +4962,7 @@ pub(super) mod tests {
                 ),
             )
             .expect("write worker wrapper");
-            std::fs::set_permissions(&wrapper, Permissions::from_mode(0o755))
-                .expect("make worker wrapper executable");
+            install_executable(&script, &wrapper).expect("make worker wrapper executable");
             hub.server.executable_path = wrapper.to_string_lossy().into_owned();
             let (upgrade_client, _upgrade_peer) = register_observable_client(&mut hub);
             let (mut source_peer, source_scm, scm_peer) = listener_handoff_test_worker(&mut hub);
@@ -7255,10 +7264,11 @@ pub(super) mod tests {
         .expect("worker configuration");
         let dir = tempfile::tempdir().expect("worker wrapper directory");
         let wrapper = dir.path().join("worker");
+        let script = dir.path().join("worker.txt");
         let executable = std::env::current_exe().unwrap();
         let executable = executable.to_string_lossy().replace('\'', "'\"'\"'");
         std::fs::write(
-            &wrapper,
+            &script,
             format!(
                 "#!/bin/sh\nexport SOZU_TEST_PAUSED_WORKER_ARGS=\"$*\"\nexec '{executable}' --exact {}\n",
                 concat!(module_path!(), "::reversible_activation_timeout_preserves_consumed_tcp_and_udp")
@@ -7268,7 +7278,7 @@ pub(super) mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&wrapper, Permissions::from_mode(0o755)).unwrap();
+        install_executable(&script, &wrapper).unwrap();
         hub.server.executable_path = wrapper.to_string_lossy().into_owned();
 
         let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -12521,6 +12531,7 @@ pub(super) mod tests {
                             rollback: None,
                             author: None,
                             rollback_ticket: None,
+                            undo_on_silent: None,
                             runtime_only: true,
                         },
                     )),
@@ -12810,8 +12821,10 @@ pub(super) mod tests {
             "reverting A cannot bring the frontend back: B removed it"
         );
 
-        // Sweep 2: B runs out of time as well. Both orders are over.
+        // Sweep 2: B runs out of time as well. Both orders are over. In sweep 3, so are
+        // their undos, which the worker does not answer either.
         hub.finish_ready_tasks(deadline_b + Duration::from_secs(1));
+        hub.finish_ready_tasks(deadline_b + Duration::from_secs(100));
         assert!(
             hub.tasks.is_empty() && hub.server.queued_tasks.is_empty(),
             "both orders are over"
@@ -12926,6 +12939,8 @@ pub(super) mod tests {
         );
 
         hub.finish_ready_tasks(deadline_b + Duration::from_secs(1));
+        // So do the undos, which the worker does not answer either.
+        hub.finish_ready_tasks(deadline_b + Duration::from_secs(100));
         assert!(
             hub.tasks.is_empty() && hub.server.queued_tasks.is_empty(),
             "both orders are over"
@@ -13017,6 +13032,8 @@ pub(super) mod tests {
             "reverting the replayed entry cannot bring the frontend back: the live order removed it"
         );
         hub.finish_ready_tasks(deadline_b + Duration::from_secs(1));
+        // So do the undos, which the worker does not answer either.
+        hub.finish_ready_tasks(deadline_b + Duration::from_secs(100));
         assert!(
             hub.tasks.is_empty() && hub.server.queued_tasks.is_empty(),
             "both are over"

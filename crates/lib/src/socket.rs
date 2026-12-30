@@ -3336,27 +3336,41 @@ pub(crate) mod rustls_read_tests {
     /// [`TEST_SNI`], and a client that accepts it and offers `alpn`, neither
     /// started.
     pub(crate) fn fresh_pair(alpn: Vec<Vec<u8>>) -> (ServerConnection, rustls::ClientConnection) {
+        fresh_pair_with(&rustls::version::TLS13, 0, alpn)
+    }
+
+    /// [`fresh_pair`] in `version`. The server has `tickets` to send behind a
+    /// TLS 1.3 handshake.
+    pub(crate) fn fresh_pair_with(
+        version: &'static rustls::SupportedProtocolVersion,
+        tickets: usize,
+        alpn: Vec<Vec<u8>>,
+    ) -> (ServerConnection, rustls::ClientConnection) {
         // One key exchange group on both sides, the provider's first, so the
         // handshake takes one round trip on every provider. Since rustls
         // 0.23.49 a server takes the common group it ranks highest, not the
         // client's first: on a provider with no post-quantum group
         // (`crypto-openssl` before OpenSSL 3.5) the client sends an X25519
         // share and the server asks for a P-384 one with a HelloRetryRequest,
-        // a flight these read-counting tests do not expect.
+        // a flight these read-counting tests do not expect. The group is one
+        // that `version` can use: TLS 1.2 has no post-quantum one.
         let mut provider = crate::crypto::default_provider();
+        provider
+            .kx_groups
+            .retain(|group| group.usable_for_version(version.version));
         provider.kx_groups.truncate(1);
         debug_assert_eq!(provider.kx_groups.len(), 1, "the provider offers a group");
         let provider = Arc::new(provider);
         let resolver = test_certificate_resolver();
         let mut server_config = rustls::ServerConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .expect("the test provider must support TLS 1.3")
+            .with_protocol_versions(&[version])
+            .expect("the test provider must support the version")
             .with_no_client_auth()
             .with_cert_resolver(resolver);
-        server_config.send_tls13_tickets = 0;
+        server_config.send_tls13_tickets = tickets;
         let client_config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .expect("the test provider must support TLS 1.3")
+            .with_protocol_versions(&[version])
+            .expect("the test provider must support the version")
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCertificate))
             .with_no_client_auth();

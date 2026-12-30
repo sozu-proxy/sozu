@@ -559,6 +559,9 @@ A cold start has no client, and undoes less (`Origin`, `ScatteredEntry::is_refus
 - An explicit refusal undoes the entry when no worker accepted it, whatever the others
   did not say. The frontends of a refused listener go with it, unless a worker accepted
   them or another listener has the same address.
+- What the main process undoes is undone on the workers that did not answer in time too
+  (`Unwind::silent`, below). For the saved state, the end of the time is enough: a slow
+  worker stops serving the entries that the main process forgot.
 
 An entry without an inverse, the activation of a listener for example, is judged by the
 rule of a client on every path: its silence must not stand for an acceptance, which would
@@ -697,7 +700,30 @@ in flight also reaches workers that nobody sent the order to: one that starts fr
 it, and one that is made to listen on every active listener
 (`Server::have_worker_listen`). The ledger names them (`Unwind::carriers`), and the
 revert goes to them as an order that no client waits for (`undo_on_carriers`,
-`requests.rs`). They get what the state applied, and not the place: on such a worker a
+`requests.rs`).
+
+The revert also goes to the workers that had not answered the order when its time was over
+(`TaskTable::workers_silent`, `Unwind::silent`): a client's order, an entry of a load,
+or an entry of a cold start that is undone. Such a worker is often slow and not
+dead. The order is still on its channel, and the revert is behind it, so the worker does
+both and ends with what the main process has. Until it reads the revert it has the change.
+
+- It can refuse the order when it comes to it. It then refuses the revert as well, and
+  this is no failure: neither the log nor a client says so (`UndoTask::on_finish`).
+- It can also have refused an older order on the object, which is undone too, and refuse
+  the late one for that reason: it still has the frontend that it did not remove. The
+  revert of the late one would take that frontend away. So a worker that undoes an order
+  also undoes the older ones of the stack that are undone.
+- An order that is kept, or that has no inverse, sends nothing. Nor does an order that the
+  end of the main process cuts short: its workers have stopped by then, or stop with it.
+- A worker that has finished its stop, or that is gone, is sent nothing
+  (`WorkerSession::takes_orders`). The one that takes its place starts from the state.
+- The client has its one answer when the order ends, and does not wait for the revert. A
+  worker that does not answer the revert in one `worker_timeout` is in the log. The
+  revert stays on its channel all the same. An undo that waits delays the `READY=1`
+  of a cold start by that time at most.
+
+These workers get what the state applied, and not the place: on such a worker a
 frontend that comes back is behind the others, until the worker is replaced. A replay
 that `load_state` cancels gives its claims back with `Server::cancel_task`. A main
 upgrade hands the ledger over (`UpgradeSnapshot::rollbacks`, `upgrade.rs`), and each

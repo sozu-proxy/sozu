@@ -63,7 +63,7 @@ macro_rules! log_context {
 /// so [`TlsHandshake::readable`] can render it with its session context.
 #[derive(Debug)]
 enum HandshakeReadFault {
-    /// `read_tls` answered `Ok(0)`: the peer closed during the handshake.
+    /// `read_tls` answered `Ok(0)`: the peer ended its stream.
     Closed,
     /// `read_tls` failed with something other than `WouldBlock` or
     /// `Interrupted`.
@@ -114,7 +114,8 @@ enum HandshakeReadFault {
 ///   handshake completed can never send its `Finished`, so
 ///   `TlsHandshake::readable` closes such a handshake instead of reading to
 ///   the EOF. Behind a handshake that did complete, the EOF is for the mux to
-///   read (`HttpsSession::upgrade_handshake`, `crates/lib/src/https.rs`);
+///   read (`HttpsSession::upgrade_handshake`, `crates/lib/src/https.rs`), even
+///   when it was already read here while the last flight waited for room;
 /// - TCP urgent data is the exception to "a short read empties the queue":
 ///   `recv` stops before an urgent mark with bytes queued behind it (see
 ///   `plain_socket_read` in `crates/lib/src/socket.rs`), so a peer that sends OOB
@@ -318,8 +319,16 @@ impl<S: Read + Write> TlsHandshake<S> {
             // A FIN or a reset before the handshake completes is routine
             // (health checks, scanners): not an error.
             Err(HandshakeReadFault::Closed) => {
-                debug!("{} Connection closed during handshake", log_context!(self));
-                return SessionResult::Close;
+                if self.session.is_handshaking() || !self.session.wants_write() {
+                    debug!("{} Connection closed during handshake", log_context!(self));
+                    return SessionResult::Close;
+                }
+                // The handshake is complete, and its last flight waits for
+                // room. The FIN may be a half-close: keep it as a HUP for the
+                // mux, and read no more.
+                self.frontend_readiness.event.insert(Ready::HUP);
+                self.frontend_readiness.event.remove(Ready::READABLE);
+                self.frontend_readiness.interest.remove(Ready::READABLE);
             }
             Err(HandshakeReadFault::ReadTls(e))
                 if matches!(
@@ -477,14 +486,17 @@ impl<S: Read + Write> TlsHandshake<S> {
             self.frontend_readiness.interest.insert(Ready::READABLE);
         }
 
-        if self.session.is_handshaking() {
+        // The mux starts without WRITABLE interest: what rustls still holds
+        // would stay there.
+        if self.session.is_handshaking() || self.session.wants_write() {
             SessionResult::Continue
         } else if self.session.wants_read() {
-            // Upgrade after a completed handshake; the session still wants to
-            // read application data, which the upgraded state will drive.
+            // Upgrade after a completed handshake with no pending output; the
+            // session still wants to read application data, which the upgraded
+            // state will drive.
             debug_assert!(
-                !self.session.is_handshaking(),
-                "Upgrade requires a completed handshake"
+                !self.session.is_handshaking() && !self.session.wants_write(),
+                "Upgrade requires a completed handshake with no pending output"
             );
             self.frontend_readiness.interest.insert(Ready::READABLE);
             if let Some(elapsed_ms) = self.record_handshake_duration_ms() {
@@ -493,8 +505,8 @@ impl<S: Read + Write> TlsHandshake<S> {
             SessionResult::Upgrade
         } else {
             debug_assert!(
-                !self.session.is_handshaking(),
-                "Upgrade requires a completed handshake"
+                !self.session.is_handshaking() && !self.session.wants_write(),
+                "Upgrade requires a completed handshake with no pending output"
             );
             self.frontend_readiness.interest.insert(Ready::WRITABLE);
             self.frontend_readiness.interest.insert(Ready::READABLE);
@@ -629,9 +641,11 @@ impl<S: HttpsStream> TlsHandshake<S> {
         // in `crates/command/src/ready.rs` reports as HUP): with TLS 1.3 its
         // `Finished`, its request and its FIN may arrive together. Read them
         // first: `TlsHandshake::readable` closes the handshake if they did not
-        // complete it.
+        // complete it. If they did, and the last flight still waits for room,
+        // the session stays to write it.
         if self.frontend_readiness.event.is_hup()
             && !self.frontend_readiness.filter_interest().is_readable()
+            && (self.session.is_handshaking() || !self.session.wants_write())
         {
             return SessionResult::Close;
         }
@@ -738,11 +752,15 @@ impl<S: HttpsStream> SessionState<S::Named> for TlsHandshake<S> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::{
+        collections::HashSet,
+        io::{Read, Write},
+    };
 
     use rustls::{
         AlertDescription, CertificateError, ContentType, Error as RustlsError, HandshakeType,
         InvalidMessage, PeerIncompatible, PeerMisbehaved,
+        version::{TLS12, TLS13},
     };
 
     use mio::{Token, net::TcpStream};
@@ -752,9 +770,17 @@ mod tests {
         HandshakeReadFault, TlsHandshake, handshake_failure_reason, handshake_read, handshake_write,
     };
     use crate::{
-        Ready, SessionResult, metrics::names, protocol::SessionState, timer::TimeoutContainer,
+        Ready, SessionResult,
+        metrics::names,
+        protocol::SessionState,
+        socket::rustls_read_tests::{fresh_pair, fresh_pair_with},
+        timer::TimeoutContainer,
+        transport::MemoryTransport,
     };
     use std::io::ErrorKind;
+
+    /// Room for any flight of a server.
+    const ROOM: usize = 1 << 16;
 
     /// Every rustls error variant the proxy can observe must map to a distinct,
     /// compile-time literal `tls.handshake.failed.<reason>` key. Unknown
@@ -1273,6 +1299,280 @@ mod tests {
             passes < 4,
             "one event settles in a few passes, took {passes}"
         );
+    }
+
+    /// Give `handshake` one event.
+    fn raise(handshake: &mut TlsHandshake<MemoryTransport>, events: Ready) -> SessionResult {
+        handshake.update_readiness(Token(7), events);
+        handshake.drive()
+    }
+
+    /// A handshake on a connection in memory, whose peer sent `arrived` and
+    /// takes `room` bytes.
+    fn handshake_in_memory(
+        server: rustls::ServerConnection,
+        arrived: Vec<u8>,
+        room: usize,
+    ) -> TlsHandshake<MemoryTransport> {
+        TlsHandshake::new(
+            TimeoutContainer::new_empty(std::time::Duration::from_secs(10)),
+            server,
+            MemoryTransport {
+                arrived,
+                room,
+                ..Default::default()
+            },
+            Token(7),
+            Ulid::generate(),
+            None,
+        )
+    }
+
+    /// A handshake that read the last flight of its client, with `request`
+    /// behind it, and had `room` for less than its own last flight: the
+    /// `Finished` of TLS 1.2, or two session tickets of TLS 1.3. `events`
+    /// announced the flight.
+    fn blocked_last_flight(
+        version: &'static rustls::SupportedProtocolVersion,
+        request: &[u8],
+        room: usize,
+        events: Ready,
+    ) -> (TlsHandshake<MemoryTransport>, rustls::ClientConnection) {
+        let (server, mut client) = fresh_pair_with(version, 2, Vec::new());
+        let mut handshake = handshake_in_memory(server, flight(&mut client), ROOM);
+        assert_eq!(
+            raise(&mut handshake, Ready::READABLE | Ready::WRITABLE),
+            SessionResult::Continue
+        );
+        assert!(handshake.session.is_handshaking());
+        assert!(!handshake.session.wants_write());
+        deliver(&mut client, &std::mem::take(&mut handshake.stream.sent));
+
+        client
+            .writer()
+            .write_all(request)
+            .expect("the client must take its request");
+        let last_flight = flight(&mut client);
+        assert!(
+            !last_flight.is_empty(),
+            "the client must emit a last flight"
+        );
+        handshake.stream.arrived.extend(last_flight);
+        handshake.stream.room = room;
+        assert_eq!(
+            raise(&mut handshake, events),
+            SessionResult::Continue,
+            "no upgrade while rustls still wants to write"
+        );
+        assert!(
+            !handshake.session.is_handshaking(),
+            "premise: rustls ends the handshake before its last flight is written"
+        );
+        assert!(
+            handshake.session.wants_write(),
+            "premise: rustls still holds its last flight"
+        );
+        (handshake, client)
+    }
+
+    /// Everything rustls decrypted and nobody read yet.
+    fn held_plaintext(handshake: &mut TlsHandshake<MemoryTransport>) -> Vec<u8> {
+        let mut plaintext = Vec::new();
+        let end = handshake.session.reader().read_to_end(&mut plaintext);
+        assert!(
+            matches!(&end, Err(e) if e.kind() == ErrorKind::WouldBlock),
+            "unexpected end of the plaintext: {end:?}"
+        );
+        plaintext
+    }
+
+    fn assert_writable_waits_for_final_flight(
+        version: &'static rustls::SupportedProtocolVersion,
+        room: usize,
+    ) {
+        let both = Ready::READABLE | Ready::WRITABLE;
+        let (mut handshake, mut client) = blocked_last_flight(version, b"", room, both);
+        assert!(
+            handshake.frontend_readiness.interest.is_writable(),
+            "WRITABLE interest must stay until the last flight is written"
+        );
+        assert!(
+            !handshake.frontend_readiness.event.is_writable(),
+            "WouldBlock must clear the WRITABLE event"
+        );
+
+        handshake.stream.room = ROOM;
+        assert_eq!(
+            raise(&mut handshake, Ready::WRITABLE),
+            SessionResult::Upgrade
+        );
+        assert!(!handshake.session.is_handshaking());
+        assert!(!handshake.session.wants_write());
+        assert!(!handshake.frontend_readiness.interest.is_writable());
+
+        deliver(&mut client, &handshake.stream.sent);
+        assert!(
+            !client.is_handshaking(),
+            "the client must complete its handshake with what was written"
+        );
+    }
+
+    /// The `Finished` of a TLS 1.2 server finds no room, or too little: the
+    /// session stays in the handshake, which alone asks for WRITABLE, until it
+    /// is written.
+    ///
+    /// TO SEE THIS RED, for this test and the one below: remove
+    /// `|| self.session.wants_write()` from `TlsHandshake::writable`.
+    #[test]
+    fn tls12_writable_wouldblock_does_not_upgrade_before_final_flight_flushes() {
+        assert_writable_waits_for_final_flight(&TLS12, 0);
+        assert_writable_waits_for_final_flight(&TLS12, 12);
+    }
+
+    /// The same for the session tickets of a TLS 1.3 server.
+    #[test]
+    fn tls13_writable_wouldblock_does_not_upgrade_before_session_tickets_flush() {
+        assert_writable_waits_for_final_flight(&TLS13, 0);
+        assert_writable_waits_for_final_flight(&TLS13, 12);
+    }
+
+    /// `Finished`, request and FIN in one event, while the tickets find no room.
+    /// The upgrade comes with the room, and the mux gets the request and the HUP.
+    ///
+    /// TO SEE THIS RED, for this test and the one below: remove
+    /// `&& (self.session.is_handshaking() || !self.session.wants_write())`
+    /// from `TlsHandshake::drive`.
+    #[test]
+    fn tls13_half_close_with_request_and_blocked_tickets_upgrades_when_writable() {
+        let request = b"GET / HTTP/1.1\r\nHost: handshake.test\r\n\r\n";
+        let all = Ready::READABLE | Ready::WRITABLE | Ready::HUP;
+        let (mut handshake, _client) = blocked_last_flight(&TLS13, request, 0, all);
+        assert!(handshake.frontend_readiness.event.is_hup());
+        assert!(!handshake.frontend_readiness.event.is_readable());
+
+        handshake.stream.room = ROOM;
+        assert_eq!(
+            raise(&mut handshake, Ready::WRITABLE),
+            SessionResult::Upgrade
+        );
+        assert!(!handshake.session.wants_write());
+        assert!(
+            handshake.frontend_readiness.event.is_hup(),
+            "the mux must see the half-close of the client"
+        );
+        assert_eq!(held_plaintext(&mut handshake), request);
+    }
+
+    /// The FIN comes alone, behind a request that rustls holds: rustls wants no
+    /// read, so the HUP has no read due. The session still waits for room.
+    #[test]
+    fn tls13_separate_fin_while_tickets_blocked_preserves_request() {
+        let request = b"GET /separate-fin HTTP/1.1\r\nHost: handshake.test\r\n\r\n";
+        let both = Ready::READABLE | Ready::WRITABLE;
+        let (mut handshake, _client) = blocked_last_flight(&TLS13, request, 0, both);
+
+        handshake.stream.ended = true;
+        assert_eq!(
+            raise(&mut handshake, Ready::READABLE | Ready::HUP),
+            SessionResult::Continue
+        );
+        assert!(handshake.frontend_readiness.event.is_hup());
+        assert!(!handshake.frontend_readiness.interest.is_readable());
+        assert_eq!(
+            handshake.drive(),
+            SessionResult::Continue,
+            "a turn with the HUP alone must not close"
+        );
+
+        handshake.stream.room = ROOM;
+        assert_eq!(
+            raise(&mut handshake, Ready::WRITABLE),
+            SessionResult::Upgrade
+        );
+        assert!(handshake.frontend_readiness.event.is_hup());
+        assert_eq!(held_plaintext(&mut handshake), request);
+    }
+
+    /// The FIN comes alone and rustls holds no request, so the handshake reads
+    /// the end of the stream itself. It keeps it as a HUP, and waits for room.
+    ///
+    /// TO SEE THIS RED: close on every `HandshakeReadFault::Closed` in
+    /// `TlsHandshake::readable`.
+    #[test]
+    fn tls13_fin_read_while_tickets_blocked_upgrades_when_writable() {
+        let both = Ready::READABLE | Ready::WRITABLE;
+        let (mut handshake, _client) = blocked_last_flight(&TLS13, b"", 0, both);
+        assert!(handshake.session.wants_read());
+        assert!(handshake.frontend_readiness.interest.is_readable());
+
+        handshake.stream.ended = true;
+        assert_eq!(
+            raise(&mut handshake, Ready::READABLE),
+            SessionResult::Continue
+        );
+        assert!(handshake.frontend_readiness.event.is_hup());
+        assert!(!handshake.frontend_readiness.event.is_readable());
+        assert!(!handshake.frontend_readiness.interest.is_readable());
+
+        handshake.stream.room = ROOM;
+        assert_eq!(
+            raise(&mut handshake, Ready::WRITABLE),
+            SessionResult::Upgrade
+        );
+        assert!(handshake.frontend_readiness.event.is_hup());
+    }
+
+    /// Output that waits for room keeps no session whose client left before the
+    /// handshake completed.
+    ///
+    /// TO SEE THIS RED: remove `self.session.is_handshaking() ||` from the HUP
+    /// check of `TlsHandshake::drive`.
+    #[test]
+    fn a_hup_before_the_handshake_completes_closes_with_output_pending() {
+        let (server, mut client) = fresh_pair(Vec::new());
+        let mut handshake = handshake_in_memory(server, flight(&mut client), 0);
+        assert_eq!(
+            raise(&mut handshake, Ready::READABLE),
+            SessionResult::Continue
+        );
+        assert!(handshake.session.is_handshaking());
+        assert!(handshake.session.wants_write());
+        assert_eq!(raise(&mut handshake, Ready::HUP), SessionResult::Close);
+    }
+
+    /// The end of the stream in the middle of a ClientHello, with no HUP to
+    /// announce it.
+    ///
+    /// TO SEE THIS RED: in `TlsHandshake::readable`, drop the close of
+    /// `HandshakeReadFault::Closed`, and the `is_hup() && is_handshaking()` one.
+    #[test]
+    fn an_eof_before_the_handshake_completes_closes() {
+        let (server, mut client) = fresh_pair(Vec::new());
+        let mut hello = flight(&mut client);
+        hello.truncate(hello.len() / 2);
+        let mut handshake = handshake_in_memory(server, hello, 0);
+        assert_eq!(
+            raise(&mut handshake, Ready::READABLE),
+            SessionResult::Continue
+        );
+        assert!(handshake.session.is_handshaking());
+        assert!(handshake.session.wants_read());
+
+        handshake.stream.ended = true;
+        assert_eq!(raise(&mut handshake, Ready::READABLE), SessionResult::Close);
+    }
+
+    /// A client that is gone, not half-closed: the write of the tickets fails,
+    /// and the session closes instead of waiting for room.
+    ///
+    /// TO SEE THIS RED: make `TlsHandshake::writable` treat every error as
+    /// `WouldBlock`.
+    #[test]
+    fn a_reset_while_tickets_are_blocked_closes() {
+        let all = Ready::READABLE | Ready::WRITABLE | Ready::HUP;
+        let (mut handshake, _client) = blocked_last_flight(&TLS13, b"", 0, all);
+        handshake.stream.reset = true;
+        assert_eq!(raise(&mut handshake, Ready::WRITABLE), SessionResult::Close);
     }
 
     /// Drive a handshake the way `TlsHandshake::ready` does, for one event.

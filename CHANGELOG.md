@@ -8,6 +8,13 @@
 
 - A worker that receives an order longer than its `max_command_buffer_size` logs an error and stops, and the main process replaces it. It served on before, but it read no order any more: it kept its configuration as it was, each later order failed after `worker_timeout`, and a soft stop never ended. Its connections are cut without being drained, as when a worker crashes. With `worker_automatic_restart = false` nothing replaces it. The main process refuses such an order before it writes it, so none of its versions is known to send one. Affected since 2.0.0.
 
+<!-- changelog-slot:undo-on-silent-workers -->
+
+### Fixed
+
+- An order, a `sozu reload` or a `sozu state load` that no worker answers within its time is now also undone on the workers that were only slow. Since 2.2.1 for an order, and 2.3.0 for a file, the main process undid it for itself alone, and the slow worker applied it later. A frontend that was added this way served requests, no command could remove it, and, when the configuration file held it, each later `sozu reload` failed with `Could not add route`. A frontend that was removed this way answered 404 on that worker, although the main process still had it. Both lasted until the worker was replaced.
+
+  The same holds at the start of Sōzu for the entries of `saved_state` that no worker answers in time. The main process already forgot them, but a slow worker went on serving them until it was replaced. It now stops serving them. See "When a worker does not answer at the start" in `doc/configure.md`.
 <!-- changelog-slot:upgrade-says-why-the-new-binary-did-not-start -->
 
 ### Fixed
@@ -39,6 +46,12 @@
 ### Fixed
 
 - A worker starts from a state that holds a frontend or a certificate whose listener was removed, and gives them to the listener when it is back. In 2.3.8, after `sozu listener <protocol> remove`, a new worker stopped with `found no listener at <address>`: `sozu upgrade` could not replace a worker, and one that died was not replaced as long as the listener was missing.
+
+<!-- changelog-slot:tls-last-flight -->
+
+### Fixed
+
+- A TLS client gets the end of its handshake as soon as its connection has room for it. When the send buffer of the connection was full at that moment, which is rare, Sōzu kept its last handshake messages and did not send them once there was room again. A TLS 1.2 client did not get the `Finished` of Sōzu until `request_timeout` expired, which also ended its connection. A TLS 1.3 client got its session tickets late, with the next bytes that Sōzu sent it. Affected: 2.3.8 and before.
 
 <!-- changelog-slot:goaway-of-an-idle-client -->
 

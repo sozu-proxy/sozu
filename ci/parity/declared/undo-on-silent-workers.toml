@@ -1,0 +1,19 @@
+# An order that no worker answers in time is undone. The initial state undid it for the
+# main process only: a worker that was slow applied it later and kept it, and this test
+# stated so. The main process and this worker then disagreed until the worker was
+# replaced. When the configuration file held the frontend, every later reload failed with
+# `Could not add route`.
+
+[[verdict]]
+was = "1c7aa7ff2f"
+text = "assert!(divergent.iter().filter(|(process,_)|process.as_str()!=\"main\").all(|(_,cluster)|cluster.http_frontends.contains(&frontend)))"
+now = "assert!(divergent.iter().filter(|(process,_)|process.as_str()!=\"main\").all(|(_,cluster)|!cluster.http_frontends.contains(&frontend)))"
+reason = "The undo is now sent to the workers that did not answer too. The slow worker adds the frontend, then removes it, so it ends without it, like the main process."
+agreed = "Florentin Dubois (FlorentinDUBOIS), asked about this change (2026-12-30)"
+
+[[verdict]]
+was = "9d1711fc44"
+text = "assert_eq!(http_body(listener_address,HTTP_HOST).as_deref(), Some(\"zero-ack\\n\"))"
+now = "assert!(http_response(listener_address,HTTP_HOST).is_some_and(|response|response.starts_with(\"HTTP/1.1 404\")))"
+reason = "The slow worker no longer serves the frontend whose addition failed: it answers 404 before it is replaced, as its replacement does."
+agreed = "Florentin Dubois (FlorentinDUBOIS), asked about this change (2026-12-30)"

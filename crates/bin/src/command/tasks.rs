@@ -113,6 +113,12 @@ pub trait Gatherer {
         let _ = request_id;
     }
 
+    /// The time of the task is over, and the worker `worker_id` has not answered the entry
+    /// `request_id`: it may still apply it.
+    fn on_worker_silent(&mut self, request_id: usize, worker_id: WorkerId) {
+        let _ = (request_id, worker_id);
+    }
+
     /// Return true if enough responses has been gathered
     fn has_finished(&self) -> bool;
 
@@ -595,6 +601,22 @@ impl TaskTable {
         }
     }
 
+    /// The time of the task `task_id`, which is out of the table, is over: tell its
+    /// gatherer which workers have not answered.
+    pub(super) fn workers_silent(&self, task_id: TaskId, gatherer: &mut dyn Gatherer) {
+        let mut silent: Vec<_> = self
+            .in_flight
+            .iter()
+            .filter(|(_, in_flight_task_id)| **in_flight_task_id == task_id)
+            .filter_map(|(request_id, _)| parse_scatter_request_id(request_id))
+            .map(|(worker_id, _, index)| (index, worker_id))
+            .collect();
+        silent.sort_unstable();
+        for (index, worker_id) in silent {
+            gatherer.on_worker_silent(index, worker_id);
+        }
+    }
+
     /// The worker of `request_id` has given its last answer to it.
     ///
     /// sozu#1313: this used to wait for the end of the whole task, so a worker
@@ -814,6 +836,9 @@ pub struct DefaultGatherer {
     pub responses: Vec<(WorkerId, WorkerResponse)>,
     /// number of expected responses, excluding processing responses
     pub expected_responses: usize,
+    /// the workers that have not answered, once the time of the task is over
+    #[serde(skip)]
+    pub silent: Vec<WorkerId>,
 }
 
 impl fmt::Debug for DefaultGatherer {
@@ -842,6 +867,10 @@ impl Gatherer for DefaultGatherer {
             before + count,
             "inc_expected_responses must grow the budget by exactly count"
         );
+    }
+
+    fn on_worker_silent(&mut self, _request_id: usize, worker_id: WorkerId) {
+        self.silent.push(worker_id);
     }
 
     fn has_finished(&self) -> bool {
@@ -1088,6 +1117,7 @@ mod tests {
             errors: 0,
             responses,
             expected_responses: 128,
+            silent: Vec::new(),
         };
 
         let output = format!("{gatherer:?}");

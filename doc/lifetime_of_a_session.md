@@ -504,8 +504,18 @@ fewer bytes than rustls offered, as on `EAGAIN`, and drops READABLE; the next
 segment of a ClientHello split across several raises the next edge. A `recv`
 or a write the kernel interrupted (`EINTR`) is retried at once by
 `handshake_read` and `handshake_write`, as `flush_tls` does after the
-handshake, instead of closing the session. When the handshake completes,
-`upgraded_frontend_events` (`crates/lib/src/https.rs`) arms the
+handshake, instead of closing the session.
+
+rustls can say that the handshake is complete while it still holds its last
+flight: the `Finished` of TLS 1.2, or the session tickets of TLS 1.3. The session
+upgrades only once rustls has nothing left to write (`TlsHandshake::writable`).
+The mux frontend starts without WRITABLE interest, so a flight that found the
+send buffer full would stay in rustls: until `request_timeout` with TLS 1.2,
+whose client usually sends nothing before it has that `Finished`, and until the
+next write with TLS 1.3. `request_timeout`, counted from the accept, bounds this
+wait.
+
+At the upgrade, `upgraded_frontend_events` (`crates/lib/src/https.rs`) arms the
 mux frontend for WRITABLE, and for READABLE only when the handshake still held
 a READABLE edge or rustls already holds plaintext (an HTTP/2 preface sharing a
 segment with the client `Finished`) or a `close_notify`
@@ -518,6 +528,10 @@ The EOF behind them is left to the mux too, and no edge will announce it, so
 `HttpsSession::upgrade_handshake` arms READABLE beside such a HUP: a mux that
 does not know that its client ended its stream waits for a WINDOW_UPDATE that
 cannot come.
+A HUP does not close either while the handshake is complete and its last flight
+waits for room: the client may have half-closed and still read. An end of stream
+that `TlsHandshake::readable` reads meanwhile is kept as a HUP for the mux. A
+client that is gone makes the write fail, which closes the session.
 A HUP still set after a read that left the handshake incomplete closes it
 (`TlsHandshake::readable`): that client can never send its `Finished`. The
 handshake loop counts only READABLE, WRITABLE and ERROR as work, so a HUP
