@@ -131,7 +131,7 @@ from pathlib import Path
 LAYERS = ("unit", "e2e", "simulation")
 # Jobs that follow a moving toolchain. They repeat what the pinned cells prove,
 # and `nightly` is allowed to fail, so they are not part of the reference. The
-# fuzz job is one of them, and its log alone weighs two gigabytes.
+# fuzz job is left out too: its log alone weighs two gigabytes.
 MOVING_JOBS = re.compile(r"\b(?:stable|beta|nightly)\)?$")
 
 

@@ -14,6 +14,7 @@ Sōzu exposes the following metrics for monitoring:
 | `sozu.zombies` | counter | Zombie sessions detected and removed (indicates bugs: should not grow) |
 | `health_check.success` | counter | Passed health-check probes: an accepted HTTP status, or an established connection in `TCP` mode, with its TLS handshake when `tls = true`. Not labelled by cluster or backend. |
 | `health_check.failure` | counter | Failed health-check probes (connect error, timeout, HTTP status not accepted, TLS handshake or certificate refused). |
+| `health_check.missing_secret` | counter | Check cycles that sent no probe because the worker does not hold the values of the [custom headers](health_checks.md#custom-request-headers). Neither a success nor a failure. |
 | `health_check.tls_client_error` | counter | Check cycles that sent no probe because the worker cannot build the TLS client of the health check. Neither a success nor a failure. |
 | `health_check.up` | counter | Backend transitions to healthy after `healthy_threshold` consecutive successes. |
 | `health_check.down` | counter | Backend transitions to unhealthy after `unhealthy_threshold` consecutive failures. |

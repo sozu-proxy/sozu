@@ -25,6 +25,15 @@
 - `sozu-command-lib` adds the health checks inside TLS: `HealthCheckConfig.tls`
   (`BackendTlsConfig`) and `alpn`, and the modes `HTTPS` and `TLS` of
   `HealthCheckMode`, which a `match` must name.
+- `sozu-command-lib` adds to the HTTP and HTTPS frontends the fields `answer_status`
+  and `priority`, in `RequestHttpFrontend` and in `response::HttpFrontend`, and the
+  policies `Answer`, `SeeOther` and `TemporaryRedirect` of `RedirectPolicy`. New
+  variants of `RequestType` carry them (`AddHttpFrontendWithAnswer`,
+  `AddHttpFrontendWithExtendedRedirect`, `AddHttpFrontendWithPriority` and the same
+  for HTTPS), which `RequestType::add_http_frontend` and `add_https_frontend` choose.
+  `ReplaceHttpFrontend` and `ReplaceHttpsFrontend` replace a frontend in place, and
+  raise `EventKind::FrontendReplaced`. A struct literal without `..Default::default()`
+  must name the new fields, and an exhaustive `match` the new variants.
 - In `sozu-command-lib`, a set of protected header values is bound to the health
   check it was given for: `ProtectedHeaderSet::issued_for` replaces `new` for the
   values that a probe sends, `ProtectedHealthCheck::from_parts` checks it, and the

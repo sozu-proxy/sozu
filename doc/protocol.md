@@ -92,9 +92,9 @@ Each frame on the wire is:
 - The receiver bounds `length` by `max_buffer_size` (default 2 MB,
   configured via the `max_command_buffer_size` global TOML key) to
   defeat allocation-pressure attacks. Frames declaring a length above
-  the cap are rejected with `MessageTooLarge`; what the receiver does
-  with the connection afterwards is the subject of the open issue
-  sozu-proxy/sozu#1428.
+  the cap are rejected with `MessageTooLarge`: the master logs an error
+  and closes the connection (see
+  [`configure_admin_ops.md`](configure_admin_ops.md) §5.2).
 
 The reference Rust implementation lives at
 [`crates/command/src/channel.rs`](../crates/command/src/channel.rs); the helpers
@@ -108,44 +108,42 @@ The reference Rust implementation lives at
 ```
 message Request {
   oneof request_type {
-    AddCluster                add_cluster                = 1;
-    RemoveCluster             remove_cluster             = 2;
-    AddBackend                add_backend                = 3;
-    AddCertificate            add_certificate            = 16;
-    ReplaceCertificate        replace_certificate        = 17;
-    RemoveCertificate         remove_certificate         = 18;
-    AddHttpListener           add_http_listener          = 32;
-    AddHttpsListener          add_https_listener         = 33;
-    UpdateHttpListenerConfig  update_http_listener       = 34;
-    AddHttpFrontend           add_http_frontend          = 36;
-    SubscribeEvents           subscribe_events           = 41;
-    SetMaxConnectionsPerIp    set_max_connections_per_ip = 50;
+    SubscribeEvents           subscribe_events           = 10;
+    Cluster                   add_cluster                = 13;
+    string                    remove_cluster             = 14;
+    RequestHttpFrontend       add_http_frontend          = 15;
+    AddCertificate            add_certificate            = 19;
+    ReplaceCertificate        replace_certificate        = 20;
+    RemoveCertificate         remove_certificate         = 21;
+    AddBackend                add_backend                = 24;
+    HttpListenerConfig        add_http_listener          = 26;
+    HttpsListenerConfig       add_https_listener         = 27;
+    UpdateHttpListenerConfig  update_http_listener       = 47;
+    uint64                    set_max_connections_per_ip = 50;
     SetHealthCheck            set_health_check           = 52;
     ReplaceHttpFrontend       replace_http_frontend      = 83;
     ReplaceHttpFrontend       replace_https_frontend     = 84;
     // … see crates/command/src/command.proto for the full set
   }
-  string id = 99;  // request correlation id (echoed in Response)
 }
 ```
 
-The `id` field is operator-supplied (a UUIDv4 is a sensible default).
-The master echoes it on every response that correlates back to this
-request.
+Neither message has an id. Send one request, wait for its terminal
+response, then send the next: the responses to several outstanding
+requests can come in another order.
 
 ### Master → client (`Response`)
 
 ```
 message Response {
-  string id            = 1;  // echoed from Request.id
-  ResponseStatus status = 2; // OK, FAILURE, PROCESSING
-  string message       = 3;  // free-form diagnostic
-  ResponseContent content = 4;  // oneof — see command.proto
+  required ResponseStatus status   = 1;  // OK, PROCESSING, FAILURE
+  required string message          = 2;  // free-form diagnostic
+  optional ResponseContent content = 3;  // oneof — see command.proto
 }
 ```
 
-`ResponseStatus::PROCESSING` is sent when a request fans out to all
-workers and the master is waiting on per-worker replies. The terminal
+`ResponseStatus::PROCESSING` tells the progress of a request that takes
+time, such as one that the master sends to the workers. The terminal
 response is `OK` or `FAILURE`.
 
 ## Lifecycle
@@ -166,25 +164,28 @@ connection stays open, the master answers each of its requests with
 
 ```
 client                                      master
-  | --- Request{id="...", oneof=AddCluster}  -> |
-  | <-- Response{id="...", status=PROCESSING}   |
-  | <-- Response{id="...", status=OK}            |
+  | --- Request{add_cluster=Cluster{...}} ---> |
+  | <-- Response{status=PROCESSING}            |
+  | <-- Response{status=OK}                    |
 ```
 
-Some verbs fan out to N workers. The master sends one
-`status=PROCESSING` per worker reply, and one terminal `OK` / `FAILURE`
-once aggregated.
+Some verbs fan out to N workers. The master sends zero or more
+`PROCESSING` responses, whose number does not follow that of the workers,
+then one terminal `OK` / `FAILURE` once the replies are aggregated.
 
 ### Subscribe events (server-push)
 
 ```
 client                                      master
-  | --- Request{id="X", oneof=SubscribeEvents} -> |
-  | <-- Response{id="X", status=OK}                |
-  | <-- Response{id="evt-N", content=Event{...}}   |
-  | <-- Response{id="evt-N+1", content=Event{...}} |
-  | … indefinite stream of events                  |
+  | --- Request{subscribe_events} -----------> |
+  | <-- Response{status=PROCESSING, message="main", content=Event{...}} |
+  | <-- Response{status=PROCESSING, message="0", content=Event{...}}    |
+  | … indefinite stream of events              |
 ```
+
+There is no terminal response: events come until the connection closes.
+`message` is `main` for an event of the master, or the id of the worker
+that sent it.
 
 Event delivery uses the same frame format. The `EventKind` variants
 emitted by the audit-log family (`CLUSTER_ADDED`, `FRONTEND_REMOVED`,
@@ -220,14 +221,18 @@ not visible in the schema.
 ```python
 import socket
 import struct
-from sozu_command_pb2 import Request, AddCluster, Cluster, Response
+from command_pb2 import FAILURE, OK, ROUND_ROBIN, Cluster, Request, Response
 
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect("/var/lib/sozu.sock")
 
 req = Request(
-    id="my-request-1",
-    add_cluster=AddCluster(cluster=Cluster(cluster_id="example", protocol="HTTP")),
+    add_cluster=Cluster(
+        cluster_id="example",
+        sticky_session=False,
+        https_redirect=False,
+        load_balancing=ROUND_ROBIN,
+    ),
 )
 body = req.SerializeToString()
 length = 8 + len(body)                    # delimiter is 8 bytes
@@ -243,11 +248,11 @@ while True:
     resp = Response()
     resp.ParseFromString(body)
     print(resp)
-    if resp.status in (Response.OK, Response.FAILURE):
+    if resp.status in (OK, FAILURE):
         break
 ```
 
-The `sozu_command_pb2` module is generated from `command.proto` via
+The `command_pb2` module is generated from `command.proto` via
 `protoc --python_out=...`; pin the schema to a specific Sōzu release
 to avoid mid-upgrade mismatches.
 

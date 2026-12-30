@@ -37,9 +37,9 @@ This generic library neither reads TOML value files, orchestrates the protected
 health-check protocol, checks worker capability, nor provides a security
 engine: the caller owns protected request types and mixed-version preflight,
 and the CLI and runtime behavior belongs to Sōzu. Before enabling the
-health-check `port` or `headers` fields, upgrade the Sōzu main process, every
-worker, and the Sōzu CLI. Header values stay outside ordinary config and state
-types; a `FileHealthCheckHeader { name, value_file }` only references the file
+health-check `port`, `headers`, `method`, `tls` or `alpn` fields, upgrade the
+Sōzu main process, every worker, and the Sōzu CLI. Header values stay outside
+ordinary config and state types; a `FileHealthCheckHeader { name, value_file }` only references the file
 holding one. See the changelog for the contract and the new public fields.
 
 # Usage

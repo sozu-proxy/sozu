@@ -2,7 +2,7 @@
 //! Fuzz target for the sans-io UDP load-balancing core (issue #1273).
 //!
 //! Drives a [`UdpManager`] through an arbitrary sequence of client/backend
-//! datagrams, control-plane reconfig events, backend resolutions and clock
+//! datagrams, control-plane reconfig events, backend set changes and clock
 //! advances — all derived deterministically from the fuzz input — and fully
 //! drains `poll_output` after every step. It also exercises
 //! [`SourceTupleExtractor::flow_key`], the PPv2 `dgram_header` /
@@ -178,9 +178,9 @@ fn cluster_config(r: &mut Reader) -> ClusterConfig {
     }
 }
 
-/// Drain every queued output, threading the create/close tally and the running
-/// set of flows pending a backend so subsequent steps can resolve them. Returns
-/// nothing; mutates the bookkeeping in place.
+/// Drain every queued output, counting the flows created and closed, and check
+/// each datagram that the core emits. Returns nothing; mutates the two counts
+/// in place.
 fn drain(mgr: &mut UdpManager, created: &mut u64, closed: &mut u64) {
     while let Some(out) = mgr.poll_output() {
         match out {

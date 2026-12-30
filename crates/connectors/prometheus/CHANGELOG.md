@@ -7,10 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `sozu exporter prometheus` runs this exporter from the `sozu` binary. The crate
+  has a library for it.
+- `sozu_metrics_queries_count` counts the metrics queries sent to Sōzu, by
+  `outcome`.
+
 ### Changed
 
+- The crate moved from `CleverCloud/sozu-prometheus-connector` to the repository
+  of Sōzu and takes its version number: the next version after 0.5.4 is the one
+  of the next Sōzu.
+- **Breaking.** `http_access_requests_count` and `http_access_requests_duration`
+  lose their `host` label, and `method` is `OTHER` for a method that is not one
+  of the nine of RFC 9110 and RFC 5789.
+- `/metrics` sends Sōzu one query at a time and answers from the last outcome for
+  `metrics-cache-ttl-seconds` (5 by default, 0 keeps nothing).
 - Raised the Minimum Supported Rust Version from `1.95.0` to `1.98.0`, matching
   the Sōzu workspace's `rust-toolchain`.
+
+### Fixed
+
+- An error in a configuration file no longer quotes its text, which can hold a
+  credential.
+- The headers of a request and the configuration, with the `dsn` of Sentry, are
+  no longer written in the spans, which go to the log and to Sentry.
+- An invalid `dsn` stops the program with an error, not a panic.
 
 ## [0.5.4] - 2026-12-05
 
@@ -169,7 +192,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Dead `replace_dots_with_underscores` helper (no call sites).
 
-[Unreleased]: https://github.com/CleverCloud/sozu-prometheus-connector/compare/v0.5.4...HEAD
+[Unreleased]: https://github.com/sozu-proxy/sozu/commits/main/crates/connectors/prometheus
 [0.5.4]: https://github.com/CleverCloud/sozu-prometheus-connector/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/CleverCloud/sozu-prometheus-connector/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/CleverCloud/sozu-prometheus-connector/compare/v0.5.1...v0.5.2

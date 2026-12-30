@@ -148,5 +148,19 @@ A `pulsar://` URL is plaintext whatever these settings say; use
 ## How to run
 
 ```
-cargo run -- --config ../config.toml
+cargo run -- --config config.toml
 ```
+
+A `sozu` binary with the feature `connector-pulsar` runs the same connector. A
+default build from source has it, and so do the published packages of Sōzu with
+aws-lc-rs, the Docker image for example:
+
+```
+sozu -c /etc/sozu/config.toml connector pulsar -n /etc/sozu/connector/pulsar.toml
+```
+
+There, `-c` is the configuration of Sōzu. It says where the connector logs and
+from which level, with `log_target` and `log_level`. The command socket still
+comes from `configuration`, in the section `[sozu]` of the connector's file: name
+the same configuration of Sōzu in both.
+See [`doc/configure_cli.md`](../../../doc/configure_cli.md#apply-requests-from-a-topic).

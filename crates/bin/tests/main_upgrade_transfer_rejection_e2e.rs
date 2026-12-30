@@ -19,12 +19,14 @@
 //! ```
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use std::{
     collections::BTreeSet,
     fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{Arc, Condvar, Mutex, mpsc},
@@ -33,6 +35,8 @@ use std::{
 };
 
 use sozu_lib::testing::provide_port;
+
+use support::install_executable;
 
 const CONDITION_POLL: Duration = Duration::from_millis(25);
 
@@ -94,6 +98,44 @@ impl Drop for ProcessGuard {
             finish_owned_process_group(self.process_group, main, Duration::from_secs(10));
         }
     }
+}
+
+/// A child that is forked while a binary is installed must not keep the copy busy. It waits
+/// between its `fork` and its `exec`, until the copy has been run, which holds every
+/// descriptor that it inherited for as long as it takes.
+#[test]
+fn an_installed_binary_runs_while_a_child_forked_during_its_copy_has_not_executed() {
+    let temp = tempfile::tempdir().expect("test tempdir");
+    let installed_binary = temp.path().join("sozu-installed");
+    let copy_was_run = temp.path().join("copy-was-run");
+
+    let (copy, release) = (installed_binary.to_owned(), copy_was_run.to_owned());
+    let forker = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !copy.exists() && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let mut late = Command::new("true");
+        // SAFETY: the hook only reads the clock, looks for a file and sleeps.
+        unsafe {
+            late.pre_exec(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !release.exists() && Instant::now() < deadline {
+                    thread::sleep(CONDITION_POLL);
+                }
+                Ok(())
+            });
+        }
+        late.status().expect("run the late child")
+    });
+
+    install_executable(Path::new(env!("CARGO_BIN_EXE_sozu")), &installed_binary)
+        .expect("copy real sozu binary to private install path");
+    let version = Command::new(&installed_binary).arg("--version").output();
+    fs::write(&copy_was_run, "").expect("release the late child");
+    assert!(forker.join().expect("late child thread").success());
+    let version = version.expect("run the installed binary");
+    assert!(version.status.success(), "{version:?}");
 }
 
 #[test]
@@ -298,10 +340,8 @@ fn rejected_candidate_keeps_old_hub_authoritative_and_reaps_child() {
     let before_state = temp.path().join("before.state");
     let after_state = temp.path().join("after.state");
 
-    fs::copy(env!("CARGO_BIN_EXE_sozu"), &installed_binary)
+    install_executable(Path::new(env!("CARGO_BIN_EXE_sozu")), &installed_binary)
         .expect("copy real sozu binary to private install path");
-    fs::set_permissions(&installed_binary, fs::Permissions::from_mode(0o755))
-        .expect("make private sozu executable");
 
     let (held_received_tx, held_received) = mpsc::channel();
     let barrier = BackendBarrier::new();
@@ -412,12 +452,13 @@ backends = [ {{ address = "127.0.0.1:{backend_port}", backend_id = "held-backend
     );
     let children_before = children(original_main_pid);
 
+    let candidate_text = temp.path().join("candidate.txt");
     fs::write(
-        &incompatible_candidate,
+        &candidate_text,
         b"#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$SOZU_TEST_REJECT_PID_FILE\"\nexit 78\n",
     )
     .expect("write incompatible candidate");
-    fs::set_permissions(&incompatible_candidate, fs::Permissions::from_mode(0o755))
+    install_executable(&candidate_text, &incompatible_candidate)
         .expect("make incompatible candidate executable");
     fs::rename(&incompatible_candidate, &installed_binary)
         .expect("atomically install incompatible candidate");
@@ -583,14 +624,10 @@ fn sigterm_during_prepare_aborts_upgrade_then_stops_the_old_main() {
     let candidate_pid_file = temp.path().join("candidate.pid");
     let release_file = temp.path().join("release-candidate");
 
-    fs::copy(env!("CARGO_BIN_EXE_sozu"), &installed_binary)
+    install_executable(Path::new(env!("CARGO_BIN_EXE_sozu")), &installed_binary)
         .expect("copy real sozu binary to private install path");
-    fs::copy(env!("CARGO_BIN_EXE_sozu"), &real_candidate)
+    install_executable(Path::new(env!("CARGO_BIN_EXE_sozu")), &real_candidate)
         .expect("copy real candidate away from the path replaced by the wrapper");
-    for path in [&installed_binary, &real_candidate] {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-            .expect("make private sozu executable");
-    }
 
     let config = format!(
         r#"
@@ -642,8 +679,9 @@ activate_listeners = false
     }
     assert_eq!(main_pid(&pid_file), Some(original_main_pid));
 
+    let candidate_text = temp.path().join("candidate.txt");
     fs::write(
-        &waiting_candidate,
+        &candidate_text,
         br#"#!/bin/sh
 if [ "$1" = "upgrade-probe" ]; then
   exit 0
@@ -658,7 +696,7 @@ exec "$SOZU_TEST_REAL_CANDIDATE" "$@"
 "#,
     )
     .expect("write waiting candidate wrapper");
-    fs::set_permissions(&waiting_candidate, fs::Permissions::from_mode(0o755))
+    install_executable(&candidate_text, &waiting_candidate)
         .expect("make waiting candidate executable");
     fs::rename(&waiting_candidate, &installed_binary)
         .expect("atomically install waiting candidate");

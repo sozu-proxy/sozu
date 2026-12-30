@@ -31,11 +31,9 @@ Message types are defined in `../command/src/command.proto`. The
 Sōzu and from external tools such as the `sozu` CLI subcommands under
 `crates/bin/src/ctl/`.
 
-A dedicated supervisor-lifecycle write-up — accept loop, audit log, hot
-reconfig fan-out, FD-passing for hot upgrades — is planned alongside the
-in-tree code in `crates/bin/src/command/`. Until that lands the canonical sources are
-the module-level comments in `crates/bin/src/command/{mod,server,sessions}.rs` and the
-control-plane audit-log section of `doc/observability.md`.
+The supervisor lifecycle — accept loop, audit log, hot reconfig fan-out,
+FD-passing for hot upgrades — is in `crates/bin/src/command/LIFECYCLE.md`. The
+control-plane audit log also has a section in `doc/observability.md`.
 
 ## `sozu top` — live operator TUI
 
