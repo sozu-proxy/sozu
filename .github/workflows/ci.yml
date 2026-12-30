@@ -314,7 +314,7 @@ jobs:
       # main, which needs a user namespace that the observer owns; the
       # self-hosted runners give none, so `proc-observer-e2e`
       # and `proc-observer-full` below run them on GitHub-hosted VMs (see
-      # ci/runners/README.md).
+      # doc/testing.md#jobs-that-need-a-github-hosted-vm).
       - name: Test sozu (process-level e2e)
         run: |
           cargo test -p sozu --locked ${{ matrix.flags }} --test load_state_rollback_e2e -- --ignored
@@ -1644,8 +1644,8 @@ jobs:
   # filter as shipped and once with the kernel killing on a call outside it.
   #
   # GitHub-hosted on purpose: the script needs `sudo` and systemd as PID 1, and
-  # a self-hosted pod has neither. For the same reason the job compiles its own
-  # binary instead of taking that of `build-sozu`, which is linked on a pod,
+  # a self-hosted runner has neither. For the same reason the job compiles its own
+  # binary instead of taking that of `build-sozu`, which is linked on one,
   # against another libc.
   #
   # Release profile and default features, with link-time optimisation off to
