@@ -84,8 +84,8 @@ library types do not add it:
    send no value until the main process answers with exactly the positive
    `ProtectedHealthCheckReply` capability reply. The `sozu` CLI waits for it for
    a fixed five seconds, unaffected by its generic timeout. Treat a failure, a
-   late answer, silence or any other reply as a refusal. The query before file
-   or standard-input I/O is a guarantee of the CLI; the hardened main may read
+   late answer, silence or any other reply as a refusal. The query before
+   header file or standard-input I/O is a guarantee of the CLI; the hardened main may read
    `value_file` references of its configuration into protected memory before it
    launches the workers, without that query.
 2. Validate the headers with `validate_health_check_config` and the values with

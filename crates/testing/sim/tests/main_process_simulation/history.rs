@@ -51,12 +51,13 @@ impl Reception {
         self.answer.as_ref().filter(|answer| answer.is_read)
     }
 
-    /// The worker has left, and nobody will answer: that counts as a refusal, but at the
-    /// start of the main process (see [`Entry::is_kept_at_start`]).
-    pub fn has_left(&mut self) {
+    /// The worker has left, and nobody will answer. That counts as a refusal, with two
+    /// exceptions: an order that it had already carried out (`is_done`), and the start of
+    /// the main process (see [`Entry::is_kept_at_start`]).
+    pub fn has_left(&mut self, is_done: bool) {
         self.answer = Some(Answer {
             is_read: true,
-            is_ok: false,
+            is_ok: is_done,
             is_of_dead: true,
             content: None,
         });

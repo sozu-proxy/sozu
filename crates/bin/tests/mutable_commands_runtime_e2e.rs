@@ -28,15 +28,14 @@
 //! ```
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{ErrorKind, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
-    os::unix::{
-        fs::{MetadataExt, PermissionsExt},
-        process::CommandExt,
-    },
+    os::unix::{fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -53,7 +52,7 @@ use nix::{
 };
 use sozu_command_lib::{
     channel::Channel,
-    config::ListenerBuilder,
+    config::{DEFAULT_WORKER_TIMEOUT, ListenerBuilder},
     parser::parse_several_requests,
     proto::command::{
         ActivateListener, AddBackend, AddCertificate, CertificateAndKey, Cluster,
@@ -68,9 +67,18 @@ use sozu_command_lib::{
 };
 use sozu_lib::testing::provide_port;
 
+use support::install_executable;
+
 const COMMAND_BUFFER_SIZE: u64 = 16_384;
 const MAX_COMMAND_BUFFER_SIZE: u64 = 163_840;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+/// The `worker_timeout`, in seconds, of the tests that stop a worker and wait until the
+/// main process gives it up. No other test may wait for so little: a worker generates an
+/// RSA key for its first HTTPS listener and answers nothing meanwhile, which can take more
+/// than a second on a loaded machine. They keep the default of Sōzu, which is still shorter
+/// than [`COMMAND_TIMEOUT`], so that the client reads the answer to an order that expires.
+const STOPPED_WORKER_TIMEOUT: u32 = 1;
+const _: () = assert!((DEFAULT_WORKER_TIMEOUT as u64) < COMMAND_TIMEOUT.as_secs());
 const CONDITION_POLL: Duration = Duration::from_millis(25);
 const TLS_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const HOST: &str = "127.0.0.1";
@@ -373,20 +381,22 @@ struct Instance {
 
 impl Instance {
     fn start(worker_count: u16) -> Self {
-        Self::start_with_binary(worker_count, Path::new(sozu_bin()))
+        Self::start_with_worker_timeout(worker_count, DEFAULT_WORKER_TIMEOUT)
     }
 
-    fn start_with_binary(worker_count: u16, source_binary: &Path) -> Self {
+    fn start_with_worker_timeout(worker_count: u16, worker_timeout: u32) -> Self {
+        Self::start_with_binary(worker_count, worker_timeout, Path::new(sozu_bin()))
+    }
+
+    fn start_with_binary(worker_count: u16, worker_timeout: u32, source_binary: &Path) -> Self {
         let temp = tempfile::tempdir().expect("create mutable-command tempdir");
         let installed_binary = temp.path().join("sozu-installed");
-        std::fs::copy(source_binary, &installed_binary).unwrap_or_else(|error| {
+        install_executable(source_binary, &installed_binary).unwrap_or_else(|error| {
             panic!(
                 "copy Sōzu binary {} into private fixture: {error}",
                 source_binary.display()
             )
         });
-        std::fs::set_permissions(&installed_binary, std::fs::Permissions::from_mode(0o755))
-            .expect("make private Sōzu binary executable");
         let config_path = temp.path().join("runtime.toml");
         let socket_path = temp.path().join("sozu.sock");
         let pid_path = temp.path().join("sozu.pid");
@@ -401,7 +411,7 @@ command_buffer_size = {COMMAND_BUFFER_SIZE}
 max_command_buffer_size = {MAX_COMMAND_BUFFER_SIZE}
 worker_count = {worker_count}
 worker_automatic_restart = false
-worker_timeout = 1
+worker_timeout = {worker_timeout}
 ctl_command_timeout = 15000
 handle_process_affinity = false
 log_level = "warn"
@@ -479,14 +489,12 @@ activate_listeners = false
 
     fn install_upgrade_binary(&self, source_binary: &Path) {
         let staged = self._temp.path().join("sozu-upgrade-staged");
-        std::fs::copy(source_binary, &staged).unwrap_or_else(|error| {
+        install_executable(source_binary, &staged).unwrap_or_else(|error| {
             panic!(
                 "stage Sōzu upgrade binary {} in private fixture: {error}",
                 source_binary.display()
             )
         });
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
-            .expect("make staged Sōzu upgrade binary executable");
         std::fs::rename(&staged, &self.installed_binary)
             .expect("atomically install private Sōzu upgrade binary");
     }
@@ -1444,7 +1452,7 @@ fn assert_every_process_keeps_http_frontend(
 }
 
 fn start_http_without_frontend(
-    worker_count: u16,
+    mut instance: Instance,
     cluster_id: &str,
     backend_label: &'static str,
 ) -> (Instance, BackendThread, SocketAddr, RequestHttpFrontend) {
@@ -1452,7 +1460,6 @@ fn start_http_without_frontend(
     let listener_address = SocketAddr::from(([127, 0, 0, 1], provide_port()));
     let listener: SocketAddress = listener_address.into();
     let frontend = http_frontend(listener, cluster_id);
-    let mut instance = Instance::start(worker_count);
 
     send_ok(
         &mut instance,
@@ -1501,8 +1508,9 @@ fn start_http_without_frontend(
 #[ignore = "process-level: stops one of two owned workers to exercise a mixed acknowledgement timeout"]
 fn mixed_ack_timeout_converges_when_the_stopped_worker_processes_its_buffered_order() {
     let cluster_id = "mixed-ack-timeout";
+    let instance = Instance::start_with_worker_timeout(2, STOPPED_WORKER_TIMEOUT);
     let (mut instance, _backend, listener_address, frontend) =
-        start_http_without_frontend(2, cluster_id, "mixed-ack");
+        start_http_without_frontend(instance, cluster_id, "mixed-ack");
     let workers = worker_records(&mut instance);
     assert_eq!(workers.len(), 2, "the test needs exactly two workers");
     let (_, stopped_pid) = workers[0];
@@ -1538,7 +1546,7 @@ fn mixed_ack_timeout_converges_when_the_stopped_worker_processes_its_buffered_or
 #[ignore = "process-level: stops one of two owned workers past the server worker deadline to prove QueryClusterById never reports a partial fleet as Success"]
 fn query_cluster_by_id_fails_when_a_stopped_worker_misses_the_deadline_then_recovers() {
     let cluster_id = "query-timeout-partial";
-    let mut instance = Instance::start(2);
+    let mut instance = Instance::start_with_worker_timeout(2, STOPPED_WORKER_TIMEOUT);
     send_ok(
         &mut instance,
         RequestType::AddCluster(Cluster {
@@ -1558,7 +1566,7 @@ fn query_cluster_by_id_fails_when_a_stopped_worker_misses_the_deadline_then_reco
     let (_, stopped_pid) = workers[0];
     instance.main.stop_worker(stopped_pid);
 
-    // COMMAND_TIMEOUT (15 s) exceeds the fixture's `worker_timeout = 1`, so the
+    // COMMAND_TIMEOUT (15 s) exceeds STOPPED_WORKER_TIMEOUT, so the
     // server deadline fires first and the client still receives a terminal reply.
     let response = send_raw(
         &mut instance.control,
@@ -1587,8 +1595,9 @@ fn query_cluster_by_id_fails_when_a_stopped_worker_misses_the_deadline_then_reco
 #[ignore = "process-level: stops the only owned worker, observes that it undoes its late success, then replaces it with UpgradeWorker"]
 fn zero_ack_timeout_rolls_back_main_state_and_worker_upgrade_reconciles_a_late_success() {
     let cluster_id = "zero-ack-timeout";
+    let instance = Instance::start_with_worker_timeout(1, STOPPED_WORKER_TIMEOUT);
     let (mut instance, _backend, listener_address, frontend) =
-        start_http_without_frontend(1, cluster_id, "zero-ack");
+        start_http_without_frontend(instance, cluster_id, "zero-ack");
     let workers = worker_records(&mut instance);
     assert_eq!(workers.len(), 1, "the test needs exactly one worker");
     let (worker_id, stopped_pid) = workers[0];
@@ -1665,8 +1674,9 @@ fn zero_ack_timeout_rolls_back_main_state_and_worker_upgrade_reconciles_a_late_s
 #[test]
 #[ignore = "process-level: freezes the only worker for longer than its upgrade waits for it"]
 fn a_worker_that_wakes_up_after_its_upgrade_was_given_up_serves_again() {
+    let instance = Instance::start_with_worker_timeout(1, STOPPED_WORKER_TIMEOUT);
     let (mut instance, _backend, listener_address, frontend) =
-        start_http_without_frontend(1, "late-handoff", "late-handoff");
+        start_http_without_frontend(instance, "late-handoff", "late-handoff");
     send_ok(&mut instance, RequestType::AddHttpFrontend(frontend));
     assert_http_backend(listener_address, "late-handoff\n", "before the upgrade");
     let workers = worker_records(&mut instance);
@@ -1709,7 +1719,7 @@ fn a_worker_that_wakes_up_after_its_upgrade_was_given_up_serves_again() {
 fn rejected_active_http_listener_update_preserves_state_and_routing() {
     let cluster_id = "rejected-listener-update";
     let (mut instance, _backend, listener_address, frontend) =
-        start_http_without_frontend(1, cluster_id, "listener-update");
+        start_http_without_frontend(Instance::start(1), cluster_id, "listener-update");
     send_ok(
         &mut instance,
         RequestType::AddHttpFrontend(frontend.to_owned()),
@@ -1754,7 +1764,7 @@ fn rejected_active_http_listener_update_preserves_state_and_routing() {
 fn rejected_cluster_upsert_with_invalid_runtime_answers_preserves_state_and_routing() {
     let cluster_id = "rejected-cluster-upsert";
     let (mut instance, _backend, listener_address, frontend) =
-        start_http_without_frontend(1, cluster_id, "cluster-upsert");
+        start_http_without_frontend(Instance::start(1), cluster_id, "cluster-upsert");
     send_ok(
         &mut instance,
         RequestType::AddHttpFrontend(frontend.to_owned()),
@@ -1798,7 +1808,7 @@ fn rejected_cluster_upsert_preserves_existing_503_answer() {
     let cluster_id = "rejected-cluster-answer-upsert";
     let backend_id = "cluster-answer-upsert";
     let (mut instance, _backend, listener_address, frontend) =
-        start_http_without_frontend(1, cluster_id, backend_id);
+        start_http_without_frontend(Instance::start(1), cluster_id, backend_id);
     send_ok(
         &mut instance,
         RequestType::AddHttpFrontend(frontend.to_owned()),
@@ -2151,7 +2161,7 @@ fn http_frontend_and_listener_mutations_change_state_and_socket_behavior() {
 #[ignore = "process-level: removes a frontend while its listener is away, then replaces the worker"]
 fn a_frontend_that_no_worker_could_remove_still_answers_first() {
     let (mut instance, _backend, listener_address, frontend) =
-        start_http_without_frontend(1, "removal-in-vain", "open");
+        start_http_without_frontend(Instance::start(1), "removal-in-vain", "open");
     let listener: SocketAddress = listener_address.into();
     // A frontend without a cluster denies every request.
     let denied = RequestHttpFrontend {
@@ -2723,7 +2733,7 @@ fn published_2_3_1_certificate_metadata_loss_is_bounded_to_the_first_upgrade() {
             .expect("build certificate compatibility state");
     }
 
-    let mut instance = Instance::start_with_binary(1, &legacy_binary);
+    let mut instance = Instance::start_with_binary(1, DEFAULT_WORKER_TIMEOUT, &legacy_binary);
     instance.load_state(&legacy_state);
     let legacy_worker =
         worker_serving_certificate_fingerprints(&mut instance, listener, HTTPS_HOST);

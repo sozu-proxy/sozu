@@ -443,7 +443,7 @@ fn test_h2_idle_stream_timeout_frees_slot() {
 /// deadline must arm and RST_STREAM(CANCEL) the stream after the timeout,
 /// freeing its MAX_CONCURRENT_STREAMS slot. (End-to-end coverage that the write
 /// loop *arms* `stream_fc_stalled_since`; the reaper union itself is unit-tested
-/// in `collect_timed_out_streams`.)
+/// in `H2StreamTable::collect_timed_out`.)
 fn try_h2_window_stall_response_reaped() -> State {
     let front_port = provide_port();
     let front_address = SocketAddress::new_v4(127, 0, 0, 1, front_port);

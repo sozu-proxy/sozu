@@ -19,9 +19,9 @@
 //!
 //! - **Basic auth** (`required_auth = true` + `authorized_hashes`) —
 //!   missing header → 401, correct creds → 200 from the backend.
-//! - **301 redirect** (`RedirectPolicy::Permanent`) — backend never
-//!   contacted; the response carries `:status 301` (H2) / `HTTP/1.1 301`
-//!   (H1) with the resolved `Location` header.
+//! - **Redirects** (301, 302, 303, 307, 308; one feature each) — backend
+//!   never contacted; the response carries the status (`:status` on H2, the
+//!   status line on H1) with the resolved `Location` header.
 //! - **Custom answer template** (`Cluster.answers."503"`) — operator's
 //!   503 template renders verbatim when the backend is unreachable.
 //! - **X-Real-IP elide + send** (`with_elide_x_real_ip` +

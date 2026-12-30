@@ -24,8 +24,9 @@ use sozu_command_lib::{
 
 use crate::{
     FOLLOWED, GIVEN_IN_PARTS, HEARD_FROM_BOTH, KEPT, LEASED_BY_SOME, LISTENERS_HELD, LISTENS_AGAIN,
-    LOADED, MAIN_STOPPED, MAIN_UPGRADED, NEVER_ANSWERED, NONE_STARTS, SAVED_LAST, STOP_GIVEN_UP,
-    TWO_AT_ONCE, UPGRADED,
+    LOADED, MAIN_STOPPED, MAIN_UPGRADED, NEVER_ANSWERED, NONE_STARTS, SAVED_LAST, SPARED,
+    STOP_GIVEN_UP, STOPPED_ALREADY, TWO_AT_ONCE, UPGRADED,
+    actors::is_stop,
     events::{Fate, SUBSCRIBED, Subscriber},
     files::{self, CONFIGURATION, SAVED_STATE, read_records},
     history::{History, Kind, STOP_TASK, Tally},
@@ -189,6 +190,8 @@ pub struct World {
     false_starts: u32,
     /// The workers that took orders, and had not left, when the last turn ended.
     were_there: BTreeSet<WorkerId>,
+    /// The main process handed over in this turn, after it had read its orders.
+    has_handed_over: bool,
     /// Those that the main process had not given up by then.
     were_kept: BTreeSet<WorkerId>,
     /// The workers that died or were launched without an order, as the main process
@@ -279,6 +282,7 @@ impl World {
             pause: None,
             false_starts: 0,
             were_there: BTreeSet::new(),
+            has_handed_over: false,
             were_kept: BTreeSet::new(),
             fates: Vec::new(),
             earlier_fates: 0,
@@ -517,6 +521,7 @@ impl World {
             "the main process is replaced while it is told to stop"
         );
         assert_eq!(self.hub.boot_generation, old.boot_generation + 1);
+        self.has_handed_over = true;
         let sessions = old.workers.values();
         let closed = sessions.filter(|session| session.channel_close_handled);
         self.closed = closed.map(|session| session.id).collect();
@@ -874,12 +879,14 @@ impl World {
     }
 
     /// The main process sends the orders from the index `first` on to every worker
-    /// that has not left. The others will never answer: it knows that once it has looked
-    /// at them, which it has not for those of `unread`.
+    /// that has not left, but nothing except a stop to one that has finished its own.
+    /// The others will never answer: it knows that once it has looked at them, which it
+    /// has not for those of `unread`.
     fn ask_workers(&mut self, first: usize, unread: &BTreeSet<u32>) {
         let mut workers = self.machine.workers.borrow_mut();
         let mut open = BTreeSet::new();
         let unsettled = &self.unsettled;
+        let has_handed_over = std::mem::take(&mut self.has_handed_over);
         for session in self.hub.workers.values() {
             let number = self.machine.number(session.id);
             let has_left = session.run_state == RunState::Stopped;
@@ -895,14 +902,22 @@ impl World {
             if !is_closed && (!is_gone || is_unread || has_spoken) {
                 open.insert(number);
             }
+            // It says nothing more after that answer.
+            worker.is_known_to_have_finished |= has_spoken && worker.finished.is_some();
             for order in &self.history.orders[first..] {
                 // A stop is also for the replacement of a worker that it finds dying.
                 let task = order.task.expect("the task of an order");
-                let is_asked = !has_left
-                    || (matches!(order.kind, Kind::Stop { .. })
-                        && unsettled
-                            .unanswered
-                            .contains(&format!("{}-{task}-0", session.id)));
+                let is_asked = match order.kind {
+                    Kind::Stop { .. } => {
+                        let id = format!("{}-{task}-0", session.id);
+                        !has_left || unsettled.unanswered.contains(&id)
+                    }
+                    _ => {
+                        let is_spared = !has_left && worker.is_known_to_have_finished;
+                        sometimes!(is_spared, SPARED);
+                        !has_left && !is_spared
+                    }
+                };
                 if !is_asked {
                     continue;
                 }
@@ -914,10 +929,19 @@ impl World {
             }
         }
         for entry in self.history.open_entries() {
+            let is_stop = is_stop(entry.request());
             for (number, reception) in &mut entry.asked {
                 if reception.answer.is_none() && !open.contains(number) {
-                    reception.has_left();
+                    let is_done = is_stop && workers[number].is_known_to_have_finished;
+                    sometimes!(is_done, STOPPED_ALREADY);
+                    reception.has_left(is_done);
                 }
+            }
+        }
+        if has_handed_over {
+            // The new main process does not know what the old one had read.
+            for worker in workers.values_mut() {
+                worker.is_known_to_have_finished = false;
             }
         }
         for order in &unsettled.unanswered {
@@ -1029,7 +1053,10 @@ impl World {
         if status == ResponseStatus::Ok {
             let mut old = workers.values().filter(|w| w.id == upgrade.worker);
             let old = old.next().expect("a worker to replace");
-            assert!(!old.is_running(), "the old worker still runs");
+            assert!(
+                !old.is_running() || old.lingers(),
+                "the old worker still runs"
+            );
             let is_over = match &old.farewell {
                 Some(order) => old.done.contains(order),
                 // It died before.
@@ -1917,12 +1944,18 @@ pub fn parts_of(order: &str) -> (WorkerId, usize, usize) {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        net::UdpSocket,
+        panic::{AssertUnwindSafe, catch_unwind},
+    };
+
     use sozu_command_lib::proto::command::{
         ActivateListener, DeactivateListener, HttpListenerConfig, ListenerType, SocketAddress,
         WorkerRequest,
     };
 
     use super::*;
+    use crate::worker::Draining;
 
     fn address() -> SocketAddress {
         SocketAddress::new_v4(127, 0, 0, 1, 80)
@@ -2080,5 +2113,86 @@ mod tests {
         world.ask_workers(order + 1, &BTreeSet::new());
         assert!(!owes(&world, ids[0]), "the main process gave its answer up");
         assert!(ids[1..].iter().all(|id| owes(&world, *id)), "it alone left");
+    }
+
+    /// What the panic of `check` says.
+    fn refusal(check: impl FnOnce()) -> String {
+        let panic = catch_unwind(AssertUnwindSafe(check)).expect_err("a panic");
+        match panic.downcast::<String>() {
+            Ok(message) => *message,
+            Err(panic) => (*panic.downcast::<&str>().expect("a message")).to_owned(),
+        }
+    }
+
+    #[test]
+    fn an_upgrade_does_not_succeed_while_the_old_worker_serves() {
+        let mut world = World::new(&mut Rng::new(0));
+        let old = world.kept().next().expect("a worker");
+        let upgrade = world.upgrade_of(old, Duration::ZERO);
+        let change = |change: &dyn Fn(&mut Worker)| {
+            let mut workers = world.machine.workers.borrow_mut();
+            let worker = workers.get_mut(&world.machine.number(old));
+            change(worker.expect("the old worker"));
+        };
+        let refusal =
+            || refusal(|| world.check_upgrade(&upgrade, ResponseStatus::Ok, "was already stopped"));
+        let runs = "the old worker still runs";
+        let farewell = || Some("a farewell".to_owned());
+
+        assert_eq!(refusal(), runs, "nobody told it to leave");
+        change(&|worker| {
+            worker.farewell = farewell();
+            worker.drain(Draining {
+                order: "a farewell".to_owned(),
+                says_so: true,
+                is_endless: false,
+            });
+        });
+        assert_eq!(refusal(), runs, "it drains");
+        change(&|worker| {
+            worker.draining = None;
+            worker.finished = Some("another order".to_owned());
+        });
+        assert_eq!(refusal(), runs, "it answered another order");
+        change(&|worker| {
+            worker.finished = farewell();
+            let socket = UdpSocket::bind("127.0.0.1:0").expect("a free port");
+            let address = socket.local_addr().expect("its address");
+            let listener = (ListenerType::Udp.into(), address.into());
+            worker.sockets.insert(listener, socket.into());
+        });
+        assert_eq!(refusal(), runs, "it still listens");
+        change(&|worker| worker.sockets.clear());
+        assert_ne!(refusal(), runs, "it only has to leave");
+    }
+
+    #[test]
+    fn the_service_does_not_stop_while_a_worker_runs() {
+        let mut world = World::new(&mut Rng::new(0));
+        let order = world.push(Kind::Stop { is_hard: false }, vec![], Duration::ZERO);
+        world.history.orders[order].tally = Some(Tally {
+            is_complete: true,
+            ..Tally::default()
+        });
+        world.stop = Some(Stop {
+            is_hard: false,
+            orders: vec![order],
+            lost: BTreeSet::new(),
+            is_given_up: false,
+            is_over: false,
+        });
+        for worker in world.machine.workers.borrow_mut().values_mut() {
+            worker.sockets.clear();
+            worker.farewell = Some("a farewell".to_owned());
+            worker.finished = worker.farewell.to_owned();
+        }
+        let refusal = refusal(|| {
+            world.end_of_stop("");
+        });
+        assert_eq!(refusal, "a worker runs");
+        for worker in world.machine.workers.borrow_mut().values_mut() {
+            worker.leave(Duration::ZERO);
+        }
+        assert_eq!(world.end_of_stop(""), ResponseStatus::Ok);
     }
 }

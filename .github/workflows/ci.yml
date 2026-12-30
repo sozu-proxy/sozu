@@ -281,8 +281,8 @@ jobs:
       # tests (command/requests.rs, command/server.rs): the rollback, response
       # accounting and channel backpressure guarantees of sozu#1301/#1313/#1314
       # live there and were never exercised by CI. The `#[ignore]`d
-      # `crates/bin/tests/*_e2e.rs` process-level tests still stay out (they spawn a
-      # real master); run them manually with `-- --ignored`.
+      # `crates/bin/tests/*_e2e.rs` process-level tests are not in this step (they
+      # spawn a real master): the steps below and the `proc-observer` jobs run them.
       - name: Test sozu
         run: cargo test -p sozu --locked ${{ matrix.flags }} --verbose
 
@@ -311,8 +311,8 @@ jobs:
       # `protected_health_check_refusal_e2e` and
       # `main_upgrade_compatibility_matrix_e2e` are absent too. These
       # suites observe `/proc/<main pid>/...` of the hardened (non-dumpable)
-      # main, which needs a user namespace that the observer owns; the CKE
-      # runner pods refuse user namespace creation, so `proc-observer-e2e`
+      # main, which needs a user namespace that the observer owns; the
+      # self-hosted runners give none, so `proc-observer-e2e`
       # and `proc-observer-full` below run them on GitHub-hosted VMs (see
       # ci/runners/README.md).
       - name: Test sozu (process-level e2e)
@@ -333,6 +333,7 @@ jobs:
           cargo test -p sozu --locked ${{ matrix.flags }} --test plain_reload_e2e -- --ignored
           cargo test -p sozu --locked ${{ matrix.flags }} --test main_process_settings_e2e -- --ignored
           cargo test -p sozu --locked ${{ matrix.flags }} --test system_roots_e2e -- --ignored
+          cargo test -p sozu --locked ${{ matrix.flags }} --test events_socket_e2e -- --ignored
 
       # `sozu_top_e2e` adds the `tui` feature, so it runs on the `msrv-full`
       # cell only, after the step above that built the `tui` dependencies: one
@@ -550,8 +551,9 @@ jobs:
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group B' — /proc observers on GitHub-hosted VMs               │
   # └──────────────────────────────────────────────────────────────┘
-  # `upgrade_fd_inheritance_e2e`, `mutable_commands_runtime_e2e` and
-  # `protected_health_check_refusal_e2e` observe the hardened (non-dumpable)
+  # `upgrade_fd_inheritance_e2e`, `mutable_commands_runtime_e2e`,
+  # `protected_health_check_refusal_e2e` and
+  # `main_upgrade_compatibility_matrix_e2e` observe the hardened (non-dumpable)
   # main through `/proc/<pid>/...`, whose
   # `/proc/<pid>/fd` is owned by root of its user namespace. Only an observer
   # that is root of a user namespace can read it, so each compiled test
@@ -562,9 +564,8 @@ jobs:
   # health-check suite needs the same observer to prove, from `/proc` and the
   # filesystem, that a protected header value appears in no output, log,
   # listing or saved state of the non-dumpable main and its workers.
-  # The CKE runner pods refuse user namespace creation; which component of
-  # their kernel policy does so is UNVERIFIED. The three suites therefore run
-  # here, on an ordinary VM,
+  # The self-hosted runners give no user namespace (see "Where a job runs"
+  # above). The four suites therefore run here, on an ordinary VM,
   # over the nine cells of `pipeline` and `pipeline-full` (one YAML anchor
   # each), and nowhere else.
   #
@@ -919,10 +920,11 @@ jobs:
     env:
       # Every package here is reached through `sozu-command-lib`, whose
       # `build.rs` runs `prost-build`: no Rust file compiles before `protoc`
-      # succeeds. `cmake` builds `aws-lc-sys`, which all three connectors
-      # reach — the pulsar one through `magnetar`'s `crypto-aws-lc-rs`, the
-      # other two through `sozu-client`'s TLS. `poule` and `sozu-client`
-      # alone would need neither.
+      # succeeds. `cmake` is a fallback of `aws-lc-sys`, which all three
+      # connectors reach — the pulsar one through `magnetar`'s
+      # `crypto-aws-lc-rs`, the other two through the TLS of their Sentry
+      # client. `sozu-client` alone would need `protoc` only, and `poule`
+      # neither.
       PACKAGES: >-
         -p sozu-client
         -p sozu-prometheus-connector
@@ -1106,6 +1108,13 @@ jobs:
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 30
     env:
+      # A dated nightly: this job blocks the merge queue, and a new nightly must
+      # not break it without a change here, as nightly-2026-12-29 did. The nightly
+      # cells of the matrix follow the current one and block on no failure: they
+      # show a breakage of Sōzu or of the dependencies it shares with the fuzz
+      # crate. Nothing moves this date by itself. To move it, build the five
+      # targets with the new date, and change `simulation-sweep.yml` too.
+      NIGHTLY: nightly-2026-12-30
       TARGETS: fuzz_frame_parser fuzz_hpack_decoder fuzz_udp_flow fuzz_tcp_clienthello fuzz_kawa_h1
     steps:
       - name: Install system dependencies
@@ -1115,25 +1124,26 @@ jobs:
       - name: Checkout sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
-      # No cache: the fuzz crate builds in a `target/` of its own, and with a
-      # nightly that changes every day.
+      # No cache: the fuzz crate builds in a `target/` of its own.
       - name: Install rust nightly
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.NIGHTLY }}
 
-      # `+nightly` is REQUIRED here: the repo's `rust-toolchain` file pins
+      # `+$NIGHTLY` is REQUIRED here: the repo's `rust-toolchain` file pins
       # 1.98.0, and that directory override beats the nightly default installed
       # above. Without the explicit toolchain, `cargo install` runs under 1.98.0
       # and cargo-fuzz's locked dep tree (cargo-platform 0.3.3, rust-version
-      # 1.91) fails the MSRV gate. The fuzz steps below use `cargo +nightly`.
+      # 1.91) fails the MSRV gate. The fuzz steps below use it too.
       - name: Install cargo-fuzz
-        run: cargo +nightly install cargo-fuzz --locked
+        run: cargo +"$NIGHTLY" install cargo-fuzz --locked
 
       # The first target builds the proxy with the sanitizer, about 4 min 30 s;
       # each of the others adds a few seconds.
       - name: Build the targets
         run: |
           for target in $TARGETS; do
-            cargo +nightly fuzz build --fuzz-dir crates/testing/fuzz "$target"
+            cargo +"$NIGHTLY" fuzz build --fuzz-dir crates/testing/fuzz "$target"
           done
 
       # A target keeps one CPU busy, so they all run at the same time: one after
@@ -1151,7 +1161,7 @@ jobs:
           set -o pipefail
           declare -A running
           for target in $TARGETS; do
-            (cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz "$target" -- -close_fd_mask=1 -max_total_time=300 2>&1 \
+            (cargo +"$NIGHTLY" fuzz run --fuzz-dir crates/testing/fuzz "$target" -- -close_fd_mask=1 -max_total_time=300 2>&1 \
               | sed -u "s/^/$target: /") &
             running[$target]=$!
           done
@@ -1439,8 +1449,8 @@ jobs:
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group C⁗ — in-tree connectors                                 │
   # └──────────────────────────────────────────────────────────────┘
-  # `sozu-prometheus-connector` is outside the workspace's `default-members`
-  # and no job named it, so its unit tests ran nowhere. They now hold a
+  # `sozu-prometheus-connector` is outside the workspace's `default-members`.
+  # This job runs its tests, as `vendored-crates` does too. They hold a
   # security property: the `/metrics` route sends Sōzu one metrics query at a
   # time, whatever the number of HTTP requests and whether or not their
   # clients hang up before the answer. Without it, 50 requests a second that

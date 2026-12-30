@@ -136,6 +136,8 @@ const GIVEN_IN_PARTS: &str = "a worker with too many sockets for one message is 
 const TAKEN_BACK: &str = "a worker takes back sockets that it gave in several messages";
 const LISTENERS_HELD: &str = "no listener changes while a worker gives its sockets";
 const HEARD_OF_WORKER: &str = "a client is told of a worker that dies or starts";
+const SPARED: &str = "a worker that finished its stop is asked nothing more";
+const STOPPED_ALREADY: &str = "a worker leaves without an answer to a second order to stop";
 const HEARD_FROM_BOTH: &str = "a client listens to a main process, then to the next one";
 
 /// More turns than the main process ever needs before it sleeps.
@@ -317,6 +319,8 @@ impl Model for World {
             LISTENERS_HELD,
             HEARD_OF_WORKER,
             HEARD_FROM_BOTH,
+            SPARED,
+            STOPPED_ALREADY,
         ]
     }
 }

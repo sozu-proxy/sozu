@@ -99,9 +99,9 @@ ConnectionH2
  |                                         // stream-0 payloads. Input only since #1604, and
  |                                         // not a HEADERS+CONTINUATION reassembly buffer —
  |                                         // see header_reassembly below
- |-- output: H2Output                       // The ordered output queue (h2_output.rs): every
- |                                         // control frame and the rest of the one stream
- |                                         // frame a partial write cut, each queued whole
+ |-- output: H2Output                       // The ordered output queue (h2_output.rs): control
+ |                                         // frames, the rest of the one stream frame a partial
+ |                                         // write cut, those a SETTINGS ACK must not overtake
  |-- reads_wait_for_output: bool           // READABLE withdrawn at the output read cap
  |-- header_reassembly: kawa::h2::header_block::HeaderBlockAccumulator  // Closed API
  |                                         // (private fields): the
@@ -1538,9 +1538,10 @@ the control-frame path, not a TLS seam.
 
 `ConnectionH2::output` is the connection's single, ordered output queue, and
 the answer to #1604. Every byte the connection sends that is not still owned
-by a stream goes through it, in wire order: the control frames it serialises
-and the unsent rest of the one stream frame a partial write cut. Each entry is
-a WHOLE frame when it is queued.
+by a stream goes through it, in wire order: the control frames it serialises,
+the unsent rest of the one stream frame a partial write cut, and the frames that
+a SETTINGS acknowledgement must not overtake. Each entry is a WHOLE frame when
+it is queued.
 
 Stream frames stay zero-copy. A stream transmit
 (`ConnectionH2::gather_transmit`, `h2_transmit::gather_after`) offers the

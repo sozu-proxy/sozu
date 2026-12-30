@@ -51,8 +51,9 @@ would be ambiguous. Without `port`, a `unix_path` backend is probed through its 
 > it is **not** fail-closed: an older worker decodes the message, ignores the
 > unknown field and probes the backend's data port instead — and in `TCP` mode
 > passes every backend that accepts connections there, whatever the probe port
-> would have answered. Only the new `unix_path`, header-routing and
-> `silent_close` request verbs are refused by an older worker.
+> would have answered. An older worker refuses only what has a request verb of
+> its own that it does not know, such as `unix_path`, header routing,
+> `silent_close`, a frontend `answer_status` or a `priority`.
 
 > **Before setting `method`, upgrade the main process and every worker, and use
 > the new `sozu` CLI.** `method` is `HealthCheckConfig` field 12, which an older
@@ -520,8 +521,10 @@ authority, a `ca_file` that holds it alone trusts fewer people. Sōzu logs a war
 such a check has no `sni`, since any public authority can then vouch for the address, and
 when a check that had a `ca_file` loses it.
 
-Every worker reads the store of the platform once, before it serves (`/etc/ssl/certs` or
-`/etc/pki/tls`, depending on the distribution), and shares it between its health checks.
+Every worker reads the store of the platform once, before it serves, and shares it
+between its health checks. On Linux, that is `/etc/ssl/certs`,
+`/etc/pki/tls/certs` and `/etc/security/certificates`, each when it exists, and the
+bundle file of the distribution.
 Every certificate of the PEM files in these directories is trusted, whatever the name of
 the file and even when the certificate is not marked as an authority: keep the
 certificates of servers out of them. Two environment variables of the main process, which
@@ -533,8 +536,9 @@ some of them cannot be read or used, without naming them.
 - **After a root was added or removed**, run `sozu upgrade`, which replaces the main
   process and the workers, or restart Sōzu. `sozu reload` does not read the store again.
 - **Without any root**, as in a container without the `ca-certificates` package, the main
-  process refuses `sozu cluster health-check set`: install the package or give a
-  `--ca-file`. A configuration file, a saved state or another change of the cluster is
+  process refuses `sozu cluster health-check set`: install the package, then run
+  `sozu upgrade` or restart Sōzu, or give a `--ca-file`. A configuration file, a saved
+  state or another change of the cluster is
   accepted with a warning, so that the traffic is served. The workers send no probe for
   this check, log an error, count `health_check.tls_client_error`, and leave the health
   of the backends as it was. The image built by the [Dockerfile](../Dockerfile) has the
@@ -670,8 +674,9 @@ before its value was provided, shows as `<name>: (no fingerprint)`. It never
 shows a value (see
 [Custom request headers](#custom-request-headers)). The `mode` column shows `https` or
 `tls` for a probe inside TLS, and the `tls` column what it verifies: the `sni`, or
-`backend ip`, with the number of certificates of `ca_file`, `system roots`, or `not verified`. The
-answer never holds these certificates, not even in JSON.
+`backend ip`, with the number of certificates of `ca_file`, `system roots`, or
+`not verified`, followed by the `alpn` when it is set. The answer never holds these
+certificates, not even in JSON.
 
 When `--id` is provided, only the health check for that cluster is shown. When
 omitted, all clusters with a health check are listed. Clusters without a health
@@ -742,8 +747,9 @@ Each table takes exactly `name` and `value_file`; there is no inline `value`
 key, and an unknown key is refused. The configuration stores the `value_file`
 reference as written: parsing it validates the header names and performs no I/O
 on the file, and the diagnostics for a bad table are static, so they never echo
-a value or the content of a file. Write absolute paths; no relative-path
-resolution is defined for the reference. The file is opened only when the
+a value or the content of a file. Write absolute paths: a relative
+`value_file` starts from the directory of the configuration file, a relative
+`ca_file` from the working directory. The file is opened only when the
 protected activation reads the value, and then with the operating system's
 ordinary behaviour (permissions, symbolic links). For `sozu cluster
 health-check set --header-file`, that is after the CLI's support and validation
@@ -802,8 +808,8 @@ process and each worker check the whole request again.
 
 ### Capability check before any value is read
 
-The typed capability query before any file or standard-input I/O is a guarantee
-of the CLI, not of the main process. `sozu cluster health-check set` with at
+The typed capability query before any header file or standard-input I/O is a
+guarantee of the CLI, not of the main process. `sozu cluster health-check set` with at
 least one `--header-file` is a two-step operation implemented by the CLI:
 
 1. It asks the main process whether protected health-check headers are
@@ -811,13 +817,14 @@ least one `--header-file` is a two-step operation implemented by the CLI:
    header and no cluster. The CLI waits for the positive answer for a fixed 5
    seconds, even when the global `--timeout` is `0`; progress messages and
    unrelated replies do not extend that deadline.
-2. Only after a positive answer does it open the files or read standard input,
-   validate the values, and send them in one request.
+2. Only after a positive answer does it open the header files or read standard
+   input, validate the values, and send them in one request.
 
-A missing, malformed, negative or late answer means the CLI reads no file, reads
-no standard input and sends no value. This is what protects a rolling upgrade: a
-main process or worker older than 2.3.2 cannot answer, so no credential is ever
-sent to it. Without `--header-file`, the command is the ordinary `set` described
+A missing, malformed, negative or late answer means the CLI reads no header file,
+reads no standard input and sends no value. This is what protects a rolling
+upgrade: a main process or worker older than 2.3.2 cannot answer, so no
+credential is ever sent to it. The `--ca-file`, which holds no secret, is read
+before the query. Without `--header-file`, the command is the ordinary `set` described
 above, with no capability query.
 
 The main process then applies the change on every worker as an acknowledged

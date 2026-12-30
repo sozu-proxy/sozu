@@ -10,8 +10,9 @@ ARG ALPINE_VERSION=3.24
 # `rust 1.99.0-r0` with a broken standard library ("only metadata stub found
 # for `rlib` dependency `std`"), and the image build on `main` failed until
 # Alpine published `1.99.0-r1`. The toolchain now moves only when this line
-# does. Raise it together with `rust-toolchain`, every `rust-version` and the
-# workflow pins; take the new digest from
+# does. Raise it together with `rust-toolchain`, every `rust-version`, the
+# workflow pins and `RUST` in `os-build/third_party_licenses.py`, without which
+# this build stops; take the new digest from
 # `docker buildx imagetools inspect rust:<version>-alpine<release>`.
 FROM rust:1.98.0-alpine3.23@sha256:4743b6231029d726d7a0f81d730a7c9f4eff23225a4499c01e275efb5e260235 AS builder
 

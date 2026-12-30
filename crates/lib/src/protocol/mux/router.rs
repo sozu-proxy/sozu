@@ -1037,7 +1037,7 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
         // here previously (rebase artefact — two identical
         // `if frontend_should_redirect_https && …` blocks back-to-back)
         // is folded into this single early-return.
-        // Frontend-scoped `RedirectPolicy::PERMANENT` already returns
+        // A redirect policy of the frontend already returns
         // from `route_from_request` with the same error, so this only
         // handles the legacy cluster-level path that doesn't surface
         // from `route_from_request`.
@@ -2314,8 +2314,8 @@ fn resolve_redirect_scheme(scheme: RedirectScheme, context: &HttpContext) -> &'s
 /// would mismatch (port 80 on https / 443 on http stays implicit).
 ///
 /// `host_override` and `path_override` carry the frontend's
-/// `RewriteParts::run` output for `RedirectPolicy::PERMANENT` flows so
-/// the 301 `Location` reflects `rewrite_host` / `rewrite_path` instead
+/// `RewriteParts::run` output for its redirect policy (301, 302, 303, 307
+/// or 308) so the `Location` reflects `rewrite_host` / `rewrite_path` instead
 /// of the original `:authority` / `:path`. The legacy
 /// `cluster.https_redirect` path passes `None` for both — it has no
 /// per-frontend rewrite knobs.

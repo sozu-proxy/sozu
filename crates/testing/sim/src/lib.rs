@@ -66,7 +66,7 @@ pub const SEED_BASE_ENV: &str = "SOZU_SIM_SEED_BASE";
 /// all-features configuration (their `inclusive_seed`), and a campaign of `n`
 /// seeds promises `n.div_ceil(4)` of them. Starting the campaign on such a
 /// seed keeps that promise wherever the base points, so one base names the
-/// same range in all six harnesses.
+/// same range in every harness.
 pub fn align_seed_base(base: u64) -> u64 {
     let aligned = base - base % 4;
     debug_assert!(aligned <= base, "aligning never moves the base up");

@@ -143,7 +143,7 @@ by the main process and workers (like the log level):
 
 | parameter                     | description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | possible values                           |
 | ----------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
-| `saved_state`                 | path from which sozu tries to load its state at startup. A relative path starts from the directory of the configuration file. Sōzu creates the file, empty and readable by its owner only, if it is missing when it starts or when `sozu reload` reads the configuration file; the other `sozu` commands do not                                                                                                                                                                                                                                                                                                                                                                                                                            |                                           |
+| `saved_state`                 | path from which sozu tries to load its state at startup. A relative path starts from the directory of the configuration file. Sōzu creates the file, empty and readable by its owner only, if it is missing when it starts or when `sozu reload` reads the configuration file; the other `sozu` commands do not. What a start keeps of it when a worker dies or stays silent: [below](#when-a-worker-does-not-answer-at-the-start)                                                                                                                                                                                                                                                                                                         |                                           |
 | `automatic_state_save`        | if `true`, writes the state to the file of `saved_state` each time a client changes it, so that the next start has the change: see [Saving the state after each change](#saving-the-state-after-each-change). Refused at config-load without `saved_state`. Defaults to `false`                                                                                                                                                                                                                                                                                                                                                                                                                                                            | `true`, `false`                           |
 | `log_level`                   | what is written to `log_target`: a level, `off` for nothing, or filters on the modules, such as `error,sozu_lib::protocol::mux=debug`. The longest module name that matches a line decides, in whatever order they are written. A level that Sōzu does not know logs every line, and a filter that it cannot read is ignored: Sōzu warns of both at startup and in `sozu config check`. The environment variable `RUST_LOG`, when it is set, takes the place of `log_level`                                                                                                                                                                                                                                                                | `debug`, `trace`, `error`, `warn`, `info` |
 | `log_target`                  | possible values are                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | `stdout`, `udp://<ip>:<port>`, `tcp://<host>:<port>`, `unix://<path>`, `file://<path>` |
@@ -163,7 +163,7 @@ by the main process and workers (like the log level):
 | `max_command_buffer_size`     | ceiling every command channel buffer may grow to by doubling, **and** the bound a peer-declared message length is rejected against. Unlike the row above, it applies to all three channel kinds — the main process's command-socket client channels included. Defaults to `2000000`. `sozu state load` and the boot-time `saved_state` load read a record of up to six times this size (never below 1.2 MB): that is the longest JSON of an order that the channels take, an HTTPS listener with its client CA and CRL contents included.                                                                                                                                                                                                                                                                                                                                                                                                                                                        |                                           |
 | `worker_count`                | number of workers                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |                                           |
 | `worker_automatic_restart`    | if activated, workers that panicked or crashed are restarted (activated by default). When a worker cannot start, the next one waits for a second, then twice as long each time, up to 30 seconds                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |                                           |
-| `worker_timeout`              | maximum time (in seconds) the main process waits for a worker reply before marking it `NotAnswering`, and, once the main process is stopping, how long it keeps waiting for a command client to read the responses it was owed before closing that client (at least one second). Defaults to `10`                                                                                                                                                                                                                                                                                                                                                                                                                                          | seconds                                   |
+| `worker_timeout`              | maximum time (in seconds) the main process waits for a worker reply before marking it `NotAnswering`, and, once the main process is stopping, how long it keeps waiting for a command client to read the responses it was owed before closing that client (at least one second). Defaults to `10`. The load of the configuration file and of `saved_state` has more time: see [below](#when-a-worker-does-not-answer-at-the-start)                                                                                                                                                                                                                                                                                                         | seconds                                   |
 | `disable_cluster_metrics`     | if `true`, the workers keep no metric of a cluster nor of a backend in memory, and `sozu metrics get` shows none. Each worker applies the key when it starts, the replacement of a dead one included. What goes to statsd does not change: the `detail` key of [`[metrics]`](#metrics) decides it, and `process` drops the cluster and the backend. `sozu metrics enable` and `sozu metrics disable` change it for the workers that run, and a worker started later applies the key again. A `sozu reload` of a file where the key is `true` applies it to the workers that run. After a `sozu reload` of a file where the key is back to `false`, they keep these metrics again only once `sozu metrics enable` is sent. In both cases a worker started later can still apply the previous value: restart Sōzu to change the key for all of them. Defaults to `false` | `true`, `false`                           |
 | `handle_process_affinity`     | pin each worker to one of the CPUs the main process may run on, Linux only ([details](#cpu-affinity-of-the-workers)). Defaults to `false`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |                                           |
 | `max_connections`             | maximum number of simultaneous frontend connections per worker. `0` does not mean unlimited: the worker would close every connection, so it is refused at load in a file with an HTTP, HTTPS or TCP listener (UDP flows do not count, see `max_flows`). A connection counts from the moment it is accepted, whether or not its client has sent anything yet. It is one of three caps on the accept gate, with the slab and the buffer pool (`max_buffers`); the first one reached closes the gate, and at the defaults the pool is reached first. A connection whose client has sent nothing is evicted to make room for a new one once the worker is full, see `evict_on_queue_full` |                                           |
@@ -239,8 +239,8 @@ saved state:
 - a cluster whose health check has a header with a `value_file` is not probed: the
   saved state holds the fingerprint of the value, never the value, and only the
   process that made the fingerprint can check it. Run `sozu reload` after each
-  restart to give the values again. `health_check.missing_secret` counts the probes
-  that were not sent (see
+  restart to give the values again. `health_check.missing_secret` counts the check
+  cycles that sent no probe (see
   [After a cold restart](health_checks.md#after-a-cold-restart));
 - a listener or a frontend that both files hold keeps the settings of the
   configuration file, and the main process logs a warning for each one
@@ -257,7 +257,8 @@ Nothing is written at the start: the first change or the first `sozu upgrade`
 replaces the file. The main process may not have loaded all of it. A damaged record,
 or an order that only a later version of Sōzu knows, ends the load, and what comes
 after it is not read. Other records are refused, by the main process or by all the
-workers. In these cases, the main process copies the file beside it before it
+workers, or [no worker answers them in time](#when-a-worker-does-not-answer-at-the-start).
+In these cases, the main process copies the file beside it before it
 replaces it, as `<file>.kept-1`, or `<file>.kept-2` if there is one already, and so on.
 It logs what it could not load, then a warning with the name of the copy. An upgrade
 from version 2.3.8 or older makes a copy too, because that version does not say what
@@ -273,6 +274,33 @@ There is no copy in two cases. A setting that a later version added to an order 
 this version knows is ignored, and the next change removes it from the file. A file
 that you put in place of this one while Sōzu runs is replaced by the next change: load
 it with `sozu state load` instead.
+
+#### When a worker does not answer at the start
+
+At its start, Sōzu gives the workers the entries of the configuration file, then those of
+`saved_state`. The workers have `worker_timeout` to answer, plus 10 milliseconds for each
+entry, and at most ten times `worker_timeout`. The main process then undoes the
+listeners and frontends that a worker refused and none accepted, and the frontends of a
+refused listener. For the others:
+
+| No worker accepted the entry, and         | Configuration file | `saved_state` |
+|-------------------------------------------|--------------------|---------------|
+| the workers that had to answer it died    | kept               | kept          |
+| a worker did not answer it in time        | kept               | undone        |
+
+An entry that is kept goes to the worker that replaces a dead one. The log counts them:
+`kept entries that no worker confirmed: <number>`. Two things follow:
+
+- An entry that itself kills each worker is kept, and given to each replacement. The main
+  process launches these further and further apart, up to 30 seconds. Remove the entry
+  from the configuration file, and from the file of `saved_state` if a save wrote it there,
+  then restart Sōzu.
+- A refusal that comes after the deadline is not heard. The entry is kept, and a worker
+  that is started later stops at once if it refuses the entry too.
+
+What a client asks for (an order, a `sozu reload`, a `sozu state load`) follows a stricter
+rule: a listener or a frontend that no worker accepted is undone in all these cases, and
+the client is told of the failure.
 
 #### CPU affinity of the workers
 
@@ -1647,10 +1675,58 @@ Otherwise the RSA certificate is served: a listener whose `cipher_list` keeps
 only `ECDHE_RSA` suites, or a client that verifies RSA signatures only, still
 completes the handshake. A binary built with `crypto-ring` has no RSA
 certificate, since *ring* cannot generate an RSA key: such a handshake fails
-there. Generating the RSA key costs each worker some CPU time once, when it
-creates its first HTTPS listener (about 85 ms on average, measured on a release
-build: a worker had used 100 ms of CPU when its listeners first answered,
-against 15 ms with the certificate that was compiled in).
+there.
+
+###### The pause while a worker generates its RSA key
+
+A worker serves nothing while it generates the RSA key of the default
+certificate: no connection of any protocol moves, and it answers no command. It
+does so once in its life, when it creates its first HTTPS listener, even if that
+listener has a certificate of its own. The other HTTPS listeners cost nothing
+more, nor does one that is removed and added again. The removal of this pause is
+tracked in [#2228](https://github.com/sozu-proxy/sozu/issues/2228).
+
+Time to generate one key:
+
+| Crypto provider       | Median | 99th percentile | Longest |
+|-----------------------|--------|-----------------|---------|
+| aws-lc-rs (default)   | 120 ms | 693 ms          | 860 ms  |
+| aws-lc-rs with `fips` | 141 ms | 810 ms          | 1244 ms |
+| OpenSSL               | 80 ms  | 517 ms          | 1008 ms |
+| *ring*                | none   | none            | none    |
+
+Measured on 2026-12-30, 1000 keys for each provider in an optimised build, on an
+Intel Core i7-12700H shared with other work (load average 19 to 48 for 20
+threads). These are no bounds: the generation tries random numbers until it finds
+two primes, so its duration varies widely from one key to the next, and it grows
+on a slower or busier processor. The silence that a client sees also includes the
+rest of the work: on the same machine, some lasted more than one second.
+
+The pause happens:
+
+- **When a command adds the first HTTPS listener.** Every worker gets the order at
+  the same time, so all of them can stop serving together. To avoid it, declare an
+  HTTPS listener in the configuration file: the workers then generate their key at
+  the start, before they serve.
+- **When a worker is replaced, as soon as the configuration has an HTTPS
+  listener.** The new worker generates its own key before it accepts a connection.
+  With `sozu upgrade` or `sozu upgrade --worker <id>`, the connections that reach
+  the listeners of that worker meanwhile, of any protocol, wait in the queue of
+  the kernel. Declaring the listener in the configuration file does not avoid
+  that. A worker that takes the place of a dead one starts later by as much.
+
+Two timeouts can expire during the pause:
+
+- `ctl_command_timeout`, 1 second by default: `sozu listener https add` then fails
+  with `Timeout is reached`, although the order goes on. Look at
+  `sozu listener list` before you run it again, or give it a longer `--timeout`,
+  in milliseconds.
+- `worker_timeout`, 10 seconds by default. With a value of 1 or 2 seconds, the
+  order can fail with `did not answer in time`. If no worker answered in time, the
+  main process forgets the listener, although the workers add it late: run the
+  command again. If at least one did, it keeps the listener, and a second command
+  fails with `already exists`: look at `sozu listener list` first. The upgrade of a
+  worker can fail too. Keep the default if you use HTTPS.
 
 ##### ALPN matching
 
@@ -2256,7 +2332,7 @@ backends = [
 
 `address` stays mandatory: sozu keeps identifying a backend by it (removal,
 retry exclusion, `HRW`/`MAGLEV`/shard placement, the "one address is one
-share" rule above, events and the `Host` of an HTTP health probe), but never
+share" rule above, events and the `Host` of an HTTP health probe without `sni`), but never
 dials it when `unix_path` is set. Give each unix backend an address used by
 no other backend of the cluster; the configuration loader refuses a shared one.
 In a file, that identity may also be a `host:port` name: `unix_path` is then
@@ -2363,7 +2439,11 @@ answered. On an HTTP/2 frontend the timer belongs to the connection, not to
 the stream: the first link of every new stream (its `attempts` is 0) and
 ordinary frame activity on the connection re-arm it, so on a busy HTTP/2
 connection a failover is bounded only by `max_connection_attempts ×
-connect_timeout` (15 s with the defaults), not by `front_timeout`.
+connect_timeout` (15 s with the defaults), not by `front_timeout`. The stream idle
+timeout bounds it too: a value set in `h2_stream_idle_timeout_seconds` includes the
+connections, and the default one leaves them `front_timeout` at most (see
+[The default stream idle timeout](#the-default-stream-idle-timeout)). The stream is then
+reset with `CANCEL`.
 
 A failing-over request is normally `Linked` to the backend being dialled when
 the frontend timer fires, so it gets the `504` above. One still in `Link` state
@@ -3218,7 +3298,7 @@ per-listener with safe compile-time defaults:
 | `h2_max_concurrent_streams`             | 100                     | Maximum concurrent H2 streams the proxy accepts (`SETTINGS_MAX_CONCURRENT_STREAMS`). Minimum: 1. A connection that has 1000 streams refused within 60 seconds, by this limit or for want of buffers, is held to half of this limit until it closes, once, with a `warn!`; the client is not told and sees `REFUSED_STREAM` earlier.                                                                                                                                                                                                                        |
 | `h2_stream_shrink_ratio`                | 2                       | Shrink threshold ratio for recycled stream slots, each of which holds two pool buffers. The internal stream Vec is shrunk when `total_slots > active_streams * ratio`, checked when a stream is created and at the end of every pass over the connection; a connection with no stream open keeps `ratio` slots. Minimum: 2. |
 | `h2_max_header_list_size`               | 65536                   | Maximum accumulated HPACK-decoded header list size per request. Sōzu announces it to the peer (`SETTINGS_MAX_HEADER_LIST_SIZE`, RFC 9113 §6.5.2) and refuses a header block that passes it. Accounted as name + value + 32 octets per field, per §6.5.2; the per-field overhead also bounds the field count. The head of a request must also fit in `buffer_size`, which a client is not told: with the default 16393, a request is refused well before 65536.                                                                                                                                                                                                              |
-| `h2_stream_idle_timeout_seconds`        | `max(30, back_timeout)` | Per-stream idle timeout in seconds. An open H2 stream that receives no meaningful application data (non-empty DATA or HEADERS) for this duration is cancelled (`RST_STREAM` / `CANCEL`, or `NO_ERROR` behind a complete response) to defend against slow-multiplex Slowloris. When unset the listener inherits `back_timeout` (floored at 30 s), and a stream on which nothing moves has the time of the backend connections of its request on top: 46.5 s with the defaults, see "The default stream idle timeout" below. Set it explicitly to cap the per-stream deadline, below `back_timeout` when under a slow-multiplex attack: a value that is set is the deadline of every stream, connection time included. Active uploads that trickle DATA frames reset the timer on each frame. The same timeout, without the time of the backend connections, also governs a second, independent guard: a stream whose buffered response cannot drain because the peer keeps its receive window exhausted (HTTP/2 window-stall / `WINDOW_UPDATE`-drip) is reaped too. That flow-control-stall guard is NOT refreshed by inbound activity, so neither an inbound DATA drip nor a `WINDOW_UPDATE(+1)` drip can keep a window-stalled stream alive: the deadline clears only on a genuinely open send window or once cumulative outbound progress reaches one max DATA frame (16 KiB), so a trickle below that floor ages out and is reaped, while legitimate slow-but-steady transfers (sustaining more than ~0.5 KiB/s at the 30 s default) are unaffected. The guard is bidirectional — it also reaps a stalled request **upload** to a slow H2 backend (returning the client a 502), so raise this timeout if you proxy large uploads to slow H2 backends. A continuously window-blocked peer sustaining less than ~0.5 KiB/s for a full timeout is the one disclosed residual (raise the timeout to tolerate it). |
+| `h2_stream_idle_timeout_seconds`        | `max(30, back_timeout)` | Per-stream idle timeout in seconds. An open H2 stream on which no application data moves in either direction (non-empty DATA, or HEADERS) for this duration is cancelled (`RST_STREAM` / `CANCEL`, or `NO_ERROR` behind a complete response) to defend against slow-multiplex Slowloris. When unset the listener inherits `back_timeout` (floored at 30 s), and a stream on which nothing moves has the time of the backend connections of its request on top: 46.5 s with the defaults, see "The default stream idle timeout" below. Set it explicitly to cap the per-stream deadline, below `back_timeout` when under a slow-multiplex attack: a value that is set is the deadline of every stream, connection time included. Active uploads that trickle DATA frames reset the timer on each frame. The same timeout, without the time of the backend connections, also governs a second, independent guard: a stream whose buffered response cannot drain because the peer keeps its receive window exhausted (HTTP/2 window-stall / `WINDOW_UPDATE`-drip) is reaped too. That flow-control-stall guard is NOT refreshed by inbound activity, so neither an inbound DATA drip nor a `WINDOW_UPDATE(+1)` drip can keep a window-stalled stream alive: the deadline clears only on a genuinely open send window or once cumulative outbound progress reaches one max DATA frame (16 KiB), so a trickle below that floor ages out and is reaped, while legitimate slow-but-steady transfers (sustaining more than ~0.5 KiB/s at the 30 s default) are unaffected. The guard is bidirectional — it also reaps a stalled request **upload** to a slow H2 backend (returning the client a 502), so raise this timeout if you proxy large uploads to slow H2 backends. A continuously window-blocked peer sustaining less than ~0.5 KiB/s for a full timeout is the one disclosed residual (raise the timeout to tolerate it). |
 | `h2_max_header_table_size`              | 65536                   | Maximum HPACK dynamic table size (`SETTINGS_HEADER_TABLE_SIZE`) accepted from the peer. Caps the peer-advertised value to prevent unbounded HPACK encoder memory growth.                                                                                                                                                                                                                                                                                                                                                                                   |
 | `h2_max_header_fields`                  | 128                     | Maximum number of materialized header fields, enforced per HEADERS block and (independently) per trailers block — HPACK fields plus expanded cookie crumbs (RFC 9113 §8.2.3). Bounds the HPACK indexed-reference "header bomb", where 1-byte indexed references amplify into per-entry bookkeeping; cookie crumbs are counted individually (cf. Apache CVE-2026-49975). The same value bounds the trailer section of an HTTP/1.1 chunked request, where one field more is answered 400 (#1701). Minimum: 1. |
 | `h2_graceful_shutdown_deadline_seconds` | 5                       | Maximum wall-clock seconds to wait for in-flight H2 streams after `GOAWAY(NO_ERROR)` has been sent during soft-stop. This includes a request whose header block is still arriving when the soft-stop lands. Once the deadline elapses the connection is forcibly closed, after a final `GOAWAY(NO_ERROR)` whose `last_stream_id` excludes a stream whose header block never completed. It also bounds the HTTP/2 sessions drained by `sozu cluster close-sessions`. Set to `0` to disable the forced close entirely — shutdown (or that drain) then waits for every stream to drain naturally (use with caution: a long-running request can delay the whole soft-stop indefinitely).                                                                                                                                                                         |
@@ -4982,18 +5062,17 @@ priority:**
 `/admin` without its priority is answered by the open regex of `web`, so narrow that
 regex, or move the protected frontend to `PRE`. Then remove every frontend that has a
 priority, add it again without one if you still need it, and save the state again
-(`sozu state save`). An older version does not read a priority:
+(`sozu state save --file <path>`). An older version does not read a priority:
 
 - `sozu state load`, and the load of `saved_state` at startup, stop at the first
   frontend that has a priority. What follows it in the file is lost: the other
   HTTP frontends, the certificates, the HTTPS, TCP and UDP frontends, and the
   backends.
-- `sozu upgrade` to an older version is refused when the configuration file that
-  Sōzu started with sets a `priority`. Remove the key from the file and restart
-  Sōzu first.
-- The same upgrade silently drops a priority that was only given by a command:
-  the frontend stays, ranked as if it had none, and a broader open frontend may
-  answer for it.
+- An older version refuses a configuration file that sets a `priority`: remove the
+  key from the file too.
+- `sozu upgrade` to 2.3.8 is refused, with or without priorities: stop Sōzu and start
+  the older version (see
+  [Hot upgrade protocols and compatibility](how_to_use.md#hot-upgrade-protocols-and-compatibility)).
 
 `a_priority_beats_the_order_of_addition`,
 `a_priority_beats_predicates_a_longer_prefix_and_an_exact_method`,
@@ -5835,9 +5914,10 @@ accepted the frontend, the main process keeps it: the older worker runs without 
 worker keeps the old frontend. Upgrade the main process and every worker before adding
 one. It is removed with the ordinary `RemoveHttpFrontend` / `RemoveHttpsFrontend`.
 
-Before a downgrade, remove these frontends and save the state again
-(`sozu state save`). An older version stops loading a saved state at the first of them,
-and what follows it in the file is lost.
+Before a downgrade, remove these frontends from the configuration file and with
+`sozu frontend http remove` or `sozu frontend https remove`, then save the state again
+(`sozu state save --file <path>`). An older version refuses a configuration file that has one, and stops
+loading a saved state at the first of them: what follows it in the file is lost.
 
 `sozu frontend http replace`, `sozu frontend https replace` and a reload apply to
 these two policies too: they turn a frontend that forwards into a `see_other` one, for
@@ -5917,9 +5997,14 @@ answer_status = 500
   skip the unknown `answer_status` and `redirect` value and install the route
   as a forward to its cluster (or a 401 when clusterless); it cannot decode the
   new verbs, so it fails the request instead, and is counted as failed once
-  `worker_timeout` expires. An older binary cannot decode the answer frontend
-  of a saved state either. One that also has a `priority` is sent with the verbs
-  of "Explicit priority" instead, with the same effect. Upgrade the main process
+  `worker_timeout` expires. Before a downgrade, remove these frontends from the
+  configuration file and with `sozu frontend http remove` or
+  `sozu frontend https remove`, then save the state again
+  (`sozu state save --file <path>`): an older version
+  refuses a configuration file that has one, and stops loading a saved state at the
+  first of them, so what follows it in the file is lost. One that
+  also has a `priority` is sent with the verbs of "Explicit priority" instead,
+  with the same effect. Upgrade the main process
   and every worker before adding one. It is removed with the ordinary `RemoveHttpFrontend` /
   `RemoveHttpsFrontend`. To change its `answer_status`, replace the frontend (see
   "Replacing a frontend" above) or change the file and reload.
@@ -6374,7 +6459,7 @@ request on, while an open HTTP/1.1 connection keeps the old one until it closes
 | `front_timeout`                           | `u32` (seconds) | session-at-accept    | `60`                    | Max idle time on the client socket. After a WebSocket upgrade, the shorter of the two timeouts applies, as on a TCP listener                                 |
 | `back_timeout`                            | `u32` (seconds) | session-at-accept    | `30`                    | Max idle time on the backend socket. After a WebSocket upgrade, the shorter of the two timeouts applies, as on a TCP listener                                |
 | `connect_timeout`                         | `u32` (seconds) | session-at-accept    | `3`                     | Max time to establish a backend connection                                                                                                                   |
-| `request_timeout`                         | `u32` (seconds) | session-at-accept    | `10`                    | Max time to send the head of an HTTP/1.1 request, which its bytes do not push out; also bounds the lingering close of an H1 connection answered before its request was received whole, or ahead of another one (RFC 9112 §9.6), and of an H2 connection after its final GOAWAY(NO_ERROR); one whose final GOAWAY carries an error code lingers at most 1 s and 256 KiB, never longer than this |
+| `request_timeout`                         | `u32` (seconds) | session-at-accept    | `10`                    | Max time to send the head of an HTTP/1.1 request, which its bytes do not push out; also bounds the lingering close of an H1 connection answered before its request was received whole, or ahead of another one (RFC 9112 §9.6), and of an H2 connection after the final GOAWAY of a drain; one whose final GOAWAY carries an error code, or ends an idle connection, lingers at most 1 s and 256 KiB, never longer than this |
 | `http_answers`                            | file paths      | next H2 request / H1 connection | built-in defaults       | The listener's pages, one `--answer-<status> <path>` flag each: 301, 401, 404, 408, 413, 421, 429, 502, 503, 504 and 507. Each one replaces the page that the listener was created with. A client of the command socket can also patch the 400, and every status of the `answers` map. Per-cluster `answer_503` overrides are preserved. |
 | `sozu_id_header`                          | `string`        | next H2 request / H1 connection | `"Sozu-Id"`             | Correlation header name (RFC 9110 §5.1 token; reject empty or containing CR/LF/colon/space)                                                                  |
 | `forwarded_headers`                       | enum            | next H2 request / H1 connection | `both`                  | `both` \| `x_forwarded` \| `rfc7239` \| `none` — forwarding header family added to requests (see "Forwarding headers")                                       |
@@ -6635,8 +6720,8 @@ Only the ordered `name` and `value_file` reference lives in the configuration,
 kept as written, never a literal value: parsing the configuration validates the
 names and opens no `value_file`, so use absolute paths. The hardened main
 process may read a configured `value_file` into protected memory before it forks
-or launches the workers; the typed capability query that precedes any file or
-standard-input read is a guarantee of the `sozu` CLI, not of this startup path. The fingerprint and the epoch below are produced by the main process, so
+or launches the workers; the typed capability query that precedes any read of a
+header value, from a file or standard input, is a guarantee of the `sozu` CLI, not of this startup path. The fingerprint and the epoch below are produced by the main process, so
 a configuration file never carries them, and the saved state never carries a
 `value_file` path. A value is never carried by `SetHealthCheck`: it travels in a
 protected request, for example
@@ -7567,31 +7652,19 @@ of `is_handshaking()` (both through the `readable` and `writable` exit paths).
 > and alerts accordingly — the new values typically rise into the hundreds or
 > thousands under load instead of cycling 0…N.
 
-| `h2.flow_control_stall` | counter | proxy | Converter stalled due to flow
-control | | `h2.streams.reaped.idle_timeout` | counter | proxy | Streams reaped by the per-stream bidirectional-idle guard (slow-multiplex Slowloris) | | `h2.streams.reaped.window_stall` | counter | proxy | Streams reaped by the outbound flow-control-stall guard (a buffered response or backend upload the peer will not drain — the HTTP/2 window-stall / `WINDOW_UPDATE`-drip vector) | | `h2.streams.reaped.stall_budget` | counter | proxy | Subset of `window_stall`: reaps where the stream dribbled progress below the 16 KiB cumulative-stall floor (the `WINDOW_UPDATE`-drip the budget closes) | | `h2.close_with_active_streams` | counter | proxy | H2 connections
-closed while streams were still active | | `h2.window_update_dropped` | counter
-| proxy | WINDOW_UPDATE frame dropped because the per-connection pending-update
-queue was already at capacity | | `h2.rst_stream_dropped` | counter | proxy |
-Proxy-emitted RST_STREAM never queued because `pending_rst_streams` was already
-at its bound — `MIN_PENDING_RST_STREAMS` (4000), or four per advertised
-`h2_max_concurrent_streams` when that is larger — within one pass. A non-zero
-value means the pending queue overflowed, so the connection is either on its way to
-`GOAWAY(ENHANCE_YOUR_CALM)` — the escalation only fires while the connection is
-not yet in `GoAway`/`Error` — or already past it and about to be
-force-disconnected. In the first case no dropped frame would have been
-serialised anyway; in the second the peer already holds a GOAWAY, so the
-dropped resets do not change what it can still believe about a stream
-| | `h2.headers_no_stream.error` | counter | proxy
-| header block completed after its stream was removed (the client cancelled the request, or the stream was reaped, while the block was being read): the block is decoded for HPACK and dropped and the connection stays up | |
-`h2.frames.tx.headers` | counter | proxy | HEADERS frames emitted by the H2
-block converter (one per response, plus the first frame of any header block
-split into HEADERS+CONTINUATION when the encoded headers exceed the negotiated
-`max_frame_size`) | | `h2.frames.tx.continuation` | counter | proxy |
-CONTINUATION frames emitted by the converter when a single response's encoded
-headers cross `max_frame_size` (default 16 KB). Stays at zero for typical
-responses | | `h2.frames.tx.data` | counter | proxy | DATA frames emitted by the
-converter — both the normal data path and the empty `END_STREAM`-only marker
-emitted when the response has zero bytes after headers |
+| Metric                          | Type    | Scope | Description |
+| ------------------------------- | ------- | ----- | ----------- |
+| `h2.flow_control_stall`         | counter | proxy | Converter stalled due to flow control |
+| `h2.streams.reaped.idle_timeout` | counter | proxy | Streams reaped by the per-stream bidirectional-idle guard (slow-multiplex Slowloris) |
+| `h2.streams.reaped.window_stall` | counter | proxy | Streams reaped by the outbound flow-control-stall guard (a buffered response or backend upload the peer will not drain — the HTTP/2 window-stall / `WINDOW_UPDATE`-drip vector) |
+| `h2.streams.reaped.stall_budget` | counter | proxy | Subset of `window_stall`: reaps where the stream dribbled progress below the 16 KiB cumulative-stall floor (the `WINDOW_UPDATE`-drip the budget closes) |
+| `h2.close_with_active_streams`  | counter | proxy | H2 connections closed while streams were still active |
+| `h2.window_update_dropped`      | counter | proxy | WINDOW_UPDATE frame dropped because the per-connection pending-update queue was already at capacity |
+| `h2.rst_stream_dropped`         | counter | proxy | Proxy-emitted RST_STREAM never queued because `pending_rst_streams` was already at its bound — `MIN_PENDING_RST_STREAMS` (4000), or four per advertised `h2_max_concurrent_streams` when that is larger — within one pass. A non-zero value means the pending queue overflowed, so the connection is either on its way to `GOAWAY(ENHANCE_YOUR_CALM)` — the escalation only fires while the connection is not yet in `GoAway`/`Error` — or already past it and about to be force-disconnected. In the first case no dropped frame would have been serialised anyway; in the second the peer already holds a GOAWAY, so the dropped resets do not change what it can still believe about a stream |
+| `h2.headers_no_stream.error`    | counter | proxy | header block completed after its stream was removed (the client cancelled the request, or the stream was reaped, while the block was being read): the block is decoded for HPACK and dropped and the connection stays up |
+| `h2.frames.tx.headers`          | counter | proxy | HEADERS frames emitted by the H2 block converter (one per response, plus the first frame of any header block split into HEADERS+CONTINUATION when the encoded headers exceed the negotiated `max_frame_size`) |
+| `h2.frames.tx.continuation`     | counter | proxy | CONTINUATION frames emitted by the converter when a single response's encoded headers cross `max_frame_size` (default 16 KB). Stays at zero for typical responses |
+| `h2.frames.tx.data`             | counter | proxy | DATA frames emitted by the converter — both the normal data path and the empty `END_STREAM`-only marker emitted when the response has zero bytes after headers |
 
 #### TLS / SNI binding
 

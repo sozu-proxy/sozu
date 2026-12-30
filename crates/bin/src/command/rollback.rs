@@ -3712,7 +3712,7 @@ pub(super) mod order_tests {
     /// anything sent to a worker that is gone.
     ///
     /// TO SEE THIS RED: in [`RollbackLedger::settle`], release the inverse of an order
-    /// that is kept, or drop the `run_state` from `Server::scatter_on_workers`
+    /// that is kept, or drop `takes_orders` from `Server::scatter_on_workers`
     /// (`crates/bin/src/command/server.rs`).
     #[test]
     fn a_late_worker_is_told_nothing_of_an_order_that_stands() {

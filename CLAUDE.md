@@ -41,14 +41,14 @@ Dependency graph: `lib → command + kawa + poule`; `command → poule`; `bin �
 `protoc` (protobuf-compiler) is a hard prerequisite — `crates/command/build.rs` runs `prost-build` and no Rust file compiles before `protoc` succeeds. There is no `.envrc` or `mise.toml` at the repo root; the toolchain is selected by `rust-toolchain`.
 
 ```bash
-cargo build --locked                            # debug, all workspace members
+cargo build --locked                            # debug, the default members
 cargo build --all-features --locked             # all features on main (verified 2026-05)
 cargo build -p sozu --release --locked          # production binary (release = lto + codegen-units=1)
 cargo +nightly fmt --all -- --check             # nightly REQUIRED: rustfmt.toml uses `ignore = [...]` which stable treats as nightly-only
 cargo clippy --all-targets --locked -- -D warnings  # clean on main; keep it that way
 cargo clippy -p sozu-sim --all-targets --locked -- -D warnings  # the simulations, outside default-members
 cargo test --workspace --exclude kawa --locked  # unit + simulations + e2e; why kawa is excluded: see its entry above
-cargo test -p sozu-e2e -- h2_                   # filter to H2 e2e tests (~181 tests across h2_*.rs)
+cargo test -p sozu-e2e -- h2_                   # filter to H2 e2e tests (h2_*.rs)
 cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_frame_parser  # requires cargo-fuzz + nightly
 ```
 
@@ -60,15 +60,16 @@ CI does gate clippy and fmt — the `lint` job runs `cargo +nightly fmt --all --
 |---|---|---|
 | `default = ["jemallocator", "crypto-aws-lc-rs", "simd", "connector-pki", "connector-pulsar", "exporter-prometheus", "exporter-pulsar"]` | `bin` | jemalloc as global allocator (filtered out on FreeBSD/NetBSD where libc malloc is jemalloc; bundled on Linux/macOS/OpenBSD/DragonFly/Windows) + aws-lc-rs crypto provider + the vector scan of HTTP/1 heads + the four connector and exporter commands. A ring build, without these commands, is `--no-default-features --features jemallocator,simd,crypto-ring`: a build without the default features has to name `simd`, and `crates/bin/tests/package_recipes.rs` holds the package recipes to it. The published packages are such builds: those with `crypto-aws-lc-rs` or `fips` name the four commands, those with ring or OpenSSL do not, and the same test checks it |
 | `crypto-ring` | bin, lib, e2e | rustls + ring crypto provider |
-| `crypto-aws-lc-rs` (default) | bin, lib, e2e | rustls + aws-lc-rs crypto provider (offers the post-quantum hybrid X25519MLKEM768). `lib` and `e2e` default to it too, so workspace-wide builds and tests link one provider |
-| `crypto-openssl` | bin, lib | rustls + openssl crypto provider (`rustls-openssl`) |
-| `fips` | bin, lib | implies `crypto-aws-lc-rs` + activates `rustls/fips`. Precedence chain `fips > ring > aws-lc-rs > openssl` when several are enabled together, so `--features crypto-ring` on top of the default still selects ring |
+| `crypto-aws-lc-rs` (default) | bin, lib, e2e | rustls + aws-lc-rs crypto provider (offers the post-quantum hybrids X25519MLKEM768 and SecP384r1MLKEM1024). `lib` and `e2e` default to it too, so workspace-wide builds and tests link one provider |
+| `crypto-openssl` | bin, lib, e2e | rustls + openssl crypto provider (`rustls-openssl`) |
+| `fips` | bin, lib, e2e | implies `crypto-aws-lc-rs` + activates `rustls/fips`. Precedence chain `fips > ring > aws-lc-rs > openssl` when several are enabled together, so `--features crypto-ring` on top of the default still selects ring |
 | `e2e-hooks` | `lib` | Exposes test-injection APIs. **Never enable in production builds.** |
 | `logs-debug`, `logs-trace` | all | Compile in `DEBUG`/`TRACE` levels (release strips them otherwise) |
-| `tolerant-http1-parser` | lib, bin | Relaxes H1 parsing via `kawa/tolerant-parsing` |
+| `tolerant-http1-parser` | lib, bin, e2e, sim | Relaxes H1 parsing via `kawa/tolerant-parsing` |
 | `simd` (default of `bin`) | lib, bin, e2e, sim | Enables `kawa/simd`: HTTP/1 heads are scanned with SSE4.2 when the processor has it, chosen at run time, and with NEON on aarch64. No `RUSTFLAGS`. `sozu --version` names the scan in use |
-| `splice` | lib | Linux `splice(2)` fast path |
-| `opentelemetry` | lib, bin | W3C `traceparent` passthrough and trace ids in the access log; exports nothing |
+| `splice` | lib, bin, e2e | Linux `splice(2)` fast path |
+| `opentelemetry` | lib, bin, e2e | W3C `traceparent` passthrough and trace ids in the access log; exports nothing |
+| `tui` | `bin` | `sozu top`, the live operator TUI. Off by default, links no tokio |
 | `exporter-pulsar` (default) | `bin` | `sozu exporter pulsar`: read the events socket (`events_socket`) and publish each backend state change to a Pulsar topic. Links `sozu-pulsar-connector` and, through it, tokio; `crates/bin/` still has no `async fn`, it calls a blocking entry point |
 | `connector-pulsar` (default) | `bin` | `sozu connector pulsar`: run the companion connector (consume a topic, reconfigure Sōzu) from this binary instead of a second artifact. Same tokio note |
 | `connector-pki` (default) | `bin` | `sozu connector pki`: run the companion connector (load the certificates of a directory into Sōzu) from this binary. Same tokio note. As the two above, it links aws-lc-rs even in a `crypto-ring` build |
@@ -89,7 +90,7 @@ Crypto-provider features live in `crates/bin/Cargo.toml` + `crates/lib/Cargo.tom
 - **Metrics macros** live in `crates/lib/src/metrics/mod.rs`: `incr!`, `count!`, `gauge!`, `gauge_add!`, `time!`. Update `doc/configure.md` when adding or renaming a public metric. Gauge underflow is a correctness bug, not a rounding issue.
 - **Edit `crates/command/src/command.proto`, never generated `command.rs` files.** `prost-build` writes them to Cargo's `OUT_DIR` at build time.
 - **New `unsafe` in hot paths needs an invariant comment + a test.** Existing `unsafe` in socket and H2 code is gated by explicit local invariants; new usage follows suit.
-- **A citation in a comment names a symbol, never a line.** In `//`, `///` and `//!` comments cite the symbol qualified as `Type::method`, with a repo-root-relative path and no line number — `` `ConnectionH2::write_streams` (`crates/lib/src/protocol/mux/h2.rs`) `` — and where the prose means one branch, name that branch in words. A bare basename is ambiguous in this tree, so write the path out. The `Doc citations` gate resolves `doc/**` and `**/LIFECYCLE.md` only, so nothing checks a `path.rs:NNN` inside a comment. Rule, rationale and the measurements behind it: `doc/README.md#citing-code-from-a-rust-comment`.
+- **A citation in a comment names a symbol, never a line.** In `//`, `///` and `//!` comments cite the symbol qualified as `Type::method`, with a repo-root-relative path and no line number — `` `ConnectionH2::write_streams` (`crates/lib/src/protocol/mux/h2.rs`) `` — and where the prose means one branch, name that branch in words. A bare basename is ambiguous in this tree, so write the path out. The `Doc citations` job fails on a `path.rs:NNN` in such a comment. Rule, rationale and the measurements behind it: `doc/README.md#citing-code-from-a-rust-comment`.
 
 # Testing
 
@@ -102,7 +103,7 @@ Five categories: **unit** (`#[cfg(test)] mod tests` beside modules in `crates/li
 (`crates/testing/sim/tests/` — the `sozu-sim` crate, moonpool-driven), and **regression guards** (`crates/lib/tests/{log_layout,sans_io}.rs`).
 
 E2E suites (non-exhaustive): `h2_tests.rs` + `h2_correctness_tests.rs` + `h2_security_{tests,parser,session,sni,header_injection}.rs`
-+ `h2_priority_rearm_tests.rs` (~181 H2 tests); `mux_tests.rs` (H1 + proxy-protocol + keepalive/hup); `h1_security_tests.rs`,
++ `h2_priority_rearm_tests.rs`; `mux_tests.rs` (H1 + proxy-protocol + keepalive/hup); `h1_security_tests.rs`,
 `tls_tests.rs`, `tcp_tests.rs`, `hsts_tests.rs`, `udp_tests.rs`; `command_channel_security_tests.rs` (SCM/length-prefix
 hardening); `cluster_ip_limit_tests.rs`, `eviction_tests.rs`, `listener_update_tests.rs`, `protocol_pair_matrix.rs`,
 `redirect_rewrite_auth_tests.rs`; `fuzz_tests.rs` (graceful-runtime-skip wrappers when nightly/cargo-fuzz are absent —

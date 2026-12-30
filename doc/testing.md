@@ -71,13 +71,13 @@ catching.
 
 | Category | Where it lives | Needs | Gating | Per-PR? |
 |---|---|---|---|---|
-| **Unit** | `#[cfg(test)] mod tests` beside each module in `crates/lib/src/**`, `crates/command/src/**` | nothing beyond `protoc` + toolchain | run by `cargo test -p sozu-lib` | yes |
-| **Vendored crates** | `#[cfg(test)] mod tests` in `crates/client/src/**` and the three connectors' `src/**`, their `tests/`, plus the unit tests in `crates/poule/src/`, the integration tests `crates/poule/test/{test,buffer,refused_growth}.rs` and `crates/kawa/{src,tests,examples}/**` | `protoc`, and `cmake` for `aws-lc-sys` (every connector reaches it) | `vendored-crates` CI job: `cargo clippy --all-targets -- -D warnings` and `cargo test`, over `sozu-client`, the three connectors, `poule` and `kawa`, in a default cell and an `--all-features` one. The job also lints `sozu` without the features `connector-pki`, `connector-pulsar`, `exporter-prometheus` and `exporter-pulsar`, which are on by default, then with each alone and with the four together, and runs its unit tests and `documented_commands` with `connector-pki,exporter-prometheus`, then with the four, `connector_pki_log_target` and `exporter_prometheus_log_target` beside them: no other job builds some of these commands without the others. `default-members` leaves the first four out of a bare `cargo test`, so reach them with `-p` locally; reach `kawa` in a command of its own, with `cargo test -p kawa --release`, and with `cargo test -p kawa --lib` for the unit tests that need the debug assertions. `kawa` is also tested without `simd`, and in the `kawa-aarch64` job, on an ARM machine, for its NEON scan. Both jobs set `KAWA_REQUIRE_SIMD` where `simd` is on: the tests that compare the vector scan with the scalar one then fail on a processor that has no vector one, instead of comparing the scalar scan with itself | yes |
-| **Unit (connector)** | `#[cfg(test)] mod tests` in `crates/connectors/prometheus/src/**`; the route-level ones of `svc/http/server/handler.rs` run `/metrics` against a stand-in for Sōzu on a unix socket; and its `tests/`, on where its log goes | nothing beyond `protoc` + toolchain; the crate is outside `default-members`, so name it with `-p` | `connectors` CI job (`cargo test -p sozu-prometheus-connector`) | yes |
+| **Unit** | `#[cfg(test)] mod tests` beside each module in `crates/lib/src/**`, `crates/command/src/**` | nothing beyond `protoc`, a C compiler + toolchain | run by `cargo test -p sozu-lib` | yes |
+| **Vendored crates** | `#[cfg(test)] mod tests` in `crates/client/src/**` and the three connectors' `src/**`, their `tests/`, plus the unit tests in `crates/poule/src/`, the integration tests `crates/poule/test/{test,buffer,refused_growth}.rs` and `crates/kawa/{src,tests,examples}/**` | `protoc`, and a C compiler for `aws-lc-sys` (every connector reaches it) | `vendored-crates` CI job: `cargo clippy --all-targets -- -D warnings` and `cargo test`, over `sozu-client`, the three connectors, `poule` and `kawa`, in a default cell and an `--all-features` one. The job also lints `sozu` without the features `connector-pki`, `connector-pulsar`, `exporter-prometheus` and `exporter-pulsar`, which are on by default, then with each alone and with the four together, and runs its unit tests and `documented_commands` with `connector-pki,exporter-prometheus`, then with the four, `connector_pki_log_target` and `exporter_prometheus_log_target` beside them: no other job builds some of these commands without the others. `default-members` leaves the first four out of a bare `cargo test`, so reach them with `-p` locally; reach `kawa` in a command of its own, with `cargo test -p kawa --release`, and with `cargo test -p kawa --lib` for the unit tests that need the debug assertions. `kawa` is also tested without `simd`, and in the `kawa-aarch64` job, on an ARM machine, for its NEON scan. Both jobs set `KAWA_REQUIRE_SIMD` where `simd` is on: the tests that compare the vector scan with the scalar one then fail on a processor that has no vector one, instead of comparing the scalar scan with itself | yes |
+| **Unit (connector)** | `#[cfg(test)] mod tests` in `crates/connectors/prometheus/src/**`; the route-level ones of `svc/http/server/handler.rs` run `/metrics` against a stand-in for Sōzu on a unix socket; and its `tests/`, on where its log goes | nothing beyond `protoc`, a C compiler + toolchain; the crate is outside `default-members`, so name it with `-p` | `connectors` CI job (`cargo test -p sozu-prometheus-connector`) | yes |
 | **Integration / e2e** | `crates/testing/e2e/src/tests/*` (registered in `crates/testing/e2e/src/tests/mod.rs`), mocks in `crates/testing/e2e/src/mock/*` | spawns real workers + mock clients/backends; `h2spec` for one conformance test | `cargo test -p sozu-e2e` | yes |
 | **Real gRPC e2e** | `crates/testing/e2e/src/tests/grpc_tests.rs` + `crates/testing/e2e/proto/lifecycle_grpc.proto` | Tonic client/server; HTTPS frontend negotiates ALPN `h2` to an h2c cluster, or raw TCP carries h2c unchanged; real Tonic deadline and cancellation release their stream resources | dedicated `gRPC E2E` workflow; `grpc-e2e` feature | yes |
 | **Fuzz** | `crates/testing/fuzz/fuzz_targets/*` (out-of-workspace `sozu-fuzz` crate) | nightly toolchain + `cargo-fuzz` | `fuzz` CI job (nightly toolchain, 300 s/target in every full run, see §3); `#[ignore]`-style runtime skip when prereqs absent | no: in the merge queue (300 s/target); daily 900 s sweep in `simulation-sweep.yml` |
-| **Deterministic simulation** | `crates/testing/sim/tests/*.rs` (`sozu-sim`), one file per harness; §5 lists them | nothing beyond `protoc` + toolchain; the crate is outside `default-members`, so name it with `-p` | `cargo test -p sozu-sim`: every harness on every PR (`udp-simulation` CI job, seeds `0..n`) and every night (`simulation-sweeps` matrix of `simulation-sweep.yml`, from a fresh seed base) | yes |
+| **Deterministic simulation** | `crates/testing/sim/tests/*.rs` (`sozu-sim`), one file per harness; §5 lists them | nothing beyond `protoc`, a C compiler + toolchain; the crate is outside `default-members`, so name it with `-p` | `cargo test -p sozu-sim`: every harness on every PR (`udp-simulation` CI job, seeds `0..n`) and every night (`simulation-sweeps` matrix of `simulation-sweep.yml`, from a fresh seed base) | yes |
 | **Regression guards** | `crates/lib/tests/log_layout.rs`, and `crates/lib/tests/sans_io.rs`: no other file of `crates/lib/src/` may read the clock or name `mio` (§5) | nothing | run in `cargo test -p sozu-lib`; `log_layout.rs` also echoes as `cargo:warning=` from `crates/lib/build.rs` | yes |
 
 Notes:
@@ -449,8 +449,8 @@ introduce and expensive to debug from a symptom.
 
 ### Worked example: the UDP core
 
-`crates/lib/src/protocol/udp/{manager,flow}.rs` is the reference. `flow.rs` carries 12
-`debug_assert`s and `manager.rs` carries 45, including the full
+`crates/lib/src/protocol/udp/{manager,flow}.rs` is the reference. Both files
+are dense in `debug_assert`s, and `manager.rs` has the full
 `check_invariants()` sweep. The invariants `UdpManager::check_invariants`
 enforces (`crates/lib/src/protocol/udp/manager.rs`):
 
@@ -632,7 +632,7 @@ deterministic simulation of the sans-io UDP core, driven by
 iterations. moonpool supplies the seeded RNG (`ctx.random()`), the virtual clock
 (`ctx.time()`), and the `buggify` fault-injection vocabulary; the workload draws
 one weighted-random action from an adversarial grammar (client/backend datagrams,
-backend resolutions, clock advances, reconfig storms, cap shrinks below the live
+changes of the backend set, clock advances, reconfig storms, cap shrinks below the live
 count, aborts, drains, mass teardown) and steps the **synchronous** sans-io
 `UdpManager` between awaits. The core takes a `std::time::Instant`, so a base
 `Instant` is captured once per seed and moonpool's elapsed `Duration` is added to
@@ -700,7 +700,7 @@ bug):
 
 | Simulator | MANDATORY | SUPPRESSOR | OPTIONAL |
 |---|---|---|---|
-| UDP | `ClientDatagram` — the sole flow creator; without it every shadow-model invariant is vacuously green | `Drain`, `CloseAll`, `AbortFlow`, `SetMaxFlows` — each evicts flows, resets the manager, or sheds future admissions, repairing the very full-table state a capacity bug needs | `BackendResolved`, `BackendDatagram`, `AdvanceClock`, `ReconfigCluster`, `SetMaxRx` |
+| UDP | `ClientDatagram` — the sole flow creator; without it every shadow-model invariant is vacuously green | `Drain`, `CloseAll`, `AbortFlow`, `SetMaxFlows` — each evicts flows, resets the manager, or sheds future admissions, repairing the very full-table state a capacity bug needs | `ChangeBackendSet`, `BackendDatagram`, `AdvanceClock`, `ReconfigCluster`, `SetMaxRx` |
 | TCP preread | none — `SniPrereadCore` is fresh per connection, and the harness machinery (replay checks, coverage tally) is observation, not a feature | none — no state survives a connection, so nothing can suppress across connections; the swarm benefit here is pure passive competition | all 25 generators, plus the fragmentation axis |
 | Client | `Send` and `Answer` — without a request that gets its answer, no connection serves twice | `Restart`, `Silent`, `Cut`, `Close`, `AnswerThenClose`, `UnknownStatus`, `Garbage`, `Extra` — each ends a connection, and the one that replaces it holds nothing left over | `SendTooLarge`, `Hurry`, `Abandon`, `Rest`, `SpoilIdle`; `Burst`, `Late`, `LastMoment`, `Stall`, `Deaf` |
 | Metrics lease | `LeaseApply` — the sole lease creator; `RemoveCluster` — the sole tombstone armer; `EmitClusterMetric` — the sole resurrection prober; omitting any of the three makes an entire assertion class vacuously green | `LeaseClear`, `LeaseTick`, `AddCluster` — each shrinks the lease table or clears a tombstone, repairing the very full-table / still-tombstoned state a capacity or resurrection bug needs | `EmitBackendMetric`, `RemoveBackend`, `SetDetail`, `TableCapacityStress`, `BoundaryExpiry`, `RenewalAuthGate` |
@@ -756,8 +756,8 @@ once it no longer replays what it found.
 ### Code that can be simulated stays so
 
 A file that reads the clock or names `mio` cannot be simulated.
-`crates/lib/tests/sans_io.rs` lists the 33 files of `crates/lib/src/` that did
-when it was written, tests set aside, and fails for any other. A new file takes
+`crates/lib/tests/sans_io.rs` lists the files of `crates/lib/src/` that still
+do, tests set aside, and fails for any other. A new file takes
 its time as an argument (`now: Instant`) and leaves the sockets to its caller. The
 lists only shrink: the test also asks to remove a file that no longer needs its
 entry.
@@ -929,7 +929,8 @@ cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_kawa_h1
 ```
 
 **CI.** The dedicated `fuzz` job (`.github/workflows/ci.yml`; nightly
-toolchain — cargo-fuzz requires it) installs `cargo-fuzz` and runs the five
+toolchain — cargo-fuzz requires it — at the date that `NIGHTLY` pins there and in
+`simulation-sweep.yml`; a comment in `ci.yml` says why and how to move it) installs `cargo-fuzz` and runs the five
 wired targets — `fuzz_frame_parser`, `fuzz_hpack_decoder`,
 `fuzz_udp_flow`, `fuzz_tcp_clienthello`, and `fuzz_kawa_h1` — at the same time, for 300 s each, in every full run (§3),
 uploading any crash artefacts from `crates/testing/fuzz/artifacts/`. Its machine is an `x86_64`
@@ -998,6 +999,11 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   its accepted protocol and temporary log path from its invocation path.
   Keep its Git executable bit and the protocol-2/3 assertions intact so the
   tests can run in parallel without an inherited writer for the fixture.
+  A process-level test in `crates/bin/tests/` that needs its own copy of the
+  binary, or a script in its place, makes it with `install_executable`
+  (`crates/bin/tests/support/mod.rs`), whose child process does the writing.
+  `std::fs::copy` and `std::fs::write` do not give a file that can be
+  executed safely.
 - **Always drain with a `loop_read_*` helper when asserting on TCP responses.** A
   single `read()` sees one TCP segment under load — your assertion races the
   network. Use the looping readers (`Client::receive_until_eof`,
@@ -1085,11 +1091,10 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   `test_h2_default_answer_terminates_stream` passes on the decoded `:status`
   alone. The H1 form of the rule is a
   status-line prefix check rather than `response.contains("302")`: `try_redirect_emits_status`
-  (`crates/testing/e2e/src/tests/redirect_rewrite_auth_tests.rs`). Nineteen indexed-status
-  byte probes survive in `h2_security_tests.rs` and
-  `h2_security_header_injection.rs`, inventoried in
-  `crates/testing/e2e/COVERAGE.md > Status assertions`, together with the `0x8D` / `:status 404`
-  mislabel that has to be settled before converting them.
+  (`crates/testing/e2e/src/tests/redirect_rewrite_auth_tests.rs`). The nineteen
+  indexed-status byte probes of `h2_security_tests.rs` and
+  `h2_security_header_injection.rs` read `stream_status_matches` since 2026-09-20;
+  `crates/testing/e2e/COVERAGE.md > Status assertions` says what they got wrong.
 - **A false positive in a rejection assertion is worse than one in a liveness
   assertion.** #1353 turned a test red. The same scan in
   `try_strict_sni_binding_toggle` (`crates/testing/e2e/src/tests/listener_update_tests.rs`) fed
@@ -1111,9 +1116,9 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   sends one, and the three that send one decode no status, so nothing meets the
   update today — `h2_handshake` sends empty SETTINGS. When that changes, `None`
   reads as "no status": fail-closed for a `got_X` asserted positively,
-  fail-**open** for one used as `|| !got_X`, which is exactly the shape of
-  `got_200` in `try_strict_sni_binding_toggle`. Teach the helper to skip a
-  leading update before pointing a new assertion at a size-updating client.
+  fail-**open** for one used as `|| !got_X`, the former shape of
+  `got_200` in `try_strict_sni_binding_toggle`, now a conjunct (#1381). Teach
+  the helper to skip a leading update before pointing a new assertion at a size-updating client.
 - **Check the direction of a false negative too, not just a false positive.**
   Replacing `payload.contains(&0x88)` with a decode is not automatically a
   strict improvement: the scan had no false negative for a Sōzu 200, the decode

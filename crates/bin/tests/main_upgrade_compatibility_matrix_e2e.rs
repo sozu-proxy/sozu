@@ -34,12 +34,14 @@
 //! ```
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream, UdpSocket},
-    os::unix::{fs::PermissionsExt, net::UnixDatagram, process::CommandExt},
+    os::unix::{net::UnixDatagram, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{Arc, Condvar, Mutex, mpsc},
@@ -49,6 +51,8 @@ use std::{
 
 use sha2::{Digest, Sha256};
 use sozu_lib::testing::provide_port;
+
+use support::install_executable;
 
 const CONDITION_POLL: Duration = Duration::from_millis(25);
 
@@ -618,9 +622,8 @@ fn run_compatibility_case(direction: Direction) {
     let before_state = temp.path().join("before.state");
     let after_state = temp.path().join("after.state");
 
-    fs::copy(&sender_binary, &installed_binary).expect("copy sender to private install path");
-    fs::set_permissions(&installed_binary, fs::Permissions::from_mode(0o755))
-        .expect("make private sender executable");
+    install_executable(&sender_binary, &installed_binary)
+        .expect("copy sender to private install path");
 
     let (held_received_tx, held_received) = mpsc::channel();
     let barrier = BackendBarrier::new();
@@ -735,9 +738,7 @@ backends = [ {{ address = "127.0.0.1:{backend_port}", backend_id = "held-backend
     );
     let children_before = children(original_main_pid);
 
-    fs::copy(&candidate_binary, &staged_candidate).expect("stage real candidate binary");
-    fs::set_permissions(&staged_candidate, fs::Permissions::from_mode(0o755))
-        .expect("make real candidate executable");
+    install_executable(&candidate_binary, &staged_candidate).expect("stage real candidate binary");
     fs::rename(&staged_candidate, &installed_binary).expect("atomically install real candidate");
 
     let client_b = sozu(&sender_binary, &config_path, &["upgrade"]);
@@ -1088,10 +1089,8 @@ fn run_main_upgrade_case(
     let certificate_chain = assets.join("certificate_chain.pem");
     let key = assets.join("key.pem");
 
-    fs::copy(&legacy_binary, &installed_binary)
+    install_executable(&legacy_binary, &installed_binary)
         .expect("copy legacy binary to private install path");
-    fs::set_permissions(&installed_binary, fs::Permissions::from_mode(0o755))
-        .expect("make private legacy binary executable");
 
     let (held_received_tx, held_received) = mpsc::channel();
     let barrier = BackendBarrier::new();
@@ -1280,9 +1279,8 @@ responses = 1
         .recv_timeout(Duration::from_secs(10))
         .expect("backend never observed held request");
 
-    fs::copy(&candidate_binary, &staged_candidate).expect("stage current candidate binary");
-    fs::set_permissions(&staged_candidate, fs::Permissions::from_mode(0o755))
-        .expect("make current candidate executable");
+    install_executable(&candidate_binary, &staged_candidate)
+        .expect("stage current candidate binary");
     fs::rename(&staged_candidate, &installed_binary).expect("atomically install current candidate");
 
     // The current CLI asks the running main for its own handoff protocol.
@@ -1509,10 +1507,8 @@ fn legacy_2_2_1_preserves_authority_when_candidate_exits_nonzero() {
     let installed_binary = temp.path().join("sozu-installed");
     let staged_candidate = temp.path().join("sozu-candidate");
 
-    fs::copy(&legacy_binary, &installed_binary)
+    install_executable(&legacy_binary, &installed_binary)
         .expect("copy legacy binary to private install path");
-    fs::set_permissions(&installed_binary, fs::Permissions::from_mode(0o755))
-        .expect("make private legacy binary executable");
 
     let (backend_tx, _backend_rx) = mpsc::channel();
     let barrier = BackendBarrier::new();
@@ -1577,8 +1573,9 @@ backends = [ {{ address = "127.0.0.1:{backend_port}", backend_id = "backend" }} 
     }
     assert_eq!(main_pid(&pid_file), Some(original_main_pid));
 
-    fs::write(&staged_candidate, b"#!/bin/sh\nexit 42\n").expect("write non-zero candidate");
-    fs::set_permissions(&staged_candidate, fs::Permissions::from_mode(0o755))
+    let candidate_text = temp.path().join("sozu-candidate.txt");
+    fs::write(&candidate_text, b"#!/bin/sh\nexit 42\n").expect("write non-zero candidate");
+    install_executable(&candidate_text, &staged_candidate)
         .expect("make non-zero candidate executable");
     fs::rename(&staged_candidate, &installed_binary).expect("install non-zero candidate");
 
@@ -1624,10 +1621,8 @@ fn legacy_2_2_1_upgrade_refuses_notify_supervision_before_ack() {
     let staged_candidate = temp.path().join("sozu-candidate");
     let _notify_socket = UnixDatagram::bind(&notify_path).expect("bind fake systemd notify socket");
 
-    fs::copy(&legacy_binary, &installed_binary)
+    install_executable(&legacy_binary, &installed_binary)
         .expect("copy legacy binary to private install path");
-    fs::set_permissions(&installed_binary, fs::Permissions::from_mode(0o755))
-        .expect("make private legacy binary executable");
 
     let (backend_tx, _backend_rx) = mpsc::channel();
     let barrier = BackendBarrier::new();
@@ -1692,9 +1687,8 @@ backends = [ {{ address = "127.0.0.1:{backend_port}", backend_id = "backend" }} 
     }
     assert_eq!(main_pid(&pid_file), Some(original_main_pid));
 
-    fs::copy(&candidate_binary, &staged_candidate).expect("stage current candidate binary");
-    fs::set_permissions(&staged_candidate, fs::Permissions::from_mode(0o755))
-        .expect("make current candidate executable");
+    install_executable(&candidate_binary, &staged_candidate)
+        .expect("stage current candidate binary");
     fs::rename(&staged_candidate, &installed_binary).expect("atomically install current candidate");
 
     let upgrade = sozu(&candidate_binary, &config_path, &["upgrade"]);

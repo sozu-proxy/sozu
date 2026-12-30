@@ -36,7 +36,7 @@ backend sockets, the metrics socket, the command channel — with that one
 poller, then loops in `Server::run`:
 
 1. one `epoll_wait(2)`, whose timeout is the next timer date capped by
-   `poll_timeout` (1 s);
+   `poll_timeout` (1 s), or zero when work is left from the last turn;
 2. the command channel (token 0), the timer wheel (token 1), the metrics socket
    (token 2), the TCP and UDP health checkers, then every other token through
    `Server::ready` to the session that owns it, unless the token was given since
@@ -848,9 +848,12 @@ client connection.
 queue followed by the stream's `kawa.out` blocks as `IoSlice`s into one
 `writev(2)` (`h2_transmit::gather_after`), over the shell's reused `io_slices`
 ([#1578](https://github.com/sozu-proxy/sozu/pull/1578)): a response's HEADERS
-and DATA leave together. Stream frames stay zero-copy; only the rest of a frame
-a partial write cut is copied into the output queue, bounded to one frame or
+and DATA leave together. Stream frames stay zero-copy. The output queue
+copies the rest of a frame that a partial write cut, bounded to one frame or
 one header block, so a removed stream never leaves half a frame on the wire.
+When SETTINGS arrive while the socket is full, it also copies the frames that
+the waiting stream had already encoded, one stream buffer at most: they leave
+ahead of the acknowledgement.
 Flow control debits the windows when DATA is prepared and gives the credit
 back when that DATA is dropped unsent (`H2FlowControl::refund_send_window`,
 [#1646](https://github.com/sozu-proxy/sozu/pull/1646)); a header block dropped

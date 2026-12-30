@@ -98,10 +98,7 @@ jobs:
 
       # Every service but MongoDB runs on the `sozu-e2e` default provider,
       # `crypto-aws-lc-rs`; `matrix.crypto` is empty for them. MongoDB pins
-      # ring (see its matrix entry). Pulsar links both rustls providers
-      # whichever one Sōzu uses, because Magnetar's runtime crate enables
-      # `crypto-aws-lc-rs` by default beside the `crypto-ring` requested in
-      # `crates/testing/e2e/Cargo.toml`, so a pin would not bring it down to one provider.
+      # ring (see its matrix entry).
       # The crypto-provider cells live in `ci.yml`.
       - name: Exercise real service through Sōzu
         env:

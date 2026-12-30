@@ -298,8 +298,8 @@ impl Template {
         } else {
             return Err(TemplateError::InvalidType);
         };
-        // No post-condition on the range. A named template ("301", "302",
-        // "308", "400" … "507") is pinned by the `InvalidStatusCode` guard
+        // No post-condition on the range. A named template ("301" … "308",
+        // "400" … "507") is pinned by the `InvalidStatusCode` guard
         // just above, but the `_ =>` arm of `HttpAnswers::template` passes
         // `status: None`, so an answer under any other name skips that guard
         // entirely — and both its name and its body come from the operator's
@@ -1960,7 +1960,7 @@ mod tests {
     /// `HttpAnswers::template`'s `_ =>` arm
     /// (`crates/lib/src/protocol/kawa_h1/answers.rs`) builds an unrecognised answer
     /// name with `Template::new(None, …)`, so the `InvalidStatusCode` guard
-    /// that protects every named template ("301", "302", "308", "400" … "507")
+    /// that protects every named template ("301" … "308", "400" … "507")
     /// never runs for it. The map `HttpAnswers::templates` iterates is
     /// `BTreeMap<String, String>` taken straight from the listener
     /// configuration and from a listener patch over the command socket, so both

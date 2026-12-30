@@ -106,9 +106,9 @@ impl TryFrom<HealthCheckCmd> for HealthCheckSet {
     type Error = CtlError;
 
     /// Validate every part of a `health-check set` the CLI can judge alone,
-    /// before any file is opened, standard input read, or request sent. The
-    /// diagnostics never echo a specification, which may hold a path typed in
-    /// place of a name.
+    /// before any header file is opened, standard input read, or request sent.
+    /// The `--ca-file`, which holds no secret, is read here. The diagnostics
+    /// never echo a specification, which may hold a path typed as a name.
     fn try_from(cmd: HealthCheckCmd) -> Result<Self, CtlError> {
         let HealthCheckCmd::Set {
             id,
