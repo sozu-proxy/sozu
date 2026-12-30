@@ -3591,6 +3591,14 @@ pub(crate) mod tests {
     /// client receives. The arm reads no worker session, so no worker process
     /// is registered.
     fn finish_stop_old_activate_new(responses: Vec<(WorkerId, WorkerResponse)>) -> Response {
+        end_stop_old_activate_new(responses, false)
+    }
+
+    /// The same, at the deadline if it `timed_out`.
+    fn end_stop_old_activate_new(
+        responses: Vec<(WorkerId, WorkerResponse)>,
+        timed_out: bool,
+    ) -> Response {
         let mut hub = test_hub();
         let (channel, mut peer): (Channel<Response, Request>, Channel<Request, Response>) =
             Channel::generate_nonblocking(4096, 65536).expect("create client channels");
@@ -3619,7 +3627,7 @@ pub(crate) mod tests {
             responses,
         });
 
-        task.on_finish(&mut hub.server, &mut Some(&mut client), false);
+        task.on_finish(&mut hub.server, &mut Some(&mut client), timed_out);
 
         client.channel.handle_events(Ready::WRITABLE);
         client.channel.run().expect("client response should flush");
@@ -3704,6 +3712,20 @@ pub(crate) mod tests {
             !response.message.contains("is serving"),
             "a partially activated worker must not be reported serving: {response:?}"
         );
+    }
+
+    /// The old worker can drain its sessions for longer than the client waits, after a
+    /// handoff in several messages. The client is never told that the upgrade succeeded.
+    ///
+    /// TO SEE THIS RED: in the `StopOldActivateNew` arm of `UpgradeWorkerTask::on_finish`,
+    /// do not look at `timed_out`.
+    #[test]
+    fn upgrade_worker_reports_an_old_worker_that_drains_at_the_deadline_as_a_failure() {
+        let response = end_stop_old_activate_new(vec![], true);
+
+        assert_eq!(response.status(), ResponseStatus::Failure, "{response:?}");
+        let reason = "worker 11 did not confirm completion of its soft stop";
+        assert!(response.message.contains(reason), "{response:?}");
     }
 
     #[test]
