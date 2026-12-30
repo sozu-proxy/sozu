@@ -551,9 +551,7 @@ impl World {
                 // A wait cut short reports nothing. The main process still finds that a
                 // worker has left when it writes to it, and then reads its last answers.
                 let has_ended = session.channel.readiness.is_hup();
-                let is_unheard = successor.is_some() && !reported.contains(token);
-                // It comes back by itself to a link whose end it has seen.
-                (is_interrupted && !has_ended) || (is_unheard && !self.closed.contains(&session.id))
+                (is_interrupted && !has_ended) || (successor.is_some() && !reported.contains(token))
             })
             .map(|(_, session)| self.machine.number(session.id))
             .collect();
