@@ -1,6 +1,6 @@
 [Unit]
 Description = This application retrieve pki on a directory and load them into Sōzu
-Documentation = https://github.com/cleverCloud/sozu-pki-connector
+Documentation = https://github.com/sozu-proxy/sozu/tree/main/crates/connectors/pki
 After = network-online.target local-fs.target remote-fs.target time-sync.target sozu.service
 Requires = network-online.target local-fs.target remote-fs.target time-sync.target sozu.service
 

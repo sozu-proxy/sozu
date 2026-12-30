@@ -470,9 +470,9 @@ pub fn validate_passive_detection(
     Ok(())
 }
 
-/// Why a cluster whose health-check header values live in files yields no
-/// order: the protected activation that reads them does not exist yet.
-pub const HEALTH_CHECK_VALUE_FILE_UNSUPPORTED: &str = "health check header value_file references cannot be applied yet: the protected activation of their values is not available";
+/// Why `generate_requests` refuses a cluster whose health-check header values live in
+/// files: the main process reads and applies them, with `SetProtectedHealthCheck`.
+pub const HEALTH_CHECK_VALUE_FILE_UNSUPPORTED: &str = "a generic order cannot carry health check header value_file references: the main process reads the files and applies the values itself";
 
 /// Why a health check `port` and a backend with a `unix_path` never meet in
 /// one cluster: `port` names a TCP port on a backend IP, which a UNIX socket

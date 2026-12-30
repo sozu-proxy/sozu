@@ -9,8 +9,8 @@
 [package]
 name = "sozu-pki-connector"
 description = "This application retrieve pki in a directory and load them into Sōzu"
-homepage = "https://github.com/CleverCloud/sozu-pki-connector"
-documentation = "https://github.com/CleverCloud/sozu-pki-connector/blob/main/README.md"
+homepage = "https://sozu.io"
+documentation = "https://docs.rs/sozu-pki-connector"
 version = "2.3.8"
 rust-version = "1.98.0"
 edition = "2024"
@@ -18,7 +18,7 @@ edition = "2024"
 # this workspace does not and must not relicense it. Keep `LICENSE` beside this
 # manifest.
 license = "Apache-2.0"
-repository = "https://github.com/CleverCloud/sozu-pki-connector"
+repository = "https://github.com/sozu-proxy/sozu"
 authors = ["Emmanuel Bosquet <emmanuel.bosquet@clever-cloud.com>", "Florentin Dubois <florentin.dubois@clever-cloud.com>"]
 
 [dependencies]
