@@ -6,7 +6,7 @@
 
 - **Hot configurable:** Sōzu can receive configuration changes at runtime, through secure unix sockets, without having to reload.
 - **Upgrades without restarting:** Sōzu is always-up, meaning it upgrades itself *while still processing requests*.
-- **Handles SSL:** Sōzu works as a TLS endpoint, so your backend servers can focus on what they do best. Multiple cryptographic backends are supported at compile time: [AWS-LC](https://github.com/aws/aws-lc-rs) (default, with the post-quantum hybrid key exchange X25519MLKEM768 and a FIPS 140-3 option), [ring](https://github.com/briansmith/ring), and [OpenSSL](https://www.openssl.org/).
+- **Handles SSL:** Sōzu works as a TLS endpoint, so your backend servers can focus on what they do best. Multiple cryptographic backends are supported at compile time: [AWS-LC](https://github.com/aws/aws-lc-rs) (default, with post-quantum hybrid key exchange, X25519MLKEM768 and SecP384r1MLKEM1024, and a FIPS 140-3 option), [ring](https://github.com/briansmith/ring), and [OpenSSL](https://www.openssl.org/).
 - **Protects your network:** Sōzu protect backends by shielding them behind the reverse proxy, limiting direct network access. Sōzu uses Rust, a language primed for memory safety. And even if a worker is exploited, Sōzu workers are sandboxed.
 - **Optimize performance:** Sōzu makes the most of Rust's capacity to avoid useless copying and memory usage.
    Two key dependencies have been optimized in this way:
@@ -68,7 +68,7 @@ To get started check out our [documentation](./doc/README.md) !
 
 - **From source.** See [`doc/getting_started.md`](./doc/getting_started.md) for compilation prerequisites (`protoc`, a C compiler, Rust toolchain pinned via `rust-toolchain`).
 
-**Crypto provider.** Every build of this tree defaults to `crypto-aws-lc-rs` (AWS-LC, with the post-quantum hybrid key exchange `X25519MLKEM768`), and each has a ring opt-out:
+**Crypto provider.** Every build of this tree defaults to `crypto-aws-lc-rs` (AWS-LC, with post-quantum hybrid key exchange, `X25519MLKEM768` and `SecP384r1MLKEM1024`), and each has a ring opt-out:
 
 | Build | Default | ring instead |
 |---|---|---|
@@ -105,7 +105,7 @@ The Cargo workspace keeps every crate under `crates/` (Rust 2024 edition, MSRV 1
 - `crates/testing/e2e/`: the `sozu-e2e` integration harness spawns real workers plus mock clients and backends to exercise the H1, H2, TLS, PROXY-protocol, command-channel hardening, and listener/upgrade hot-reconfig paths.
 - `crates/testing/sim/`: the `sozu-sim` test-only crate (`publish = false`) hosts the deterministic simulations, driven by moonpool. No other crate depends on it, so moonpool enters neither `lib` nor `bin`. `doc/testing.md` lists what they cover.
 
-The `crates/testing/fuzz/` crate (`fuzz_frame_parser`, `fuzz_hpack_decoder`) lives outside the Cargo workspace and is built from the repository root with `cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz <target>`.
+The `crates/testing/fuzz/` crate (seven targets, `fuzz_frame_parser` and `fuzz_kawa_h1` among them) lives outside the Cargo workspace and is built from the repository root with `cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz <target>`.
 
 HTTP/2 support (frontend and backend) is driven through the multiplexer in `crates/lib/src/protocol/mux/` and TLS ALPN negotiation in `crates/lib/src/protocol/rustls.rs`; the multiplexer includes flood mitigations for CVE-2023-44487 (Rapid Reset), CVE-2024-27316 (CONTINUATION flood), and CVE-2025-8671 (MadeYouReset), plus PING/SETTINGS/priority floods.
 

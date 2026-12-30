@@ -160,14 +160,18 @@ activation.
 
 ## Test scenarios
 
-Six tests cover the upgrade mechanism, each validating a different aspect.
-All six use `repeat_until_error_or(10, ...)`, which is a **stability check, not
+Seven tests cover the upgrade mechanism, each validating a different aspect.
+The six below use `repeat_until_error_or(10, ...)`, which is a **stability check, not
 a retry**: it loops while the inner test keeps succeeding and returns `Fail` on
 the first bad trial, so it requires ten *consecutive* clean runs. `n = 10`
 therefore does not account for timing sensitivity — it multiplies the exposure
 to it by ten. The value is left as it stands because changing it changes what
 these tests assert; read `repeat_until_error_or`'s doc comment in
 `crates/testing/e2e/src/tests/mod.rs` and issue #1410 before copying it into a new test.
+
+The seventh, `try_upgrade_interface_bound_listener`, runs on Linux only and asks for three
+runs. Its listener is bound to an interface (`lo`), and eight new connections after the
+upgrade must all be served: the new worker has the socket of the old one.
 
 ### 1. `try_upgrade` — Original test (preserved)
 
@@ -406,8 +410,15 @@ responses).
 The `sozu` crate also has Linux-only process tests for the command-Hub
 handoff. They are ignored in the ordinary unit suite because they fork real
 main and worker processes and bind local sockets; run them explicitly and
-serially. A separate two-direction compatibility matrix needs frozen legacy
-and replacement binaries, so it remains a manual gate rather than a CI test.
+serially. Of the compatibility matrix
+(`crates/bin/tests/main_upgrade_compatibility_matrix_e2e.rs`), CI runs
+the refusals of 2.2.1 and 2.3.6 and the upgrade between two current binaries. The
+other cases need a legacy binary in `SOZU_MATRIX_LEGACY` and stay manual:
+`option3_sender_rejects_legacy_candidate_before_adoption`,
+`legacy_2_2_1_preserves_authority_when_candidate_exits_nonzero` and
+`legacy_2_2_1_upgrade_refuses_notify_supervision_before_ack`. No case upgrades from
+2.3.8, the first published release that supports it: `RELEASE.md` has the steps to do it
+by hand.
 
 `upgrade_main_preserves_in_flight_worker_command_and_original_client_response`
 starts a real proxy, holds an HTTP request behind a backend barrier, and starts
@@ -567,6 +578,7 @@ cargo test -p sozu --test upgrade_cli_result --locked
 | `try_upgrade_multiple_in_flight` | 3 requests | 1 client | — | 3 clients |
 | `try_upgrade_keepalive_reconnect` | — | 1 client | idle + reconnect | — |
 | `try_upgrade_async` | — | 3 clients | — | 3 clients × 2 backends |
+| `try_upgrade_interface_bound_listener` | — | 8 clients | — | — |
 
 ## Running the tests
 

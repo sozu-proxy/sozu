@@ -66,7 +66,7 @@ of synthesised replies. It has no `SessionState` implementation.
 
 | Type                  | Declaration                                   | Purpose                                                            |
 |-----------------------|-----------------------------------------------|--------------------------------------------------------------------|
-| `DefaultAnswer`       | `crates/lib/src/protocol/kawa_h1/mod.rs`             | Catalogue of synthesised replies (301/302/303/307/308/400/401/404/408/413/421/429/502/503/504/507) |
+| `DefaultAnswer`       | `crates/lib/src/protocol/kawa_h1/mod.rs`             | Catalogue of synthesised replies (301/302/303/307/308/400/401/403/404/408/413/421/429/500/502/503/504/507) |
 | `GenericHttpStream`   | `crates/lib/src/protocol/kawa_h1/mod.rs`             | `kawa::Kawa<Checkout>` — the pooled-buffer parser stream            |
 | `HttpContext`         | `crates/lib/src/protocol/kawa_h1/editor.rs`          | Per-request mutable state used by Kawa parser callbacks             |
 | `HeaderEditMode` / `HeaderEditSnapshot` | `crates/kawa/src/protocol/edit.rs`        | Per-frontend header-edit programme and its pre-edit snapshot |
@@ -1308,8 +1308,8 @@ Synthesised 3xx/4xx/5xx responses are not handcrafted byte buffers — they are
 template-rendered Kawa streams. The relevant pieces:
 
 - `DefaultAnswer` enum (`crates/lib/src/protocol/kawa_h1/mod.rs`) lists every
-  variant Sōzu can emit (301/302/303/307/308 redirects, 400, 401, 404, 408, 413, 421,
-  429, 502, 503, 504, 507) and carries the per-call diagnostic strings.
+  variant Sōzu can emit (301/302/303/307/308 redirects, 400, 401, 403, 404, 408, 413, 421,
+  429, 500, 502, 503, 504, 507) and carries the per-call diagnostic strings.
 - `Template`, `Replacement` and `TemplateVariable` (`answers.rs`) drive the
   substitution engine:
   variables can be plain (text) or typed (URL/path/integer) — typed

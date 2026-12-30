@@ -225,13 +225,13 @@ message Request {
     // these verbs at all, so the request fails instead. Emitters pick the
     // verb with `RequestType::add_http_frontend` & co, and the main process
     // rewrites every request it fans out to workers with
-    // `RequestType::into_canonical`. A frontend without predicates keeps the
-    // historical verbs, which every worker version understands.
+    // `RequestType::into_canonical`. A frontend without predicates, without a
+    // `priority` and whose `redirect` is none of `SILENT_CLOSE`, `ANSWER`,
+    // `SEE_OTHER` and `TEMPORARY_REDIRECT` keeps the historical verbs, which
+    // every worker version understands.
     //
-    // Tags 65 (`close_sessions`), 70-71 (silent-close add HTTP/HTTPS), 72
-    // (`add_unix_backend`), 77-78 (answer add HTTP/HTTPS), 79-80
-    // (extended-redirect add HTTP/HTTPS) and 81-82 (priority add HTTP/HTTPS)
-    // are allocated to other verbs: do not reuse them.
+    // Tags 65 (`close_sessions`) and 70 to 84 (the verbs below) are allocated
+    // to other verbs: do not reuse them.
     RequestHttpFrontend add_http_frontend_with_header_predicates = 66;
     RequestHttpFrontend remove_http_frontend_with_header_predicates = 67;
     RequestHttpFrontend add_https_frontend_with_header_predicates = 68;
@@ -492,7 +492,7 @@ message UpdateHttpListenerConfig {
     optional uint32 back_timeout = 6;
     // time to connect to the backend, in seconds
     optional uint32 connect_timeout = 7;
-    // max time to send a complete request, in seconds
+    // max time to send the head of an HTTP/1.1 request, in seconds
     optional uint32 request_timeout = 8;
     // DEPRECATED: per-status answer message. Prefer the `answers` map at
     // field 38. Kept on the wire so older managers can still patch a running
@@ -598,7 +598,7 @@ message UpdateHttpsListenerConfig {
     optional uint32 back_timeout = 6;
     // time to connect to the backend, in seconds
     optional uint32 connect_timeout = 7;
-    // max time to send a complete request, in seconds
+    // max time for the TLS handshake, then for the head of an HTTP/1.1 request, in seconds
     optional uint32 request_timeout = 8;
     // DEPRECATED: per-status answer message. Prefer the `answers` map at
     // field 38. Kept on the wire so older managers can still patch a running
@@ -794,7 +794,7 @@ message HttpListenerConfig {
     required uint32 back_timeout = 8 [default = 30];
     // time to connect to the backend, in seconds
     required uint32 connect_timeout = 9 [default = 3];
-    // max time to send a complete request, in seconds
+    // max time to send the head of an HTTP/1.1 request, in seconds
     required uint32 request_timeout = 10 [default = 10];
     // wether the listener is actively listening on its socket
     required bool active = 11 [default = false];
@@ -853,12 +853,12 @@ message HttpListenerConfig {
     // announces it to the peer (SETTINGS_MAX_HEADER_LIST_SIZE, RFC 9113
     // §6.5.2) and enforces it. Default: 65536.
     optional uint32 h2_max_header_list_size = 24;
-    // Per-stream idle timeout, in seconds. An open H2 stream that receives
-    // no meaningful application data (non-empty DATA or HEADERS frames) for
-    // this duration is cancelled (RST_STREAM / CANCEL). Active uploads that
-    // trickle DATA frames reset the timer on each non-empty frame. Defends
-    // against slow-multiplex Slowloris where a client keeps connection-level
-    // activity high (any frame resets the connection idle timer) while pinning
+    // Per-stream idle timeout, in seconds. An open H2 stream on
+    // which no application data (non-empty DATA or HEADERS frames) moves in
+    // either direction for this duration is cancelled (RST_STREAM / CANCEL).
+    // Each non-empty DATA frame of an active upload resets the timer. Defends
+    // against slow-multiplex Slowloris where a client keeps the connection active
+    // (DATA or HEADERS on one stream reset the connection idle timer) while pinning
     // up to `h2_max_concurrent_streams` streams. Unset, it inherits
     // `back_timeout`, floored at 30, and a silent stream has the time to
     // connect to the backends on top (46.5 with the default timeouts); an
@@ -979,7 +979,7 @@ message HttpsListenerConfig {
     required uint32 back_timeout = 8 [default = 30];
     // time to connect to the backend, in seconds
     required uint32 connect_timeout = 9 [default = 3];
-    // max time to send a complete request, in seconds
+    // max time for the TLS handshake, then for the head of an HTTP/1.1 request, in seconds
     required uint32 request_timeout = 10 [default = 10];
     // wether the listener is actively listening on its socket
     required bool active = 11 [default = false];
@@ -1071,12 +1071,12 @@ message HttpsListenerConfig {
     // falling back to HTTP/1.1. Default: false — preserves the historical
     // "ALPN missing defaults to h1" behavior.
     optional bool disable_http11 = 36;
-    // Per-stream idle timeout, in seconds. An open H2 stream that receives
-    // no meaningful application data (non-empty DATA or HEADERS frames) for
-    // this duration is cancelled (RST_STREAM / CANCEL). Active uploads that
-    // trickle DATA frames reset the timer on each non-empty frame. Defends
-    // against slow-multiplex Slowloris where a client keeps connection-level
-    // activity high (any frame resets the connection idle timer) while pinning
+    // Per-stream idle timeout, in seconds. An open H2 stream on
+    // which no application data (non-empty DATA or HEADERS frames) moves in
+    // either direction for this duration is cancelled (RST_STREAM / CANCEL).
+    // Each non-empty DATA frame of an active upload resets the timer. Defends
+    // against slow-multiplex Slowloris where a client keeps the connection active
+    // (DATA or HEADERS on one stream reset the connection idle timer) while pinning
     // up to `h2_max_concurrent_streams` streams. Unset, it inherits
     // `back_timeout`, floored at 30, and a silent stream has the time to
     // connect to the backends on top (46.5 with the default timeouts); an
@@ -2045,7 +2045,7 @@ enum ShardMode {
 
 // How a health-check probe decides that a backend is healthy.
 enum HealthCheckMode {
-    // Send an HTTP `GET <uri>` and judge the response status against
+    // Send an HTTP request for `uri` and judge the response status against
     // `accepted_statuses` (or `expected_status` when that list is empty).
     HEALTH_CHECK_MODE_HTTP = 0;
     // Healthy iff a TCP connection to the backend is established within
@@ -2163,10 +2163,10 @@ message HealthCheckConfig {
     // non-empty it replaces `expected_status`, which must then be `0`.
     repeated HttpStatusRange accepted_statuses = 8;
     // Port the probe dials, in `1..=65535`; unset = the backend's data
-    // port. When set, both HTTP and TCP probes connect to the backend's IP
-    // address with this port, and the HTTP probe's `Host` names that
-    // address. A peer that predates this field ignores it and probes the
-    // data port.
+    // port. When set, every probe connects to the backend's IP address with
+    // this port. The `Host` of its request names that address, or
+    // `tls.server_name` and this port, left out when it is 443. A peer that
+    // predates this field ignores it and probes the data port.
     optional uint32 port = 9;
     // Extra request header fields of the HTTP probe (typically
     // `Authorization`), in the order they are sent. Refused in `TCP` and `TLS`
@@ -2196,13 +2196,13 @@ message HealthCheckConfig {
     // HTTPS mode: the HTTP version of the probe. Absent follows
     // `Cluster.http2`, like a cleartext probe. Refused in the other modes.
     optional HealthCheckAlpn alpn = 13;
-    // The probe wire format is derived from `Cluster.http2` (the same
-    // backend-capability hint the mux router reads). When the cluster
-    // sets `http2 = true`, the probe sends the HTTP/2 connection
-    // preface + empty SETTINGS + HEADERS frame on stream 1; otherwise
-    // HTTP/1.1. There is no per-`HealthCheckConfig` h2c flag — the
-    // probe wire follows the data-plane wire so an h2c-only backend
-    // is never probed with HTTP/1.1 (and vice versa).
+    // Unless `alpn` is set, the probe wire format is derived from
+    // `Cluster.http2` (the same backend-capability hint the mux router
+    // reads). When the cluster sets `http2 = true`, the probe sends the
+    // HTTP/2 connection preface + empty SETTINGS + HEADERS frame on stream 1;
+    // otherwise HTTP/1.1. There is no h2c flag for a cleartext probe: its
+    // wire follows the data-plane wire so an h2c-only backend is never
+    // probed with HTTP/1.1 (and vice versa).
 }
 
 enum LoadBalancingAlgorithms {
@@ -2492,7 +2492,7 @@ message Event {
 message BackendEvent {
     // Restricted to the six health transitions: BACKEND_DOWN, BACKEND_UP,
     // HEALTH_CHECK_HEALTHY, HEALTH_CHECK_UNHEALTHY, NO_AVAILABLE_BACKENDS
-    // and CLUSTER_RECOVERED. The control-plane audit kinds (4..26, 30) and
+    // and CLUSTER_RECOVERED. The control-plane audit kinds (4..26, 30, 31) and
     // REMOVED_BACKEND_HAS_NO_CONNECTIONS (3) are refused by an explicit
     // allow-list master-side — note that 3 sits inside the historical
     // 0..3 backend block, so the filter can never be a range test.
