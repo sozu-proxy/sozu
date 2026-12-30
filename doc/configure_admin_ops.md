@@ -302,6 +302,21 @@ the command channel keeps the slot occupied until a terminal wait status or
 pidfd readiness confirms exit. If exit cannot be observed, recover through
 the service supervisor.
 
+A worker that receives such a frame from the main process cannot read any
+further order either. It logs an error that gives both sizes and names
+`max_command_buffer_size`, then leaves its event loop at once, as when its command
+channel closes. **Its connections are cut, not drained**: a request in flight gets
+no answer, a TCP session ends, a UDP flow is forgotten, and a connection that the
+worker had not accepted yet is reset. A worker that did not get the frame keeps its
+connections and takes the new ones. With `worker_automatic_restart`, the default,
+the main process then starts another worker on the same listeners. If that was the
+only worker, connections are refused until the new one is ready, and for longer if it
+is not ready within `worker_timeout`, since it is then stopped and started again after
+a pause. Without `worker_automatic_restart`, Sōzu has one worker less until it is
+restarted, and with `worker_count = 1` nothing listens any more. The main process gives each worker its own ceiling when
+it launches it, so this needs a frame that no version of the main process is known
+to write.
+
 If a shutdown reply would exceed the command-channel ceiling, the
 supervisor keeps its status and sends a compact message. Even when multiple
 shutdown requests share one connection, each accepted request gets its own

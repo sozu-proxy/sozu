@@ -1209,7 +1209,8 @@ impl<Tx: Debug + ProstMessage + Default, Rx: Debug + ProstMessage + Default, S: 
             // would be clearing WRITABLE, and `Server::send_queue` gates on
             // `channel.readiness.is_writable()`, so already-queued worker
             // responses would stall until the next edge-triggered writability
-            // event.
+            // event. What ends the worker is the error returned below
+            // (`Server::read_channel_messages_and_notify`).
             if message_len > self.max_buffer_size {
                 error!(
                     "peer declared a {}-byte frame, above this end's {}-byte ceiling; closing \

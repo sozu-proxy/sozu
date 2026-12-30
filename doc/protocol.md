@@ -92,9 +92,9 @@ Each frame on the wire is:
 - The receiver bounds `length` by `max_buffer_size` (default 2 MB,
   configured via the `max_command_buffer_size` global TOML key) to
   defeat allocation-pressure attacks. Frames declaring a length above
-  the cap are rejected with `MessageTooLarge`; what the receiver does
-  with the connection afterwards is the subject of the open issue
-  sozu-proxy/sozu#1428.
+  the cap are rejected with `MessageTooLarge`, and the receiver ends the
+  connection: the main process closes it, and a worker stops
+  ([`configure_admin_ops.md`](configure_admin_ops.md), §5.2).
 
 The reference Rust implementation lives at
 [`crates/command/src/channel.rs`](../crates/command/src/channel.rs); the helpers

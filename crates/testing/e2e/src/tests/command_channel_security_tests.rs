@@ -141,6 +141,39 @@ fn worker_exits_when_command_channel_errors() {
     );
 }
 
+/// A worker that gets a frame longer than its channel can take leaves its event
+/// loop. It cannot read past that frame, so it would serve on with a
+/// configuration that nothing can change, and answer no order.
+#[test]
+fn worker_exits_when_a_frame_is_over_the_ceiling() {
+    let (config, listeners, state) = Worker::empty_config();
+    let mut worker = Worker::start_new_worker("CHANNEL-OVERSIZED", config, &listeners, state);
+
+    worker.send_proxy_request_type(RequestType::Status(Status {}));
+    worker.read_to_last();
+
+    let too_long = worker.command_channel.max_buffer_size() + 1;
+    Write::write_all(&mut worker.command_channel.sock, &too_long.to_le_bytes())
+        .expect("the socket has room");
+
+    let Worker {
+        command_channel,
+        server_job,
+        ..
+    } = worker;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !server_job.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        server_job.is_finished(),
+        "worker still running 5 s after a frame that it cannot read past",
+    );
+    assert!(server_job.join().is_ok(), "the worker thread panicked");
+    // Open until now, so that its close is not what ended the worker.
+    drop(command_channel);
+}
+
 /// Reproduces the `scm_socket.rs` slice-OOB DoS at the
 /// `Server::try_new_from_config` boundary. The constructor calls
 /// `ScmSocket::receive_listeners()` synchronously; pre-fix, a peer

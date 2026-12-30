@@ -978,7 +978,8 @@ impl Server {
                                 break;
                             }
 
-                            // exit the big loop if the message is HardStop
+                            // exit the big loop on a HardStop, or on a frame
+                            // that ends the reading of orders
                             if self.read_channel_messages_and_notify() {
                                 return;
                             }
@@ -1182,7 +1183,9 @@ impl Server {
         timeout
     }
 
-    /// Returns true if hardstop
+    /// Returns true if the worker must leave its event loop: on a `HardStop`, or
+    /// on a frame longer than the channel can take, behind which no order can be
+    /// read any more.
     fn read_channel_messages_and_notify(&mut self) -> bool {
         if !self.channel.readiness().is_readable() {
             return false;
@@ -1234,6 +1237,21 @@ impl Server {
                     }
                     _ => self.notify(request),
                 },
+                // The channel does not consume this frame, so it stays at the head
+                // of the buffer. A worker that nothing can command any more leaves,
+                // and the main process replaces it. Its connections are cut, as
+                // when the command channel closes.
+                Err(ChannelError::MessageTooLarge {
+                    message_len, max, ..
+                }) => {
+                    error!(
+                        "the main process sent an order of {} bytes, over the {} bytes that \
+                         max_command_buffer_size allows on this side: this worker can read no \
+                         further order and stops, its connections are closed",
+                        message_len, max
+                    );
+                    return true;
+                }
                 // There is no whole message in the buffer, or the frame at its head
                 // was refused.
                 Err(_) => {
@@ -8769,14 +8787,37 @@ mod command_channel_read_tests {
         );
     }
 
+    /// Gives `bytes` to a worker in one write, and returns whether they end its
+    /// event loop and the `SoftStop` that it has treated.
+    fn end_after(bytes: &[u8]) -> (bool, Option<String>) {
+        let (mut server, mut main) = bare_server_with_command_channel(1000, 10000);
+        main.sock.write_all(bytes).expect("the socket has room");
+        server.channel.handle_events(Ready::READABLE);
+        let ends = server.read_channel_messages_and_notify();
+        (ends, server.shutting_down.to_owned())
+    }
+
     /// A length over the ceiling is refused without being consumed, because the
     /// bytes behind it may be its payload: nothing there is taken for an order,
-    /// and the worker does not spin on it.
+    /// and no later order can be read. The worker leaves, so that the main
+    /// process replaces it.
+    ///
+    /// To SEE THIS RED: in `Server::read_channel_messages_and_notify`, remove
+    /// the arm of `ChannelError::MessageTooLarge`.
     #[test]
-    fn nothing_is_read_behind_a_length_over_the_ceiling() {
+    fn a_length_over_the_ceiling_ends_the_worker() {
         let too_long: Vec<u8> = 10_001usize.to_le_bytes().into();
-        let bytes = [too_long, soft_stop("stop")].concat();
-        assert_eq!(stops_read_after(&[bytes]), [None]);
+        let bytes = [too_long.to_owned(), soft_stop("behind")].concat();
+        assert_eq!(end_after(&bytes), (true, None));
+        let bytes = [soft_stop("ahead"), too_long].concat();
+        assert_eq!(end_after(&bytes), (true, Some("ahead".to_owned())));
+    }
+
+    /// The longest frame that the channel takes is waited for as any other.
+    #[test]
+    fn a_length_at_the_ceiling_does_not_end_the_worker() {
+        let longest: Vec<u8> = 10_000usize.to_le_bytes().into();
+        assert_eq!(end_after(&longest), (false, None));
     }
 }
 

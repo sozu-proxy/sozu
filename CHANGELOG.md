@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:worker-leaves-on-an-oversized-order -->
+
+### Changed
+
+- A worker that receives an order longer than its `max_command_buffer_size` logs an error and stops, and the main process replaces it. It served on before, but it read no order any more: it kept its configuration as it was, each later order failed after `worker_timeout`, and a soft stop never ended. Its connections are cut without being drained, as when a worker crashes. With `worker_automatic_restart = false` nothing replaces it. The main process gives its own ceiling to each worker, so none of its versions is known to write such an order. Affected since 2.0.0.
+
 <!-- changelog-slot:order-behind-a-refused-frame -->
 
 ### Fixed

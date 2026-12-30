@@ -1048,7 +1048,9 @@ impl Worker {
             if self.channel.readiness() == Ready::EMPTY {
                 return true;
             }
-            self.read_requests(main, rng);
+            if self.read_requests(main, rng) {
+                return false;
+            }
             self.wait_for_room();
             self.send_queue();
         }
@@ -1062,21 +1064,25 @@ impl Worker {
     }
 
     /// `Server::read_channel_messages_and_notify`.
-    fn read_requests(&mut self, main: &RefCell<Main>, rng: &mut Rng) {
+    fn read_requests(&mut self, main: &RefCell<Main>, rng: &mut Rng) -> bool {
         if !self.channel.readiness().is_readable() {
-            return;
+            return false;
         }
         let _ = self.channel.readable();
         for _ in 0..PATIENCE {
             let unread = self.channel.front_buf.available_data();
-            if let Ok(request) = self.channel.read_message() {
-                self.read(request, main);
-                let answer = self.answer(main, rng);
-                self.queue.push_back(answer);
-            } else if self.channel.readiness().is_readable() {
-                let _ = self.channel.readable();
-            } else if self.channel.front_buf.available_data() == unread {
-                return;
+            match self.channel.read_message() {
+                Ok(request) => {
+                    self.read(request, main);
+                    let answer = self.answer(main, rng);
+                    self.queue.push_back(answer);
+                }
+                Err(ChannelError::MessageTooLarge { .. }) => return true,
+                Err(_) if self.channel.readiness().is_readable() => {
+                    let _ = self.channel.readable();
+                }
+                Err(_) if self.channel.front_buf.available_data() == unread => return false,
+                Err(_) => {}
             }
         }
         panic!("the worker never stops reading");
