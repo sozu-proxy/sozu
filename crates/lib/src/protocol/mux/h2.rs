@@ -4653,6 +4653,12 @@ impl ConnectionH2 {
         self.stream_table
             .set_expect_read(Some((H2StreamId::Zero, remaining)));
         self.readiness.interest.insert(Ready::READABLE);
+        // The peer ended the connection inside this frame, and that end is read:
+        // no other read comes to find the frame cut short (see
+        // `Self::handle_read`).
+        if self.input_ended {
+            self.end_discard();
+        }
     }
 
     /// Whether the read in progress is an orphaned DATA remainder that is
