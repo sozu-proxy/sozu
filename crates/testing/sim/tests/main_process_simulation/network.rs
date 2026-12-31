@@ -30,7 +30,7 @@ use sozu_proto::{
 };
 use sozu_runtime_moonpool::net::{SimListener, SimNetwork, SimStream};
 
-use crate::{traffic::Street, worker::identity};
+use crate::{secured, traffic::Street, worker::identity};
 
 /// The sockets that a worker listens on, by what the kernel calls them, each with its
 /// listener when the worker opened it.
@@ -99,6 +99,12 @@ impl Doors {
         }
     }
 
+    /// The worker starts with the configuration `state`.
+    pub fn starts_with(&self, state: &ConfigState) {
+        let mut street = self.street.borrow_mut();
+        street.is_told_what_to_show(self.worker, secured::given(state));
+    }
+
     /// The worker begins a turn. Returns what happened to its sockets since the last one.
     pub fn begins_a_turn(&self) -> Vec<(Token, Ready)> {
         self.street.borrow_mut().begins_a_turn(self.worker);
@@ -119,6 +125,7 @@ impl Doors {
     /// The worker, whose configuration is `state`, is about to do `order`.
     pub fn is_told(&self, order: &RequestType, state: &ConfigState) {
         let mut street = self.street.borrow_mut();
+        let present = secured::changed(street.shown_by(self.worker), order, state);
         match order {
             RequestType::SoftStop(_) => street.is_told_to_leave(self.worker, clock::now()),
             RequestType::RemoveCluster(cluster) => {
@@ -129,6 +136,7 @@ impl Doors {
             }
             _ => {}
         }
+        street.is_told_what_to_show(self.worker, present);
     }
 
     fn have(&self, socket: OwnedFd, key: Option<ListenerKey>) -> Socket {

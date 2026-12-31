@@ -1,6 +1,6 @@
 //! What the workers, the clients, the system and the time do to the main process.
 
-use std::{rc::Rc, time::Duration};
+use std::{net::SocketAddr, rc::Rc, time::Duration};
 
 use moonpool_walk::{Rng, sometimes};
 use sozu::command::server::WorkerId;
@@ -263,9 +263,14 @@ impl World {
         }
         let touched = touched(&worker.state, request);
         // It says that it has removed a cluster that it does not have, and keeps the
-        // frontends that name it.
+        // frontends that name it. Or it shows a certificate that its configuration leaves out:
+        // that one replaces nothing.
         let is_in_vain = match request {
             RequestType::RemoveCluster(id) => !worker.state.clusters.contains_key(id.as_str()),
+            RequestType::ReplaceCertificate(replace) => {
+                let address = SocketAddr::from(replace.address);
+                !worker.state.certificates.contains_key(&address)
+            }
             _ => false,
         };
         let is_repeated = fault == Some(Fault::Repeats);

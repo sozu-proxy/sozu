@@ -307,7 +307,10 @@ impl History {
             }
             if let Some((_, undo)) = &mut subject
                 && are_alike(&was, &self.state)
-                && !matches!(verb, RequestType::ReplaceHttpFrontend(_))
+                && !matches!(
+                    verb,
+                    RequestType::ReplaceHttpFrontend(_) | RequestType::ReplaceHttpsFrontend(_)
+                )
             {
                 // It changed nothing: there is nothing to undo. The main process does
                 // not look at what a replacement changes, and undoes it all the same.
@@ -520,11 +523,17 @@ impl History {
             );
             // It may have been gone already: a cluster takes its frontends along.
             // A replacement by the same frontend is undone as long as this one is there.
-            let is_put_back = matches!(
-                &self.entries[older].request.request_type,
-                Some(RequestType::ReplaceHttpFrontend(replace))
-                    if self.state.http_fronts.contains_key(&replace.frontend.to_string())
-            );
+            let is_put_back = match self.entries[older].request() {
+                RequestType::ReplaceHttpFrontend(replace) => {
+                    let key = replace.frontend.to_string();
+                    self.state.http_fronts.contains_key(&key)
+                }
+                RequestType::ReplaceHttpsFrontend(replace) => {
+                    let key = replace.frontend.to_string();
+                    self.state.https_fronts.contains_key(&key)
+                }
+                _ => false,
+            };
             let is_undone = is_put_back || !are_alike(&was, &self.state);
             count += usize::from(own.contains(&older) && is_undone);
         }

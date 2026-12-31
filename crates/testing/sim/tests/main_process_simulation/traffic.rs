@@ -1,11 +1,9 @@
-//! The visitors of the service, and the servers behind it.
+//! Who comes to the workers of a machine, and the servers behind them.
 //!
-//! A visitor connects to a listener, asks for a page over HTTP/1.1, and waits for the answer.
-//! It does not know which worker it meets: that is up to the kernel. A page names the
-//! question and the server, so nobody takes the answer of somebody else for its own. What a
-//! worker is to answer is what its configuration says when it reads the question
-//! ([`answer_of`]). At a TCP listener it reads nothing: it brings all that a visitor says to
-//! one server ([`Tunnel`]).
+//! A visitor ([`Visitor`]) connects to a listener. It does not know which worker it meets: that
+//! is up to the kernel. The path that it asks for has the number of its question, and the page
+//! that a server sends has this number and its own address, so nobody takes the answer of
+//! somebody else for its own.
 
 use std::{
     cell::RefCell,
@@ -16,12 +14,10 @@ use std::{
 };
 
 use moonpool_walk::{Rng, sometimes};
-use sozu_command_lib::{
-    response::{HttpFrontend, TcpFrontend},
-    state::ConfigState,
-};
+use sozu_command_lib::state::ConfigState;
 use sozu_runtime_moonpool::net::{ConnectionId, Phase, SimListener, SimNetwork};
 use sozu_sim::{
+    certificates::Present,
     http1::Kind,
     peer::{
         Part,
@@ -30,10 +26,11 @@ use sozu_sim::{
 };
 
 use crate::{
-    CUT_OFF, OUTLIVES, SERVED_BY_HEIR,
-    files::{DOORS, HOSTNAMES, TUNNELS},
+    OUTLIVES, SERVED_BY_HEIR,
+    files::{DOORS, SECURED, TUNNELS},
     machine::Event,
     metrics::Figures,
+    visitor::{Loss, Remains, Served, Visitor},
     worker::bound_sockets,
 };
 
@@ -41,158 +38,14 @@ use crate::{
 const BUFFER: usize = 1 << 14;
 /// How many visitors there are at most.
 const VISITORS: usize = 12;
-/// How long a server takes that takes its time. No deadline of a request is that short.
+/// How long somebody takes who takes their time. No deadline of a request is that short.
 pub const SLOWNESS: Duration = Duration::from_secs(1);
-/// How long any listener lets a visitor keep quiet: 20 seconds (`front_timeout`), but for half
-/// a tick, as a timer may be that early.
-const QUIET: Duration = Duration::from_millis(20_000 - 50);
-
-/// What a worker is to answer.
-#[derive(Clone, Debug, PartialEq)]
-enum Answer {
-    /// It asks no server, and says why.
-    Refusal(u16),
-    /// The page of one of these servers.
-    Page(BTreeSet<SocketAddr>),
-}
-
-/// The rule: what a worker whose configuration is `state` answers to a request that `front` is
-/// for, if one is. It comes from a visitor who had pages of the `known` servers.
-fn answer_of(
-    state: &ConfigState,
-    front: Option<&HttpFrontend>,
-    known: &BTreeSet<SocketAddr>,
-) -> Answer {
-    let Some(front) = front else {
-        return Answer::Refusal(404);
-    };
-    if front.required_auth == Some(true) {
-        // No cluster knows anybody.
-        return Answer::Refusal(401);
-    }
-    let cluster = front.cluster_id.as_ref().expect("a frontend of a cluster");
-    let asked = servers_of(state, cluster, known);
-    if asked.is_empty() {
-        return Answer::Refusal(503);
-    }
-    Answer::Page(asked)
-}
-
-/// The servers of `cluster` that a worker whose configuration is `state` may ask, for a visitor
-/// who had pages of the `known` ones.
-fn servers_of(
-    state: &ConfigState,
-    cluster: &str,
-    known: &BTreeSet<SocketAddr>,
-) -> BTreeSet<SocketAddr> {
-    let servers = || state.backends.get(cluster).into_iter().flatten();
-    // A backup is for when all the others are down, and no server ever is. The worker may
-    // also have kept a connection to one, and asks it again.
-    let are_backups = servers().all(|server| server.backup == Some(true));
-    let asked = servers().filter(|server| {
-        are_backups || server.backup != Some(true) || known.contains(&server.address)
-    });
-    asked.map(|server| server.address).collect()
-}
-
-/// How long the TCP listener of a worker whose configuration is `state` lets its sessions go on
-/// once the worker was told to leave, if it does.
-fn drain_of(state: &ConfigState) -> Option<Duration> {
-    let mut listeners = state.tcp_listeners.values();
-    let listener = listeners.find(|listener| listener.address == TUNNELS.into())?;
-    let seconds = listener.drain_timeout_seconds.filter(|drain| *drain > 0)?;
-    Some(Duration::from_secs(seconds.into()))
-}
-
-/// What a visitor waits for.
-#[derive(Debug)]
-struct Question {
-    number: usize,
-    host: &'static str,
-    /// The cluster that it is for, unless this one was removed since.
-    cluster: Option<String>,
-    /// What the worker that read it is to answer.
-    due: Option<Answer>,
-    /// A server has sent its page.
-    is_served: bool,
-    /// Its worker was told to leave before that. It says that the connection ends with this
-    /// answer.
-    is_last: bool,
-    /// The status and the page so far.
-    status: Option<u16>,
-    page: Vec<u8>,
-}
-
-/// The session of a visitor who came to the TCP listener. The worker calls a server for it in
-/// the turn that follows the one in which it begins, and no other one until it ends.
-#[derive(Debug)]
-struct Tunnel {
-    /// The cluster that the listener was for when it began.
-    destination: String,
-    /// The same, unless this one was removed since.
-    cluster: Option<String>,
-    /// The servers that the worker chose from. Until then, it has called none.
-    servers: Option<BTreeSet<SocketAddr>>,
-    /// The one that it called has answered.
-    is_open: bool,
-    /// What [`drain_of`] said when the listener was removed. That stays the rule for who is
-    /// there.
-    drain: Option<Option<Duration>>,
-}
-
-struct Visitor {
-    address: SocketAddr,
-    /// The last process that had been launched when it came.
-    last_launch: u32,
-    /// The worker that accepted it.
-    worker: Option<u32>,
-    /// That one was told to leave, or to remove the listener, before it gave it a session.
-    is_turned_away: bool,
-    /// What its listener had when it was removed. That stays the rule for who is there.
-    fronts: Option<Rc<[HttpFrontend]>>,
-    /// Its session, if it came to the TCP listener and has one.
-    tunnel: Option<Tunnel>,
-    /// The worker has to end that session, or to give it none: there is no server for it, or
-    /// the time of those who are there when the worker leaves is over.
-    is_sent_away: bool,
-    reader: Reader,
-    /// How many bytes it sent.
-    sent: usize,
-    question: Option<Question>,
-    /// When it had its last answer.
-    answered: Option<Instant>,
-    /// The servers that it had a page of.
-    known: BTreeSet<SocketAddr>,
-    /// It keeps its connection, to ask something else.
-    stays: bool,
-    /// It left without its answer.
-    has_given_up: bool,
-    /// Its worker began a turn with a session for it, and had nothing left to do for it.
-    is_done: bool,
-}
 
 struct Server {
     address: SocketAddr,
     reader: Reader,
     /// The path that it was asked for and did not answer, and since when.
     asked: Option<(String, Instant)>,
-}
-
-/// A visitor whose connection ended before it had its answer, or while it still wanted it.
-#[derive(Debug)]
-#[expect(dead_code, reason = "some of it is read through `Debug`")]
-pub struct Loss {
-    question: Option<usize>,
-    pub address: SocketAddr,
-    /// The worker that accepted it.
-    pub worker: Option<u32>,
-    /// See [`Visitor::is_turned_away`].
-    pub is_turned_away: bool,
-    /// See [`Visitor::is_sent_away`].
-    pub is_sent_away: bool,
-    /// Whether that worker had read the question.
-    pub is_read: bool,
-    pub is_regular: bool,
 }
 
 /// What is around the workers of a machine: who comes to them, and where they go.
@@ -211,6 +64,8 @@ pub struct Street {
     losses: Vec<Loss>,
     /// The workers that were told to leave, and since when.
     leaving: BTreeMap<u32, Instant>,
+    /// The certificates that the HTTPS listener of each worker has, if it has this listener.
+    shown: BTreeMap<u32, Present>,
     /// What each worker has counted, but for what is still under way.
     counted: BTreeMap<u32, Figures>,
     log: Rc<RefCell<Vec<Event>>>,
@@ -228,6 +83,7 @@ impl Street {
             questions: 0,
             losses: Vec::new(),
             leaving: BTreeMap::new(),
+            shown: BTreeMap::new(),
             counted: BTreeMap::new(),
             log: Rc::clone(log),
         }))
@@ -293,24 +149,24 @@ impl Street {
             self.gives_up(rng);
             return None;
         }
-        let idle = self.visitors.iter().filter(|(id, visitor)| {
-            let view = self.outside.connection(**id);
-            visitor.question.is_none() && view.held && !view.send_ended && !view.peer_ended
-        });
-        let idle: Vec<ConnectionId> = idle.map(|(id, _)| *id).collect();
+        let present = self.visitors.iter();
+        let free = present.filter(|(id, visitor)| visitor.may_ask(&self.outside.connection(**id)));
+        let free: Vec<ConnectionId> = free.map(|(id, _)| *id).collect();
         let is_full = self.visitors.len() >= VISITORS;
-        let id = match rng.pick(&idle) {
+        let id = match rng.pick(&free) {
             Some(id) if is_full || rng.chance(1, 2) => {
-                if rng.chance(1, 4) {
-                    self.outside.end(*id);
+                let visitor = self.visitors.get_mut(id).expect("a visitor");
+                if visitor.questions.is_empty() && rng.chance(1, 4) {
+                    visitor.leaves(&self.outside, *id);
                     return None;
                 }
                 *id
             }
             _ if is_full => return None,
             _ => {
-                // Most of them know where a socket is.
-                let open: Vec<SocketAddr> = self.open_doors().into_iter().collect();
+                // Most of them know where a socket is, and prefer the one of HTTPS.
+                let mut open: Vec<SocketAddr> = self.open_doors().into_iter().collect();
+                open.extend(open.contains(&SECURED).then_some(SECURED));
                 let known = rng.pick(&open).filter(|_| rng.chance(3, 4));
                 let address = *known.or_else(|| rng.pick(&DOORS)).expect("not empty");
                 let port = 1_024 + rng.below(60_000) as u16;
@@ -318,46 +174,17 @@ impl Street {
                 let Ok(id) = self.outside.connect(peer, address) else {
                     return Some(address);
                 };
-                let visitor = Visitor {
-                    address,
-                    last_launch,
-                    worker: None,
-                    is_turned_away: false,
-                    fronts: None,
-                    tunnel: None,
-                    is_sent_away: false,
-                    reader: Reader::new(Kind::Response),
-                    sent: 0,
-                    question: None,
-                    answered: None,
-                    known: BTreeSet::new(),
-                    stays: false,
-                    has_given_up: false,
-                    is_done: false,
-                };
+                let visitor = Visitor::new(address, last_launch, rng);
                 self.visitors.insert(id, visitor);
                 id
             }
         };
         let visitor = self.visitors.get_mut(&id).expect("a visitor");
-        let number = self.questions;
-        self.questions += 1;
-        let host = *rng.pick(&HOSTNAMES).expect("not empty");
-        let pace = if rng.chance(1, 4) { "slow" } else { "fast" };
-        let start = format!("GET /{number}/{pace} HTTP/1.1");
-        let request = head(&start, &[("host", host.to_owned())]);
-        assert_eq!(self.outside.send(id, &request), request.len());
-        visitor.sent += request.len();
-        let odds = if visitor.address == TUNNELS { 2 } else { 1 };
-        visitor.stays = rng.chance(odds, 3);
-        visitor.question = Some(Question::new(number, host, None));
-        let asked = Event::Asked {
-            question: number,
-            address: visitor.address,
-            host,
-            is_regular: visitor.answered.is_some(),
-        };
-        self.note(asked);
+        for _ in 0..visitor.needs(rng) {
+            let asked = visitor.asks(&self.outside, id, self.questions, rng);
+            self.log.borrow_mut().push(asked);
+            self.questions += 1;
+        }
         None
     }
 
@@ -365,20 +192,15 @@ impl Street {
     fn gives_up(&mut self, rng: &mut Rng) {
         let waiting = self.visitors.iter_mut();
         let mut waiting: Vec<_> = waiting
-            .filter(|(_, visitor)| visitor.question.is_some() && !visitor.has_given_up)
+            .filter(|(_, visitor)| visitor.waits().next().is_some())
             .collect();
         if waiting.is_empty() {
             return;
         }
         let (id, visitor) = waiting.swap_remove(rng.below(waiting.len() as u64) as usize);
-        let question = visitor.question.as_ref().expect("a question").number;
-        visitor.has_given_up = true;
-        self.outside.reset(*id);
-        self.note(Event::GivenUp { question });
-    }
-
-    fn note(&self, event: Event) {
-        self.log.borrow_mut().push(event);
+        let numbers = visitor.gives_up(&self.outside, *id, rng).into_iter();
+        let events = numbers.map(|question| Event::GivenUp { question });
+        self.log.borrow_mut().extend(events);
     }
 
     /// The process `worker` accepted the visitor `id`.
@@ -395,23 +217,29 @@ impl Street {
         self.turns_away(worker, |_| true);
     }
 
+    /// The process `worker` is told what certificates its HTTPS listener has from now on, if it
+    /// has this listener.
+    pub fn is_told_what_to_show(&mut self, worker: u32, present: Option<Present>) {
+        match present {
+            Some(present) => self.shown.insert(worker, present),
+            None => self.shown.remove(&worker),
+        };
+    }
+
+    /// Those that it has.
+    pub fn shown_by(&self, worker: u32) -> Option<Present> {
+        self.shown.get(&worker).cloned()
+    }
+
     /// The process `worker`, whose configuration is `state`, is told to remove its listener at
-    /// `address`. Those that it accepted there and that have no session yet go with it. The
-    /// others keep the frontends of then.
+    /// `address`. Those that it accepted there and that have no session yet go with it. For the
+    /// others, what the listener had stays the rule.
     pub fn is_told_to_remove(&mut self, worker: u32, address: SocketAddr, state: &ConfigState) {
         self.turns_away(worker, |visitor| visitor.address == address);
-        let fronts = state.http_fronts.values();
-        let fronts: Rc<[_]> = fronts
-            .filter(|front| front.address == address)
-            .cloned()
-            .collect();
-        let theirs = self.visitors.values_mut();
-        for visitor in theirs.filter(|visitor| visitor.worker == Some(worker)) {
+        let remains = Remains::of(state, address, self.shown_by(worker));
+        for visitor in self.theirs(worker) {
             if visitor.address == address {
-                visitor.fronts.get_or_insert_with(|| Rc::clone(&fronts));
-                if let Some(tunnel) = &mut visitor.tunnel {
-                    tunnel.drain.get_or_insert_with(|| drain_of(state));
-                }
+                visitor.loses_its_listener(&remains);
             }
         }
     }
@@ -420,15 +248,15 @@ impl Street {
     /// counts nothing for it at the end of the requests that are under way.
     pub fn is_told_to_forget(&mut self, worker: u32, cluster: &str) {
         self.counted.entry(worker).or_default().forget(cluster);
-        let theirs = self.visitors.values_mut();
-        for visitor in theirs.filter(|visitor| visitor.worker == Some(worker)) {
-            let question = visitor.question.as_mut();
-            let tunnel = visitor.tunnel.as_mut();
-            let its = question.map(|question| &mut question.cluster);
-            for its in its.into_iter().chain(tunnel.map(|it| &mut it.cluster)) {
-                its.take_if(|its| its == cluster);
-            }
+        for visitor in self.theirs(worker) {
+            visitor.is_told_to_forget(cluster);
         }
+    }
+
+    /// Those that the process `worker` accepted.
+    fn theirs(&mut self, worker: u32) -> impl Iterator<Item = &mut Visitor> {
+        let visitors = self.visitors.values_mut();
+        visitors.filter(move |visitor| visitor.worker == Some(worker))
     }
 
     fn turns_away(&mut self, worker: u32, which: impl Fn(&Visitor) -> bool) {
@@ -451,45 +279,17 @@ impl Street {
     /// The process `worker` ended a turn at the time `now`, with the configuration `state`: what
     /// it read then, it answers with it.
     pub fn is_served(&mut self, worker: u32, state: &ConfigState, now: Instant) {
-        let told = self.leaving.get(&worker).copied();
-        let theirs = self.visitors.iter_mut();
-        for (id, visitor) in theirs.filter(|(_, visitor)| visitor.worker == Some(worker)) {
-            let connection = self.outside.connection(*id);
-            if visitor.address == TUNNELS {
-                let counted = self.counted.entry(worker).or_default();
-                if visitor.is_carried(state, told.map(|told| now - told)) {
-                    counted.opens_a_tunnel();
-                }
-                if !connection.held
-                    && let Some(tunnel) = visitor.tunnel.take()
-                {
-                    counted.answers(tunnel.cluster.as_deref(), None);
-                }
-                continue;
+        let served = Served {
+            state,
+            shown: self.shown.get(&worker),
+            now,
+            told: self.leaving.get(&worker).copied(),
+        };
+        let counted = self.counted.entry(worker).or_default();
+        for (id, visitor) in &mut self.visitors {
+            if visitor.worker == Some(worker) {
+                visitor.is_served(&self.outside.connection(*id), &served, counted);
             }
-            let has_read = connection.read == visitor.sent;
-            let Some(question) = &mut visitor.question else {
-                continue;
-            };
-            if question.due.is_none() && has_read {
-                // They all have the same path, so there is one at most.
-                let is_for = |front: &&HttpFrontend| {
-                    front.address == visitor.address && front.hostname == question.host
-                };
-                let front = match &visitor.fronts {
-                    Some(fronts) => fronts.iter().find(is_for),
-                    None => state.http_fronts.values().find(is_for),
-                };
-                let due = answer_of(state, front, &visitor.known);
-                let is_routed = !matches!(due, Answer::Refusal(401 | 404));
-                question.cluster = front
-                    .filter(|_| is_routed)
-                    .and_then(|front| front.cluster_id.as_deref())
-                    .map(str::to_owned);
-                question.due = Some(due);
-                self.counted.entry(worker).or_default().reads();
-            }
-            question.is_last |= told.is_some() && !question.is_served;
         }
     }
 
@@ -497,17 +297,10 @@ impl Street {
     /// itself, those who have their answer are to go as well.
     pub fn begins_a_turn(&mut self, worker: u32) {
         let is_leaving = self.leaving.contains_key(&worker);
-        let theirs = self.visitors.iter_mut();
-        for (id, visitor) in theirs.filter(|(_, visitor)| visitor.worker == Some(worker)) {
-            let connection = self.outside.connection(*id);
-            let has_left = visitor.has_given_up || connection.peer_ended;
-            let is_over = if visitor.address == TUNNELS {
-                // It hears nothing before the server that it called answers.
-                has_left && (visitor.tunnel.as_ref()).is_some_and(|it| it.servers.is_some())
-            } else {
-                has_left || (is_leaving && visitor.question.is_none())
-            };
-            visitor.is_done = is_over && connection.held && !connection.is_outside();
+        for (id, visitor) in &mut self.visitors {
+            if visitor.worker == Some(worker) {
+                visitor.begins_a_turn(&self.outside.connection(*id), is_leaving);
+            }
         }
     }
 
@@ -515,10 +308,10 @@ impl Street {
     /// to do when it began are over, and no connection to a server outlives the sessions.
     pub fn keeps_nobody(&self, worker: u32, network: &SimNetwork) {
         for id in self.visitors_of(network) {
+            let connection = self.outside.connection(id);
             assert!(
-                !self.visitors[&id].is_done,
-                "process {worker} keeps a session for nobody: {:?}",
-                self.outside.connection(id)
+                !self.visitors[&id].is_kept_for_nothing(&connection),
+                "process {worker} keeps a session for nobody: {connection:?}"
             );
         }
         let used = self.used_by(network);
@@ -550,29 +343,26 @@ impl Street {
         let has_session = |id: &&ConnectionId| !self.outside.connection(**id).is_outside();
         figures.has_clients(theirs.iter().filter(has_session).count());
         let theirs = || theirs.iter().map(|id| &self.visitors[id]);
-        let has_asked = |visitor: &&Visitor| {
-            let question = visitor.question.as_ref();
-            visitor.address != TUNNELS && question.is_some_and(|question| question.due.is_some())
-        };
-        figures.waits(theirs().filter(has_asked).count());
+        let asked = theirs().filter(|visitor| visitor.address != TUNNELS);
+        let asked = asked.flat_map(|visitor| &visitor.questions);
+        figures.waits(asked.filter(|question| question.is_read()).count());
         let tunnels = || theirs().filter_map(|visitor| visitor.tunnel.as_ref());
         if self.leaving.contains_key(&worker) {
             figures.drains(tunnels().count());
         }
         // The one of a TCP session counts once the server has answered.
-        let calls = tunnels().filter(|tunnel| tunnel.servers.is_some() && !tunnel.is_open);
-        figures.uses(self.used_by(network).len() - calls.count());
+        let calls = tunnels().filter(|tunnel| tunnel.is_calling()).count();
+        figures.uses(self.used_by(network).len() - calls);
         figures
     }
 
     /// The visitors who wait for an answer: the worker that has each, and what to say of it.
     pub fn waiting(&self) -> Vec<(Option<u32>, String)> {
-        let visitors = self.visitors.iter();
-        let waiting = visitors.filter_map(|(id, visitor)| {
-            let question = visitor.question.as_ref();
-            let question = question.filter(|_| !visitor.has_given_up)?;
+        let waiting = self.visitors.iter().flat_map(|(id, visitor)| {
             let connection = self.outside.connection(*id);
-            Some((visitor.worker, format!("{question:?} on {connection:?}")))
+            let say = move |question| format!("{question:?} on {connection:?}");
+            let waits = visitor.waits();
+            waits.map(move |question| (visitor.worker, say(question)))
         });
         waiting.collect()
     }
@@ -585,14 +375,14 @@ impl Street {
     /// The machine closes the sockets that nobody has, and those who waited there leave.
     pub fn settles(&mut self, now: Instant) {
         self.close_doors();
-        self.visitors_move(now);
+        self.visitors_move(now, false);
     }
 
-    /// Everybody around the workers does what it has to at the time `now`. In `haste`, the
-    /// servers that take their time answer as well.
+    /// Everybody around the workers does what it has to at the time `now`. In `haste`, those who
+    /// take their time do as well.
     pub fn moves(&mut self, now: Instant, haste: bool) {
         self.servers_move(now, haste);
-        self.visitors_move(now);
+        self.visitors_move(now, haste);
     }
 
     fn servers_move(&mut self, now: Instant, haste: bool) {
@@ -627,183 +417,58 @@ impl Street {
             true
         });
         let visitors = self.visitors.values_mut();
-        for question in visitors.filter_map(|visitor| visitor.question.as_mut()) {
+        for question in visitors.flat_map(|visitor| &mut visitor.questions) {
             question.is_served |= served.contains(&question.number);
         }
     }
 
-    fn visitors_move(&mut self, now: Instant) {
+    fn visitors_move(&mut self, now: Instant, haste: bool) {
         self.visitors.retain(|id, visitor| {
             if visitor.has_given_up {
                 let is_held = self.outside.connection(*id).held;
-                let is_read = |question: &mut Question| question.due.is_some();
-                if !is_held
-                    && visitor.address != TUNNELS
-                    && let Some(question) = visitor.question.take_if(is_read)
-                {
-                    let worker = visitor.worker.expect("the one that read it");
-                    let counted = self.counted.entry(worker).or_default();
-                    counted.answers(question.cluster.as_deref(), None);
+                if !is_held && visitor.address != TUNNELS {
+                    for question in visitor.questions.drain(..).filter(|it| it.is_read()) {
+                        let worker = visitor.worker.expect("the one that read it");
+                        let counted = self.counted.entry(worker).or_default();
+                        counted.answers(question.cluster.as_deref(), None);
+                    }
                 }
                 return is_held;
             }
-            visitor.reader.push(&self.outside.receive(*id, usize::MAX));
-            let mut is_whole = false;
-            while let Some(part) = visitor.reader.next(|_| false).expect("HTTP/1.1") {
-                let question = visitor.question.get_or_insert_with(|| {
-                    // It kept quiet for too long, and the worker tells it to leave.
-                    let quiet = visitor.answered.map(|since| now - since);
-                    let is_told = visitor.address != TUNNELS && quiet >= Some(QUIET);
-                    assert!(is_told, "nobody asked for this");
-                    self.questions += 1;
-                    Question::new(self.questions - 1, "", Some(Answer::Refusal(408)))
-                });
-                match part {
-                    Part::Head(head) => {
-                        let is_last = head.field("connection") == Some("close");
-                        assert!(
-                            is_last || !question.is_last,
-                            "it can ask again: {question:?}"
-                        );
-                        visitor.stays &= !is_last;
-                        question.status = Some(head.status());
-                    }
-                    Part::Body(bytes) => question.page.extend(bytes),
-                    Part::End(_) => is_whole = true,
-                }
-            }
+            let bytes = self.outside.receive(*id, usize::MAX);
             let is_over = self.outside.connection(*id).ending.is_some();
-            let has_status = |question: &Question| question.status.is_some();
-            if is_over && visitor.question.as_ref().is_some_and(has_status) {
-                is_whole |= visitor.reader.close();
-            }
-            if is_whole {
-                let question = visitor.question.take().expect("a question");
+            let answered = visitor.hears(&bytes, is_over, now, &mut self.questions);
+            for question in answered {
                 let server = question.is_answered();
-                visitor.known.extend(server);
                 let worker = visitor.worker.expect("the one that answers");
-                if let Some(tunnel) = &mut visitor.tunnel {
-                    tunnel.servers = Some(server.into_iter().collect());
-                    let goes_on = self.outside.connection(*id).held;
-                    sometimes!(goes_on && self.leaving.contains_key(&worker), OUTLIVES);
-                } else if visitor.address != TUNNELS {
+                visitor.has_answer(server, now);
+                if visitor.address != TUNNELS {
                     let counted = self.counted.entry(worker).or_default();
                     counted.answers(question.cluster.as_deref(), question.status);
+                } else {
+                    let goes_on = self.outside.connection(*id).held;
+                    sometimes!(goes_on && self.leaving.contains_key(&worker), OUTLIVES);
                 }
-                sometimes!(visitor.worker > Some(visitor.last_launch), SERVED_BY_HEIR);
+                sometimes!(worker > visitor.last_launch, SERVED_BY_HEIR);
                 self.log.borrow_mut().push(Event::Heard {
                     question: question.number,
                     status: question.status,
                 });
-                visitor.answered = Some(now);
-                if !visitor.stays {
-                    self.outside.end(*id);
-                }
             }
-            let question = visitor.question.take_if(|_| is_over);
-            // A session of the TCP listener may keep quiet for a while.
-            let is_cut = is_over
-                && visitor.address == TUNNELS
-                && visitor.stays
-                && !self.outside.connection(*id).peer_ended
-                && visitor.answered.is_some_and(|since| now - since < QUIET);
-            if question.is_some() || is_cut {
-                let number = question.as_ref().map(|question| question.number);
+            visitor.goes_on(&self.outside, *id, now, haste);
+            if !is_over {
+                return true;
+            }
+            for loss in visitor.is_cut(&self.outside.connection(*id), now) {
                 self.log.borrow_mut().push(Event::Lost {
-                    question: number,
-                    worker: visitor.worker,
+                    question: loss.question,
+                    worker: loss.worker,
                 });
-                let is_read = |question: Question| question.due.is_some();
-                self.losses.push(Loss {
-                    question: number,
-                    address: visitor.address,
-                    worker: visitor.worker,
-                    is_turned_away: visitor.is_turned_away,
-                    is_sent_away: visitor.is_sent_away,
-                    is_read: visitor.address == TUNNELS || question.is_some_and(is_read),
-                    is_regular: visitor.answered.is_some(),
-                });
+                self.losses.push(loss);
             }
-            !is_over
+            // It ends its side as well, and the worker may wait for that.
+            visitor.leaves(&self.outside, *id);
+            self.outside.connection(*id).held
         });
-    }
-}
-
-impl Visitor {
-    /// The worker of a visitor who came to the TCP listener ended a turn with the configuration
-    /// `state`, `since` a while after it was told to leave, if it was. Returns whether the
-    /// session begins.
-    fn is_carried(&mut self, state: &ConfigState, since: Option<Duration>) -> bool {
-        let Some(tunnel) = &mut self.tunnel else {
-            let is_its = |fronts: &Vec<TcpFrontend>| {
-                fronts.iter().any(|front| front.address == self.address)
-            };
-            // There is one at most.
-            let mut clusters = state.tcp_fronts.iter();
-            let cluster = clusters.find(|(_, fronts)| is_its(fronts));
-            self.is_sent_away = cluster.is_none();
-            self.is_done = self.is_sent_away;
-            self.tunnel = cluster
-                .filter(|_| !self.is_turned_away)
-                .map(|(name, _)| Tunnel {
-                    destination: name.to_string(),
-                    cluster: Some(name.to_string()),
-                    servers: None,
-                    is_open: false,
-                    drain: None,
-                });
-            return self.tunnel.is_some();
-        };
-        match &tunnel.servers {
-            Some(_) => tunnel.is_open = true,
-            None => {
-                let servers = servers_of(state, &tunnel.destination, &BTreeSet::new());
-                self.is_sent_away = servers.is_empty();
-                tunnel.servers = Some(servers);
-            }
-        }
-        if let Some(since) = since {
-            let drain = tunnel.drain.unwrap_or_else(|| drain_of(state));
-            let is_late = drain.is_none_or(|drain| since >= drain);
-            sometimes!(is_late && drain.is_some(), CUT_OFF);
-            self.is_sent_away |= is_late;
-        }
-        self.is_done |= self.is_sent_away;
-        if let Some(question) = &mut self.question {
-            let servers = tunnel.servers.clone().expect("it has called one");
-            question.due = Some(Answer::Page(servers));
-        }
-        false
-    }
-}
-
-impl Question {
-    fn new(number: usize, host: &'static str, due: Option<Answer>) -> Question {
-        Question {
-            number,
-            host,
-            cluster: None,
-            due,
-            is_served: false,
-            is_last: false,
-            status: None,
-            page: Vec::new(),
-        }
-    }
-
-    /// A visitor has the whole answer. Returns the server whose page it is.
-    fn is_answered(&self) -> Option<SocketAddr> {
-        let page = String::from_utf8_lossy(&self.page);
-        let server = page.strip_prefix(&format!("{} ", self.number));
-        let server = server.and_then(|server| server.parse().ok());
-        let is_right = match (&self.due, self.status) {
-            (Some(Answer::Refusal(refusal)), Some(status)) => status == *refusal,
-            (Some(Answer::Page(servers)), Some(200)) => {
-                server.is_some_and(|server| servers.contains(&server))
-            }
-            _ => false,
-        };
-        assert!(is_right, "the answer to {self:?} is {page:?}");
-        server
     }
 }

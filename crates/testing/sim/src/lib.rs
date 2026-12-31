@@ -20,7 +20,8 @@
 //! - [`peer`] is one side of a connection that speaks HTTP/1.1 or HTTP/2: the clients
 //!   and the backends of such a worker;
 //! - [`opening`] is what a client sends before its own bytes, and [`tls`] both ends of
-//!   a TLS connection;
+//!   a TLS connection, and [`certificates`] those that a proxy shows, with the rule of
+//!   which one;
 //! - [`Speech`] is what a peer of such a core says, and knows a wrong byte in what
 //!   another one hears.
 //!
@@ -29,6 +30,7 @@
 //! harness.
 
 mod campaign;
+pub mod certificates;
 pub mod draft;
 pub mod event_loop;
 pub mod hpack;

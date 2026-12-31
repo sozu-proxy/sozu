@@ -30,7 +30,7 @@
 use std::{
     collections::BTreeMap,
     convert::Infallible,
-    fmt::{self, Write},
+    fmt::Write,
     str::FromStr,
     sync::{Arc, LazyLock},
 };
@@ -38,14 +38,13 @@ use std::{
 use moonpool_walk::{Cx, Model, Phase, Rng, Walk, sometimes};
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore,
-    pki_types::{CertificateDer, ServerName, pem::PemObject},
+    pki_types::ServerName,
     server::{Accepted, Acceptor, ResolvesServerCert},
 };
 use sozu_command_lib::{
-    certificate::{Fingerprint, calculate_fingerprint},
+    certificate::Fingerprint,
     proto::command::{
-        AddCertificate, CertificateAndKey, RemoveCertificate, ReplaceCertificate, Request,
-        SocketAddress, request::RequestType,
+        AddCertificate, RemoveCertificate, Request, SocketAddress, request::RequestType,
     },
     state::ConfigState,
 };
@@ -53,7 +52,10 @@ use sozu_proto::{
     crypto::default_provider,
     tls::{MutexCertificateResolver, build_validated_certificate},
 };
-use sozu_sim::Campaign;
+use sozu_sim::{
+    Campaign,
+    certificates::{Held, KNOWN, LEAVES, Offer, Present, fingerprint, label},
+};
 
 /// `SOZU_CERTIFICATE_SIM_SEED`, `SOZU_CERTIFICATE_SIM_SEEDS` and
 /// `SOZU_CERTIFICATE_SIM_STEPS`.
@@ -74,70 +76,6 @@ const MERGED: &str = "a certificate is replaced by another one in place";
 const IGNORED: &str = "a certificate in place is added again, changed";
 const REFUSED: &str = "a replacement is refused";
 const RESTARTED: &str = "a worker starts while two certificates tie";
-
-/// 2035-01-01 and 2036-01-01, at midnight UTC.
-const Y2035: i64 = 2_051_222_400;
-const Y2036: i64 = 2_082_758_400;
-
-macro_rules! asset {
-    ($($name:literal),+) => {
-        include_str!(concat!("../../../lib/assets/resolver/", $($name),+))
-    };
-}
-
-/// A certificate of `crates/lib/assets/resolver/`, and what is written in it.
-struct Leaf {
-    label: &'static str,
-    certificate: &'static str,
-    key: &'static str,
-    names: &'static str,
-    expires: i64,
-}
-
-macro_rules! leaf {
-    ($label:literal, $expires:ident, $names:literal) => {
-        Leaf {
-            label: $label,
-            certificate: asset!($label, "-cert.pem"),
-            key: asset!($label, "-key.pem"),
-            names: $names,
-            expires: $expires,
-        }
-    };
-}
-
-const LEAVES: [Leaf; 6] = [
-    leaf!("apex-2035", Y2035, "example.test www.example.test"),
-    leaf!("apex-2036", Y2036, "example.test www.example.test"),
-    leaf!("wildcard-2035", Y2035, "*.example.test example.test"),
-    leaf!(
-        "api-2036",
-        Y2036,
-        "API.Example.Test api.example.test *.API.Example.Test"
-    ),
-    leaf!("deep-2035", Y2035, "a.api.example.test"),
-    leaf!(
-        "wide-2036",
-        Y2036,
-        "*.test *.example.test www.example.test api.example.test a.api.example.test"
-    ),
-];
-
-/// The certificate that signed the others, which an order may give as a chain.
-const ISSUER: &str = asset!("ca-cert.pem");
-
-/// What an order may have a certificate serve instead of its own names.
-const NAMES: [&str; 9] = [
-    "test",
-    "*.test",
-    "example.test",
-    "*.example.test",
-    "www.example.test",
-    "api.example.test",
-    "*.api.example.test",
-    "a.api.example.test",
-    "*.a.api.example.test",
-];
 
 /// The names the clients ask.
 const HOSTS: [&str; 12] = [
@@ -179,228 +117,8 @@ static HELLOS: LazyLock<Vec<Accepted>> = LazyLock::new(|| {
     HOSTS.into_iter().map(hello).collect()
 });
 
-/// How a client and the state name each of [`LEAVES`], and then the issuer.
-static KNOWN: LazyLock<Vec<(CertificateDer<'static>, Fingerprint)>> = LazyLock::new(|| {
-    let known = |pem: &str| {
-        let der = CertificateDer::from_pem_slice(pem.as_bytes()).expect("a certificate");
-        let fingerprint = calculate_fingerprint(pem.as_bytes()).expect("a certificate");
-        (der, Fingerprint(fingerprint))
-    };
-    let leaves = LEAVES.iter().map(|leaf| leaf.certificate);
-    leaves.chain([ISSUER]).map(known).collect()
-});
-
-fn fingerprint(leaf: usize) -> String {
-    KNOWN[leaf].1.to_string()
-}
-
-fn leaf_of(fingerprint: &Fingerprint) -> usize {
-    let leaf = KNOWN.iter().position(|(_, known)| known == fingerprint);
-    leaf.expect("a certificate that was ordered")
-}
-
-/// Which certificate a client received.
-fn label(der: &CertificateDer<'_>) -> &'static str {
-    match KNOWN.iter().position(|(known, _)| known == der) {
-        Some(leaf) if leaf < LEAVES.len() => LEAVES[leaf].label,
-        Some(_) => "the issuer",
-        None => "the default certificate",
-    }
-}
-
 fn address() -> SocketAddress {
     SocketAddress::new_v4(127, 0, 0, 1, 443)
-}
-
-/// What an order carries. Without names or a date, those of the certificate
-/// count.
-#[derive(Clone)]
-struct Offer {
-    leaf: usize,
-    names: Vec<String>,
-    expired_at: Option<i64>,
-    chain: bool,
-}
-
-impl Offer {
-    fn draw(rng: &mut Rng) -> Self {
-        let leaf = rng.index(LEAVES.len()).expect("not empty");
-        let names = match rng.below(4) {
-            0 | 1 => Vec::new(),
-            2 => split(LEAVES[leaf].names),
-            _ => (0..=rng.below(3)).map(|_| Self::draw_name(rng)).collect(),
-        };
-        let expired_at = match rng.below(4) {
-            0 | 1 => None,
-            2 => Some(LEAVES[leaf].expires),
-            _ => rng.pick(&[-1, Y2035, Y2036, Y2036 + 1]).copied(),
-        };
-        Offer {
-            leaf,
-            names,
-            expired_at,
-            chain: rng.chance(1, 4),
-        }
-    }
-
-    fn draw_name(rng: &mut Rng) -> String {
-        let name = rng.pick(&NAMES).expect("not empty");
-        if rng.chance(1, 4) {
-            name.to_ascii_uppercase()
-        } else {
-            name.to_string()
-        }
-    }
-
-    fn payload(&self) -> CertificateAndKey {
-        let leaf = &LEAVES[self.leaf];
-        CertificateAndKey {
-            certificate: leaf.certificate.to_owned(),
-            certificate_chain: self.chain.then(|| ISSUER.to_owned()).into_iter().collect(),
-            key: leaf.key.to_owned(),
-            versions: Vec::new(),
-            names: self.names.clone(),
-        }
-    }
-
-    fn add(&self) -> AddCertificate {
-        AddCertificate {
-            address: address(),
-            certificate: self.payload(),
-            expired_at: self.expired_at,
-        }
-    }
-
-    fn replace(&self, old: usize) -> ReplaceCertificate {
-        ReplaceCertificate {
-            address: address(),
-            new_certificate: self.payload(),
-            old_fingerprint: fingerprint(old),
-            new_expired_at: self.expired_at,
-        }
-    }
-}
-
-impl fmt::Debug for Offer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", LEAVES[self.leaf].label)?;
-        if !self.names.is_empty() {
-            write!(f, " for {:?}", self.names)?;
-        }
-        if let Some(date) = self.expired_at {
-            write!(f, " until {date}")?;
-        }
-        f.write_str(if self.chain { " and its issuer" } else { "" })
-    }
-}
-
-fn split(names: &str) -> Vec<String> {
-    names.split(' ').map(ToOwned::to_owned).collect()
-}
-
-/// A certificate in place.
-#[derive(Clone, Debug, PartialEq)]
-struct Held {
-    leaf: usize,
-    label: &'static str,
-    names: Vec<String>,
-    expires: i64,
-    chain: bool,
-}
-
-impl From<&Offer> for Held {
-    fn from(offer: &Offer) -> Self {
-        let leaf = &LEAVES[offer.leaf];
-        Held {
-            leaf: offer.leaf,
-            label: leaf.label,
-            names: if offer.names.is_empty() {
-                split(leaf.names)
-            } else {
-                offer.names.clone()
-            },
-            expires: offer.expired_at.unwrap_or(leaf.expires),
-            chain: offer.chain,
-        }
-    }
-}
-
-impl Held {
-    /// The names as DNS compares them.
-    fn names(&self) -> Vec<String> {
-        self.names.iter().map(|n| n.to_ascii_lowercase()).collect()
-    }
-
-    /// The same certificate again, spelled another way when there is one.
-    fn again(&self, rng: &mut Rng) -> Offer {
-        let leaf = &LEAVES[self.leaf];
-        let own_names = self.names == split(leaf.names);
-        let own_date = self.expires == leaf.expires;
-        Offer {
-            leaf: self.leaf,
-            names: if own_names && rng.chance(1, 2) {
-                Vec::new()
-            } else {
-                self.names.clone()
-            },
-            expired_at: (!own_date || rng.chance(1, 2)).then_some(self.expires),
-            chain: self.chain,
-        }
-    }
-}
-
-/// The model: the certificates in place, in the order they were stored.
-#[derive(Clone, Default)]
-struct Present(Vec<Held>);
-
-impl Present {
-    fn carrying(&self, name: &str) -> impl Iterator<Item = &Held> {
-        let carries = move |held: &&Held| held.names().iter().any(|carried| carried == name);
-        self.0.iter().filter(carries)
-    }
-
-    /// Of those that expire together, `max_by_key` returns the last.
-    fn latest(&self, name: &str) -> Option<&Held> {
-        self.carrying(name).max_by_key(|held| held.expires)
-    }
-
-    /// The wildcard that covers `host`, which is in lower case.
-    fn wildcard(&self, host: &str) -> Option<&Held> {
-        let (_, parent) = host.split_once('.')?;
-        self.latest(&format!("*.{parent}"))
-    }
-
-    fn serves(&self, host: &str) -> Option<&Held> {
-        self.latest(host).or_else(|| self.wildcard(host))
-    }
-
-    fn holds(&self, leaf: usize) -> Option<&Held> {
-        self.0.iter().find(|held| held.leaf == leaf)
-    }
-
-    /// Whether `held` leaves one of its names to another one that expires at
-    /// the same time, only because that one was stored later.
-    fn loses(&self, held: &Held) -> bool {
-        held.names().iter().any(|name| {
-            self.latest(name)
-                .is_some_and(|winner| winner.leaf != held.leaf && winner.expires == held.expires)
-        })
-    }
-
-    fn remove(&mut self, leaf: usize) {
-        self.0.retain(|held| held.leaf != leaf);
-    }
-
-    fn replace(&mut self, old: usize, new: Held) {
-        let leaf = new.leaf;
-        if self.holds(leaf) != Some(&new) {
-            self.remove(leaf);
-            self.0.push(new);
-        }
-        if old != leaf {
-            self.remove(old);
-        }
-    }
 }
 
 /// What a worker keeps of the certificates of one listener.
@@ -555,7 +273,9 @@ impl Listener {
             old: LEAVES[old].label,
             new: offer.clone(),
         });
-        let outcome = self.order(RequestType::ReplaceCertificate(offer.replace(old)));
+        let outcome = self.order(RequestType::ReplaceCertificate(
+            offer.replace(address(), old),
+        ));
         if self.present.0.is_empty() {
             assert!(outcome.is_err(), "this listener has no certificate");
             return;
@@ -575,7 +295,7 @@ impl Listener {
     fn refuse(&mut self, cx: &mut Cx<'_, Self>) {
         let flaw = *cx.rng().pick(&FLAWS).expect("not empty");
         let new = Offer::draw(cx.rng());
-        let mut order = new.replace(self.draw(cx.rng()));
+        let mut order = new.replace(address(), self.draw(cx.rng()));
         let certificate = &mut order.new_certificate;
         match flaw {
             Flaw::NotPem => certificate.certificate = "a certificate".to_owned(),
@@ -626,21 +346,6 @@ impl Listener {
             }
         }
     }
-
-    /// The certificates that `state` holds, in its order.
-    fn recorded(state: &ConfigState) -> Vec<Held> {
-        let entries = state.ordered_certificate_entries(address().into());
-        let mut held = Vec::new();
-        for (fingerprint, certificate, metadata) in entries {
-            held.push(Held::from(&Offer {
-                leaf: leaf_of(&fingerprint),
-                names: certificate.names.clone(),
-                expired_at: metadata.expired_at,
-                chain: !certificate.certificate_chain.is_empty(),
-            }));
-        }
-        held
-    }
 }
 
 impl Model for Listener {
@@ -685,7 +390,7 @@ impl Model for Listener {
         match action {
             Action::Add => {
                 let offer = Offer::draw(cx.rng());
-                let outcome = self.order(RequestType::AddCertificate(offer.add()));
+                let outcome = self.order(RequestType::AddCertificate(offer.add(address())));
                 let new = Held::from(&offer);
                 cx.record(Event::Added(offer));
                 assert_eq!(outcome, Ok(()));
@@ -791,7 +496,8 @@ impl Model for Listener {
         assert_eq!(resolver.soonest_expiration(), soonest);
 
         for (whose, state) in [("main", &self.main), ("worker", &self.worker.state)] {
-            assert_eq!(Self::recorded(state), self.present.0, "the {whose} state");
+            let recorded = Present::recorded(state, address().into());
+            assert_eq!(recorded, self.present, "the {whose} state");
         }
     }
 

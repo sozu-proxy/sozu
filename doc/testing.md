@@ -570,22 +570,23 @@ Each harness is one file of `crates/testing/sim/tests/`, and one campaign:
 | `admission_walk` | `ADMISSION` | which connections a worker serves, keeps waiting or refuses, and which sessions it closes for them, `Admission` and `SessionManager` | 256 × 600 |
 | `websocket_pipe_walk` | `WEBSOCKET_PIPE` | WebSocket sessions, in the clear and behind TLS: `Mux`, which lets an upgrade pass, `Pipe`, which takes its connections over, and `FrontRustls` | 1000 × 400 |
 | `session_start_walk` | `SESSION_START` | the beginning of HTTP and HTTPS sessions, from the accept to the first answer, and the proxies that hold them, `HttpProxy` and `HttpsProxy`: the PROXY header, the handshake of TLS, a TLS connection that breaks, the bytes that tell HTTP/2 from HTTP/1.1, and `request_timeout` | 1000 × 300 |
-| `main_process_simulation` | `MAIN_PROCESS` | the whole main process, `CommandHub`, between its clients and its workers, which are those of production and serve clients over HTTP/1.1 and TCP: orders, saved states, upgrades, stops and restarts, what the audit trail says of them, and whether everyone is served meanwhile | 256 × 400 |
+| `main_process_simulation` | `MAIN_PROCESS` | the whole main process, `CommandHub`, between its clients and its workers, which are those of production and serve clients over HTTP, HTTPS and TCP: orders, saved states, upgrades, stops and restarts, what the audit trail says of them, and whether everyone is served meanwhile | 256 × 400 |
 | `http_session_sim` | `HTTP_SESSION` | whole HTTP sessions, `Mux`: clients and backends that speak HTTP/1.1 or HTTP/2, whose requests, answers, windows, resets, silences and departures may cross at any byte, and whose heads may be longer than a buffer, on a whole worker that may be full | 256 × 400 |
 
 What they share is the library of the crate, `crates/testing/sim/src/`: the
 variables of §3, the swarm draw, the registry of known seeds, the verdict, a pair
 of Unix sockets held in memory, `Socket`, which its tests compare with a real
 pair, the simulated network, the event loop of a worker over it, an HTTP listener on
-that loop, the peers that speak HTTP/1.1 or HTTP/2 to it, and the TLS of a client. A
+that loop, the peers that speak HTTP/1.1 or HTTP/2 to it, the TLS of a client, and the
+certificates that a listener may show. A
 campaign fails when a seed fails, and also when no seed reached a state that the
 harness marks as one it must build.
 
 `mutable_commands_simulation` instantiates no worker, socket or TLS provider. It
 does not prove main-to-worker fan-out, mixed worker acknowledgements or an
 unknown transport outcome: `main_process_simulation` does. Its workers are those of
-production, and serve clients over HTTP/1.1 and TCP. What an order does to other traffic
-requires the process-level e2e suites.
+production, and serve clients over HTTP/1.1, HTTP/2 and TCP, with certificates that the
+orders change. What an order does to UDP traffic requires the process-level e2e suites.
 
 `kawa_h1_walk` and `kawa_h2_walk`, whose messages may come on HTTP/1.1, run several
 times, in the PR job and every night, because the HTTP/1.1 parser is chosen in part
