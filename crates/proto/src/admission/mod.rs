@@ -639,8 +639,7 @@ impl<S> Admission<S> {
     /// chooses among those that hold what is missing, and chooses none when
     /// closing them all would not do. One round is enough for the connection
     /// cap and for the pool; the slab can be further over its gate than one
-    /// round covers, since backend connections and UDP flows take slots without
-    /// asking.
+    /// round covers, since backend connections take slots without asking.
     fn make_room_for_a_session(
         &self,
         missing_before: Option<Room>,

@@ -1012,8 +1012,8 @@ impl<R: Runtime> Worker<R> {
         // follow the once-per-iteration batching contract this run loop
         // uses for `process.uptime_seconds` / `server.live`.
         //
-        // Both percentages chart the session slots, listener slots left
-        // out (`SessionManager::session_slots`): a listener is not a
+        // Both percentages chart the session slots, those of listeners and
+        // UDP flows left out (`SessionManager::session_slots`): neither is a
         // connection, so a worker holding thousands of listeners and no
         // connection reads close to 0. `slab.usage_percent` charts them
         // against the capacity sized for connections
@@ -5395,10 +5395,11 @@ mod accept_ready_tests {
     /// `at_capacity`) while no counted session exists must reopen once the
     /// slab has shrunk. `SessionManager::decr`, the only writer of
     /// `can_accept = true`, runs only when a counted session closes, and
-    /// with `nb_connections == 0` none ever will: uncounted slab entries
-    /// (UDP flows, which take a slot without consulting `at_capacity`) fill
-    /// the slab, a connection arrives and closes the gate, the flows idle
-    /// out, and every HTTP/HTTPS/TCP listener stays deaf for ever.
+    /// with `nb_connections == 0` none ever will: uncounted slab entries fill
+    /// the slab, a connection arrives and closes the gate, those entries go, and
+    /// every HTTP/HTTPS/TCP listener stays deaf for ever. UDP flows were such
+    /// entries until they stopped being charged to the gate
+    /// (`SessionManager::insert_flow_slot`).
     ///
     /// A "turn" is `handle_remaining_readiness`, the per-turn hook of
     /// `Worker::turn` that re-drives parked listeners, repeated until a
@@ -14212,12 +14213,12 @@ mod silent_connection_tests {
     }
 
     /// The slab can be further over its gate than one session covers, since
-    /// backend connections and UDP flows take slots without asking. Silent
+    /// backend connections take slots without asking. Silent
     /// sessions are then closed until there is room, and none is when closing
     /// them all would not do.
     #[test]
     fn a_slab_over_its_gate_is_emptied_as_far_as_needed_or_not_at_all() {
-        /// Take slab slots, as UDP flows do, until `slots` are charged.
+        /// Take slab slots, as backend connections do, until `slots` are charged.
         fn fill_the_slab(server: &Server, slots: usize) {
             let mut sessions = server.sessions.borrow_mut();
             while sessions.session_slots() < slots {
