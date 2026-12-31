@@ -201,7 +201,8 @@ fn a_worker_ends_with_its_main_process() {
     assert_eq!(answer, None, "nobody is left to answer");
 }
 
-/// `moonpool-core` 0.9 has no datagram. A worker says so and goes on.
+/// `moonpool-core` 0.9 has no datagram, and nobody was asked to carry those of this worker
+/// (`DatagramNetwork`). It says so and goes on.
 #[test]
 fn a_udp_listener_is_refused() {
     let (.., answer) = beside(async |_, mut main| {
