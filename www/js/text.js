@@ -1,0 +1,386 @@
+// Every sentence of the site, in French and in English. A word between
+// backquotes is code. The keys are the same in both languages, which
+// `www/test/text.test.mjs` checks.
+
+const fr = {
+  title: 'Le jardin de Sōzu',
+  welcome:
+    'Sōzu est un reverse proxy : il reçoit les requêtes et les mène au bon endroit. Écris la tienne, et suis-la dans le jardin.',
+  enterWithSound: 'Entrer avec le son',
+  enter: 'Entrer sans le son',
+  loading: 'Le jardin se prépare…',
+  noWebgl: 'Ce navigateur n’affiche pas le jardin en trois dimensions. Voici ses lieux, et ce que Sōzu y fait.',
+
+  home: 'Revenir au portail',
+  map: 'Carte',
+  closeMap: 'Fermer la carte',
+  mapHint: 'Touche un lieu pour t’y rendre.',
+  about: 'Sōzu est un logiciel libre, sous licence AGPL-3.0.',
+  source: 'Son code est sur GitHub',
+  legal: 'Mentions légales',
+  sound: 'Son',
+  language: 'English',
+  languageLabel: 'Read this site in English',
+  yourRequest: 'Ta requête',
+  close: 'Fermer',
+  hide: 'Réduire le panneau',
+  open: 'Ouvrir le panneau',
+  next: 'Suite : {place}',
+  features: '{n} fonctionnalités',
+  oneFeature: '1 fonctionnalité',
+  walkHintTouch: 'Touche le chemin pour avancer. Glisse pour regarder autour.',
+  walkHintKeys: 'Clique sur le chemin ou utilise les flèches pour avancer. Glisse pour regarder autour.',
+  notReady: 'Ce lieu n’a pas encore son expérience. Tu peux déjà lire ce que Sōzu y fait.',
+  soon: 'bientôt',
+  invalidUrl: 'Cette adresse ne se lit pas. Essaie `https://example.com/panier`.',
+  invalidScheme: 'Le jardin attend une adresse en `http` ou en `https`.',
+  ambiguousPath:
+    'Un backend pourrait lire ce chemin autrement. Sōzu essaie alors ces lectures, et répond 400 si l’une mène à une autre règle. Le jardin ne garde que les chemins simples.',
+
+  'gate.name': 'Le portail',
+  'gate.sign': 'l’entrée des connexions',
+  'gate.lead': 'Toute connexion entre par ici. Ouvre-le avec ta requête, puis mets-le à l’épreuve.',
+  'river.name': 'La rivière kawa',
+  'river.sign': 'lire un message sans le recopier',
+  'river.lead': 'kawa lit un message HTTP dans le buffer où il est arrivé, et le renvoie sans recopier le corps.',
+  'rules.name': 'Le jardin des règles',
+  'rules.sign': 'où va la requête ?',
+  'rules.lead':
+    'Sōzu lit trois ensembles de règles : PRE, puis TREE, puis POST. Change la requête ou les règles, et suis la goutte.',
+  'arcade.name': 'L’allée des portiques',
+  'arcade.sign': 'ce qu’une route peut faire',
+  'arcade.lead': 'Une route peut rediriger, réécrire, demander un mot de passe, changer des en-têtes ou limiter les connexions.',
+  'lanterns.name': 'La clairière des lanternes',
+  'lanterns.sign': 'choisir un backend',
+  'lanterns.lead': 'Chaque lanterne est un backend. Sōzu répartit les requêtes entre celles qui sont allumées.',
+  'waters.name': 'Les eaux libres',
+  'waters.sign': 'TCP et UDP',
+  'waters.lead': 'Sōzu transporte aussi des octets TCP et des datagrammes UDP, sans lire ce qu’ils disent.',
+  'pavilion.name': 'Le pavillon d’observation',
+  'pavilion.sign': 'logs, traces et métriques',
+  'pavilion.lead':
+    'D’ici, on voit tout ce que Sōzu fait : une ligne par requête, des métriques, et un tableau de bord dans le terminal.',
+  'quay.name': 'Le quai des compagnons',
+  'quay.sign': 'Pulsar, Prometheus, certificats',
+  'quay.lead': 'Les connecteurs apportent des ordres à Sōzu, les exporteurs emportent ce qu’il a à dire.',
+  'stone.name': 'La grande pierre',
+  'stone.sign': 'le superviseur et ses workers',
+  'stone.lead': 'Un processus principal veille sur plusieurs workers, et leur transmet les ordres sans les arrêter.',
+  'workshop.name': 'L’atelier',
+  'workshop.sign': 'configurer et mettre à jour',
+  'workshop.lead': 'Ici, on prépare la configuration, on la vérifie, et on change de version.',
+  'moon.name': 'Le bassin de la lune',
+  'moon.sign': 'la simulation, avec Moonpool',
+  'moon.lead':
+    'Dans ce reflet, le même code tourne sur un réseau et une horloge simulés. Une graine y rejoue toujours le même orage.',
+  'tomorrow.name': 'Le jardin de demain',
+  'tomorrow.sign': '2027',
+  'tomorrow.lead':
+    'Ce qui est en pointillé n’est pas encore livré : HTTP/3, un seul processus avec des threads, des modules par couche OSI.',
+  'hill.name': 'La colline',
+  'hill.sign': 'tout Sōzu, une étoile par fonctionnalité',
+  'hill.lead': 'De là-haut, on voit tout Sōzu.',
+
+  method: 'Méthode',
+  address: 'Adresse',
+
+  'gate.request': 'Ta requête',
+  'gate.crowd': 'La foule',
+  'gate.certificate': 'Le certificat',
+  'gate.requestText': 'Elle devient la goutte ivoire, et te suit partout.',
+  'gate.pass': 'Passer la porte',
+  'gate.passed': '`{request}` est entrée.',
+  'gate.crowdText':
+    'Une goutte vaut dix connexions HTTP. Chacune prend deux buffers dans la réserve du worker. Ces plafonds sont ceux par défaut, change-les pour voir.',
+  'gate.more': '200 visiteurs',
+  'gate.silent': '50 muets',
+  'gate.leave': 'Laisser partir',
+  'gate.connections': 'Connexions',
+  'gate.buffers': 'Buffers',
+  'gate.waiting': '{n} attendent dehors',
+  'gate.open': 'La porte est ouverte.',
+  'gate.closed': 'Plus un buffer libre : la porte se ferme. Le noyau fait patienter {n} connexions.',
+  'gate.closedConnections': 'Le plafond de connexions est atteint : la porte se ferme. Le noyau fait patienter {n} connexions.',
+  'gate.evicted': '{n} connexions muettes ont cédé leur place : elles n’avaient encore rien envoyé.',
+  'gate.evictedNone': 'Un muet ouvre une connexion et ne dit rien. Quand la place manque, il sort le premier.',
+  'gate.certificateText':
+    'Des visiteurs entrent sans arrêt. Change le certificat : les sessions ouvertes continuent, les nouvelles reçoivent le nouveau.',
+  'gate.replace': 'Changer le certificat',
+  'gate.expires': 'expire le {date}',
+  'gate.before': 'Entrés avec l’ancien',
+  'gate.after': 'Entrés avec le nouveau',
+  'gate.dates': ['4 janvier', '4 avril', '3 juillet', '1er octobre', '30 décembre'],
+  'gate.order': 'l’ordre arrive',
+
+  'rules.try': 'Suivre la goutte',
+  'rules.examples': 'Exemples',
+  'rules.site': 'Un site et son API',
+  'rules.back': 'Revenir en arrière',
+  'rules.pre': 'Passer avant tout',
+  'rules.post': 'Recevoir le reste',
+  'rules.deny': 'Fermer un chemin',
+  'rules.priority': 'Une priorité',
+  'rules.list': 'Les règles',
+  'rules.add': 'Ajouter une règle',
+  'rules.change': 'Changer la règle',
+  'rules.remove': 'Retirer',
+  'rules.save': 'Poser la règle',
+  'rules.toml': 'Voir la configuration',
+  'rules.tomlText': 'Ces règles, telles qu’on les écrit dans le fichier de configuration de Sōzu.',
+  'rules.position': 'Ensemble',
+  'rules.hostname': 'Nom d’hôte',
+  'rules.hostnameHint': '`*` vaut pour l’étiquette de gauche, `/test[0-9]/` est une regex.',
+  'rules.pathType': 'Comparer le chemin',
+  'rules.path': 'Chemin',
+  'rules.anyMethod': 'toutes',
+  'rules.priorityField': 'Priorité',
+  'rules.priorityHint': 'La plus haute répond d’abord. 0 par défaut.',
+  'rules.cluster': 'Réponse',
+  'rules.toCluster': 'cluster `{name}`',
+  'rules.toDeny': 'refus, 401',
+  'rules.anyPath': 'tous les chemins',
+  'rules.full': 'Le jardin a la place pour {n} règles dans cet ensemble.',
+  'rules.listEmpty': '{list} : aucune règle.',
+  'rules.listNone': '{list} : aucune règle ne convient.',
+  'rules.treeNone': 'TREE : aucun nom d’hôte ne convient.',
+  'rules.treeBack': '`{hostname}` convient, mais aucune de ses règles : Sōzu revient en arrière.',
+  'rules.found': '{list} : `{hostname}` `{path}` répond.',
+  'rules.foundAny': '{list} : `{hostname}` répond.',
+  'rules.byPriority': 'Plusieurs règles conviennent, la plus haute priorité gagne.',
+  'rules.byPrefix': 'Plusieurs règles conviennent, le plus long préfixe gagne.',
+  'rules.byWhole': 'Plusieurs règles conviennent. Une comparaison entière passe avant un préfixe.',
+  'rules.byMethod': 'Plusieurs règles conviennent. Celle qui compare tout le chemin et demande cette méthode gagne.',
+  'rules.byOrder': 'Plusieurs règles conviennent, l’ordre de déclaration décide.',
+  'rules.answer': 'Le cluster `{name}` reçoit la requête.',
+  'rules.denied': 'Cette règle ferme le chemin : Sōzu répond 401.',
+  'rules.notFound': 'Rien ne convient : Sōzu répond 404.',
+  'rules.no.hostname': 'autre nom',
+  'rules.no.path': 'autre chemin',
+  'rules.no.method': 'autre méthode',
+  'rules.no.header': 'autre en-tête',
+  'rules.yes': 'convient',
+
+  'error.hostname': 'Ce nom d’hôte ne se lit pas. Exemples : `example.com`, `*.example.com`, `/test[0-9]/.example.com`.',
+  'error.wildcard': 'L’étoile ne vaut que pour l’étiquette la plus à gauche.',
+  'error.regex': 'Sōzu refuse cette regex.',
+  'error.equalsPath': 'EQUALS_PATH ne lit pas les paramètres : son chemin ne contient pas de `?`.',
+  'error.duplicate': 'Cette règle existe déjà.',
+  'error.path': 'Un chemin commence par `/`, et reste simple.',
+
+  'feature.coming': 'à venir',
+  'feature.next': 'dans la prochaine version',
+  'feature.build': 'option de compilation',
+  'feature.filter': 'Chercher',
+  'feature.none': 'Aucune fonctionnalité ne contient ces mots.',
+  'feature.issue': 'Suivre ce travail',
+};
+
+const en = {
+  title: 'The garden of Sōzu',
+  welcome:
+    'Sōzu is a reverse proxy: it takes requests and leads them to the right place. Write yours, and follow it through the garden.',
+  enterWithSound: 'Enter with sound',
+  enter: 'Enter without sound',
+  loading: 'The garden is getting ready…',
+  noWebgl: 'This browser cannot show the garden in three dimensions. Here are its places, and what Sōzu does in each.',
+
+  home: 'Back to the gate',
+  map: 'Map',
+  closeMap: 'Close the map',
+  mapHint: 'Tap a place to go there.',
+  about: 'Sōzu is free software, under the AGPL-3.0 license.',
+  source: 'Its code is on GitHub',
+  legal: 'Legal notice',
+  sound: 'Sound',
+  language: 'Français',
+  languageLabel: 'Lire ce site en français',
+  yourRequest: 'Your request',
+  close: 'Close',
+  hide: 'Fold the panel',
+  open: 'Unfold the panel',
+  next: 'Next: {place}',
+  features: '{n} features',
+  oneFeature: '1 feature',
+  walkHintTouch: 'Tap the path to walk. Drag to look around.',
+  walkHintKeys: 'Click the path or use the arrow keys to walk. Drag to look around.',
+  notReady: 'There is nothing to try here yet. You can already read what Sōzu does.',
+  soon: 'soon',
+  invalidUrl: 'This address cannot be read. Try `https://example.com/cart`.',
+  invalidScheme: 'The garden takes an `http` or an `https` address.',
+  ambiguousPath:
+    'A backend could read this path another way. Sōzu then tries those readings, and answers 400 if one of them leads to another rule. The garden only takes plain paths.',
+
+  'gate.name': 'The gate',
+  'gate.sign': 'where connections come in',
+  'gate.lead': 'Every connection comes in here. Open it with your request, then put it to the test.',
+  'river.name': 'The kawa river',
+  'river.sign': 'read a message without copying it',
+  'river.lead': 'kawa reads an HTTP message in the buffer it arrived in, and sends it on without copying its body.',
+  'rules.name': 'The garden of rules',
+  'rules.sign': 'where does the request go?',
+  'rules.lead':
+    'Sōzu reads three sets of rules: PRE, then TREE, then POST. Change the request or the rules, and follow the drop.',
+  'arcade.name': 'The walk of gates',
+  'arcade.sign': 'what a route can do',
+  'arcade.lead': 'A route can redirect, rewrite, ask for a password, change headers or limit connections.',
+  'lanterns.name': 'The clearing of lanterns',
+  'lanterns.sign': 'choosing a backend',
+  'lanterns.lead': 'Each lantern is a backend. Sōzu shares the requests between those that are lit.',
+  'waters.name': 'The open waters',
+  'waters.sign': 'TCP and UDP',
+  'waters.lead': 'Sōzu also carries TCP bytes and UDP datagrams, without reading what they say.',
+  'pavilion.name': 'The lookout pavilion',
+  'pavilion.sign': 'logs, traces and metrics',
+  'pavilion.lead': 'From here one sees all that Sōzu does: one line per request, metrics, and a dashboard in the terminal.',
+  'quay.name': 'The companions’ quay',
+  'quay.sign': 'Pulsar, Prometheus, certificates',
+  'quay.lead': 'Connectors bring orders to Sōzu, exporters take away what it has to say.',
+  'stone.name': 'The great stone',
+  'stone.sign': 'the supervisor and its workers',
+  'stone.lead': 'A main process watches over several workers, and hands them orders without stopping them.',
+  'workshop.name': 'The workshop',
+  'workshop.sign': 'configure and upgrade',
+  'workshop.lead': 'This is where the configuration is prepared and checked, and where versions change.',
+  'moon.name': 'The moon basin',
+  'moon.sign': 'simulation, with Moonpool',
+  'moon.lead': 'In this reflection, the same code runs on a simulated network and clock. A seed always replays the same storm.',
+  'tomorrow.name': 'The garden of tomorrow',
+  'tomorrow.sign': '2027',
+  'tomorrow.lead': 'What is dotted has not shipped yet: HTTP/3, a single process with threads, modules per OSI layer.',
+  'hill.name': 'The hill',
+  'hill.sign': 'all of Sōzu, one star per feature',
+  'hill.lead': 'From up there, one sees all of Sōzu.',
+
+  method: 'Method',
+  address: 'Address',
+
+  'gate.request': 'Your request',
+  'gate.crowd': 'The crowd',
+  'gate.certificate': 'The certificate',
+  'gate.requestText': 'It becomes the ivory drop, and follows you everywhere.',
+  'gate.pass': 'Go through the gate',
+  'gate.passed': '`{request}` is in.',
+  'gate.crowdText':
+    'One drop stands for ten HTTP connections. Each takes two buffers from the reserve of the worker. These caps are the defaults, change them and see.',
+  'gate.more': '200 visitors',
+  'gate.silent': '50 silent ones',
+  'gate.leave': 'Let them go',
+  'gate.connections': 'Connections',
+  'gate.buffers': 'Buffers',
+  'gate.waiting': '{n} wait outside',
+  'gate.open': 'The gate is open.',
+  'gate.closed': 'No free buffer left: the gate closes. The kernel holds {n} connections.',
+  'gate.closedConnections': 'The cap of connections is reached: the gate closes. The kernel holds {n} connections.',
+  'gate.evicted': '{n} silent connections made room: they had not sent anything yet.',
+  'gate.evictedNone': 'A silent client opens a connection and says nothing. When room runs out, it leaves first.',
+  'gate.certificateText': 'Visitors keep coming in. Change the certificate: open sessions go on, new ones get the new one.',
+  'gate.replace': 'Change the certificate',
+  'gate.expires': 'expires on {date}',
+  'gate.before': 'Came in with the old one',
+  'gate.after': 'Came in with the new one',
+  'gate.dates': ['4 January', '4 April', '3 July', '1 October', '30 December'],
+  'gate.order': 'the order arrives',
+
+  'rules.try': 'Follow the drop',
+  'rules.examples': 'Examples',
+  'rules.site': 'A site and its API',
+  'rules.back': 'Going back',
+  'rules.pre': 'Before all else',
+  'rules.post': 'Taking the rest',
+  'rules.deny': 'Closing a path',
+  'rules.priority': 'A priority',
+  'rules.list': 'The rules',
+  'rules.add': 'Add a rule',
+  'rules.change': 'Change the rule',
+  'rules.remove': 'Remove',
+  'rules.save': 'Set the rule',
+  'rules.toml': 'See the configuration',
+  'rules.tomlText': 'These rules, as one writes them in the configuration file of Sōzu.',
+  'rules.position': 'Set',
+  'rules.hostname': 'Hostname',
+  'rules.hostnameHint': '`*` stands for the leftmost label, `/test[0-9]/` is a regex.',
+  'rules.pathType': 'Compare the path',
+  'rules.path': 'Path',
+  'rules.anyMethod': 'any',
+  'rules.priorityField': 'Priority',
+  'rules.priorityHint': 'The highest answers first. 0 by default.',
+  'rules.cluster': 'Answer',
+  'rules.toCluster': 'cluster `{name}`',
+  'rules.toDeny': 'refused, 401',
+  'rules.anyPath': 'every path',
+  'rules.full': 'The garden has room for {n} rules in this set.',
+  'rules.listEmpty': '{list}: no rule.',
+  'rules.listNone': '{list}: no rule matches.',
+  'rules.treeNone': 'TREE: no hostname matches.',
+  'rules.treeBack': '`{hostname}` matches, but none of its rules does: Sōzu goes back.',
+  'rules.found': '{list}: `{hostname}` `{path}` answers.',
+  'rules.foundAny': '{list}: `{hostname}` answers.',
+  'rules.byPriority': 'Several rules match, the highest priority wins.',
+  'rules.byPrefix': 'Several rules match, the longest prefix wins.',
+  'rules.byWhole': 'Several rules match. A whole comparison comes before a prefix.',
+  'rules.byMethod': 'Several rules match. The one that compares the whole path and asks for this method wins.',
+  'rules.byOrder': 'Several rules match, the order of declaration decides.',
+  'rules.answer': 'The cluster `{name}` gets the request.',
+  'rules.denied': 'This rule closes the path: Sōzu answers 401.',
+  'rules.notFound': 'Nothing matches: Sōzu answers 404.',
+  'rules.no.hostname': 'other name',
+  'rules.no.path': 'other path',
+  'rules.no.method': 'other method',
+  'rules.no.header': 'other header',
+  'rules.yes': 'matches',
+
+  'error.hostname': 'This hostname cannot be read. Examples: `example.com`, `*.example.com`, `/test[0-9]/.example.com`.',
+  'error.wildcard': 'The star only stands for the leftmost label.',
+  'error.regex': 'Sōzu refuses this regex.',
+  'error.equalsPath': 'EQUALS_PATH does not read the query: its path holds no `?`.',
+  'error.duplicate': 'This rule already exists.',
+  'error.path': 'A path starts with `/`, and stays plain.',
+
+  'feature.coming': 'to come',
+  'feature.next': 'in the next release',
+  'feature.build': 'build option',
+  'feature.filter': 'Search',
+  'feature.none': 'No feature holds these words.',
+  'feature.issue': 'Follow this work',
+};
+
+export const TEXTS = { fr, en };
+
+const saved = () => {
+  try {
+    return localStorage.getItem('lang');
+  } catch {
+    return null;
+  }
+};
+let current = 'en';
+
+export function setLanguage(lang) {
+  current = TEXTS[lang] ? lang : 'en';
+  document.documentElement.lang = current;
+  document.title = t('title');
+}
+export function pickLanguage() {
+  const asked = new URLSearchParams(location.search).get('lang');
+  setLanguage(asked || saved() || (navigator.language.startsWith('fr') ? 'fr' : 'en'));
+}
+export function switchLanguage() {
+  setLanguage(current === 'fr' ? 'en' : 'fr');
+  try {
+    localStorage.setItem('lang', current);
+  } catch {
+    // Private browsing: the choice lasts as long as the page.
+  }
+}
+export const language = () => current;
+
+/** French puts a space that does not break before a double sign. */
+export const spaced = text => (current === 'fr' ? text.replace(/ ([:;?!»])/g, '\u00a0$1').replace(/« /g, '«\u00a0') : text);
+
+export function t(key, values = {}) {
+  const text = TEXTS[current][key];
+  if (text === undefined) throw new Error(`no text for ${key}`);
+  if (Array.isArray(text)) return text;
+  return spaced(text.replace(/\{(\w+)\}/g, (_, name) => values[name]));
+}
+export const number = n => n.toLocaleString(current === 'fr' ? 'fr-FR' : 'en-GB');
