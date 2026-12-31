@@ -309,6 +309,14 @@
 - The filters of `log_level`, `RUST_LOG` and `sozu logging` obey the longest module name that matches a line, in whatever order they are written, as `doc/debugging_strategies.md` says. `sozu_lib=debug,error` kept only the errors, and `error,sozu_lib=debug` worked. A space around a filter no longer makes it useless.
 - Sōzu warns, at startup and in `sozu config check`, of a `log_level` that it cannot read. One that is not a level, such as `warning`, logs every line, and `sozu config check` said that the file was valid.
 
+<!-- changelog-slot:log-collector-outage -->
+
+### Fixed
+
+- A `tcp://` collector of logs that stops reading no longer stops Sōzu. With `log_target` or `access_logs_target` on such a target, a worker waited without limit for room on its connection once the buffers of the kernel were full, and served nobody meanwhile; with a real collector that held its connection open, a worker froze after 864 requests. The same wait followed a connection lost while the collector's machine did not answer. A record now waits 200 ms at most. Past that, Sōzu drops its records, says so on its standard output and connects again without waiting for the answer: at once, then every ten seconds. `unsent-access-logs` counts the access logs dropped. See `doc/debugging_strategies.md`.
+- The log of a `tcp://` `log_target` comes back when its collector restarts. Only the access logs did, and the other lines were lost until Sōzu restarted.
+- `sozu logging` refuses a filter that holds a NUL character, which stopped the main process, and one of more than 64 KiB, with which no new worker could start: Linux refuses a variable of the environment of 128 KiB.
+
 <!-- changelog-slot:keys-without-effect -->
 
 ### Fixed
@@ -692,6 +700,13 @@
 ### Fixed
 
 - After `sozu upgrade`, the main process no longer keeps a core busy while the replaced workers exit. It shut the command channel of such a worker down each time the poll reported the end of that channel, and each shutdown made one more report. While one worker took a second to exit, the main process went 30,000 times around its event loop; it now looks ten times a second.
+
+<!-- changelog-slot:top-after-upgrade -->
+
+### Fixed
+
+- `sozu top` keeps showing the events of the backends after `sozu upgrade`. With `events_socket` set, it read them on that socket only, which a new main process closes, and showed none until it was started again. It now connects to the socket again, and takes them from the command socket in between. `sozu top` also goes on after a restart of Sōzu: its panes, its events and its metric detail come back by themselves, where each poll failed until the end.
+- After an upgrade, the main process no longer leaves its `events_socket` to the workers that it starts.
 
 <!-- changelog-slot:order-nobody-answers -->
 

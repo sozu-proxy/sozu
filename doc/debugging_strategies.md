@@ -57,7 +57,7 @@ A target that names its host asks the resolver at each of these connections, and
 that answer: give an IP address if the resolver may be slow. When Sōzu starts, it waits five seconds at
 most for each address of the collector.
 
-#### Who writes in the middle of a line
+#### Lines and records stay whole
 
 Every process of a Sōzu writes to the same file or the same standard output, and a client chooses how
 long some values of a line are. A write to either one therefore never ends in the middle of a line,
