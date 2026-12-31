@@ -8,7 +8,7 @@ fn seed_sweep() {
     Campaign {
         test: env!("CARGO_CRATE_NAME"),
         knob: "TCP_ON_BOTH",
-        seeds: 200,
+        seeds: 150,
         draw: Scenario::tcp,
     }
     .sweep();

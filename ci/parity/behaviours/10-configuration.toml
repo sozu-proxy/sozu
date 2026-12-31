@@ -181,6 +181,11 @@ tests = []
 gap = "The initial state loaded such a file without a word, where every other table refuses an unknown key. `an_unknown_top_level_key_is_told` and `the_sample_files_give_no_warning` came with the fix."
 
 [[behaviour]]
+name = "`sozu config check` names each entry of the file that a start leaves out, and fails"
+tests = []
+gap = "The initial state found such a file valid and compiled its answer pages only: a frontend whose route another one already had, for example, was then missing from the running proxy. The tests of `config_check_left_out` came with the fix."
+
+[[behaviour]]
 name = "A log level or a log filter that cannot be read is named when the file loads"
 tests = []
 gap = "The initial state told it on the standard output only, at startup, and `sozu config check` said nothing. `a_log_level_that_cannot_be_read_is_told` came with the fix."

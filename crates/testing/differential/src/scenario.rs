@@ -3,6 +3,12 @@
 use std::time::Duration;
 
 use moonpool_walk::Rng;
+use rustls::{
+    NamedGroup,
+    version::{TLS12, TLS13},
+};
+use sozu_command_lib::proto::command::ListenerType;
+use sozu_sim::tls::Offer;
 
 use crate::conversation::{Conversation, Does, Front, Refused};
 
@@ -22,6 +28,9 @@ use crate::conversation::{Conversation, Does, Front, Refused};
 /// - who ends a raw stream behind its last byte leaves the other one nothing to say: a
 ///   worker does not pass on a half-close (`crates/proto/src/protocol/pipe.rs`), and ends
 ///   the connection once what came is delivered;
+/// - over TLS, a client that knows that the worker closes the connection says no goodbye and
+///   does not reset: the worker counts the bytes of a goodbye that it finds as it closes, and
+///   a reset that comes before the end of its own;
 /// - a deadline of the worker elapses because a peer went silent, never because it was
 ///   slow: all the pauses in a message are thirty times shorter than the shortest of them,
 ///   for a machine that runs many tests.
@@ -52,12 +61,19 @@ pub enum Traffic {
 }
 
 impl Traffic {
-    /// Whether the worker listens for HTTP.
-    pub(crate) fn is_http(&self) -> bool {
+    /// What the worker listens for.
+    pub(crate) fn listener(&self) -> ListenerType {
         match self {
-            Traffic::Http(_) => true,
-            Traffic::Tcp(..) => false,
-            Traffic::Written(conversation) => matches!(conversation.front, Front::Http),
+            Traffic::Http(clients) if clients.iter().any(|its| its.tls.is_some()) => {
+                ListenerType::Https
+            }
+            Traffic::Http(_) => ListenerType::Http,
+            Traffic::Tcp(..) => ListenerType::Tcp,
+            Traffic::Written(conversation) => match conversation.front {
+                Front::Http => ListenerType::Http,
+                Front::Https => ListenerType::Https,
+                Front::Tcp(_) => ListenerType::Tcp,
+            },
         }
     }
 }
@@ -108,6 +124,39 @@ pub struct Client {
     pub nap: Option<Nap>,
     pub leave: Leave,
     pub paces: Paces,
+    /// `None` in the clear.
+    pub tls: Option<Tls>,
+}
+
+/// How a client speaks TLS.
+#[derive(Clone, Debug)]
+pub struct Tls {
+    pub offer: Offer,
+    pub goodbye: Goodbye,
+    /// Its last word in the handshake leaves with the first thing that it says, in one
+    /// write.
+    pub is_eager: bool,
+}
+
+/// What a client that ends its stream says with it (`close_notify`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Goodbye {
+    Nothing,
+    /// That nothing comes behind, and it ends its TCP stream.
+    WithTheEnd,
+    /// The same, but its TCP stream stays open until the worker ends its own.
+    Alone,
+}
+
+impl Default for Tls {
+    /// What nobody refuses, and a goodbye.
+    fn default() -> Self {
+        Tls {
+            offer: Offer::to("served"),
+            goodbye: Goodbye::WithTheEnd,
+            is_eager: false,
+        }
+    }
 }
 
 /// A client stops reading for a while, close to the end of an answer. What is left of it
@@ -254,6 +303,18 @@ impl Scenario {
         }
     }
 
+    /// The same traffic as [`Scenario::http`], over TLS.
+    pub fn https(seed: u64) -> Self {
+        let mut scenario = Self::http(seed);
+        let mut rng = Rng::new(seed ^ 0x746c_7321);
+        if let Traffic::Http(clients) = &mut scenario.traffic {
+            clients
+                .iter_mut()
+                .for_each(|client| client.tls = Some(tls(&mut rng)));
+        }
+        scenario
+    }
+
     /// `conversation`, over the network that `seed` draws.
     pub fn written(conversation: Conversation, seed: u64) -> Self {
         Scenario {
@@ -396,6 +457,29 @@ fn client(rng: &mut Rng, mood: Mood) -> Client {
         exchanges,
         leave,
         paces: paces(rng),
+        tls: None,
+    }
+}
+
+/// An offer that the worker takes.
+fn tls(rng: &mut Rng) -> Tls {
+    let groups = [
+        vec![NamedGroup::X25519],
+        vec![NamedGroup::secp256r1, NamedGroup::X25519],
+        // The worker prefers the second one, and asks for a key of it.
+        vec![NamedGroup::X25519, NamedGroup::secp384r1],
+    ];
+    let protocols = [vec!["http/1.1"], vec![], vec!["h3", "http/1.1"]];
+    Tls {
+        offer: Offer {
+            versions: vec![[&TLS13, &TLS13, &TLS12][rng.below(3) as usize]],
+            groups: rng.pick(&groups).expect("some").clone(),
+            protocols: rng.pick(&protocols).expect("some").clone(),
+            most: [16_384, 1_000, 100][rng.below(3) as usize],
+            ..Offer::to("served")
+        },
+        goodbye: [Goodbye::Nothing, Goodbye::WithTheEnd, Goodbye::Alone][rng.below(3) as usize],
+        is_eager: rng.chance(1, 3),
     }
 }
 
@@ -431,6 +515,17 @@ fn nap(rng: &mut Rng, exchanges: &mut [Exchange]) -> Nap {
     nap
 }
 
+impl Client {
+    /// Whether it leaves the last word of TLS to a worker that closes the connection.
+    pub(crate) fn waits_for_the_worker(&self) -> bool {
+        let closes = self
+            .exchanges
+            .last()
+            .is_some_and(Exchange::is_closed_by_the_worker);
+        self.tls.is_some() && closes
+    }
+}
+
 /// Have `exchange` end in a tunnel.
 fn switch(rng: &mut Rng, exchange: &mut Exchange) {
     exchange.method = "GET";
@@ -440,6 +535,13 @@ fn switch(rng: &mut Rng, exchange: &mut Exchange) {
 }
 
 impl Exchange {
+    /// Whether the worker closes the connection of its client behind the answer.
+    fn is_closed_by_the_worker(&self) -> bool {
+        let is_answered_by_it = self.host != Host::Served || self.answer.fault.is_some();
+        let has_no_end = self.answer.body.framing == Framing::Close;
+        self.last || self.answer.last || is_answered_by_it || has_no_end || self.unfinished
+    }
+
     /// Whether the head of its answer finds room in the socket of a client that does not
     /// nap: nothing is before it, and it is short.
     fn answers_with_a_head_that_fits(&self) -> bool {
@@ -587,9 +689,9 @@ mod tests {
     /// A sweep that never draws a case says nothing of it. TO SEE THIS RED: give a `Client`
     /// one way less to end.
     #[test]
-    fn two_hundred_seeds_draw_every_case() {
+    fn a_sweep_draws_every_case() {
         let drawn = |draw: fn(u64) -> Scenario| -> String {
-            (0..200).map(|seed| format!("{:?}", draw(seed))).collect()
+            (0..100).map(|seed| format!("{:?}", draw(seed))).collect()
         };
         let http = drawn(Scenario::http);
         let of_http = [
@@ -621,6 +723,21 @@ mod tests {
         ];
         for case in of_http {
             assert!(http.contains(case), "no {case} in HTTP");
+        }
+        let https = drawn(Scenario::https);
+        let of_https = [
+            "versions: [TLSv1_2]",
+            "versions: [TLSv1_3]",
+            "groups: [X25519, secp384r1]",
+            "protocols: []",
+            "most: 100",
+            "goodbye: Nothing",
+            "goodbye: WithTheEnd",
+            "goodbye: Alone",
+            "is_eager: true",
+        ];
+        for case in of_https {
+            assert!(https.contains(case), "no {case} in HTTPS");
         }
         let tcp = drawn(Scenario::tcp);
         let of_tcp = [

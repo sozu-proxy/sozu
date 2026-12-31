@@ -145,12 +145,50 @@ const CLIENT_WRITE_QUEUE_CAP: usize = 256;
 /// clears (a closed descriptor, say) would otherwise spin the worker, so the
 /// run is bounded. A successful `recv` resets the count.
 const UPSTREAM_RECV_ERROR_BUDGET: u32 = 8;
+/// How many datagrams one pass reads from a socket before the worker looks at
+/// its other sockets, its timers and its command channel.
+///
+/// Nothing slows down whoever sends datagrams: while they come faster than the
+/// worker forwards them, a pass that reads until the socket is empty never ends,
+/// and the worker serves nothing else. A datagram of a new source costs five
+/// system calls, so 64 of them hold the worker for one to two milliseconds.
+const DATAGRAMS_PER_PASS: usize = 64;
 
 /// How often, at most, a listener says in its log that its flow table is
 /// full. Each line is caused by a client datagram, and a UDP source address
 /// can be forged, so whoever fills the table must not also choose how much is
 /// logged about it: the counters carry the volume, the log one line a minute.
 const TABLE_FULL_REPORT_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The sockets of a listener session that a pass left with datagrams to read,
+/// because it had read [`DATAGRAMS_PER_PASS`] of them. The sockets are watched
+/// edge-triggered, so no event announces the rest: the session yields, and reads
+/// on when the worker runs it again (`UdpListenerSession::read_on`).
+#[derive(Debug, Default)]
+struct Unread {
+    /// The socket of the listener.
+    listener: bool,
+    /// The sockets of flows, each once, the one that waited longest first.
+    upstreams: VecDeque<Token>,
+}
+
+impl Unread {
+    fn is_empty(&self) -> bool {
+        !self.listener && self.upstreams.is_empty()
+    }
+
+    fn push_upstream(&mut self, token: Token) {
+        debug_assert!(
+            !self.upstreams.contains(&token),
+            "a socket with datagrams to read is noted once"
+        );
+        self.upstreams.push_back(token);
+    }
+
+    fn forget_upstream(&mut self, token: Token) {
+        self.upstreams.retain(|unread| *unread != token);
+    }
+}
 
 /// What a full flow table did to new flows since the listener last reported
 /// it: how many took the slot of a flow that was not yet a conversation, and
@@ -932,6 +970,16 @@ impl<N: UdpNetwork> UdpProxy<N> {
         self.listener_sessions.keys().copied().collect()
     }
 
+    /// Stop reading the clients: a handoff pauses the listeners
+    /// (`Worker::commit_listener_handoff`), and `Worker::ready` holds back their
+    /// events from now on. What the last pass left on a socket is for the worker
+    /// that takes it over, or for this one once its ingress resumes.
+    pub(crate) fn pause_ingress(&mut self) {
+        for session in self.listener_sessions.values() {
+            session.borrow_mut().unread.listener = false;
+        }
+    }
+
     /// The slab token reserved for the listener at `address`, if this proxy
     /// holds one.
     ///
@@ -1644,6 +1692,12 @@ pub struct UdpListenerSession<N: UdpNetwork> {
     table_full: TableFullReport,
     /// Reusable recv scratch buffer, sized to `max_rx_datagram_size`.
     recv_buf: Vec<u8>,
+    /// The sockets that the last pass left with datagrams to read.
+    unread: Unread,
+    /// Whether an event came since `ready` last ran. `update_readiness` reads
+    /// what the event announces, so the `ready` that follows it reads nothing:
+    /// one pass, one budget.
+    has_event: bool,
     /// The currently-armed `TIMER` handle, so a re-arm cancels the previous
     /// deadline instead of leaking timer-slab entries.
     ///
@@ -1703,6 +1757,8 @@ impl<N: UdpNetwork> UdpListenerSession<N> {
             // The extra byte lets the manager observe `len == max_rx + 1 >
             // max_rx` and drop it (`DropReason::Truncated`) instead.
             recv_buf: vec![0u8; max_rx.saturating_add(1).max(1)],
+            unread: Unread::default(),
+            has_event: false,
             timer_handle: None,
         }
     }
@@ -1719,11 +1775,19 @@ impl<N: UdpNetwork> UdpListenerSession<N> {
         self.recv_buf.resize(max_rx.saturating_add(1).max(1), 0u8);
     }
 
-    /// Drain every datagram waiting on the listener socket into the manager.
-    /// Edge-triggered epoll: loop `recv_from` to `WouldBlock`.
+    /// Drain the datagrams waiting on the listener socket into the manager, to
+    /// `WouldBlock` or to the budget of the pass ([`DATAGRAMS_PER_PASS`]). The
+    /// socket is watched edge-triggered, so what the budget leaves on it is
+    /// noted in [`Unread`].
     fn ingest_client(&mut self, now: Instant) {
+        self.unread.listener = false;
+        let mut budget = DATAGRAMS_PER_PASS;
         // Pull the socket out behind a short borrow then operate on it.
         loop {
+            if budget == 0 {
+                self.unread.listener = true;
+                return;
+            }
             let result = {
                 let listener = self.listener.borrow();
                 let Some(socket) = listener.socket.as_ref() else {
@@ -1741,6 +1805,7 @@ impl<N: UdpNetwork> UdpListenerSession<N> {
             };
             match result {
                 Ok((len, src, dst)) => {
+                    budget -= 1;
                     // Mark the in-flight client so `on_send_to_backend` can
                     // resolve the owning flow's upstream socket for an
                     // already-established flow (no `OpenUpstream` precedes it).
@@ -1788,28 +1853,33 @@ impl<N: UdpNetwork> UdpListenerSession<N> {
     }
 
     /// Drain datagrams waiting on one flow's connected upstream socket into the
-    /// manager as `BackendDatagram`s.
+    /// manager as `BackendDatagram`s, and count them in `budget`.
     ///
     /// The drain runs to `WouldBlock`, because the socket is registered
-    /// edge-triggered and nothing re-drives a session that stopped early
-    /// (`UdpListenerSession::ready` is a constant `false`). A hard `recv` error
-    /// therefore does not end it: on Linux a connected UDP socket returns the
-    /// pending ICMP error (`ECONNREFUSED` after a port-unreachable, say) from
-    /// its next `recv`, AHEAD of the datagrams already queued, and that `recv`
-    /// clears it. Stopping there would leave those datagrams unread until an
-    /// unrelated later datagram raises a new edge, or lose them with the flow.
+    /// edge-triggered, or until `budget` is spent: the socket is then noted in
+    /// [`Unread`], for [`Self::read_on`]. A hard `recv` error does not end it: on
+    /// Linux a connected UDP socket returns the pending ICMP error
+    /// (`ECONNREFUSED` after a port-unreachable, say) from its next `recv`, AHEAD
+    /// of the datagrams already queued, and that `recv` clears it. Stopping there
+    /// would leave those datagrams unread until an unrelated later datagram raises
+    /// a new edge, or lose them with the flow.
     /// The run of consecutive errors is bounded by `UPSTREAM_RECV_ERROR_BUDGET`
     /// so an error that never clears cannot spin the worker.
     ///
     /// Each error read here says that a datagram of the flow was refused on its
     /// way to the backend, so it is counted as one that a `send` refuses. The
     /// socket keeps the last error only: a burst may count for one.
-    fn ingest_upstream(&mut self, upstream_token: Token, now: Instant) {
+    fn ingest_upstream(&mut self, upstream_token: Token, budget: &mut usize, now: Instant) {
+        self.unread.forget_upstream(upstream_token);
         let Some(&flow) = self.upstream_to_flow.get(&upstream_token) else {
             return;
         };
         let mut consecutive_errors: u32 = 0;
         loop {
+            if *budget == 0 {
+                self.unread.push_upstream(upstream_token);
+                return;
+            }
             let result = {
                 let Some(socket) = self.upstream_sockets.get(&upstream_token) else {
                     return;
@@ -1818,6 +1888,7 @@ impl<N: UdpNetwork> UdpListenerSession<N> {
             };
             match result {
                 Ok(len) => {
+                    *budget -= 1;
                     consecutive_errors = 0;
                     let len = len.min(self.recv_buf.len());
                     let payload: &[u8] = &self.recv_buf[..len];
@@ -1841,6 +1912,20 @@ impl<N: UdpNetwork> UdpListenerSession<N> {
                     }
                 }
             }
+        }
+    }
+
+    /// Read on the sockets that the last pass left with datagrams to read. The
+    /// flows share one budget, whatever their number.
+    fn read_on(&mut self, now: Instant) {
+        if self.unread.listener {
+            self.ingest_client(now);
+        }
+        let mut budget = DATAGRAMS_PER_PASS;
+        while budget > 0
+            && let Some(token) = self.unread.upstreams.pop_front()
+        {
+            self.ingest_upstream(token, &mut budget, now);
         }
     }
 
@@ -2365,6 +2450,7 @@ impl<N: UdpNetwork> UdpListenerSession<N> {
                 count_egress_drops(EgressDrop::SocketGone, queue.discard());
             }
             self.upstream_to_flow.remove(&token);
+            self.unread.forget_upstream(token);
             self.sessions.borrow_mut().remove_flow_slot(token);
             // On close, all per-flow maps drop the flow together: neither
             // direction of the upstream-token map may still reference it.
@@ -2500,6 +2586,7 @@ impl<N: UdpNetwork + 'static> ProxySession for UdpListenerSession<N> {
     }
 
     fn update_readiness(&mut self, token: Token, events: Ready) {
+        self.has_event = true;
         // WRITABLE first: a previously-`WouldBlock` socket can now accept queued
         // egress. Drain before reading so the kernel send buffer has room before
         // this pass enqueues more (and so a writable-only event still drains).
@@ -2523,15 +2610,25 @@ impl<N: UdpNetwork + 'static> ProxySession for UdpListenerSession<N> {
         if token == self.listener_token {
             self.ingest_client(now);
         } else if self.upstream_to_flow.contains_key(&token) {
-            self.ingest_upstream(token, now);
+            let mut budget = DATAGRAMS_PER_PASS;
+            self.ingest_upstream(token, &mut budget, now);
         }
     }
 
     fn ready(&mut self, _session: Rc<RefCell<dyn ProxySession>>) -> SessionIsToBeClosed {
-        // All work happens in `update_readiness` (it has the firing token; the
-        // generic `ready()` does not). Never close the listener session here —
-        // it lives for the listener's lifetime.
+        // What an event asks for is done in `update_readiness`: it has the firing
+        // token, the generic `ready()` does not. Without an event, the worker
+        // runs a session that yielded.
+        if !std::mem::take(&mut self.has_event) {
+            self.read_on(clock::now());
+        }
+        // Never close the listener session here — it lives for the listener's
+        // lifetime.
         false
+    }
+
+    fn yielded(&mut self) -> bool {
+        !self.unread.is_empty()
     }
 
     fn timeout(&mut self, token: Token) -> SessionIsToBeClosed {
@@ -3437,6 +3534,208 @@ mod tests {
             );
             std::thread::yield_now();
         }
+    }
+
+    /// A loopback listener session whose cluster has one backend, and the socket of
+    /// that backend, which never blocks.
+    fn loopback_listener_session_with_a_backend() -> (
+        UdpProxy,
+        Rc<RefCell<UdpListenerSession>>,
+        std::net::UdpSocket,
+    ) {
+        const CLUSTER: &str = "udp-read-budget";
+
+        let (mut proxy, session) = loopback_listener_session();
+        let cluster = Cluster {
+            cluster_id: CLUSTER.to_owned(),
+            ..Default::default()
+        };
+        route_to(&mut proxy, &session, cluster);
+        let backend = add_loopback_backend(&session, CLUSTER, "backend-1");
+        backend
+            .set_nonblocking(true)
+            .expect("could not make the backend non-blocking");
+        (proxy, session, backend)
+    }
+
+    /// What a worker does with a session for one event: `Worker::ready`.
+    fn give_event(session: &Rc<RefCell<UdpListenerSession>>, token: Token, ready: Ready) -> bool {
+        session.borrow_mut().update_readiness(token, ready);
+        run_again(session)
+    }
+
+    /// What a worker does with a session that yielded: `turn::run`. The answer says
+    /// whether it yields again.
+    fn run_again(session: &Rc<RefCell<UdpListenerSession>>) -> bool {
+        let itself: Rc<RefCell<dyn ProxySession>> = session.to_owned();
+        assert!(
+            !session.borrow_mut().ready(itself),
+            "a listener session never asks to be closed"
+        );
+        session.borrow_mut().yielded()
+    }
+
+    /// Read what waits on a socket that does not block, and count the datagrams.
+    /// Loopback delivers within the `send`.
+    fn datagrams_on(socket: &std::net::UdpSocket) -> usize {
+        let mut buffer = [0u8; 64];
+        std::iter::from_fn(|| socket.recv_from(&mut buffer).ok()).count()
+    }
+
+    /// Clients that send faster than the worker forwards must not hold it: one
+    /// pass reads [`DATAGRAMS_PER_PASS`] datagrams, then the worker looks at its
+    /// other sockets. No event announces what is left, so the session asks to be
+    /// run again until the socket is empty, and no datagram is lost.
+    ///
+    /// To SEE THIS RED: in `UdpListenerSession::ingest_client`, do not count the
+    /// datagrams in `budget`. The first pass then reads them all.
+    #[test]
+    fn a_pass_reads_a_bounded_number_of_client_datagrams() {
+        const REST: usize = 5;
+
+        let (_proxy, session, backend) = loopback_listener_session_with_a_backend();
+        let (listener_address, listener_token) = {
+            let session = session.borrow();
+            (session.address, session.listener_token)
+        };
+        let client = loopback_client();
+        for _ in 0..2 * DATAGRAMS_PER_PASS + REST {
+            client
+                .send_to(b"query", listener_address)
+                .expect("the client must reach the listener");
+        }
+
+        assert!(
+            give_event(&session, listener_token, Ready::READABLE),
+            "a pass that stopped at its budget must ask for another one"
+        );
+        assert_eq!(datagrams_on(&backend), DATAGRAMS_PER_PASS);
+
+        assert!(run_again(&session), "the socket still has datagrams");
+        assert_eq!(datagrams_on(&backend), DATAGRAMS_PER_PASS);
+
+        assert!(!run_again(&session), "the socket is empty");
+        assert_eq!(datagrams_on(&backend), REST);
+    }
+
+    /// The same for what a backend sends: the flows share the budget of a pass that
+    /// reads on, so that many busy ones do not hold the worker either.
+    ///
+    /// To SEE THIS RED: in `UdpListenerSession::ingest_upstream`, do not count the
+    /// datagrams in `budget`.
+    #[test]
+    fn a_pass_reads_a_bounded_number_of_backend_datagrams() {
+        const REST: usize = 5;
+
+        let (_proxy, session, backend) = loopback_listener_session_with_a_backend();
+        let (listener_address, listener_token) = {
+            let session = session.borrow();
+            (session.address, session.listener_token)
+        };
+        let clients: [std::net::UdpSocket; 2] = std::array::from_fn(|_| {
+            let client = loopback_client();
+            client
+                .set_nonblocking(true)
+                .expect("could not make the client non-blocking");
+            client
+                .send_to(b"query", listener_address)
+                .expect("the client must reach the listener");
+            client
+        });
+        assert!(!give_event(&session, listener_token, Ready::READABLE));
+
+        let mut buffer = [0u8; 64];
+        for _ in &clients {
+            let (_, flow_address) = backend
+                .recv_from(&mut buffer)
+                .expect("the backend must receive the query of each client");
+            for _ in 0..DATAGRAMS_PER_PASS + REST {
+                backend
+                    .send_to(b"reply", flow_address)
+                    .expect("the backend must answer");
+            }
+        }
+        let replies = || clients.iter().map(datagrams_on).sum::<usize>();
+
+        let upstreams: Vec<Token> = session.borrow().upstream_to_flow.keys().copied().collect();
+        assert_eq!(upstreams.len(), 2, "precondition: one flow for each client");
+        for upstream in upstreams {
+            assert!(give_event(&session, upstream, Ready::READABLE));
+            assert_eq!(replies(), DATAGRAMS_PER_PASS, "each event has its budget");
+        }
+
+        assert!(!run_again(&session), "the rest of both fits in one budget");
+        assert_eq!(replies(), 2 * REST);
+    }
+
+    /// A flow that closes with datagrams still to read leaves nothing to run the
+    /// session for: its token can go to another socket.
+    ///
+    /// To SEE THIS RED: in `UdpListenerSession::on_close_flow`, do not forget the
+    /// token of the flow in `unread`.
+    #[test]
+    fn a_flow_that_closes_is_read_no_more() {
+        let (_proxy, session, backend) = loopback_listener_session_with_a_backend();
+        let (listener_address, listener_token) = {
+            let session = session.borrow();
+            (session.address, session.listener_token)
+        };
+        let client = loopback_client();
+        client
+            .send_to(b"query", listener_address)
+            .expect("the client must reach the listener");
+        assert!(!give_event(&session, listener_token, Ready::READABLE));
+        let (_, flow_address) = backend
+            .recv_from(&mut [0u8; 64])
+            .expect("the backend must receive the query");
+        for _ in 0..2 * DATAGRAMS_PER_PASS {
+            backend
+                .send_to(b"reply", flow_address)
+                .expect("the backend must answer");
+        }
+        let upstream = *session
+            .borrow()
+            .upstream_to_flow
+            .keys()
+            .next()
+            .expect("the query opened a flow");
+        assert!(give_event(&session, upstream, Ready::READABLE));
+
+        session.borrow_mut().close_all_flows(Instant::now());
+
+        assert!(
+            !session.borrow_mut().yielded(),
+            "nothing is left to read once the flow is closed"
+        );
+    }
+
+    /// A handoff pauses the listeners: a session that had stopped at its budget
+    /// must leave the rest to the worker that takes the socket over.
+    ///
+    /// To SEE THIS RED: do nothing in `UdpProxy::pause_ingress`.
+    #[test]
+    fn a_paused_listener_reads_on_no_more() {
+        let (mut proxy, session, backend) = loopback_listener_session_with_a_backend();
+        let (listener_address, listener_token) = {
+            let session = session.borrow();
+            (session.address, session.listener_token)
+        };
+        let client = loopback_client();
+        for _ in 0..2 * DATAGRAMS_PER_PASS {
+            client
+                .send_to(b"query", listener_address)
+                .expect("the client must reach the listener");
+        }
+        assert!(give_event(&session, listener_token, Ready::READABLE));
+        assert_eq!(datagrams_on(&backend), DATAGRAMS_PER_PASS);
+
+        proxy.pause_ingress();
+
+        assert!(!run_again(&session), "a paused listener has nothing to do");
+        assert_eq!(datagrams_on(&backend), 0, "a paused listener reads nothing");
+        // `Worker::handle_remaining_readiness` gives this event once ingress resumes.
+        give_event(&session, listener_token, Ready::READABLE);
+        assert_eq!(datagrams_on(&backend), DATAGRAMS_PER_PASS);
     }
 
     /// A reply already queued on a flow's upstream socket is delivered by the

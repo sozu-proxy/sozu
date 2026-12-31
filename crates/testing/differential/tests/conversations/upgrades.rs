@@ -40,10 +40,12 @@ fn both_ways() -> Vec<Step> {
     ]
 }
 
-/// Have the HTTP listener ask for a PROXY header.
+/// Have the HTTP or the HTTPS listener ask for a PROXY header.
 pub fn expects_a_proxy_header(order: &mut RequestType) {
-    if let RequestType::AddHttpListener(its) = order {
-        its.expect_proxy = true;
+    match order {
+        RequestType::AddHttpListener(its) => its.expect_proxy = true,
+        RequestType::AddHttpsListener(its) => its.expect_proxy = true,
+        _ => {}
     }
 }
 

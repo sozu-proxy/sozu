@@ -71,7 +71,7 @@ fn good_page(status: u16) -> String {
 /// included. The check refuses the configuration, with or without `--json`,
 /// and names all of them in one run.
 ///
-/// TO SEE THIS RED: remove the call to `check_answer_pages` from `ctl`
+/// TO SEE THIS RED: remove the call to `check_entries` from `ctl`
 /// (`crates/bin/src/ctl/mod.rs`), as releases up to 2.3.8. Measured: `config
 /// check accepted pages the proxy cannot compile`.
 #[test]
@@ -230,7 +230,7 @@ backends = []
 /// is never read: it is not named.
 ///
 /// TO SEE THIS RED: remove the loop over `config.clusters` from
-/// `check_answer_pages` (`crates/bin/src/ctl/mod.rs`). Measured: `the check
+/// `check_entries` (`crates/bin/src/ctl/mod.rs`). Measured: `the check
 /// says what the proxy will do`, with an empty standard error.
 #[test]
 fn config_check_warns_of_a_redirect_page_the_proxy_replaces() {
@@ -324,7 +324,7 @@ fn the_packaged_units_start_the_proxy_whatever_the_check_finds() {
 /// configuration: the start reads the files itself, and `config check` opens none.
 ///
 /// TO SEE THIS RED: give `config` itself to `generate_config_messages` in
-/// `check_answer_pages` (`crates/bin/src/ctl/mod.rs`). The cluster then yields no
+/// `check_entries` (`crates/bin/src/ctl/mod.rs`). The cluster then yields no
 /// order, and the check refuses a file that the proxy loads.
 #[test]
 fn config_check_accepts_a_health_check_header_from_a_file() {

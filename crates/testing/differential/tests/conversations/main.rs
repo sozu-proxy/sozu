@@ -8,6 +8,7 @@ mod messages;
 mod reuse;
 mod stops;
 mod tcp;
+mod tls;
 mod upgrades;
 
 use std::{collections::BTreeSet, net::SocketAddr, time::Duration};
@@ -34,6 +35,7 @@ fn seed_sweep() {
         reuse::all(),
         closing::all(),
         stops::all(),
+        tls::all(),
     ]
     .concat();
     let names: BTreeSet<_> = conversations.iter().map(|its| its.name).collect();

@@ -609,10 +609,12 @@ impl Client {
                 &["h3"],
             ];
             let offer = Offer {
+                name: Some(HOST),
                 versions: rng.pick(versions).expect("not empty").to_vec(),
                 groups: rng.pick(groups).expect("not empty").to_vec(),
                 protocols: rng.pick(protocols).expect("not empty").to_vec(),
                 trusts: self.trusts,
+                identity: None,
                 most: *rng.pick(&[100, 1_000, 16_384]).expect("not empty"),
             };
             let verdict = tls.judge(&offer);

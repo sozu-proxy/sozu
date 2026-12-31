@@ -3766,6 +3766,7 @@ impl<R: Runtime> Worker<R> {
         // stay in place until rollback or SoftStop.
         if transfer.reversible {
             self.paused_listener_transfer = Some(transfer_id.to_owned());
+            self.udp.borrow_mut().pause_ingress();
         } else {
             self.detach_listener_sockets(&expected);
         }

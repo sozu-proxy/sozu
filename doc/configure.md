@@ -25,6 +25,36 @@ file to find the command socket and do not repeat them.
 An unknown key in a table refuses the file. At the top level, before the first
 table header or as a header of its own, it gives such a warning instead.
 
+### Entries that Sōzu leaves out
+
+Some errors do not stop Sōzu. It leaves the entry out, writes one line at `warn` in
+its log, and serves the rest: a frontend whose route another frontend already has, a
+hostname that the router refuses, such as `.example.com`, a private key that does
+not go with its certificate, an answer page that does not compile. **If that entry
+protects a path, the path is open.**
+
+`sozu config check` runs each entry through what a start runs it through. It names on
+the standard error each one that would be left out, and fails:
+
+```
+frontend guard/example.com (prefix '/admin') on 0.0.0.0:80: cluster app already has this route
+TCP frontend db-2 on 0.0.0.0:5432: cluster db-1 already has this route
+```
+
+- Two frontends have the same route when their address, hostname, path, method and
+  header predicates are the same, whatever the case of the hostname and whatever their
+  `position`. A `tcp` frontend without `hostname` and a `udp` one have only an address.
+- Sōzu keeps the first one: it reads the clusters in the order of their ids, and the
+  frontends of a cluster in the order of the file. To protect a route that is already
+  there, change that frontend, or give the new one a more precise route.
+- When the second frontend has the same cluster and the same settings, nothing is lost:
+  the check names it in a `warning:` line, and the file stays valid.
+- What goes with an entry is not named: the frontends of a listener that is left out,
+  the backends of a cluster.
+
+The check knows the file alone. It does not see what `saved_state` holds, whether an
+address is free, or whether a backend answers.
+
 ### Reloading the file
 
 `sozu reload`, which `systemctl reload sozu` runs, makes the main process read
@@ -35,7 +65,8 @@ resolved again. `sozu reload --file <path>` reads that file instead.
 A file that does not load changes nothing: a syntax error, a CRL that cannot be
 read or a name that does not resolve fails the command with a non-zero exit
 status and the reason, and the proxy keeps the configuration it runs.
-`sozu config check` finds the same errors beforehand.
+`sozu config check` finds the same errors beforehand, and those of the
+[previous section](#entries-that-sōzu-leaves-out).
 
 The main process answers no other command while it reads the files and resolves
 the names. When that takes longer than `ctl_command_timeout` (30 seconds by
