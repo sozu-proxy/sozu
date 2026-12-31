@@ -30,6 +30,8 @@ use sozu_lib::{
 use super::{ConnectionId, Ending, Phase, SimNetwork, SimStream};
 use crate::{campaign_seeds, env_usize, seed_base};
 
+mod listener;
+
 /// How long the machine may take to do what the simulated kernel does at once.
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -243,14 +245,7 @@ impl Simulated {
         let waits = socket.phase == Phase::Established && (socket.send_ended || socket.no_room);
         let received = socket.sending.is_empty() && (!socket.send_ended || socket.ending.is_some());
         Facts {
-            state: match (socket.phase, socket.peer_ended, socket.send_ended) {
-                (Phase::Connecting, _, _) => "connecting",
-                (Phase::Closed, _, _) => "closed",
-                (Phase::Established, false, false) => "open",
-                (Phase::Established, true, false) => "the peer ended",
-                (Phase::Established, false, true) => "the proxy ended",
-                (Phase::Established, true, true) => "both ended",
-            },
+            state: simulated_state(socket),
             unread: socket.arrived.len(),
             received: waits.then_some(received),
         }
@@ -414,17 +409,8 @@ impl Real {
     }
 
     fn facts(&self, received: bool) -> Facts {
-        let state = socket_snapshot(&self.stream).expect("TCP_INFO").state;
         Facts {
-            state: match state {
-                "SYN_SENT" => "connecting",
-                "ESTABLISHED" => "open",
-                "CLOSE_WAIT" => "the peer ended",
-                "FIN_WAIT1" | "FIN_WAIT2" => "the proxy ended",
-                "CLOSING" | "LAST_ACK" => "both ended",
-                "CLOSE" | "TIME_WAIT" => "closed",
-                other => other,
-            },
+            state: state(&self.stream),
             unread: queued_bytes(self.stream.as_raw_fd(), libc::FIONREAD),
             received: received.then(|| self.unacknowledged() == 0),
         }
@@ -472,26 +458,9 @@ impl Real {
 
     /// How many bytes the peer takes after the last one that it acknowledged.
     fn window(&self) -> usize {
-        // `tcpi_snd_wnd` of `struct tcp_info`, from `linux/tcp.h`, which `libc` does
-        // not know.
+        // `tcpi_snd_wnd`.
         const PEER_WINDOW: usize = 228 / size_of::<u32>();
-        let mut info = [0_u32; PEER_WINDOW + 1];
-        let wanted = size_of_val(&info);
-        let mut size = libc::socklen_t::try_from(wanted).expect("a small size");
-        // SAFETY: the kernel writes at most `size` bytes into `info`, which outlives
-        // the call.
-        let status = unsafe {
-            libc::getsockopt(
-                self.stream.as_raw_fd(),
-                libc::IPPROTO_TCP,
-                libc::TCP_INFO,
-                info.as_mut_ptr().cast(),
-                &raw mut size,
-            )
-        };
-        assert_eq!(status, 0, "{}", io::Error::last_os_error());
-        assert_eq!(size as usize, wanted, "Linux 5.4 or later");
-        info[PEER_WINDOW] as usize
+        tcp_info(self.stream.as_raw_fd(), PEER_WINDOW) as usize
     }
 
     /// Write until the peer has no room left, so that what is written next stays in
@@ -630,6 +599,53 @@ impl World for Real {
         };
         (received, ending)
     }
+}
+
+/// The state of a connection of [`SimNetwork`], in the words of [`Facts`].
+fn simulated_state(socket: &super::Socket) -> &'static str {
+    match (socket.phase, socket.peer_ended, socket.send_ended) {
+        (Phase::Connecting, _, _) => "connecting",
+        (Phase::Closed, _, _) => "closed",
+        (Phase::Established, false, false) => "open",
+        (Phase::Established, true, false) => "the peer ended",
+        (Phase::Established, false, true) => "the proxy ended",
+        (Phase::Established, true, true) => "both ended",
+    }
+}
+
+/// The state of a connection of the machine, in the same words.
+fn state(stream: &TcpStream) -> &'static str {
+    match socket_snapshot(stream).expect("TCP_INFO").state {
+        "SYN_SENT" => "connecting",
+        "ESTABLISHED" => "open",
+        "CLOSE_WAIT" => "the peer ended",
+        "FIN_WAIT1" | "FIN_WAIT2" => "the proxy ended",
+        "CLOSING" | "LAST_ACK" => "both ended",
+        "CLOSE" | "TIME_WAIT" => "closed",
+        other => other,
+    }
+}
+
+/// The word `index` of `struct tcp_info`, from `linux/tcp.h`, of which `libc` does not
+/// know the end.
+fn tcp_info(fd: RawFd, index: usize) -> u32 {
+    let mut info = [0_u32; 64];
+    let mut size = libc::socklen_t::try_from(size_of_val(&info)).expect("a small size");
+    // SAFETY: the kernel writes at most `size` bytes into `info`, which outlives the
+    // call.
+    let status = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            info.as_mut_ptr().cast(),
+            &raw mut size,
+        )
+    };
+    assert_eq!(status, 0, "{}", io::Error::last_os_error());
+    let written = size as usize / size_of::<u32>();
+    assert!(index < written, "Linux 5.4 or later");
+    info[index]
 }
 
 /// How many bytes wait in a queue of the socket: `FIONREAD` for what arrived,

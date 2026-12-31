@@ -629,6 +629,11 @@ steps on one of them and on a loopback socket watched by a real epoll, and compa
 every answer and every event. `SOZU_NET_SIM_SEEDS` says how many sequences it
 draws, from `SOZU_SIM_SEED_BASE`.
 
+`SimListener` is a socket of that network that takes connections, for a proxy that
+accepts its clients itself. `SimNetwork::connect` puts a client in its queue, and
+`crates/testing/sim/src/net/linux/listener.rs` compares it with a listening socket of
+Linux in the same way.
+
 The world also moves in the middle of a pass: `SimNetwork::meanwhile` runs a step of
 the harness before each call of the proxy.
 
