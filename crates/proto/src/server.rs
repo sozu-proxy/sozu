@@ -14,6 +14,7 @@ use std::{
 
 use slab::Slab;
 use sozu_command::{
+    ObjectKind,
     channel::{Channel, ChannelError, ChannelStream},
     config::MetricDetailLevel,
     listener_key::ListenerKey,
@@ -181,6 +182,15 @@ fn is_frontend_removal(request: &Request) -> bool {
 /// its own refusal (`TcpListener::validate_new_tcp_front`,
 /// `crates/proto/src/tcp.rs`).
 fn is_refused_addition(request: &Request, error: &StateError) -> bool {
+    // Several orders add an HTTP or HTTPS frontend, by what it carries
+    // (`RequestType::add_http_frontend`). The error names the frontend for all of them.
+    if let StateError::Exists {
+        kind: ObjectKind::HttpFrontend | ObjectKind::HttpsFrontend,
+        ..
+    } = error
+    {
+        return true;
+    }
     match request.request_type {
         Some(
             RequestType::AddHttpListener(_)
@@ -189,12 +199,6 @@ fn is_refused_addition(request: &Request, error: &StateError) -> bool {
             | RequestType::AddTcpListener(_)
             | RequestType::AddUdpListener(_),
         ) => true,
-        Some(
-            RequestType::AddHttpFrontend(_)
-            | RequestType::AddHttpFrontendWithHeaderPredicates(_)
-            | RequestType::AddHttpsFrontend(_)
-            | RequestType::AddHttpsFrontendWithHeaderPredicates(_),
-        ) => matches!(error, StateError::Exists { .. }),
         Some(RequestType::AddUdpFrontend(_)) => {
             matches!(error, StateError::UdpFrontendAddressTaken { .. })
         }
@@ -10601,6 +10605,71 @@ mod remove_cluster_cascade_tests {
         // The frontend that is there already changes nothing: still ok.
         let again = RequestType::AddUdpFrontend(udp_rule("held"));
         assert_eq!(order(&mut server, again).0, ok);
+    }
+
+    /// A frontend with a priority, an answer, a redirect or header predicates comes under an
+    /// order of its own (`RequestType::add_http_frontend`). The worker refuses each of them
+    /// for a route that its state has, and goes on routing as the state says.
+    ///
+    /// TO SEE THIS RED: in `is_refused_addition`, look at the orders `AddHttpFrontend` and
+    /// `AddHttpsFrontend` rather than at the error.
+    #[test]
+    fn no_order_adds_a_second_frontend_to_a_route() {
+        type Verb = fn(RequestHttpFrontend) -> RequestType;
+        let http_verbs: [Verb; 6] = [
+            RequestType::AddHttpFrontend,
+            RequestType::AddHttpFrontendWithHeaderPredicates,
+            RequestType::AddHttpFrontendWithSilentClose,
+            RequestType::AddHttpFrontendWithAnswer,
+            RequestType::AddHttpFrontendWithExtendedRedirect,
+            RequestType::AddHttpFrontendWithPriority,
+        ];
+        let https_verbs: [Verb; 6] = [
+            RequestType::AddHttpsFrontend,
+            RequestType::AddHttpsFrontendWithHeaderPredicates,
+            RequestType::AddHttpsFrontendWithSilentClose,
+            RequestType::AddHttpsFrontendWithAnswer,
+            RequestType::AddHttpsFrontendWithExtendedRedirect,
+            RequestType::AddHttpsFrontendWithPriority,
+        ];
+        let address = || SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        let (http, https) = (address(), address());
+        let rule = |cluster: &str, address, position: RulePosition| RequestHttpFrontend {
+            position: position.into(),
+            address,
+            ..http_front(Some(cluster), "example.com", "/")
+        };
+        let mut server = bare_server();
+        for order in [
+            RequestType::AddHttpListener(ListenerBuilder::new_http(http).to_http(None).unwrap()),
+            RequestType::AddHttpsListener(ListenerBuilder::new_https(https).to_tls(None).unwrap()),
+            RequestType::AddHttpFrontend(rule("held", http, RulePosition::Tree)),
+            RequestType::AddHttpsFrontend(rule("held", https, RulePosition::Tree)),
+        ] {
+            for response in send(&mut server, "setup", order) {
+                assert!(!response.is_failure(), "{response:?}");
+            }
+        }
+
+        // The router looks at the `PRE` rules first: one more would answer for the route.
+        let again = [(http, http_verbs), (https, https_verbs)].map(|(address, verbs)| {
+            verbs.map(|verb| verb(rule("other", address, RulePosition::Pre)))
+        });
+        for order in again.into_iter().flatten() {
+            let what = format!("{order:?}");
+            let responses = send(&mut server, "again", order);
+            let [response] = &responses[..] else {
+                panic!("{what}: {responses:?}");
+            };
+            assert!(response.is_failure(), "{what}: {response:?}");
+            let refusal = "Could not execute order on config state";
+            assert!(
+                response.message.starts_with(refusal),
+                "{what}: {response:?}"
+            );
+        }
+        let route = http_route(&server, http, "example.com", "/");
+        assert_eq!(route, Some(Some("held".to_owned())));
     }
 
     /// A request-only inverse is safe only after the corresponding `Add`
