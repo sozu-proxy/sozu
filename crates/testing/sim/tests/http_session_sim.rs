@@ -1084,8 +1084,8 @@ struct Retired {
     held: Rc<BTreeSet<usize>>,
     /// How much it had written there.
     written: usize,
-    /// How many bytes its client and the worker had exchanged.
-    exchanged: usize,
+    /// How many bytes it had read of each connection.
+    read: Rc<BTreeMap<ConnectionId, usize>>,
 }
 
 /// The peers of the worker, and what each request became.
@@ -2446,14 +2446,15 @@ impl World {
         log!(self, "{backend} is removed");
         self.removed.insert(backend);
         let held = Rc::new(self.read_heads());
-        for (id, view) in self.network.connections() {
+        let connections = self.network.connections();
+        let read = connections.iter().map(|(id, view)| (*id, view.read));
+        let read = Rc::new(read.collect());
+        for (id, view) in connections {
             if view.dialed && view.peer == backend {
-                let client = self.links.get(&id).and_then(|link| link.client);
-                let exchanged = client.map_or(0, |client| self.exchanged(client));
                 self.retired.entry(id).or_insert_with(|| Retired {
                     held: Rc::clone(&held),
                     written: view.written,
-                    exchanged,
+                    read: Rc::clone(&read),
                 });
             }
         }
@@ -2467,10 +2468,15 @@ impl World {
         self.refusals.remove(&backend);
     }
 
-    /// How many bytes a client and the worker exchanged.
-    fn exchanged(&self, client: usize) -> usize {
-        let connection = self.network.connection(self.clients[client].id);
-        connection.read + connection.written
+    /// Whether the session of a client ran since the worker had read this much of each
+    /// connection: it read more of this client, or of a backend that answers it. What it
+    /// wrote says nothing, because a timer that ends a request writes to the client and
+    /// runs nothing else.
+    fn ran_since(&self, client: usize, read: &BTreeMap<ConnectionId, usize>) -> bool {
+        let links = self.links.iter();
+        let links = links.filter(|(_, link)| link.client == Some(client));
+        let mut its = links.map(|(id, _)| *id).chain([self.clients[client].id]);
+        its.any(|id| self.network.connection(id).read > read.get(&id).copied().unwrap_or(0))
     }
 
     /// The worker loses its route to a backend: a connection to it fails before it leaves.
@@ -4373,7 +4379,7 @@ impl Harness {
             };
             // Its session learns of the removal when it runs next.
             let client = link.client;
-            let ran = client.is_some_and(|it| world.exchanged(it) > retired.exchanged);
+            let ran = client.is_some_and(|it| world.ran_since(it, &retired.read));
             assert!(
                 !ran || !connection(*id).held,
                 "{id:?} is kept, and its backend is removed"

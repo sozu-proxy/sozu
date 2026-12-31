@@ -188,6 +188,15 @@ issue = "https://github.com/sozu-proxy/sozu/pull/2212"
 note = "a head too long came behind bytes that passed for an answer: the next request had already left"
 
 [[seed]]
+harness = "http_session_sim"
+seed = "0x2d1087e"
+steps = 400
+moonpool = "0.9.0"
+commit = "59ef4c9e7"
+issue = "https://github.com/sozu-proxy/sozu/pull/2295"
+note = "a timer had a session write to its client: the model took it for a session that ran"
+
+[[seed]]
 harness = "main_process_simulation"
 seed = "0x165a0cf8a"
 steps = 400
