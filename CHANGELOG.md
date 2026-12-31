@@ -635,11 +635,12 @@
 
 ### Fixed
 
+- `sozu-pulsar-connector` with `deduplicate = true` sends again what a restarted Sōzu has lost, and every order that it cannot judge. It keeps a state of what it sent and left out each order that this state refused. That state outlived a restart of Sōzu, so a frontend or a listener sent again by the topic never reached the new Sōzu. It starts empty with the connector, so after a restart of the connector the removal of a frontend, or the addition of a backend to a cluster of before, was refused there and left out too, without a line in the log. Only the addition of a frontend or a listener that this Sōzu already received from the connector is left out now.
 - `sozu-pki-connector` adds a renewed certificate when Sōzu refuses to replace the old one, as it does once another client of the command socket removed the last certificate of the listener. It sent the same replacement at each check, refused each time, and the listener had no certificate until the connector or Sōzu restarted.
 
 ### Changed
 
-- `sozu-client` has the module `lifeline`: `Lifeline`, an idle connection to the command socket that tells when Sōzu restarted. It was a private part of the PKI connector.
+- `sozu-client` has the module `lifeline`: `Lifeline`, an idle connection to the command socket that tells when Sōzu restarted. It was a private part of the PKI connector, and the Pulsar connector uses it too.
 
 <!-- changelog-slot:pulsar-connector-acknowledgement -->
 
