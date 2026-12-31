@@ -107,6 +107,10 @@ tunable_policy(`sozu_read_user_processes',`
 # /proc/sys/fs/file-max: the check of `max_connections` at the start.
 kernel_read_fs_sysctls(sozu_t)
 
+# /sys: the allocator asks whether the kernel has transparent huge pages, and the clock
+# which source it has. Fedora gives this to every domain, EL 9 does not.
+dev_read_sysfs(sozu_t)
+
 ########################################
 #
 # Files

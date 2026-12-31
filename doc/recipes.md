@@ -214,7 +214,8 @@ By default, the service:
 - reads the certificates and keys of `/etc/sozu`, `/etc/pki` and `/etc/letsencrypt`;
 - writes under `/var/lib/sozu`, `/run/sozu`, `/run/sozu-<instance>` and `/var/log/sozu`,
   and its log files in `/var/log` itself;
-- does not read the processes of the users: the audit trail says `actor_comm=unknown`.
+- does not read the processes of the users: the audit trail says `actor_comm=unknown`,
+  and still has the user, the UID, the GID and the PID of the client.
 
 It also runs without the capability that lets root ignore the mode of a file. A key that
 belongs to another account and is closed to the others, such as `-rw------- acme`, is
@@ -229,6 +230,9 @@ that it uses:
 ```sh
 sudo semanage port -a -t http_port_t -p tcp 7777 # `-p udp` for a UDP listener
 ```
+
+On EL 9, `http_port_t` has no UDP port at all: a UDP listener needs this command for 443
+as well.
 
 A port that has a type of its own (`semanage port -l | grep -w 9090`) belongs to another
 service in the policy, and `-a` refuses it. If this machine does not run that service, use
@@ -247,7 +251,9 @@ later cannot open the port any more, and logs `failed to activate listener with 
 0.0.0.0:7777: … Permission denied`:
 
 - Sōzu, at its next restart, serves the other listeners;
-- a worker that crashes is not replaced, and Sōzu runs with one worker less;
+- a worker that crashes is missing: Sōzu goes on with the others, and launches one again
+  after a second, then less and less often, up to every 30 seconds, until SELinux allows
+  the port. `sozu status` says that a worker is missing, and why;
 - a worker of 2.3.8 that crashes before `sozu upgrade` is started again without end.
 
 So if the warning shows, do what it says first, then `sozu upgrade`.

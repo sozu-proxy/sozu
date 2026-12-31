@@ -7,7 +7,19 @@ It writes `sozu` and `sozu-selinux`, the SELinux policy, which `sozu` requires o
 whose policy is `targeted`: install the two together. See
 [Running Sōzu from the RPM with SELinux](../../doc/recipes.md#running-sōzu-from-the-rpm-with-selinux).
 
-The two packages were built and tried on Fedora 45, SELinux enforcing, on 2026-12-31.
+On 2026-12-31, for 3.0.0:
+
+| System | Built | Installed and run, SELinux enforcing |
+|---|---|---|
+| Fedora 45 | yes | yes |
+| CentOS Stream 9 | yes | no |
+| CentOS Stream 10 | yes | no |
+| AlmaLinux 9.9 | no | yes, the package of CentOS Stream 9 |
+| AlmaLinux 10.3 | no | yes, the package of CentOS Stream 10 |
+| RHEL | no | no |
+
+The package of CentOS Stream 9 needs glibc 2.34, that of CentOS Stream 10 glibc 2.39, and
+neither needs OpenSSL.
 
 The `rpm_build.sh` script provides two ways to build sozu:
 
