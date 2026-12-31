@@ -97,6 +97,10 @@ use crate::{
 /// two sendings of one metric.
 const METRICS_SEND_INTERVAL: Duration = Duration::from_millis(1010);
 
+/// How long the main process waits before it accepts again on a socket where it could not,
+/// when no other event wakes it.
+const ACCEPT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Token of the read end of the `SIGTERM` self-pipe. `Token(0)` is the
 /// command socket and sessions count up from 1 (`next_session_token`), so the
 /// top of the range never collides with a session.
@@ -368,6 +372,9 @@ pub struct CommandHub {
     /// The instant clients that still hold unflushed bytes stop being waited
     /// for once the main is `Stopping`; set when the loop first sees that state.
     stopping_flush_deadline: Option<Instant>,
+    /// The listening sockets where a client waits that could not be accepted, for want
+    /// of a descriptor for example. Mio reported it once: each turn tries again.
+    unaccepted: BTreeSet<Token>,
 }
 
 /// The tests of the supervisor name the tasks and their routes as fields of the
@@ -515,6 +522,7 @@ impl PausedCommandHub {
             event_readers: BTreeMap::new(),
             events_socket_path: self.events_socket_path,
             stopping_flush_deadline: None,
+            unaccepted: BTreeSet::new(),
         };
         hub.register_events_listener()?;
         Ok(hub)
@@ -860,6 +868,7 @@ impl CommandHub {
             event_readers: BTreeMap::new(),
             events_socket_path,
             stopping_flush_deadline: None,
+            unaccepted: BTreeSet::new(),
         };
         hub.register_events_listener()?;
         Ok(hub)
@@ -1947,6 +1956,12 @@ impl CommandHub {
             }));
         }
 
+        if !self.unaccepted.is_empty() {
+            poll_timeout = Some(poll_timeout.map_or(ACCEPT_RETRY_INTERVAL, |timeout| {
+                timeout.min(ACCEPT_RETRY_INTERVAL)
+            }));
+        }
+
         if self.run_state == ServerState::Stopping {
             debug_assert!(self.server.listener_handoff_replacements.is_empty());
             debug_assert!(self.server.pending_stop.is_none());
@@ -2071,7 +2086,12 @@ impl CommandHub {
 
         self.automatic_worker_spawn(workers_to_spawn);
 
-        for (token, ready) in sessions_to_tick.into_iter().chain(events) {
+        let unaccepted: Vec<_> = self
+            .unaccepted
+            .iter()
+            .map(|token| (*token, Ready::READABLE))
+            .collect();
+        for (token, ready) in unaccepted.into_iter().chain(sessions_to_tick).chain(events) {
             match token {
                 Token(0) => {
                     if run_state == ServerState::Stopping {
@@ -2079,7 +2099,7 @@ impl CommandHub {
                         continue;
                     }
                     if ready.is_readable() {
-                        while let Ok((stream, _addr)) = self.unix_listener.accept() {
+                        for stream in self.accept_all(token, "command") {
                             self.register_client(stream);
                         }
                     }
@@ -2089,17 +2109,7 @@ impl CommandHub {
                         continue;
                     }
                     if ready.is_readable() {
-                        // Collected first: `events_listener` is an
-                        // `Option` field, so holding `&self` across
-                        // `register_event_reader(&mut self)` would not
-                        // borrow-check the way the `Token(0)` arm does.
-                        let mut accepted = Vec::new();
-                        if let Some(listener) = self.events_listener.as_ref() {
-                            while let Ok((stream, _addr)) = listener.accept() {
-                                accepted.push(stream);
-                            }
-                        }
-                        for stream in accepted {
+                        for stream in self.accept_all(token, "events") {
                             self.register_event_reader(stream);
                         }
                     }
@@ -2190,6 +2200,44 @@ impl CommandHub {
         }
 
         ControlFlow::Continue(())
+    }
+
+    /// Accept every client that waits on the listening socket of `token`. One that stays
+    /// there, because the process has no descriptor left for example, is noted in
+    /// [`Self::unaccepted`].
+    fn accept_all(&mut self, token: Token, name: &str) -> Vec<UnixStream> {
+        let listener = if token == EVENTS_LISTENER_TOKEN {
+            self.events_listener.as_ref()
+        } else {
+            Some(&self.server.unix_listener)
+        };
+        let mut accepted = Vec::new();
+        let Some(listener) = listener else {
+            return accepted;
+        };
+        loop {
+            match listener.accept() {
+                Ok((stream, _addr)) => accepted.push(stream),
+                Err(error) => match error.kind() {
+                    ErrorKind::WouldBlock => {
+                        self.unaccepted.remove(&token);
+                        break;
+                    }
+                    ErrorKind::Interrupted | ErrorKind::ConnectionAborted => {}
+                    _ => {
+                        // Said once, and not at each turn that tries again.
+                        if self.unaccepted.insert(token) {
+                            warn!(
+                                "Could not accept a client on the {} socket, trying again: {}",
+                                name, error
+                            );
+                        }
+                        break;
+                    }
+                },
+            }
+        }
+        accepted
     }
 
     /// How long the event loop may block in `poll` before a task deadline
@@ -8537,6 +8585,51 @@ pub(super) mod tests {
             kinds(drain_worker_requests(&mut server, &mut running_side)),
             ["AddCluster"]
         );
+    }
+
+    /// The main process has no descriptor left when a client comes. Mio says once that the
+    /// client waits, which only the arrival of another one repeats.
+    ///
+    /// TO SEE THIS RED: in [`CommandHub::accept_all`], note nothing in `unaccepted`.
+    #[test]
+    fn a_client_that_could_not_be_accepted_is_accepted_later() {
+        let dir = tempfile::tempdir().expect("Could not create temp dir");
+        let (commands, events) = (dir.path().join("sozu.sock"), dir.path().join("events.sock"));
+        let bind = |path| UnixListener::bind(path).expect("Could not bind socket");
+        let mut hub = CommandHub::new(
+            bind(&commands),
+            Some(bind(&events)),
+            Config {
+                events_socket_max_readers: 1,
+                ..Default::default()
+            },
+            "sozu".to_owned(),
+        )
+        .expect("Could not create the hub");
+        let _clients = [&commands, &events]
+            .map(|path| std::os::unix::net::UnixStream::connect(path).expect("Could not connect"));
+
+        // `accept(2)` fails on a socket that does not listen, as it does without descriptors.
+        let deaf = || {
+            let (socket, _) = UnixStream::pair().expect("a pair of sockets");
+            // SAFETY: the descriptor comes from the socket that gives it up here.
+            unsafe { UnixListener::from_raw_fd(socket.into_raw_fd()) }
+        };
+        let commands = std::mem::replace(&mut hub.server.unix_listener, deaf());
+        let events = hub.events_listener.replace(deaf());
+        assert_eq!(hub.turn(), ControlFlow::Continue(()));
+        assert_eq!((hub.clients.len(), hub.event_readers.len()), (0, 0));
+        assert_eq!(
+            hub.unaccepted.len(),
+            2,
+            "the next turn tries both sockets again"
+        );
+
+        hub.server.unix_listener = commands;
+        hub.events_listener = events;
+        assert_eq!(hub.turn(), ControlFlow::Continue(()));
+        assert_eq!((hub.clients.len(), hub.event_readers.len()), (1, 1));
+        assert!(hub.unaccepted.is_empty(), "nobody waits any more");
     }
 
     /// A main process starts its workers, then sends them the static

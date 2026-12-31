@@ -367,6 +367,12 @@
 
 - A `sozu` command whose answer is longer than `max_command_buffer_size` (2 MB by default) says so. The main process closed the connection, and the command said `could not read message on a blocking channel: no byte left to read on the channel`: only the log of the main process told why. A large configuration meets it with `sozu frontend list`. `sozu metrics get` tells why a worker is missing from its totals: the same limit, for example.
 
+<!-- changelog-slot:client-behind-a-failed-accept -->
+
+### Fixed
+
+- A client of the command socket or of the events socket that comes while the main process has no file descriptor left is served once there is one. The kernel announces a client once, and the main process did not try again after a failed `accept(2)`: that client waited until another one came, or until its own timeout. The main process now tries again at each turn, every second at least, and the log says why it could not, once.
+
 <!-- changelog-slot:ctl-command-timeout-default -->
 
 ### Changed
