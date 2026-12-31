@@ -17,7 +17,7 @@ import { Tomorrow } from './places/tomorrow.js';
 import { Waters } from './places/waters.js';
 import * as sozu from './sozu.js';
 import { Sound } from './sound.js';
-import { flatPage, otherLanguage } from './flat.js';
+import { closeFlat, flatPage, otherLanguage } from './flat.js';
 import { Ui } from './ui.js';
 import { View } from './view.js';
 import { Paths, Visitor } from './walk.js';
@@ -70,10 +70,8 @@ const world = {
   },
   switchLanguage() {
     switchLanguage();
-    if (!ui) return void openFlat();
-    ui.render();
-    welcome();
-    for (const place of Object.values(world.places)) place.say?.();
+    if (flat()) openFlat();
+    else speak();
   },
   showMap(on) {
     world.map = on;
@@ -195,10 +193,11 @@ function update(dt) {
 
 function frame(now) {
   requestAnimationFrame(frame);
-  const dt = Math.min((now - before) / 1000, 0.1);
-  if (document.body.classList.contains('entered')) view.watch((now - before) / 1000);
+  const passed = (now - before) / 1000;
   before = now;
-  update(dt);
+  if (flat()) return;
+  if (document.body.classList.contains('entered')) view.watch(passed);
+  update(Math.min(passed, 0.1));
   view.draw(garden, clock);
   ui.drawSigns(view);
   ui.drawLabels(garden, view);
@@ -332,15 +331,29 @@ function welcome() {
       'div',
       { class: 'also' },
       otherLanguage(() => world.switchLanguage()),
-      h('a', { href: '?flat' }, t('flat.link')),
+      h('button', { type: 'button', onclick: openFlat }, t('flat.link')),
     ),
   );
 }
 
-const openFlat = () => {
-  $('welcome')?.remove();
-  flatPage(features, query.has('flat'), world.switchLanguage);
-};
+/** Say everything again, in the language of the moment. */
+function speak() {
+  ui.render();
+  welcome();
+  for (const place of Object.values(world.places)) place.say?.();
+}
+
+/* ---------- the page of text ---------- */
+
+/** Whether it hides the garden. */
+const flat = () => document.documentElement.classList.contains('flat');
+
+function openFlat() {
+  // The garden waits behind, unless it was not drawn: the address asked for the
+  // text, or this browser cannot show it.
+  const back = ui && (() => (closeFlat(), speak()));
+  flatPage({ features, back, asked: query.has('flat'), switchLanguage: world.switchLanguage });
+}
 
 async function start() {
   pickLanguage();
@@ -400,7 +413,7 @@ async function start() {
   listen($('garden'));
   addEventListener('hashchange', () => {
     const place = PLACES.find(p => p.id === location.hash.slice(1));
-    if (place && place !== world.place) world.visit(place);
+    if (place && place !== world.place && !flat()) world.visit(place);
   });
   requestAnimationFrame(now => {
     before = now;

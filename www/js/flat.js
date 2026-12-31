@@ -26,14 +26,20 @@ export const about = () => {
 export const otherLanguage = (onclick, more = {}) =>
   h('button', { type: 'button', lang: language() === 'fr' ? 'en' : 'fr', onclick, ...more }, t('language'));
 
+export function closeFlat() {
+  document.documentElement.classList.remove('flat');
+  document.getElementById('flat')?.remove();
+}
+
 /**
  * Write the page, or write it again in the other language. `features(id)` gives
- * the lines of a place, and `asked` tells a visitor who chose this page from one
- * whose browser cannot draw the garden.
+ * the lines of a place, and `back()` shows the garden again. Without it, `asked`
+ * tells a visitor who chose this page from one whose browser cannot draw the
+ * garden.
  */
-export function flatPage(features, asked, switchLanguage) {
+export function flatPage({ features, back, asked, switchLanguage }) {
+  closeFlat();
   document.documentElement.classList.add('flat');
-  document.getElementById('flat')?.remove();
   // The hill only shows the others from above.
   const sections = PLACES.filter(({ id }) => id !== 'hill').map(({ id, n }) => {
     const list = h('ul', { class: 'features' });
@@ -62,16 +68,19 @@ export function flatPage(features, asked, switchLanguage) {
     said.textContent = !words ? '' : n ? t('hill.found', { n }) : t('feature.none');
   };
   search('');
+  const title = h('h1', { tabindex: -1 }, t('title'));
   document.body.append(
     h(
       'main',
       { id: 'flat' },
-      h('h1', {}, t('title')),
-      h('p', {}, t(asked ? 'flat.asked' : 'flat.cannot')),
+      title,
+      h('p', {}, t(back || asked ? 'flat.asked' : 'flat.cannot')),
       h(
         'div',
         { class: 'row' },
-        asked && h('a', { class: 'line', href: './' }, t('flat.garden')),
+        back
+          ? h('button', { class: 'line', type: 'button', onclick: back }, t('flat.garden'))
+          : asked && h('a', { class: 'line', href: './' }, t('flat.garden')),
         otherLanguage(switchLanguage, { class: 'line' }),
       ),
       h(
@@ -94,5 +103,8 @@ export function flatPage(features, asked, switchLanguage) {
       about(),
     ),
   );
-  document.getElementById(location.hash.slice(1))?.scrollIntoView();
+  // A screen reader starts at the title, or at the place of the address.
+  const here = document.getElementById(location.hash.slice(1));
+  here?.scrollIntoView();
+  (here ?? title).focus({ preventScroll: true });
 }
