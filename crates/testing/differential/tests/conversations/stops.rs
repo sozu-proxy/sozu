@@ -5,7 +5,9 @@ use sozu_command_lib::proto::command::{
 };
 use sozu_differential::{
     Conversation, Proxied,
-    conversation::{Step, backend, client, hard_stop, http, https, order, soft_stop, tcp, wait},
+    conversation::{
+        Step, backend, client, counts, hard_stop, http, https, order, soft_stop, tcp, wait,
+    },
 };
 
 use crate::{A_MOMENT, GET, SECOND, asks, exchange, listeners, ok, upgrades};
@@ -57,10 +59,12 @@ fn drains_a_minute() -> Step {
 }
 
 fn drains() -> Vec<Conversation> {
+    const TCP: &str = "server.drain.tcp_sessions";
+    const WEBSOCKET: &str = "server.drain.websocket_sessions";
     // A session goes on, and a peer ends it.
-    let goes_on = || {
+    let goes_on = |gauge| {
         [
-            vec![wait(SECOND / 2)],
+            vec![counts(&[(gauge, 1)]), wait(SECOND / 2)],
             greets(),
             vec![
                 client(0).ends(),
@@ -88,35 +92,37 @@ fn drains() -> Vec<Conversation> {
     let relay = |name, stops: Step| tcp(name, Proxied::Nowhere, [greets(), vec![stops]].concat());
     let tunnel = |name, stops: Step| http(name, [upgrades::tunnel(), vec![stops]].concat());
     vec![
-        relay("tcp_session_that_drains", soft_stop(goes_on())).where_the_worker(drains_long),
+        relay("tcp_session_that_drains", soft_stop(goes_on(TCP))).where_the_worker(drains_long),
         relay(
             "tcp_session_that_drains_too_long",
             soft_stop(until_the_deadline()),
         )
+        .waits_for_a_deadline()
         .where_the_worker(drains_briefly),
         relay("tcp_session_that_does_not_drain", soft_stop(at_once()))
             .where_the_worker(never_drains),
         relay(
             "tcp_session_that_drains_when_its_listener_is_told",
-            soft_stop(goes_on()),
+            soft_stop(goes_on(TCP)),
         )
         .where_the_worker(never_drains)
         .after(drains_a_minute()),
-        tunnel("tunnel_that_drains", soft_stop(goes_on())).where_the_worker(drains_long),
+        tunnel("tunnel_that_drains", soft_stop(goes_on(WEBSOCKET))).where_the_worker(drains_long),
         https(
             "tunnel_over_tls_that_drains",
-            [upgrades::tunnel(), vec![soft_stop(goes_on())]].concat(),
+            [upgrades::tunnel(), vec![soft_stop(goes_on(WEBSOCKET))]].concat(),
         )
         .where_the_worker(drains_long),
         tunnel(
             "tunnel_that_drains_too_long",
             soft_stop(until_the_deadline()),
         )
+        .waits_for_a_deadline()
         .where_the_worker(drains_briefly),
         tunnel("tunnel_that_does_not_drain", soft_stop(at_once())),
         tunnel(
             "tunnel_that_drains_when_its_listener_is_told",
-            soft_stop(goes_on()),
+            soft_stop(goes_on(WEBSOCKET)),
         )
         .after(order(|front| {
             RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
@@ -131,7 +137,7 @@ fn drains() -> Vec<Conversation> {
             soft_stop(
                 [
                     vec![drains_a_minute(), client(0).hears_nothing_for(3 * SECOND)],
-                    goes_on(),
+                    goes_on(TCP),
                 ]
                 .concat(),
             ),
@@ -143,7 +149,7 @@ fn drains() -> Vec<Conversation> {
             soft_stop(
                 [
                     vec![listeners::activates_in_vain(), listeners::removes()],
-                    goes_on(),
+                    goes_on(WEBSOCKET),
                 ]
                 .concat(),
             ),

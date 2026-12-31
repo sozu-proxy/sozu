@@ -741,13 +741,17 @@ the traits of `moonpool-core`, and run on tokio in the first case. Then it compa
 
 - what each client and each backend received, message by message, and how each connection
   ended;
+- each line of the access log, without its times, and without a number of bytes that depends
+  on who is faster;
 - every counter and every gauge of the worker, but those of the process, of the buffers and
   of the seconds that go by.
 
 But for `orders_on_both` and `health_on_both`, no model says what a worker has to answer, so a
 bug that both runs show alike passes, unless a peer waits for nothing, receives a wrong byte,
-the answer to another request, or no HTTP at all: each of these fails a run by itself. The
-harnesses of `sozu-sim` are for the rest.
+the answer to another request, or no HTTP at all: each of these fails a run by itself. So does
+a request that has no line in the access log, or two, or another id (`Sozu-Id`) there than its
+backend and its client heard, and a gauge of requests or of draining sessions that is not 0
+once nobody is left. The harnesses of `sozu-sim` are for the rest.
 
 **A scenario leaves nothing to chance.** Two right workers can differ when who is faster
 decides, and such a difference would teach us to look away. `Scenario` lists the cases, and
@@ -829,14 +833,25 @@ HTTP/2, and `served_in_http2` gives them such backends: a step is then about a s
 is about the handshake (`greets`, `greets_in_vain`, `connects`).
 
 The main process takes a step too: an order that the worker follows (`order`), answers with
-something (`order_that_tells`) or refuses (`order_in_vain`), or a stop. The limits of the
-worker, which no order gives, are in `where_the_worker_has`.
+something (`order_that_tells`) or refuses (`order_in_vain`), a look at what the worker counts
+by then (`counts`), or a stop. The limits of the worker, which no order gives, are in
+`where_the_worker_has`. `beside` gives the host `served` more backends, and
+`backend_is_removed` takes the first one away.
 
-A step starts once the one before is over, and a peer that hears something else than its
-step says fails the run, on either runtime. `backend(1)` is the second connection that the
-worker opens, so a conversation also says which connection carries a request. Each is played
-once on mio, and over three networks on Moonpool. The [parity matrix](parity-matrix.md) names
-them: [the column of the second runtime](#parity-with-the-initial-state) says how.
+Behind its steps a conversation can say what the access log has (`is_logged`, a part of each
+of its lines, and no line more) and what the worker counted (`ends_with_counts`). The id of
+the first request that somebody hears of is written `ID-0`, the next one `ID-1`.
+
+A step starts once the one before is over, and a peer that hears something else than its step
+says fails the run, on either runtime. On Moonpool a step also has to follow within 200
+milliseconds of virtual time, and the time of its bytes: a worker that missed an event wakes
+within a second for another reason, and nobody would notice. A conversation where a deadline
+has to pass says so (`within`, `where_zombies_last`, `waits_for_a_deadline`).
+
+`backend(1)` is the second connection that the worker opens, so a conversation also says which
+connection carries a request. Each is played once on mio, and over three networks on Moonpool.
+The [parity matrix](parity-matrix.md) names them: [the column of the second
+runtime](#parity-with-the-initial-state) says how.
 
 ```bash
 SOZU_CONVERSATION=tunnel cargo test -p sozu-differential \

@@ -18,6 +18,8 @@ pub type Counters = BTreeMap<String, i64>;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Record {
     pub seen: BTreeMap<String, Vec<String>>,
+    /// What the worker wrote in its access log, sorted.
+    pub logs: Vec<String>,
     pub counters: Counters,
     /// What no right worker does, even if both do the same.
     pub failures: Vec<String>,
@@ -42,6 +44,16 @@ impl Record {
                 }
             }
         }
+        let logs = (&self.logs, &other.logs);
+        for (sign, mine, theirs) in [('-', logs.0, logs.1), ('+', logs.1, logs.0)] {
+            let mut left = theirs.clone();
+            for line in mine {
+                match left.iter().position(|other| other == line) {
+                    Some(at) => drop(left.swap_remove(at)),
+                    None => lines.push(format!("access log\n  {sign} {line}")),
+                }
+            }
+        }
         let names = self.counters.keys().chain(other.counters.keys());
         for name in names.collect::<BTreeSet<_>>() {
             let (mine, theirs) = (self.counters.get(name), other.counters.get(name));
@@ -60,6 +72,12 @@ impl fmt::Display for Record {
             for line in lines {
                 writeln!(f, "  {line}")?;
             }
+        }
+        if !self.logs.is_empty() {
+            writeln!(f, "access log")?;
+        }
+        for line in &self.logs {
+            writeln!(f, "  {line}")?;
         }
         for (name, value) in &self.counters {
             writeln!(f, "{name} = {value}")?;
@@ -121,7 +139,7 @@ pub(crate) fn plain(text: &str, places: &Places) -> String {
 }
 
 /// A ULID.
-fn is_id(word: &str) -> bool {
+pub(crate) fn is_id(word: &str) -> bool {
     let mut bytes = word.bytes();
     word.len() == 26 && bytes.all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
 }

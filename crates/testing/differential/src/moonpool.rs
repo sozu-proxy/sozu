@@ -26,7 +26,8 @@ use sozu_runtime_moonpool::{MainProcess, MoonpoolNetwork, MoonpoolWorker, Story}
 
 use crate::{
     Places, Record, Scenario, World,
-    orders::{initial_state, server_config, set_logs},
+    logs::AccessLog,
+    orders::{initial_state, server_config},
     play::{self, Shared, Sites, play},
     scenario::{LEAST_ROOM, Traffic},
 };
@@ -55,7 +56,7 @@ pub fn run(scenario: &Scenario) -> (Record, Story) {
 }
 
 fn run_here(scenario: &Scenario) -> (Record, Story) {
-    set_logs("MOONPOOL");
+    let log = AccessLog::start("MOONPOOL");
     let mut rng = Rng::new(scenario.seed ^ 0x6d6f_6f6e);
     let room = Room::draw(&mut rng, scenario);
     let mut config = network(&mut rng, room.window);
@@ -96,8 +97,9 @@ fn run_here(scenario: &Scenario) -> (Record, Story) {
     let state = initial_state(scenario, &places, false);
     let worker = MoonpoolWorker::new(network, server_config(scenario), state);
     let (worker, process) = worker.expect("a worker");
-    let patience = match scenario.traffic {
+    let patience = match &scenario.traffic {
         Traffic::Changed(_) => A_MOMENT,
+        Traffic::Written(its) if !its.waits_for_a_deadline => A_MOMENT,
         _ => PATIENCE,
     };
     let peers = World::new(peers, places, reset, patience, true);
@@ -137,7 +139,8 @@ fn run_here(scenario: &Scenario) -> (Record, Story) {
         starts.until(|its| *its).await;
         worker.run().await
     };
-    drive(&world, future::join(plays, works))
+    let (record, story) = drive(&world, future::join(plays, works));
+    (peers.judge(record, &log.end(), scenario), story)
 }
 
 /// How many bytes wait on their way at most.

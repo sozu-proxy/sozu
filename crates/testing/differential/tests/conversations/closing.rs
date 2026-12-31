@@ -26,7 +26,9 @@ fn deadlines() -> Vec<Conversation> {
             ]
             .concat(),
         )
-        .within(60, 30, 2),
+        .within(60, 30, 2)
+        .is_logged(&["because client_timeout"])
+        .ends_with_counts(&[("http.requests", 0)]),
         // It counts as one that refused the connection, so the cluster has no backend left.
         http(
             "backend_that_never_accepts",
@@ -39,6 +41,7 @@ fn deadlines() -> Vec<Conversation> {
             ]
             .concat(),
         )
+        .waits_for_a_deadline()
         .where_the_worker(|order| {
             if let RequestType::AddHttpListener(listener) = order {
                 listener.connect_timeout = 2;
@@ -354,6 +357,8 @@ fn departures() -> Vec<Conversation> {
                 client(0).sends(&speech(995)[500..]),
                 client(0).ends(),
             ],
-        ),
+        )
+        .is_logged(&["POST served / 413"])
+        .ends_with_counts(&[("http.requests", 1), ("http.close.request_incomplete", 1)]),
     ]
 }

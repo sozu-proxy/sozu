@@ -511,6 +511,7 @@ fn tunnels() -> Vec<Conversation> {
                 still_serves(1),
             ]
             .concat(),
-        ),
+        )
+        .ends_with_counts(&[("http.backend.unsolicited_upgrade", 1)]),
     ]
 }

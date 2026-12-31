@@ -3,12 +3,13 @@
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
+    pin::pin,
     time::Duration,
 };
 
 use futures::{
     FutureExt,
-    future::{self, LocalBoxFuture},
+    future::{self, Either, LocalBoxFuture},
 };
 use moonpool_core::{LocalNetworkProvider, LocalProviders, LocalTcpListener, LocalTimeProvider};
 use sozu_command_lib::proto::command::{
@@ -17,8 +18,9 @@ use sozu_command_lib::proto::command::{
 
 use super::talk::read_proxy_header;
 use super::{
-    Ear, Ending, LAST_ACCEPT, Listener, Mouth, Side, Worker, World,
+    Ear, Ending, LAST_ACCEPT, Listener, Mouth, Side, Stream, Worker, World,
     frames::Frames,
+    metrics,
     wire::{self, Refusal},
 };
 use crate::{
@@ -39,6 +41,8 @@ const BETWEEN_NEWS: Duration = Duration::from_millis(5);
 struct Stage<'a, P: LocalProviders, W> {
     world: &'a World<P>,
     listener: &'a Listener<P>,
+    /// The one of the backend that [`Other::Serves`](crate::conversation::Other).
+    other: &'a Listener<P>,
     /// How a client greets that no step says it of, over TLS.
     greets: Option<Tls>,
     /// `None` once it stopped.
@@ -69,11 +73,13 @@ pub async fn play<P: LocalProviders, W: Worker>(
     world: &World<P>,
     conversation: &Conversation,
     listener: &Listener<P>,
+    other: &Listener<P>,
     worker: W,
 ) -> Option<W> {
     let stage = Stage {
         world,
         listener,
+        other,
         greets: matches!(conversation.front, Front::Https).then(|| {
             let mut tls = Tls::default();
             if conversation.speaks_http2 {
@@ -125,6 +131,7 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
                         let both = future::join(self.follow(some), self.follow(others)).await;
                         both.0.and(both.1)?;
                     }
+                    Step::Counts(expected) => self.counts(expected).await?,
                     Step::Order(place, order, reply) => {
                         let mut worker = self.worker.take().ok_or("the worker stopped")?;
                         let place = match place {
@@ -176,6 +183,29 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
         .boxed_local()
     }
 
+    /// Hear of so many of what the worker counts.
+    async fn counts(&self, expected: &[(&'static str, i64)]) -> Result<(), Failure> {
+        let time = self.world.providers.time();
+        let since = time.now();
+        loop {
+            let mut worker = self.worker.take().ok_or("the worker stopped")?;
+            let counters = metrics(&mut worker).await;
+            self.worker.replace(Some(worker));
+            let count = |name: &str| counters.get(name).copied().unwrap_or(0);
+            let wrong = expected.iter().find(|(name, its)| count(name) != *its);
+            let Some((name, its)) = wrong else {
+                return Ok(());
+            };
+            if time.now() - since > self.world.patience {
+                return Err(format!(
+                    "the worker counts {} {name}, not {its}",
+                    count(name)
+                ));
+            }
+            self.world.sleep(BETWEEN_NEWS).await;
+        }
+    }
+
     /// Hear of what happened to the backends.
     async fn tells(&self, expected: &[EventKind]) -> Result<(), Failure> {
         self.is_heard.set(true);
@@ -198,9 +228,8 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
 
     async fn patiently(&self, who: Who, does: &Does) -> Result<(), Failure> {
         let time = self.world.providers.time();
-        let done = time
-            .timeout(self.world.patience, self.step(who, does))
-            .await;
+        let patience = self.world.patience + does.takes();
+        let done = time.timeout(patience, self.step(who, does)).await;
         let why = match done {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(why)) => why,
@@ -225,7 +254,10 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
                 (stream, Side::Client)
             }
             Who::Backend(_) => {
-                let (stream, _) = self.listener.accept().await.expect("a listener accepts");
+                let (stream, is_first) = self.accept().await;
+                if !is_first {
+                    world.say(&who.name(), "is the other one");
+                }
                 (stream, Side::Backend)
             }
         };
@@ -244,6 +276,16 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
             }
             _ => Ok(()),
         }
+    }
+
+    /// The next connection to a backend, and whether it came to the first one of `served`.
+    async fn accept(&self) -> (Stream<P>, bool) {
+        let (first, other) = (self.listener.accept(), self.other.accept());
+        let (accepted, is_first) = match future::select(pin!(first), pin!(other)).await {
+            Either::Left((accepted, _)) => (accepted, true),
+            Either::Right((accepted, _)) => (accepted, false),
+        };
+        (accepted.expect("a listener accepts").0, is_first)
     }
 
     /// Go through the handshake of `tls`. When one side refuses the other, the worker has to
@@ -382,7 +424,7 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
             self.patiently(who, &Does::HearsAClose).await?;
         }
         let time = self.world.providers.time();
-        let last = time.timeout(LAST_ACCEPT, self.listener.accept()).await;
+        let last = time.timeout(LAST_ACCEPT, self.accept()).await;
         if last.is_ok() {
             return Err("the worker opened a connection that no step speaks of".to_owned());
         }
@@ -409,11 +451,12 @@ impl<P: LocalProviders> Listens<'_, P> {
                 };
                 let head: Vec<u8> = self.held.drain(..end).collect();
                 let head = String::from_utf8_lossy(&head).into_owned();
-                expected.check(&head)?;
                 // On mio this port is any free one.
-                let port = self.ear.world.places.front.port();
-                let port = format!("X-Forwarded-Port: {port}\r\n");
+                let world = self.ear.world;
+                let port = format!("X-Forwarded-Port: {}\r\n", world.places.front.port());
                 let head = head.replace(&port, "X-Forwarded-Port: PORT\r\n");
+                let head = world.plain_head(&head);
+                expected.check(&head)?;
                 Ok(head.trim_end().replace("\r\n", " | "))
             }
             Does::Hears(bytes) => {
@@ -550,18 +593,41 @@ impl<P: LocalProviders> Listens<'_, P> {
     }
 }
 
+impl Does {
+    /// How long it takes at most when the worker does its part at once.
+    fn takes(&self) -> Duration {
+        const A_BYTE: Duration = Duration::from_micros(10);
+        let many = |count: usize, each| each * u32::try_from(count).expect("few bytes");
+        match self {
+            Does::HearsNothingFor(time) | Does::HearsNoByteFor(time) => *time,
+            Does::Sends(bytes, at_once) => {
+                many(bytes.len(), A_BYTE) + many(bytes.len() / at_once, BETWEEN_PIECES)
+            }
+            Does::Hears(bytes)
+            | Does::HearsUpTo(bytes)
+            | Does::Acts(
+                _,
+                Act::Body(bytes, _) | Act::BodyUntilAClose(bytes) | Act::HearsBody(bytes),
+            ) => many(bytes.len(), A_BYTE),
+            _ => Duration::ZERO,
+        }
+    }
+}
+
 impl Expected {
     pub(super) fn check(&self, head: &str) -> Result<(), Failure> {
-        let is_there = |line: &str| head.split("\r\n").any(|its| its == line);
-        let has = |name: &str| {
-            let names = head
-                .split("\r\n")
+        let lines = || {
+            head.split("\r\n")
                 .skip(1)
-                .filter_map(|line| line.split_once(':'));
-            names
-                .into_iter()
-                .any(|(its, _)| its.eq_ignore_ascii_case(name))
+                .filter_map(|line| Some((line, line.split_once(':')?.0)))
         };
+        // The only one of its name.
+        let is_there = |line: &str| {
+            let name = line.split(':').next().unwrap_or_default();
+            let its = lines().filter(|(_, its)| its.eq_ignore_ascii_case(name));
+            its.map(|(line, _)| line).eq([line])
+        };
+        let has = |name: &str| lines().any(|(_, its)| its.eq_ignore_ascii_case(name));
         if !head.starts_with(self.start) {
             return Err(format!("hears {head:?}, not {:?}", self.start));
         }

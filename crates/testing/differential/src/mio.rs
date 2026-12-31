@@ -8,6 +8,7 @@ use std::{
         unix::net::UnixStream,
     },
     rc::Rc,
+    sync::mpsc,
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -17,8 +18,8 @@ use socket2::{Domain, SockRef, Socket, Type};
 use sozu_command_lib::{
     channel::Channel,
     proto::command::{
-        Event, ListenerType, ResponseStatus, WorkerRequest, WorkerResponse, request::RequestType,
-        response_content::ContentType,
+        Event, ListenerType, ProtobufAccessLog, ResponseStatus, WorkerRequest, WorkerResponse,
+        request::RequestType, response_content::ContentType,
     },
     ready::Ready,
     scm_socket::{Listeners, ScmSocket},
@@ -28,7 +29,8 @@ use sozu_lib::server::Server;
 use crate::{
     Places, Record, Scenario, Traffic, World,
     changes::{BACKENDS, FRONTS},
-    orders::{initial_state, server_config, set_logs},
+    logs::AccessLog,
+    orders::{initial_state, server_config},
     play::{self, Sites, Stream, play},
 };
 
@@ -96,9 +98,12 @@ pub fn run(scenario: &Scenario) -> Record {
                 beside: at(&beside[0]).port(),
             },
         };
+        let (wrote, logs) = mpsc::channel();
         let world = World::new(providers, places, Rc::new(reset), PATIENCE, false);
-        let start = || Worker::start(scenario, &places, front);
-        play(&world, scenario, backends, sites, start).await
+        let start = || Worker::start(scenario, &places, front, wrote);
+        let record = play(&world, scenario, backends, sites, start).await;
+        let logs = logs.recv().expect("a worker that is over");
+        world.judge(record, &logs, scenario)
     })
 }
 
@@ -148,7 +153,13 @@ struct Worker {
 }
 
 impl Worker {
-    fn start(scenario: &Scenario, places: &Places, front: StdListener) -> Self {
+    /// What it logs of its requests goes to `wrote`, once it is over.
+    fn start(
+        scenario: &Scenario,
+        places: &Places,
+        front: StdListener,
+        wrote: mpsc::Sender<Vec<ProtobufAccessLog>>,
+    ) -> Self {
         let config = server_config(scenario);
         let state = initial_state(scenario, places, true);
         let sizes = (config.command_buffer_size, config.max_command_buffer_size);
@@ -171,9 +182,10 @@ impl Worker {
         }
         scm.send_listeners(&listeners).expect("a socket to send on");
         let thread = thread::spawn(move || {
-            set_logs("MIO");
+            let log = AccessLog::start("MIO");
             let server = Server::try_new_from_config(its_channel, its_scm, config, state, false);
             server.expect("a worker").run();
+            wrote.send(log.end()).expect("a test that waits");
         });
         Worker {
             channel,

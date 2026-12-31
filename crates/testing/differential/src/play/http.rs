@@ -189,6 +189,7 @@ async fn listen<'a, P: LocalProviders>(
                 world.say(who, format!("{n}: {}", words(&head)));
                 let heads = &world.heads;
                 heads.change(|its| *its.entry((number, n)).or_default() += 1);
+                world.hear_the_id(who, (number, n), &head);
                 if head.status() == 101 {
                     return (ear, Rest::Switched(reader.into_rest()));
                 }
@@ -293,6 +294,7 @@ async fn serve<P: LocalProviders>(
                 }
                 served += 1;
                 world.say(&who, format!("{client}.{n}: {}", words(&head)));
+                world.hear_the_id(&who, (client, n), &head);
                 asked = Some((client, n, Tally::new(tag(client, n))));
                 let exchange = &clients[client].exchanges[n];
                 if exchange.expects == Expects::Waits {

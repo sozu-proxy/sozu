@@ -41,7 +41,9 @@ fn requests() -> Vec<Conversation> {
                 still_serves(0),
             ]
             .concat(),
-        ),
+        )
+        .is_logged(&[": - - - 400", "GET served / 200"])
+        .ends_with_counts(&[("http.frontend_parse_errors", 1), ("http.requests", 1)]),
         http(
             "request_malformed_once_forwarded",
             [
@@ -358,7 +360,8 @@ fn bodies() -> Vec<Conversation> {
                 client(0).hears_head("HTTP/1.1 200 OK\r\n"),
                 backend(0).sends_to(client(0), speech(LARGE)),
             ]),
-        ),
+        )
+        .ends_with_counts(&[("http.infinite_loop.error", 0)]),
         http(
             "large_upload",
             [
@@ -370,7 +373,8 @@ fn bodies() -> Vec<Conversation> {
                 answers(backend(0), client(0)),
             ]
             .concat(),
-        ),
+        )
+        .ends_with_counts(&[("http.infinite_loop.error", 0)]),
         http(
             "client_that_reads_in_bursts",
             asking(vec![both(
