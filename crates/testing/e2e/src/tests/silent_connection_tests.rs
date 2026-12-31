@@ -51,6 +51,12 @@
 //!   handshake and request. An HTTPS session takes its buffers when its
 //!   handshake ends: the request MUST be served, silent sessions giving theirs
 //!   back. Before the fix the client was closed right after its handshake.
+//! - `test_a_request_for_another_backend_finds_a_buffer`: a client whose first
+//!   request was served by an HTTP/1.1 backend, then the silent flood, then its
+//!   next request, on the same connection, for a cluster whose backend speaks
+//!   HTTP/2. The connection to that backend takes a buffer: the request MUST be
+//!   served, a silent session giving its own back. Before the fix the answer was
+//!   a 503.
 //! - `test_silent_plain_tcp_clients_are_not_evicted`: a plain TCP client may
 //!   stay silent by design (the backend speaks first: SMTP, MySQL, ...), so a
 //!   TCP pipe never counts as silent. With the pool held by two such clients
@@ -68,9 +74,9 @@ use std::{
 use sozu_command_lib::{
     config::{FileConfig, ListenerBuilder},
     proto::command::{
-        ActivateListener, AddCertificate, CertificateAndKey, ListenerType, QueryMetricsOptions,
-        Request, RequestHttpFrontend, ResponseStatus, filtered_metrics, request::RequestType,
-        response_content::ContentType,
+        ActivateListener, AddCertificate, CertificateAndKey, Cluster, ListenerType,
+        QueryMetricsOptions, Request, RequestHttpFrontend, ResponseStatus, filtered_metrics,
+        request::RequestType, response_content::ContentType,
     },
     scm_socket::Listeners,
     state::ConfigState,
@@ -78,7 +84,10 @@ use sozu_command_lib::{
 use sozu_lib::metrics::names;
 
 use crate::{
-    mock::{client::Client, https_client::Verifier, sync_backend::Backend as SyncBackend},
+    mock::{
+        client::Client, h2_backend::H2Backend, https_client::Verifier,
+        sync_backend::Backend as SyncBackend,
+    },
     port_registry::{
         attach_reserved_http_listener, attach_reserved_https_listener, attach_reserved_tcp_listener,
     },
@@ -799,6 +808,88 @@ fn test_a_tls_client_finds_buffers_at_the_end_of_its_handshake() {
             3,
             "silent connections do not take the buffers of a client in its TLS handshake",
             try_a_tls_client_finds_buffers_at_the_end_of_its_handshake,
+        ),
+        State::Success,
+    );
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// A client of two clusters: its second backend speaks HTTP/2
+// ══════════════════════════════════════════════════════════════════════
+
+/// TO SEE THIS RED: in `Mux::ready_inner` (`crates/proto/src/protocol/mux/mod.rs`),
+/// let no request wait for a buffer (`room_was_made` always true).
+fn try_a_request_for_another_backend_finds_a_buffer() -> State {
+    let (mut worker, front_address, mut backend) = start_http_worker("SILENT-TWO-CLUSTERS", false);
+    let http2_address = create_local_address();
+    let mut http2_backend = H2Backend::start("silent_http2_back_0", http2_address, "http2 pong");
+    worker.send_proxy_request_type(RequestType::AddCluster(Cluster {
+        http2: Some(true),
+        ..Worker::default_cluster("silent_http2_cluster")
+    }));
+    worker.send_proxy_request_type(RequestType::AddHttpFrontend(RequestHttpFrontend {
+        hostname: "http2.localhost".to_owned(),
+        ..Worker::default_http_frontend("silent_http2_cluster", front_address)
+    }));
+    worker.send_proxy_request_type(RequestType::AddBackend(Worker::default_backend(
+        "silent_http2_cluster",
+        "silent_http2_back_0",
+        http2_address,
+        None,
+    )));
+    worker.read_to_last();
+
+    let request = |host: &str| format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
+    let mut client = Client::new("client", front_address, request("localhost"));
+    client.connect();
+    client.send();
+    let started = Instant::now();
+    while !backend.accept(0) && started.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(20));
+    }
+    backend.receive(0);
+    backend.send(0);
+    let first = client.receive_response(Duration::from_secs(5));
+
+    let silent = open_silent_connections(front_address, SILENT_CONNECTIONS);
+    let held = await_metric(
+        &mut worker,
+        names::client::CONNECTIONS,
+        Duration::from_secs(5),
+        |connections| connections == SESSIONS_THE_POOL_BACKS,
+    );
+    if first.is_none() || held != Some(SESSIONS_THE_POOL_BACKS) {
+        println!("first response: {first:?}, client.connections: {held:?} behind the silent ones");
+        return State::Fail;
+    }
+
+    client.set_request(request("http2.localhost"));
+    client.send();
+    let second = client.receive_response(Duration::from_secs(5));
+    let evicted_silent = query_metric(&mut worker, names::sessions::EVICTED_SILENT);
+    println!("second response: {second:?}, sessions.evicted_silent: {evicted_silent:?}");
+
+    drop(silent);
+    worker.soft_stop();
+    worker.wait_for_server_stop();
+    http2_backend.stop();
+
+    if second
+        .is_some_and(|second| second.starts_with("HTTP/1.1 200 ") && second.contains("http2 pong"))
+    {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_a_request_for_another_backend_finds_a_buffer() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "silent connections do not take the buffer of a client's next backend",
+            try_a_request_for_another_backend_finds_a_buffer,
         ),
         State::Success,
     );

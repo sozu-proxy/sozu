@@ -13471,12 +13471,16 @@ mod silent_connection_tests {
 
     use sozu_command::{
         config::ListenerBuilder,
-        proto::command::{PathRule, RequestHttpFrontend, SocketAddress, filtered_metrics::Inner},
+        proto::command::{
+            Header, HeaderPosition, PathRule, RequestHttpFrontend, SocketAddress,
+            filtered_metrics::Inner,
+        },
     };
 
     use super::*;
     use crate::{
         admission::{GATE_LOOK_DELAY, oldest_candidates},
+        protocol::mux::{hpack::Decoder, parser::FRAME_HEADER_SIZE},
         testing::{ServerParts, prebuild_server, provide_port},
     };
 
@@ -14555,33 +14559,47 @@ mod silent_connection_tests {
     /// Route the requests for `localhost` of the listener at `address` to one
     /// backend that speaks HTTP/2, and return its socket.
     fn add_http2_backend(server: &mut Server, address: SocketAddr) -> StdTcpListener {
-        const CLUSTER: &str = "http2";
+        let cluster = Cluster {
+            cluster_id: "http2".to_owned(),
+            http2: Some(true),
+            ..Default::default()
+        };
+        let frontend = RequestHttpFrontend {
+            address: address.into(),
+            hostname: "localhost".to_owned(),
+            ..Default::default()
+        };
+        add_backend(server, cluster, frontend)
+    }
+
+    /// Route every request of `frontend` to one backend of `cluster`, and return
+    /// its socket.
+    fn add_backend(
+        server: &mut Server,
+        cluster: Cluster,
+        frontend: RequestHttpFrontend,
+    ) -> StdTcpListener {
         let backend = StdTcpListener::bind("127.0.0.1:0").expect("could not bind the test backend");
         let backend_address = backend
             .local_addr()
             .expect("the test backend must have a local address");
+        let cluster_id = cluster.cluster_id.clone();
         for request in [
-            RequestType::AddCluster(Cluster {
-                cluster_id: CLUSTER.to_owned(),
-                http2: Some(true),
-                ..Default::default()
-            }),
+            RequestType::AddCluster(cluster),
             RequestType::AddHttpFrontend(RequestHttpFrontend {
-                cluster_id: Some(CLUSTER.to_owned()),
-                address: address.into(),
-                hostname: "localhost".to_owned(),
+                cluster_id: Some(cluster_id.clone()),
                 path: PathRule::prefix("/"),
-                ..Default::default()
+                ..frontend
             }),
             RequestType::AddBackend(AddBackend {
-                cluster_id: CLUSTER.to_owned(),
-                backend_id: "http2-0".to_owned(),
+                backend_id: format!("{cluster_id}-0"),
+                cluster_id,
                 address: backend_address.into(),
                 ..Default::default()
             }),
         ] {
             server.notify_proxys(WorkerRequest {
-                id: "test-add-http2-backend".to_owned(),
+                id: "test-add-backend".to_owned(),
                 content: request.into(),
             });
         }
@@ -14611,6 +14629,352 @@ mod silent_connection_tests {
             "the session must be connected to its backend"
         );
         assert!(closed_by_the_worker(&mut silent));
+    }
+
+    /// Run the sessions that yielded, as the worker does behind the next poll.
+    /// The answer is how many there were.
+    fn resume_yielded(server: &mut Server) -> usize {
+        next_turn(server);
+        let yielded = std::mem::take(&mut server.yielded_sessions);
+        let count = yielded.len();
+        server.resume_yielded_sessions(yielded);
+        count
+    }
+
+    /// Route the requests for `first.test` to a backend that speaks HTTP/1.1.
+    fn add_first_backend(server: &mut Server, address: SocketAddr) -> StdTcpListener {
+        let cluster = Cluster {
+            cluster_id: "http1".to_owned(),
+            ..Default::default()
+        };
+        let frontend = RequestHttpFrontend {
+            address: address.into(),
+            hostname: "first.test".to_owned(),
+            ..Default::default()
+        };
+        add_backend(server, cluster, frontend)
+    }
+
+    /// Let `backend` take the request of the session at `token`, and answer it.
+    /// The caller tells the worker what the socket of the backend has then.
+    fn respond(
+        server: &mut Server,
+        token: Token,
+        backend: &StdTcpListener,
+    ) -> (StdTcpStream, Token) {
+        let backend_token = backend_of(server, token);
+        let (mut backend, _) = backend.accept().expect("the worker must connect");
+        server.ready(backend_token, Ready::WRITABLE);
+        let mut request = [0; 1024];
+        let read = backend
+            .read(&mut request)
+            .expect("the test backend must read");
+        assert!(request[..read].ends_with(b"\r\n\r\n"), "precondition");
+        backend
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .expect("the test backend must write");
+        (backend, backend_token)
+    }
+
+    /// Serve one request of a client at `first.test`. Both the client and the
+    /// backend keep their connections.
+    fn serve_at_first(
+        server: &mut Server,
+        client: &mut StdTcpStream,
+        token: Token,
+        backend: &StdTcpListener,
+    ) -> (StdTcpStream, Token) {
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: first.test\r\n\r\n")
+            .expect("the test client must write");
+        deliver_together(server, &[token]);
+        let (backend, backend_token) = respond(server, token, backend);
+        server.ready(backend_token, Ready::READABLE);
+        let mut answer = [0; 1024];
+        let read = client.read(&mut answer).expect("the test client must read");
+        assert!(answer[..read].starts_with(b"HTTP/1.1 200 "), "precondition");
+        assert_eq!(backend_of(server, token), backend_token, "precondition");
+        (backend, backend_token)
+    }
+
+    /// How many times the header `name` is in the requests that an HTTP/2 backend
+    /// `received`. They are decoded, since the second one takes a single byte.
+    fn count_header(received: &[u8], name: &str) -> usize {
+        const HEADERS: u8 = 1;
+
+        let mut decoder = Decoder::new();
+        let mut count = 0;
+        let mut frames = received
+            .strip_prefix(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            .expect("the worker must send the preface of HTTP/2");
+        while !frames.is_empty() {
+            let (head, rest) = frames.split_at(FRAME_HEADER_SIZE);
+            let length = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+            let (payload, rest) = rest.split_at(length as usize);
+            if head[3] == HEADERS {
+                decoder
+                    .decode_with_cb(payload, |key, _| {
+                        count += usize::from(*key == *name.as_bytes())
+                    })
+                    .expect("the worker must send a header block that decodes");
+            }
+            frames = rest;
+        }
+        count
+    }
+
+    /// A client keeps its connection, and Sōzu the one to the backend that served
+    /// it. Its next request goes to another cluster, over HTTP/2. It must not be
+    /// answered 503 because silent connections hold every buffer.
+    ///
+    /// That cluster allows one attempt, which the wait for a buffer does not spend,
+    /// and its frontend adds a header, which the backend must receive once.
+    ///
+    /// To SEE THIS RED: in `Mux::ready_inner`, let no request wait for a buffer
+    /// (`room_was_made` always true): the session does not yield, and the answer is
+    /// a 503. Keep the attempt counted there, and it is one too, on the next turn.
+    /// In `Router::plan_connect`, tell a request that was routed by its attempts
+    /// alone, and the backend receives the header twice.
+    #[test]
+    fn a_request_for_another_backend_gets_a_buffer_of_silent_sessions() {
+        const H2_SETTINGS: &[u8] = b"\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+        const ADDED: &str = "x-added";
+
+        let (mut server, listen, address) = http_worker(TWO_SESSIONS, 100, false);
+        let first = add_first_backend(&mut server, address);
+        let second = add_backend(
+            &mut server,
+            Cluster {
+                cluster_id: "http2".to_owned(),
+                http2: Some(true),
+                max_connection_attempts: Some(1),
+                ..Default::default()
+            },
+            RequestHttpFrontend {
+                address: address.into(),
+                hostname: "localhost".to_owned(),
+                headers: vec![Header {
+                    position: HeaderPosition::Request as i32,
+                    key: ADDED.to_owned(),
+                    val: "by the frontend".to_owned(),
+                }],
+                ..Default::default()
+            },
+        );
+        let (mut client, token) = connect_new_session(&mut server, listen, address);
+        let (_kept, first_token) = serve_at_first(&mut server, &mut client, token, &first);
+        let (mut silent, _) = connect_new_session(&mut server, listen, address);
+        assert_eq!(server.pool.borrow().available(), 0, "precondition");
+
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("the test client must write");
+        deliver_together(&mut server, &[token]);
+        assert_eq!(
+            resume_yielded(&mut server),
+            1,
+            "the request must wait for the worker to make room"
+        );
+
+        assert!(closed_by_the_worker(&mut silent));
+        assert_eq!(
+            buffers_of(&server, token),
+            Some(BUFFERS_PER_SESSION + 1),
+            "the session must be connected to the other backend"
+        );
+        let (mut second, _) = second.accept().expect("the worker must connect");
+        let second_token = server
+            .sessions
+            .borrow()
+            .slab
+            .iter()
+            .filter(|(_, session)| session.borrow().frontend_token() == token)
+            .map(|(key, _)| Token(key))
+            .find(|key| ![token, first_token].contains(key))
+            .expect("the session must be connected to its backend");
+        second
+            .write_all(H2_SETTINGS)
+            .expect("the test backend must write");
+        server.ready(second_token, Ready::READABLE | Ready::WRITABLE);
+        let mut received = [0; 1024];
+        let read = second
+            .read(&mut received)
+            .expect("the test backend must read");
+        let added = count_header(&received[..read], ADDED);
+        assert_eq!(added, 1, "the request was routed {added} times");
+    }
+
+    /// A client sends two requests at once. The second is looked at in the pass
+    /// that sends the response to the first, for an event of a backend: nothing
+    /// told the worker beforehand that a request would need a buffer.
+    ///
+    /// To SEE THIS RED: as for
+    /// [`a_request_for_another_backend_gets_a_buffer_of_silent_sessions`].
+    #[test]
+    fn a_request_behind_another_one_gets_a_buffer_of_silent_sessions() {
+        let (mut server, listen, address) = http_worker(TWO_SESSIONS, 100, false);
+        let first = add_first_backend(&mut server, address);
+        let _second = add_http2_backend(&mut server, address);
+        let (mut client, token) = connect_new_session(&mut server, listen, address);
+        client
+            .write_all(
+                b"GET / HTTP/1.1\r\nHost: first.test\r\n\r\n\
+                  GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .expect("the test client must write");
+        deliver_together(&mut server, &[token]);
+        let (_kept, first_token) = respond(&mut server, token, &first);
+        let (mut silent, _) = connect_new_session(&mut server, listen, address);
+        assert_eq!(server.pool.borrow().available(), 0, "precondition");
+
+        next_turn(&mut server);
+        server.ready(first_token, Ready::READABLE);
+        assert!(server.starved_sessions.is_empty(), "precondition");
+        assert_eq!(
+            resume_yielded(&mut server),
+            1,
+            "the request must wait for the worker to make room"
+        );
+
+        assert!(closed_by_the_worker(&mut silent));
+        assert_eq!(
+            buffers_of(&server, token),
+            Some(BUFFERS_PER_SESSION + 1),
+            "the session must be connected to its second backend"
+        );
+    }
+
+    /// Three streams of one HTTP/2 client go to three clusters, over HTTP/2. Each
+    /// finds a buffer for the connection to its backend, for as long as silent
+    /// sessions hold some: room is made again for the one that finds none
+    /// behind the others.
+    ///
+    /// To SEE THIS RED: in `Mux::ready_inner`, do not forget that room was made
+    /// (`room_was_made`) once a request found its buffer: the third stream is
+    /// answered 503.
+    #[test]
+    fn each_stream_of_a_client_gets_a_buffer_of_silent_sessions_for_its_backend() {
+        const HOSTS: [&str; 3] = ["a.test", "b.test", "c.test"];
+        let streams = HOSTS.len() * BUFFERS_PER_SESSION;
+        let (mut server, listen, address) = http_worker(1 + streams + TWO_SESSIONS, 100, false);
+        let (h2c_listen, h2c_address) = add_http_listener(&mut server, |listener| {
+            listener.with_h2c_prior_knowledge(true);
+        });
+        let _backends = HOSTS.map(|host| {
+            let cluster = Cluster {
+                cluster_id: host.to_owned(),
+                http2: Some(true),
+                ..Default::default()
+            };
+            let frontend = RequestHttpFrontend {
+                address: h2c_address.into(),
+                hostname: host.to_owned(),
+                ..Default::default()
+            };
+            add_backend(&mut server, cluster, frontend)
+        });
+        let mut silent: Vec<StdTcpStream> = (0..2)
+            .map(|_| connect_new_session(&mut server, listen, address).0)
+            .collect();
+        let (mut client, token) = connect_new_session(&mut server, h2c_listen, h2c_address);
+        let mut requests = H2_PREFACE.to_vec();
+        for (host, stream) in HOSTS.into_iter().zip([1, 3, 5]) {
+            requests.extend(b"\x00\x00\x0b\x01\x05\x00\x00\x00");
+            requests.push(stream);
+            requests.extend(b"\x82\x86\x84\x41\x06");
+            requests.extend(host.as_bytes());
+        }
+        client
+            .write_all(&requests)
+            .expect("the test client must write");
+        deliver_together(&mut server, &[token]);
+        assert_eq!(
+            (buffers_of(&server, token), server.pool.borrow().available()),
+            (Some(1 + streams), 0),
+            "precondition: the streams take the last buffers"
+        );
+
+        for closed in 1..=2 {
+            assert_eq!(resume_yielded(&mut server), 1, "a stream must wait");
+            let gone = silent
+                .iter_mut()
+                .filter_map(|client| closed_by_the_worker(client).then_some(()));
+            assert_eq!(gone.count(), closed, "one silent session makes room");
+        }
+
+        assert_eq!(resume_yielded(&mut server), 0);
+        assert_eq!(
+            buffers_of(&server, token),
+            Some(1 + streams + HOSTS.len()),
+            "each stream must be connected to its backend"
+        );
+    }
+
+    /// A request that needs a buffer is answered 503 when nobody has one to give:
+    /// on the next turn, and the session then waits for its client as any other.
+    ///
+    /// To SEE THIS RED: in `Mux::ready_inner`, forget that the request waited
+    /// (`room_was_made` always false): the session yields without end.
+    #[test]
+    fn a_request_waits_once_for_a_buffer_that_no_silent_session_holds() {
+        let (mut server, listen, address) = http_worker(TWO_SESSIONS, 100, false);
+        let first = add_first_backend(&mut server, address);
+        let _second = add_http2_backend(&mut server, address);
+        let (mut client, token) = connect_new_session(&mut server, listen, address);
+        let _kept = serve_at_first(&mut server, &mut client, token, &first);
+        let (mut active, active_token) = connect_new_session(&mut server, listen, address);
+        speak(&mut server, &mut active, active_token);
+        assert_eq!(server.pool.borrow().available(), 0, "precondition");
+
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("the test client must write");
+        deliver_together(&mut server, &[token]);
+        assert_eq!(resume_yielded(&mut server), 1, "the request must wait");
+
+        assert_eq!(resume_yielded(&mut server), 0, "it must wait only once");
+        let mut answer = [0; 64];
+        let read = client.read(&mut answer).expect("the test client must read");
+        assert!(
+            answer[..read].starts_with(b"HTTP/1.1 503 "),
+            "{:?}",
+            String::from_utf8_lossy(&answer[..read])
+        );
+        assert!(!closed_by_the_worker(&mut active));
+    }
+
+    /// The worker is told to stop while a request waits for a buffer. It closes the
+    /// silent sessions for that, and the request, which it owes an answer, finds a
+    /// buffer.
+    ///
+    /// To SEE THIS RED: in `Mux::shutting_down_inner`, let a request in
+    /// `StreamState::Link` hold an HTTP/2 session only: the client of this one is
+    /// closed without an answer.
+    #[test]
+    fn a_stop_does_not_cut_a_request_that_waits_for_a_buffer() {
+        let (mut server, listen, address) = http_worker(TWO_SESSIONS, 100, false);
+        let first = add_first_backend(&mut server, address);
+        let _second = add_http2_backend(&mut server, address);
+        let (mut client, token) = connect_new_session(&mut server, listen, address);
+        let _kept = serve_at_first(&mut server, &mut client, token, &first);
+        let (mut silent, _) = connect_new_session(&mut server, listen, address);
+        assert_eq!(server.pool.borrow().available(), 0, "precondition");
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("the test client must write");
+        deliver_together(&mut server, &[token]);
+        assert!(!closed_by_the_worker(&mut silent), "precondition");
+
+        server.shutting_down = Some("test-soft-stop".to_owned());
+        server.shut_down_sessions();
+
+        assert!(closed_by_the_worker(&mut silent));
+        assert_eq!(resume_yielded(&mut server), 1, "the request must wait");
+        assert_eq!(
+            buffers_of(&server, token),
+            Some(BUFFERS_PER_SESSION + 1),
+            "the session must be connected to its second backend"
+        );
     }
 
     /// With `evict_on_queue_full`, a session that is still being admitted may

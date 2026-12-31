@@ -1393,6 +1393,14 @@ pub struct Context<L: ListenerHandler + L7ListenerHandler> {
     /// of the event loop: no socket edge would come back for work the loop
     /// left unread.
     pub(super) loop_budget_yielded: bool,
+    /// Set when the last `Mux::ready_inner` call stopped at a request that needs a
+    /// new HTTP/2 connection to its backend, for want of a buffer in the pool. That
+    /// request stays at the head of [`Self::pending_links`]. The session yields
+    /// (`Mux::yielded`) and asks for the buffer (`ProxySession::buffers_to_serve`),
+    /// so on its next turn `Worker::serve` closes silent sessions for it and runs
+    /// `ready` again. That call takes this, and a request which still finds no
+    /// buffer is answered 503.
+    pub(super) dial_lacks_buffer: bool,
 }
 
 impl<L: ListenerHandler + L7ListenerHandler> Context<L> {
@@ -1434,6 +1442,7 @@ impl<L: ListenerHandler + L7ListenerHandler> Context<L> {
             stream_bytes_out: 0,
             data_bytes_in: 0,
             loop_budget_yielded: false,
+            dial_lacks_buffer: false,
         }
     }
 
@@ -2357,9 +2366,16 @@ impl<
     Back: transport::Transport,
 > Mux<Front, L, Back>
 {
+    /// Whether the last `ready` pass stopped with work left that no event will
+    /// announce: it spent its budget ([`Self::take_loop_budget_yield`]), or a request
+    /// waits for a buffer (`Context::dial_lacks_buffer`). The session answers
+    /// `ProxySession::yielded` with this.
+    pub fn yielded(&mut self) -> bool {
+        self.take_loop_budget_yield() || self.context.dial_lacks_buffer
+    }
+
     /// Take the flag the last `ready` pass set when it yielded at
     /// `MAX_LOOP_ITERATIONS` with work left (`Context::loop_budget_yielded`).
-    /// The session answers `ProxySession::yielded` with it.
     pub fn take_loop_budget_yield(&mut self) -> bool {
         std::mem::take(&mut self.context.loop_budget_yielded)
     }
@@ -3196,14 +3212,17 @@ impl<
     /// The two buffers of a new stream slot, unless the connection is HTTP/1,
     /// which keeps its only one, or has one to recycle; and the one of an
     /// HTTP/2 backend connection, unless the session is connected to a backend
-    /// already, which the next request most often goes to as well.
+    /// already, which the next request most often goes to as well. One that goes
+    /// elsewhere asks for its buffer when it finds none
+    /// (`Context::dial_lacks_buffer`).
     ///
     /// None once the client is read to the end: only a request takes a buffer.
     /// A frontend that stops reading, for want of room in a stream or in its
     /// output, keeps its READABLE event.
     fn buffers_to_serve(&self, http2_backends: bool) -> usize {
+        let dial_waits = self.context.dial_lacks_buffer;
         if !self.frontend.readiness().event.is_readable() {
-            return 0;
+            return usize::from(dial_waits);
         }
         let new_slot = matches!(self.frontend, Connection::H2(_))
             && !self
@@ -3211,7 +3230,8 @@ impl<
                 .streams
                 .iter()
                 .any(|stream| stream.state == StreamState::Recycle);
-        2 * usize::from(new_slot) + usize::from(http2_backends && self.router.backends.is_empty())
+        let new_backend = dial_waits || http2_backends && self.router.backends.is_empty();
+        2 * usize::from(new_slot) + usize::from(new_backend)
     }
 }
 
@@ -3883,6 +3903,13 @@ impl<
         // yields to the event loop instead of closing (sozu-proxy/sozu#1906).
         let bytes_moved_at_entry = self.context.stream_bytes_moved();
         self.context.loop_budget_yielded = false;
+        // Whether the worker made what room it could before this pass: for the
+        // request that waited for a buffer, or for the first one of an HTTP/1.1
+        // client (`Self::buffers_to_serve`). A request does not wait after that.
+        let mut room_was_made = std::mem::take(&mut self.context.dial_lacks_buffer)
+            || matches!(self.frontend, Connection::H1(_))
+                && self.frontend.readiness().event.is_readable()
+                && self.router.backends.is_empty();
 
         // A linger decided outside this function (a timeout, a soft stop)
         // releases at the next pass; see the call after the frontend write.
@@ -4594,7 +4621,10 @@ impl<
 
             let context = &mut self.context;
             let mut dirty = false;
-            while let Some(stream_id) = context.pending_links.pop_front() {
+            // The requests behind one that waits for a buffer wait with it.
+            while !context.dial_lacks_buffer
+                && let Some(stream_id) = context.pending_links.pop_front()
+            {
                 let Some(stream) = context.streams.get(stream_id) else {
                     continue;
                 };
@@ -4646,6 +4676,7 @@ impl<
                 let view = router::RoutingView::new(proxy_ref.clusters(), proxy_ref.kind())
                     .with_backend_retired(&retired)
                     .with_max_connection_attempts(max_connection_attempts);
+                let mut lacks_buffer = false;
                 match self
                     .router
                     .plan_connect(stream_id, context, &view)
@@ -4682,6 +4713,14 @@ impl<
                     })
                     .and_then(|plan| match plan {
                         router::ConnectPlan::Attached => Ok(()),
+                        // Asked before the dial: a connection without a buffer
+                        // would be closed as soon as the backend accepts it.
+                        router::ConnectPlan::Dial { h2: true, .. }
+                            if context.buffers.checkout().is_none() =>
+                        {
+                            lacks_buffer = true;
+                            Err(BackendConnectionError::MaxBuffers)
+                        }
                         router::ConnectPlan::Dial {
                             cluster_id,
                             h2,
@@ -4700,6 +4739,8 @@ impl<
                         ),
                     }) {
                     Ok(_) => {
+                        // The next request may wait for its own buffer.
+                        room_was_made = false;
                         if let Connection::H2(h2) = &mut self.frontend
                             && h2.core.idle_covers_dials
                         {
@@ -4721,6 +4762,22 @@ impl<
                         }
                         let state = context.streams[stream_id].state;
                         context.debug.push(DebugEvent::CC(stream_id, state));
+                    }
+                    // The sessions of silent clients may hold the buffer that this
+                    // request needs, and only the worker can close them: go back to
+                    // it, once. No backend was dialled, so the attempt does not count.
+                    Err(error) if lacks_buffer && !room_was_made => {
+                        let stream = &mut context.streams[stream_id];
+                        debug!(
+                            "{} no buffer for a connection to the backend, waiting for the worker to make room",
+                            log_module_context!(stream.context)
+                        );
+                        debug_assert_eq!(stream.state, StreamState::Link);
+                        debug_assert!(stream.attempts > 0, "it was planned without an attempt");
+                        stream.attempts -= 1;
+                        context.pending_links.push_front(stream_id);
+                        context.dial_lacks_buffer = true;
+                        context.debug.push(DebugEvent::CCF(stream_id, error));
                     }
                     Err(error) => {
                         trace!("{} Connection error: {}", log_module_context!(), error);
@@ -4938,7 +4995,7 @@ impl<
                 // Every routing error arm sets a default answer, or for a
                 // silent close an errored empty one, moving the stream out of
                 // Link state, except a failed `connect(2)`, which re-queues it
-                // above for another backend.
+                // above for another backend, and a missing buffer, the first time.
             }
             if !dirty || budget_extra_pass {
                 break;
@@ -5768,12 +5825,14 @@ impl<
         // invited, and skips the final GOAWAY `ConnectionH2::finalize_write`
         // sends once the stream is done (sozu-proxy/sozu#1647). So does closing
         // in the middle of a frame that is dropped: that GOAWAY comes behind it.
+        // Over HTTP/1.1, a request in `StreamState::Link` waits for a buffer
+        // (`Context::dial_lacks_buffer`), and has its answer on the next turn.
         let front_is_h2 = matches!(self.frontend, Connection::H2(_));
         let mut can_stop =
             !self.frontend.peer_header_block_in_progress() && !self.frontend.is_discarding();
         for stream in &mut self.context.streams {
             match stream.state {
-                StreamState::Linked(_) => {
+                StreamState::Link | StreamState::Linked(_) => {
                     // An HTTP/1.1 response still to come announces the close
                     // (`Connection: close`, in `HttpContext::on_response_headers`
                     // of `crates/proto/src/protocol/kawa_h1/editor.rs`), and the
@@ -5782,9 +5841,6 @@ impl<
                     if !front_is_h2 {
                         stream.context.closing = true;
                     }
-                    can_stop = false;
-                }
-                StreamState::Link if front_is_h2 => {
                     can_stop = false;
                 }
                 StreamState::Unlinked => {

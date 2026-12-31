@@ -379,9 +379,13 @@ an upload for want of room reads on when its backend takes some of it, and finds
 the client's next stream behind. `Worker::serve` makes room the same way for a
 session that runs after a yield or a timeout. A session that needs no more
 buffers, such as an HTTP/1.1 one whose backends speak HTTP/1.1, is never held
-back. Room is made for one request at a time: of the streams that an HTTP/2
-client opens in one segment, those behind the first can still be refused with
-`REFUSED_STREAM`, which the client may send again.
+back. Nor is one that is connected to a backend already, since its next request
+most often goes there too. When that request needs an HTTP/2 connection to another
+backend and the pool has no buffer for it, the session yields, and the request is
+served on the next turn, once `Worker::serve` has made room
+(`Context::dial_lacks_buffer`). Room is made for one request at a time: of the
+streams that an HTTP/2 client opens in one segment, those behind the first can
+still be refused with `REFUSED_STREAM`, which the client may send again.
 
 When the worker gives up on a connection for want of room
 (`SessionManager::refuse_a_session`), the accept gate closes

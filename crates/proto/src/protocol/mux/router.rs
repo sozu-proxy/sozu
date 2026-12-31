@@ -881,8 +881,10 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
         // reset in `ConnectionH1::handle_write`), and a stream only comes back to
         // `Link` after an attempt that routed it: every routing error ends in
         // a default answer (`Mux::ready_inner`), and a failed `connect(2)`
-        // fails after routing.
-        let retried = stream.attempts > 0;
+        // fails after routing. An attempt that stopped for want of a buffer is
+        // not counted (`Context::dial_lacks_buffer`), but it leaves the cluster
+        // it was routed to, which no request starts with either.
+        let retried = stream.attempts > 0 || stream.context.cluster_id.is_some();
         stream.attempts += 1;
         // A copy of the request belongs to the attempt that armed it
         // (`ConnectionH1::start_stream`). A pooled connection lost before it

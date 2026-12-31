@@ -757,6 +757,22 @@ StreamState:     Idle  → Link → Linked(Token) → Unlinked → Recycle
   (`h2.rs`) and `test_requests_past_the_stream_limit_of_a_backend_go_elsewhere`
   (`crates/testing/e2e/src/tests/h2_backend_stream_limit_tests.rs`).
 
+  A new H2 connection takes a buffer of the worker's pool, and the plan to dial
+  looks for it first. The sessions of silent clients may hold the last ones, and
+  only the worker can close them, between two passes. The request therefore stays
+  at the head of `pending_links`, in `Link`, the ones behind it wait too, and the
+  pass sets `Context::dial_lacks_buffer`: the session yields (`Mux::yielded`) and
+  asks for one buffer (`Mux::buffers_to_serve`), so `Worker::serve` makes room
+  before it runs the next pass. A request waits once, takes nothing from
+  `max_connection_attempts`, and is answered 503 if there is no buffer even so.
+  This is the one case where `Link` outlives a pass, so a soft stop waits for it
+  over HTTP/1.1 as well (`Mux::shutting_down_inner`). The first request of an
+  HTTP/1.1 client does not wait: the worker makes room for it before the pass that
+  reads it. Pinned by the tests of `silent_connection_tests`
+  (`crates/proto/src/server.rs`), such as
+  `a_request_for_another_backend_gets_a_buffer_of_silent_sessions` and
+  `each_stream_of_a_client_gets_a_buffer_of_silent_sessions_for_its_backend`.
+
   The pool scan matches a connection by the cluster id in its
   `Position::Client`, and skips one whose backend has left the configuration.
   A cluster id outlives `RemoveCluster` followed by `AddCluster` of the same
