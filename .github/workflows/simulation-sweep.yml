@@ -141,6 +141,7 @@ jobs:
           # The seed says how long a scenario is: these have no steps.
           - {package: sozu-differential, harness: http1_on_both, knob: HTTP1_ON_BOTH, seeds: 1200, steps: 0}
           - {package: sozu-differential, harness: https1_on_both, knob: HTTPS1_ON_BOTH, seeds: 1200, steps: 0}
+          - {package: sozu-differential, harness: http2_on_both, knob: HTTP2_ON_BOTH, seeds: 2400, steps: 0}
           - {package: sozu-differential, harness: tcp_on_both, knob: TCP_ON_BOTH, seeds: 2400, steps: 0}
           # A seed is a network here, and each conversation is played over all of them.
           - {package: sozu-differential, harness: conversations, knob: CONVERSATION, seeds: 100, steps: 0}

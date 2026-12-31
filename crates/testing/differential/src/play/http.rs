@@ -16,7 +16,7 @@ use super::{Ear, Ending, Mouth, Shared, Side, Stream, Tally, World, speech, talk
 use crate::scenario::{Body, Client, Exchange, Expects, Fault, Framing, Host, Leave, Pace};
 
 /// The name of the host that `client` asks for.
-fn host(host: Host, client: usize) -> String {
+pub(super) fn host(host: Host, client: usize) -> String {
     match host {
         Host::Served => SERVED.to_owned(),
         Host::Refused => refused(client),
@@ -53,7 +53,7 @@ enum Rest {
 }
 
 /// The tag of the body of a request. The one of its answer comes next.
-fn tag(client: usize, exchange: usize) -> u8 {
+pub(super) fn tag(client: usize, exchange: usize) -> u8 {
     (client * 32 + exchange * 2) as u8
 }
 
@@ -458,7 +458,7 @@ fn body(body: Body, tag: u8, fields: &mut Vec<(&str, String)>) -> Vec<u8> {
 
 const PADDING: &str = "x-padding";
 
-fn padding(size: usize) -> Option<(&'static str, String)> {
+pub(super) fn padding(size: usize) -> Option<(&'static str, String)> {
     (size > 0).then(|| (PADDING, "x".repeat(size)))
 }
 
@@ -467,7 +467,7 @@ fn head_of(status: &str, fields: &[(&str, String)]) -> Vec<u8> {
 }
 
 /// The client and the exchange that a target names.
-fn numbers(target: &str) -> (usize, usize) {
+pub(super) fn numbers(target: &str) -> (usize, usize) {
     let mut numbers = target
         .trim_start_matches('/')
         .split('/')
@@ -476,7 +476,7 @@ fn numbers(target: &str) -> (usize, usize) {
     (next(), next())
 }
 
-fn words(head: &Head) -> String {
+pub(super) fn words(head: &Head) -> String {
     let mut words = head.start.join(" ");
     for (name, value) in &head.fields {
         let value = match name.as_str() {

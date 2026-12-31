@@ -16,15 +16,16 @@ use sozu_command_lib::proto::command::{HardStop, ResponseStatus, SoftStop, reque
 use super::talk::{PROXY_HEADER, read_proxy_header};
 use super::{
     Ear, Ending, LAST_ACCEPT, Listener, Mouth, Side, Worker, World,
+    frames::Frames,
     wire::{self, Refusal},
 };
 use crate::{
-    conversation::{Conversation, Does, Expected, Front, Halt, Step, Who},
+    conversation::{Act, Conversation, Does, Expected, Front, Halt, Step, Who},
     scenario::{Pace, Tls},
 };
 
 /// How long a peer that writes in pieces waits between two of them.
-const BETWEEN_PIECES: Duration = Duration::from_millis(1);
+pub(super) const BETWEEN_PIECES: Duration = Duration::from_millis(1);
 
 /// The same, for one that writes until the worker has enough.
 const UNTIL_A_CLOSE: Duration = Duration::from_millis(20);
@@ -44,15 +45,17 @@ struct Stage<'a, P: LocalProviders, W> {
 }
 
 /// The side of a connection that a peer reads.
-struct Listens<'a, P: LocalProviders> {
-    ear: Ear<'a, P>,
+pub(super) struct Listens<'a, P: LocalProviders> {
+    pub(super) ear: Ear<'a, P>,
     /// What came, and that no step read.
     held: Vec<u8>,
+    /// The same for a peer that speaks HTTP/2, where `held` is empty.
+    pub(super) frames: Option<Frames>,
     ending: Option<Ending>,
 }
 
 /// Why a conversation cannot go on.
-type Failure = String;
+pub(super) type Failure = String;
 
 /// Play `conversation`, and give the worker back if it still runs.
 pub async fn play<P: LocalProviders, W: Worker>(
@@ -64,7 +67,13 @@ pub async fn play<P: LocalProviders, W: Worker>(
     let stage = Stage {
         world,
         listener,
-        greets: matches!(conversation.front, Front::Https).then(Tls::default),
+        greets: matches!(conversation.front, Front::Https).then(|| {
+            let mut tls = Tls::default();
+            if conversation.speaks_http2 {
+                tls.offer.protocols = vec!["h2"];
+            }
+            tls
+        }),
         worker: RefCell::new(Some(worker)),
         was_cut: Cell::new(false),
         ears: RefCell::default(),
@@ -174,6 +183,7 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
         let listens = Listens {
             ear,
             held: Vec::new(),
+            frames: None,
             ending: None,
         };
         self.ears.borrow_mut().insert(who, listens);
@@ -253,6 +263,27 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
                 let (listens, mouth) = (self.listens(who)?, self.mouth(who)?);
                 wire::reset(listens.ear, mouth);
                 self.world.say(&who.name(), "resets");
+                Ok(())
+            }
+            Does::Acts(stream, act) => {
+                let (mut listens, mut mouth) = (self.listens(who)?, self.mouth(who)?);
+                if listens.frames.is_none() {
+                    let (settings, style) = match act {
+                        Act::Speaks(settings, style) => (*settings, *style),
+                        _ => Default::default(),
+                    };
+                    let (side, is_secure) = match who {
+                        Who::Client(_) => (Side::Client, self.greets.is_some()),
+                        Who::Backend(_) => (Side::Backend, false),
+                    };
+                    listens.frames = Some(Frames::new(side, is_secure, settings, style));
+                }
+                let heard = listens.act(&mut mouth, *stream, act).await;
+                self.ears.borrow_mut().insert(who, listens);
+                self.mouths.borrow_mut().insert(who, mouth);
+                if let Some(heard) = heard? {
+                    self.world.say(&who.name(), heard);
+                }
                 Ok(())
             }
             _ => {
@@ -337,6 +368,17 @@ impl<P: LocalProviders> Listens<'_, P> {
                 self.held.drain(..bytes.len());
                 Ok(format!("{} bytes, as expected", bytes.len()))
             }
+            Does::HearsUpTo(bytes) => {
+                let is_there = |held: &[u8]| held.windows(bytes.len()).position(|its| its == bytes);
+                let at = loop {
+                    match is_there(&self.held) {
+                        Some(at) => break at,
+                        None => self.more().await?,
+                    }
+                };
+                self.held.drain(..at + bytes.len());
+                Ok(format!("{} bytes, as expected, behind others", bytes.len()))
+            }
             Does::HearsSomething => {
                 while self.held.is_empty() {
                     self.more().await?;
@@ -353,14 +395,23 @@ impl<P: LocalProviders> Listens<'_, P> {
             }
             Does::HearsNothingFor(time) | Does::HearsNoByteFor(time) => {
                 let world = self.ear.world;
-                let more = world.providers.time().timeout(*time, self.more()).await;
-                match (more, self.held.is_empty()) {
+                // What a side acknowledges by itself is nothing.
+                let more = async {
+                    while self.held.is_empty() && self.frames.as_ref().is_none_or(Frames::is_empty)
+                    {
+                        self.more().await?;
+                    }
+                    Ok(())
+                };
+                let more = world.providers.time().timeout(*time, more).await;
+                let (_, left) = self.left();
+                match (more, left.is_empty()) {
                     (Err(_), true) => Ok(format!("nothing for {time:?}")),
                     (Ok(Err(_)), true) if matches!(does, Does::HearsNoByteFor(_)) => {
                         Ok(format!("nothing for {time:?}"))
                     }
                     (Ok(Err(why)), _) => Err(why),
-                    _ => Err(format!("hears {:?}", String::from_utf8_lossy(&self.held))),
+                    _ => Err(format!("hears {left:?}")),
                 }
             }
             Does::HearsAPage => {
@@ -377,16 +428,16 @@ impl<P: LocalProviders> Listens<'_, P> {
             }
             Does::HearsTheEnd | Does::HearsAReset | Does::HearsAClose | Does::HearsTheAlert(_) => {
                 while self.more().await.is_ok() {}
-                if !self.held.is_empty() {
-                    let surplus: String = String::from_utf8_lossy(&self.held).into_owned();
-                    let surplus: String = surplus.chars().take(200).collect();
+                let (goodbyes, left) = self.left();
+                if !left.is_empty() {
+                    let surplus: String = left.chars().take(200).collect();
                     return Err(format!("hears {surplus:?} before the end"));
                 }
                 let ending = self.ending.expect("it ended");
                 match (does, ending) {
-                    (Does::HearsAClose, _) => Ok("a close".to_owned()),
+                    (Does::HearsAClose, _) => Ok(goodbyes + "a close"),
                     (Does::HearsTheEnd, Ending::End) | (Does::HearsAReset, Ending::Reset) => {
-                        Ok(ending.to_string())
+                        Ok(goodbyes + &ending.to_string())
                     }
                     (Does::HearsTheAlert(its), Ending::Alert(alert)) if *its == alert => {
                         Ok(ending.to_string())
@@ -398,14 +449,33 @@ impl<P: LocalProviders> Listens<'_, P> {
         }
     }
 
+    /// What came and no step heard, in words, behind the goodbyes of HTTP/2 there.
+    fn left(&mut self) -> (String, String) {
+        match &mut self.frames {
+            Some(frames) => {
+                let (goodbyes, left) = frames.is_left();
+                (goodbyes, left.join(", "))
+            }
+            None => (
+                String::new(),
+                String::from_utf8_lossy(&self.held).into_owned(),
+            ),
+        }
+    }
+
     /// Hold more bytes.
-    async fn more(&mut self) -> Result<(), Failure> {
+    pub(super) async fn more(&mut self) -> Result<(), Failure> {
         let heard = match self.ending {
             Some(ending) => Err(ending),
             None => self.ear.hear().await,
         };
         match heard {
-            Ok(bytes) => self.held.extend_from_slice(bytes),
+            Ok(bytes) => {
+                self.held.extend_from_slice(bytes);
+                if let Some(frames) = &mut self.frames {
+                    frames.receive(&mut self.held)?;
+                }
+            }
             Err(ending) => {
                 self.ending = Some(ending);
                 let held: String = String::from_utf8_lossy(&self.held)
@@ -420,7 +490,7 @@ impl<P: LocalProviders> Listens<'_, P> {
 }
 
 impl Expected {
-    fn check(&self, head: &str) -> Result<(), Failure> {
+    pub(super) fn check(&self, head: &str) -> Result<(), Failure> {
         let is_there = |line: &str| head.split("\r\n").any(|its| its == line);
         let has = |name: &str| {
             let names = head

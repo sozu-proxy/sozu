@@ -17,6 +17,7 @@
 //! A [`Conversation`] is a scenario that is written instead of drawn, for a case that
 //! matters by itself: `tests/conversations/` holds those that the parity matrix names.
 
+mod calls;
 mod campaign;
 mod certificates;
 pub mod conversation;
@@ -27,6 +28,7 @@ mod play;
 mod record;
 mod scenario;
 
+pub use calls::{Call, Caller, Calls, Content, Habits, Mishap, Parts, Reply, Speaks};
 pub use campaign::{Campaign, play_conversations};
 pub use certificates::{Certificate, OTHER, SERVED};
 pub use conversation::Conversation;

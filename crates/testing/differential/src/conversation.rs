@@ -5,7 +5,13 @@ use std::time::Duration;
 
 use rustls::AlertDescription;
 use sozu_command_lib::proto::command::{SocketAddress, request::RequestType};
-use sozu_sim::tls::{Offer, TlsClient};
+use sozu_sim::{
+    peer::{
+        Chat,
+        http2::{Settings, Style},
+    },
+    tls::{Offer, TlsClient},
+};
 
 use crate::scenario::{Goodbye, Proxied, Timeouts, Tls};
 
@@ -22,6 +28,10 @@ pub struct Conversation {
     /// What `ci/parity/behaviours/` calls it.
     pub name: &'static str,
     pub(crate) front: Front,
+    /// Whether clients say so in the handshake of TLS, and the listener takes them without it.
+    pub(crate) speaks_http2: bool,
+    /// Whether the backends do.
+    pub(crate) is_served_in_http2: bool,
     pub(crate) timeouts: Timeouts,
     /// What changes in the configuration of the worker.
     pub(crate) change: fn(&mut RequestType),
@@ -57,6 +67,8 @@ pub fn http(name: &'static str, steps: Vec<Step>) -> Conversation {
     Conversation {
         name,
         front: Front::Http,
+        speaks_http2: false,
+        is_served_in_http2: false,
         timeouts: Timeouts {
             front: 60,
             back: 30,
@@ -75,6 +87,23 @@ pub fn https(name: &'static str, steps: Vec<Step>) -> Conversation {
     Conversation {
         front: Front::Https,
         ..http(name, steps)
+    }
+}
+
+/// A conversation with clients that speak HTTP/2 without TLS. What they do is said by
+/// [`Who::on`], and one that never does it speaks HTTP/1.1.
+pub fn http2(name: &'static str, steps: Vec<Step>) -> Conversation {
+    Conversation {
+        speaks_http2: true,
+        ..http(name, steps)
+    }
+}
+
+/// The same over TLS, where the client offers nothing else.
+pub fn https2(name: &'static str, steps: Vec<Step>) -> Conversation {
+    Conversation {
+        front: Front::Https,
+        ..http2(name, steps)
     }
 }
 
@@ -100,6 +129,12 @@ impl Conversation {
     /// Behind `step`.
     pub fn after(mut self, step: Step) -> Self {
         self.steps.insert(0, step);
+        self
+    }
+
+    /// With backends that speak HTTP/2.
+    pub fn served_in_http2(mut self) -> Self {
+        self.is_served_in_http2 = true;
         self
     }
 
@@ -189,6 +224,8 @@ pub enum Does {
     SendsUntilAClose(usize),
     HearsHead(Expected),
     Hears(Vec<u8>),
+    /// These, and all that comes before them.
+    HearsUpTo(Vec<u8>),
     /// At least one byte, and what comes with it.
     HearsSomething,
     /// Everything until the end of the stream.
@@ -214,6 +251,174 @@ pub enum Does {
     /// It writes a record that nobody can open.
     SaysNonsense,
     Resets,
+    /// Something of HTTP/2, on this stream, or on the whole connection (0).
+    Acts(u32, Act),
+}
+
+/// What a peer that speaks HTTP/2 does. It acknowledges what it has to at its next step.
+#[derive(Clone, Debug)]
+pub enum Act {
+    /// It says this first. Without it, it says the defaults.
+    Speaks(Settings, Style),
+    /// From now on it writes so many bytes, a pause, and so on.
+    Dribbles(usize),
+    /// It writes a head: the words of the first line that HTTP/1.1 has, the fields, and
+    /// whether nothing follows.
+    Head([&'static str; 3], Vec<(&'static str, String)>, bool),
+    /// It writes a piece of a body, and the trailers behind the last one, as the windows allow.
+    Body(Vec<u8>, Option<Vec<(&'static str, String)>>),
+    /// The same, for as long as the worker lets it.
+    BodyUntilAClose(Vec<u8>),
+    HearsHead(Expected),
+    /// The next bytes of a body. It opens a window that is used up when more have to come.
+    HearsBody(Vec<u8>),
+    /// The end of a message, with these trailers.
+    HearsTheEnd(Vec<(&'static str, &'static str)>),
+    /// A body that Sōzu writes itself, and the end.
+    HearsAPage,
+    /// Why the other side gives up on a stream (`RST_STREAM`).
+    HearsAReset(u32),
+    /// The last stream that the other side looks at, and why (`GOAWAY`).
+    HearsGoAway(u32, u32),
+    Resets(u32),
+    GoesAway(u32, u32),
+    /// It has a window hold at least so many bytes.
+    Opens(u32),
+    /// It says something else.
+    Chats(Chat),
+    /// It hears that the other side read all that it wrote.
+    IsRead,
+}
+
+/// Who takes a step on a stream.
+#[derive(Clone, Copy, Debug)]
+pub struct On {
+    who: Who,
+    stream: u32,
+}
+
+impl On {
+    pub fn does(self, act: Act) -> Step {
+        Step::Peer(self.who, Does::Acts(self.stream, act))
+    }
+
+    /// Ask for the target of `line`, which starts with a method, with no body.
+    pub fn asks(self, line: &'static str) -> Step {
+        self.asks_with(line, &[], true)
+    }
+
+    /// The same with these fields. `is_all` says that no body follows.
+    pub fn asks_with(
+        self,
+        line: &'static str,
+        fields: &[(&'static str, &str)],
+        is_all: bool,
+    ) -> Step {
+        let (method, target) = line.split_once(' ').expect("a method and a target");
+        let mut all = vec![("host", "served")];
+        all.extend(fields);
+        self.head([method, target, "HTTP/1.1"], &all, is_all)
+    }
+
+    /// Answer with `status`, and no body.
+    pub fn answers(self, status: &'static str) -> Step {
+        self.answers_with(status, &[], true)
+    }
+
+    pub fn answers_with(
+        self,
+        status: &'static str,
+        fields: &[(&'static str, &str)],
+        is_all: bool,
+    ) -> Step {
+        self.head(["HTTP/1.1", status, ""], fields, is_all)
+    }
+
+    fn head(self, start: [&'static str; 3], fields: &[(&'static str, &str)], is_all: bool) -> Step {
+        let owned = |(name, value): &(&'static str, &str)| (*name, (*value).to_owned());
+        self.does(Act::Head(start, fields.iter().map(owned).collect(), is_all))
+    }
+
+    /// Write a piece of a body.
+    pub fn sends(self, bytes: impl Into<Vec<u8>>) -> Step {
+        self.does(Act::Body(bytes.into(), None))
+    }
+
+    /// Write the last one.
+    pub fn ends_with(self, bytes: impl Into<Vec<u8>>) -> Step {
+        self.ends_with_trailers(bytes, &[])
+    }
+
+    /// Write `bytes`, up to a close by the worker that comes before the last of them, or not.
+    pub fn sends_until_a_close(self, bytes: impl Into<Vec<u8>>) -> Step {
+        self.does(Act::BodyUntilAClose(bytes.into()))
+    }
+
+    pub fn ends_with_trailers(
+        self,
+        bytes: impl Into<Vec<u8>>,
+        trailers: &[(&'static str, &str)],
+    ) -> Step {
+        let owned = |(name, value): &(&'static str, &str)| (*name, (*value).to_owned());
+        let trailers = trailers.iter().map(owned).collect();
+        self.does(Act::Body(bytes.into(), Some(trailers)))
+    }
+
+    /// Hear a head that starts with `start`: `GET /`, or `HTTP/2 200`.
+    pub fn hears_head(self, start: &'static str) -> Step {
+        self.hears_head_with(start, &[], &[])
+    }
+
+    /// The same with the lines `with`, whose names are in lower case, and none of the fields
+    /// `without`.
+    pub fn hears_head_with(
+        self,
+        start: &'static str,
+        with: &[&'static str],
+        without: &[&'static str],
+    ) -> Step {
+        self.does(Act::HearsHead(Expected {
+            start,
+            with: with.to_vec(),
+            without: without.to_vec(),
+        }))
+    }
+
+    /// Hear the next bytes of a body.
+    pub fn hears(self, bytes: impl Into<Vec<u8>>) -> Step {
+        self.does(Act::HearsBody(bytes.into()))
+    }
+
+    /// Hear that nothing more comes.
+    pub fn hears_the_end(self) -> Step {
+        self.does(Act::HearsTheEnd(Vec::new()))
+    }
+
+    pub fn hears_a_page(self) -> Step {
+        self.does(Act::HearsAPage)
+    }
+
+    pub fn hears_a_reset(self, code: u32) -> Step {
+        self.does(Act::HearsAReset(code))
+    }
+
+    pub fn resets(self, code: u32) -> Step {
+        self.does(Act::Resets(code))
+    }
+
+    /// Let the other side send `size` bytes.
+    pub fn opens(self, size: u32) -> Step {
+        self.does(Act::Opens(size))
+    }
+
+    /// Write `bytes`, which `to` hears at the same time, and end the message.
+    pub fn ends_with_to(self, to: On, bytes: impl Into<Vec<u8>>) -> Step {
+        let bytes = bytes.into();
+        both(
+            vec![self.ends_with(bytes.clone())],
+            vec![to.hears(bytes), to.hears_the_end()],
+        )
+    }
 }
 
 impl Does {
@@ -236,6 +441,44 @@ pub struct Expected {
 }
 
 impl Who {
+    /// On this stream of HTTP/2.
+    pub fn on(self, stream: u32) -> On {
+        On { who: self, stream }
+    }
+
+    /// Speak HTTP/2 with these settings, in that style.
+    pub fn speaks(self, settings: Settings, style: Style) -> Step {
+        self.on(0).does(Act::Speaks(settings, style))
+    }
+
+    /// Write `size` bytes at a time from now on.
+    pub fn dribbles(self, size: usize) -> Step {
+        self.on(0).does(Act::Dribbles(size))
+    }
+
+    /// Look at no stream above `last` (`GOAWAY`).
+    pub fn goes_away(self, last: u32, code: u32) -> Step {
+        self.on(0).does(Act::GoesAway(last, code))
+    }
+
+    pub fn hears_go_away(self, last: u32, code: u32) -> Step {
+        self.on(0).does(Act::HearsGoAway(last, code))
+    }
+
+    /// Let the other side send `size` bytes on all of its streams.
+    pub fn opens(self, size: u32) -> Step {
+        self.on(0).opens(size)
+    }
+
+    pub fn chats(self, words: Chat) -> Step {
+        self.on(0).does(Act::Chats(words))
+    }
+
+    /// Hear that the other side read everything (`PING`).
+    pub fn is_read(self) -> Step {
+        self.on(0).does(Act::IsRead)
+    }
+
     /// Connect, and nothing else: over TLS, what it sends next is no record.
     pub fn connects(self) -> Step {
         Step::Peer(self, Does::Connects)
@@ -322,6 +565,11 @@ impl Who {
     /// Read as many bytes, which have to be the same.
     pub fn hears(self, bytes: impl Into<Vec<u8>>) -> Step {
         Step::Peer(self, Does::Hears(bytes.into()))
+    }
+
+    /// Read whatever comes, until `bytes` did.
+    pub fn hears_up_to(self, bytes: impl Into<Vec<u8>>) -> Step {
+        Step::Peer(self, Does::HearsUpTo(bytes.into()))
     }
 
     /// Read some bytes, whatever they are.

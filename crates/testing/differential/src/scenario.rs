@@ -10,7 +10,10 @@ use rustls::{
 use sozu_command_lib::proto::command::ListenerType;
 use sozu_sim::tls::Offer;
 
-use crate::conversation::{Conversation, Does, Front, Refused};
+use crate::{
+    calls::{self, Calls},
+    conversation::{Conversation, Does, Front, Refused},
+};
 
 /// What clients and backends do, and the patience of the worker.
 ///
@@ -55,19 +58,33 @@ pub struct Timeouts {
 #[derive(Clone, Debug)]
 pub enum Traffic {
     Http(Vec<Client>),
+    /// One side of the worker speaks HTTP/2 at least.
+    Http2(Calls),
     Tcp(Proxied, Vec<(Talk, Paces)>),
     /// No seed drew it. It only draws the network.
     Written(Conversation),
 }
 
 impl Traffic {
+    /// Whether somebody speaks HTTP/2.
+    pub(crate) fn has_http2(&self) -> bool {
+        match self {
+            Traffic::Http2(_) => true,
+            Traffic::Written(its) => its.speaks_http2 || its.is_served_in_http2,
+            Traffic::Http(_) | Traffic::Tcp(..) => false,
+        }
+    }
+
     /// What the worker listens for.
     pub(crate) fn listener(&self) -> ListenerType {
         match self {
             Traffic::Http(clients) if clients.iter().any(|its| its.tls.is_some()) => {
                 ListenerType::Https
             }
-            Traffic::Http(_) => ListenerType::Http,
+            Traffic::Http2(calls) if calls.callers.iter().any(|its| its.tls.is_some()) => {
+                ListenerType::Https
+            }
+            Traffic::Http(_) | Traffic::Http2(_) => ListenerType::Http,
             Traffic::Tcp(..) => ListenerType::Tcp,
             Traffic::Written(conversation) => match conversation.front {
                 Front::Http => ListenerType::Http,
@@ -315,6 +332,21 @@ impl Scenario {
         scenario
     }
 
+    /// HTTP/2 on one side of the worker at least, one time in two over TLS.
+    pub fn http2(seed: u64) -> Self {
+        let mut rng = Rng::new(seed ^ 0x6832);
+        let mood = match rng.below(10) {
+            0 => Mood::Silent,
+            _ => Mood::Awake,
+        };
+        let is_secure = rng.chance(1, 2);
+        Scenario {
+            seed,
+            timeouts: timeouts(mood == Mood::Silent),
+            traffic: Traffic::Http2(calls::draw(&mut rng, mood, is_secure)),
+        }
+    }
+
     /// `conversation`, over the network that `seed` draws.
     pub fn written(conversation: Conversation, seed: u64) -> Self {
         Scenario {
@@ -327,7 +359,7 @@ impl Scenario {
     fn clients(&self) -> &[Client] {
         match &self.traffic {
             Traffic::Http(clients) => clients,
-            Traffic::Tcp(..) | Traffic::Written(_) => &[],
+            Traffic::Http2(_) | Traffic::Tcp(..) | Traffic::Written(_) => &[],
         }
     }
 
@@ -383,7 +415,7 @@ impl Scenario {
 
 /// What the peers of a scenario are ready to do beside the rest.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Mood {
+pub(crate) enum Mood {
     Awake,
     /// Some go silent. Such a scenario lasts as long as a deadline.
     Silent,
@@ -462,7 +494,7 @@ fn client(rng: &mut Rng, mood: Mood) -> Client {
 }
 
 /// An offer that the worker takes.
-fn tls(rng: &mut Rng) -> Tls {
+pub(crate) fn tls(rng: &mut Rng) -> Tls {
     let groups = [
         vec![NamedGroup::X25519],
         vec![NamedGroup::secp256r1, NamedGroup::X25519],
@@ -608,7 +640,7 @@ fn exchange(rng: &mut Rng) -> Exchange {
 
 /// Most often none. The longest ones fill half a buffer of the worker, so that the next head
 /// is cut at its end.
-fn padding(rng: &mut Rng) -> usize {
+pub(crate) fn padding(rng: &mut Rng) -> usize {
     match rng.below(4) {
         0 => rng.below(8_000) as usize,
         _ => 0,
@@ -628,7 +660,7 @@ fn body(rng: &mut Rng) -> Body {
 
 /// Often around the size of a buffer of the worker (16 KiB), sometimes more than the network
 /// holds.
-fn size(rng: &mut Rng) -> usize {
+pub(crate) fn size(rng: &mut Rng) -> usize {
     let size = match rng.below(8) {
         0 => 0,
         1..=3 => rng.below(2_000),
@@ -662,7 +694,7 @@ fn talk(rng: &mut Rng, least: usize) -> Talk {
     }
 }
 
-fn paces(rng: &mut Rng) -> Paces {
+pub(crate) fn paces(rng: &mut Rng) -> Paces {
     Paces {
         client: pace(rng),
         backend: pace(rng),
@@ -738,6 +770,35 @@ mod tests {
         ];
         for case in of_https {
             assert!(https.contains(case), "no {case} in HTTPS");
+        }
+        let http2 = drawn(Scenario::http2);
+        let of_http2 = [
+            "speaks: Http1",
+            "speaks: Http2(",
+            "served: Http1",
+            "served: Http2(",
+            "tls: Some(",
+            "tls: None",
+            "initial_window: 1,",
+            "starts_alone: true",
+            "padding: Some(",
+            "waits_for_the_last_byte: true",
+            "has_trailers: true",
+            "parts: Ends",
+            "parts: GoesAway",
+            "parts: Resets",
+            "parts: Waits",
+            "mishap: Some(ClientLeaves(",
+            "mishap: Some(ClientLeavesInside(",
+            "mishap: Some(BackendLeaves(",
+            "mishap: Some(BackendLeavesInside(",
+            "mishap: Some(Silence)",
+            "mishap: Some(SilenceInside)",
+            "mishap: Some(BackendIsDone)",
+            "mishap: Some(BackendHangsUp)",
+        ];
+        for case in of_http2 {
+            assert!(http2.contains(case), "no {case} in HTTP/2");
         }
         let tcp = drawn(Scenario::tcp);
         let of_tcp = [

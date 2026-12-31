@@ -19,6 +19,9 @@ use crate::{Conversation, Record, Scenario, mio, moonpool};
 /// How many scenarios play at the same time. Most of them wait for a peer that pauses.
 const AT_ONCE: usize = 6;
 
+/// The same for conversations, which wait for a deadline.
+const CONVERSATIONS_AT_ONCE: usize = 16;
+
 /// A sweep that finds so many failures stops there: they have one cause, and a worker that is
 /// stuck on real sockets takes twenty seconds to show it.
 const ENOUGH_FAILURES: usize = 10;
@@ -67,7 +70,7 @@ impl Campaign {
         assert!(count > 0, "a sweep of no seed proves nothing");
         let seeds = campaign_seeds(seed_base(), count);
         println!("== {}: {count} seeds from {:#x} ==", self.test, seeds[0]);
-        report(at_once(&seeds, |seed| {
+        report(at_once(AT_ONCE, &seeds, |seed| {
             let compared = compare(&(self.draw)(*seed));
             compared.map_err(|why| format!("{}{why}", self.replay(*seed)))
         }));
@@ -124,12 +127,16 @@ impl Campaign {
     }
 }
 
-/// `play` each of `items`, a few at a time, and give what is wrong.
-fn at_once<T: Sync>(items: &[T], play: impl Fn(&T) -> Result<(), String> + Sync) -> Vec<String> {
+/// `play` each of `items`, `most` at a time, and give what is wrong.
+fn at_once<T: Sync>(
+    most: usize,
+    items: &[T],
+    play: impl Fn(&T) -> Result<(), String> + Sync,
+) -> Vec<String> {
     let next = AtomicUsize::new(0);
     let failures = Mutex::new(Vec::new());
     thread::scope(|scope| {
-        for _ in 0..AT_ONCE {
+        for _ in 0..most {
             scope.spawn(|| {
                 while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let Err(why) = play(item) else {
@@ -180,7 +187,7 @@ pub fn play_conversations(conversations: Vec<Conversation>) {
         "== {} conversations over {} networks ==",
         counts.0, counts.1
     );
-    report(at_once(&played, |conversation| {
+    report(at_once(CONVERSATIONS_AT_ONCE, &played, |conversation| {
         let name = conversation.name;
         let replay = |seed: u64| {
             format!(
@@ -277,6 +284,6 @@ mod tests {
             assert!(nightly.contains(&line), "no `{line}` in the workflow");
             found += 1;
         }
-        assert_eq!(found, 4);
+        assert_eq!(found, 5);
     }
 }

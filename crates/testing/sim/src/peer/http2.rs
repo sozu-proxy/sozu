@@ -47,7 +47,7 @@ impl Default for Settings {
 }
 
 /// How one side cuts what it says into frames.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Style {
     /// How much a frame holds at most.
     pub piece: usize,
@@ -60,6 +60,19 @@ pub struct Style {
     pub pauses: bool,
     /// How much padding a DATA frame carries.
     pub padding: Option<u8>,
+}
+
+impl Default for Style {
+    /// As few frames as every peer takes.
+    fn default() -> Self {
+        Style {
+            piece: 16_384,
+            ends_alone: false,
+            starts_alone: false,
+            pauses: false,
+            padding: None,
+        }
+    }
 }
 
 /// How far the message that comes on a stream is.
@@ -109,6 +122,8 @@ struct Block {
 pub struct Http2 {
     /// What it receives.
     kind: Kind,
+    /// What its requests say of the connection.
+    scheme: &'static str,
     /// How many bytes came before `bytes`.
     read: usize,
     bytes: Vec<u8>,
@@ -162,6 +177,7 @@ impl Http2 {
         decoder.set_max_allowed_table_size(4096);
         let mut endpoint = Http2 {
             kind,
+            scheme: "http",
             read: 0,
             bytes: Vec::new(),
             preface: kind == Kind::Request,
@@ -193,6 +209,18 @@ impl Http2 {
         }
         endpoint.announce(settings);
         endpoint
+    }
+
+    /// It asks for `https` targets.
+    pub fn over_tls(mut self) -> Self {
+        self.scheme = "https";
+        self
+    }
+
+    /// Whether a window holds back some of what it says on `stream`.
+    pub fn is_held_back(&self, stream: u32) -> bool {
+        let stream = self.streams.get(&stream);
+        stream.is_some_and(|it| !it.reset && (!it.waiting.is_empty() || (it.ends && !it.done)))
     }
 
     fn announce(&mut self, settings: Settings) {
@@ -665,7 +693,7 @@ impl Endpoint for Http2 {
             Kind::Request => vec![(":status", start[1])],
             Kind::Response => vec![
                 (":method", start[0]),
-                (":scheme", "http"),
+                (":scheme", self.scheme),
                 (":path", start[1]),
             ],
         };
