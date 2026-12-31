@@ -50,10 +50,59 @@ use crate::{
     Protocol, RetrieveClusterError,
     pool::Checkout,
     protocol::{
-        http::{GenericHttpStream, parser::Method},
+        http::{GenericHttpStream, connection_auth::may_bind_connection, parser::Method},
         pipe::WebSocketContext,
     },
 };
+
+/// What one walk over the header lines of a request, as it is forwarded, tells of the
+/// connection it leaves on ([`HttpContext::record_sent_request`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SentFields {
+    /// An `Upgrade` that is not empty. Beside a `Connection` that lists `upgrade`,
+    /// this is `kawa::h1::connection::has_upgrade_fields`.
+    has_upgrade: bool,
+    lists_upgrade: bool,
+    lists_close: bool,
+    lists_keep_alive: bool,
+    /// Credentials that authenticate the connection, or are in doubt
+    /// (`may_bind_connection`).
+    may_bind_connection: bool,
+}
+
+impl SentFields {
+    fn read<'a>(lines: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> Self {
+        let mut fields = Self::default();
+        for (key, val) in lines {
+            if compare_no_case(key, b"connection") {
+                fields.lists_upgrade |= has_list_element(val, b"upgrade");
+                fields.lists_close |= has_list_element(val, b"close");
+                fields.lists_keep_alive |= has_list_element(val, b"keep-alive");
+            } else if compare_no_case(key, b"upgrade") {
+                fields.has_upgrade |= !val.is_empty();
+            } else if compare_no_case(key, b"authorization")
+                || compare_no_case(key, b"proxy-authorization")
+            {
+                fields.may_bind_connection |= may_bind_connection(val);
+            }
+        }
+        fields
+    }
+}
+
+/// Whether a line of `Connection` in `request` lists `close`.
+fn says_close<T: kawa::AsBuffer>(request: &kawa::Kawa<T>) -> bool {
+    lists_field(request, b"connection", |val| {
+        has_list_element(val, b"close")
+    })
+}
+
+fn has_body<T: kawa::AsBuffer>(message: &kawa::Kawa<T>) -> bool {
+    !matches!(
+        message.body_size,
+        kawa::BodySize::Empty | kawa::BodySize::Length(0)
+    )
+}
 
 #[cfg(feature = "opentelemetry")]
 fn parse_traceparent(val: &kawa::Store, buf: &[u8]) -> Option<([u8; 32], [u8; 16])> {
@@ -647,6 +696,20 @@ pub struct HttpContext {
     /// request (`ConnectionH1::end_stream`, `crates/proto/src/protocol/mux/h1.rs`).
     /// Written by `record_upgrade_request` only.
     pub(crate) upgrade_closes_backend: bool,
+    /// What the backend was sent lets it close the connection behind its response,
+    /// which only should say so (RFC 9112 §9.3, §9.6): a `close`, of the client or
+    /// of Sōzu, or an HTTP/1.0 request that does not ask for `keep-alive`. The
+    /// request of another client would be lost there. True whenever
+    /// `upgrade_closes_backend` is. Written by `record_sent_request` only.
+    pub(crate) backend_may_close: bool,
+    /// The request or its response names a scheme that authenticates the
+    /// connection to the backend, or is in doubt (`may_bind_connection`,
+    /// `crates/proto/src/protocol/kawa_h1/connection_auth.rs`): the server may take
+    /// whoever writes there next for this client. Known as soon as the
+    /// request is (`record_sent_request`), since the first request of a client
+    /// can carry its credentials, and whatever the status of the response,
+    /// since a 200 can end the exchange (RFC 4559 §5).
+    pub(crate) authenticates_connection: bool,
     /// The client speaks HTTP/1.0. Its connection closes behind the response
     /// unless it asked for `keep-alive` and can tell where the response ends
     /// (RFC 9112 §9.3), and it is sent neither an interim response nor chunks
@@ -936,7 +999,7 @@ pub struct HttpContext {
     /// `crates/proto/src/protocol/mux/h2.rs`). Request-scoped: `reset` clears it.
     pub backends_unavailable: bool,
     /// The request Sōzu forwarded asked to switch protocols
-    /// (`requests_upgrade`): set through `record_upgrade_request` by
+    /// (`requests_upgrade`): set through `record_sent_request` by
     /// `on_request_headers`, and again by `apply_request_rewrites_and_headers`
     /// (`crates/proto/src/protocol/mux/router.rs`) after operator request-header
     /// edits. `on_response_headers` refuses a 101 unless it is set, so a
@@ -1231,6 +1294,8 @@ impl HttpContext {
             request_has_trailers: false,
             response_has_two_framings: false,
             upgrade_closes_backend: false,
+            backend_may_close: false,
+            authenticates_connection: false,
             client_is_http10: false,
             protocol,
             public_address,
@@ -1281,15 +1346,77 @@ impl HttpContext {
         }
     }
 
-    /// Record whether `request`, as Sōzu forwards it, asks to switch
+    /// Record what `request`, as Sōzu forwards it, means for the connection to
+    /// the backend: the upgrade it asks for (`Self::record_upgrade_request`),
+    /// whether the backend may close behind it (`Self::backend_may_close`), and
+    /// whether it authenticates the connection
+    /// (`Self::authenticates_connection`). Called by `on_request_headers` once
+    /// the h2c strip and the shutdown merge have run, and again by
+    /// `apply_request_rewrites_and_headers` (`crates/proto/src/protocol/mux/router.rs`)
+    /// after operator request-header edits: what an edit removed was not sent.
+    ///
+    /// One walk over the fields, without an allocation, unless the request has
+    /// an upgrade.
+    pub(crate) fn record_sent_request<T: kawa::AsBuffer>(&mut self, request: &mut kawa::Kawa<T>) {
+        let fields = SentFields::read(request.header_lines());
+        self.record_upgrade_request(request, &fields);
+        let is_http10 = matches!(
+            request.detached.status_line,
+            kawa::StatusLine::Request {
+                version: kawa::Version::V10,
+                ..
+            }
+        );
+        self.backend_may_close = fields.lists_close
+            || self.upgrade_closes_backend
+            || (is_http10 && !fields.lists_keep_alive);
+        self.authenticates_connection = fields.may_bind_connection;
+        // Post: a close that was announced is known, whoever announced it.
+        debug_assert!(
+            self.backend_may_close || !says_close(request),
+            "a backend that was told to close may close"
+        );
+        // Post: so are credentials that bind the connection.
+        debug_assert!(
+            self.authenticates_connection
+                || !lists_field(request, b"authorization", may_bind_connection),
+            "the credentials of a request bind its connection before any response"
+        );
+    }
+
+    /// Whether the connection to the backend is for this client alone from now on,
+    /// `request` being what is forwarded on it: a server that keeps who the client
+    /// is with the connection would take the next one for him
+    /// (`Self::authenticates_connection`), and one that ignores the body of a GET, a
+    /// HEAD or a DELETE, to which RFC 9110 §9.3 gives no meaning, leaves it in front
+    /// of the next request (CWE-444). A body that comes with another method, which a
+    /// server can ignore too, is not told apart.
+    ///
+    /// Asked when the request is written: the body of a request in HTTP/2 is not
+    /// known yet when `on_request_headers` runs.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no connection is shared between clients yet")
+    )]
+    pub(crate) fn makes_connection_private<T: kawa::AsBuffer>(
+        &self,
+        request: &kawa::Kawa<T>,
+    ) -> bool {
+        debug_assert_eq!(request.kind, kawa::Kind::Request);
+        debug_assert!(self.method.is_some(), "a forwarded request has a method");
+        let body_may_be_ignored = has_body(request)
+            && matches!(
+                self.method,
+                Some(Method::Get | Method::Head | Method::Delete)
+            );
+        self.authenticates_connection || body_may_be_ignored
+    }
+
+    /// Record whether `request`, of which `fields` was read, asks to switch
     /// protocols (`kawa::h1::connection::requests_upgrade`) and, when it does,
     /// the protocols its `Upgrade` lines offer
     /// (`kawa::h1::connection::record_upgrade_offer`), which a 101 must name
-    /// (`Self::on_response_headers`). Called by `on_request_headers` once
-    /// the h2c strip and the shutdown merge have run, and again by
-    /// `apply_request_rewrites_and_headers` (`crates/proto/src/protocol/mux/router.rs`)
-    /// after operator request-header edits, so a token Sōzu removed or an
-    /// edit replaced is not counted as offered. A request that does not ask
+    /// (`Self::on_response_headers`). A request that does not ask
     /// leaves the offer empty and allocates nothing. Only names a forwarded
     /// 101 could switch to are kept, once each and at most
     /// `MAX_UPGRADE_OFFER_NAMES` of them.
@@ -1304,9 +1431,12 @@ impl HttpContext {
     /// version or at the protocol. A server reads no request behind one that says
     /// `close` (RFC 9112 §9.6), and may still agree to the upgrade: what follows
     /// its 101 is not a request.
-    pub(crate) fn record_upgrade_request(&mut self, request: &mut GenericHttpStream) {
-        // The only walk over the fields of a request that has no upgrade.
-        let has_both_fields = has_upgrade_fields(request);
+    fn record_upgrade_request<T: kawa::AsBuffer>(
+        &mut self,
+        request: &mut kawa::Kawa<T>,
+        fields: &SentFields,
+    ) {
+        let has_both_fields = fields.has_upgrade && fields.lists_upgrade;
         self.upgrade_requested = has_both_fields && requests_upgrade(request);
         self.upgrade_offer.clear();
         if self.upgrade_requested {
@@ -1322,23 +1452,14 @@ impl HttpContext {
             "a request that asks for an upgrade has both of its fields"
         );
 
-        let has_body = !matches!(
-            request.body_size,
-            kawa::BodySize::Empty | kawa::BodySize::Length(0)
-        );
-        let announces_close = has_both_fields && has_body;
+        let announces_close = has_both_fields && has_body(request);
         if announces_close {
             merge_connection_options_into_close(request, false);
         }
         // An edit that takes the `Upgrade` away leaves the close announced
         // before it, unless it takes the `Connection` away too.
-        let says_close = |request: &GenericHttpStream| {
-            lists_field(request, b"connection", |val| {
-                has_list_element(val, b"close")
-            })
-        };
         self.upgrade_closes_backend =
-            announces_close || (self.upgrade_closes_backend && says_close(request));
+            announces_close || (self.upgrade_closes_backend && fields.lists_close);
         // Post: a backend that gets no other request was told so.
         debug_assert!(
             !self.upgrade_closes_backend || says_close(request),
@@ -1754,7 +1875,7 @@ impl HttpContext {
                     } else if compare_no_case(key, b"proxy-connection") {
                         // RFC 9110 §7.6.1 has an intermediary remove it. Some
                         // servers read it as `Connection`, with an `upgrade`
-                        // that `record_upgrade_request` would not see.
+                        // that `record_sent_request` would not see.
                         header.elide();
                     } else if self.elide_client_forwarding_headers
                         && is_client_forwarding_header(key, &self.sozu_id_header)
@@ -2081,7 +2202,7 @@ impl HttpContext {
         // Read after the shutdown merge above, which may have withdrawn the
         // upgrade: what is recorded is what the backend is asked, with the
         // protocols it is offered.
-        self.record_upgrade_request(request);
+        self.record_sent_request(request);
         debug_assert!(
             !(self.closing && self.upgrade_requested),
             "a shutting-down request must never ask for an upgrade"
@@ -2345,6 +2466,7 @@ impl HttpContext {
         // - note a "close" and a "keep-alive" option, and Transfer-Encoding
         //   (HTTP/1.0)
         // - note a Content-Range that does not name the length of the response
+        // - note a challenge that authenticates the backend connection
         // - flag a line `strip_connection_nominated_fields` must rewrite
         let mut announces_close = false;
         let mut asks_keep_alive = false;
@@ -2369,6 +2491,10 @@ impl HttpContext {
                             content_range_length(header.val.data(buf)).is_none_or(|length| {
                                 response.body_size != kawa::BodySize::Length(length)
                             });
+                    } else if compare_no_case(key, b"www-authenticate")
+                        || compare_no_case(key, b"proxy-authenticate")
+                    {
+                        self.authenticates_connection |= may_bind_connection(header.val.data(buf));
                     }
                 }
                 _ => {}
@@ -2808,6 +2934,8 @@ impl HttpContext {
         self.request_has_trailers = false;
         self.response_has_two_framings = false;
         self.upgrade_closes_backend = false;
+        self.backend_may_close = false;
+        self.authenticates_connection = false;
         self.client_is_http10 = false;
         self.sticky_session_found = None;
         // The sticky-session answer is request-scoped (#1822):
@@ -2897,6 +3025,8 @@ impl HttpContext {
                 && !self.request_has_trailers
                 && !self.response_has_two_framings
                 && !self.upgrade_closes_backend
+                && !self.backend_may_close
+                && !self.authenticates_connection
                 && !self.client_is_http10
                 && !self.upgrade_requested
                 && self.upgrade_offer.is_empty(),
@@ -3006,6 +3136,7 @@ mod tests {
     use super::*;
     // The name the assertions below have for it.
     use kawa::field::has_list_element as has_connection_option;
+    use std::cell::Cell;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     /// Helper to create a minimal HttpContext for testing.
@@ -8714,6 +8845,268 @@ mod tests {
             );
             ctx.reset(Ulid::generate());
             assert!(!ctx.upgrade_closes_backend, "the next request");
+        }
+    }
+
+    /// A backend closes behind a request that says `close`, or that is in HTTP/1.0
+    /// and does not ask for `keep-alive`, and only should say so in its response
+    /// (RFC 9112 §9.3, §9.6): `HttpContext::backend_may_close`. Sōzu writes that
+    /// `close` itself when it stops, and behind an upgrade that has a body.
+    ///
+    /// TO SEE THIS RED, in `HttpContext::record_sent_request`, forget one of the three
+    /// reasons; or take the field out of `HttpContext::reset`.
+    #[test]
+    fn what_lets_a_backend_close_is_known_from_the_request() {
+        const UPGRADE: &str = "Upgrade: a\r\nConnection: upgrade\r\n";
+        // (HTTP/1.x, a worker that stops, fields, the backend may close)
+        for (minor, stops, fields, may_close) in [
+            (1, false, "", false),
+            (1, false, "Connection: keep-alive\r\n", false),
+            (1, false, "Connection: X-Close\r\nClose: close\r\n", false),
+            (1, false, UPGRADE, false),
+            (1, false, "Connection: close\r\n", true),
+            (1, false, "Connection: keep-alive, CLOSE\r\n", true),
+            (
+                1,
+                false,
+                "Connection: keep-alive\r\nConnection: Close\r\n",
+                true,
+            ),
+            (1, true, "", true),
+            (1, true, "Connection: keep-alive\r\n", true),
+            (0, false, "", true),
+            (0, false, "Connection: upgrade\r\n", true),
+            (0, false, "Connection: Keep-Alive\r\n", false),
+            (0, false, "Connection: keep-alive, close\r\n", true),
+            (0, true, "Connection: keep-alive\r\n", true),
+        ] {
+            let request = format!("GET / HTTP/1.{minor}\r\nHost: example.com\r\n{fields}\r\n");
+            let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+            let (_, mut ctx) = if stops {
+                parse_closing(&mut pool, kawa::Kind::Request, request.as_bytes())
+            } else {
+                parse_request(&mut pool, request.as_bytes())
+            };
+            assert_eq!(ctx.backend_may_close, may_close, "{stops} {request:?}");
+            assert!(!ctx.upgrade_closes_backend, "premise: {request:?}");
+            ctx.reset(Ulid::generate());
+            assert!(!ctx.backend_may_close, "the next request");
+        }
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        let request = format!(
+            "POST / HTTP/1.1\r\nHost: example.com\r\n{UPGRADE}Content-Length: 5\r\n\r\nhello"
+        );
+        let (_, ctx) = parse_request(&mut pool, request.as_bytes());
+        assert!(ctx.upgrade_closes_backend && ctx.backend_may_close);
+    }
+
+    /// The credentials of `NTLM` and `Negotiate` authenticate the connection to the
+    /// backend (`HttpContext::authenticates_connection`), which is known from the
+    /// request alone, before any response. Every line counts, and only those of the
+    /// fields that hold credentials.
+    ///
+    /// TO SEE THIS RED: in `SentFields::read`, keep the answer of the last line, or read
+    /// `Authorization` alone; or take the field out of `HttpContext::reset`.
+    #[test]
+    fn credentials_that_authenticate_a_connection_are_known_from_the_request() {
+        for (fields, binds) in [
+            ("", false),
+            ("Authorization: Basic dXNlcjpwYXNz\r\n", false),
+            ("Authorization: Bearer NTLM\r\n", false),
+            ("X-Authorization: NTLM abc\r\n", false),
+            ("WWW-Authenticate: NTLM\r\n", false),
+            ("Authorization: NTLM TlRMTVNTUAABAAAA\r\n", true),
+            ("AUTHORIZATION: negotiate YIIJvwYGKwYB==\r\n", true),
+            ("Proxy-Authorization: Ntlm TlRMTVNTUAABAAAA\r\n", true),
+            (
+                "Authorization: NTLM abc\r\nAuthorization: Basic abc\r\n",
+                true,
+            ),
+            (
+                "Authorization: Basic abc\r\nProxy-Authorization: Negotiate abc\r\n",
+                true,
+            ),
+            ("Authorization: Digest username=\"NTLM\r\n", true),
+        ] {
+            let request = format!("GET / HTTP/1.1\r\nHost: example.com\r\n{fields}\r\n");
+            let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+            let (kawa, mut ctx) = parse_request(&mut pool, request.as_bytes());
+            assert_eq!(ctx.authenticates_connection, binds, "{request:?}");
+            assert_eq!(ctx.makes_connection_private(&kawa), binds, "{request:?}");
+            ctx.reset(Ulid::generate());
+            assert!(!ctx.authenticates_connection, "the next request");
+        }
+    }
+
+    /// A response that asks for `NTLM` or `Negotiate`, or that ends their exchange,
+    /// ties the connection too, whatever its status and whatever the request said.
+    ///
+    /// TO SEE THIS RED: in the walk of `HttpContext::on_response_headers`, assign the
+    /// flag instead of adding to it, or read `WWW-Authenticate` alone.
+    #[test]
+    fn a_challenge_that_authenticates_a_connection_is_known_from_the_response() {
+        for (status, fields, binds) in [
+            ("200 OK", "", false),
+            (
+                "401 Unauthorized",
+                "WWW-Authenticate: Basic realm=\"NTLM, Negotiate\"\r\n",
+                false,
+            ),
+            ("401 Unauthorized", "WWW-Authenticate: NTLM\r\n", true),
+            (
+                "401 Unauthorized",
+                "WWW-Authenticate: Negotiate\r\nWWW-Authenticate: Basic realm=\"a\"\r\n",
+                true,
+            ),
+            (
+                "401 Unauthorized",
+                "WWW-Authenticate: Basic realm=\"a\", ntlm\r\n",
+                true,
+            ),
+            (
+                "407 Proxy Authentication Required",
+                "Proxy-Authenticate: negotiate\r\n",
+                true,
+            ),
+            (
+                "200 OK",
+                "WWW-Authenticate: Negotiate oYG2MIGzoAMK\r\n",
+                true,
+            ),
+            (
+                "401 Unauthorized",
+                "WWW-Authenticate: Basic realm=\"a\r\n",
+                true,
+            ),
+        ] {
+            let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n{fields}\r\n");
+            let mut ctx = make_context();
+            edited_response(&mut ctx, response.as_bytes());
+            assert_eq!(ctx.authenticates_connection, binds, "{response:?}");
+        }
+        let mut ctx = make_context();
+        ctx.authenticates_connection = true;
+        edited_response(
+            &mut ctx,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nWWW-Authenticate: Basic realm=\"a\"\r\n\r\n",
+        );
+        assert!(ctx.authenticates_connection, "the request said so");
+    }
+
+    /// Some servers answer a request without its body, and read it as the next request
+    /// (CWE-444). A body has no meaning in a GET, a HEAD or a DELETE (RFC 9110 §9.3): the
+    /// connection that carried one stays with the client
+    /// (`HttpContext::makes_connection_private`).
+    ///
+    /// TO SEE THIS RED: take a method out of the list. A client in HTTP/2 has its own test,
+    /// `the_body_of_a_get_in_http2_makes_its_connection_private`
+    /// (`crates/proto/src/protocol/mux/pkawa.rs`).
+    #[test]
+    fn a_body_that_a_server_may_ignore_makes_its_connection_private() {
+        const BODY: &str = "Content-Length: 5\r\n\r\nhello";
+        const CHUNKED: &str = "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        const EMPTY: &str = "Content-Length: 0\r\n\r\n";
+        for (method, body, is_private) in [
+            ("GET", BODY, true),
+            ("HEAD", BODY, true),
+            ("DELETE", BODY, true),
+            ("GET", CHUNKED, true),
+            ("GET", EMPTY, false),
+            ("DELETE", "\r\n", false),
+            ("POST", BODY, false),
+            ("PUT", CHUNKED, false),
+        ] {
+            let request = format!("{method} / HTTP/1.1\r\nHost: example.com\r\n{body}");
+            let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+            let (kawa, ctx) = parse_request(&mut pool, request.as_bytes());
+            assert_eq!(
+                ctx.makes_connection_private(&kawa),
+                is_private,
+                "{request:?}"
+            );
+            assert!(!ctx.authenticates_connection, "{request:?}");
+        }
+    }
+
+    /// What `HttpContext::record_sent_request` adds to a request costs no allocation, and
+    /// one walk over its fields: every walk asks the storage of the request for its
+    /// bytes, and this one counts them. The assertions of a debug build walk too. One
+    /// that is added goes in the count here, and nothing else does.
+    ///
+    /// TO SEE THIS RED: call `has_upgrade_fields` or `says_close` out of an assertion.
+    #[test]
+    fn the_connection_facts_of_a_request_cost_one_walk_and_no_allocation() {
+        struct Counted {
+            bytes: Vec<u8>,
+            readings: Cell<usize>,
+        }
+        impl kawa::AsBuffer for Counted {
+            fn as_buffer(&self) -> &[u8] {
+                self.readings.set(self.readings.get() + 1);
+                &self.bytes
+            }
+            fn as_mut_buffer(&mut self) -> &mut [u8] {
+                &mut self.bytes
+            }
+        }
+
+        const HEAD: &[u8] = b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\n\
+            Accept: */*\r\nAuthorization: Digest username=\"a\", realm=\"b\"\r\nX-A: b\r\n\r\n";
+        // `requests_upgrade` and `has_upgrade_fields` in `record_upgrade_request`,
+        // `says_close` and `lists_field` in `record_sent_request`.
+        const WALKS_OF_ASSERTIONS: usize = if cfg!(debug_assertions) { 4 } else { 0 };
+
+        let mut kawa = kawa::Kawa::new(
+            kawa::Kind::Request,
+            kawa::Buffer::new(Counted {
+                bytes: vec![0; 4096],
+                readings: Cell::new(0),
+            }),
+        );
+        kawa.storage.space()[..HEAD.len()].copy_from_slice(HEAD);
+        kawa.storage.fill(HEAD.len());
+        kawa::h1::parse(&mut kawa, &mut kawa::h1::NoCallbacks);
+        assert!(!kawa.is_error() && kawa.blocks.len() >= 4, "premise");
+
+        let mut ctx = make_context();
+        kawa.storage.buffer.readings.set(0);
+        let before = crate::test_allocations::allocations();
+        ctx.record_sent_request(&mut kawa);
+        let allocated = crate::test_allocations::allocations() - before;
+        assert_eq!(allocated, 0);
+        assert_eq!(
+            kawa.storage.buffer.readings.get(),
+            1 + WALKS_OF_ASSERTIONS,
+            "a request is walked once"
+        );
+        assert!(!ctx.backend_may_close && !ctx.authenticates_connection);
+    }
+
+    /// One reading of the lines tells what each function of kawa that walks them tells.
+    ///
+    /// TO SEE THIS RED: in `SentFields::read`, take an empty `Upgrade` for one, or read
+    /// one line of `Connection` alone.
+    #[test]
+    fn one_walk_reads_the_upgrade_as_kawa_does() {
+        for fields in [
+            "",
+            "Upgrade: a\r\n",
+            "Connection: upgrade\r\n",
+            "Upgrade: a\r\nConnection: UPGRADE\r\n",
+            "Upgrade:\r\nConnection: upgrade\r\n",
+            "Upgrade: ,\r\nConnection: upgrade\r\n",
+            "Connection: upgrade\r\nUpgrade: a\r\nConnection: keep-alive\r\n",
+        ] {
+            let request = format!("GET / HTTP/1.1\r\nHost: example.com\r\n{fields}\r\n");
+            let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+            let kawa = parse_message(&mut pool, kawa::Kind::Request, request.as_bytes());
+            let read = SentFields::read(kawa.header_lines());
+            assert_eq!(
+                read.has_upgrade && read.lists_upgrade,
+                has_upgrade_fields(&kawa),
+                "{request:?}"
+            );
+            assert_eq!(read.lists_close, says_close(&kawa), "{request:?}");
         }
     }
 

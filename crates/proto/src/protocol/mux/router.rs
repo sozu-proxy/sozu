@@ -2268,7 +2268,7 @@ fn apply_request_rewrites_and_headers(
     // `HttpContext::on_response_headers` accepts a backend 101 only when the
     // request asks, and only when the 101 names protocols it offers (RFC
     // 9110 §7.8).
-    context.record_upgrade_request(kawa);
+    context.record_sent_request(kawa);
 }
 
 /// Copy a per-frontend response-edit slice into the per-stream
@@ -9051,7 +9051,7 @@ mod upgrade_request_tests {
     /// included: an edit that deletes `Upgrade` or `Connection` withdraws
     /// the upgrade, and edits that add both ask for one.
     ///
-    /// TO SEE THIS RED: drop the `HttpContext::record_upgrade_request`
+    /// TO SEE THIS RED: drop the `HttpContext::record_sent_request`
     /// re-read at the end of `apply_request_rewrites_and_headers`; the
     /// deletions keep the callback's `true` and the additions its `false`.
     #[test]
@@ -9112,7 +9112,7 @@ mod upgrade_request_tests {
     /// too, and is announced in the head, which is closed by then. The backend
     /// connection closes when, and only when, the request that leaves says so.
     ///
-    /// TO SEE THIS RED: drop the `HttpContext::record_upgrade_request`
+    /// TO SEE THIS RED: drop the `HttpContext::record_sent_request`
     /// re-read at the end of `apply_request_rewrites_and_headers`; have
     /// `record_upgrade_request` forget the close it announced, or keep it
     /// whatever the edits left; or have
@@ -9158,6 +9158,57 @@ mod upgrade_request_tests {
                 field(&lines, "connection"),
                 expected.iter().collect::<Vec<_>>(),
                 "{fields:?} {edits:?}: {lines:?}"
+            );
+        }
+    }
+
+    /// What lets the backend close, and what authenticates its connection, is what the
+    /// backend is sent, after the edits of the operator.
+    ///
+    /// TO SEE THIS RED: drop the `HttpContext::record_sent_request` re-read at the end
+    /// of `apply_request_rewrites_and_headers`, or have it add to what it recorded
+    /// before the edits.
+    #[test]
+    fn operator_request_edits_decide_what_ties_or_closes_the_backend_connection() {
+        const NTLM: &str = "Authorization: NTLM abc\r\n";
+        const CLOSE: &str = "Connection: close\r\n";
+        // (fields, edits, the backend may close, the connection is authenticated)
+        for (fields, edits, may_close, authenticates) in [
+            ("", vec![edit("X-Tenant", "acme")], false, false),
+            (NTLM, vec![edit("X-Tenant", "acme")], false, true),
+            (NTLM, vec![edit("Authorization", "")], false, false),
+            (
+                NTLM,
+                vec![
+                    edit("Authorization", ""),
+                    edit("Authorization", "Basic abc"),
+                ],
+                false,
+                false,
+            ),
+            (
+                "",
+                vec![edit("Authorization", "Negotiate abc")],
+                false,
+                true,
+            ),
+            (CLOSE, vec![edit("X-Tenant", "acme")], true, false),
+            (CLOSE, vec![edit("Connection", "")], false, false),
+            ("", vec![edit("Connection", "close")], true, false),
+        ] {
+            let mut pool = Pool::with_capacity(1, 1, 4096);
+            let request = format!("GET / HTTP/1.1\r\nHost: example.com\r\n{fields}\r\n");
+            let (mut kawa, mut context) = parsed(&mut pool, request.as_bytes());
+            assert_eq!(
+                (context.backend_may_close, context.authenticates_connection),
+                (fields == CLOSE, fields == NTLM),
+                "premise"
+            );
+            apply_request_rewrites_and_headers(&mut kawa, &mut context, None, None, &edits);
+            assert_eq!(
+                (context.backend_may_close, context.authenticates_connection),
+                (may_close, authenticates),
+                "{fields:?} {edits:?}"
             );
         }
     }

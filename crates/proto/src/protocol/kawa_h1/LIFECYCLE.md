@@ -61,6 +61,7 @@ of synthesised replies. It has no `SessionState` implementation.
 | `editor.rs`  | `crates/proto/src/protocol/kawa_h1/editor.rs`       | `HttpContext`, header rewrites (`Forwarded`, `X-Forwarded-*`, `Sozu-Id`), `log_context()`     |
 | `parser.rs`  | `crates/proto/src/protocol/kawa_h1/parser.rs`       | Hostname/port helper, tolerant-vs-strict charset split                                        |
 | `answers.rs` | `crates/proto/src/protocol/kawa_h1/answers.rs`      | `Template`, `HttpAnswers`, `DefaultAnswerStream` for synthesised 3xx/4xx/5xx replies          |
+| `connection_auth.rs` | `crates/proto/src/protocol/kawa_h1/connection_auth.rs` | Whether a challenge or credentials name a scheme that authenticates the connection (`NTLM`, `Negotiate`) |
 
 ### 1.3 Key types
 
@@ -1058,11 +1059,11 @@ licensed any 101: a backend that answers a client-chosen status (an
 httpbin-style `/status/101`) with a bare 101, or with `Upgrade: bar`, keeps
 speaking HTTP/1.1, and the tunnel carried the client's next requests to it
 unrouted, past `required_auth` and the deny frontends of the same backend.
-Both recording points therefore go through `HttpContext::record_upgrade_request`
-(`editor.rs`), which stores the flag and, only when it is set, the names the
-request's non-elided `Upgrade` lines offer, in `HttpContext::upgrade_offer`
-(`record_upgrade_offer`, `crates/kawa/src/protocol/h1/connection.rs`):
-the part of each element before any `/version`, trimmed
+Both recording points therefore go through `HttpContext::record_sent_request`
+(`editor.rs`), whose `HttpContext::record_upgrade_request` stores the flag
+and, only when it is set, the names the request's non-elided `Upgrade` lines
+offer, in `HttpContext::upgrade_offer` (`record_upgrade_offer`,
+`crates/kawa/src/protocol/h1/connection.rs`): the part of each element before any `/version`, trimmed
 (`upgrade_protocol_name`, same file, which `is_h2c_protocol` also reads),
 kept once whatever its case, in offer order, each followed by a comma. A name
 that is not a token, or h2c, is left out, since no forwarded 101 can name it;
