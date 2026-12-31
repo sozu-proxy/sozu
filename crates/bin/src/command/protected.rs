@@ -399,6 +399,29 @@ pub(crate) fn refuse_internal_verb(client: &mut ClientSession) {
     client.finish_failure(INTERNAL);
 }
 
+/// Whether `request` changes a listener, or reads a file that may change one: a worker
+/// that hands its listening sockets over in several messages must not see it meanwhile.
+pub(super) fn changes_listeners(request: &RequestType) -> bool {
+    matches!(
+        request,
+        RequestType::AddHttpListener(_)
+            | RequestType::AddHttpsListener(_)
+            | RequestType::AddHttpsListenerWithClientAuth(_)
+            | RequestType::AddTcpListener(_)
+            | RequestType::AddUdpListener(_)
+            | RequestType::UpdateHttpListener(_)
+            | RequestType::UpdateHttpsListener(_)
+            | RequestType::UpdateHttpsListenerWithClientAuth(_)
+            | RequestType::UpdateTcpListener(_)
+            | RequestType::UpdateUdpListener(_)
+            | RequestType::RemoveListener(_)
+            | RequestType::ActivateListener(_)
+            | RequestType::DeactivateListener(_)
+            | RequestType::LoadState(_)
+            | RequestType::ReloadConfiguration(_)
+    )
+}
+
 /// Refuse `request` when a change in flight forbids it.
 pub(crate) fn refuse_while_busy(
     server: &Server,
@@ -417,25 +440,7 @@ pub(crate) fn refuse_while_busy(
     }
     // A late activation could bind a private socket on the paused replacement.
     // Any traffic queued there would be lost if rollback fenced that worker.
-    if matches!(
-        request,
-        RequestType::AddHttpListener(_)
-            | RequestType::AddHttpsListener(_)
-            | RequestType::AddHttpsListenerWithClientAuth(_)
-            | RequestType::AddTcpListener(_)
-            | RequestType::AddUdpListener(_)
-            | RequestType::UpdateHttpListener(_)
-            | RequestType::UpdateHttpsListener(_)
-            | RequestType::UpdateHttpsListenerWithClientAuth(_)
-            | RequestType::UpdateTcpListener(_)
-            | RequestType::UpdateUdpListener(_)
-            | RequestType::RemoveListener(_)
-            | RequestType::ActivateListener(_)
-            | RequestType::DeactivateListener(_)
-            | RequestType::LoadState(_)
-            | RequestType::ReloadConfiguration(_)
-    ) && server.listener_handoff_holds_listener_set()
-    {
+    if changes_listeners(request) && server.listener_handoff_holds_listener_set() {
         client.finish_failure(
             "a reversible listener handoff is in flight; retry after activation or rollback",
         );

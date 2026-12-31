@@ -659,8 +659,37 @@ impl Server {
         self.task_table.give_recovery_to(client, worker, deadline)
     }
 
+    /// Write down which workers hand their listening sockets over in several messages. A
+    /// sweep takes the tasks out of the table while it ends some of them: it does this
+    /// first, for what they do to the workers, and once more when it is over.
+    pub(super) fn note_listener_handoffs(&mut self) {
+        self.listener_handoffs = (self.task_table.live())
+            .filter(|task| task.job.holds_listener_set())
+            .filter_map(|task| task.job.upgrading_worker_id())
+            .collect();
+    }
+
+    /// Whether the worker `id` hands its listening sockets over in several messages. It
+    /// gives up as soon as an order changes one of its listeners
+    /// (`Server::cancel_listener_handoff`, `crates/lib/src/server.rs`). An unresolved
+    /// recovery does not count, although the orders of clients wait for its end too
+    /// ([`Self::listener_handoff_holds_listener_set`]): it can last, and the worker has no
+    /// more sockets to give.
+    pub(in crate::command) fn hands_listeners_over(&self, id: WorkerId) -> bool {
+        self.listener_handoffs.contains(&id)
+            || self.task_table.queued_tasks.values().any(|task| {
+                task.job.holds_listener_set() && task.job.upgrading_worker_id() == Some(id)
+            })
+    }
+
+    /// Whether an undo waits for the end of a handoff, and has a worker to go to.
+    pub(super) fn owes_an_undo(&self) -> bool {
+        let mut held = self.held_undos.iter();
+        held.any(|undo| undo.workers().any(|id| self.is_worker_reachable(id)))
+    }
+
     pub(crate) fn listener_handoff_holds_listener_set(&self) -> bool {
-        self.active_listener_handoff
+        !self.listener_handoffs.is_empty()
             || self
                 .listener_handoff_replacements
                 .values()

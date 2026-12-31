@@ -100,6 +100,8 @@ pub struct Upgrade {
     tasks: BTreeSet<usize>,
     /// [`Machine::troubles`] by then.
     troubles: usize,
+    /// [`Machine::deactivations`] by then.
+    deactivations: usize,
     deadline: Duration,
 }
 
@@ -513,7 +515,8 @@ impl World {
         assert!(
             before.tasks.keys().eq(after.tasks.keys())
                 && before.unanswered == after.unanswered
-                && before.undecided_orders == after.undecided_orders,
+                && before.undecided_orders == after.undecided_orders
+                && before.held_undos == after.held_undos,
             "the new main process forgets what the old one had to do:\n{before:?}\n{after:?}"
         );
         assert!(
@@ -1007,6 +1010,7 @@ impl World {
             is_second: self.is_waited_for(worker) || self.abandoned.contains(&worker),
             tasks: self.unsettled.tasks.keys().copied().collect(),
             troubles: self.machine.troubles.get(),
+            deactivations: self.machine.deactivations.get(),
             deadline: now + self.timeout,
         }
     }
@@ -1088,8 +1092,13 @@ impl World {
             sometimes!(new.has_taken_over(), GIVEN_IN_PARTS);
             return;
         }
+        // The worker gives the socket of a listener that the main process stopped wanting
+        // meanwhile.
+        let gives_too_much = self.machine.deactivations.get() > upgrade.deactivations
+            && message.contains("listener manifest");
         assert!(
             upgrade.may_fail
+                || gives_too_much
                 || self.machine.troubles.get() > upgrade.troubles
                 || self.machine.clock.get() > upgrade.deadline,
             "an upgrade fails, and nothing went wrong"
@@ -1945,8 +1954,8 @@ mod tests {
     };
 
     use sozu_command_lib::proto::command::{
-        ActivateListener, DeactivateListener, HttpListenerConfig, ListenerType,
-        RequestHttpFrontend, SocketAddress, WorkerRequest,
+        ActivateListener, DeactivateListener, HttpListenerConfig, ListenerType, SocketAddress,
+        WorkerRequest,
     };
 
     use super::*;
@@ -2162,41 +2171,54 @@ mod tests {
     }
 
     #[test]
-    fn an_upgrade_may_fail_once_the_change_of_a_listener_is_undone() {
+    fn an_upgrade_may_fail_once_the_activation_of_a_listener_is_undone() {
         let mut world = World::new(&mut Rng::new(0));
         let old = world.kept().next().expect("a worker");
         let upgrade = Upgrade {
             may_fail: false,
             ..world.upgrade_of(old, Duration::ZERO)
         };
-        let fails = |world: &World| {
-            world.check_upgrade(&upgrade, ResponseStatus::Failure, "a reason");
+        let is_explained = |world: &World, reason| {
+            let verdict = catch_unwind(AssertUnwindSafe(|| {
+                world.check_upgrade(&upgrade, ResponseStatus::Failure, reason);
+            }));
+            verdict.is_ok()
         };
-        let nobody_answers = |world: &mut World, request: RequestType| {
-            let (order, entry) = accept(world, request.into());
+        let is_undone = |world: &mut World, request: Request, is_sent: bool| {
+            let (order, entry) = accept(world, request);
             let task = world.next_task;
             world.next_task += 1;
             world.history.orders[order].task = Some(task);
             world.tasks.insert(task, Task::Order(order));
-            world.ask_workers(order, &BTreeSet::new());
+            if is_sent {
+                world.ask_workers(order, &BTreeSet::new());
+            }
             world.conclude(2 * world.timeout, false);
-            assert!(world.history.entries[entry].is_undone, "nobody accepts it");
+            world.history.entries[entry].is_undone
         };
-        let front = RequestHttpFrontend {
-            address: address(),
-            hostname: "a.test".to_owned(),
-            ..Default::default()
-        };
-        nobody_answers(&mut world, RequestType::AddHttpFrontend(front));
-        let refused = refusal(|| fails(&world));
-        assert_eq!(refused, "an upgrade fails, and nothing went wrong");
+        let other_listeners = "listener manifest changed or did not match the worker snapshot";
 
         let listener = HttpListenerConfig {
             address: address(),
             ..Default::default()
         };
-        nobody_answers(&mut world, RequestType::AddHttpListener(listener));
-        fails(&world);
+        let add = Request::from(RequestType::AddHttpListener(listener));
+        assert!(
+            is_undone(&mut world, add.to_owned(), true),
+            "nobody answers"
+        );
+        assert!(
+            !is_explained(&world, other_listeners),
+            "the listener that is gone never had a socket"
+        );
+
+        assert!(!is_undone(&mut world, add, false), "nobody is asked");
+        assert!(is_undone(&mut world, activate(), true), "nobody answers");
+        assert!(is_explained(&world, other_listeners));
+        assert!(
+            !is_explained(&world, "the worker gave up"),
+            "it is told once it is done"
+        );
     }
 
     #[test]

@@ -71,9 +71,9 @@ use crate::{
         refusals::RefusalLedger,
         requests::{
             AuditExtras, AuditResult, ClientRequestOutcome, audit_emit_inline, begin_stop,
-            load_state, load_static_config,
+            load_state, load_static_config, undo_what_waited,
         },
-        rollback::{RollbackLedger, RollbackTicket},
+        rollback::{RollbackLedger, RollbackTicket, Unwind},
         sessions::{
             ClientResult, ClientSession, EventSession, EventSessionResult, PausedClientSession,
             PausedWorkerSession, SessionSnapshotError, WorkerResult, WorkerSession,
@@ -601,6 +601,7 @@ impl CommandHub {
             self.server.cancel_task(task_id);
         }
         let stopping_workers = self.server.run_state == ServerState::WorkersStopping;
+        self.server.note_listener_handoffs();
         let mut waiting = BTreeMap::new();
         for (task_id, mut task) in self.server.task_table.begin_sweep() {
             match task.verdict(now, stopping_workers) {
@@ -647,12 +648,8 @@ impl CommandHub {
             .live()
             .filter_map(|task| task.job.upgrading_worker_id())
             .collect();
-        self.server.active_listener_handoff = self
-            .server
-            .task_table
-            .tasks
-            .values()
-            .any(|task| task.job.holds_listener_set());
+        self.server.note_listener_handoffs();
+        undo_what_waited(&mut self.server);
     }
 
     fn finish_stop(&mut self) {
@@ -2488,9 +2485,14 @@ pub struct Server {
     /// snapshot: a main started by an upgrade pins its workers on its first
     /// pass.
     affinity_pinned_for: Vec<(WorkerId, pid_t)>,
-    /// Derived from active tasks by `CommandHub::finish_ready_tasks`.
-    /// Queued tasks and unresolved rollback are checked at admission.
-    active_listener_handoff: bool,
+    /// The workers that hand their listening sockets over in several messages, as
+    /// `CommandHub::finish_ready_tasks` finds them in the live tasks before and after a
+    /// sweep. The tasks queued since, and an unresolved rollback, are looked at when an
+    /// order comes. Never part of a snapshot, which such a task refuses.
+    listener_handoffs: HashSet<WorkerId>,
+    /// What these workers have to undo on their listeners once they are done
+    /// (`requests::undo_what_waited`), oldest first. Never part of a snapshot either.
+    pub(crate) held_undos: Vec<Unwind>,
     /// Replacement awaiting readiness, activation ACK or confirmed
     /// exit, by source worker ID. Retains the replacement even after the source
     /// and the fencing task are collected. During shutdown the stop task owns
@@ -2532,6 +2534,8 @@ pub struct Unsettled {
     pub unanswered: BTreeSet<RequestId>,
     /// How many orders may still be undone, or hold back the undo of another.
     pub undecided_orders: usize,
+    /// How many undos wait for a worker that hands its listening sockets over.
+    pub held_undos: usize,
     /// The workers that have not said that they are ready.
     pub unready_workers: BTreeSet<WorkerId>,
     /// The workers that stopped, without a proof that their process has exited.
@@ -2638,7 +2642,8 @@ impl Server {
             startup_workers: HashSet::new(),
             upgrading_workers: HashSet::new(),
             affinity_pinned_for: Vec::new(),
-            active_listener_handoff: false,
+            listener_handoffs: HashSet::new(),
+            held_undos: Vec::new(),
             listener_handoff_replacements: BTreeMap::new(),
             bootstrapping_workers: HashSet::new(),
             spawn_retry_at: None,
@@ -2685,6 +2690,7 @@ impl Server {
                 .collect(),
             unanswered: self.task_table.in_flight.keys().cloned().collect(),
             undecided_orders: self.rollbacks.live_tickets(),
+            held_undos: self.held_undos.len(),
             unready_workers: self
                 .startup_workers
                 .union(&self.bootstrapping_workers)
@@ -3313,7 +3319,8 @@ impl CommandHub {
             .collect::<Result<HashMap<_, _>, _>>()?;
         // Active fence tasks refuse their own snapshot above. A fence can
         // outlive its task and source session, so check its owner as well.
-        if !self.server.listener_handoff_replacements.is_empty() {
+        // An undo waits for such a task: a worker that is still there must get it.
+        if !self.server.listener_handoff_replacements.is_empty() || self.server.owes_an_undo() {
             return Err(TaskSnapshotError::ListenerHandoffInFlight.into());
         }
         if tasks
@@ -6071,6 +6078,108 @@ pub(super) mod tests {
             "expected exactly one order: {requests:?}"
         );
         requests.pop().expect("one worker order")
+    }
+
+    /// Do what worker 7 does with `orders` while it hands `batches` over: it goes from one
+    /// message to the next until an order changes a listener. It then forgets what it
+    /// prepared (`Server::cancel_listener_handoff`, `crates/lib/src/server.rs`).
+    fn hand_listeners_over(
+        hub: &mut CommandHub,
+        orders: Vec<WorkerRequest>,
+        is_prepared: &mut bool,
+        batches: &mut impl Iterator<Item = Listeners>,
+        scm: &ScmSocket,
+    ) {
+        for order in orders {
+            let status = match &order.content.request_type {
+                Some(RequestType::ListenerHandoff(handoff)) => {
+                    *is_prepared |= handoff.prepare == Some(false) && !handoff.resume();
+                    if handoff.batch.is_some() && *is_prepared {
+                        scm.send_listeners(&batches.next().unwrap_or_default())
+                            .expect("the worker sends a batch");
+                    }
+                    if *is_prepared {
+                        ResponseStatus::Ok
+                    } else {
+                        ResponseStatus::Failure
+                    }
+                }
+                _ => {
+                    *is_prepared = false;
+                    ResponseStatus::Ok
+                }
+            };
+            hub.handle_worker_response(7, status_answer(&order.id, status));
+        }
+    }
+
+    /// A worker that is late has not answered an order on a listener when its time is over,
+    /// and nobody else accepted it. The worker then hands more than two hundred listening
+    /// sockets over to the one that replaces it: that this order is undone does not make it
+    /// give up.
+    ///
+    /// TO SEE THIS RED: have `undo_on_carriers` (`crates/bin/src/command/requests.rs`) hold
+    /// nothing back. Worker 7 is told to remove the listener between two messages, and the
+    /// client that asked for the upgrade gets "Could not receive listener batch 0".
+    #[test]
+    fn an_order_that_is_undone_does_not_end_a_handoff_of_listening_sockets() {
+        use sozu_command_lib::config::ListenerBuilder;
+
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 60;
+        let (late_token, mut late_peer) = register_observable_client(&mut hub);
+        let (client_token, mut client_peer) = register_observable_client(&mut hub);
+        let (mut worker_side, _scm_owner, scm_peer) = listener_handoff_test_worker(&mut hub);
+        let scm = ScmSocket::new(scm_peer.as_raw_fd()).expect("worker SCM socket");
+
+        let listener = ListenerBuilder::new_http(SocketAddress::new_v4(127, 0, 0, 1, 9_999))
+            .to_http(None)
+            .expect("default HTTP listener config");
+        let (server, client) = hub.get_client_mut(&late_token).expect("the client");
+        server.handle_client_request(client, RequestType::AddHttpListener(listener).into());
+        let end_of_order = Instant::now() + Duration::from_secs(60);
+
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("a listening socket");
+        let listeners = Listeners {
+            http: (10_000..10_201)
+                .map(|port| add_active_http_listener(&mut hub, port).into())
+                .map(|address| (address, socket.as_raw_fd()))
+                .collect(),
+            ..Listeners::default()
+        };
+        let mut batches = listeners.into_batches().expect("batches").into_iter();
+        upgrade_worker_7_answer(&mut hub, client_token, &mut client_peer);
+        hub.finish_ready_tasks(end_of_order);
+        flush_client_responses(&mut hub, late_token, &mut late_peer);
+        let mut answer = late_peer.read_message().expect("an answer");
+        while let Ok(last) = late_peer.read_message() {
+            answer = last;
+        }
+        assert_eq!(answer.status, ResponseStatus::Failure as i32, "{answer:?}");
+        assert_eq!(hub.server.state.http_listeners.len(), 201, "it is undone");
+
+        let mut is_prepared = false;
+        let mut is_over = false;
+        while !is_over {
+            let orders = drain_worker_requests(&mut hub.server, &mut worker_side);
+            assert!(!orders.is_empty(), "worker 7 is asked for nothing more");
+            is_over = orders.iter().any(|order| {
+                let Some(RequestType::ListenerHandoff(handoff)) = &order.content.request_type
+                else {
+                    return false;
+                };
+                handoff.prepare.is_none() && handoff.batch.is_none()
+            });
+            hand_listeners_over(&mut hub, orders, &mut is_prepared, &mut batches, &scm);
+            if !is_over {
+                hub.finish_ready_tasks(Instant::now());
+            }
+            flush_client_responses(&mut hub, client_token, &mut client_peer);
+            while let Ok(answer) = client_peer.read_message() {
+                assert_ne!(answer.status, ResponseStatus::Failure as i32, "{answer:?}");
+            }
+        }
+        assert!(batches.next().is_none(), "every listening socket was sent");
     }
 
     #[test]
