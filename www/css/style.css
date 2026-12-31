@@ -903,9 +903,6 @@ mark {
   padding: 0;
   line-height: 44px;
 }
-#welcome .also a {
-  color: inherit;
-}
 body.entered #welcome {
   display: none;
 }
@@ -920,7 +917,7 @@ body:not(.entered) :is(#top, #panel, #signs, #labels) {
   height: auto;
   overflow: auto;
 }
-.flat :is(#garden, #signs, #labels, #panel) {
+.flat :is(#garden, #signs, #labels, #panel, #welcome) {
   display: none;
 }
 #flat {
