@@ -3531,6 +3531,10 @@ impl<N: Network> TcpProxy<N> {
 
         if let Some(token) = self.listener_token(address) {
             self.sockets.close(&self.registry, token);
+            // Its frontends outlive it in the state of the worker, not here: the
+            // removal of one of them finds no listener, so nothing else would.
+            self.fronts
+                .retain(|_, listener_token| *listener_token != token);
         }
         self.listeners.retain(|_, l| !l.borrow().is(address));
         self.listeners.len() < len
@@ -3557,6 +3561,7 @@ impl<N: Network> TcpProxy<N> {
     /// deregistered does not fail the stop: it is closed all the same.
     fn close_listeners(&mut self) {
         self.listeners.clear();
+        self.fronts.clear();
         self.sockets.close_all(&self.registry);
     }
 }
@@ -5381,6 +5386,29 @@ mod sni_routing_tests {
             None
         );
         assert_eq!(proxy.fronts.get("cluster-legacy"), None);
+    }
+
+    /// A listener that is removed before its frontends takes their entries with
+    /// it, and leaves those of the other listeners.
+    ///
+    /// TO SEE THIS RED: in `TcpProxy::remove_listener`, keep `fronts` as it is.
+    #[test]
+    fn a_removed_listener_takes_the_entries_of_its_frontends() {
+        let mut proxy = test_proxy();
+        let addresses = [(); 2].map(|()| SocketAddress::new_v4(127, 0, 0, 1, provide_port()));
+        for (index, address) in addresses.into_iter().enumerate() {
+            let config = ListenerBuilder::new_tcp(address).to_tcp(None).unwrap();
+            proxy.add_listener(config, Token(index)).unwrap();
+            let front = frontend(&format!("cluster-{index}"), None, &[]);
+            proxy
+                .add_tcp_front(RequestTcpFrontend { address, ..front })
+                .unwrap();
+        }
+
+        assert!(proxy.remove_listener(&addresses[0].into()));
+
+        let left: Vec<_> = proxy.fronts.iter().collect();
+        assert_eq!(left, [(&"cluster-1".into(), &Token(1))]);
     }
 
     // ---- add_tcp_front hard-rejects routing-corrupting requests --------

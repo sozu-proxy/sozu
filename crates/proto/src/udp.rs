@@ -643,7 +643,6 @@ impl<S> UdpListener<S> {
 /// implement `ProxyConfiguration` / `L7Proxy`; the server drives it through the
 /// inherent [`notify`](Self::notify) plus the activate/give-back helpers.
 pub struct UdpProxy<N: UdpNetwork> {
-    fronts: HashMap<ClusterId, Token>,
     backends: Rc<RefCell<BackendMap>>,
     listeners: HashMap<Token, Rc<RefCell<UdpListener<N::Datagram>>>>,
     /// The built listener session per listener token. The server inserts the
@@ -727,7 +726,6 @@ impl<N: UdpNetwork> UdpProxy<N> {
             cluster_udp_config: HashMap::new(),
             cluster_flow_limits: HashMap::new(),
             subnet_prefixes,
-            fronts: HashMap::new(),
             network,
             sessions,
             pool,
@@ -812,8 +810,8 @@ impl<N: UdpNetwork> UdpProxy<N> {
     /// Add one listener and restore the route retained in the worker state
     /// when no live sibling can provide it.
     ///
-    /// Any replay failure removes only the newly inserted listener, its flow
-    /// manager, and the global frontend-token entry created for it.
+    /// Any replay failure removes only the newly inserted listener and its flow
+    /// manager.
     pub(crate) fn add_listener_with_retained_frontends(
         &mut self,
         config: UdpListenerConfig,
@@ -846,8 +844,6 @@ impl<N: UdpNetwork> UdpProxy<N> {
             session.borrow_mut().close_all_flows(clock::now());
         }
         self.managers.remove(&token);
-        self.fronts
-            .retain(|_, listener_token| *listener_token != token);
     }
 
     /// A UDP frontend names its listener by address alone, so a listener
@@ -1252,7 +1248,6 @@ impl<N: UdpNetwork> UdpProxy<N> {
         for token in self.listener_tokens_at(address)? {
             {
                 let mut listener = self.listeners[&token].borrow_mut();
-                self.fronts.insert(cluster_id.clone(), listener.token);
                 listener.set_tags(address.to_string(), Some(front.tags.clone()));
                 listener.cluster_id = Some(cluster_id.clone());
             }
@@ -1280,9 +1275,7 @@ impl<N: UdpNetwork> UdpProxy<N> {
             {
                 let mut listener = self.listeners[&token].borrow_mut();
                 listener.set_tags(address.to_string(), None);
-                if let Some(cluster_id) = listener.cluster_id.take() {
-                    self.fronts.remove(&cluster_id);
-                }
+                listener.cluster_id = None;
             }
             self.cluster_for_listener.remove(&token);
             // Drop the routing in the manager — new datagrams now have no backend.
