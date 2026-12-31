@@ -2,6 +2,7 @@
 
 use std::{
     any::Any,
+    env,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Mutex,
@@ -12,7 +13,7 @@ use std::{
 
 use sozu_sim::{campaign_seeds, env_u64, env_usize, seed_base};
 
-use crate::{Record, Scenario, mio, moonpool};
+use crate::{Conversation, Record, Scenario, mio, moonpool};
 
 /// How many scenarios play at the same time. Most of them wait for a peer that pauses.
 const AT_ONCE: usize = 6;
@@ -59,31 +60,10 @@ impl Campaign {
         assert!(count > 0, "a sweep of no seed proves nothing");
         let seeds = campaign_seeds(seed_base(), count);
         println!("== {}: {count} seeds from {:#x} ==", self.test, seeds[0]);
-        let next = AtomicUsize::new(0);
-        let failures = Mutex::new(Vec::new());
-        thread::scope(|scope| {
-            for _ in 0..AT_ONCE {
-                scope.spawn(|| {
-                    while let Some(&seed) = seeds.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        let Err(why) = compare(&(self.draw)(seed)) else {
-                            continue;
-                        };
-                        let mut failures = failures.lock().expect("no panic");
-                        failures.push(format!("{}{why}\n", self.replay(seed)));
-                        if failures.len() >= ENOUGH_FAILURES {
-                            next.store(count, Ordering::Relaxed);
-                        }
-                    }
-                });
-            }
-        });
-        let failures = failures.into_inner().expect("no panic");
-        assert!(
-            failures.is_empty(),
-            "{} seeds failed\n{}",
-            failures.len(),
-            failures.concat()
-        );
+        report(at_once(&seeds, |seed| {
+            let compared = compare(&(self.draw)(*seed));
+            compared.map_err(|why| format!("{}{why}", self.replay(*seed)))
+        }));
     }
 
     /// The line that says how to compare `seed` again. The nightly sweep looks for it
@@ -103,13 +83,105 @@ impl Campaign {
     }
 }
 
+/// `play` each of `items`, a few at a time, and give what is wrong.
+fn at_once<T: Sync>(items: &[T], play: impl Fn(&T) -> Result<(), String> + Sync) -> Vec<String> {
+    let next = AtomicUsize::new(0);
+    let failures = Mutex::new(Vec::new());
+    thread::scope(|scope| {
+        for _ in 0..AT_ONCE {
+            scope.spawn(|| {
+                while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let Err(why) = play(item) else {
+                        continue;
+                    };
+                    let mut failures = failures.lock().expect("no panic");
+                    failures.push(format!("{why}\n"));
+                    if failures.len() >= ENOUGH_FAILURES {
+                        next.store(items.len(), Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    failures.into_inner().expect("no panic")
+}
+
+/// # Panics
+///
+/// When there are `failures`.
+fn report(failures: Vec<String>) {
+    let count = failures.len();
+    assert!(count == 0, "{count} failed\n{}", failures.concat());
+}
+
+/// Play each of `conversations` on mio once, and on Moonpool over a few networks, which
+/// changes nothing. The variables of a [`Campaign`] whose knob is `CONVERSATION` say which
+/// networks, and `SOZU_CONVERSATION` names the only conversation to play, and to print.
+///
+/// # Panics
+///
+/// When a peer does not hear what a conversation says, or when two runs of one differ.
+pub fn play_conversations(conversations: Vec<Conversation>) {
+    let only = env::var("SOZU_CONVERSATION").ok();
+    let is_played = |its: &Conversation| only.as_ref().is_none_or(|only| *only == its.name);
+    let played: Vec<_> = conversations.into_iter().filter(is_played).collect();
+    assert!(!played.is_empty(), "no conversation is called {only:?}");
+    let networks = match env_u64("SOZU_CONVERSATION_SIM_SEED") {
+        Some(seed) => vec![seed],
+        None => {
+            let count = env_usize("SOZU_CONVERSATION_SIM_SEEDS").unwrap_or(5);
+            assert!(count > 0, "mio alone proves nothing");
+            campaign_seeds(seed_base(), count)
+        }
+    };
+    let counts = (played.len(), networks.len());
+    println!(
+        "== {} conversations over {} networks ==",
+        counts.0, counts.1
+    );
+    report(at_once(&played, |conversation| {
+        let name = conversation.name;
+        let replay = |seed: u64| {
+            format!(
+                "== {name} failed, replay it with: SOZU_CONVERSATION={name} \
+                 SOZU_CONVERSATION_SIM_SEED={seed:#x} cargo test -p sozu-differential \
+                 --test conversations seed_sweep -- --nocapture\n"
+            )
+        };
+        let scenario = |seed| Scenario::written(conversation.clone(), seed);
+        let on_mio = record("on mio", || mio::run(&scenario(0)));
+        let on_mio = on_mio.and_then(followed);
+        let on_mio = on_mio.map_err(|why| format!("{}on mio\n{why}", replay(0)))?;
+        if only.is_some() {
+            println!("{on_mio}");
+        }
+        for seed in &networks {
+            let on_moonpool = record("on Moonpool", || moonpool::run(&scenario(*seed)).0);
+            let on_moonpool = on_moonpool.and_then(followed);
+            let judged = on_moonpool.and_then(|its| judge(&[on_mio.clone(), its]));
+            judged.map_err(|why| format!("{}{why}", replay(*seed)))?;
+        }
+        Ok(())
+    }));
+}
+
+/// `record`, unless its conversation went otherwise than written.
+fn followed(record: Record) -> Result<Record, String> {
+    match record.failures.is_empty() {
+        true => Ok(record),
+        false => Err(format!("{}\n{record}", record.failures.join("\n"))),
+    }
+}
+
+/// What `run` gives, or its panic.
+fn record(on: &str, run: impl FnOnce() -> Record) -> Result<Record, String> {
+    catch_unwind(AssertUnwindSafe(run)).map_err(|panic| format!("{on}: {}", words(&*panic)))
+}
+
 /// Play `scenario` on both, and say what is wrong.
 fn compare(scenario: &Scenario) -> Result<(), String> {
-    let play = |on: &str, run: &dyn Fn() -> Record| {
-        catch_unwind(AssertUnwindSafe(run)).map_err(|panic| format!("{on}: {}", words(&*panic)))
-    };
-    let on_mio = play("on mio", &|| mio::run(scenario))?;
-    let on_moonpool = play("on Moonpool", &|| moonpool::run(scenario).0)?;
+    let on_mio = record("on mio", || mio::run(scenario))?;
+    let on_moonpool = record("on Moonpool", || moonpool::run(scenario).0)?;
     judge(&[on_mio, on_moonpool])
 }
 
@@ -139,7 +211,7 @@ fn words(panic: &(dyn Any + Send)) -> &str {
 mod tests {
     use std::fs;
 
-    /// The two tests are out of the reach of the one of `sozu-sim` that says the same of
+    /// These tests are out of the reach of the one of `sozu-sim` that says the same of
     /// its harnesses.
     #[test]
     fn the_night_runs_every_comparison() {
@@ -150,14 +222,20 @@ mod tests {
         let mut found = 0;
         for test in tests {
             let test = test.expect("a comparison").path();
-            let source = fs::read_to_string(&test).expect("a comparison");
-            let (_, knob) = source.split_once("knob: \"").expect("a campaign");
-            let (knob, _) = knob.split_once('"').expect("the end of the name");
+            // The conversations are a directory, and `play_conversations` reads their knob.
+            let knob = if test.is_dir() {
+                "CONVERSATION".to_owned()
+            } else {
+                let source = fs::read_to_string(&test).expect("a comparison");
+                let (_, knob) = source.split_once("knob: \"").expect("a campaign");
+                let (knob, _) = knob.split_once('"').expect("the end of the name");
+                knob.to_owned()
+            };
             let test = test.file_stem().expect("a name").display();
             let line = format!("{{package: sozu-differential, harness: {test}, knob: {knob},");
             assert!(nightly.contains(&line), "no `{line}` in the workflow");
             found += 1;
         }
-        assert_eq!(found, 2);
+        assert_eq!(found, 3);
     }
 }

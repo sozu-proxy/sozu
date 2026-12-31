@@ -2,6 +2,7 @@
 
 mod http;
 mod talk;
+mod written;
 
 use std::{
     cell::{Cell, RefCell},
@@ -34,6 +35,7 @@ use crate::{
 };
 
 pub(crate) use http::{SERVED, refused};
+pub use talk::proxy_header;
 
 pub type Stream<P> = <<P as LocalProviders>::Network as LocalNetworkProvider>::TcpStream;
 pub type Listener<P> = <<P as LocalProviders>::Network as LocalNetworkProvider>::TcpListener;
@@ -99,8 +101,24 @@ pub trait Worker {
     /// What it answers to `order`, in the end.
     fn ask(&mut self, order: RequestType) -> impl Future<Output = WorkerResponse>;
 
+    /// Have it do `order`, without a wait for its answer.
+    async fn tell(&mut self, order: RequestType) {
+        // The first poll sends it.
+        let mut answer = pin!(self.ask(order));
+        let _ = futures::poll!(answer.as_mut());
+    }
+
     /// Wait until it stopped.
     fn gone(self) -> impl Future<Output = ()>;
+}
+
+/// Have `worker` stop once it knows that no client is left, and give its counters.
+async fn stop<P: LocalProviders>(world: &World<P>, mut worker: impl Worker) -> Counters {
+    let counters = last_counters(world, &mut worker).await;
+    let stopped = worker.ask(RequestType::SoftStop(SoftStop {})).await;
+    assert_eq!(stopped.status(), ResponseStatus::Ok, "{stopped:?}");
+    worker.gone().await;
+    counters
 }
 
 /// The counters of `worker`, once it knows that no client is left.
@@ -126,7 +144,7 @@ pub async fn play<P: LocalProviders>(
     world: &World<P>,
     scenario: &Scenario,
     listener: Listener<P>,
-    mut worker: impl Worker,
+    worker: impl Worker,
 ) -> Record {
     let over = Shared::<bool>::default();
     let clients = async {
@@ -142,19 +160,33 @@ pub async fn play<P: LocalProviders>(
                 });
                 join_all(all).await;
             }
+            Traffic::Written(conversation) => {
+                let left = written::play(world, conversation, &listener, worker).await;
+                return match left {
+                    Some(worker) => stop(world, worker).await,
+                    // Nobody answers for a worker that stopped.
+                    None => Counters::default(),
+                };
+            }
         }
-        let counters = last_counters(world, &mut worker).await;
-        let stopped = worker.ask(RequestType::SoftStop(SoftStop {})).await;
-        assert_eq!(stopped.status(), ResponseStatus::Ok, "{stopped:?}");
-        worker.gone().await;
+        let counters = stop(world, worker).await;
         over.change(|over| *over = true);
         counters
     };
-    let serve = accept(world, scenario, &listener, &over);
-    let (mut counters, ()) = future::join(clients, serve).await;
+    let mut counters = match &scenario.traffic {
+        Traffic::Written(_) => clients.await,
+        _ => {
+            let serve = accept(world, scenario, &listener, &over);
+            future::join(clients, serve).await.0
+        }
+    };
     // What the worker says that it sent, less what came. The length of a request depends on
     // the addresses that the worker writes in it, and the one of a cut answer on its client.
-    if matches!(scenario.traffic, Traffic::Http(_)) {
+    if scenario.traffic.is_http() {
+        // The other cluster that has a backend, in a conversation.
+        if let Some(sent) = counters.remove("refused-0 bytes_out") {
+            *counters.entry("served bytes_out".to_owned()).or_default() += sent;
+        }
         let sent = [
             ("back_bytes_out", &world.heard.backends),
             ("served bytes_out", &world.heard.backends),
@@ -173,6 +205,10 @@ pub async fn play<P: LocalProviders>(
         // wait. An event that the socket has yet to tell is enough for one, so it depends
         // on who is faster.
         counters.remove(names::h2::CLOSE_WITH_ACTIVE_STREAMS);
+    }
+    if scenario.closes_on_bytes() {
+        // The worker counts what it read and wrote until then.
+        counters.retain(|name, _| !name.contains("bytes_"));
     }
     let (seen, failures) = world.log.take();
     Record {
@@ -215,6 +251,7 @@ async fn accept<P: LocalProviders>(
                         Traffic::Tcp(proxied, talks) => {
                             talk::backend(world, *proxied, talks, stream).await;
                         }
+                        Traffic::Written(_) => unreachable!("its steps accept"),
                     }
                 });
             }
@@ -390,7 +427,7 @@ impl std::fmt::Display for Ending {
 }
 
 /// The bytes of a body. The first one is `tag`.
-fn speech(tag: u8, size: usize) -> Vec<u8> {
+pub(crate) fn speech(tag: u8, size: usize) -> Vec<u8> {
     (0..size).map(|at| letter(tag, at)).collect()
 }
 

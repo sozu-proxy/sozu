@@ -16,12 +16,12 @@ use std::{
 };
 
 use futures::future;
-use moonpool_core::{LocalNetworkProvider, Providers};
+use moonpool_core::{LocalNetworkProvider, LocalTimeProvider, Providers};
 use moonpool_sim::{
     ChaosConfiguration, LatencyDistribution, NetworkConfiguration, SimProviders, SimWorld,
 };
 use moonpool_walk::Rng;
-use sozu_command_lib::proto::command::{WorkerResponse, request::RequestType};
+use sozu_command_lib::proto::command::{Status, WorkerResponse, request::RequestType};
 use sozu_runtime_moonpool::{MainProcess, MoonpoolNetwork, MoonpoolWorker, Story};
 
 use crate::{
@@ -39,6 +39,9 @@ const PEERS: IpAddr = IpAddr::V4(CLIENTS);
 /// is as long, so one that wakes up by chance has done it by then.
 const PATIENCE: Duration = Duration::from_secs(300);
 
+/// How long the main process waits before it asks again whether the worker runs.
+const A_WHILE: Duration = Duration::from_millis(1);
+
 /// Play `scenario`, in virtual time. The [`Story`] is what the runtime told the worker.
 pub fn run(scenario: &Scenario) -> (Record, Story) {
     // The timers and the metrics of a worker belong to its thread.
@@ -50,7 +53,10 @@ fn run_here(scenario: &Scenario) -> (Record, Story) {
     set_logs("MOONPOOL");
     let mut rng = Rng::new(scenario.seed ^ 0x6d6f_6f6e);
     let room = Room::draw(&mut rng, scenario);
-    let config = network(&mut rng, room.window);
+    let mut config = network(&mut rng, room.window);
+    if scenario.has_a_backend_that_never_accepts() {
+        config.accept_backlog_capacity = 1;
+    }
     let world = SimWorld::new_with_network_config_and_seed(config, scenario.seed);
     let places = Places {
         front: SocketAddr::new(WORKER, 80),
@@ -75,14 +81,27 @@ fn run_here(scenario: &Scenario) -> (Record, Story) {
     network.reset_with(move |stream| there(stream));
 
     let state = initial_state(scenario, &places, false);
-    let worker = MoonpoolWorker::new(network, server_config(), state);
+    let worker = MoonpoolWorker::new(network, server_config(scenario), state);
     let (worker, process) = worker.expect("a worker");
     let peers = World::new(peers, places, reset, PATIENCE);
     let plays = async {
         let network = Providers::network(&peers.providers).clone();
         let backends = LocalNetworkProvider::bind(&network, &places.backend.to_string()).await;
         let backends = backends.expect("a free address");
-        play(&peers, scenario, backends, Main { process }).await
+        let nobody = places.nobody.to_string();
+        let _full = match scenario.has_a_backend_that_never_accepts() {
+            true => Some((
+                LocalNetworkProvider::bind(&network, &nobody)
+                    .await
+                    .expect("a free address"),
+                LocalNetworkProvider::connect(&network, &nobody)
+                    .await
+                    .expect("room for one"),
+            )),
+            false => None,
+        };
+        let time = Providers::time(&peers.providers).clone();
+        play(&peers, scenario, backends, Main { process, time }).await
     };
     drive(&world, future::join(plays, worker.run()))
 }
@@ -166,9 +185,14 @@ impl Wake for Bell {
     }
 }
 
+fn status() -> RequestType {
+    RequestType::Status(Status {})
+}
+
 /// The main process of the worker.
 struct Main {
     process: MainProcess,
+    time: <SimProviders as Providers>::Time,
 }
 
 impl play::Worker for Main {
@@ -176,6 +200,11 @@ impl play::Worker for Main {
         self.process.ask(order).await.expect("an answer")
     }
 
-    // The run ends when the loop of the worker does.
-    async fn gone(self) {}
+    async fn gone(mut self) {
+        // One that still runs answers.
+        while self.process.ask(status()).await.is_some() {
+            let slept = LocalTimeProvider::sleep(&self.time, A_WHILE).await;
+            slept.expect("time passes");
+        }
+    }
 }

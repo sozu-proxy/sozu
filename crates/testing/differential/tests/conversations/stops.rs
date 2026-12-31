@@ -1,0 +1,229 @@
+//! What a worker that stops does to its sessions: the end of `508-http1-timeouts.toml`.
+
+use sozu_command_lib::proto::command::{
+    UpdateHttpListenerConfig, UpdateTcpListenerConfig, request::RequestType,
+};
+use sozu_differential::{
+    Conversation, Proxied,
+    conversation::{Step, backend, client, hard_stop, http, order, soft_stop, tcp, wait},
+};
+
+use crate::{A_MOMENT, GET, SECOND, asks, exchange, ok, upgrades};
+
+pub fn all() -> Vec<Conversation> {
+    [drains(), requests()].concat()
+}
+
+/// Longer than any conversation.
+fn drains_long(order: &mut RequestType) {
+    drains_for(order, 60);
+}
+
+fn drains_briefly(order: &mut RequestType) {
+    drains_for(order, 2);
+}
+
+fn never_drains(order: &mut RequestType) {
+    drains_for(order, 0);
+}
+
+fn drains_for(order: &mut RequestType, seconds: u32) {
+    match order {
+        RequestType::AddTcpListener(its) => its.drain_timeout_seconds = Some(seconds),
+        RequestType::AddHttpListener(its) => its.drain_timeout_seconds = Some(seconds),
+        _ => {}
+    }
+}
+
+fn greets() -> Vec<Step> {
+    vec![
+        client(0).sends("hello"),
+        backend(0).hears("hello"),
+        backend(0).sends("good morning"),
+        client(0).hears("good morning"),
+    ]
+}
+
+fn drains() -> Vec<Conversation> {
+    // A session goes on, and a peer ends it.
+    let goes_on = || {
+        [
+            vec![wait(SECOND / 2)],
+            greets(),
+            vec![
+                client(0).ends(),
+                backend(0).hears_the_end(),
+                client(0).hears_the_end(),
+            ],
+        ]
+        .concat()
+    };
+    let until_the_deadline = || {
+        [
+            vec![client(0).hears_nothing_for(SECOND)],
+            greets(),
+            vec![client(0).hears_the_end(), backend(0).hears_the_end()],
+        ]
+        .concat()
+    };
+    let forwards_nothing = || {
+        vec![
+            client(0).sends("hello?"),
+            backend(0).hears_no_byte_for(SECOND / 2),
+        ]
+    };
+    let at_once = || vec![client(0).hears_the_end(), backend(0).hears_the_end()];
+    let relay = |name, stops: Step| tcp(name, Proxied::Nowhere, [greets(), vec![stops]].concat());
+    let tunnel = |name, stops: Step| http(name, [upgrades::tunnel(), vec![stops]].concat());
+    vec![
+        relay("tcp_session_that_drains", soft_stop(goes_on())).where_the_worker(drains_long),
+        relay(
+            "tcp_session_that_drains_too_long",
+            soft_stop(until_the_deadline()),
+        )
+        .where_the_worker(drains_briefly),
+        relay("tcp_session_that_does_not_drain", soft_stop(at_once()))
+            .where_the_worker(never_drains),
+        relay(
+            "tcp_session_that_drains_when_its_listener_is_told",
+            soft_stop(goes_on()),
+        )
+        .where_the_worker(never_drains)
+        .after(order(|front| {
+            RequestType::UpdateTcpListener(UpdateTcpListenerConfig {
+                address: front,
+                drain_timeout_seconds: Some(60),
+                ..Default::default()
+            })
+        })),
+        tunnel("tunnel_that_drains", soft_stop(goes_on())).where_the_worker(drains_long),
+        tunnel(
+            "tunnel_that_drains_too_long",
+            soft_stop(until_the_deadline()),
+        )
+        .where_the_worker(drains_briefly),
+        tunnel("tunnel_that_does_not_drain", soft_stop(at_once())),
+        tunnel(
+            "tunnel_that_drains_when_its_listener_is_told",
+            soft_stop(goes_on()),
+        )
+        .after(order(|front| {
+            RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
+                address: front,
+                drain_timeout_seconds: Some(60),
+                ..Default::default()
+            })
+        })),
+        relay(
+            "hard_stop_in_a_drain",
+            soft_stop([greets(), vec![hard_stop()], forwards_nothing()].concat()),
+        )
+        .where_the_worker(drains_long),
+        tcp(
+            "hard_stop",
+            Proxied::Nowhere,
+            [greets(), vec![hard_stop()], forwards_nothing()].concat(),
+        ),
+    ]
+}
+
+/// An HTTP/1 connection while its worker stops.
+fn requests() -> Vec<Conversation> {
+    const CLOSES: &[&str] = &["Connection: close"];
+    let last_answer = || {
+        vec![
+            backend(0).sends(ok(4) + "fine"),
+            client(0).hears_head_with("HTTP/1.1 200 OK\r\n", CLOSES, &[]),
+            client(0).hears("fine"),
+            client(0).hears_the_end(),
+        ]
+    };
+    vec![
+        http(
+            "idle_connection_when_the_worker_stops",
+            [
+                exchange(client(0), backend(0)),
+                vec![soft_stop(vec![
+                    client(0).hears_the_end(),
+                    backend(0).hears_the_end(),
+                ])],
+            ]
+            .concat(),
+        ),
+        // Nobody has begun to serve it.
+        http(
+            "half_a_request_when_the_worker_stops",
+            vec![
+                client(0).sends(&GET[..20]),
+                wait(A_MOMENT),
+                soft_stop(vec![client(0).hears_the_end()]),
+            ],
+        ),
+        http(
+            "switch_once_the_worker_stops",
+            vec![
+                client(0).sends(upgrades::UPGRADE),
+                backend(0).hears_head("GET /chat HTTP/1.1\r\n"),
+                soft_stop(vec![
+                    wait(A_MOMENT),
+                    backend(0).sends(upgrades::SWITCHES),
+                    client(0).hears_head_with(
+                        "HTTP/1.1 101 Switching Protocols\r\n",
+                        &["Connection: Upgrade"],
+                        &[],
+                    ),
+                    client(0).hears_the_end(),
+                ]),
+            ],
+        ),
+        http(
+            "answer_once_the_worker_stops",
+            [
+                asks(client(0), backend(0)),
+                vec![soft_stop([vec![wait(A_MOMENT)], last_answer()].concat())],
+            ]
+            .concat(),
+        ),
+        http(
+            "hints_once_the_worker_stops",
+            [
+                asks(client(0), backend(0)),
+                vec![soft_stop(
+                    [
+                        vec![
+                            wait(A_MOMENT),
+                            backend(0).sends("HTTP/1.1 103 Early Hints\r\n\r\n"),
+                            client(0).hears_head_with(
+                                "HTTP/1.1 103 Early Hints\r\n",
+                                &[],
+                                &["connection"],
+                            ),
+                        ],
+                        last_answer(),
+                    ]
+                    .concat(),
+                )],
+            ]
+            .concat(),
+        ),
+        http(
+            "request_pipelined_as_the_worker_stops",
+            [
+                asks(client(0), backend(0)),
+                vec![
+                    backend(0).sends(ok(8) + "fine"),
+                    client(0).hears_head("HTTP/1.1 200 OK\r\n"),
+                    client(0).hears("fine"),
+                    soft_stop(vec![
+                        client(0).sends(GET),
+                        wait(A_MOMENT),
+                        backend(0).sends("fine"),
+                        client(0).hears("fine"),
+                        client(0).hears_a_close(),
+                    ]),
+                ],
+            ]
+            .concat(),
+        ),
+    ]
+}
