@@ -1130,10 +1130,17 @@ impl<R: Runtime> Worker<R> {
             (now - self.loop_start).as_millis()
         );
 
+        // A health probe is judged at its deadline, and has no timer to say so.
+        let probes = [
+            self.health_checker.next_deadline(),
+            self.udp.borrow().next_health_deadline(),
+        ];
+        let probes = probes.into_iter().flatten().min();
+        let probes = probes.map(|deadline| deadline.saturating_duration_since(now));
         let mut timeout = turn::wait(
             now,
             self.should_poll_at,
-            self.poll_timeout,
+            self.poll_timeout.into_iter().chain(probes).min(),
             self.shutting_down.is_some() || !self.closing_sessions.is_empty(),
             !self.yielded_sessions.is_empty() || self.health_checker.has_launches_left(),
         );
@@ -9321,6 +9328,80 @@ mod health_check_port_unix_tests {
             None,
             "the previous probe config stays"
         );
+    }
+}
+
+/// A probe has no timer: the worker must turn at its deadline by itself. If it slept
+/// until its next look, up to a second later, it would take an answer that came
+/// after the deadline for one that waited while the worker was held up.
+#[cfg(test)]
+mod health_probe_deadline_tests {
+    use sozu_command::proto::command::{
+        HealthCheckConfig, HealthCheckMode, UdpClusterConfig, UdpHealthConfig,
+    };
+
+    use super::listener_lifecycle_tests::bare_server;
+    use super::*;
+
+    /// To SEE THIS RED: leave `HealthChecker::next_deadline` or
+    /// `UdpProxy::next_health_deadline` out of `Worker::before_wait`.
+    #[test]
+    fn a_worker_wakes_at_the_deadline_of_its_probes() {
+        let seconds = 40;
+        let check = HealthCheckConfig {
+            interval: 100,
+            timeout: seconds,
+            healthy_threshold: 3,
+            unhealthy_threshold: 3,
+            mode: HealthCheckMode::Tcp as i32,
+            ..Default::default()
+        };
+        let udp = UdpClusterConfig {
+            health: Some(UdpHealthConfig {
+                probe_interval_seconds: Some(100),
+                probe_timeout_seconds: Some(seconds),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (health_check, udp) in [(Some(check), None), (None, Some(udp))] {
+            let case = format!("{health_check:?}, {udp:?}");
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut server = bare_server();
+            // Nothing else wakes this worker.
+            server.poll_timeout = None;
+            server.start();
+            let cluster_id = "probed".to_owned();
+            let cluster = Cluster {
+                cluster_id: cluster_id.to_owned(),
+                health_check,
+                udp,
+                ..Default::default()
+            };
+            let backend = AddBackend {
+                backend_id: "b".to_owned(),
+                address: listener.local_addr().unwrap().into(),
+                cluster_id,
+                ..Default::default()
+            };
+            for order in [
+                RequestType::AddCluster(cluster),
+                RequestType::AddBackend(backend),
+            ] {
+                server.notify_proxys(WorkerRequest {
+                    id: "order".to_owned(),
+                    content: order.into(),
+                });
+            }
+            let before = Instant::now();
+            assert_eq!(server.turn([]), AfterTurn::Wait);
+            let wait = server.before_wait().expect("a probe is in flight");
+            let timeout = Duration::from_secs(seconds.into());
+            assert!(
+                wait <= timeout && wait >= timeout.saturating_sub(before.elapsed()),
+                "{case}: it waits {wait:?}"
+            );
+        }
     }
 }
 

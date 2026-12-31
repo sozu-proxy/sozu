@@ -24,7 +24,7 @@
 
 use std::{
     fs::File,
-    net::{SocketAddr, TcpListener},
+    net::{SocketAddr, UdpSocket},
     thread,
     time::Duration,
 };
@@ -85,11 +85,10 @@ fn soft_nofile() -> libc::rlim_t {
 fn a_timed_out_probe_is_recorded_even_when_no_descriptor_is_free() {
     let parts = prebuild_server(16, 16384, false).expect("could not prebuild a test server");
 
-    // A listener that never accepts: the probe's connect completes in the
-    // kernel backlog, and since no readiness is ever fed to the prober, the
-    // probe stays in flight until its timeout.
-    let backend_listener = TcpListener::bind("127.0.0.1:0").expect("bind the probe target");
-    let backend_address: SocketAddr = backend_listener.local_addr().expect("probe target address");
+    // A backend that takes the probe and never answers: the probe stays in flight until
+    // its timeout, and has nothing to read then.
+    let backend = UdpSocket::bind("127.0.0.1:0").expect("bind the probe target");
+    let backend_address: SocketAddr = backend.local_addr().expect("probe target address");
     parts.backends.borrow_mut().add_backend(
         CLUSTER,
         Backend::new("backend-1", backend_address, None, None, None),
@@ -110,7 +109,8 @@ fn a_timed_out_probe_is_recorded_even_when_no_descriptor_is_free() {
                 cluster_id: CLUSTER.to_owned(),
                 udp: Some(UdpClusterConfig {
                     health: Some(UdpHealthConfig {
-                        mode: Some(UdpHealthMode::TcpProbe as i32),
+                        mode: Some(UdpHealthMode::UdpProbe as i32),
+                        udp_probe_payload: Some(b"ping".to_vec()),
                         rise: Some(1),
                         fall: Some(1),
                         // One probe for the whole test: the second poll must
@@ -144,7 +144,7 @@ fn a_timed_out_probe_is_recorded_even_when_no_descriptor_is_free() {
             .consecutive_failures
     };
 
-    // First turn, descriptors available: the TCP probe starts and is in flight.
+    // First turn, descriptors available: the probe starts and is in flight.
     proxy.health_poll();
     assert_eq!(
         failures(),
@@ -180,7 +180,7 @@ fn a_timed_out_probe_is_recorded_even_when_no_descriptor_is_free() {
 
     drop(fillers);
     set_soft_nofile(saved_limit);
-    drop(backend_listener);
+    drop(backend);
 
     assert_eq!(
         recorded, 1,

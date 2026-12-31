@@ -3130,6 +3130,9 @@ checks, bound to the endpoint:
 | `probe_interval_seconds` | `5`         | Delay between probes, in seconds, at least `1`.                                                                           |
 | `probe_timeout_seconds`  | `2`         | Per-probe response timeout, in seconds, at least `1`.                                                                     |
 
+Sōzu looks for a reply once more before it fails a probe that is out of time, so one
+that came while the worker itself was held up counts.
+
 A value out of these bounds does not keep the configuration from loading. A
 `tcp_port` that is no port is ignored, and the other keys take a `0` for a `1`.
 When the cluster is added, each worker logs a warning about `tcp_port` and the two
