@@ -338,7 +338,7 @@ const fr = {
   'moon.model':
     'C’est un petit modèle écrit pour le jardin. La lecture des messages et la répartition sont celles de Sōzu, et Moonpool tire les événements.',
   'moon.sozu':
-    'Sōzu est essayé de la même façon : 23 simulateurs tournent à chaque changement du code, puis chaque nuit avec d’autres graines. Un worker entier y sert aussi des connexions, sur un réseau simulé. À venir : comparer ce qu’il fait à ce que fait un vrai.',
+    'Sōzu est essayé de la même façon : 23 simulateurs tournent à chaque changement du code, puis chaque nuit avec d’autres graines. Un worker entier y sert aussi des connexions, sur un réseau simulé. Un autre reçoit le même trafic HTTP/1.1 et TCP sur un vrai système, et les deux doivent faire la même chose. À venir : TLS et HTTP/2.',
   'moon.request': 'requête {n} sur {of}',
   'moon.missing': 'il manque le début',
   'moon.arrived': 'requête {r} : {n} de plus',
@@ -953,7 +953,7 @@ const en = {
   'moon.model':
     'This is a small model written for the garden. The reading of messages and the balancing are those of Sōzu, and Moonpool draws the events.',
   'moon.sozu':
-    'Sōzu is tested the same way: 23 simulators run at each change of the code, then each night with other seeds. A whole worker serves connections there too, on a simulated network. Coming: comparing what it does with what a real one does.',
+    'Sōzu is tested the same way: 23 simulators run at each change of the code, then each night with other seeds. A whole worker serves connections there too, on a simulated network. Another one gets the same HTTP/1.1 and TCP traffic on a real system, and both have to do the same. Coming: TLS and HTTP/2.',
   'moon.request': 'request {n} of {of}',
   'moon.missing': 'the beginning is missing',
   'moon.arrived': 'request {r}: {n} more',
