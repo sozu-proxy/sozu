@@ -23,7 +23,7 @@ use sozu_proto::{
     socket::SocketResult,
     transport::{Network, Transport},
 };
-use sozu_sim::net::{Ending, Phase, SimStream};
+use sozu_runtime_moonpool::net::{Ending, Phase, SimStream};
 
 use machines::{Bell, Machines, PEER, PeerStream, WORKER, poll_once};
 

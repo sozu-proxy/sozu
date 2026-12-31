@@ -33,7 +33,10 @@ use sozu_runtime_mio::{
     socket::{MioStream, stats::socket_snapshot},
 };
 
-use super::{ConnectionId, Ending, Phase, SimNetwork, SimStream};
+use sozu_runtime_moonpool::net::{
+    ConnectionId, ConnectionView, Ending, Phase, SimNetwork, SimStream,
+};
+
 use crate::{campaign_seeds, env_usize, seed_base};
 
 pub mod listener;
@@ -116,13 +119,12 @@ pub struct Facts {
 impl Facts {
     /// Those of a connection of `network`.
     pub fn of(network: &SimNetwork, id: ConnectionId) -> Self {
-        let kernel = network.kernel.borrow();
-        let socket = &kernel.sockets[id.0];
-        let waits = socket.phase == Phase::Established && (socket.send_ended || socket.no_room);
-        let received = socket.sending.is_empty() && (!socket.send_ended || socket.ending.is_some());
+        let view = network.connection(id);
+        let waits = view.phase == Phase::Established && (view.send_ended || view.waits_for_room);
+        let received = view.unsent == 0 && (!view.send_ended || view.ending.is_some());
         Facts {
-            state: simulated_state(socket),
-            unread: socket.arrived.len(),
+            state: simulated_state(&view),
+            unread: view.unread,
             received: waits.then_some(received),
         }
     }
@@ -130,7 +132,7 @@ impl Facts {
 
 /// Whether the epoll of `network` would call the connection writable.
 pub fn is_writable(network: &SimNetwork, id: ConnectionId) -> bool {
-    network.kernel.borrow().sockets[id.0].is_writable()
+    network.connection(id).writable
 }
 
 /// One of the two kernels, with one connection and its peer.
@@ -653,8 +655,8 @@ impl World for Real {
 }
 
 /// The state of a connection of [`SimNetwork`], in the words of [`Facts`].
-fn simulated_state(socket: &super::Socket) -> &'static str {
-    match (socket.phase, socket.peer_ended, socket.send_ended) {
+fn simulated_state(view: &ConnectionView) -> &'static str {
+    match (view.phase, view.peer_ended, view.send_ended) {
         (Phase::Connecting, _, _) => "connecting",
         (Phase::Closed, _, _) => "closed",
         (Phase::Established, false, false) => "open",

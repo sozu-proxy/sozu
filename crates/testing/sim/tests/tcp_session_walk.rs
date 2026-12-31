@@ -1,5 +1,5 @@
 //! A random walk ([`moonpool_walk`]) over whole TCP sessions: [`TcpProxy`] and its
-//! sessions run as in a worker, on a network held in memory ([`sozu_sim::net`]).
+//! sessions run as in a worker, on a network held in memory ([`sozu_runtime_moonpool::net`]).
 //! The walk plays the clients, the backends, the event loop and the clock.
 //!
 //! # What must hold
@@ -77,10 +77,10 @@ use sozu_proto::{
     tcp::TcpProxy,
     turn::SharedSession,
 };
+use sozu_runtime_moonpool::net::{ConnectionId, ConnectionView, Ending, Phase, SimNetwork};
 use sozu_sim::{
     Campaign, Speech,
     event_loop::{self, Cause, EventLoop},
-    net::{ConnectionId, ConnectionView, Ending, Phase, SimNetwork},
     opening::{LOCAL, PROXY, client_hello, proxy_header, sized},
 };
 

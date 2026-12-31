@@ -2,7 +2,8 @@
 //! channel to a main process that the harness plays.
 //!
 //! It is the runtime of `sozu_proto::server::Worker` here, as `Mio` is in production. Who
-//! waits for the events and gives them to the worker is [`crate::worker`].
+//! waits for the events and gives them to the worker is the harness
+//! (`crates/testing/sim/src/worker.rs`).
 
 use std::{
     convert::Infallible,

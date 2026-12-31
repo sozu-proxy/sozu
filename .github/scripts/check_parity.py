@@ -378,8 +378,8 @@ def gh_api(path):
     raise ParityError(f"GitHub refused {path}: {message}")
 
 
-def fetch_jobs(repo, run_id, wanted):
-    """Read the jobs of a workflow run that `wanted` names: {job name: JobResult}."""
+def list_jobs(repo, run_id):
+    """Every job of a workflow run, once per attempt."""
     jobs = []
     page = 1
     while True:
@@ -390,8 +390,19 @@ def fetch_jobs(repo, run_id, wanted):
         )
         jobs += answer["jobs"]
         if len(answer["jobs"]) < 100:
-            break
+            return jobs
         page += 1
+
+
+def fetch_jobs(repo, run_id, wanted):
+    """Read the jobs of a workflow run that `wanted` names: {job name: JobResult}."""
+    # They have ended when this check starts, but GitHub can still list one that
+    # has just ended as a running one.
+    for delay in (2, 5, 15, None):
+        jobs = [job for job in list_jobs(repo, run_id) if wanted(job["name"])]
+        if delay is None or all(job["status"] == "completed" for job in jobs):
+            break
+        time.sleep(delay)
     # A re-run lists a job once per attempt. The last one that ended counts.
     latest = {}
     for job in jobs:
@@ -408,7 +419,7 @@ def fetch_jobs(repo, run_id, wanted):
         log = gh_api(f"repos/{repo}/actions/jobs/{job['id']}/logs")
         return JobResult.from_log(log.decode("utf-8", errors="replace"), job["conclusion"])
 
-    names = sorted(filter(wanted, latest))
+    names = sorted(latest)
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         return dict(zip(names, pool.map(read, (latest[name] for name in names))))
 
@@ -2406,7 +2417,8 @@ def self_test_commands():
                 f'"api --help") echo "{flag}" ;;\n'
                 f'"api {flag + " " if flag else ""}repos/"*/logs) cat "{root}/stub/log" ;;\n'
                 f'"api "*"repos/"*/logs) echo "refused: $*" >&2; exit 1 ;;\n'
-                f'"api "*"repos/"*/jobs*) cat "{root}/stub/jobs" ;;\n'
+                f'"api "*"repos/"*/jobs*) cat "{root}/stub/late" 2>/dev/null || cat "{root}/stub/jobs"\n'
+                f'rm -f "{root}/stub/late" ;;\n'
                 f'*) cat "{root}/stub/run" ;;\n'
                 "esac\n",
             )
@@ -2453,6 +2465,9 @@ def self_test_commands():
         (root / talks).unlink()
         run("an unchanged run passes", 0, "8 tests pass", *tests)
         run("an unchanged short run passes", 0, "8 tests pass", *tests, "--short")
+        running = {**jobs["jobs"][0], "status": "in_progress", "conclusion": None}
+        write("stub/late", json.dumps({"jobs": [running]}))
+        run("a job that GitHub still lists as running is asked again", 0, "8 tests pass", *tests)
         write("stub/jobs", json.dumps({"jobs": []}))
         run("a short run with none of the jobs proves nothing", 2, "no job of", *tests, "--short")
         write("stub/jobs", json.dumps(jobs))

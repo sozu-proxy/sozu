@@ -632,22 +632,22 @@ the example.
 
 ### A simulated network
 
-A session that holds its sockets needs a network to run on, and `sozu_sim::net`
-(`crates/testing/sim/src/net.rs`) is one. `SimNetwork` is a `Network` and
+A session that holds its sockets needs a network to run on, and
+`sozu_runtime_moonpool::net` (`crates/runtime-moonpool/src/net.rs`) is one. `SimNetwork` is a `Network` and
 `SimStream` a `Transport` (`crates/proto/src/transport.rs`). The harness plays every
 peer, and takes the events when it likes.
 
 It must not be kinder than the kernel. A session that misses an event which comes
 once sleeps for ever, and a harness that repeats events never sees it. So these
 sockets and their epoll follow the rules of Linux, and
-`crates/testing/sim/src/net/linux.rs` holds them to it: it makes the same random
+`crates/testing/sim/src/linux.rs` holds them to it: it makes the same random
 steps on one of them and on a loopback socket watched by a real epoll, and compares
 every answer and every event. `SOZU_NET_SIM_SEEDS` says how many sequences it
 draws, from `SOZU_SIM_SEED_BASE`.
 
 `SimListener` is a socket of that network that takes connections, for a proxy that
 accepts its clients itself. `SimNetwork::connect` puts a client in its queue, and
-`crates/testing/sim/src/net/linux/listener.rs` compares it with a listening socket of
+`crates/testing/sim/src/linux/listener.rs` compares it with a listening socket of
 Linux in the same way.
 
 The world also moves in the middle of a pass: `SimNetwork::meanwhile` runs a step of
@@ -677,7 +677,7 @@ These three harnesses look at a session after every call, so they need a loop of
 own. `http_session_sim.rs` looks at what the clients and the backends see, and runs the
 worker of production: `Worker` (`crates/testing/sim/src/worker.rs`) holds a
 `sozu_proto::server::Worker` whose runtime is in memory
-(`crates/testing/sim/src/runtime.rs`). The harness plays its main process, which sends
+(`crates/runtime-moonpool/src/in_memory.rs`). The harness plays its main process, which sends
 the clusters and the backends as orders on the command channel and checks each answer.
 The worker accepts its clients itself, so some wait at the door of a full worker, some are
 let go, and others lose their session to make room. The harness reads in the counters how
@@ -699,7 +699,7 @@ Two rules keep it from hiding a bug:
   network far more often than Linux would wake the worker. If one of these wake-ups
   reached it, a wake-up that the worker forgot would do no harm, and nobody would see it.
 - **It is compared with Linux as a whole.** `tests/linux.rs` makes the steps of
-  `net/linux.rs` and of `net/linux/listener.rs` on both ends of a connection that crosses
+  `linux.rs` and of `linux/listener.rs` (`crates/testing/sim/src/`) on both ends of a connection that crosses
   Moonpool, and on a loopback socket. `SOZU_NET_SIM_SEEDS` says how many here too.
 
 `tests/moonpool.rs` holds what Moonpool 0.9 does otherwise than Linux: no application can

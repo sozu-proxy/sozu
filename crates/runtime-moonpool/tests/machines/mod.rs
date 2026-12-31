@@ -24,7 +24,7 @@ use moonpool_sim::{NetworkConfiguration, SimNetworkProvider, SimProviders, SimWo
 use sozu_command_lib::ready::Ready;
 use sozu_proto::Token;
 use sozu_runtime_moonpool::MoonpoolNetwork;
-use sozu_sim::net::{ConnectionId, Ending};
+use sozu_runtime_moonpool::net::{ConnectionId, Ending};
 
 /// Where the worker listens.
 pub const WORKER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 80);

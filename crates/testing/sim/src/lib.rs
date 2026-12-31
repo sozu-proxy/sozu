@@ -9,16 +9,14 @@
 //! - [`Grammar`] and [`SwarmConfig`] draw the actions a seed may use;
 //! - `seeds/known-failing.toml` keeps the seeds that failed once
 //!   ([`KnownSeed`]), and every sweep runs them again;
-//! - [`Socket`] is one end of a pair of Unix sockets held in memory;
 //! - [`http1`] reads a whole HTTP/1.1 message as RFC 9112 says, to compare a
 //!   parser with, [`http2`] the frames of an HTTP/2 connection as RFC 9113 says,
 //!   and [`hpack`] their field blocks as RFC 7541 says; [`message`] is what the
 //!   first two have in common, and [`draft`] draws some for either;
-//! - [`net`] is a network whose sockets and epoll answer like Linux's, for a core
-//!   that holds its connections;
+//! - [`linux`] compares the network held in memory of `sozu-runtime-moonpool`
+//!   ([`sozu_runtime_moonpool::net`]) with the one of the machine, call by call;
 //! - [`event_loop`] drives whole sessions over that network, as a worker does, for a
-//!   harness that looks at each of their steps, and [`worker`] is a whole worker over the
-//!   same network ([`runtime`]);
+//!   harness that looks at each of their steps, and [`worker`] is a whole worker over it;
 //! - [`peer`] is one side of a connection that speaks HTTP/1.1 or HTTP/2: the clients
 //!   and the backends of such a worker;
 //! - [`opening`] is what a client sends before its own bytes, and [`tls`] both ends of
@@ -26,8 +24,7 @@
 //! - [`Speech`] is what a peer of such a core says, and knows a wrong byte in what
 //!   another one hears.
 //!
-//! Nothing that ships links this crate, only the worker on Moonpool of
-//! `crates/runtime-moonpool/` does: moonpool and tokio must never enter `sozu-lib`
+//! Nothing that ships links this crate: moonpool and tokio must never enter `sozu-lib`
 //! (no `async fn` in `crates/proto/`). `doc/testing.md` says how to add a
 //! harness.
 
@@ -37,13 +34,12 @@ pub mod event_loop;
 pub mod hpack;
 pub mod http1;
 pub mod http2;
+#[cfg(target_os = "linux")]
+pub mod linux;
 pub mod message;
-pub mod net;
 pub mod opening;
 pub mod peer;
 mod registry;
-pub mod runtime;
-mod socket;
 mod speech;
 mod swarm;
 mod text;
@@ -52,7 +48,6 @@ pub mod worker;
 
 pub use campaign::{Campaign, Run, run_seeds};
 pub use registry::KnownSeed;
-pub use socket::{Kernel, Socket};
 pub use speech::Speech;
 pub use swarm::{Grammar, SwarmConfig, inclusive_seed, swarm_enabled};
 pub use text::Text;

@@ -6,16 +6,24 @@
 //! bytes over a network that delays, cuts and resets, on a clock that jumps to the next
 //! thing that happens, and one seed always gives the same run.
 //!
-//! - [`MoonpoolNetwork`] is the network of that worker, and its epoll.
+//! - [`net`] is the kernel of that worker's machine: a network held in memory, whose sockets
+//!   and epoll answer like Linux's. [`Socket`] is one end of a pair of Unix sockets on it.
+//! - [`MoonpoolNetwork`] carries what crosses it to the other machines, and waits.
 //! - [`MoonpoolWorker`] is the worker, with the loop around that epoll, and
 //!   [`MainProcess`] what gives it orders.
+//! - [`in_memory`] is what a worker runs on without Moonpool: that kernel alone, for a
+//!   harness that plays every other machine itself (`crates/testing/sim/src/worker.rs`).
 //!
 //! Nothing that ships links this crate, so neither Moonpool nor tokio enters `sozu` or
 //! `sozu-lib` with it. `doc/testing.md` says where it stands among the simulations.
 
 mod alarm;
+pub mod in_memory;
+pub mod net;
 mod network;
+mod socket;
 mod worker;
 
 pub use network::{MoonpoolNetwork, NoDatagram};
+pub use socket::{Kernel, Socket};
 pub use worker::{MainProcess, Moonpool, MoonpoolWorker, Nothing, Story};

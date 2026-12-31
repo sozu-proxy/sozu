@@ -5813,9 +5813,12 @@ name = "sozu-runtime-moonpool"
 version = "2.3.8"
 dependencies = [
  "futures",
+ "mio",
  "moonpool-core",
  "moonpool-sim",
  "moonpool-walk",
+ "rustls",
+ "rusty_ulid",
  "sozu-command-lib",
  "sozu-proto",
  "sozu-sim",
@@ -5848,6 +5851,7 @@ dependencies = [
  "sozu-command-lib",
  "sozu-proto",
  "sozu-runtime-mio",
+ "sozu-runtime-moonpool",
  "tempfile",
  "tokio",
  "toml",

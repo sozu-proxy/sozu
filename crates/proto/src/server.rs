@@ -6526,6 +6526,39 @@ mod yielded_sessions_tests {
         assert_eq!(server.turn([]), AfterTurn::Wait);
         assert_eq!(runs.borrow().len(), 4, "nobody has work left");
     }
+
+    /// A deadline can pass between the moment a turn looks at the timers and the wait
+    /// that follows it. The worker then takes its next turn at once: without another
+    /// event, nothing else would wake it before `poll_timeout`. That turn runs the timer
+    /// and reads the next deadline, so one wait is empty, not every one.
+    ///
+    /// To SEE THIS RED: in `turn::wait` (`crates/proto/src/turn.rs`), leave out a
+    /// deadline that is past, or in `Worker::turn`, read the next deadline before the
+    /// timers run.
+    #[test]
+    fn a_deadline_that_passes_before_the_wait_ends_it_once() {
+        let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+        let (mut server, _listen_token, _address) =
+            super::accept_ready_tests::server_with_tcp_listener();
+        let (token, _session, _counters) = insert_yielding(&server, 0);
+        TIMER.with_borrow_mut(|timer| timer.set_timeout(Duration::from_millis(300), token));
+
+        assert_eq!(server.turn([]), AfterTurn::Wait);
+        let until_the_timer = server.before_wait().expect("a timer is set");
+        assert!(until_the_timer > Duration::ZERO);
+        assert!(until_the_timer < server.poll_timeout.expect("a server has one"));
+
+        // An event ends the wait just before the deadline, which passes while the
+        // worker serves it.
+        let moment = Duration::from_micros(1);
+        clock.advance(until_the_timer - moment);
+        assert_eq!(server.turn([(token, Ready::READABLE)]), AfterTurn::Wait);
+        clock.advance(2 * moment);
+        assert_eq!(server.before_wait(), Some(Duration::ZERO));
+
+        assert_eq!(server.turn([]), AfterTurn::Wait);
+        assert_eq!(server.before_wait(), server.poll_timeout, "nothing is due");
+    }
 }
 /// The listener slab slot is reserved for a listener's whole `AddListener` ->
 /// `RemoveListener` lifetime. These tests pin both ends of that lifetime and

@@ -8,6 +8,12 @@
 
 - `sozu upgrade` waits for each worker as long as `--timeout` or `ctl_command_timeout` says, when that is more than 60 seconds, and without a limit with `0`. A shorter value does not shorten this wait. It waited 60 seconds in every case: a worker with a longer drain was reported as failed, and the command exited with an error, though its upgrade went on.
 
+<!-- changelog-slot:timer-due-before-the-wait -->
+
+### Fixed
+
+- A timeout that elapses while the worker ends a turn of its event loop is served at once. The worker left it out of its next wait, so an idle worker served it up to one second late.
+
 <!-- changelog-slot:core-and-runtime-crates -->
 
 ### Changed
