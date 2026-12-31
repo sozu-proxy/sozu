@@ -375,6 +375,14 @@
 
   A client that keeps its window shut on a response still has the larger of 30 seconds and `back_timeout`, from the moment that the window holds the response back. When the setting is unset, such a stream that is also silent now ends as `H2::WindowStall` in the access log and counts in `h2.streams.reaped.window_stall`. It was `H2::IdleTimeout` and `h2.streams.reaped.idle_timeout`: adapt a dashboard or an alert that reads them.
 
+<!-- changelog-slot:udp-read-budget -->
+
+### Security
+
+- Datagrams sent faster than a worker forwards them no longer stop it. A worker read the socket of a UDP listener until it was empty, and served nothing else in the meantime: no HTTP request, no TCP connection, no timer, no order of the main process. Anyone who can reach a UDP listener could therefore stop the traffic of the worker for as long as they sent, and the source addresses can be forged. The same holds for a backend that answers faster than that. A worker now reads 64 datagrams, looks at its other sockets, and comes back.
+
+  Releases 2.1.0 to 2.3.8 are affected, when they have a UDP listener. On one machine of 4 cores, 1 million datagrams per second left 1 HTTP request served in 5 seconds with 2.3.8, and the slowest HTTP request now takes 12 ms. Datagrams that come faster than the worker reads them are lost, as before: the kernel drops them once the receive buffer of the socket is full, and counts them in `UdpRcvbufErrors` (`nstat -az UdpRcvbufErrors`), not Sōzu. Without the upgrade, limit the rate of UDP datagrams in front of Sōzu, or run the UDP listeners in another instance than HTTP.
+
 <!-- changelog-slot:length-of-a-204-over-h2 -->
 
 ### Fixed

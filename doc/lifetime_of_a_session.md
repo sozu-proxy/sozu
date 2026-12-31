@@ -1190,7 +1190,9 @@ the code (only the new-flow cost was traced):
 - **per client datagram:** one `recvfrom(2)`, one owned copy of the payload
   into the forwarded `Transmit`, one `send(2)` on the flow's connected socket;
   each readiness burst ends with one `recvfrom` that answers `EAGAIN`, since a
-  datagram socket offers no short-read proof;
+  datagram socket offers no short-read proof. A longer burst is cut in passes of
+  64 datagrams (`DATAGRAMS_PER_PASS`): between two of them the worker polls its
+  other sockets, as after a yield of `Mux::ready_inner` (§8);
 - **per backend reply:** one `recv(2)`, one copy, one `sendto(2)` on the
   listener socket; a pending ICMP error costs one more `recv`, which returns it
   (`ECONNREFUSED`) ahead of the replies already queued, and the drain goes on
