@@ -1,5 +1,7 @@
 //! The peers of a worker, on any runtime that gives the traits of `moonpool-core`.
 
+mod calls;
+mod frames;
 mod http;
 mod talk;
 mod wire;
@@ -46,6 +48,27 @@ const PAUSES: usize = 12;
 /// How long a connection takes to reach its listener, at the most.
 const LAST_ACCEPT: Duration = Duration::from_millis(10);
 
+/// What depends on it over HTTP/2: how many frames carry a body, or open a window for one, and
+/// whether a reset comes while the worker reads.
+const WHO_IS_FASTER: [&str; 11] = [
+    "h2.flow_control_stall",
+    "h2.frames.rx.data",
+    // One for each frame of a block, and a block is shorter when an answer before it left the
+    // same fields in the table.
+    "h2.frames.rx.headers",
+    "h2.frames.rx.window_update",
+    "h2.frames.tx.data",
+    "h2.frames.tx.window_update",
+    "h2.signal.writable.rearmed.peer_data",
+    "h2.signal.writable.rearmed.peer_headers",
+    "tcp.read.reset",
+    "backend.flow_control.paused",
+    "served bytes_in",
+];
+
+/// The size of a WINDOW_UPDATE frame.
+const OF_A_CREDIT: i64 = 13;
+
 /// Where everybody is.
 #[derive(Clone, Copy, Debug)]
 pub struct Places {
@@ -83,15 +106,18 @@ pub struct World<P: LocalProviders> {
     /// How long a peer waits for a worker before it calls it stuck.
     pub patience: Duration,
     log: Log,
-    heard: Heard,
+    heard: Bytes,
+    /// Over HTTP/2.
+    said: Bytes,
     talks: RefCell<BTreeMap<usize, Rc<Shared<talk::Progress>>>>,
     /// How many heads of an answer came, by client and exchange.
     heads: Shared<BTreeMap<(usize, usize), usize>>,
+    calls: Shared<calls::Progress>,
 }
 
-/// How many bytes came to each side.
+/// How many bytes clients and backends heard, or said.
 #[derive(Default)]
-struct Heard {
+struct Bytes {
     clients: Cell<i64>,
     backends: Cell<i64>,
 }
@@ -153,6 +179,10 @@ pub async fn play<P: LocalProviders>(
                 let all = clients.iter().enumerate();
                 join_all(all.map(|(n, client)| http::client(world, n, client))).await;
             }
+            Traffic::Http2(calls) => {
+                let all = calls.callers.iter().enumerate();
+                join_all(all.map(|(n, caller)| calls::caller(world, n, caller))).await;
+            }
             Traffic::Tcp(proxied, talks) => {
                 let all = talks.iter().enumerate();
                 let all = all.map(|(n, (talk, paces))| {
@@ -198,6 +228,27 @@ pub async fn play<P: LocalProviders>(
             }
         }
     }
+    if scenario.traffic.has_http2() {
+        let depends = |name: &str| WHO_IS_FASTER.iter().any(|its| name.ends_with(its));
+        counters.retain(|name, _| !depends(name));
+        // What a connection sends for itself is counted for the streams it has by then, and
+        // the credit for the last answer may leave behind the last of them. Nothing of it is
+        // lost: `back_bytes_out` holds every byte.
+        if let Some(count) = counters.get_mut("served bytes_out") {
+            *count %= OF_A_CREDIT;
+        }
+    }
+    if let Traffic::Http2(_) = scenario.traffic {
+        let said = [
+            ("bytes_in", &world.said.clients),
+            ("back_bytes_in", &world.said.backends),
+        ];
+        for (name, said) in said {
+            if let Some(count) = counters.get_mut(name) {
+                *count -= said.get();
+            }
+        }
+    }
     if scenario.cuts_an_answer() {
         // Before it closes behind such an answer, the worker waits for a client that may
         // still be sending (`ConnectionH1::linger_behind`, in
@@ -210,7 +261,11 @@ pub async fn play<P: LocalProviders>(
         // The worker counts what it read and wrote until then.
         counters.retain(|name, _| !name.contains("bytes_"));
     }
-    let (seen, failures) = world.log.take();
+    let (mut seen, failures) = world.log.take();
+    // Those of one client may end in any order.
+    let connections = seen.iter_mut();
+    let connections = connections.filter(|(who, _)| who.starts_with("connections of "));
+    connections.for_each(|(_, lines)| lines.sort());
     Record {
         seen,
         counters,
@@ -248,6 +303,7 @@ async fn accept<P: LocalProviders>(
                 serving.push(async {
                     match &scenario.traffic {
                         Traffic::Http(clients) => http::backend(world, clients, stream).await,
+                        Traffic::Http2(calls) => calls::callee(world, calls, stream).await,
                         Traffic::Tcp(proxied, talks) => {
                             talk::backend(world, *proxied, talks, stream).await;
                         }
@@ -275,9 +331,11 @@ impl<P: LocalProviders> World<P> {
             reset,
             patience,
             log: Log::default(),
-            heard: Heard::default(),
+            heard: Bytes::default(),
+            said: Bytes::default(),
             talks: RefCell::default(),
             heads: Shared::default(),
+            calls: Shared::default(),
         }
     }
 
@@ -370,9 +428,17 @@ struct Shared<T> {
 }
 
 impl<T> Shared<T> {
-    fn change(&self, change: impl FnOnce(&mut T)) {
-        change(&mut self.value.borrow_mut());
+    fn new(value: T) -> Self {
+        Shared {
+            value: RefCell::new(value),
+            waiting: RefCell::default(),
+        }
+    }
+
+    fn change<R>(&self, change: impl FnOnce(&mut T) -> R) -> R {
+        let result = change(&mut self.value.borrow_mut());
         self.waiting.take().into_iter().for_each(Waker::wake);
+        result
     }
 
     async fn until(&self, is_so: impl Fn(&T) -> bool) {

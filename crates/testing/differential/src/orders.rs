@@ -28,7 +28,7 @@ pub fn server_config(scenario: &Scenario) -> ServerConfig {
     let file = FileConfig {
         zombie_check_interval: match &scenario.traffic {
             Traffic::Written(its) => its.looks_for_zombies,
-            Traffic::Http(_) | Traffic::Tcp(..) => None,
+            Traffic::Http(_) | Traffic::Http2(_) | Traffic::Tcp(..) => None,
         },
         ..FileConfig::default()
     };
@@ -147,14 +147,33 @@ fn orders(scenario: &Scenario, places: &Places, inherits: bool) -> Vec<RequestTy
     };
     match &scenario.traffic {
         Traffic::Http(clients) => http(clients.len()),
+        Traffic::Http2(calls) => {
+            let mut orders = http(calls.callers.len());
+            speak_http2(&mut orders, calls.served.is_http2());
+            orders
+        }
         Traffic::Tcp(proxied, _) => tcp(*proxied),
         Traffic::Written(conversation) => {
             let mut orders = match conversation.front {
                 Front::Http | Front::Https => http(1),
                 Front::Tcp(proxied) => tcp(proxied),
             };
+            if scenario.traffic.has_http2() {
+                speak_http2(&mut orders, conversation.is_served_in_http2);
+            }
             orders.iter_mut().for_each(conversation.change);
             orders
+        }
+    }
+}
+
+/// Have the worker take HTTP/2 without TLS, and say whether the backends speak it.
+fn speak_http2(orders: &mut [RequestType], backends_do: bool) {
+    for order in orders {
+        match order {
+            RequestType::AddHttpListener(its) => its.h2c_prior_knowledge = Some(true),
+            RequestType::AddCluster(its) => its.http2 = Some(backends_do),
+            _ => {}
         }
     }
 }

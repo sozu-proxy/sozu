@@ -4,6 +4,7 @@ note = "Windows, towards both peers."
 [[behaviour]]
 name = "A new connection starts with its initial send window and no WINDOW_UPDATE to send"
 tests = ["sozu_lib::protocol::mux::h2_flow_control::tests::initial_state"]
+core = true
 
 [[behaviour]]
 name = "The send window toward a backend follows only what that backend grants, whatever the client granted"
@@ -11,12 +12,14 @@ tests = [
   "sozu_lib::protocol::mux::h2::tests::a_backend_max_initial_window_is_independent_of_the_frontend_window",
   "sozu_lib::protocol::mux::h2::tests::a_backend_stream_window_is_sized_and_credited_by_the_backend_only",
 ]
+runtimes = ["window_of_a_backend_that_opens_again"]
 
 [[behaviour]]
 name = "The send window toward a client follows only what that client grants, whatever the backend granted"
 tests = [
   "sozu_lib::protocol::mux::h2::tests::a_frontend_window_update_credits_the_frontend_leg_only",
 ]
+runtimes = ["window_that_opens_again"]
 
 [[behaviour]]
 name = "A client and an HTTP/2 backend that both announce the largest initial window are served without a GOAWAY on either side"
@@ -24,6 +27,7 @@ tests = [
   "sozu_e2e::tests::h2_correctness_tests::test_h2_client_and_h2_backend_both_at_max_initial_window",
   "sozu_lib::protocol::mux::h2::tests::a_backend_max_initial_window_is_independent_of_the_frontend_window",
 ]
+core = true
 
 [[behaviour]]
 name = "A WINDOW_UPDATE is read for the connection or for the stream it names, up to the largest increment of 2^31-1"
@@ -32,14 +36,17 @@ tests = [
   "sozu_lib::protocol::mux::parser::tests::test_parse_window_update_stream_level",
   "sozu_lib::protocol::mux::parser::tests::test_window_update_max_increment",
 ]
+core = true
 
 [[behaviour]]
 name = "The reserved bit of a received window increment is ignored"
 tests = ["sozu_lib::protocol::mux::parser::tests::test_window_update_reserved_bit_masked"]
+core = true
 
 [[behaviour]]
 name = "A WINDOW_UPDATE with a zero increment is read with its stream, so that a stream error can be told from a connection error"
 tests = ["sozu_lib::protocol::mux::parser::tests::test_window_update_zero_increment_parsed"]
+core = true
 
 [[behaviour]]
 name = "A WINDOW_UPDATE that takes the connection window past 2^31-1 ends the connection with GOAWAY(FLOW_CONTROL_ERROR)"
@@ -47,18 +54,21 @@ tests = [
   "sozu_e2e::tests::h2_tests::test_h2_window_update_overflow",
   "sozu_lib::protocol::mux::h2_flow_control::tests::apply_window_update_overflow_is_reported",
 ]
+core = true
 
 [[behaviour]]
 name = "A SETTINGS_INITIAL_WINDOW_SIZE above 2^31-1 ends the connection with GOAWAY(FLOW_CONTROL_ERROR)"
 tests = [
   "sozu_lib::protocol::mux::h2::tests::an_initial_window_above_the_maximum_is_a_flow_control_error",
 ]
+core = true
 
 [[behaviour]]
 name = "A change of the initial window that takes an open stream's window past 2^31-1 ends the connection with GOAWAY(FLOW_CONTROL_ERROR) and changes no window"
 tests = [
   "sozu_lib::protocol::mux::h2::tests::a_settings_change_overflowing_a_stream_window_is_a_flow_control_error",
 ]
+core = true
 
 [[behaviour]]
 name = "Credit given back for unsent DATA that takes the connection window past 2^31-1 ends the connection with GOAWAY(FLOW_CONTROL_ERROR)"
@@ -66,14 +76,17 @@ tests = [
   "sozu_lib::protocol::mux::h2::tests::a_refund_the_peer_pushed_past_the_window_ceiling_is_a_flow_control_error",
   "sozu_lib::protocol::mux::h2_flow_control::tests::a_refund_past_the_window_ceiling_is_an_overflow_and_changes_nothing",
 ]
+core = true
 
 [[behaviour]]
 name = "A body that fits in the send window is sent whole and deducted from the window"
 tests = ["sozu_lib::protocol::mux::converter::tests::test_converter_data_within_window"]
+core = true
 
 [[behaviour]]
 name = "A body larger than the send window is sent up to the window, and the rest waits"
 tests = ["sozu_lib::protocol::mux::converter::tests::test_converter_data_splits_for_small_window"]
+runtimes = ["window_that_opens_again"]
 
 [[behaviour]]
 name = "No body byte is sent while the send window is zero or negative, and none is lost"
@@ -81,11 +94,18 @@ tests = [
   "sozu_lib::protocol::mux::converter::tests::test_converter_data_stalls_on_negative_window",
   "sozu_lib::protocol::mux::converter::tests::test_converter_data_stalls_on_zero_window",
 ]
+runtimes = ["window_that_opens_again", "window_that_settings_open"]
 
 [[behaviour]]
 name = "A body held back by a closed window is sent unaltered once the window reopens"
 tests = [
   "sozu_lib::protocol::mux::converter::tests::a_body_held_back_by_the_window_follows_a_buffer_shift",
+]
+runtimes = [
+  "window_that_opens_again",
+  "window_that_settings_open",
+  "window_of_a_backend_that_opens_again",
+  "window_that_opens_once_the_backend_left",
 ]
 
 [[behaviour]]
@@ -94,6 +114,7 @@ tests = [
   "sozu_lib::protocol::mux::h2_flow_control::tests::apply_window_update_grows_window_and_signals_arm_on_unstall",
   "sozu_lib::protocol::mux::h2_flow_control::tests::refund_gives_back_consumed_credit_and_reports_a_reopened_window",
 ]
+runtimes = ["large_bodies_in_http2"]
 
 [[behaviour]]
 name = "The connection send window can go negative and never wraps around"
@@ -101,6 +122,7 @@ tests = [
   "sozu_lib::protocol::mux::h2_flow_control::tests::connection_window_can_go_negative_via_consume",
   "sozu_lib::protocol::mux::h2_flow_control::tests::consume_send_window_saturates_at_i32_min_without_wrapping",
 ]
+core = true
 
 [[behaviour]]
 name = "A large response with a content-length, up to one gigabyte, reaches the HTTP/2 client whole under flow control"
@@ -112,6 +134,7 @@ tests = [
   "sozu_e2e::tests::h2_tests::test_h2_large_response_completes",
   "sozu_e2e::tests::h2_tests::test_h2_large_response_flow_control_pressure",
 ]
+runtimes = ["large_bodies_in_http2", "large_bodies_in_http2_over_tls"]
 
 [[behaviour]]
 name = "DATA prepared but dropped before it was sent gives its credit back to the send windows in full"
@@ -120,6 +143,7 @@ tests = [
   "sozu_lib::protocol::mux::h2::tests::data_dropped_with_its_parked_stream_gives_the_connection_window_back",
   "sozu_lib::protocol::mux::h2_flow_control::tests::refund_gives_back_consumed_credit_and_reports_a_reopened_window",
 ]
+core = true
 
 [[behaviour]]
 name = "DATA already started on the wire or still queued is never credited back"
@@ -127,12 +151,14 @@ tests = [
   "sozu_lib::protocol::mux::h2::tests::data_a_partial_write_started_is_sent_whole_and_not_given_back",
   "sozu_lib::protocol::mux::h2::tests::data_still_parked_after_a_second_stalled_pass_is_not_given_back",
 ]
+core = true
 
 [[behaviour]]
 name = "Only the body octets of unsent DATA frames count as credit to give back, not their frame headers"
 tests = [
   "sozu_lib::protocol::mux::h2_transmit::tests::queued_data_payload_counts_only_data_payload_octets",
 ]
+core = true
 
 [[behaviour]]
 name = "DATA received on a refused or timed out stream is ignored but credited back to the sender's connection window"
@@ -140,6 +166,7 @@ tests = [
   "sozu_lib::protocol::mux::h2::tests::a_skipped_orphaned_data_payload_is_credited_to_the_connection_window",
   "sozu_lib::protocol::mux::h2::tests::data_on_a_refused_stream_is_ignored_and_credited",
 ]
+core = true
 
 [[behaviour]]
 name = "The credit an upload uses is given back, so the client can go on sending requests on its connection"
@@ -148,10 +175,12 @@ tests = [
   "sozu_e2e::tests::h2_tests::test_h2_flow_control_on_orphaned_data",
   "sozu_e2e::tests::h2_window_update_tests::test_h2_upload_connection_window_updates_are_bounded",
 ]
+runtimes = ["large_bodies_in_http2"]
 
 [[behaviour]]
 name = "The padding of a received DATA frame is given back in window credit along with its data"
 tests = ["sozu_e2e::tests::h2_security_tests::test_h2_padded_data_body_and_credit"]
+core = true
 
 [[behaviour]]
 name = "Received bytes are credited back to the connection window by halves of the window, not once per DATA frame, in uploads and in downloads from an HTTP/2 backend"
@@ -160,12 +189,14 @@ tests = [
   "sozu_e2e::tests::h2_window_update_tests::test_h2_upload_connection_window_updates_are_bounded",
   "sozu_lib::protocol::mux::h2_flow_control::tests::account_received_bytes_accumulates_then_resets_at_threshold",
 ]
+core = true
 
 [[behaviour]]
 name = "A backend that repeats its SETTINGS gets the enlarged connection window only once"
 tests = [
   "sozu_lib::protocol::mux::h2::tests::repeated_backend_settings_enlarge_the_connection_window_once",
 ]
+core = true
 
 [[behaviour]]
 name = "The configured connection window is kept between 65535 bytes and 2^31-1 bytes"
@@ -174,6 +205,7 @@ tests = [
   "sozu_lib::protocol::mux::h2::tests::test_h2_connection_config_clamp_window_lower_bound",
   "sozu_lib::protocol::mux::h2::tests::test_h2_connection_config_clamp_window_upper_bound",
 ]
+core = true
 
 [[behaviour]]
 name = "WINDOW_UPDATE frames waiting for one stream are merged into one, whose increment never exceeds 2^31-1"
@@ -182,6 +214,7 @@ tests = [
   "sozu_lib::protocol::mux::h2_flow_control::tests::window_update_coalescing",
   "sozu_lib::protocol::mux::h2_flow_control::tests::window_update_saturation",
 ]
+core = true
 
 [[behaviour]]
 name = "The number of WINDOW_UPDATE frames waiting to be sent is bounded, by four per concurrent stream plus one"
@@ -189,27 +222,32 @@ tests = [
   "sozu_lib::protocol::mux::h2::tests::test_flow_control_queue_window_update_cap",
   "sozu_lib::protocol::mux::h2_flow_control::tests::queue_window_update_drops_beyond_cap",
 ]
+core = true
 
 [[behaviour]]
 name = "A WINDOW_UPDATE with a zero increment is never sent"
 tests = [
   "sozu_lib::protocol::mux::h2_flow_control::tests::zero_increment_is_a_noop_and_never_queued",
 ]
+core = true
 
 [[behaviour]]
 name = "Waiting WINDOW_UPDATE frames are sent in ascending stream order"
 tests = [
   "sozu_lib::protocol::mux::h2_flow_control::tests::drain_emits_ascending_stream_id_order_deterministically",
 ]
+core = true
 
 [[behaviour]]
 name = "WINDOW_UPDATE frames the socket does not take stay queued and are sent by a later write"
 tests = []
 gap = "No test of the initial state. `mux::h2::tests::window_updates_that_the_socket_refuses_leave_with_the_next_write` proves it since."
+runtimes = ["large_bodies_in_http2"]
 
 [[behaviour]]
 name = "Each stream of an upload is credited back exactly the bytes received on it, however the DATA frames of several streams are interleaved and split"
 tests = ["h2_simulation::h2_inbound_credit_is_attributed_to_the_stream_that_spent_it"]
+core = true
 
 [[behaviour]]
 name = "A stream is never credited back more bytes than the client sent on it, even when streams are reset"
@@ -217,7 +255,9 @@ tests = [
   "h2_simulation::h2_simulation_replays_known_seed",
   "h2_simulation::h2_simulation_seed_sweep",
 ]
+core = true
 
 [[behaviour]]
 name = "Large uploads sent one after another to an HTTP/2 backend whose initial window is below 65535 bytes all complete"
 tests = ["sozu_e2e::tests::tests::test_h1_to_h2_keep_alive_requests_small_backend_window"]
+runtimes = ["window_of_a_backend_that_opens_again", "large_bodies_in_http2"]

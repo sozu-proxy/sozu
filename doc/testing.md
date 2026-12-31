@@ -753,9 +753,16 @@ scenarios bear a machine with four times as much to do as it has processors.
 (`close_notify`) and when. Its clients are `rustls`, as the ones of `sozu_sim::tls`, and
 their record says which version, key exchange, protocol and certificate the worker chose.
 
-`http1_on_both` and `https1_on_both` also check that a seed tells one story: another process
-plays the same seeds on Moonpool, and each worker gets the same events at the same times.
-The keys of TLS are drawn from the system, and nothing that the worker sees depends on them.
+`http2_on_both` has HTTP/2 on one side of the worker or on both, with small windows, frames cut
+in pieces, trailers and requests that one side gives up on. Its peers write and read frames
+with the endpoint of `sozu_sim::peer::http2`, which shares nothing with `kawa` but its HPACK
+coder. The number of DATA and WINDOW_UPDATE frames depends on who is faster, so it is not
+compared: the messages are, and the bytes that each side wrote and read.
+
+`http1_on_both`, `https1_on_both` and `http2_on_both` also check that a seed tells one story:
+another process plays the same seeds on Moonpool, and each worker gets the same events at the
+same times. The keys of TLS are drawn from the system, and nothing that the worker sees depends
+on them.
 
 ```bash
 cargo test -p sozu-differential
@@ -780,8 +787,10 @@ http(
 )
 ```
 
-`https(name, steps)` is the same behind TLS, and a client goes through a handshake before its
-first step, unless this step is about the handshake (`greets`, `greets_in_vain`, `connects`).
+`https(name, steps)` is the same behind TLS, `http2` and `https2` have clients that speak
+HTTP/2, and `served_in_http2` gives them such backends: a step is then about a stream,
+`client(0).on(3)`. A client goes through a handshake before its first step, unless this step
+is about the handshake (`greets`, `greets_in_vain`, `connects`).
 
 A step starts once the one before is over, and a peer that hears something else than its
 step says fails the run, on either runtime. `backend(1)` is the second connection that the

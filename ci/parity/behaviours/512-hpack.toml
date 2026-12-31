@@ -4,10 +4,12 @@ note = "The header compression of HTTP/2, RFC 7541."
 [[behaviour]]
 name = "HPACK integers are encoded and decoded as in the RFC 7541 examples"
 tests = ["sozu_lib::protocol::mux::hpack::tests::rfc_c1_integers"]
+core = true
 
 [[behaviour]]
 name = "The HPACK static table holds the 61 entries of RFC 7541 Appendix A"
 tests = ["sozu_lib::protocol::mux::hpack::tests::static_table_is_appendix_a"]
+core = true
 
 [[behaviour]]
 name = "Every legal form of header field (Huffman or raw, literal or indexed by an earlier request, in split blocks) decodes to the field that was sent"
@@ -19,6 +21,7 @@ tests = [
   "sozu_lib::protocol::mux::hpack::tests::rfc_c2_representations_decode",
 ]
 fuzz = ["fuzz_hpack_decoder", "fuzz_hpack_roundtrip"]
+core = true
 
 [[behaviour]]
 name = "Every HPACK field representation is encoded as in the RFC 7541 examples"
@@ -26,6 +29,7 @@ tests = [
   "sozu_lib::protocol::mux::hpack::tests::quickcheck_roundtrip_every_representation",
   "sozu_lib::protocol::mux::hpack::tests::rfc_c2_representations_encode",
 ]
+core = true
 
 [[behaviour]]
 name = "Successive header lists without Huffman coding are encoded and decoded as in the RFC 7541 examples, evictions included"
@@ -33,6 +37,7 @@ tests = [
   "sozu_lib::protocol::mux::hpack::tests::rfc_c3_requests_without_huffman",
   "sozu_lib::protocol::mux::hpack::tests::rfc_c5_responses_without_huffman",
 ]
+core = true
 
 [[behaviour]]
 name = "Successive header lists with Huffman coding are encoded and decoded as in the RFC 7541 examples, evictions included"
@@ -40,6 +45,7 @@ tests = [
   "sozu_lib::protocol::mux::hpack::tests::rfc_c4_requests_with_huffman",
   "sozu_lib::protocol::mux::hpack::tests::rfc_c6_responses_with_huffman",
 ]
+core = true
 
 [[behaviour]]
 name = "Any octet string comes back unchanged from Huffman coding"
@@ -47,10 +53,12 @@ tests = [
   "sozu_lib::protocol::mux::hpack::tests::every_huffman_symbol_decodes_alone",
   "sozu_lib::protocol::mux::hpack::tests::quickcheck_huffman_roundtrip_and_arbitrary_input",
 ]
+core = true
 
 [[behaviour]]
 name = "The choice between an indexed field, a literal with an indexed name and a newly indexed literal is fixed, so the bytes sent for a header list do not change"
 tests = ["sozu_lib::protocol::mux::hpack::tests::the_proxy_policy_is_unchanged"]
+core = true
 
 [[behaviour]]
 name = "The header blocks of several responses written together decode in order with one decoder"
@@ -58,6 +66,7 @@ tests = [
   "sozu_lib::protocol::mux::h2::tests::one_write_pass_prefixes_its_first_header_block_only_and_shares_one_encoder",
   "sozu_lib::protocol::mux::h2::tests::write_pass_property::qc_one_write_pass_prefixes_its_first_header_block_only",
 ]
+core = true
 
 [[behaviour]]
 name = "A malformed header block (unknown index, cut short, oversized integer, misplaced table size update) has its own decoding error, and ends the connection with GOAWAY(COMPRESSION_ERROR)"
@@ -66,6 +75,7 @@ tests = [
   "sozu_e2e::tests::h2_hpack_tests::test_h2_hpack_invalid_blocks_are_compression_errors",
   "sozu_lib::protocol::mux::hpack::tests::malformed_blocks_fail_with_their_error",
 ]
+core = true
 
 [[behaviour]]
 name = "A Huffman string that holds the end-of-string symbol or a bad padding is refused with COMPRESSION_ERROR"
@@ -74,6 +84,7 @@ tests = [
   "sozu_lib::protocol::mux::hpack::tests::huffman_rejects_eos_and_bad_padding",
   "sozu_lib::protocol::mux::hpack::tests::malformed_blocks_fail_with_their_error",
 ]
+core = true
 
 [[behaviour]]
 name = "A header block that does not decode ends the connection with GOAWAY(COMPRESSION_ERROR) even when its stream is cancelled or reset"
@@ -81,6 +92,7 @@ tests = [
   "sozu_lib::protocol::mux::h2::tests::an_undecodable_block_of_a_cancelled_stream_is_a_compression_error",
   "sozu_lib::protocol::mux::h2::tests::an_undecodable_block_of_a_self_dependent_stream_is_a_compression_error",
 ]
+core = true
 
 [[behaviour]]
 name = "Arbitrary bytes sent as a header block never make the decoder panic nor its memory exceed its bound"
@@ -89,16 +101,19 @@ tests = [
   "sozu_lib::protocol::mux::hpack::tests::quickcheck_huffman_roundtrip_and_arbitrary_input",
 ]
 fuzz = ["fuzz_hpack_decoder"]
+core = true
 
 [[behaviour]]
 name = "A field that reuses the name of the dynamic entry its own insertion evicts is decoded with the right name"
 tests = [
   "sozu_lib::protocol::mux::hpack::tests::a_dynamic_name_is_copied_before_the_insertion_evicts_it",
 ]
+core = true
 
 [[behaviour]]
 name = "A field larger than the whole dynamic table is decoded, and leaves the table empty"
 tests = ["sozu_lib::protocol::mux::hpack::tests::an_entry_larger_than_the_table_empties_it"]
+core = true
 
 [[behaviour]]
 name = "The sender's and the receiver's dynamic tables stay identical over long exchanges and table size changes"
@@ -109,6 +124,7 @@ tests = [
   "sozu_lib::protocol::mux::hpack::tests::table_size_changes_between_blocks",
 ]
 fuzz = ["fuzz_hpack_roundtrip"]
+core = true
 
 [[behaviour]]
 name = "The header block of a refused, reset or cancelled stream is still decoded, so the peer's later header blocks stay readable"
@@ -120,10 +136,12 @@ tests = [
   "sozu_lib::protocol::mux::h2::tests::the_block_of_a_cancelled_stream_still_reaches_the_hpack_decoder",
   "sozu_lib::protocol::mux::h2::tests::trailers_on_a_refused_stream_are_ignored",
 ]
+core = true
 
 [[behaviour]]
 name = "A request refused for its oversized header list leaves the connection able to decode the next request"
 tests = ["sozu_e2e::tests::h2_hpack_tests::test_h2_hpack_header_list_at_the_limit"]
+core = true
 
 [[behaviour]]
 name = "A header block encoded but dropped before it was sent leaves the later ones readable by the peer, because the next one resets the peer's table"
@@ -138,6 +156,7 @@ tests = [
   "sozu_lib::protocol::mux::h2::tests::an_oversized_block_reset_outlives_the_pass_that_dropped_it",
   "sozu_lib::protocol::mux::hpack::tests::a_dropped_block_substitutes_fields_until_the_table_is_reset",
 ]
+core = true
 
 [[behaviour]]
 name = "A peer that sets a dynamic table larger than the header table size Sōzu advertised is refused with COMPRESSION_ERROR"
@@ -145,6 +164,7 @@ tests = [
   "sozu_e2e::tests::h2_hpack_tests::test_h2_hpack_invalid_blocks_are_compression_errors",
   "sozu_lib::protocol::mux::hpack::tests::size_update_is_bounded_by_the_advertised_setting",
 ]
+core = true
 
 [[behaviour]]
 name = "A header table size changed by the peer is announced once, at the start of the first header block sent after the change, and respected by the later ones"
@@ -156,6 +176,7 @@ tests = [
   "sozu_lib::protocol::mux::h2::tests::one_write_pass_prefixes_its_first_header_block_only_and_shares_one_encoder",
   "sozu_lib::protocol::mux::h2::tests::write_pass_property::qc_one_write_pass_prefixes_its_first_header_block_only",
 ]
+core = true
 
 [[behaviour]]
 name = "A header table size lowered then raised between two header blocks is announced to the peer as the smallest size, then the last one"
@@ -164,6 +185,7 @@ tests = [
   "sozu_lib::protocol::mux::hpack::tests::a_size_lowered_then_raised_between_blocks_signals_both",
   "sozu_lib::protocol::mux::hpack::tests::the_h2_converter_signals_the_smallest_table_size_first",
 ]
+core = true
 
 [[behaviour]]
 name = "A header table size that was never lower than its last value is announced to the peer once, alone"
@@ -171,12 +193,14 @@ tests = [
   "sozu_lib::protocol::mux::hpack::tests::a_size_never_lowered_below_the_last_signals_it_alone",
   "sozu_lib::protocol::mux::hpack::tests::a_smallest_size_equal_to_the_last_is_signalled_once",
 ]
+core = true
 
 [[behaviour]]
 name = "A header block carries no table size update when the peer changed nothing"
 tests = [
   "sozu_lib::protocol::mux::converter::tests::test_converter_skips_size_update_when_no_pending",
 ]
+core = true
 
 [[behaviour]]
 name = "A table size update carried by a header block that is dropped is sent again with the next one"
@@ -184,3 +208,4 @@ tests = [
   "sozu_lib::protocol::mux::converter::tests::an_oversized_block_dropped_after_encoding_keeps_the_peer_table_in_sync",
   "sozu_lib::protocol::mux::converter::tests::an_unknown_status_line_keeps_the_size_update_signal",
 ]
+core = true
