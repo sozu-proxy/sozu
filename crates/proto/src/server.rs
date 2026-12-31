@@ -14,7 +14,7 @@ use std::{
 
 use slab::Slab;
 use sozu_command::{
-    channel::{Channel, ChannelError},
+    channel::{Channel, ChannelError, ChannelStream},
     config::MetricDetailLevel,
     listener_key::ListenerKey,
     logging,
@@ -309,6 +309,23 @@ pub enum ServerError {
     ReadInitialMessage(ChannelError),
     #[error("could not answer the initial message of the main process: {0}")]
     WriteInitialAnswer(ChannelError),
+}
+
+/// How long a worker that gives up waits for the first order of the main process, which
+/// comes right after the launch. It comes later only when the main process is still handing
+/// listening sockets over: past this wait, the worker leaves without a word.
+const REFUSAL_WAIT: Duration = Duration::from_secs(1);
+
+/// Answer the first order of the main process, on `channel`, with the reason for which
+/// this worker does not start. The worker exits next. The main process would only see
+/// its channel close: it logs the reason, and gives it to `sozu status`.
+pub fn refuse_to_start<S: ChannelStream>(
+    channel: &mut WorkerChannel<S>,
+    reason: &dyn std::error::Error,
+) -> Result<(), ChannelError> {
+    channel.blocking()?;
+    let order = channel.read_message_blocking_timeout(Some(REFUSAL_WAIT))?;
+    channel.write_message(&WorkerResponse::error(order.id, reason))
 }
 
 /// Where the blocking handshake before `Server::run` stands.
@@ -745,6 +762,36 @@ impl<R: Runtime> Worker<R> {
             worker.prepare_default_certificates();
         }
 
+        let listener_scm_batches = server_config.listener_scm_batches();
+        let applied = worker.apply_initial_state(initial_state, listener_scm_batches);
+        if let Err(error) = applied {
+            if expects_initial_status
+                && let Err(untold) = refuse_to_start(&mut worker.channel, &error)
+            {
+                error!("the main process is not told that {}: {}", error, untold);
+            }
+            return Err(error);
+        }
+
+        if expects_initial_status {
+            // the main process sends a Status message, so we can notify it
+            // when the initial state is loaded; a protected health check
+            // bootstrap may come first, see `Worker::await_initial_status`
+            worker.block_channel();
+            worker.await_initial_status()?;
+            worker.unblock_channel();
+        }
+
+        Ok(worker)
+    }
+
+    /// Take the listening sockets that come with this worker, then the state that it
+    /// starts from.
+    fn apply_initial_state(
+        &mut self,
+        initial_state: Option<InitialState>,
+        listener_scm_batches: bool,
+    ) -> Result<(), ServerError> {
         // Take the retiring worker's listening sockets BEFORE applying the
         // initial state, because that state is what adopts them.
         //
@@ -766,53 +813,41 @@ impl<R: Runtime> Worker<R> {
         // one empty manifest and binds each configured listener during
         // activation.
         info!("will try to receive listeners");
-        worker
-            .scm
+        self.scm
             .set_blocking(true)
             .map_err(|scm_err| ServerError::ScmSocket {
                 msg: "Could not set the scm socket to blocking".to_string(),
                 scm_err,
             })?;
-        let received = if server_config.listener_scm_batches() {
-            worker.scm.receive_listener_batches()
+        let received = if listener_scm_batches {
+            self.scm.receive_listener_batches()
         } else {
-            worker.scm.receive_listeners()
+            self.scm.receive_listeners()
         };
         let listeners = received.map_err(|scm_err| ServerError::ScmSocket {
             msg: "could not receive listeners from the scm socket".to_string(),
             scm_err,
         })?;
-        worker
-            .scm
+        self.scm
             .set_blocking(false)
             .map_err(|scm_err| ServerError::ScmSocket {
                 msg: "Could not set the scm socket to unblocking".to_string(),
                 scm_err,
             })?;
         info!("received listeners: {:?}", listeners);
-        worker.scm_listeners = Some(listeners);
+        self.scm_listeners = Some(listeners);
 
         if let Some(state) = initial_state
-            && let Err(error) = worker.replay_initial_state(state)
+            && let Err(error) = self.replay_initial_state(state)
         {
-            if let Some(listeners) = worker.scm_listeners.take() {
-                worker.close_inherited_sockets(listeners);
+            if let Some(listeners) = self.scm_listeners.take() {
+                self.close_inherited_sockets(listeners);
             }
             return Err(error);
         }
 
-        worker.report_unclaimed_inherited_sockets();
-
-        if expects_initial_status {
-            // the main process sends a Status message, so we can notify it
-            // when the initial state is loaded; a protected health check
-            // bootstrap may come first, see `Worker::await_initial_status`
-            worker.block_channel();
-            worker.await_initial_status()?;
-            worker.unblock_channel();
-        }
-
-        Ok(worker)
+        self.report_unclaimed_inherited_sockets();
+        Ok(())
     }
 
     /// Have the health checks trust these authorities instead of the ones the system
@@ -12680,11 +12715,12 @@ mod initial_protected_bootstrap_tests {
         channel::Channel,
         config::ListenerBuilder,
         proto::command::{
-            AddCertificate, CertificateAndKey, CountRequests, HealthCheckConfig, HealthCheckHeader,
-            HealthCheckHeaderValue, InitialState, LoadBalancingParams, PathRule,
-            ProtectedHealthCheckOrder, ProtectedHealthCheckPhase, QueryCertificatesFilters,
-            QueryProtectedHealthCheckSupport, RemoveListener, RequestHttpFrontend,
-            RequestTcpFrontend, RequestUdpFrontend, SetProtectedHealthCheck, Status,
+            AddCertificate, CertificateAndKey, CountRequests, HeaderMatchKind, HeaderPredicate,
+            HealthCheckConfig, HealthCheckHeader, HealthCheckHeaderValue, InitialState,
+            LoadBalancingParams, PathRule, ProtectedHealthCheckOrder, ProtectedHealthCheckPhase,
+            QueryCertificatesFilters, QueryProtectedHealthCheckSupport, RemoveListener,
+            RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend, SetProtectedHealthCheck,
+            Status,
         },
         secret::{FingerprintKey, ProtectedHeader, SecretValue, Zeroizing},
     };
@@ -13321,8 +13357,161 @@ mod initial_protected_bootstrap_tests {
         };
         assert_eq!(request_id, "empty-order");
         assert_eq!(message, StateError::EmptyRequest.to_string());
-        assert!(peer.read_message_blocking_timeout(Some(DEADLINE)).is_err());
+        assert_eq!(
+            peer.read_message_blocking_timeout(Some(DEADLINE))
+                .expect("the main process is told why"),
+            WorkerResponse::error(
+                "st",
+                format!("could not apply initial request empty-order: {message}")
+            )
+        );
         assert!(QUEUE.with(|queue| queue.borrow().is_empty()));
+    }
+
+    /// What a worker answers when it does not start goes to the log and to `sozu status`:
+    /// it says what is wrong, and never the content of the order.
+    ///
+    /// TO SEE THIS RED: in `Worker::replay_initial_state`, add `{request:?}` of the content
+    /// (`request.content.request_type`) or one of its values to the message.
+    #[test]
+    fn a_refused_initial_state_is_told_without_its_content() {
+        const MARK: &str = "do-not-tell";
+
+        let address = SocketAddr::from(([127, 0, 0, 1], 8443)).into();
+        let http = || {
+            ListenerBuilder::new_http(address)
+                .to_http(None)
+                .expect("a listener")
+        };
+        let https = ListenerBuilder::new_https(address)
+            .to_tls(None)
+            .expect("a listener");
+        let tcp = ListenerBuilder::new_tcp(address)
+            .to_tcp(None)
+            .expect("a listener");
+        let frontend = || RequestHttpFrontend {
+            cluster_id: Some(MARK.to_owned()),
+            address,
+            hostname: format!("{MARK}.st"),
+            path: PathRule::prefix(format!("/{MARK}")),
+            ..Default::default()
+        };
+        let certificate = |certificate: &str, key: String| {
+            RequestType::AddCertificate(AddCertificate {
+                address,
+                certificate: CertificateAndKey {
+                    certificate: certificate.to_owned(),
+                    key,
+                    ..Default::default()
+                },
+                expired_at: None,
+            })
+        };
+        let pem = |kind: &str| format!("-----BEGIN {kind}-----\n{MARK}\n-----END {kind}-----\n");
+        let good = include_str!("../assets/certificate.pem");
+
+        let mut bad_answer = http();
+        bad_answer.answers.insert(MARK.to_owned(), MARK.to_owned());
+        let http = RequestType::AddHttpListener(http());
+        let https = RequestType::AddHttpsListener(https);
+        let cases = [
+            vec![RequestType::AddHttpListener(bad_answer)],
+            vec![https.to_owned(), certificate(MARK, MARK.to_owned())],
+            vec![
+                https.to_owned(),
+                certificate(&pem("CERTIFICATE"), pem("PRIVATE KEY")),
+            ],
+            vec![https, certificate(good, pem("PRIVATE KEY"))],
+            vec![
+                http.to_owned(),
+                RequestType::AddHttpFrontend(RequestHttpFrontend {
+                    hostname: format!("/{MARK}(/.st"),
+                    ..frontend()
+                }),
+            ],
+            vec![
+                http.to_owned(),
+                RequestType::AddHttpFrontend(RequestHttpFrontend {
+                    path: PathRule::regex(format!("{MARK}(")),
+                    ..frontend()
+                }),
+            ],
+            vec![
+                http,
+                RequestType::AddHttpFrontend(RequestHttpFrontend {
+                    header_predicates: vec![HeaderPredicate {
+                        name: MARK.to_owned(),
+                        kind: HeaderMatchKind::Regex.into(),
+                        value: Some(format!("{MARK}(")),
+                    }],
+                    ..frontend()
+                }),
+            ],
+            vec![
+                RequestType::AddTcpListener(tcp),
+                RequestType::AddTcpFrontend(RequestTcpFrontend {
+                    cluster_id: MARK.to_owned(),
+                    address,
+                    sni: Some(format!("{MARK}..st")),
+                    ..Default::default()
+                }),
+            ],
+        ];
+        for (case, orders) in cases.into_iter().enumerate() {
+            let requests = (orders.into_iter().enumerate())
+                .map(|(index, order)| request(&index.to_string(), order))
+                .collect();
+            let (result, mut peer) = replay_before_status(InitialState { requests });
+            assert!(result.is_err(), "case {case} is refused");
+            let told = peer
+                .read_message_blocking_timeout(Some(DEADLINE))
+                .expect("the main process is told why");
+            println!("case {case}: {}", told.message);
+            assert!(told.is_failure() && !told.message.is_empty(), "case {case}");
+            assert!(!told.message.to_lowercase().contains(MARK), "{told:?}");
+        }
+    }
+
+    /// A worker that is given no listening socket says so too.
+    #[test]
+    fn a_worker_without_its_listening_sockets_says_so() {
+        let ServerParts {
+            event_loop,
+            sessions,
+            pool,
+            backends,
+            client_scm_socket,
+            server_scm_socket,
+            server_config,
+            ..
+        } = prebuild_server(16, 16384, false).expect("a server");
+        let (mut peer, proxy_channel) = Channel::generate(1000, 10000).expect("a channel");
+        peer.write_message(&status("st")).expect("the order fits");
+        // SAFETY: the descriptor is open, and stays so: only the connection ends.
+        let is_open = unsafe { libc::shutdown(client_scm_socket.raw_fd(), libc::SHUT_RDWR) };
+        assert_eq!(is_open, 0);
+
+        let refused = Server::new(
+            event_loop,
+            proxy_channel,
+            server_scm_socket,
+            sessions,
+            pool,
+            backends,
+            None,
+            None,
+            None,
+            server_config,
+            None,
+            true,
+        );
+        assert!(matches!(refused, Err(ServerError::ScmSocket { .. })));
+        let told = peer
+            .read_message_blocking_timeout(Some(DEADLINE))
+            .expect("the main process is told why");
+        assert!(told.is_failure());
+        let expected = "could not receive listeners from the scm socket";
+        assert!(told.message.starts_with(expected), "{told:?}");
     }
 
     fn replay_before_status(

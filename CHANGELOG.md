@@ -13,6 +13,17 @@
 ### Fixed
 
 - A worker that was held up past the timeout of a health check no longer counts it as failed when the answer of the backend already waits in the socket. Healthy backends could be marked DOWN after a pause of the worker, with a low `unhealthy_threshold`. This also holds for the TCP and UDP probes of UDP clusters. A worker now wakes at the timeout of a probe, where it could look up to a second later.
+<!-- changelog-slot:say-why-a-worker-is-missing -->
+
+### Fixed
+
+- `sozu status` says when workers are missing: how many, why the last one did not start, and when Sōzu tries again. `sozu -j status` has their number as `missing`. When a worker ended and its replacement could not start, for instance because the system refused the port of a listener, the command answered `Success` with a list that was one worker short. The log of the main process gives the reason too, and so does `sozu upgrade`, where they said `rejected`. As before, Sōzu launches a worker again after one second, then two, up to every thirty seconds, and never gives up unless `worker_automatic_restart` is off.
+- The error of a listener that the system forbids names the protocol and the address, and what allows it: the capability `CAP_NET_BIND_SERVICE` under port 1024, and the command `semanage port` with SELinux.
+- The error for a malformed PEM in `client_ca_certificates` or `client_ca_crls` says what is wrong, and no longer prints the faulty line as a list of bytes.
+
+### Changed
+
+- **BREAKING (library API).** `sozu_command_lib::proto::command::WorkerInfos` has a field `missing`, and `sozu_lib::socket::ServerBindError` a variant `BindDenied`.
 
 <!-- changelog-slot:upgrade-honours-timeout -->
 

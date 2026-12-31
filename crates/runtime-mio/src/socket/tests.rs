@@ -1,4 +1,4 @@
-//! What the tests of `sozu-proto` and those of this crate share.
+//! What the tests of `sozu-proto` and those of this crate share, and the test of a refused bind.
 
 use mio::net::TcpStream;
 
@@ -63,4 +63,24 @@ pub(crate) fn reset_stream() -> TcpStream {
         .set_nonblocking(true)
         .expect("mio requires a nonblocking stream");
     TcpStream::from_std(stream)
+}
+
+/// A listener that the system forbids says which address and what allows it. Any
+/// other refusal keeps the text of the system.
+#[test]
+fn a_forbidden_listener_names_its_address_and_the_remedy() {
+    let address = std::net::SocketAddr::from(([0, 0, 0, 0], 7774));
+    let said = super::refused_bind(address, "udp", std::io::ErrorKind::PermissionDenied.into())
+        .to_string();
+    assert!(
+        said.starts_with("could not bind udp 0.0.0.0:7774: "),
+        "{said}"
+    );
+    assert!(said.contains("CAP_NET_BIND_SERVICE"), "{said}");
+    let command = "`semanage port -a -t http_port_t -p udp 7774`";
+    assert!(said.contains(command), "{said}");
+
+    let said =
+        super::refused_bind(address, "udp", std::io::ErrorKind::AddrInUse.into()).to_string();
+    assert!(said.starts_with("could not set bind to socket: "), "{said}");
 }

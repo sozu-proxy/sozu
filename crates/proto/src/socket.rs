@@ -29,6 +29,18 @@ pub(crate) use crate::kernel::socket::{
 pub enum ServerBindError {
     #[error("could not set bind to socket: {0}")]
     BindError(std::io::Error),
+    #[error(
+        "could not bind {protocol} {address}: {error}. A port under 1024 needs the capability \
+         CAP_NET_BIND_SERVICE. With SELinux, the port needs a type that Sōzu may listen on: \
+         check with `semanage port -l` that no other service has it, then give it with \
+         `semanage port -a -t http_port_t -p {protocol} {port}`",
+        port = address.port()
+    )]
+    BindDenied {
+        address: SocketAddr,
+        protocol: &'static str,
+        error: std::io::Error,
+    },
     #[error("could not listen on socket: {0}")]
     Listen(std::io::Error),
     #[error("could not set socket to nonblocking: {0}")]

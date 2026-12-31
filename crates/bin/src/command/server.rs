@@ -2518,6 +2518,9 @@ pub struct Server {
     /// How many pauses in a row followed a worker that was not ready when it ended:
     /// each one is longer. Never part of a snapshot either.
     failed_starts: u32,
+    /// The last worker that did not become ready, and what it answered
+    /// ([`Self::note_start_refusal`]). Never part of a snapshot either.
+    start_refusal: Option<(WorkerId, String)>,
     /// The changes that `automatic_state_save` still has to write
     /// (`crates/bin/src/command/state_save.rs`).
     pub(super) state_save: StateSave,
@@ -2648,6 +2651,7 @@ impl Server {
             bootstrapping_workers: HashSet::new(),
             spawn_retry_at: None,
             failed_starts: 0,
+            start_refusal: None,
             state_save: StateSave::default(),
         })
     }
@@ -5689,6 +5693,31 @@ pub(super) mod tests {
             fixture.hub.server.workers[&fixture.old_token].run_state,
             RunState::Running
         );
+    }
+
+    /// The client that upgrades a worker is told why the new one does not start.
+    ///
+    /// TO SEE THIS RED: in `UpgradeWorkerTask::on_message`
+    /// (`crates/bin/src/command/upgrade.rs`), delete the call of
+    /// `Server::note_start_refusal`.
+    #[test]
+    fn a_failed_worker_upgrade_says_why_the_new_worker_does_not_start() {
+        let mut fixture = upgrade_readiness_fixture();
+        let id = fixture.readiness_id.clone();
+        let refusal = WorkerResponse::error(id, "no way to bind");
+        fixture.hub.handle_worker_response(8, refusal);
+        fixture.hub.finish_ready_tasks(Instant::now());
+        for request in reactivation_requests(&mut fixture) {
+            let listens = status_answer(&request.id, ResponseStatus::Ok);
+            fixture.hub.handle_worker_response(7, listens);
+        }
+        fixture.hub.finish_ready_tasks(Instant::now());
+
+        let answers = client_messages(&mut fixture);
+        let last = answers.last().expect("the client is answered");
+        assert_eq!(last.status, ResponseStatus::Failure as i32, "{last:?}");
+        let said = "never confirmed it was ready (rejected: no way to bind)";
+        assert!(last.message.contains(said), "{}", last.message);
     }
 
     #[test]

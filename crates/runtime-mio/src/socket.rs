@@ -1022,6 +1022,23 @@ fn bind_to_device(
     }
 }
 
+/// Why the listener `address` got no socket, with the remedy when the system forbids it.
+fn refused_bind(
+    address: SocketAddr,
+    protocol: &'static str,
+    error: std::io::Error,
+) -> ServerBindError {
+    if error.kind() == ErrorKind::PermissionDenied {
+        ServerBindError::BindDenied {
+            address,
+            protocol,
+            error,
+        }
+    } else {
+        ServerBindError::BindError(error)
+    }
+}
+
 pub fn server_bind(
     addr: SocketAddr,
     interface: Option<&str>,
@@ -1041,7 +1058,7 @@ pub fn server_bind(
         .map_err(ServerBindError::SetReusePort)?;
 
     sock.bind(&addr.into())
-        .map_err(ServerBindError::BindError)?;
+        .map_err(|error| refused_bind(addr, "tcp", error))?;
 
     sock.set_nonblocking(true)
         .map_err(ServerBindError::SetNonBlocking)?;
@@ -1120,7 +1137,7 @@ pub fn udp_bind(addr: SocketAddr, interface: Option<&str>) -> Result<UdpSocket, 
         .map_err(ServerBindError::SetReusePort)?;
 
     sock.bind(&addr.into())
-        .map_err(ServerBindError::BindError)?;
+        .map_err(|error| refused_bind(addr, "udp", error))?;
 
     sock.set_nonblocking(true)
         .map_err(ServerBindError::SetNonBlocking)?;

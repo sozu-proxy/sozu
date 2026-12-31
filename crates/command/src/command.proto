@@ -2655,6 +2655,9 @@ enum ResponseStatus {
 // A list of worker infos
 message WorkerInfos {
     repeated WorkerInfo vec = 1;
+    // how many of the workers that the configuration asks for (`worker_count`) are
+    // not there: they ended, and none could take their place so far
+    optional uint32 missing = 2;
 }
 
 // Information about a worker with id, pid, runstate

@@ -1,0 +1,10 @@
+# A worker that cannot start answers its first order with the reason, where it only left:
+# the main process logs the reason and gives it to `sozu status`. The test still demands
+# that the worker does not say it is ready, and now reads what it says.
+
+[[verdict]]
+was = "8d4a89831b"
+text = "assert!(peer.read_message_blocking_timeout(Some(DEADLINE)).is_err())"
+now = "assert_eq!(peer.read_message_blocking_timeout(Some(DEADLINE)).expect(\"the main process is told why\"), WorkerResponse::error(\"st\",format!(\"could not apply initial request empty-order: {message}\")))"
+reason = "The worker that does not start answers with a failure and its reason, in place of silence. The test demands the exact failure."
+agreed = "Florentin Dubois (FlorentinDUBOIS), asked about this change (2026-12-31)"

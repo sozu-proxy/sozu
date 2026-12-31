@@ -21,7 +21,8 @@ use sozu_command_lib::{
     config::{Config, MetricDetailLevel},
     logging::{AccessLogFormat, LOGGER, LogError, setup_logging},
     proto::command::{
-        MetricDetail, MetricsConfiguration, ServerConfig, WorkerRequest, WorkerResponse,
+        InitialState, MetricDetail, MetricsConfiguration, ServerConfig, WorkerRequest,
+        WorkerResponse,
     },
     ready::Ready,
     request::{RequestError, read_initial_state_from_file},
@@ -30,7 +31,7 @@ use sozu_command_lib::{
 };
 use sozu_lib::{
     metrics::{self, MetricError},
-    server::{Server, ServerError as LibServerError},
+    server::{Server, ServerError as LibServerError, refuse_to_start},
 };
 use tempfile::tempfile;
 
@@ -171,7 +172,7 @@ pub(crate) fn begin_worker_process(
     // argument. It is a valid open descriptor with no other owner inside
     // this freshly-execed worker process. Ownership transfers to the
     // `File`, whose `Drop` closes the descriptor.
-    let mut configuration_state_file = unsafe { File::from_raw_fd(configuration_state_fd) };
+    let configuration_state_file = unsafe { File::from_raw_fd(configuration_state_fd) };
 
     let mut worker_config = worker_to_main_channel
         .read_message()
@@ -180,6 +181,66 @@ pub(crate) fn begin_worker_process(
     worker_config.paused_listener_transfer =
         listener_bootstrap.paused_transfer.map(ToOwned::to_owned);
 
+    let mut worker_to_main_channel: Channel<WorkerResponse, WorkerRequest> =
+        worker_to_main_channel.into();
+    let prepared = prepare_worker(
+        &worker_config,
+        id,
+        configuration_state_file,
+        worker_to_main_scm_fd,
+    );
+    let (initial_state, worker_to_main_scm_socket) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            // The logger may be what is missing. Untold, the main process sees the channel
+            // close, and the caller prints the error in any case.
+            let _ = refuse_to_start(&mut worker_to_main_channel, &error);
+            return Err(error);
+        }
+    };
+
+    worker_to_main_channel
+        .nonblocking()
+        .map_err(|channel_err| WorkerError::SetChannel {
+            state: "nonblocking".to_string(),
+            channel_err,
+        })?;
+
+    worker_to_main_channel.readiness.insert(Ready::READABLE);
+
+    let mut server = Server::try_new_from_config(
+        worker_to_main_channel,
+        worker_to_main_scm_socket,
+        worker_config,
+        initial_state,
+        true,
+    )
+    .map_err(WorkerError::NewServerFromConfig)?;
+
+    info!("starting event loop");
+    server.run();
+    info!("ending event loop");
+    // Drain the log buffers while `server`, and with it the channel to the
+    // main process, is still alive. The main process answers that channel
+    // closing with `SIGKILL` (`Server::close_worker`), and the channel closes
+    // when `server` drops at the end of this function — before the
+    // thread-local `LOGGER` would drop and flush on its own. A `file://`
+    // target keeps up to a buffer's worth of records back, and they used to
+    // die with the worker on `SoftStop`, `HardStop` and worker upgrade.
+    LOGGER.with(|logger| logger.borrow_mut().flush());
+    Ok(())
+}
+
+/// Set up the log and the metrics of the worker `id`, and read what the main process
+/// left for it: the state that it starts from, and the socket that its listening sockets
+/// come on.
+#[allow(dead_code)]
+fn prepare_worker(
+    worker_config: &ServerConfig,
+    id: i32,
+    mut configuration_state_file: File,
+    worker_to_main_scm_fd: i32,
+) -> Result<(InitialState, ScmSocket), WorkerError> {
     let worker_id = format!("{}-{:02}", "WRK", id);
 
     // The display id is derived purely from the numeric `id` the master
@@ -221,17 +282,6 @@ pub(crate) fn begin_worker_process(
     // the worker keeps its storage alive for its whole life.
     drop(configuration_state_file);
 
-    worker_to_main_channel
-        .nonblocking()
-        .map_err(|channel_err| WorkerError::SetChannel {
-            state: "nonblocking".to_string(),
-            channel_err,
-        })?;
-
-    let mut worker_to_main_channel: Channel<WorkerResponse, WorkerRequest> =
-        worker_to_main_channel.into();
-    worker_to_main_channel.readiness.insert(Ready::READABLE);
-
     if let Some(metrics) = worker_config.metrics.as_ref() {
         let address = metrics
             .address
@@ -272,28 +322,7 @@ pub(crate) fn begin_worker_process(
             kind: "worker-to-main".to_string(),
             scm_err,
         })?;
-
-    let mut server = Server::try_new_from_config(
-        worker_to_main_channel,
-        worker_to_main_scm_socket,
-        worker_config,
-        initial_state,
-        true,
-    )
-    .map_err(WorkerError::NewServerFromConfig)?;
-
-    info!("starting event loop");
-    server.run();
-    info!("ending event loop");
-    // Drain the log buffers while `server`, and with it the channel to the
-    // main process, is still alive. The main process answers that channel
-    // closing with `SIGKILL` (`Server::close_worker`), and the channel closes
-    // when `server` drops at the end of this function — before the
-    // thread-local `LOGGER` would drop and flush on its own. A `file://`
-    // target keeps up to a buffer's worth of records back, and they used to
-    // die with the worker on `SoftStop`, `HardStop` and worker upgrade.
-    LOGGER.with(|logger| logger.borrow_mut().flush());
-    Ok(())
+    Ok((initial_state, worker_to_main_scm_socket))
 }
 
 /// Supervisor-owned copies of listening sockets during a worker upgrade.
