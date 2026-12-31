@@ -251,7 +251,7 @@ mod tests {
         let mut datagram = [0; 1024];
         let length = collector.recv(&mut datagram).expect("a datagram");
         let lines = String::from_utf8_lossy(&datagram[..length]);
-        assert!(lines.contains(".WRK-00.on_ipv6:1|c\n"), "{lines}");
+        assert_eq!(lines, "sozu.WRK-00.on_ipv6:1|c");
     }
 
     /// The kernel stops at the first packet it refuses, here one that is longer than a
