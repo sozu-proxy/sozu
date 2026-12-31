@@ -126,9 +126,6 @@ export class Moon {
     this.#reset();
   }
 
-  play() {
-    this.#storm();
-  }
   leave() {
     this.now = null;
     this.#reset();

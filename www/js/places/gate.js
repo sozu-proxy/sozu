@@ -81,7 +81,6 @@ export class Gate {
     this.plate.show({ name: 'example.com', text: t('gate.expires', { date: dates[this.dates % dates.length] }) });
   }
 
-  enter() {}
   leave() {
     this.passing = null;
     if (this.tab !== 'request') {

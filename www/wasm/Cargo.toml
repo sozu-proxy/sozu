@@ -16,6 +16,7 @@ crate-type = ["cdylib"]
 kawa = { path = "../../crates/kawa", default-features = false }
 moonpool-walk = "0.9"
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng"] }
+slab = "0.4.12"
 
 [profile.release]
 opt-level = "s"

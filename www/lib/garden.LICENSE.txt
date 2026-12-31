@@ -65,14 +65,18 @@ rand_core 0.10.1
   LICENSE-APACHE: text 16
   LICENSE-MIT: text 17
 
+slab 0.4.12
+  licence: MIT
+  LICENSE: text 18
+
 The Rust standard library
   licence: MIT OR Apache-2.0
   Copyright: The Rust Project Developers (see https://thanks.rust-lang.org)
-  text 1, and for compiler-builtins and libm: text 20, text 21
+  text 1, and for compiler-builtins and libm: text 21, text 22
 
 wasi-libc
   licence: MIT, with parts under BSD-2-Clause, CC0 and the MIT licence of musl
-  text 18, text 19
+  text 19, text 20
 
 ---- text 1 --------------------------------------------------------------------
 
@@ -1106,6 +1110,34 @@ DEALINGS IN THE SOFTWARE.
 
 ---- text 18 -------------------------------------------------------------------
 
+Copyright (c) 2019 Carl Lerche
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+---- text 19 -------------------------------------------------------------------
+
 wasi-libc as a whole is multi-licensed under the
 Apache License v2.0 with LLVM Exceptions, the Apache License v2.0, and
 the MIT License. See the LICENSE-APACHE-LLVM, LICENSE-APACHE and LICENSE-MIT
@@ -1185,7 +1217,7 @@ SUCH DAMAGE.
 
 The text of musl follows, on its own.
 
----- text 19 -------------------------------------------------------------------
+---- text 20 -------------------------------------------------------------------
 
 musl as a whole is licensed under the following standard MIT license:
 
@@ -1381,7 +1413,7 @@ negated the permissions granted in the license. In the spirit of
 permissive licensing, and of not having licensing issues being an
 obstacle to adoption, that text has been removed.
 
----- text 20 -------------------------------------------------------------------
+---- text 21 -------------------------------------------------------------------
 
 The compiler-builtins crate is available for use under both the MIT license
 and the Apache-2.0 license with the LLVM exception (MIT AND Apache-2.0 WITH
@@ -1659,7 +1691,7 @@ license:
 Additionally, some source files may contain comments with specific copyrights
 or licenses.
 
----- text 21 -------------------------------------------------------------------
+---- text 22 -------------------------------------------------------------------
 
 rust-lang/libm as a whole is available for use under the MIT license:
 

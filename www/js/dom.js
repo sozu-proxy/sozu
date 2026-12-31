@@ -17,6 +17,14 @@ export function h(tag, props = {}, ...children) {
 /** A text whose words between backquotes are code. */
 export const rich = text => text.split('`').map((part, i) => (i % 2 ? h('code', {}, part) : part));
 
+/** A command, whose words are never cut where a line ends. */
+export const shell = line =>
+  h(
+    'pre',
+    { class: 'sent' },
+    line.split(' ').flatMap((word, i) => [i ? ' ' : '', h('span', {}, word)]),
+  );
+
 /** Tabs. `names` holds `[id, text]`. */
 export const tabs = (names, current, open) =>
   h(

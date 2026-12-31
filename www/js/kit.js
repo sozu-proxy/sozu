@@ -34,7 +34,7 @@ export const hash = (n, m = 0) => {
   const s = Math.sin(n * 127.1 + m * 311.7) * 43758.5453;
   return s - Math.floor(s);
 };
-export const rng = seed => {
+const rng = seed => {
   let s = (seed * 7919 + 13) % 2147483647;
   return () => (s = (s * 16807) % 2147483647) / 2147483647;
 };
@@ -490,6 +490,7 @@ export class Garden {
     this.floor.renderOrder = -2;
     this.root.add(this.floor);
     this.maxRings = RINGS;
+    this.ticks = 0;
   }
 
   /** The same garden, whose objects go in a group of their own: a place. */
@@ -553,6 +554,17 @@ export class Garden {
     this.add(g);
     const R = ring ? this.ring(x, z, r * 0.98, { color: C.line }) : null;
     return this.handle(g, [m], { top: 1.15, R, r });
+  }
+
+  /** Many stones that never move, `[x, z, r, seed]`: one draw call per shape. */
+  stones(list) {
+    for (const seed of new Set(list.map(([, , , seed]) => seed % 9))) {
+      const mine = list.filter(([, , , s]) => s % 9 === seed);
+      const mesh = new THREE.InstancedMesh(stoneGeo(seed, 1, false), lineMat({ step: 0.085, rim: 0.8 }), mine.length);
+      mine.forEach(([x, z, r], i) => mesh.setMatrixAt(i, new THREE.Matrix4().makeScale(r, r, r).setPosition(x, r * 0.28, z)));
+      mesh.computeBoundingSphere();
+      this.add(mesh);
+    }
   }
 
   /** A terrace. */
@@ -625,6 +637,7 @@ export class Garden {
     lip.rotation.x = Math.PI / 2;
     lip.position.y = h * 1.025;
     lip.visible = !ghost;
+    lip.width = big ? 0.014 : 0.01;
     G.add(lip);
     const wet = waterMat();
     wet.uniforms.r.value = r * 0.9;
@@ -872,6 +885,7 @@ export class Garden {
     const mesh = new THREE.InstancedMesh(g, dropMat(), n);
     mesh.frustumCulled = false;
     mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    mesh.instanceMatrix.array.fill(0);
     const M = new THREE.Matrix4();
     const base = color.clone().multiplyScalar(k);
     const changed = () => {
@@ -879,14 +893,26 @@ export class Garden {
       tint.needsUpdate = true;
     };
     this.add(mesh);
+    // Without a drop to show, the mesh costs no draw call.
+    const shown = new Uint8Array(n);
+    let alive = 0;
+    mesh.visible = false;
+    const count = (i, on) => {
+      alive += on - shown[i];
+      shown[i] = on;
+      mesh.visible = alive > 0;
+    };
     return Object.assign(mesh, {
       set(i, x, y, z, r = 0.13, c = base, a = 1) {
+        count(i, 1);
         M.makeScale(r, r * 1.04, r).setPosition(x, y, z);
         mesh.setMatrixAt(i, M);
         tint.setXYZW(i, c.r, c.g, c.b, a);
         changed();
       },
       hide(i) {
+        if (!shown[i]) return;
+        count(i, 0);
         M.makeScale(0, 0, 0);
         mesh.setMatrixAt(i, M);
         tint.setW(i, 0);
@@ -896,7 +922,7 @@ export class Garden {
         for (let i = 0; i < n; i++) this.hide(i);
         return mesh;
       },
-    }).hideAll();
+    });
   }
 
   /** Something that moves and leaves a trail behind it. */
@@ -966,6 +992,7 @@ export class Garden {
     return Object.assign(q, {
       curve: path,
       len,
+      width: r,
       head(v) {
         q.visible = v > 0.001;
         return set('head', v);
@@ -1051,6 +1078,12 @@ export class Garden {
         q.visible = v > 0.003;
         return q;
       },
+      /** How big point `i` is, 0 for none. */
+      size(i, v) {
+        if (s[i] === v) return;
+        s[i] = v;
+        g.attributes.s.needsUpdate = true;
+      },
     });
   }
 
@@ -1104,6 +1137,7 @@ export class Garden {
     G.add(core);
     const H = this.handle(G, mats, {
       top: 3,
+      parts,
       open(v, gap = 0.55) {
         parts.forEach((p, i) => (p.position.y = (i - (floors - 1) / 2) * gap * v));
         core.visible = !ghost && v < 0.05;
@@ -1240,12 +1274,33 @@ export class Garden {
     return l;
   }
 
+  /** What would be smaller than a pixel or two is not drawn: from the hill,
+   *  the garden holds hundreds of such things. A layer does it, because
+   *  `visible` belongs to the places. */
+  #skip(camera) {
+    const scale = VIEW.height / 2 / Math.tan((camera.fov * Math.PI) / 360);
+    const at = V(0, 0, 0);
+    this.root.traverse(o => {
+      if (!(o.isMesh || o.isLine) || !o.frustumCulled) return;
+      const g = o.geometry;
+      if (!g.boundingSphere) g.computeBoundingSphere();
+      const { center, radius } = g.boundingSphere;
+      const far = at.copy(center).applyMatrix4(o.matrixWorld).distanceTo(camera.position);
+      // A thin line is as big as it is long: its width tells.
+      const [size, least] = o.width ? [o.width * 2, 0.45] : [radius * o.matrixWorld.getMaxScaleOnAxis(), 3];
+      const near = o.width ? Math.max(1, far - radius) : Math.max(1, far);
+      o.layers.set((size * scale) / near < least ? 1 : 0);
+    });
+  }
+
   /** Once per frame, before the picture is drawn. */
   tick(t, camera) {
     TIME.value = t + 40;
     const { rings, facing, points } = this.shared;
     for (const [m, size] of points) m.uniforms.z.value = ((size * VIEW.height) / Math.tan((camera.fov * Math.PI) / 360)) * 0.3057;
     for (const f of facing) f.quaternion.copy(camera.quaternion);
+
+    if (this.ticks++ % 12 === 0) this.#skip(camera);
 
     // The sand draws a few circles only: those near the visitor.
     const { x, z } = camera.position;
