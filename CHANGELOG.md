@@ -290,6 +290,15 @@
 - A connection to an HTTP/2 backend that sent `GOAWAY` closes once its last response has come. When the backend waited for Sōzu to close it, the connection stayed open, without any use, for as long as its client.
 - An HTTP/2 connection that has used its 2^30 stream ids does the same, and its last requests leave the count of requests in flight of its backend. They stayed in it for ever, so a load balancing that reads this count gave that backend less than its share.
 
+<!-- changelog-slot:backend-accounting -->
+
+### Fixed
+
+- A backend that takes a connection, answers and closes it before the worker looks, as one that is too busy does with a `503`, no longer counts as one that refuses its connections. Its answer reached the client, but each one added a failure to the backend, which was then avoided and could be marked down. When it answered `101`, its count of connections and the gauges `backend.connections`, `backend.pool.size` and `connections_per_backend` kept one more for ever.
+- A request that ends while its HTTP/2 backend connection is being dropped after a protocol error leaves the count of requests in flight of that backend. It stayed there for ever, so a load balancing that reads this count gave that backend less than its share.
+- A request over HTTP/2 that its client cancels before the backend answers gives back the copy kept to send it again. The connection held that copy until its next request, and the 512 copies of a worker (`backend.retry.captures_armed`) are shared by all its connections.
+- The tags of a removed HTTP or HTTPS frontend are forgotten when a broader frontend in `PRE` or `POST` position, `*` for example, still serves its hostname. A worker kept them, for each hostname that came and went. The ones of a frontend in `PRE` or `POST` position whose hostname is a regex are no longer dropped while another of its paths is served. An HTTPS frontend that is refused no longer replaces the tags of the one in place.
+
 <!-- changelog-slot:log-filters -->
 
 ### Fixed
