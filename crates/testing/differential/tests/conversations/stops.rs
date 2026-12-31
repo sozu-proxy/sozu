@@ -5,7 +5,7 @@ use sozu_command_lib::proto::command::{
 };
 use sozu_differential::{
     Conversation, Proxied,
-    conversation::{Step, backend, client, hard_stop, http, order, soft_stop, tcp, wait},
+    conversation::{Step, backend, client, hard_stop, http, https, order, soft_stop, tcp, wait},
 };
 
 use crate::{A_MOMENT, GET, SECOND, asks, exchange, ok, upgrades};
@@ -31,6 +31,7 @@ fn drains_for(order: &mut RequestType, seconds: u32) {
     match order {
         RequestType::AddTcpListener(its) => its.drain_timeout_seconds = Some(seconds),
         RequestType::AddHttpListener(its) => its.drain_timeout_seconds = Some(seconds),
+        RequestType::AddHttpsListener(its) => its.drain_timeout_seconds = Some(seconds),
         _ => {}
     }
 }
@@ -97,6 +98,11 @@ fn drains() -> Vec<Conversation> {
             })
         })),
         tunnel("tunnel_that_drains", soft_stop(goes_on())).where_the_worker(drains_long),
+        https(
+            "tunnel_over_tls_that_drains",
+            [upgrades::tunnel(), vec![soft_stop(goes_on())]].concat(),
+        )
+        .where_the_worker(drains_long),
         tunnel(
             "tunnel_that_drains_too_long",
             soft_stop(until_the_deadline()),

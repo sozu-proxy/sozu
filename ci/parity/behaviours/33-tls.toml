@@ -13,6 +13,7 @@ tests = [
   "sozu_e2e::tests::tests::test_tls_*",
   "sozu_e2e::tests::tests::test_wildcard",
 ]
+runtimes = ["certificate_of_each_name", "handshake_without_a_name"]
 
 [[behaviour]]
 name = "Adding, replacing or removing a certificate takes effect without a gap"
@@ -22,16 +23,19 @@ tests = [
   "sozu_lib::tls::tests::removal_*",
   "sozu_lib::tls::tests::add_*",
 ]
+runtimes = ["certificate_removed_and_added"]
 
 [[behaviour]]
 name = "After any series of orders, what a client receives depends on the certificates left in place only"
 tests = []
 gap = "Each test of the initial state plays a few orders. The simulation `certificate_walk` plays random series of them since, with refusals, restarts and upgrades."
+core = true
 
 [[behaviour]]
 name = "`tls.cert.min_expires_at_seconds` warns about the first certificate to expire, on any listener"
 tests = []
 gap = "With several listeners, the initial state gave the one that changed last. `the_expiration_gauge_covers_the_certificates_of_every_listener` came with the fix."
+core = true
 
 [[behaviour]]
 name = "A client certificate is required, optional or ignored, and a revoked one is refused"
@@ -39,6 +43,12 @@ tests = [
   "sozu_lib::https::listener_sibling_tests::client_*",
   "sozu_lib::https::listener_sibling_tests::a_client_auth_policy_*",
   "sozu_e2e::tests::tls_tests::test_mtls_*",
+]
+runtimes = [
+  "client_without_the_certificate_it_needs",
+  "client_with_the_certificate_it_needs",
+  "client_with_or_without_a_certificate",
+  "client_with_a_revoked_certificate",
 ]
 
 [[behaviour]]
@@ -53,6 +63,7 @@ tests = [
   "sozu_e2e::tests::tls_tests::kx_group_negotiation::*",
   "sozu_e2e::crypto::tests::*",
 ]
+runtimes = ["key_exchanges"]
 
 [[behaviour]]
 name = "ALPN picks HTTP/1.1 or HTTP/2 as the listener allows, and a mismatch does not hurt the next client"
@@ -61,6 +72,7 @@ tests = [
   "sozu_e2e::tests::tests::test_h2_alpn_negotiation",
   "sozu_e2e::tests::tls_tests::*alpn*",
 ]
+runtimes = ["protocols", "protocol_that_the_listener_does_not_speak"]
 
 [[behaviour]]
 name = "A handshake cut, slow, refused or interrupted ends once, without spinning"
@@ -69,14 +81,30 @@ tests = [
   "sozu_lib::https::tests::*handshake*",
   "sozu_e2e::tests::tls_tests::test_tls_handshake_timeout",
 ]
+runtimes = [
+  "handshake_and_nothing_else",
+  "handshake_cut",
+  "handshake_reset",
+  "handshake_that_does_not_go_on",
+  "handshake_that_never_starts",
+  "handshake_that_is_no_tls",
+  "handshake_that_the_client_refuses",
+]
 
 [[behaviour]]
 name = "The authority must be covered by the certificate of the connection"
 tests = ["sozu_lib::protocol::mux::router::authority_matched_cert_name_tests::*"]
+runtimes = ["authority_that_the_certificate_does_not_cover"]
 
 [[behaviour]]
 name = "Reads and writes over rustls lose no byte and see each close, reset and error once"
 tests = ["sozu_lib::socket::rustls_read_tests::*"]
+runtimes = [
+  "bodies_over_tls",
+  "client_over_tls_that_resets",
+  "record_that_nobody_can_open",
+  "end_that_the_client_does_not_announce",
+]
 
 [[behaviour]]
 name = "A connection that closes delivers the whole response first, then its close_notify"
@@ -84,6 +112,7 @@ tests = [
   "sozu_lib::https::tests::https_close_*",
   "sozu_e2e::tests::tls_tests::*",
 ]
+runtimes = ["close_behind_a_long_answer_over_tls"]
 
 [[behaviour]]
 name = "The session keeps the peer address it accepted, whatever the socket says later"
@@ -91,3 +120,4 @@ tests = [
   "sozu_lib::https::tests::front_rustls_peer_*",
   "sozu_e2e::tests::socket_log_context_tests::*",
 ]
+core = true

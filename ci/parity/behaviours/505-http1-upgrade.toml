@@ -16,7 +16,7 @@ tests = [
   "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_requested_upgrade_over_tls_still_tunnels",
   "sozu_e2e::tests::h1_upgrade_offered_protocol_tests::test_a_101_naming_the_offered_protocol_still_tunnels_and_echoes",
 ]
-one_runtime = "It is about TLS, which is the next step of the second runtime."
+runtimes = ["tunnel_over_tls", "tunnel_over_tls_that_its_backend_ends"]
 
 [[behaviour]]
 name = "A WebSocket upgrade behind a PROXY protocol v2 header tunnels bytes both ways"
@@ -95,7 +95,7 @@ tests = [
   "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_unsolicited_101_over_tls_does_not_capture_the_connection",
   "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_unsolicited_101_over_tls_single_write_does_not_capture_the_connection",
 ]
-one_runtime = "It is about TLS, which is the next step of the second runtime."
+runtimes = ["switch_nobody_asked_for_over_tls"]
 
 [[behaviour]]
 name = "A request pipelined in the same write as one answered by an unsolicited 101 is never piped to that backend"

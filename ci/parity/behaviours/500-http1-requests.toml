@@ -172,7 +172,7 @@ tests = [
   "sozu_e2e::tests::mux_tests::test_proxy_protocol_request",
   "sozu_e2e::tests::mux_tests::test_rapid_proxy_protocol_healthchecks",
 ]
-runtimes = ["request_behind_a_proxy_header"]
+runtimes = ["request_behind_a_proxy_header", "handshake_behind_a_proxy_header"]
 
 [[behaviour]]
 name = "A typical request head, short or long, is parsed whole when it arrives at once, ten million times in a row"
