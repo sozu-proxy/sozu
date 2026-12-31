@@ -680,7 +680,10 @@ Worker requests reach UDP via `UdpProxy::notify` (`udp.rs`), routed from
   the worker and the control plane disagreeing about it, until a retried
   activation that nothing forces.
 - **Front add/remove**: `UdpProxy::add_udp_front` (`udp.rs`) / `UdpProxy::remove_udp_front`
-  (`udp.rs`).
+  (`udp.rs`). A removal gives the manager a `ClusterConfig` without a cluster, so
+  no new flow is admitted (`DropReason::NoBackend`). The live flows keep their
+  backend and their contract, both ways, until they end:
+  `UdpManager::on_client_datagram` asks for the cluster behind the flow lookup.
 - **Cluster knobs**: `UdpProxy::apply_cluster` (`udp.rs`) → `apply_udp_knobs`
   (`udp.rs`) fold the `UdpClusterConfig` proto into the core `ClusterConfig`,
   delivered as `ConfigEvent::SetCluster` (`mod.rs`). A mid-flow reconfig

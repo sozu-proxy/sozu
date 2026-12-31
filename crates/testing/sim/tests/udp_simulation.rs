@@ -74,8 +74,8 @@ use moonpool_sim::{
     current_sim_seed,
 };
 use sozu_proto::protocol::udp::{
-    BackendSource, CloseReason, ClusterConfig, ConfigEvent, FlowId, ManagerInput, MetricEvent,
-    Output, UdpManager,
+    BackendSource, CloseReason, ClusterConfig, ConfigEvent, DropReason, FlowId, ManagerInput,
+    MetricEvent, Output, UdpManager,
 };
 use sozu_sim::{
     Campaign, Grammar, align_seed_base, campaign_seeds, inclusive_seed, parse_u64, run_seeds,
@@ -365,6 +365,16 @@ impl Model {
                     if flow.replied {
                         flow.conversation = true;
                     }
+                }
+                Output::Drop(DropReason::NoBackend) => {
+                    // (k) a live flow has its backend already: neither a
+                    // cluster taken away nor an empty backend set stops it.
+                    let flow = client.and_then(|client| self.flow_of(client));
+                    assert!(
+                        flow.is_none(),
+                        "seed={seed:#x} [{ctx_label}]: a datagram of {client:?} was dropped for \
+                         want of a backend while its flow was live",
+                    );
                 }
                 _ => {}
             }
