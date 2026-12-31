@@ -52,6 +52,7 @@ pub mod router;
 pub mod runtime;
 pub mod socket;
 pub mod system_roots;
+pub mod thread;
 pub mod timer;
 pub mod tls;
 pub mod transport;

@@ -111,7 +111,7 @@ thread_local! {
     /// feeds lives in the `thread_local!` `crate::metrics::METRICS`. A shared
     /// static would let one worker thread in a multi-worker test process
     /// exhaust another's budget while their gauges disagreed about it.
-    static ARMED_REPLAY_CAPTURES: Cell<usize> = const { Cell::new(0) };
+    pub(crate) static ARMED_REPLAY_CAPTURES: Cell<usize> = const { Cell::new(0) };
 }
 
 /// A request capture that owns its charge against

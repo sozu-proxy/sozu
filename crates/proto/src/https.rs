@@ -179,7 +179,7 @@ thread_local! {
     /// worker build listener contexts on their single event-loop thread, so
     /// this is once per process for them; libtest runs each test on its own
     /// thread, so each test starts empty.
-    static LOGGED_KX_SKIPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    pub(crate) static LOGGED_KX_SKIPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Whether `summary` is a skip warning this thread has not logged yet.

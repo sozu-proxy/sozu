@@ -14,7 +14,8 @@
 //!
 //! `sozu_runtime_mio::server::Server` is that loop on mio, over the sockets of the kernel.
 //! Two things are of the thread and not of the runtime: the clock ([`clock`](crate::clock)) and
-//! the timers ([`TIMER`](crate::server::TIMER)).
+//! the timers ([`TIMER`](crate::server::TIMER)). A simulation that runs several workers on one
+//! thread keeps each of them in a [`GivenThread`](crate::thread::GivenThread).
 
 use std::{io, os::fd::RawFd};
 
