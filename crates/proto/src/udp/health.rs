@@ -218,6 +218,13 @@ struct InFlightProbe<N: UdpProbeNetwork> {
     fall: u32,
 }
 
+impl<N: UdpProbeNetwork> InFlightProbe<N> {
+    /// When the probe is judged, answered or not.
+    fn deadline(&self) -> Instant {
+        self.started_at + self.timeout
+    }
+}
+
 /// Timer-driven, non-blocking UDP backend health prober. Owned by `UdpProxy`;
 /// driven from the server event loop exactly like the HTTP `HealthChecker`
 /// (`poll` once per iteration, `ready(token)` on owned readiness).
@@ -553,16 +560,23 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
         });
     }
 
+    /// When the first of the probes in flight has to be judged, as
+    /// `HealthChecker::next_deadline` (`crates/proto/src/health_check.rs`) says for the
+    /// other checks.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.in_flight.iter().map(InFlightProbe::deadline).min()
+    }
+
     fn progress(&mut self, backends: &Rc<RefCell<BackendMap>>, network: &N, now: Instant) {
         let ready = std::mem::take(&mut self.ready_tokens);
         let mut completed: Vec<(usize, bool)> = Vec::new();
 
         for (idx, probe) in self.in_flight.iter_mut().enumerate() {
-            if now.duration_since(probe.started_at) > probe.timeout {
-                completed.push((idx, false));
-                continue;
-            }
-            if !ready.contains(&probe.token) {
+            // Read once more before it is judged, as `HealthChecker` does
+            // (`crates/proto/src/health_check.rs`): the reply waits in the socket when the
+            // worker was held up.
+            let is_late = now >= probe.deadline();
+            if !is_late && !ready.contains(&probe.token) {
                 continue;
             }
             let success = match &mut probe.socket {
@@ -572,20 +586,20 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
                 // in-progress connect in flight until a later edge or timeout.
                 ProbeSocket::Tcp(stream) => match stream.connect_outcome() {
                     Ok(true) => true,
-                    Ok(false) => continue,
-                    Err(_) => false,
+                    Ok(false) if !is_late => continue,
+                    Ok(false) | Err(_) => false,
                 },
-                // ANY readable reply on the connected UDP probe socket within the
-                // timeout is success; a `WouldBlock` here means the readiness was
-                // spurious (no datagram yet) — leave it in flight to either read
-                // a reply on a later edge or time out.
+                // ANY readable reply on the connected UDP probe socket is success; a
+                // `WouldBlock` here means the readiness was spurious (no datagram
+                // yet) — leave it in flight to either read a reply on a later edge or
+                // time out.
                 ProbeSocket::Udp(socket) => {
                     let mut scratch = [0u8; 16];
                     match network.recv(socket, &mut scratch) {
                         Ok(_) => true,
-                        Err(ref e) if e.kind() == ErrorKind::WouldBlock => continue,
-                        // A connected UDP socket surfaces a prior ICMP
-                        // port-unreachable as ECONNREFUSED on recv → failure.
+                        Err(ref e) if e.kind() == ErrorKind::WouldBlock && !is_late => continue,
+                        // Too late, or a refusal: a connected UDP socket surfaces a
+                        // prior ICMP port-unreachable as ECONNREFUSED on recv → failure.
                         Err(_) => false,
                     }
                 }
@@ -1047,7 +1061,7 @@ mod tests {
         checker.set_cluster(cluster, Some(settings), &MioNetwork::of(&poll).unwrap());
 
         // What a turn leaves in flight: the second at which each probe left. The
-        // checker is never told that a socket is ready, so they end out of time.
+        // checker is never told that a socket is ready, so they end at their deadline.
         let start = Instant::now();
         let mut turn = |second| {
             let now = start + Duration::from_secs(second);
@@ -1065,5 +1079,70 @@ mod tests {
         assert_eq!(turn(1_301), [2, 1_301]);
         assert_eq!(turn(5_003), [1_301], "the probe of `b1` ran out of time");
         assert_eq!(turn(5_004), [1_301, 5_004]);
+    }
+
+    /// As `a_probe_past_its_deadline_is_read_before_it_is_judged` of the other
+    /// checker: a worker that was held up finds the reply in the socket.
+    ///
+    /// To SEE THIS RED: in `progress`, count a late probe as failed before it is
+    /// read, or read it only when `ready` has its token.
+    #[test]
+    fn a_probe_past_its_deadline_is_read_before_it_is_judged() {
+        use crate::backends::{Backend, BackendMap};
+
+        let cluster = "dns";
+        // (mode, whether the backend replied, whether the probe passes)
+        let cases = [
+            (UdpHealthMode::UdpProbe, true, true),
+            (UdpHealthMode::UdpProbe, false, false),
+            // The connection is all that it asks for.
+            (UdpHealthMode::TcpProbe, false, true),
+        ];
+        for (mode, replies, passes) in cases {
+            let case = format!("{mode:?}, replies: {replies}");
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let service = std::net::UdpSocket::bind(address).unwrap();
+            let poll = mio::Poll::new().unwrap();
+            let network = MioNetwork::of(&poll).unwrap();
+            let backend_map = Rc::new(RefCell::new(BackendMap::new()));
+            let backend = Backend::new("b1", address, None, None, None);
+            backend_map.borrow_mut().add_backend(cluster, backend);
+            let settings = UdpHealthSettings::from_proto(&UdpHealthConfig {
+                mode: Some(mode as i32),
+                rise: Some(1),
+                fall: Some(1),
+                udp_probe_payload: Some(b"ping".to_vec()),
+                ..Default::default()
+            });
+            let mut checker = UdpHealthChecker::new();
+            checker.set_cluster(cluster, Some(settings), &network);
+            checker.initiate(&backend_map, &network, Instant::now());
+            if mode == UdpHealthMode::UdpProbe {
+                let (_, from) = service.recv_from(&mut [0; 16]).expect("the probe");
+                if replies {
+                    service.send_to(b"pong", from).unwrap();
+                }
+            }
+            // Until it is there, `peek` finds nothing, and `accept` waits.
+            match &mut checker.in_flight[0].socket {
+                ProbeSocket::Udp(socket) if replies => {
+                    while socket.peek(&mut [0; 16]).is_err() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                ProbeSocket::Tcp(_) => drop(listener.accept().expect("the probe")),
+                _ => {}
+            }
+            let deadline = checker.next_deadline().expect("a probe is in flight");
+            checker.progress(&backend_map, &network, deadline);
+
+            assert_eq!(checker.next_deadline(), None, "{case}: it is over");
+            assert_eq!(
+                is_healthy_by_id(&backend_map, cluster, "b1"),
+                passes,
+                "{case}"
+            );
+        }
     }
 }

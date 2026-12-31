@@ -249,6 +249,19 @@ struct InFlightCheck<S> {
 }
 
 impl<S> InFlightCheck<S> {
+    /// When the probe is judged, answered or not.
+    fn deadline(&self) -> Instant {
+        self.started_at + self.timeout
+    }
+
+    /// Whether the backend has all that it needs to answer.
+    fn has_asked(&self) -> bool {
+        match &self.tls {
+            Some(tls) => tls.has_asked(),
+            None => self.request_bytes.is_none(),
+        }
+    }
+
     /// How far the probe went.
     fn stage(&self) -> ProbeStage {
         match &self.tls {
@@ -412,6 +425,12 @@ impl<N: Network> HealthChecker<N> {
     /// announce them: the worker must not sleep on them.
     pub fn has_launches_left(&self) -> bool {
         !self.launches.is_empty()
+    }
+
+    /// When the first of the probes in flight has to be judged. The worker turns
+    /// then: an answer that comes later is only read by a worker that was held up.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.in_flight.iter().map(InFlightCheck::deadline).min()
     }
 
     /// Whether [`Self::poll`] has nothing to do: no cluster has a health check
@@ -870,6 +889,7 @@ impl<N: Network> HealthChecker<N> {
 
     fn progress_checks(&mut self, backends: &Rc<RefCell<BackendMap>>, network: &N, now: Instant) {
         let mut completed: Vec<(usize, Result<(), ProbeFailure>)> = Vec::new();
+        let mut late: Vec<usize> = Vec::new();
         let ready = std::mem::take(&mut self.ready_tokens);
         // Post-condition of the wholesale take: the live readiness set is now
         // empty, so a token re-armed during this pass is handled next loop.
@@ -895,21 +915,20 @@ impl<N: Network> HealthChecker<N> {
                 "write_offset must never exceed the request length"
             );
 
-            // Always check timeouts regardless of readiness
-            if now.duration_since(check.started_at) > check.timeout {
-                debug!(
-                    "{} timeout for {} ({}) in cluster {}",
-                    log_context!(),
-                    check.backend_id,
-                    check.address,
-                    check.cluster_id
-                );
-                completed.push((idx, Err(ProbeFailure::Timeout(check.stage()))));
-                continue;
+            // A probe past its deadline is read once more before it is judged: the
+            // answer of a backend that was in time waits in the socket when the
+            // worker itself was held up, and maybe no event told of it yet.
+            let is_late = now >= check.deadline();
+            if is_late {
+                late.push(idx);
+                // Too late to ask.
+                if !check.has_asked() {
+                    continue;
+                }
             }
 
             // Skip I/O if the socket has not been reported ready by the network
-            if !ready.contains(&check.token) {
+            if !is_late && !ready.contains(&check.token) {
                 continue;
             }
 
@@ -1019,6 +1038,24 @@ impl<N: Network> HealthChecker<N> {
                     }
                 }
             }
+        }
+
+        let answered = completed.len();
+        for idx in late {
+            // One outcome at most per check, in the order of `in_flight`.
+            let outcomes = &completed[..answered];
+            if outcomes.binary_search_by_key(&idx, |one| one.0).is_ok() {
+                continue;
+            }
+            let check = &self.in_flight[idx];
+            debug!(
+                "{} timeout for {} ({}) in cluster {}",
+                log_context!(),
+                check.backend_id,
+                check.address,
+                check.cluster_id
+            );
+            completed.push((idx, Err(ProbeFailure::Timeout(check.stage()))));
         }
 
         // Sort indices in descending order so swap_remove doesn't invalidate
@@ -2601,6 +2638,96 @@ mod tests {
             checker.in_flight_len(),
             (health.consecutive_successes, health.consecutive_failures),
         )
+    }
+
+    /// The worker was held up past the deadline of a probe: what its backend said
+    /// waits in the socket, and no event told of it. The probe is judged on that,
+    /// and only fails for want of an answer when there is none.
+    ///
+    /// To SEE THIS RED: in `progress_checks`, count a late probe as failed before it
+    /// is read, read it only when `ready` has its token, or let it ask.
+    #[test]
+    fn a_probe_past_its_deadline_is_read_before_it_is_judged() {
+        const CLUSTER: &str = "held-up-cluster";
+        let answer = |status: &str| Some(format!("HTTP/1.1 {status}\r\n\r\n"));
+        // (mode, what the backend said, `(consecutive_successes, consecutive_failures)`)
+        let cases = [
+            (HealthCheckMode::Http, answer("200 OK"), (1, 0)),
+            (HealthCheckMode::Http, answer("500 No"), (0, 1)),
+            (HealthCheckMode::Http, None, (0, 1)),
+            // The connection is all that it asks for.
+            (HealthCheckMode::Tcp, None, (1, 0)),
+            // These have yet to begin the handshake, and it is too late.
+            (HealthCheckMode::Https, None, (0, 1)),
+            (HealthCheckMode::Tls, None, (0, 1)),
+        ];
+        for (mode, said, counts) in cases {
+            let case = format!("{mode:?}, {said:?}");
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut poll = mio::Poll::new().unwrap();
+            let mut events = mio::Events::with_capacity(16);
+            let mut backend_map = BackendMap::new();
+            backend_map.add_backend(CLUSTER, Backend::new("b", address, None, None, None));
+            let is_tls = matches!(mode, HealthCheckMode::Https | HealthCheckMode::Tls);
+            let config = HealthCheckConfig {
+                mode: mode as i32,
+                timeout: 30,
+                tls: is_tls.then(|| BackendTlsConfig {
+                    verification: Some(BackendTlsVerification::None as i32),
+                    ..Default::default()
+                }),
+                ..h2c_config(0)
+            };
+            backend_map
+                .health_check_configs
+                .insert(CLUSTER.into(), config);
+            let backends = Rc::new(RefCell::new(backend_map));
+            let mut checker =
+                HealthChecker::new(crate::clock::tls_time(), Arc::new(RootCertStore::empty()));
+            let start = Instant::now();
+            checker.poll(&backends, &MioNetwork::of(&poll).unwrap(), start);
+            assert_eq!(
+                checker.next_deadline(),
+                Some(start + Duration::from_secs(30))
+            );
+            let (mut accepted, _) = listener.accept().expect("the probe dialed the listener");
+            if mode == HealthCheckMode::Http {
+                let asked = |checker: &HealthChecker| checker.in_flight[0].request_bytes.is_none();
+                let until = Instant::now() + Duration::from_secs(5);
+                let network = &mut poll;
+                assert!(
+                    pump_probes(&mut checker, &backends, network, &mut events, until, asked),
+                    "{case}: the probe must send its request"
+                );
+            }
+            if let Some(said) = said {
+                accepted.write_all(said.as_bytes()).unwrap();
+                let mut byte = [0];
+                while checker.in_flight[0].stream.peek(&mut byte).is_err() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+
+            let deadline = checker.next_deadline().expect("a probe is in flight");
+            checker.progress_checks(&backends, &MioNetwork::of(&poll).unwrap(), deadline);
+
+            assert_eq!(checker.in_flight_len(), 0, "{case}: it is over");
+            assert_eq!(checker.next_deadline(), None);
+            let backends = backends.borrow();
+            let backend = backends.backends[CLUSTER].backends[0].borrow();
+            let health = &backend.health;
+            assert_eq!(
+                (health.consecutive_successes, health.consecutive_failures),
+                counts,
+                "{case}"
+            );
+            if is_tls {
+                let mut heard = Vec::new();
+                std::io::Read::read_to_end(&mut accepted, &mut heard).unwrap();
+                assert_eq!(heard, b"", "{case}: nothing is asked for too late");
+            }
+        }
     }
 
     /// Control for the two tests below: a response that fits in the probe's
