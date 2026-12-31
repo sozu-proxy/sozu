@@ -46,6 +46,7 @@
 //! - At the end nothing is left: no session, no buffer, no deadline, no count.
 
 use std::{
+    array,
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::ErrorKind,
@@ -3842,7 +3843,17 @@ impl World {
 struct Harness {
     worker: Worker,
     world: Rc<RefCell<World>>,
+    /// The sessions that the worker closed to make room, and the connections that it let
+    /// go for want of it: see [`MAKES_ROOM`].
+    made_room: [i64; 3],
 }
+
+/// The counters of the sessions closed to make room, then those of the connections let go.
+const MAKES_ROOM: [&str; 3] = [
+    "sessions.evicted",
+    "listener.connection_capped",
+    "accept_queue.timeout",
+];
 
 impl Harness {
     fn new(ctx: &SimContext, run: Run, logged: bool) -> Self {
@@ -3970,7 +3981,11 @@ impl Harness {
                 peers.borrow_mut().interrupt();
             }
         });
-        Harness { worker, world }
+        Harness {
+            worker,
+            world,
+            made_room: [0; 3],
+        }
     }
 
     fn step(&mut self, ctx: &SimContext) {
@@ -4058,19 +4073,12 @@ impl Harness {
             spent.map(|(id, _)| (*id, written(&world, *id))).collect();
         drop(world);
 
-        let for_want_of_room = || {
-            let refused = ["listener.connection_capped", "accept_queue.timeout"];
-            let refused: i64 = refused.map(|it| self.worker.count(it)).iter().sum();
-            (self.worker.count("sessions.evicted"), refused)
-        };
-        let (evicted, refused) = for_want_of_room();
         let was_busy = self.worker.turn();
-        let (evicted, refused) = (
-            for_want_of_room().0 - evicted,
-            for_want_of_room().1 - refused,
-        );
+        let made_room = self.worker.counts_of(MAKES_ROOM);
+        let [evicted, capped, late] = array::from_fn(|i| made_room[i] - self.made_room[i]);
+        self.made_room = made_room;
         let world = &mut *self.world.borrow_mut();
-        world.makes_room(evicted as usize, refused as usize);
+        world.makes_room(evicted as usize, (capped + late) as usize);
         if was_busy {
             log!(world, "turn");
         }

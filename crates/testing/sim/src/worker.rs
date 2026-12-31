@@ -108,6 +108,11 @@ const TURN: Duration = Duration::from_micros(1);
 /// Room for every order that a harness sends between two turns.
 const CHANNEL: usize = 1 << 20;
 
+/// The size that the buffers of the channel start with. They grow with what they hold.
+/// A channel clears them when it goes, byte by byte: with one of [`CHANNEL`], a seed
+/// spends half its time there.
+const CHANNEL_BUFFER: u64 = 4 << 10;
+
 impl Worker {
     /// A worker without cluster nor client. `seed` is for the choices of its
     /// load balancers. The timers, the metrics and the clock belong to the thread, so
@@ -145,10 +150,9 @@ impl Worker {
         let (here, there) = Socket::pair(kernel, Rng::new(seed));
         let channel = there.duplicate();
         channel.watch();
-        let size = CHANNEL as u64;
         let worker = server::Worker::new(
             network.clone(),
-            Channel::with_stream(there, size, size),
+            Channel::with_stream(there, CHANNEL_BUFFER, CHANNEL as u64),
             FirstWorker,
             Rc::clone(&sessions),
             Rc::clone(&pool),
@@ -174,7 +178,7 @@ impl Worker {
             address: address.into(),
             worker: RefCell::new(worker),
             channel,
-            main: RefCell::new(Channel::with_stream(here, size, size)),
+            main: RefCell::new(Channel::with_stream(here, CHANNEL_BUFFER, CHANNEL as u64)),
             orders: Cell::new(0),
             unanswered: RefCell::default(),
             wakes_at: Cell::new(wait.map(|wait| clock::now() + wait)),
@@ -408,7 +412,15 @@ impl Worker {
 
     /// The value of a counter of the whole worker.
     pub fn count(&self, name: &str) -> i64 {
-        event_loop::metrics(&[name]).remove(name).unwrap_or(0)
+        let [value] = self.counts_of([name]);
+        value
+    }
+
+    /// The values of these counters of the whole worker. Each call goes over all the
+    /// metrics that it has.
+    pub fn counts_of<const N: usize>(&self, names: [&str; N]) -> [i64; N] {
+        let mut metrics = event_loop::metrics(&names);
+        names.map(|name| metrics.remove(name).unwrap_or(0))
     }
 
     /// The gauges that are not at 0: those of the worker, of its clusters and of their
