@@ -334,16 +334,20 @@ impl Worker {
     /// Whether it has room for one more client, or can make some. Once it had all the
     /// connections that it may have, it waits to be under nine tenths of them
     /// (`SessionManager::decr`). Until then it lets a client in for each one that it can
-    /// close because it said nothing in time.
+    /// close because it said nothing in time. Each connection to a backend takes a token
+    /// too, and there is no room while they hold too many (`SessionManager::at_capacity`).
     pub fn has_room(&self) -> bool {
         let sessions = self.sessions.borrow();
         let free = self.pool.borrow().available();
+        let has_tokens =
+            |back: usize| sessions.session_slots() - back < sessions.accept_slab_threshold();
         if sessions.nb_connections < sessions.max_connections * 9 / 10
             && free >= BUFFERS_PER_SESSION
+            && has_tokens(0)
         {
             return true;
         }
-        // The buffers of those that it can close.
+        // The buffers of those that it can close, one token each.
         let mut closable = Vec::new();
         for (_, session) in sessions.slab.iter() {
             let session = session.borrow();
@@ -354,7 +358,7 @@ impl Worker {
         }
         !closable.is_empty()
             && free + closable.iter().sum::<usize>() >= BUFFERS_PER_SESSION
-            && sessions.session_slots() < sessions.accept_slab_threshold()
+            && has_tokens(closable.len())
     }
 
     /// How many clients the worker serves, and how many tokens they hold with those
