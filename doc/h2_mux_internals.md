@@ -28,13 +28,13 @@ holds no socket and names no `SocketHandler`. The socket lives one layer out,
 in `H2Shell`, which is what `Connection::H2` holds:
 
 ```
-H2Shell<Front: SocketHandler>
+H2Shell<Front: Transport>
  |
  |-- socket: Front                          // TLS or TCP socket
  |-- core: ConnectionH2                     // everything below
 ```
 
-`Connection<Front: SocketHandler>` keeps its bound and `Router::backends` keeps
+`Connection<Front: Transport>` keeps its bound and `Router::backends` keeps
 its declared type: the parameter did not leave the mux, it moved off the state
 machine. `ConnectionH2`'s own fields are decomposed into focused
 sub-structures to separate concerns:
@@ -857,7 +857,7 @@ the complexity of the H2 state machine:
 
 Everything the H2 connection asks of the TLS layer goes through exactly three
 private methods, and nothing else in the file spells the underlying
-`SocketHandler` call:
+`Transport` call:
 
 | seam | question or action |
 |---|---|
@@ -876,8 +876,8 @@ now simply that the core has none.
 The name of the underlying trait method says *socket*, and that is what made
 this read as an I/O question for as long as it was spelled out at every site.
 It is a question about a buffer that happens to live behind the socket:
-`FrontRustls` is the only production `SocketHandler` that overrides it, the
-trait's default answer is `false`, and a worker's `Router::backends` holds
+`FrontRustls` is the only production connection that answers anything else than
+the `false` of a plain socket, and a worker's `Router::backends` holds
 `Connection<SessionTcpStream>` whatever the frontend is — so every **backend**
 H2 connection resolves every one of these queries statically to `false`.
 
@@ -901,7 +901,7 @@ out: a site that writes the body again is the same fact written twice.
 
 ### The shell, and what crosses it
 
-`H2Shell<Front: SocketHandler> { core: ConnectionH2, socket: Front }` is what
+`H2Shell<Front: Transport> { core: ConnectionH2, socket: Front }` is what
 `Connection::H2` holds. Both halves live in `h2.rs`, so the shell reaches the
 core's private fields exactly as the methods it inherited used to — **nothing
 was widened to `pub` to let the socket keep working**. The `pub` surface that
@@ -1018,10 +1018,8 @@ Three consequences, in the order they matter:
 
 `ConnectionH2` requires **nothing** of `SocketHandler`: it does not name the
 trait and has no `Front` parameter. `H2Shell` requires a `Transport`
-(`crates/lib/src/transport.rs`), which every `SocketHandler` is and which names
-no socket: a connection held in memory can stand on either side of a `Mux`.
-Only `Connection::socket` still asks for `socket_ref`, for the frontends that
-are sockets of the kernel. `H2Shell`'s own `Debug` is hand-written
+(`crates/lib/src/transport.rs`), which names no socket: a connection held in
+memory can stand on either side of a `Mux`. `H2Shell`'s own `Debug` is hand-written
 rather than derived for exactly the reason this section gives: a derive would
 render `socket` through `Front`'s `Debug` and hand the descriptor straight back
 through the wrapper.
@@ -1229,7 +1227,7 @@ zero-length read answers `(0, SocketResult::Continue)`, and
 frame carrying no payload (an empty SETTINGS, an empty DATA, a SETTINGS ACK)
 would stop being parsed at all.
 
-On a TLS frontend the read lands in `FrontRustls::socket_read`
+On a TLS frontend the read lands in `FrontRustls::read_plaintext`
 (`crates/lib/src/socket.rs`), whose body is the private `rustls_socket_read`. One
 TLS record usually carries several frames, so after the first header most
 of these one-frame reads can be served from plaintext rustls has already

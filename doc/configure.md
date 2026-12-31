@@ -7887,7 +7887,7 @@ tables — no per-request allocation.
 `client_rtt` and `server_rtt` carry the kernel-measured TCP round-trip time on
 each side of the proxy. Source: `getsockopt(TCP_INFO)` (Linux `SOL_TCP`, BSD
 `IPPROTO_TCP`, Darwin `IPPROTO_TCP` opt `0x106`) wrapped in
-`crates/lib/src/socket.rs::stats::socket_rtt`. Unit on the wire: microseconds
+`crates/lib/src/socket/stats.rs::socket_rtt`. Unit on the wire: microseconds
 (`uint64`); on Darwin the kernel reports `tcpi_srtt` in milliseconds and the
 helper multiplies by 1000 before exposing the same `Duration`.
 

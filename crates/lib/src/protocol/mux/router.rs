@@ -2492,6 +2492,7 @@ mod tests {
             http::{editor::HttpContext, parser::Method},
             mux::{buffer_source::PoolBufferSource, stream::Stream},
         },
+        socket::SessionTcpStream,
     };
 
     /// A frontend declared as `*.example.com` and carrying `--tags` must put
@@ -2560,7 +2561,7 @@ mod tests {
             let listener = proxy
                 .get_listener(&token)
                 .expect("the registered listener must be reachable");
-            let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(proxy));
+            let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> = Rc::new(RefCell::new(proxy));
 
             let mut context = HttpContext::new(
                 rusty_ulid::Ulid::generate(),
@@ -2681,7 +2682,7 @@ mod tests {
     ) -> String {
         crate::capture_test_logs(move || {
             let (proxy, listener, pool) = proxy_after_removing_a_twin(kept, removed, kept_tagged);
-            let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(proxy));
+            let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> = Rc::new(RefCell::new(proxy));
             let mut context = HttpContext::new(
                 rusty_ulid::Ulid::generate(),
                 rusty_ulid::Ulid::generate(),
@@ -2953,7 +2954,7 @@ mod tests {
         let listener = proxy
             .get_listener(&token)
             .expect("the registered listener must be reachable");
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(proxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> = Rc::new(RefCell::new(proxy));
         let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
 
         for (authority, expected) in [
@@ -3054,7 +3055,7 @@ mod tests {
         let listener = proxy
             .get_listener(&token)
             .expect("the registered listener must be reachable");
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(proxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> = Rc::new(RefCell::new(proxy));
         let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
 
         for authority in ["bound.example.com", "clusterless.example.com"] {
@@ -3198,7 +3199,7 @@ mod tests {
         let listener = proxy
             .get_listener(&token)
             .expect("the registered listener must be reachable");
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(proxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> = Rc::new(RefCell::new(proxy));
         let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
 
         let route = |router: &mut Router, authority: &str, path: &str| {
@@ -3316,7 +3317,7 @@ mod tests {
         let listener = proxy
             .get_listener(&token)
             .expect("the registered listener must be reachable");
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(proxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> = Rc::new(RefCell::new(proxy));
         let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
 
         for (method, path, routed) in [
@@ -3780,7 +3781,7 @@ mod tests {
         let listener = proxy
             .get_listener(&token)
             .expect("the registered listener must be reachable");
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(proxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> = Rc::new(RefCell::new(proxy));
         let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
 
         for (authority, path, expected) in [
@@ -4190,7 +4191,7 @@ mod tests {
             let listener = proxy
                 .get_listener(&token)
                 .expect("the registered listener must be reachable");
-            let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(proxy));
+            let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> = Rc::new(RefCell::new(proxy));
             let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
 
             for path in [DIVERGED, REFUSED] {
@@ -4509,7 +4510,7 @@ mod tests {
         let listener = proxy
             .get_listener(&token)
             .expect("the registered listener must be reachable");
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(proxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> = Rc::new(RefCell::new(proxy));
         let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
 
         for (authority, path, expected) in [
@@ -4757,7 +4758,7 @@ mod tests {
             let listener = proxy
                 .get_listener(&token)
                 .expect("the registered listener must be reachable");
-            let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(proxy));
+            let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> = Rc::new(RefCell::new(proxy));
             let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
 
             for path in [DIVERGED, PATH_REFUSED, HOST_REFUSED, FORWARDED] {
@@ -4872,7 +4873,7 @@ mod tests {
         let listener = proxy
             .get_listener(&token)
             .expect("the registered listener must be reachable");
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(proxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> = Rc::new(RefCell::new(proxy));
         let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
 
         for (mode, client_xfh, expected) in [
@@ -4995,7 +4996,7 @@ mod tests {
         let listener = proxy
             .get_listener(&token)
             .expect("the registered listener must be reachable");
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(proxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> = Rc::new(RefCell::new(proxy));
         let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
 
         for (certificate_names, authority, routed) in [
@@ -5498,7 +5499,7 @@ mod backend_selection_order_tests {
     /// the order under test belongs to `Router::backends`, which each round
     /// rebuilds from scratch.
     struct RoutingFixture {
-        proxy: Rc<RefCell<dyn L7Proxy>>,
+        proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>>,
         /// The map `proxy` was built over, which a `Mux` receives at
         /// construction.
         backends: Rc<RefCell<crate::backends::BackendMap>>,
@@ -7189,9 +7190,9 @@ mod backend_selection_order_tests {
     ///
     /// Everything `Mux::dial_backend` calls besides `register_socket` goes to
     /// the real proxy, so the slab session it adds is removed from it again.
-    struct RegisterRefuses(Rc<RefCell<dyn L7Proxy>>);
+    struct RegisterRefuses(Rc<RefCell<dyn L7Proxy<SessionTcpStream>>>);
 
-    impl L7Proxy for RegisterRefuses {
+    impl L7Proxy<SessionTcpStream> for RegisterRefuses {
         fn kind(&self) -> ListenerType {
             self.0.borrow().kind()
         }
@@ -7594,7 +7595,7 @@ mod backend_selection_order_tests {
         let listener = proxy
             .get_listener(&listener_token)
             .expect("the registered listener must be reachable");
-        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(proxy));
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> = Rc::new(RefCell::new(proxy));
 
         let mut context = Context::new(
             Ulid::generate(),

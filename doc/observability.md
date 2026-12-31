@@ -295,7 +295,7 @@ Structured prefixes via per-protocol `log_context!` / `log_module_context!` /
 | `RUSTLS` | `protocol/rustls.rs` | SNI/ALPN byte lengths, version, source, frontend |
 | `PIPE` | `protocol/pipe.rs` | addresses, frontend/backend status & readiness |
 | `TCP` | `tcp.rs` | frontend, backend, peer (cached on `SessionTcpStream`) |
-| `SOCKET` | `socket.rs` | session, peer, local, RTT, state. `peer` is a snapshot (see below), not a live lookup |
+| `SOCKET` | `socket/kernel.rs` | session, peer, local, RTT, state. `peer` is a snapshot (see below), not a live lookup |
 
 **Conventions:**
 
@@ -306,7 +306,7 @@ Structured prefixes via per-protocol `log_context!` / `log_module_context!` /
   `getpeername(2)`. It is captured once when the connection is constructed
   (`ConnectionH1::peer_address` and `ConnectionH2::peer_address`), reading the
   snapshot the socket handler itself took when it was built
-  (`SocketHandler::peer_addr`, `crates/lib/src/socket.rs`). The two agree for every
+  (`SocketHandler::peer_addr`, `crates/lib/src/socket/kernel.rs`). The two agree for every
   production handler, which is why rendering the line costs no socket access
   at all. Three consequences an operator should expect.
   First, it stays populated after the peer resets — `getpeername(2)`
@@ -342,9 +342,9 @@ Structured prefixes via per-protocol `log_context!` / `log_module_context!` /
 - The `peer` slot of a `SOCKET` line is the same snapshot, through the
   same accessor, for every handler. Both of the layer's two renderers now
   read `configured_peer` first and fall back to `getpeername(2)` only
-  when there is none: `log_socket_module_prefix` (`crates/lib/src/socket.rs`), which
+  when there is none: `log_socket_module_prefix` (`crates/lib/src/socket/kernel.rs`), which
   every plaintext frontend and every backend socket reaches through
-  `SessionTcpStream`, always did; `log_socket_context!` (`crates/lib/src/socket.rs`),
+  `SessionTcpStream`, always did; `log_socket_context!` (`crates/lib/src/socket/kernel.rs`),
   whose only callers are the logs of a `FrontRustls` over a socket and
   therefore every TLS frontend, now does too. So the two consequences described
   above for `MUX-H2` hold for `SOCKET` as well, and on a PROXY-protocol

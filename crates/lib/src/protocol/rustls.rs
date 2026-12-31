@@ -763,7 +763,6 @@ mod tests {
         version::{TLS12, TLS13},
     };
 
-    use mio::net::TcpStream;
     use rusty_ulid::Ulid;
 
     use super::{
@@ -773,7 +772,10 @@ mod tests {
         Interest, Ready, SessionResult, Token,
         metrics::names,
         protocol::SessionState,
-        socket::rustls_read_tests::{fresh_pair, fresh_pair_with},
+        socket::{
+            MioStream,
+            rustls_read_tests::{fresh_pair, fresh_pair_with},
+        },
         timer::TimeoutContainer,
         transport::MemoryTransport,
     };
@@ -1247,7 +1249,7 @@ mod tests {
         let mut handshake = TlsHandshake::new(
             TimeoutContainer::new_empty(std::time::Duration::from_secs(10)),
             server,
-            TcpStream::from_std(accepted),
+            MioStream::from_std(accepted),
             token,
             Ulid::generate(),
             None,
@@ -1576,7 +1578,7 @@ mod tests {
     }
 
     /// Drive a handshake the way `TlsHandshake::ready` does, for one event.
-    fn drive(handshake: &mut TlsHandshake<TcpStream>) -> SessionResult {
+    fn drive(handshake: &mut TlsHandshake<MioStream>) -> SessionResult {
         for _ in 0..16 {
             let interest = handshake.frontend_readiness.filter_interest();
             if interest.is_empty() {
@@ -1628,8 +1630,8 @@ mod tests {
         accepted
             .set_nonblocking(true)
             .expect("mio requires a nonblocking stream");
-        let mut stream = TcpStream::from_std(accepted);
-        crate::socket::register(poll.registry(), &mut stream, token, Interest::READABLE)
+        let mut stream = MioStream::from_std(accepted);
+        crate::socket::register(poll.registry(), &mut stream.0, token, Interest::READABLE)
             .expect("the stream must register");
 
         let (server, mut client) = fresh_pair(Vec::new());

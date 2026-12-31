@@ -1,0 +1,205 @@
+//! The worker of production: [`Server`] waits for the sockets of the kernel with mio, and
+//! gives their events to a [`Worker`].
+
+use std::{
+    cell::RefCell,
+    ops::{Deref, DerefMut},
+    rc::Rc,
+};
+
+use mio::{Events, Poll, net::UnixStream};
+use sozu_command::{
+    proto::command::{InitialState, ServerConfig},
+    ready::Ready,
+    scm_socket::ScmSocket,
+};
+
+use super::{ServerError, SessionManager, Worker, WorkerChannel};
+use crate::{
+    Interest, Token,
+    backends::BackendMap,
+    http, https,
+    metrics::{METRICS, MetricSocket},
+    network::MioNetwork,
+    pool::Pool,
+    runtime::Runtime,
+    socket::register,
+    tcp,
+    turn::AfterTurn,
+};
+
+/// The channel of a worker to the main process.
+pub type ProxyChannel<S = UnixStream> = WorkerChannel<S>;
+
+/// The runtime of production: mio, over the sockets of the kernel.
+pub struct Mio;
+
+impl Runtime for Mio {
+    type Network = MioNetwork;
+    type Channel = UnixStream;
+    type Handoff = ScmSocket;
+}
+
+/// `Server` runs a [`Worker`] on mio: it waits for the events of the sockets of the
+/// kernel, and gives them to the worker. It gives access to all that the worker can do.
+pub struct Server {
+    pub poll: Poll,
+    worker: Worker<Mio>,
+    current_poll_errors: i32,
+    max_poll_errors: i32, // TODO: make this configurable? this defaults to 10000 for now
+}
+
+impl Server {
+    pub fn try_new_from_config(
+        mut worker_to_main_channel: ProxyChannel,
+        worker_to_main_scm: ScmSocket,
+        config: ServerConfig,
+        initial_state: InitialState,
+        expects_initial_status: bool,
+    ) -> Result<Self, ServerError> {
+        // The capacity of the kernel pipes of splice(2) is set once per worker
+        // process, before any session opens one. The setter does nothing on `0`, so
+        // that an explicit zero in the configuration does not collapse a pipe to
+        // PAGE_SIZE. The kernel still rounds to a page, and clamps to
+        // `/proc/sys/fs/pipe-max-size` when the pipe is made. Behind a feature because
+        // the module only exists on Linux with `splice`.
+        #[cfg(all(target_os = "linux", feature = "splice"))]
+        if let Some(cap) = config.splice_pipe_capacity_bytes {
+            crate::splice::set_pipe_capacity(cap as usize);
+        }
+        let poll = Poll::new().map_err(ServerError::CreatePoll)?;
+        let network = Self::watch(&poll, &mut worker_to_main_channel)?;
+        let worker = Worker::try_new_from_config(
+            network,
+            worker_to_main_channel,
+            worker_to_main_scm,
+            config,
+            initial_state,
+            expects_initial_status,
+        )?;
+        Ok(Self::around(poll, worker))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        poll: Poll,
+        mut channel: ProxyChannel,
+        scm: ScmSocket,
+        sessions: Rc<RefCell<SessionManager>>,
+        pool: Rc<RefCell<Pool>>,
+        backends: Rc<RefCell<BackendMap>>,
+        http: Option<http::HttpProxy>,
+        https: Option<https::HttpsProxy>,
+        tcp: Option<tcp::TcpProxy>,
+        server_config: ServerConfig,
+        initial_state: Option<InitialState>,
+        expects_initial_status: bool,
+    ) -> Result<Self, ServerError> {
+        let network = Self::watch(&poll, &mut channel)?;
+        let worker = Worker::new(
+            network,
+            channel,
+            scm,
+            sessions,
+            pool,
+            backends,
+            http,
+            https,
+            tcp,
+            server_config,
+            initial_state,
+            expects_initial_status,
+        )?;
+        Ok(Self::around(poll, worker))
+    }
+
+    /// Have `poll` report the events of what the network of a worker does not watch: the
+    /// channel to the main process, and the statsd socket. Answers that network.
+    fn watch(poll: &Poll, channel: &mut ProxyChannel) -> Result<MioNetwork, ServerError> {
+        register(
+            poll.registry(),
+            channel,
+            Token(0),
+            Interest::READABLE | Interest::WRITABLE,
+        )
+        .map_err(ServerError::RegisterChannel)?;
+
+        METRICS.with(|metrics| {
+            if let Some(statsd) = (*metrics.borrow_mut()).socket_mut::<MetricSocket>() {
+                register(
+                    poll.registry(),
+                    &mut statsd.socket,
+                    Token(2),
+                    Interest::WRITABLE,
+                )
+                .expect("should register the metrics socket");
+            }
+        });
+
+        MioNetwork::of(poll).map_err(ServerError::CloneRegistry)
+    }
+
+    fn around(poll: Poll, worker: Worker<Mio>) -> Self {
+        Server {
+            poll,
+            worker,
+            current_poll_errors: 0,
+            max_poll_errors: 10000, // TODO: make it configurable?
+        }
+    }
+
+    /// The server runs in a loop until a shutdown is ordered
+    pub fn run(&mut self) {
+        let mut events = Events::with_capacity(1024); // TODO: make event capacity configurable?
+        self.start();
+
+        loop {
+            self.check_for_poll_errors();
+
+            let timeout = self.before_wait();
+
+            match self.poll.poll(&mut events, timeout) {
+                Ok(_) => self.current_poll_errors = 0,
+                Err(error) => {
+                    error!("Error while polling events: {:?}", error);
+                    self.current_poll_errors += 1;
+                    continue;
+                }
+            }
+
+            let events = events.iter();
+            let events = events.map(|event| (Token(event.token().0), Ready::from(event)));
+            match self.turn(events) {
+                AfterTurn::Wait => {}
+                AfterTurn::Stop => return,
+            }
+        }
+    }
+
+    fn check_for_poll_errors(&mut self) {
+        if self.current_poll_errors >= self.max_poll_errors {
+            error!(
+                "Something is going very wrong. Last {} poll() calls failed, crashing..",
+                self.current_poll_errors
+            );
+            panic!(
+                "poll() calls failed {} times in a row",
+                self.current_poll_errors
+            );
+        }
+    }
+}
+
+impl Deref for Server {
+    type Target = Worker<Mio>;
+
+    fn deref(&self) -> &Worker<Mio> {
+        &self.worker
+    }
+}
+
+impl DerefMut for Server {
+    fn deref_mut(&mut self) -> &mut Worker<Mio> {
+        &mut self.worker
+    }
+}

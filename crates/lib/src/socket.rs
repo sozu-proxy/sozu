@@ -1,60 +1,33 @@
-//! Socket I/O wrappers and TCP option helpers.
+//! What a session reads and writes, whatever carries it.
 //!
-//! Hosts the `SocketHandler` trait, the `FrontRustls` wrapper that drives
-//! a rustls `ServerConnection` over a `TcpStream`, plus the ancillary
-//! `getsockopt(TCP_INFO)` / TCP-keepalive helpers. The
-//! `FrontRustls::socket_write` / `socket_write_vectored` pair is a known
-//! truncation hot spot — keep the two paths structurally symmetric (see
-//! the per-method `///` invariants).
+//! Hosts the reads and the writes that every connection makes, over anything that
+//! reads and writes like a non-blocking socket: `plain_socket_read` and its two
+//! counterparts for a connection in the clear, and [`FrontRustls`], which drives a
+//! rustls `ServerConnection`. The sockets of the kernel themselves are in
+//! `socket/kernel.rs`. The `FrontRustls::write_plaintext` / `write_plaintext_vectored` pair is
+//! a known truncation hot spot: keep the two paths structurally symmetric (see the
+//! per-method `///` invariants).
 
 use std::{
     io::{ErrorKind, Read, Write},
     net::SocketAddr,
 };
 
-use mio::{
-    Registry,
-    event::Source,
-    net::{TcpListener, TcpStream, UdpSocket},
-};
-use rustls::{ProtocolVersion, ServerConnection};
+use rustls::ServerConnection;
 use rusty_ulid::Ulid;
-use socket2::{Domain, Protocol, Socket, Type};
-use sozu_command::{config::MAX_LOOP_ITERATIONS, logging::ansi_palette, ready::Ready};
+use sozu_command::{config::MAX_LOOP_ITERATIONS, ready::Ready};
 
-use crate::{
-    Interest, Token,
-    metrics::names,
-    transport::{HttpStream, HttpsStream},
+use crate::metrics::names;
+
+mod kernel;
+pub mod stats;
+
+#[cfg(test)]
+pub(crate) use self::kernel::transport_over_socket;
+pub use self::kernel::{
+    MioStream, MioTlsStream, SessionTcpStream, SocketHandler, server_bind, udp_bind, udp_connect,
 };
-
-/// Have the `mio::Poll` of `registry` report the events of `source` under `token`.
-pub(crate) fn register<S: Source + ?Sized>(
-    registry: &Registry,
-    source: &mut S,
-    token: Token,
-    interest: Interest,
-) -> std::io::Result<()> {
-    registry.register(source, mio::Token(token.0), mio_interest(interest))
-}
-
-/// [`register`] for a `source` that already is, to change its `token` or `interest`.
-pub(crate) fn reregister<S: Source + ?Sized>(
-    registry: &Registry,
-    source: &mut S,
-    token: Token,
-    interest: Interest,
-) -> std::io::Result<()> {
-    registry.reregister(source, mio::Token(token.0), mio_interest(interest))
-}
-
-fn mio_interest(interest: Interest) -> mio::Interest {
-    match (interest.is_readable(), interest.is_writable()) {
-        (true, true) => mio::Interest::READABLE | mio::Interest::WRITABLE,
-        (true, false) => mio::Interest::READABLE,
-        _ => mio::Interest::WRITABLE,
-    }
-}
+pub(crate) use self::kernel::{register, reregister};
 
 #[derive(thiserror::Error, Debug)]
 pub enum ServerBindError {
@@ -112,183 +85,7 @@ pub enum TransportProtocol {
     Tls1_3,
 }
 
-pub trait SocketHandler {
-    fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult);
-    fn socket_write(&mut self, buf: &[u8]) -> (usize, SocketResult);
-    fn socket_write_vectored(&mut self, _buf: &[std::io::IoSlice]) -> (usize, SocketResult);
-    fn socket_wants_write(&self) -> bool {
-        false
-    }
-    fn socket_close(&mut self) {}
-    /// Write `buf`, then begin the close [`Self::socket_close`] begins, and
-    /// report what [`Self::socket_write`] would for `buf`.
-    ///
-    /// The close is begun only when the whole of `buf` was accepted, so a
-    /// caller that gets back less resumes with the rest and the close still
-    /// follows its last byte. A handler without a close of its own does
-    /// exactly the two calls; [`FrontRustls`] puts the plaintext and its
-    /// `close_notify` behind one flush, so the last application bytes and
-    /// the alert leave in one `writev(2)` instead of two.
-    fn socket_write_then_close(&mut self, buf: &[u8]) -> (usize, SocketResult) {
-        let (size, status) = self.socket_write(buf);
-        if size == buf.len() {
-            self.socket_close();
-        }
-        (size, status)
-    }
-    fn socket_ref(&self) -> &TcpStream;
-    fn socket_mut(&mut self) -> &mut TcpStream;
-    /// Peer address of this connection, preferring a snapshot taken when the
-    /// handler was built over a live `getpeername(2)`.
-    ///
-    /// `getpeername(2)` fails with `ENOTCONN` the moment the peer resets, so a
-    /// live lookup renders `peer=None` on exactly the error lines an operator
-    /// reads during an incident. It also reports the transport peer, which on a
-    /// PROXY-protocol frontend is the load balancer rather than the client the
-    /// rest of the session is logged against.
-    ///
-    /// Implementations that cache an address ([`SessionTcpStream`],
-    /// [`FrontRustls`]) return it and fall back to the live lookup only when
-    /// they have none; the raw [`TcpStream`] impl carries no context and has
-    /// nothing but the live lookup. Deliberately has no default body: a new
-    /// handler must state which of the two it is.
-    fn peer_addr(&self) -> Option<SocketAddr>;
-    fn protocol(&self) -> TransportProtocol;
-    fn read_error(&self);
-    fn write_error(&self);
-    /// Returns the owning connection's session ULID when known. Used by
-    /// `log_socket_context!` to render the `[<session_ulid> - - -]` segment
-    /// of the socket-layer log prefix, matching the format used by the
-    /// rest of the mux stack. Returns `None` for contextless implementations
-    /// (e.g. raw `mio::TcpStream`); the macro renders `-` in the ULID slot.
-    fn session_ulid(&self) -> Option<Ulid> {
-        None
-    }
-    /// Bytes the kernel has taken from this handler since it was built
-    /// (wrapping), or `None` for a handler that does not count them.
-    ///
-    /// This is what tells a peer that still reads, however slowly, from one
-    /// that stopped (`Mux::client_stopped_reading`,
-    /// `crates/lib/src/protocol/mux/mod.rs`). What [`Self::socket_write`]
-    /// accepts does not: a TLS handler buffers part of it while the peer
-    /// reads nothing.
-    fn bytes_sent(&self) -> Option<usize> {
-        None
-    }
-    /// Have the next [`Self::socket_read`] ask the kernel, whatever an earlier one
-    /// found. For a caller that reads without an event: a handler that remembers
-    /// an empty socket until the next event would answer from that memory.
-    fn forget_empty_socket(&mut self) {}
-    /// Give up on what this handler still holds for its peer: from then on
-    /// [`Self::socket_wants_write`] reports nothing to flush. Nothing to do
-    /// for a handler that keeps nothing back.
-    fn discard_pending(&mut self) {}
-    /// Whether a read or a write found that the peer reset the connection.
-    /// Both then answer [`SocketResult::Closed`], as they do once the peer
-    /// ended its stream. `false` for a handler that does not tell them apart.
-    fn was_reset(&self) -> bool {
-        false
-    }
-}
-
-/// Format the socket-layer log prefix `[<session_ulid_or_->]\tSOCKET\tSession(
-/// peer=..., local=..., rtt=..., state=..., protocol=...)\t >>>` for a
-/// [`SocketHandler`] impl that has `self` in scope. When `$self.session_ulid()`
-/// returns `None` (e.g. the raw [`TcpStream`] impl that carries no session
-/// context) the ULID slot is rendered as `-` so the column layout stays
-/// stable across sessionless plumbing. The `[ulid - - -]` context comes first
-/// to stay aligned with `MUX-*`, `PIPE` and `RUSTLS` log lines. Colour scheme
-/// comes from [`sozu_command::logging::ansi_palette`] — single source of
-/// truth for every `log_*_context!` macro in the proxy.
-///
-/// `peer` is [`SocketHandler::peer_addr`] — the address the handler cached,
-/// falling back to a live `getpeername(2)` only where it has none. Same
-/// preference order, and now the same single source, as
-/// [`log_socket_module_prefix`] and the `MUX-*` contexts, so every rendering
-/// of one connection names one host.
-///
-/// Spelled as a fully-qualified trait call to foreclose a latent hazard, not
-/// to fix a present one: `$self.peer_addr()` compiles clean today and passes
-/// every test, because no current expansion sits on a raw [`TcpStream`] — all
-/// of them are in the logs of a [`FrontRustls`] over a socket, which has no
-/// inherent `peer_addr` for method resolution to prefer. Add one on a bare `mio`
-/// [`TcpStream`] and the unqualified form silently picks mio's inherent
-/// method instead of this trait's: measured, that slot renders
-/// `peer=Ok(127.0.0.1:33587)` beside `local=Some(..)` — an `io::Result` where
-/// every other expansion renders an `Option`. The qualification makes that
-/// impossible rather than merely unlikely.
-///
-/// `local`, `rtt`, `state` render per [`log_socket_module_prefix`]'s
-/// description; `local` stays a live `getsockname(2)`, which survives what
-/// `getpeername(2)` does not.
-macro_rules! log_socket_context {
-    ($self:expr) => {{
-        let (open, reset, grey, gray, white) = ansi_palette();
-        let ulid = match $self.session_ulid() {
-            Some(ulid) => ulid.to_string(),
-            None => "-".to_string(),
-        };
-        let snapshot = crate::socket::stats::socket_snapshot($self.socket_ref());
-        let rtt = snapshot.as_ref().map(|s| s.rtt);
-        let state = snapshot.as_ref().map(|s| s.state);
-        format!(
-            "[{ulid} - - -]\t{open}SOCKET{reset}\t{grey}Session{reset}({gray}peer{reset}={white}{peer:?}{reset}, {gray}local{reset}={white}{local:?}{reset}, {gray}rtt{reset}={white}{rtt:?}{reset}, {gray}state{reset}={white}{state:?}{reset}, {gray}protocol{reset}={white}{protocol:?}{reset})\t >>>",
-            open = open,
-            reset = reset,
-            grey = grey,
-            gray = gray,
-            white = white,
-            ulid = ulid,
-            peer = crate::socket::SocketHandler::peer_addr($self),
-            local = $self.socket_ref().local_addr().ok(),
-            rtt = rtt,
-            state = state,
-            protocol = $self.protocol(),
-        )
-    }};
-}
-
-/// Module-level socket log prefix used from free functions (e.g. the shared
-/// `tcp_socket_*` helpers) where `self` is not in scope but the caller can
-/// still thread a session `Ulid`, a cached peer address, and the underlying
-/// [`TcpStream`] through as parameters. Renders the same
-/// `[<ulid> - - -]\tSOCKET\tSession(peer=..., local=..., rtt=..., state=..., protocol=Tcp)\t >>>`
-/// prefix as [`log_socket_context!`]; colour scheme via
-/// [`sozu_command::logging::ansi_palette`].
-///
-/// Per-slot semantics:
-///
-/// - `peer` — prefers the caller-supplied `configured_peer` (cached at
-///   [`SessionTcpStream`] construction, immune to ENOTCONN on a socket that
-///   failed an asynchronous `connect()`) and falls back to a live
-///   `getpeername(2)` lookup when no cache was provided.
-/// - `local` — `getsockname(2)`, stays valid across failed connects.
-/// - `rtt` / `state` — a single `getsockopt(TCP_INFO)` call via
-///   [`stats::socket_snapshot`]; both render as `None` on an FSM state
-///   where the kernel rejects the call. `state="SYN_SENT"` is the
-///   clearest signal for a failed outbound `connect()`.
-/// - `protocol` — hardcoded to `Tcp` (raw-TCP helpers only).
-fn log_socket_module_prefix(
-    stream: &TcpStream,
-    session_ulid: Option<Ulid>,
-    configured_peer: Option<SocketAddr>,
-) -> String {
-    let (open, reset, grey, gray, white) = ansi_palette();
-    let ulid = match session_ulid {
-        Some(ulid) => ulid.to_string(),
-        None => "-".to_string(),
-    };
-    let snapshot = crate::socket::stats::socket_snapshot(stream);
-    let rtt = snapshot.as_ref().map(|s| s.rtt);
-    let state = snapshot.as_ref().map(|s| s.state);
-    format!(
-        "[{ulid} - - -]\t{open}SOCKET{reset}\t{grey}Session{reset}({gray}peer{reset}={white}{peer:?}{reset}, {gray}local{reset}={white}{local:?}{reset}, {gray}rtt{reset}={white}{rtt:?}{reset}, {gray}state{reset}={white}{state:?}{reset}, {gray}protocol{reset}={white}Tcp{reset})\t >>>",
-        peer = configured_peer.or_else(|| stream.peer_addr().ok()),
-        local = stream.local_addr().ok(),
-    )
-}
-
-/// Body of [`tcp_socket_read`], generic over the transport so tests can count
+/// The read of a connection in the clear, generic over the transport so tests can count
 /// every read a call issues against it.
 ///
 /// One `read` per call. A stream socket that answers fewer bytes than it was
@@ -389,67 +186,10 @@ pub(crate) fn plain_socket_read<R: Read>(
     }
 }
 
-/// Shared read/write/vectored-write logic used by both
-/// [`impl SocketHandler for TcpStream`] and
-/// [`impl SocketHandler for SessionTcpStream`]. Free-function entry point:
-/// `self` is out of scope here, so error logs use [`log_socket_module_prefix`]
-/// which renders the same `Session(peer, rtt, protocol)` context as
-/// [`log_socket_context!`] by reading from the `stream` + `session_ulid`
-/// parameters threaded through each helper. The read itself is
-/// [`plain_socket_read`].
-fn tcp_socket_read(
-    stream: &mut TcpStream,
-    buf: &mut [u8],
-    session_ulid: Option<Ulid>,
-    configured_peer: Option<SocketAddr>,
-) -> (usize, SocketResult) {
-    session_socket_read(stream, buf, session_ulid, configured_peer, &mut false)
-}
-
-/// [`tcp_socket_read`], which also sets `reset` when the peer reset the
-/// connection.
-fn session_socket_read(
-    stream: &mut TcpStream,
-    buf: &mut [u8],
-    session_ulid: Option<Ulid>,
-    configured_peer: Option<SocketAddr>,
-    reset: &mut bool,
-) -> (usize, SocketResult) {
-    let (size, result, fault) = plain_socket_read(stream, buf);
-    if let Some(e) = fault {
-        match e.kind() {
-            // Counted already, and not an error of the proxy.
-            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => *reset = true,
-            // Noisy-expected transport failures: backend unreachable,
-            // TCP_USER_TIMEOUT expiry, post-close reads. Keep a log line
-            // so operators can still trend the rate, but `warn!` — this
-            // is reality-at-scale, not a sozu invariant break.
-            ErrorKind::HostUnreachable
-            | ErrorKind::NetworkUnreachable
-            | ErrorKind::TimedOut
-            | ErrorKind::NotConnected => warn!(
-                "{} socket_read error={:?}",
-                log_socket_module_prefix(stream, session_ulid, configured_peer),
-                e
-            ),
-            // Genuinely loud variants (`PermissionDenied`, `AddrNotAvailable`,
-            // `InvalidInput`/`Data`, …) and the unknown catch-all stay at
-            // `error!` so operators keep paging on real misconfig.
-            _ => error!(
-                "{} socket_read error={:?}",
-                log_socket_module_prefix(stream, session_ulid, configured_peer),
-                e
-            ),
-        }
-    }
-    (size, result)
-}
-
 /// A failure [`plain_socket_write`] or [`plain_socket_write_vectored`] hit,
-/// handed back rather than logged so [`tcp_socket_write`] and
-/// [`tcp_socket_write_vectored`] render it with their socket context, as
-/// [`tcp_socket_read`] does for [`plain_socket_read`]. Its counters are
-/// already bumped.
+/// handed back rather than logged so the caller renders it with the context of its
+/// socket, as it does for the one of [`plain_socket_read`]. Its counters are already
+/// bumped.
 #[derive(Debug)]
 pub(crate) enum PlainWriteFault {
     /// The write loop ran [`MAX_LOOP_ITERATIONS`] times without settling.
@@ -484,7 +224,7 @@ fn plain_write_error(e: std::io::Error) -> (SocketResult, Option<PlainWriteFault
     }
 }
 
-/// Body of [`tcp_socket_write`], generic over the transport so tests can
+/// The write of a connection in the clear, generic over the transport so tests can
 /// script what each write answers.
 ///
 /// A write the kernel interrupted (`EINTR`) is retried at once, as
@@ -534,7 +274,7 @@ pub(crate) fn plain_socket_write<W: Write>(
     }
 }
 
-/// Body of [`tcp_socket_write_vectored`], generic over the transport so tests
+/// [`plain_socket_write`] of a list of slices, generic over the transport so tests
 /// can script what each write answers. One `writev(2)`, retried at once when
 /// the kernel interrupts it (`EINTR`), as [`plain_socket_write`] retries.
 pub(crate) fn plain_socket_write_vectored<W: Write>(
@@ -564,275 +304,16 @@ pub(crate) fn plain_socket_write_vectored<W: Write>(
     }
 }
 
-/// Log a [`PlainWriteFault`] with the socket context of [`tcp_socket_read`].
-fn log_plain_write_fault(
-    stream: &TcpStream,
-    session_ulid: Option<Ulid>,
-    configured_peer: Option<SocketAddr>,
-    fault: PlainWriteFault,
-) {
-    match fault {
-        PlainWriteFault::Reset => {}
-        PlainWriteFault::LoopLimit => error!(
-            "{} MAX_LOOP_ITERATION reached in TcpStream::socket_write",
-            log_socket_module_prefix(stream, session_ulid, configured_peer)
-        ),
-        PlainWriteFault::Io(e) => match e.kind() {
-            // Noisy-expected transport failures (see `tcp_socket_read` for
-            // rationale): `warn!`, the `tcp.write.error` counter still bumped
-            // so rate-based dashboards stay accurate.
-            ErrorKind::HostUnreachable
-            | ErrorKind::NetworkUnreachable
-            | ErrorKind::TimedOut
-            | ErrorKind::NotConnected => warn!(
-                "{} socket_write error={:?}",
-                log_socket_module_prefix(stream, session_ulid, configured_peer),
-                e
-            ),
-            //FIXME: timeout and other common errors should be sent up
-            _ => error!(
-                "{} socket_write error={:?}",
-                log_socket_module_prefix(stream, session_ulid, configured_peer),
-                e
-            ),
-        },
-    }
-}
-
-fn tcp_socket_write(
-    stream: &mut TcpStream,
-    buf: &[u8],
-    session_ulid: Option<Ulid>,
-    configured_peer: Option<SocketAddr>,
-    reset: &mut bool,
-) -> (usize, SocketResult) {
-    let (size, result, fault) = plain_socket_write(stream, buf);
-    if let Some(fault) = fault {
-        *reset |= matches!(fault, PlainWriteFault::Reset);
-        log_plain_write_fault(stream, session_ulid, configured_peer, fault);
-    }
-    (size, result)
-}
-
-fn tcp_socket_write_vectored(
-    stream: &mut TcpStream,
-    bufs: &[std::io::IoSlice],
-    session_ulid: Option<Ulid>,
-    configured_peer: Option<SocketAddr>,
-    reset: &mut bool,
-) -> (usize, SocketResult) {
-    let (size, result, fault) = plain_socket_write_vectored(stream, bufs);
-    if let Some(fault) = fault {
-        *reset |= matches!(fault, PlainWriteFault::Reset);
-        log_plain_write_fault(stream, session_ulid, configured_peer, fault);
-    }
-    (size, result)
-}
-
-impl SocketHandler for TcpStream {
-    fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult) {
-        tcp_socket_read(self, buf, None, None)
-    }
-
-    fn socket_write(&mut self, buf: &[u8]) -> (usize, SocketResult) {
-        tcp_socket_write(self, buf, None, None, &mut false)
-    }
-
-    fn socket_write_vectored(&mut self, bufs: &[std::io::IoSlice]) -> (usize, SocketResult) {
-        tcp_socket_write_vectored(self, bufs, None, None, &mut false)
-    }
-
-    fn socket_ref(&self) -> &TcpStream {
-        self
-    }
-
-    fn socket_mut(&mut self) -> &mut TcpStream {
-        self
-    }
-
-    /// No context to cache: a bare stream is all there is, so this is the live
-    /// lookup and renders `None` once the peer has reset. Call sites that need
-    /// a surviving address use [`SessionTcpStream`] or [`FrontRustls`].
-    /// Fully-qualified so it reads as the inherent `mio` method, not a
-    /// recursive call into the trait method being defined.
-    fn peer_addr(&self) -> Option<SocketAddr> {
-        TcpStream::peer_addr(self).ok()
-    }
-
-    fn protocol(&self) -> TransportProtocol {
-        TransportProtocol::Tcp
-    }
-
-    fn read_error(&self) {
-        incr!(names::tcp::READ_ERROR);
-    }
-
-    fn write_error(&self) {
-        incr!(names::tcp::WRITE_ERROR);
-    }
-}
-
-/// [`TcpStream`] wrapped with the owning session's ULID. Exists so plain-TCP
-/// frontends and backends inside the mux stack can prefix SOCKET-layer error
-/// logs with `[<session_ulid> - - -]`, matching what TLS-wrapped frontends
-/// already do via [`FrontRustls::session_ulid`].
-///
-/// The inner [`TcpStream`] is exposed directly so mio registration sites can
-/// borrow it as-is; the outer type only participates in the [`SocketHandler`]
-/// trait dispatch.
-#[derive(Debug)]
-pub struct SessionTcpStream {
-    pub stream: TcpStream,
-    pub session_ulid: Ulid,
-    /// Peer address cached at construction. For backend-facing sockets
-    /// (created from a nonblocking `connect()` in `Mux::dial_backend`) this is
-    /// the cluster-configured backend address — reliable across ENOTCONN
-    /// after a failed handshake, which is the sharp case that motivates the
-    /// cache. For frontend-facing sockets constructed from an accepted
-    /// `TcpStream`, this is the client's peer address — identical to what a
-    /// live `getpeername(2)` would return, but threaded through the same
-    /// plumbing for uniformity. Used as the preferred source of truth for
-    /// the `peer=` slot in `log_socket_module_prefix`, falling back to a
-    /// live lookup when `None`.
-    pub configured_peer: Option<SocketAddr>,
-    /// Bytes the kernel has taken from this handler (wrapping). See
-    /// [`SocketHandler::bytes_sent`].
-    bytes_sent: usize,
-    /// See [`SocketHandler::was_reset`]. The kernel says it once, to the first
-    /// call that follows.
-    reset: bool,
-}
-
-/// The socket alone, for a [`Pipe`](crate::protocol::Pipe), whose own log lines name
-/// the session.
-impl From<SessionTcpStream> for TcpStream {
-    fn from(socket: SessionTcpStream) -> Self {
-        socket.stream
-    }
-}
-
-impl AsRef<TcpStream> for SessionTcpStream {
-    fn as_ref(&self) -> &TcpStream {
-        &self.stream
-    }
-}
-
-impl AsMut<TcpStream> for SessionTcpStream {
-    fn as_mut(&mut self) -> &mut TcpStream {
-        &mut self.stream
-    }
-}
-
-impl HttpStream for TcpStream {
-    type Named = SessionTcpStream;
-
-    fn named(self, session: Ulid, peer: Option<SocketAddr>) -> SessionTcpStream {
-        SessionTcpStream::new(self, session, peer)
-    }
-}
-
-impl HttpsStream for TcpStream {
-    type Secured = FrontRustls;
-}
-
-impl SessionTcpStream {
-    pub fn new(stream: TcpStream, session_ulid: Ulid, configured_peer: Option<SocketAddr>) -> Self {
-        Self {
-            stream,
-            session_ulid,
-            configured_peer,
-            bytes_sent: 0,
-            reset: false,
-        }
-    }
-}
-
-impl SocketHandler for SessionTcpStream {
-    fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult) {
-        session_socket_read(
-            &mut self.stream,
-            buf,
-            Some(self.session_ulid),
-            self.configured_peer,
-            &mut self.reset,
-        )
-    }
-
-    fn socket_write(&mut self, buf: &[u8]) -> (usize, SocketResult) {
-        let (size, result) = tcp_socket_write(
-            &mut self.stream,
-            buf,
-            Some(self.session_ulid),
-            self.configured_peer,
-            &mut self.reset,
-        );
-        self.bytes_sent = self.bytes_sent.wrapping_add(size);
-        (size, result)
-    }
-
-    fn socket_write_vectored(&mut self, bufs: &[std::io::IoSlice]) -> (usize, SocketResult) {
-        let (size, result) = tcp_socket_write_vectored(
-            &mut self.stream,
-            bufs,
-            Some(self.session_ulid),
-            self.configured_peer,
-            &mut self.reset,
-        );
-        self.bytes_sent = self.bytes_sent.wrapping_add(size);
-        (size, result)
-    }
-
-    fn socket_ref(&self) -> &TcpStream {
-        &self.stream
-    }
-
-    fn socket_mut(&mut self) -> &mut TcpStream {
-        &mut self.stream
-    }
-
-    /// Same preference order as `log_socket_module_prefix` (private, so not
-    /// linked), which this type's
-    /// I/O helpers already feed `configured_peer` into — one address for both
-    /// the `SOCKET` and `MUX-*` renderings of the same connection.
-    fn peer_addr(&self) -> Option<SocketAddr> {
-        self.configured_peer
-            .or_else(|| self.stream.peer_addr().ok())
-    }
-
-    fn protocol(&self) -> TransportProtocol {
-        TransportProtocol::Tcp
-    }
-
-    fn read_error(&self) {
-        incr!(names::tcp::READ_ERROR);
-    }
-
-    fn write_error(&self) {
-        incr!(names::tcp::WRITE_ERROR);
-    }
-
-    fn session_ulid(&self) -> Option<Ulid> {
-        Some(self.session_ulid)
-    }
-
-    fn bytes_sent(&self) -> Option<usize> {
-        Some(self.bytes_sent)
-    }
-
-    fn was_reset(&self) -> bool {
-        self.reset
-    }
-}
-
 /// The TLS connection of a client: a rustls session, over the stream that
 /// carries its records.
 ///
-/// In a worker the stream is a socket of the kernel, and the connection is a
-/// [`SocketHandler`]. Its reads and its writes are [`Self::read_plaintext`],
+/// Its reads and its writes are [`Self::read_plaintext`],
 /// [`Self::write_plaintext`] and [`Self::write_plaintext_vectored`], which take
-/// any stream: a simulation runs them over one that it holds in memory. The
-/// handler adds the logs, because only a socket has the context they show.
-pub struct FrontRustls<S = TcpStream> {
+/// any stream. A runtime makes a connection of it
+/// ([`HttpsStream::Secured`](crate::transport::HttpsStream::Secured)) and adds the
+/// logs, because only the runtime knows the context they show: [`MioTlsStream`] over a
+/// socket of the kernel, and another one over what a simulation holds in memory.
+pub struct FrontRustls<S = MioStream> {
     pub stream: S,
     pub session: ServerConnection,
     /// Peer sent a graceful FIN on the read side (`read()` returned `Ok(0)`).
@@ -845,17 +326,17 @@ pub struct FrontRustls<S = TcpStream> {
     /// (an `Interrupted` write is retried in `flush_tls` and never gets
     /// here), a rustls writer failure, or the write loop's budget. Further
     /// writes are pointless and short-circuit, and
-    /// [`SocketHandler::socket_wants_write`] stops reporting the records
+    /// `Transport::socket_wants_write` stops reporting the records
     /// rustls still holds: no write can deliver them, so they must neither
     /// keep the session open nor wait for a WRITABLE edge that will not come.
     ///
-    /// [`SocketHandler::discard_pending`] sets it too, for a peer that is
+    /// `Transport::discard_pending` sets it too, for a peer that is
     /// still there but stopped reading: the session closes without waiting
     /// for it.
     pub peer_reset: bool,
     /// `process_new_packets` failed on this connection: a corrupt record, a
     /// fatal alert, a protocol violation. rustls keeps that error for good,
-    /// so from then on [`SocketHandler::socket_read`] answers `(0, Error)`
+    /// so from then on `Transport::socket_read` answers `(0, Error)`
     /// at once, without serving plaintext rustls decrypted before the
     /// failure. See `rustls_socket_read`.
     pub tls_fatal: bool,
@@ -868,13 +349,13 @@ pub struct FrontRustls<S = TcpStream> {
     /// expect-proxy frontend and the accepted socket's peer otherwise — NOT
     /// from `stream.peer_addr()`, which would be the load balancer in the first
     /// case and would die with `ENOTCONN` in both. Read through
-    /// [`SocketHandler::peer_addr`].
+    /// `Transport::peer_addr`.
     pub configured_peer: Option<SocketAddr>,
     /// What the read path may assume about `stream`'s receive queue from one
-    /// [`SocketHandler::socket_read`] call to the next. See [`RecvMemory`].
+    /// `Transport::socket_read` call to the next. See [`RecvMemory`].
     pub recv_memory: RecvMemory,
     /// Bytes of TLS records the kernel has taken since the mux drives this
-    /// connection (wrapping). See [`SocketHandler::bytes_sent`].
+    /// connection (wrapping). See `Transport::bytes_sent`.
     pub bytes_sent: usize,
 }
 
@@ -901,7 +382,7 @@ impl<S> FrontRustls<S> {
     }
 
     /// Whether rustls holds records that a later write can still send: the
-    /// answer of [`SocketHandler::socket_wants_write`].
+    /// answer of `Transport::socket_wants_write`.
     pub fn holds_records(&self) -> bool {
         // Only a dead channel (a RST, or a failed socket write) stops us
         // wanting to write — a peer FIN still allows flushing TLS plaintext
@@ -1042,7 +523,7 @@ impl<S: std::fmt::Debug> std::fmt::Debug for FrontRustls<S> {
 
 /// A failure that a TLS read hit, handed back rather than logged so the caller can
 /// render it with its full socket context: the helper borrows the stream mutably
-/// for the whole pass, which is exactly what `log_socket_context!` needs to read.
+/// for the whole pass, which is exactly what its context needs to read.
 #[derive(Debug)]
 pub enum RustlsReadFault {
     /// The pass ran [`MAX_LOOP_ITERATIONS`] times without settling.
@@ -1431,7 +912,7 @@ impl<S: Read + Write> FrontRustls<S> {
         }
     }
 
-    /// [`SocketHandler::socket_read`] over any stream. The caller logs the fault.
+    /// `Transport::socket_read` over any stream. The caller logs the fault.
     pub fn read_plaintext(
         &mut self,
         buf: &mut [u8],
@@ -1447,7 +928,7 @@ impl<S: Read + Write> FrontRustls<S> {
         )
     }
 
-    /// [`SocketHandler::socket_write`] over any stream. The caller logs the
+    /// `Transport::socket_write` over any stream. The caller logs the
     /// fault.
     ///
     /// Keep this function and [`Self::write_plaintext_vectored`] structurally
@@ -1581,7 +1062,7 @@ impl<S: Read + Write> FrontRustls<S> {
         }
     }
 
-    /// [`SocketHandler::socket_write_vectored`] over any stream: write a list of
+    /// `Transport::socket_write_vectored` over any stream: write a list of
     /// plaintext slices through the rustls session. The caller logs the fault.
     ///
     /// Empty-buffer invariant: callers may legitimately pass `bufs.is_empty()`
@@ -1730,7 +1211,7 @@ impl<S: Read + Write> FrontRustls<S> {
         }
     }
 
-    /// [`SocketHandler::socket_write_then_close`] over any stream: queue `buf` and
+    /// `Transport::socket_write_then_close` over any stream: queue `buf` and
     /// the `close_notify` behind it, then flush both with one `write_tls`, which
     /// hands every pending record to one `write_vectored`
     /// (`rustls-0.23.45/src/vecbuf.rs`, `ChunkVecBuffer::write_to`). The caller logs
@@ -1766,692 +1247,16 @@ impl<S: Read + Write> FrontRustls<S> {
     }
 }
 
-impl FrontRustls {
-    /// Log what made `method` fail, with the context of its socket.
-    fn log_write_fault(&self, method: &str, fault: RustlsWriteFault) {
-        match fault {
-            RustlsWriteFault::LoopLimit => error!(
-                "{} MAX_LOOP_ITERATION reached in FrontRustls::{}",
-                log_socket_context!(self),
-                method
-            ),
-            RustlsWriteFault::Plaintext(e) => error!(
-                "{} could not write data to TLS stream: {:?}",
-                log_socket_context!(self),
-                e
-            ),
-            RustlsWriteFault::Records(e) => error!(
-                "{} could not write TLS stream to socket: {:?}",
-                log_socket_context!(self),
-                e
-            ),
-            RustlsWriteFault::Flush(e) => error!(
-                "{} could not flush TLS stream to socket: {:?}",
-                log_socket_context!(self),
-                e
-            ),
-        }
-    }
-}
-
-impl SocketHandler for FrontRustls {
-    fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult) {
-        let (size, result, fault) = self.read_plaintext(buf);
-        match fault {
-            None => {}
-            Some(RustlsReadFault::LoopLimit) => {
-                error!(
-                    "{} MAX_LOOP_ITERATION reached in FrontRustls::socket_read",
-                    log_socket_context!(self)
-                );
-                incr!(names::rustls::READ_INFINITE_LOOP_ERROR);
-            }
-            Some(RustlsReadFault::ReadTls(e)) => error!(
-                "{} could not read TLS stream from socket: {:?}",
-                log_socket_context!(self),
-                e
-            ),
-            Some(RustlsReadFault::ProcessPackets(e)) => error!(
-                "{} could not process read TLS packets: {:?}",
-                log_socket_context!(self),
-                e
-            ),
-            Some(RustlsReadFault::Plaintext(e)) => error!(
-                "{} could not read data from TLS stream: {:?}",
-                log_socket_context!(self),
-                e
-            ),
-        }
-        (size, result)
-    }
-
-    fn socket_write(&mut self, buf: &[u8]) -> (usize, SocketResult) {
-        let (size, result, fault) = self.write_plaintext(buf);
-        if let Some(fault) = fault {
-            self.log_write_fault("socket_write", fault);
-        }
-        (size, result)
-    }
-
-    fn socket_write_vectored(&mut self, bufs: &[std::io::IoSlice]) -> (usize, SocketResult) {
-        let (size, result, fault) = self.write_plaintext_vectored(bufs);
-        if let Some(fault) = fault {
-            self.log_write_fault("socket_write_vectored", fault);
-        }
-        (size, result)
-    }
-
-    fn socket_close(&mut self) {
-        self.session.send_close_notify();
-    }
-
-    fn socket_write_then_close(&mut self, buf: &[u8]) -> (usize, SocketResult) {
-        let (size, result, fault) = self.write_plaintext_then_close(buf);
-        if let Some(fault) = fault {
-            self.log_write_fault("socket_write", fault);
-        }
-        (size, result)
-    }
-
-    fn socket_wants_write(&self) -> bool {
-        self.holds_records()
-    }
-
-    fn bytes_sent(&self) -> Option<usize> {
-        Some(self.bytes_sent)
-    }
-
-    fn forget_empty_socket(&mut self) {
-        self.recv_memory.forget_empty_socket();
-    }
-
-    fn discard_pending(&mut self) {
-        self.peer_reset = true;
-    }
-
-    fn socket_ref(&self) -> &TcpStream {
-        &self.stream
-    }
-
-    fn socket_mut(&mut self) -> &mut TcpStream {
-        &mut self.stream
-    }
-
-    /// No production route reaches the fallback any more. The expect-proxy
-    /// route gets there only through `upgrade_expect`, which returns `None`
-    /// unless both PROXY addresses parse, so `peer_address` is `Some` by the
-    /// time a handshake exists; the direct route seeds it in
-    /// `HttpsSession::new` (`https.rs`) with the address `accept(2)` returned
-    /// with the socket, which cannot fail the way `getpeername(2)` can. The
-    /// arm stays as defence in depth: a handler built without a peer would
-    /// otherwise blank the `peer=` slot of a healthy connection. Do not
-    /// delete it — `https::tests::front_rustls_peer_addr_falls_back_to_the_live_lookup`
-    /// builds such a handler by hand and fails without it.
-    fn peer_addr(&self) -> Option<SocketAddr> {
-        self.configured_peer
-            .or_else(|| self.stream.peer_addr().ok())
-    }
-
-    fn protocol(&self) -> TransportProtocol {
-        self.session
-            .protocol_version()
-            .map(|version| match version {
-                ProtocolVersion::SSLv2 => TransportProtocol::Ssl2,
-                ProtocolVersion::SSLv3 => TransportProtocol::Ssl3,
-                ProtocolVersion::TLSv1_0 => TransportProtocol::Tls1_0,
-                ProtocolVersion::TLSv1_1 => TransportProtocol::Tls1_1,
-                ProtocolVersion::TLSv1_2 => TransportProtocol::Tls1_2,
-                ProtocolVersion::TLSv1_3 => TransportProtocol::Tls1_3,
-                _ => TransportProtocol::Tls1_3,
-            })
-            .unwrap_or(TransportProtocol::Tcp)
-    }
-
-    fn read_error(&self) {
-        incr!(names::rustls::READ_ERROR);
-    }
-
-    fn write_error(&self) {
-        incr!(names::rustls::WRITE_ERROR);
-    }
-
-    fn session_ulid(&self) -> Option<Ulid> {
-        Some(self.session_ulid)
-    }
-}
-
-/// Bind `sock`, the listening socket for `addr`, to the network `interface`
-/// (`SO_BINDTODEVICE`), before `bind(2)`: the listener then accepts only what
-/// arrives through that interface, whatever address it holds, which is what
-/// lets a listener follow an interface whose address is not known ahead (a
-/// WireGuard `wg0`). `None` leaves the socket unbound, as before interfaces
-/// existed.
-///
-/// The option is set before `bind(2)` so that two listeners on the same
-/// address, bound to different interfaces, can both bind under
-/// `SO_REUSEADDR`/`SO_REUSEPORT`. It survives the SCM hand-off of an upgrade:
-/// it is a property of the socket, not of the process.
-fn bind_to_device(
-    sock: &Socket,
-    addr: SocketAddr,
-    interface: Option<&str>,
-) -> Result<(), ServerBindError> {
-    let Some(interface) = interface else {
-        return Ok(());
-    };
-    #[cfg(target_os = "linux")]
-    {
-        sock.bind_device(Some(interface.as_bytes()))
-            .map_err(|error| ServerBindError::BindToDevice {
-                address: addr,
-                interface: interface.to_owned(),
-                error,
-            })?;
-        debug_assert!(
-            sock.device().map_or(true, |device| device.as_deref()
-                == Some(interface.as_bytes())),
-            "a socket bound to an interface must report that interface"
-        );
-        Ok(())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = sock;
-        Err(ServerBindError::BindToDeviceUnsupported {
-            address: addr,
-            interface: interface.to_owned(),
-        })
-    }
-}
-
-pub fn server_bind(
-    addr: SocketAddr,
-    interface: Option<&str>,
-) -> Result<TcpListener, ServerBindError> {
-    let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))
-        .map_err(ServerBindError::SocketCreationError)?;
-
-    bind_to_device(&sock, addr, interface)?;
-
-    // set so_reuseaddr, but only on unix (mirrors what libstd does)
-    if cfg!(unix) {
-        sock.set_reuse_address(true)
-            .map_err(ServerBindError::SetReuseAddress)?;
-    }
-
-    sock.set_reuse_port(true)
-        .map_err(ServerBindError::SetReusePort)?;
-
-    sock.bind(&addr.into())
-        .map_err(ServerBindError::BindError)?;
-
-    sock.set_nonblocking(true)
-        .map_err(ServerBindError::SetNonBlocking)?;
-
-    // listen
-    // FIXME: make the backlog configurable?
-    sock.listen(1024).map_err(ServerBindError::Listen)?;
-
-    // Post-conditions (invariant violations only — every fallible syscall above
-    // already returns an error; these `debug_assert!`s catch a flag we *set*
-    // silently not sticking, which would be our own logic bug, not a syscall
-    // failure on network input). The getters return `io::Result`; we only
-    // assert when the kernel answers, degrading to a no-op on the rare query
-    // failure so we never panic on a dying fd.
-    if let Ok(nonblocking) = sock.nonblocking() {
-        debug_assert!(
-            nonblocking,
-            "server_bind must return a non-blocking socket (the worker event loop is edge-triggered)"
-        );
-    }
-    // `SO_REUSEPORT` is set on every platform; assert it stuck so a SCM hand-off
-    // across a hot-upgrade can re-bind the same address.
-    #[cfg(unix)]
-    if let Ok(reuse_port) = sock.reuse_port() {
-        debug_assert!(
-            reuse_port,
-            "server_bind must set SO_REUSEPORT so the listener survives a hot-upgrade re-bind"
-        );
-    }
-    // `SO_REUSEADDR` is unix-only here (mirrors libstd).
-    #[cfg(unix)]
-    if let Ok(reuse_address) = sock.reuse_address() {
-        debug_assert!(
-            reuse_address,
-            "server_bind must set SO_REUSEADDR on unix (mirrors libstd)"
-        );
-    }
-    // A bound STREAM socket carries a local address in the requested family.
-    if let Ok(local) = sock.local_addr() {
-        debug_assert_eq!(
-            local.is_ipv4(),
-            addr.is_ipv4(),
-            "bound socket family must match the requested address family"
-        );
-        debug_assert_eq!(
-            local.is_ipv6(),
-            addr.is_ipv6(),
-            "bound socket family must match the requested address family"
-        );
-    }
-
-    Ok(TcpListener::from_std(sock.into()))
-}
-
-/// Bind a non-blocking UDP listener socket on `addr`.
-///
-/// Mirrors [`server_bind`] but for DGRAM: `SO_REUSEADDR` (unix) + `SO_REUSEPORT`
-/// so the socket can be SCM-passed and re-bound across a hot-upgrade, then
-/// `bind` + non-blocking. Unlike TCP there is **no `listen()`** — a UDP socket
-/// receives datagrams directly. The returned `mio::net::UdpSocket` is the one
-/// listener socket the UDP datapath demuxes many flows over (one-socket-many-
-/// flows; per-flow return sockets are created by [`udp_connect`]).
-pub fn udp_bind(addr: SocketAddr, interface: Option<&str>) -> Result<UdpSocket, ServerBindError> {
-    let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))
-        .map_err(ServerBindError::SocketCreationError)?;
-
-    bind_to_device(&sock, addr, interface)?;
-
-    // set so_reuseaddr, but only on unix (mirrors what libstd does)
-    if cfg!(unix) {
-        sock.set_reuse_address(true)
-            .map_err(ServerBindError::SetReuseAddress)?;
-    }
-
-    sock.set_reuse_port(true)
-        .map_err(ServerBindError::SetReusePort)?;
-
-    sock.bind(&addr.into())
-        .map_err(ServerBindError::BindError)?;
-
-    sock.set_nonblocking(true)
-        .map_err(ServerBindError::SetNonBlocking)?;
-
-    // No `listen()` for DGRAM sockets.
-
-    // Post-conditions — same rationale as `server_bind`: assert the flags we set
-    // stuck (logic bug if not), degrading to a no-op when the kernel refuses the
-    // query so a dying fd never panics. There is deliberately no `listen()`
-    // check here: DGRAM sockets are never listened on.
-    if let Ok(nonblocking) = sock.nonblocking() {
-        debug_assert!(
-            nonblocking,
-            "udp_bind must return a non-blocking socket (the worker event loop is edge-triggered)"
-        );
-    }
-    #[cfg(unix)]
-    if let Ok(reuse_port) = sock.reuse_port() {
-        debug_assert!(
-            reuse_port,
-            "udp_bind must set SO_REUSEPORT so the listener survives a hot-upgrade re-bind"
-        );
-    }
-    #[cfg(unix)]
-    if let Ok(reuse_address) = sock.reuse_address() {
-        debug_assert!(
-            reuse_address,
-            "udp_bind must set SO_REUSEADDR on unix (mirrors libstd / server_bind)"
-        );
-    }
-    if let Ok(local) = sock.local_addr() {
-        debug_assert_eq!(
-            local.is_ipv4(),
-            addr.is_ipv4(),
-            "bound UDP socket family must match the requested address family"
-        );
-        debug_assert_eq!(
-            local.is_ipv6(),
-            addr.is_ipv6(),
-            "bound UDP socket family must match the requested address family"
-        );
-    }
-
-    Ok(UdpSocket::from_std(sock.into()))
-}
-
-/// Create a non-blocking **connected** per-flow upstream UDP socket toward
-/// `backend`.
-///
-/// The socket is bound to an ephemeral local port (family matched to the
-/// backend) and `connect`-ed to the backend address. A connected UDP socket
-/// "only receives from the connected address" (`connect(2)`), so its fd is the
-/// symmetric-NAT return-demux key for one flow: the shell registers
-/// `upstream_token -> FlowId` and feeds anything that arrives on it back into
-/// the manager as a `BackendDatagram`. `send` (not `send_to`) is then used for
-/// the forward path. Errors (`EMFILE`/`ENFILE`/connect refusal) bubble up so
-/// the caller can shed the flow rather than panic.
-///
-/// On Linux the socket is created non-blocking and close-on-exec in the one
-/// `socket(2)` call (`SOCK_NONBLOCK | SOCK_CLOEXEC`; `Socket::new` adds the
-/// latter), so a new flow costs `socket`, `bind`, `connect` and no `fcntl(2)`.
-/// Other platforms keep the `set_nonblocking` round trip. The post-condition
-/// queries (`fcntl(F_GETFL)`, `getsockname(2)`, `getpeername(2)`) only feed
-/// `debug_assert!`s, so they are compiled out of release builds.
-pub fn udp_connect(backend: SocketAddr) -> Result<UdpSocket, ServerBindError> {
-    let unspecified: SocketAddr = match backend {
-        SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
-        SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
-    };
-    // The ephemeral bind address must be in the backend's family with port 0,
-    // or the subsequent `connect` would mix families / pin a wrong local port.
-    debug_assert_eq!(
-        unspecified.is_ipv4(),
-        backend.is_ipv4(),
-        "ephemeral bind family must match the backend family"
-    );
-    debug_assert_eq!(
-        unspecified.port(),
-        0,
-        "ephemeral bind must use port 0 so the kernel picks the source port"
-    );
-    // Linux takes `O_NONBLOCK` at creation, which saves the `F_GETFL`/`F_SETFL`
-    // pair of `set_nonblocking` on every new flow.
-    #[cfg(target_os = "linux")]
-    let ty = Type::DGRAM.nonblocking();
-    #[cfg(not(target_os = "linux"))]
-    let ty = Type::DGRAM;
-    let sock = Socket::new(Domain::for_address(backend), ty, Some(Protocol::UDP))
-        .map_err(ServerBindError::SocketCreationError)?;
-
-    sock.bind(&unspecified.into())
-        .map_err(ServerBindError::BindError)?;
-    #[cfg(not(target_os = "linux"))]
-    sock.set_nonblocking(true)
-        .map_err(ServerBindError::SetNonBlocking)?;
-    // `connect` on a DGRAM socket pins the return 4-tuple; a non-blocking
-    // connect on UDP completes immediately (no handshake).
-    sock.connect(&backend.into())
-        .map_err(ServerBindError::BindError)?;
-
-    // Post-conditions — assert the flag/connect state stuck (logic bug if not),
-    // degrading to a no-op when the kernel refuses the query so a dying fd never
-    // panics on this network-facing path. Each query is a syscall that only
-    // feeds a `debug_assert!`, so release builds skip them on this per-flow path.
-    #[cfg(debug_assertions)]
-    {
-        if let Ok(nonblocking) = sock.nonblocking() {
-            debug_assert!(
-                nonblocking,
-                "udp_connect must return a non-blocking socket (the worker event loop is edge-triggered)"
-            );
-        }
-        // The connected return socket's local addr family must match the backend,
-        // and the kernel must have assigned a concrete source port (no longer 0).
-        if let Ok(local) = sock.local_addr() {
-            debug_assert_eq!(
-                local.is_ipv4(),
-                backend.is_ipv4(),
-                "connected UDP socket family must match the backend family"
-            );
-            if let Some(local) = local.as_socket() {
-                debug_assert_ne!(
-                    local.port(),
-                    0,
-                    "connect must bind a concrete ephemeral source port (the return-demux key)"
-                );
-            }
-        }
-        // `connect` pinned the peer 4-tuple — `getpeername(2)` must echo the backend.
-        if let Ok(peer) = sock.peer_addr()
-            && let Some(peer) = peer.as_socket()
-        {
-            debug_assert_eq!(
-                peer, backend,
-                "connect must pin the peer to the requested backend (symmetric-NAT return-demux key)"
-            );
-        }
-    }
-
-    Ok(UdpSocket::from_std(sock.into()))
-}
-
-/// Socket statistics
-pub mod stats {
-    use std::{os::fd::AsRawFd, time::Duration};
-
-    use internal::{OPT_LEVEL, OPT_NAME, TcpInfo};
-
-    /// Point-in-time snapshot of kernel TCP bookkeeping for a socket. Populated
-    /// from a single `getsockopt(TCP_INFO)` syscall so callers that want both
-    /// the smoothed RTT and the FSM state don't pay for two trips into the
-    /// kernel. Field set is deliberately narrow — extend with more `tcp_info`
-    /// members if the log prefix grows.
-    #[derive(Clone, Debug)]
-    pub struct TcpSnapshot {
-        pub rtt: Duration,
-        pub state: &'static str,
-    }
-
-    /// Round trip time for a TCP socket. Kept for existing metric callers;
-    /// log-prefix callers should prefer [`socket_snapshot`] which returns the
-    /// RTT **and** the TCP FSM state from a single syscall.
-    pub fn socket_rtt<A: AsRawFd>(socket: &A) -> Option<Duration> {
-        socket_info(socket.as_raw_fd()).map(|info| Duration::from_micros(info.rtt() as u64))
-    }
-
-    /// Smoothed RTT + human-readable TCP state (`"ESTABLISHED"`, `"SYN_SENT"`,
-    /// `"CLOSE_WAIT"`, …) pulled from a single `getsockopt(TCP_INFO)` call.
-    /// Returns `None` when the kernel refuses the call — e.g. the socket has
-    /// been closed, or the FSM is in a state where `TCP_INFO` is not usable.
-    /// Safe on dying/refused sockets: the inner syscall's `status != 0`
-    /// branch is the only failure mode and it degrades to `None`.
-    pub fn socket_snapshot<A: AsRawFd>(socket: &A) -> Option<TcpSnapshot> {
-        socket_info(socket.as_raw_fd()).map(|info| TcpSnapshot {
-            rtt: Duration::from_micros(info.rtt() as u64),
-            state: info.state(),
-        })
-    }
-
-    #[cfg(unix)]
-    pub fn socket_info(fd: libc::c_int) -> Option<TcpInfo> {
-        // SAFETY: `TcpInfo` is a C POD whose every byte pattern is a legal
-        // representation; zero-init satisfies `assume_init`'s invariant
-        // (and `std::mem::zeroed` is the canonical idiom for that).
-        let mut tcp_info: TcpInfo = unsafe { std::mem::zeroed() };
-        let struct_len = std::mem::size_of::<TcpInfo>() as libc::socklen_t;
-        let mut len = struct_len;
-        // SAFETY: `tcp_info` and `len` are fully initialised above; libc
-        // reads only `len` bytes through the pointer and writes back the
-        // resulting length. We check the return value (`status != 0`) to
-        // distinguish success from validation failure.
-        let status = unsafe {
-            libc::getsockopt(
-                fd,
-                OPT_LEVEL,
-                OPT_NAME,
-                &mut tcp_info as *mut _ as *mut _,
-                &mut len,
-            )
-        };
-        if status != 0 {
-            None
-        } else {
-            // The kernel writes back the number of bytes it populated. It must
-            // never claim to have written more than the buffer we handed it —
-            // that would mean it overran `tcp_info`, an out-of-bounds write we
-            // could not have detected by the return code alone.
-            debug_assert!(
-                len <= struct_len,
-                "getsockopt(TCP_INFO) wrote back len {len} > struct size {struct_len} (buffer overrun)"
-            );
-            Some(tcp_info)
-        }
-    }
-    #[cfg(not(unix))]
-    pub fn socketinfo(fd: libc::c_int) -> Option<TcpInfo> {
-        None
-    }
-
-    #[cfg(unix)]
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    mod internal {
-        #[cfg(target_os = "linux")]
-        pub const OPT_LEVEL: libc::c_int = libc::SOL_TCP;
-
-        #[cfg(any(
-            target_os = "freebsd",
-            target_os = "dragonfly",
-            target_os = "openbsd",
-            target_os = "netbsd"
-        ))]
-        pub const OPT_LEVEL: libc::c_int = libc::IPPROTO_TCP;
-
-        pub const OPT_NAME: libc::c_int = libc::TCP_INFO;
-
-        #[derive(Clone, Debug)]
-        #[repr(C)]
-        pub struct TcpInfo {
-            // State
-            tcpi_state: u8,
-            tcpi_ca_state: u8,
-            tcpi_retransmits: u8,
-            tcpi_probes: u8,
-            tcpi_backoff: u8,
-            tcpi_options: u8,
-            tcpi_snd_rcv_wscale: u8, // 4bits|4bits
-
-            tcpi_rto: u32,
-            tcpi_ato: u32,
-            tcpi_snd_mss: u32,
-            tcpi_rcv_mss: u32,
-
-            tcpi_unacked: u32,
-            tcpi_sacked: u32,
-            tcpi_lost: u32,
-            tcpi_retrans: u32,
-            tcpi_fackets: u32,
-
-            // Times
-            tcpi_last_data_sent: u32,
-            tcpi_last_ack_sent: u32, // Not remembered
-            tcpi_last_data_recv: u32,
-            tcpi_last_ack_recv: u32,
-
-            // Metrics
-            tcpi_pmtu: u32,
-            tcpi_rcv_ssthresh: u32,
-            tcpi_rtt: u32,
-            tcpi_rttvar: u32,
-            tcpi_snd_ssthresh: u32,
-            tcpi_snd_cwnd: u32,
-            tcpi_advmss: u32,
-            tcpi_reordering: u32,
-        }
-        impl TcpInfo {
-            pub fn rtt(&self) -> u32 {
-                self.tcpi_rtt
-            }
-
-            /// Human-readable Linux TCP FSM state. Values follow
-            /// `include/net/tcp_states.h` (`TCP_ESTABLISHED = 1`,
-            /// `TCP_SYN_SENT = 2`, …). Anything unexpected falls back to
-            /// `"UNKNOWN"` rather than panicking — the log prefix is a
-            /// best-effort diagnostic and must not add failure modes.
-            pub fn state(&self) -> &'static str {
-                match self.tcpi_state {
-                    1 => "ESTABLISHED",
-                    2 => "SYN_SENT",
-                    3 => "SYN_RECV",
-                    4 => "FIN_WAIT1",
-                    5 => "FIN_WAIT2",
-                    6 => "TIME_WAIT",
-                    7 => "CLOSE",
-                    8 => "CLOSE_WAIT",
-                    9 => "LAST_ACK",
-                    10 => "LISTEN",
-                    11 => "CLOSING",
-                    12 => "NEW_SYN_RECV",
-                    _ => "UNKNOWN",
-                }
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    mod internal {
-        pub const OPT_LEVEL: libc::c_int = libc::IPPROTO_TCP;
-        pub const OPT_NAME: libc::c_int = 0x106;
-
-        #[derive(Clone, Debug)]
-        #[repr(C)]
-        pub struct TcpInfo {
-            tcpi_state: u8,
-            tcpi_snd_wscale: u8,
-            tcpi_rcv_wscale: u8,
-            __pad1: u8,
-            tcpi_options: u32,
-            tcpi_flags: u32,
-            tcpi_rto: u32,
-            tcpi_maxseg: u32,
-            tcpi_snd_ssthresh: u32,
-            tcpi_snd_cwnd: u32,
-            tcpi_snd_wnd: u32,
-            tcpi_snd_sbbytes: u32,
-            tcpi_rcv_wnd: u32,
-            tcpi_rttcur: u32,
-            tcpi_srtt: u32,
-            tcpi_rttvar: u32,
-            tcpi_tfo: u32,
-            tcpi_txpackets: u64,
-            tcpi_txbytes: u64,
-            tcpi_txretransmitbytes: u64,
-            tcpi_rxpackets: u64,
-            tcpi_rxbytes: u64,
-            tcpi_rxoutoforderbytes: u64,
-            tcpi_txretransmitpackets: u64,
-        }
-        impl TcpInfo {
-            pub fn rtt(&self) -> u32 {
-                // tcpi_srtt is in milliseconds not microseconds
-                self.tcpi_srtt * 1000
-            }
-
-            /// Human-readable Darwin TCP FSM state. Values follow
-            /// `netinet/tcp_fsm.h` (`TCPS_CLOSED = 0`, `TCPS_LISTEN = 1`,
-            /// `TCPS_SYN_SENT = 2`, …). Differs from Linux numbering —
-            /// macOS counts from 0, Linux from 1.
-            pub fn state(&self) -> &'static str {
-                match self.tcpi_state {
-                    0 => "CLOSED",
-                    1 => "LISTEN",
-                    2 => "SYN_SENT",
-                    3 => "SYN_RECEIVED",
-                    4 => "ESTABLISHED",
-                    5 => "CLOSE_WAIT",
-                    6 => "FIN_WAIT_1",
-                    7 => "CLOSING",
-                    8 => "LAST_ACK",
-                    9 => "FIN_WAIT_2",
-                    10 => "TIME_WAIT",
-                    _ => "UNKNOWN",
-                }
-            }
-        }
-    }
-
-    #[cfg(not(unix))]
-    #[derive(Clone, Debug)]
-    struct TcpInfo {}
-
-    #[test]
-    #[serial_test::serial]
-    fn test_rtt() {
-        let sock = std::net::TcpStream::connect("google.com:80").unwrap();
-        let fd = sock.as_raw_fd();
-        let info = socket_info(fd);
-        assert!(info.is_some());
-        println!("{info:#?}");
-        println!(
-            "rtt: {}",
-            sozu_command::logging::LogDuration(socket_rtt(&sock))
-        );
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::*;
+    use mio::net::TcpStream;
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    use super::{
+        kernel::{log_socket_context, mio_interest},
+        *,
+    };
+    use crate::{Interest, Token};
 
     /// mio is asked for what Sōzu wants to hear of, no more and no less, and the log
     /// lines write an interest as they did when it was the type of mio.
@@ -3277,7 +2082,10 @@ pub(crate) mod tests {
 pub(crate) mod rustls_read_tests {
     use std::{collections::VecDeque, io::Write, sync::Arc};
 
-    use super::*;
+    use mio::net::TcpStream;
+    use socket2::{Domain, Socket, Type};
+
+    use super::{kernel::tcp_socket_read, *};
 
     /// SNI the test certificate is registered under.
     pub(crate) const TEST_SNI: &str = "lolcatho.st";
@@ -4100,7 +2908,7 @@ pub(crate) mod rustls_read_tests {
     fn reset_front() -> FrontRustls {
         let (session, _client) = handshaken_pair();
         FrontRustls {
-            stream: super::tests::reset_stream(),
+            stream: super::tests::reset_stream().into(),
             session,
             peer_disconnected: false,
             peer_reset: false,
@@ -4257,7 +3065,7 @@ pub(crate) mod rustls_read_tests {
         let (session, _client) = handshaken_pair();
         assert_bytes_sent_is_what_the_peer_reads(
             FrontRustls {
-                stream,
+                stream: stream.into(),
                 session,
                 peer_disconnected: false,
                 peer_reset: false,
@@ -4307,7 +3115,7 @@ pub(crate) mod rustls_read_tests {
         );
         let (session, _client) = handshaken_pair();
         FrontRustls {
-            stream: TcpStream::from_std(std::net::TcpStream::from(socket)),
+            stream: MioStream::from_std(socket.into()),
             session,
             peer_disconnected: false,
             peer_reset: false,

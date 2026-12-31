@@ -2489,11 +2489,11 @@ impl ListenerBuilder {
     }
 }
 
-/// Read the soft `RLIMIT_NOFILE` (max open file descriptors). Used as an
-/// advisory ceiling for `max_flows` on UDP listeners. Returns `None` when
-/// the limit cannot be read so callers skip the advisory check rather than
-/// failing config-load.
-fn soft_rlimit_nofile() -> Option<u64> {
+/// Read the soft `RLIMIT_NOFILE` (max open file descriptors). It is the
+/// advisory ceiling for `max_flows` on UDP listeners, and a worker takes its
+/// share when `max_flows` is `0`. Returns `None` when the limit cannot be read,
+/// so callers skip the advisory check rather than failing config-load.
+pub fn soft_rlimit_nofile() -> Option<u64> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,

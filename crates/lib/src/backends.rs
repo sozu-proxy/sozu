@@ -1,18 +1,12 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap},
-    io,
     net::SocketAddr,
     ops::Deref,
-    os::fd::{AsRawFd, FromRawFd, RawFd},
     rc::{Rc, Weak},
     time::{Duration, Instant},
 };
 
-use mio::{
-    Registry,
-    net::{TcpListener, TcpStream, UdpSocket},
-};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use sozu_command::{
     proto::command::{
@@ -23,20 +17,18 @@ use sozu_command::{
     state::ClusterId,
 };
 
-use crate::metrics::names;
+pub use crate::network::connect_backend;
 use crate::{
-    Interest, PeakEWMA, Token, clock,
+    PeakEWMA, clock,
     load_balancing::{
         Candidates, LeastLoaded, LoadBalancingAlgorithm, Maglev, PowerOfTwo, Random, Rendezvous,
         RequestUnit, RoundRobin, ShuffleSharding, count_sibling_step, hrw_score,
         outranks_at_address,
     },
+    metrics::names,
     retry::{self, RetryPolicy},
-    runtime::WorkerNetwork,
     server::{self, push_event},
-    socket::{ServerBindError, register, reregister, server_bind, udp_bind, udp_connect},
     transport::Network,
-    udp::{UdpNetwork, UdpProbeNetwork},
 };
 
 #[derive(thiserror::Error, Debug)]
@@ -482,177 +474,6 @@ pub struct Backend {
     /// `passive.on_error` is `MarkDown` and `retry_policy` is down
     /// ([`Self::check_passive_invariants`]).
     pub(crate) marked_down: bool,
-}
-
-/// Open a nonblocking stream connection to a backend: TCP to `address`, or a
-/// UNIX domain connect to `unix_path` when it is set (an absolute path, or
-/// `@name` for the Linux abstract namespace).
-///
-/// A UNIX stream comes back as the descriptor of a `mio::net::TcpStream`, so
-/// the H1, H2 and TCP pipelines take it unchanged. Everything they do on a
-/// backend socket is a socket call that answers the same way on both
-/// families: `read(2)`, `write(2)`, `writev(2)`, `shutdown(2)`, `SO_ERROR`,
-/// `getpeername(2)` through `socket2` (std's `peer_addr` rejects a non-INET
-/// family), `recv(2)` with `MSG_PEEK` (the probe of an idle H1 connection,
-/// `H1Shell::probe_unsolicited_input` in `crates/lib/src/protocol/mux/h1.rs`),
-/// and epoll registration. The TCP-only options are skipped by the
-/// callers (`TCP_NODELAY`) or already optional (`TCP_INFO` in
-/// `socket::stats::socket_rtt` answers `None`), and the peer the logs render
-/// is the identity `address` cached in `SessionTcpStream`.
-pub fn connect_backend(address: SocketAddr, unix_path: Option<&str>) -> std::io::Result<TcpStream> {
-    let Some(unix_path) = unix_path else {
-        return TcpStream::connect(address);
-    };
-    let unix_address = sozu_command::config::parse_backend_unix_path(unix_path)
-        .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidInput, reason))?;
-    // The error names the socket: `address` is all the failure logs carry.
-    let stream = mio::net::UnixStream::connect_addr(&unix_address)
-        .map_err(|error| std::io::Error::new(error.kind(), format!("{unix_path}: {error}")))?;
-    let stream = TcpStream::from_std(std::net::TcpStream::from(std::os::fd::OwnedFd::from(
-        stream,
-    )));
-    // POST: the descriptor is the UNIX socket just dialed, not a TCP one.
-    debug_assert!(
-        socket2::SockRef::from(&stream)
-            .local_addr()
-            .is_ok_and(|local| local.is_unix()),
-        "a unix_path backend dials a UNIX domain socket"
-    );
-    Ok(stream)
-}
-
-/// The network of a worker: the sockets of the kernel, and the events that the
-/// `mio::Poll` of this registry returns.
-impl Network for Registry {
-    type Stream = TcpStream;
-    type Listener = TcpListener;
-
-    fn dial(&self, address: SocketAddr, unix_path: Option<&str>) -> std::io::Result<TcpStream> {
-        connect_backend(address, unix_path)
-    }
-
-    fn register(
-        &self,
-        stream: &mut TcpStream,
-        token: Token,
-        interest: Interest,
-    ) -> std::io::Result<()> {
-        register(self, stream, token, interest)
-    }
-
-    fn deregister(&self, stream: &mut TcpStream) -> std::io::Result<()> {
-        Registry::deregister(self, stream)
-    }
-
-    fn listen(
-        &self,
-        address: SocketAddr,
-        interface: Option<&str>,
-    ) -> Result<TcpListener, ServerBindError> {
-        server_bind(address, interface)
-    }
-
-    fn set_listener_nodelay(&self, listener: &TcpListener) -> std::io::Result<()> {
-        socket2::SockRef::from(listener).set_tcp_nodelay(true)
-    }
-
-    fn register_listener(&self, listener: &mut TcpListener, token: Token) -> std::io::Result<()> {
-        register(self, listener, token, Interest::READABLE)
-    }
-
-    fn deregister_listener(&self, listener: &mut TcpListener) -> std::io::Result<()> {
-        Registry::deregister(self, listener)
-    }
-
-    fn accept(&self, listener: &TcpListener) -> std::io::Result<(TcpStream, SocketAddr)> {
-        listener.accept()
-    }
-}
-
-/// The datagrams of the UDP proxy and of its health probes, on the sockets of the kernel.
-impl UdpProbeNetwork for Registry {
-    type Datagram = UdpSocket;
-
-    fn connect_datagram(&self, address: SocketAddr) -> io::Result<UdpSocket> {
-        udp_connect(address).map_err(io::Error::other)
-    }
-
-    fn register_datagram(&self, socket: &mut UdpSocket, token: Token) -> io::Result<()> {
-        register(self, socket, token, Interest::READABLE)
-    }
-
-    fn deregister_datagram(&self, socket: &mut UdpSocket) -> io::Result<()> {
-        self.deregister(socket)
-    }
-
-    fn send(&self, socket: &UdpSocket, payload: &[u8]) -> io::Result<usize> {
-        socket.send(payload)
-    }
-
-    fn recv(&self, socket: &UdpSocket, buffer: &mut [u8]) -> io::Result<usize> {
-        socket.recv(buffer)
-    }
-}
-
-impl UdpNetwork for Registry {
-    fn bind_datagram(
-        &self,
-        address: SocketAddr,
-        interface: Option<&str>,
-    ) -> Result<UdpSocket, ServerBindError> {
-        udp_bind(address, interface)
-    }
-
-    fn datagram_address(&self, socket: &UdpSocket) -> io::Result<SocketAddr> {
-        socket.local_addr()
-    }
-
-    fn reregister_datagram(
-        &self,
-        socket: &mut UdpSocket,
-        token: Token,
-        interest: Interest,
-    ) -> io::Result<()> {
-        reregister(self, socket, token, interest)
-    }
-
-    fn send_to(
-        &self,
-        socket: &UdpSocket,
-        payload: &[u8],
-        address: SocketAddr,
-    ) -> io::Result<usize> {
-        socket.send_to(payload, address)
-    }
-
-    fn recv_from(&self, socket: &UdpSocket, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        socket.recv_from(buffer)
-    }
-
-    fn try_clone(&self) -> io::Result<Registry> {
-        Registry::try_clone(self)
-    }
-}
-
-impl WorkerNetwork for Registry {
-    fn listener_fd(&self, listener: &TcpListener) -> RawFd {
-        listener.as_raw_fd()
-    }
-
-    fn datagram_fd(&self, datagram: &UdpSocket) -> RawFd {
-        datagram.as_raw_fd()
-    }
-
-    unsafe fn listener_from_fd(&self, fd: RawFd) -> TcpListener {
-        // SAFETY: the caller vouches that `fd` is a listening socket that nothing else
-        // owns. It is closed when the `TcpListener` is dropped.
-        unsafe { TcpListener::from_raw_fd(fd) }
-    }
-
-    unsafe fn datagram_from_fd(&self, fd: RawFd) -> UdpSocket {
-        // SAFETY: as for `listener_from_fd`, of a UDP socket.
-        unsafe { UdpSocket::from_raw_fd(fd) }
-    }
 }
 
 impl Backend {
@@ -3845,9 +3666,9 @@ fn record_capacity_outcome(cluster_id: &str, capacity: CapacityOutcome, picked: 
 
 /// A network to dial on, for a test that waits for no event.
 #[cfg(test)]
-fn kernel() -> Registry {
+fn kernel() -> crate::network::MioNetwork {
     mio::Poll::new()
-        .and_then(|poll| poll.registry().try_clone())
+        .and_then(|poll| crate::network::MioNetwork::of(&poll))
         .expect("create a poll")
 }
 
@@ -3862,7 +3683,7 @@ mod network_tests {
     use mio::{Events, Poll, event::Event};
 
     use super::*;
-    use crate::transport::Transport;
+    use crate::{Interest, Token, network::MioNetwork, transport::Transport};
 
     /// The one event that comes, and nothing after it: none is repeated.
     fn one_event<T>(poll: &mut Poll, read: impl Fn(&Event) -> T) -> T {
@@ -3884,7 +3705,7 @@ mod network_tests {
         events.is_empty()
     }
 
-    /// To SEE THIS RED: in the implementation for `mio::Registry`, dial `address`
+    /// To SEE THIS RED: in the implementation for `MioNetwork`, dial `address`
     /// whatever `unix_path` says, register for `Interest::READABLE` only, or make
     /// `deregister` do nothing.
     #[test]
@@ -3899,7 +3720,7 @@ mod network_tests {
             (path.to_str(), TcpListener::from(OwnedFd::from(unix))),
         ] {
             let mut poll = Poll::new().expect("create a poll");
-            let network = poll.registry().try_clone().expect("share the poll");
+            let network = MioNetwork::of(&poll).expect("share the poll");
             let mut stream = network.dial(address, unix_path).expect("start to connect");
             let both = Interest::READABLE | Interest::WRITABLE;
             Network::register(&network, &mut stream, Token(7), both).expect("watch the connection");
@@ -3935,7 +3756,7 @@ mod network_tests {
     #[test]
     fn a_refused_dial_tells_its_reason_after_an_event() {
         let mut poll = Poll::new().expect("create a poll");
-        let network = poll.registry().try_clone().expect("share the poll");
+        let network = MioNetwork::of(&poll).expect("share the poll");
         // The listener is gone at the end of this line, so its port refuses.
         let address = TcpListener::bind("127.0.0.1:0")
             .and_then(|listener| listener.local_addr())
@@ -7002,6 +6823,8 @@ mod unix_path_tests {
         time::Instant,
     };
 
+    use mio::net::TcpStream;
+
     use super::*;
 
     /// A filesystem socket path unique to this test process and `tag`.
@@ -7078,7 +6901,7 @@ mod unix_path_tests {
             .unwrap();
         assert_eq!(backend.active_connections, 1);
         assert_eq!(backend.failures, 0);
-        assert_round_trip(stream, &listener);
+        assert_round_trip(stream.into(), &listener);
         std::fs::remove_file(&path).unwrap();
     }
 

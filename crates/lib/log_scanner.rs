@@ -19,7 +19,9 @@ use std::{collections::HashSet, fs, path::Path};
 /// lines that never pretend to carry a session envelope.
 const OUT_OF_SCOPE_FILES: &[&str] = &[
     "src/lib.rs",
+    "src/testing.rs",
     "src/server.rs",
+    "src/server/kernel.rs",
     "src/admission/mod.rs",
     "src/admission/sessions.rs",
     "src/timer.rs",

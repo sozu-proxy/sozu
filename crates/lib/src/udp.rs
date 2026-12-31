@@ -23,7 +23,7 @@
 //!   the `upstream_token -> FlowId` map.
 //!
 //! The sockets are those of a [`UdpNetwork`]: the kernel's, watched by the
-//! `mio::Registry` of the worker, or those of a runtime that simulates them.
+//! `MioNetwork` of the worker, or those of a runtime that simulates them.
 //!
 //! UDP never goes through `accept()` / `create_session()`: a `Protocol::UDP`
 //! listener readable event falls through `Worker::ready`'s generic arm into
@@ -42,8 +42,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mio::{Registry, net::UdpSocket};
 use sozu_command::{
+    config::soft_rlimit_nofile,
     listener_key::ListenerKey,
     logging::ansi_palette,
     proto::command::{
@@ -59,6 +59,7 @@ use crate::{
     SessionIsToBeClosed, Token,
     backends::{Backend, BackendMap},
     clock,
+    network::MioNetwork,
     pool::Pool,
     protocol::{
         proxy_protocol::header::announced_destination,
@@ -384,7 +385,7 @@ pub trait UdpNetwork: UdpProbeNetwork + Sized {
 /// One UDP listener: a single socket plus its routing config.
 /// Unlike a TCP listener there is no accept loop — a readable event is a batch
 /// of datagrams the session drains to `WouldBlock`.
-pub struct UdpListener<S = UdpSocket> {
+pub struct UdpListener<S = <MioNetwork as UdpProbeNetwork>::Datagram> {
     active: SessionIsToBeClosed,
     address: SocketAddr,
     /// The address the registered socket is actually bound to, read once from
@@ -604,7 +605,7 @@ impl UdpListener {
 /// shared `BackendMap`, the session slab and the network. Does NOT
 /// implement `ProxyConfiguration` / `L7Proxy`; the server drives it through the
 /// inherent [`notify`](Self::notify) plus the activate/give-back helpers.
-pub struct UdpProxy<N: UdpNetwork = Registry> {
+pub struct UdpProxy<N: UdpNetwork = MioNetwork> {
     fronts: HashMap<ClusterId, Token>,
     backends: Rc<RefCell<BackendMap>>,
     listeners: HashMap<Token, Rc<RefCell<UdpListener<N::Datagram>>>>,
@@ -1552,27 +1553,9 @@ fn effective_max_flows(configured: u32, slab_headroom: usize) -> usize {
     if configured != 0 {
         return configured as usize;
     }
-    let auto = {
-        #[cfg(unix)]
-        {
-            let mut limit = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            // SAFETY: `getrlimit` writes a fully-initialised `rlimit` into
-            // `limit`; we read the result only on success (`== 0`).
-            let ret = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
-            if ret == 0 && limit.rlim_cur > 0 {
-                let soft = limit.rlim_cur;
-                ((soft.saturating_mul(7)) / 10).max(1) as usize
-            } else {
-                DEFAULT_AUTO_MAX_FLOWS
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            DEFAULT_AUTO_MAX_FLOWS
-        }
+    let auto = match soft_rlimit_nofile() {
+        Some(soft) if soft > 0 => (soft.saturating_mul(7) / 10).max(1) as usize,
+        _ => DEFAULT_AUTO_MAX_FLOWS,
     };
     if slab_headroom == 0 {
         auto
@@ -1597,7 +1580,7 @@ fn clamp_max_rx(configured: usize, buffer_size: usize) -> usize {
 /// The `ProxySession` backing one UDP listener. The server's generic readiness
 /// path drives this (UDP is not in the listen-accept arm). It owns the per-flow
 /// connected upstream sockets and demuxes events by token.
-pub struct UdpListenerSession<N: UdpNetwork = Registry> {
+pub struct UdpListenerSession<N: UdpNetwork = MioNetwork> {
     /// The listener this session serves.
     listener: Rc<RefCell<UdpListener<N::Datagram>>>,
     /// The sans-io manager for this listener.
@@ -2631,6 +2614,8 @@ mod tests {
     use crate::socket::{register, udp_connect};
 
     use std::{cell::Cell, os::fd::AsRawFd};
+
+    use mio::net::UdpSocket;
 
     #[test]
     fn effective_max_flows_explicit_value_is_used() {

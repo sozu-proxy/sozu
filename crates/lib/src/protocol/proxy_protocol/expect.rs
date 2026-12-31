@@ -492,7 +492,10 @@ mod expect_test {
 
     use super::*;
     use crate::{
-        Interest, protocol::proxy_protocol::header::*, socket::register, transport::MemoryTransport,
+        Interest,
+        protocol::proxy_protocol::header::*,
+        socket::{MioStream, SessionTcpStream, register},
+        transport::MemoryTransport,
     };
 
     /// Address pair the upfront middleware encapsulates in its header. Under
@@ -753,7 +756,7 @@ mod expect_test {
 
     struct UnusedProxy;
 
-    impl crate::L7Proxy for UnusedProxy {
+    impl crate::L7Proxy<SessionTcpStream> for UnusedProxy {
         fn kind(&self) -> sozu_command::proto::command::ListenerType {
             unreachable!("the expect stage never asks the proxy")
         }
@@ -762,12 +765,12 @@ mod expect_test {
             _session: Ulid,
             _address: SocketAddr,
             _unix_path: Option<&str>,
-        ) -> Result<crate::socket::SessionTcpStream, std::io::Error> {
+        ) -> Result<SessionTcpStream, std::io::Error> {
             unreachable!("the expect stage never asks the proxy")
         }
         fn register_socket(
             &self,
-            _socket: &mut crate::socket::SessionTcpStream,
+            _socket: &mut SessionTcpStream,
             _token: Token,
             _interest: Interest,
         ) -> Result<(), std::io::Error> {
@@ -799,7 +802,7 @@ mod expect_test {
     /// `READABLE | HUP` event (`EPOLLIN | EPOLLRDHUP`). The client is
     /// returned so its still-open read side outlives the call.
     #[cfg(target_os = "linux")]
-    fn half_closed_expect(wire: &[u8]) -> (ExpectProxyProtocol<TcpStream>, StdTcpStream) {
+    fn half_closed_expect(wire: &[u8]) -> (ExpectProxyProtocol<MioStream>, StdTcpStream) {
         use std::net::{Shutdown, TcpListener as StdTcpListener};
 
         let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind the expect listener");
@@ -840,7 +843,7 @@ mod expect_test {
 
         let mut expect = ExpectProxyProtocol::new(
             TimeoutContainer::new(Duration::from_secs(10), Token(0)),
-            frontend,
+            MioStream(frontend),
             Token(0),
             Ulid::generate(),
         );
@@ -848,9 +851,10 @@ mod expect_test {
         (expect, client)
     }
 
-    fn ready_once(expect: &mut ExpectProxyProtocol<TcpStream>) -> SessionResult {
+    fn ready_once(expect: &mut ExpectProxyProtocol<MioStream>) -> SessionResult {
         let session: Rc<RefCell<dyn crate::ProxySession>> = Rc::new(RefCell::new(UnusedSession));
-        let proxy: Rc<RefCell<dyn crate::L7Proxy>> = Rc::new(RefCell::new(UnusedProxy));
+        let proxy: Rc<RefCell<dyn crate::L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(UnusedProxy));
         let mut metrics = SessionMetrics::new(None);
         expect.ready(session, proxy, &mut metrics)
     }

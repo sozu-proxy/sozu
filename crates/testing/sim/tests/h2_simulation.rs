@@ -925,7 +925,7 @@ impl H2Harness {
     ///
     /// Always `false`: this wire is plain bytes with no TLS layer above it,
     /// which is the same answer `SocketHandler`'s own default gives for every
-    /// non-`FrontRustls` handler — including the `mio::net::TcpStream` every
+    /// non-`FrontRustls` handler — including the `MioStream` every
     /// backend H2 connection uses. It is spelled as a function rather than
     /// inlined so the driver below keeps the SHAPE of `H2Shell`'s passes: the
     /// query is read where the shell reads it, and a reader can check the two

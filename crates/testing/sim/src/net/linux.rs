@@ -20,13 +20,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mio::{Events, Poll, net::TcpStream};
+use mio::{Events, Poll};
 use rand::{RngExt, SeedableRng, rngs::StdRng, seq::IndexedRandom};
 use socket2::{Domain, SockRef, Socket, Type};
 use sozu_command_lib::ready::Ready;
 use sozu_lib::{
     Interest, Token,
-    socket::stats::socket_snapshot,
+    network::MioNetwork,
+    socket::{MioStream, stats::socket_snapshot},
     transport::{Network, Transport},
 };
 
@@ -377,8 +378,9 @@ impl World for Simulated {
 
 struct Real {
     poll: Poll,
+    network: MioNetwork,
     events: Events,
-    stream: TcpStream,
+    stream: MioStream,
     /// `None` when nobody accepted the connection.
     peer: Option<PeerSocket>,
     /// Kept so that a silent peer stays silent.
@@ -389,6 +391,7 @@ struct Real {
 impl Real {
     fn new(opening: Opening) -> Self {
         let poll = Poll::new().expect("an epoll");
+        let network = MioNetwork::of(&poll).expect("the same epoll");
         let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
         // Small buffers are filled in no time. An accepted socket inherits them.
         SockRef::from(&listener)
@@ -405,16 +408,16 @@ impl Real {
                 let peer = PeerSocket::from(peer);
                 let (stream, _) = listener.accept().expect("the proxy accepts");
                 stream.set_nonblocking(true).expect("a socket for mio");
-                (TcpStream::from_std(stream), Some(peer), Some(listener))
+                (MioStream::from_std(stream), Some(peer), Some(listener))
             }
             Opening::Dialed => {
-                let stream = poll.registry().dial(address, None).expect("the connect");
+                let stream = network.dial(address, None).expect("the connect");
                 let (peer, _) = listener.accept().expect("the peer accepts");
                 (stream, Some(peer), Some(listener))
             }
             Opening::Refused => {
                 drop(listener);
-                let stream = poll.registry().dial(address, None).expect("the connect");
+                let stream = network.dial(address, None).expect("the connect");
                 (stream, None, None)
             }
             Opening::Silent => {
@@ -425,7 +428,7 @@ impl Real {
                 while let Ok(stream) = PeerSocket::connect_timeout(&address, short) {
                     queued.push(stream);
                 }
-                let stream = poll.registry().dial(address, None).expect("the connect");
+                let stream = network.dial(address, None).expect("the connect");
                 (stream, None, Some(listener))
             }
         };
@@ -445,6 +448,7 @@ impl Real {
         }
         Real {
             poll,
+            network,
             events: Events::with_capacity(8),
             stream,
             peer,
@@ -548,18 +552,18 @@ impl Real {
 }
 
 impl World for Real {
-    type Stream = TcpStream;
+    type Stream = MioStream;
 
-    fn stream(&mut self) -> &mut TcpStream {
+    fn stream(&mut self) -> &mut MioStream {
         &mut self.stream
     }
 
     fn register(&mut self, interest: Interest) -> io::Result<()> {
-        Network::register(self.poll.registry(), &mut self.stream, TOKEN, interest)
+        self.network.register(&mut self.stream, TOKEN, interest)
     }
 
     fn deregister(&mut self) -> io::Result<()> {
-        Network::deregister(self.poll.registry(), &mut self.stream)
+        self.network.deregister(&mut self.stream)
     }
 
     fn epoll_wait(&mut self, expected: bool) -> Option<Ready> {
@@ -659,7 +663,7 @@ fn simulated_state(socket: &super::Socket) -> &'static str {
 }
 
 /// The state of a connection of the machine, in the same words.
-fn state(stream: &TcpStream) -> &'static str {
+fn state(stream: &MioStream) -> &'static str {
     match socket_snapshot(stream).expect("TCP_INFO").state {
         "SYN_SENT" => "connecting",
         "ESTABLISHED" => "open",

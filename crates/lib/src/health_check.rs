@@ -1890,10 +1890,13 @@ mod tests {
     use sozu_command::proto::command::HttpStatusRange;
 
     use super::*;
-    use crate::backends::{Backend, HealthState};
+    use crate::{
+        backends::{Backend, HealthState},
+        network::MioNetwork,
+    };
 
     /// The checker of a worker.
-    type HealthChecker = super::HealthChecker<mio::Registry>;
+    type HealthChecker = super::HealthChecker<MioNetwork>;
 
     /// An HTTP-mode config judging statuses by `expected_status` and
     /// `accepted_statuses` (given as `(start, end)` pairs).
@@ -2312,7 +2315,7 @@ mod tests {
         let mut checker =
             HealthChecker::new(crate::clock::tls_time(), Arc::new(RootCertStore::empty()));
 
-        checker.initiate_checks(&backends, poll.registry(), Instant::now());
+        checker.initiate_checks(&backends, &MioNetwork::of(&poll).unwrap(), Instant::now());
         assert_eq!(
             checker.in_flight.len(),
             1,
@@ -2332,7 +2335,7 @@ mod tests {
         // Make the cluster due again while the removed incarnation's probe
         // is still in flight.
         let next_cycle = Instant::now() + Duration::from_secs(12);
-        checker.initiate_checks(&backends, poll.registry(), next_cycle);
+        checker.initiate_checks(&backends, &MioNetwork::of(&poll).unwrap(), next_cycle);
         assert_eq!(
             checker.in_flight.len(),
             2,
@@ -2378,7 +2381,7 @@ mod tests {
         let start = Instant::now();
         let turn = |checker: &mut HealthChecker, second| {
             let now = start + Duration::from_secs(second);
-            checker.poll(&backends, poll.registry(), now);
+            checker.poll(&backends, &MioNetwork::of(&poll).unwrap(), now);
             let left = checker.in_flight.iter().map(|check| check.started_at);
             left.map(|left| (left - start).as_secs())
                 .collect::<Vec<_>>()
@@ -2462,7 +2465,7 @@ mod tests {
         let mut checker =
             HealthChecker::new(crate::clock::tls_time(), Arc::new(RootCertStore::empty()));
 
-        checker.initiate_checks(&backends, poll.registry(), Instant::now());
+        checker.initiate_checks(&backends, &MioNetwork::of(&poll).unwrap(), Instant::now());
 
         assert_eq!(checker.in_flight.len(), 1);
         assert_eq!(
@@ -2521,7 +2524,7 @@ mod tests {
                     checker.ready(token);
                 }
             }
-            checker.progress_checks(backends, poll.registry(), Instant::now());
+            checker.progress_checks(backends, &MioNetwork::of(poll).unwrap(), Instant::now());
         }
         true
     }
@@ -2554,7 +2557,7 @@ mod tests {
         let mut checker =
             HealthChecker::new(crate::clock::tls_time(), Arc::new(RootCertStore::empty()));
 
-        checker.initiate_checks(&backends, poll.registry(), Instant::now());
+        checker.initiate_checks(&backends, &MioNetwork::of(&poll).unwrap(), Instant::now());
         assert_eq!(checker.in_flight.len(), 1, "one probe is launched");
 
         // The probe writes its request, then reads: nothing has been
@@ -2720,7 +2723,7 @@ mod tests {
             let backends = Rc::new(RefCell::new(backend_map));
             let mut checker =
                 HealthChecker::new(crate::clock::tls_time(), Arc::new(RootCertStore::empty()));
-            checker.initiate_checks(&backends, poll.registry(), Instant::now());
+            checker.initiate_checks(&backends, &MioNetwork::of(&poll).unwrap(), Instant::now());
             let (mut accepted, _) = listener.accept().expect("the probe dialed the listener");
 
             // The first byte comes alone: every later read starts one byte further
@@ -2780,7 +2783,7 @@ mod tests {
         let mut checker =
             HealthChecker::new(crate::clock::tls_time(), Arc::new(RootCertStore::empty()));
 
-        checker.initiate_checks(&backends, poll.registry(), Instant::now());
+        checker.initiate_checks(&backends, &MioNetwork::of(&poll).unwrap(), Instant::now());
 
         assert_eq!(checker.in_flight.len(), 1);
         assert_eq!(
@@ -3159,7 +3162,7 @@ mod tests {
         let mut checker =
             HealthChecker::new(crate::clock::tls_time(), Arc::new(RootCertStore::empty()));
 
-        checker.poll(&backends, poll.registry(), Instant::now());
+        checker.poll(&backends, &MioNetwork::of(&poll).unwrap(), Instant::now());
 
         assert_eq!(checker.in_flight_len(), 0, "nothing is sent");
         let backends = backends.borrow();
@@ -3197,7 +3200,7 @@ mod tests {
             let poll = mio::Poll::new().unwrap();
             let mut checker =
                 HealthChecker::new(crate::clock::tls_time(), Arc::new(RootCertStore::empty()));
-            checker.poll(&backends, poll.registry(), Instant::now());
+            checker.poll(&backends, &MioNetwork::of(&poll).unwrap(), Instant::now());
             assert_eq!(checker.in_flight_len(), probes, "{given_for:?}");
             let backend = backends.borrow().backends[CLUSTER].backends[0].to_owned();
             assert!(backend.borrow().health.is_healthy(), "no verdict yet");

@@ -974,7 +974,7 @@ extraction makes, and this is the first time it has been collected in full.
 (`crates/lib/src/protocol/pipe.rs`, `crates/lib/src/protocol/proxy_protocol/`,
 `crates/lib/src/protocol/tcp_preread/shell.rs`) keep the connection inside them, so they
 ask for less of it instead: any `Transport` (`crates/lib/src/transport.rs`) will do.
-Every `SocketHandler` is one, which costs production code nothing, and so is a
+The socket of a worker is one (`MioStream`, `crates/lib/src/socket/kernel.rs`), and so is a
 connection held in memory, whose reads, room and events the harness decides. The
 trait's documentation is the contract such a connection has to keep, the
 edge-triggered events first. Their `splice(2)` twins are the exception: they move
@@ -1361,7 +1361,7 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   `tests::h2_log_context_tests::test_h2_proxy_protocol_peer_is_the_advertised_client`.
   Worked example for provoking instead, which is the only option when EVERY
   expansion of a macro is an `error!` — `log_socket_context!` in
-  `crates/lib/src/socket.rs` is:
+  `crates/lib/src/socket/kernel.rs` is:
   `tests::socket_log_context_tests::test_tls_socket_log_peer_is_the_advertised_client`.
   Full cost and residue in
   `crates/testing/e2e/COVERAGE.md > Out of e2e reach by construction`.

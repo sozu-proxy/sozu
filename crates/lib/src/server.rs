@@ -5,7 +5,6 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io::Error as IoError,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    ops::{Deref, DerefMut},
     os::fd::RawFd,
     rc::Rc,
     str::FromStr,
@@ -13,7 +12,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mio::{Events, Poll, Registry, net::UnixStream};
 use slab::Slab;
 use sozu_command::{
     channel::{Channel, ChannelError},
@@ -32,7 +30,7 @@ use sozu_command::{
         WorkerResponse, request::RequestType, response_content::ContentType,
     },
     ready::Ready,
-    scm_socket::{Listeners, ScmSocket, ScmSocketError},
+    scm_socket::{Listeners, ScmSocketError},
     state::{ConfigState, StateError, Undo},
 };
 
@@ -41,8 +39,8 @@ pub use crate::admission::{
 };
 use crate::metrics::names;
 use crate::{
-    AcceptError, DrainedSession, Interest, Protocol, ProxyConfiguration, ProxySession,
-    SessionIsToBeClosed, SessionTarget, SoftStopDrain, Token,
+    AcceptError, DrainedSession, Protocol, ProxyConfiguration, ProxySession, SessionIsToBeClosed,
+    SessionTarget, SoftStopDrain, Token,
     admission::{Admission, BUFFERS_PER_REQUEST, Connection, Evictions, Step, WorkerFacts},
     backends::{Backend, BackendMap, PassiveDetection},
     clock,
@@ -50,17 +48,20 @@ use crate::{
     health_check::HealthChecker,
     http, https,
     load_balancing::ShuffleSharding,
-    metrics::{METRICS, MetricSocket},
+    metrics::METRICS,
     pool::Pool,
     protected_health_check::ProtectedWorker,
     runtime::{Handoff, Runtime, WorkerNetwork},
-    socket::register,
     system_roots, tcp,
     timer::Timer,
     transport::Network,
     turn::{self, AfterRun, AfterTurn, SessionQueue, SharedSession},
     udp::{self, UdpProbeNetwork},
 };
+
+mod kernel;
+
+pub use kernel::{Mio, ProxyChannel, Server};
 
 /// Number of bounded buckets for the per-source connect-rate counter.
 ///
@@ -122,8 +123,8 @@ fn per_source_bucket(peer: &SocketAddr) -> &'static str {
 /// — the binary `accept_queue.backpressure` gauge collapses that duration.
 const ACCEPT_SATURATION_TICK: Duration = Duration::from_secs(1);
 
-/// The channel of a worker to the main process.
-pub type ProxyChannel<S = UnixStream> = Channel<WorkerResponse, WorkerRequest, S>;
+/// The channel of a worker to the main process, over the socket `S`.
+pub type WorkerChannel<S> = Channel<WorkerResponse, WorkerRequest, S>;
 
 /// A connection on the network of the runtime `R`.
 type StreamOf<R> = <<R as Runtime>::Network as Network>::Stream;
@@ -385,24 +386,6 @@ impl BootstrapStep {
     }
 }
 
-/// The runtime of production: mio, over the sockets of the kernel.
-pub struct Mio;
-
-impl Runtime for Mio {
-    type Network = Registry;
-    type Channel = UnixStream;
-    type Handoff = ScmSocket;
-}
-
-/// `Server` runs a [`Worker`] on mio: it waits for the events of the sockets of the
-/// kernel, and gives them to the worker. It gives access to all that the worker can do.
-pub struct Server {
-    pub poll: Poll,
-    worker: Worker<Mio>,
-    current_poll_errors: i32,
-    max_poll_errors: i32, // TODO: make this configurable? this defaults to 10000 for now
-}
-
 /// `Worker` handles what an event loop is for, whatever waits for the events: the
 /// listeners, the sessions and communication with the configuration channel.
 ///
@@ -427,7 +410,7 @@ pub struct Worker<R: Runtime> {
     admission: Admission<StreamOf<R>>,
     backends: Rc<RefCell<BackendMap>>,
     base_sessions_count: usize,
-    channel: ProxyChannel<R::Channel>,
+    channel: WorkerChannel<R::Channel>,
     config_state: ConfigState,
     health_checker: HealthChecker<R::Network>,
     http: Rc<RefCell<http::HttpProxy<R::Network>>>,
@@ -507,159 +490,12 @@ struct ListenerHandoffTransfer {
     sentinel_sent: bool,
 }
 
-impl Server {
-    pub fn try_new_from_config(
-        mut worker_to_main_channel: ProxyChannel,
-        worker_to_main_scm: ScmSocket,
-        config: ServerConfig,
-        initial_state: InitialState,
-        expects_initial_status: bool,
-    ) -> Result<Self, ServerError> {
-        let poll = Poll::new().map_err(ServerError::CreatePoll)?;
-        let network = Self::watch(&poll, &mut worker_to_main_channel)?;
-        let worker = Worker::try_new_from_config(
-            network,
-            worker_to_main_channel,
-            worker_to_main_scm,
-            config,
-            initial_state,
-            expects_initial_status,
-        )?;
-        Ok(Self::around(poll, worker))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        poll: Poll,
-        mut channel: ProxyChannel,
-        scm: ScmSocket,
-        sessions: Rc<RefCell<SessionManager>>,
-        pool: Rc<RefCell<Pool>>,
-        backends: Rc<RefCell<BackendMap>>,
-        http: Option<http::HttpProxy>,
-        https: Option<https::HttpsProxy>,
-        tcp: Option<tcp::TcpProxy>,
-        server_config: ServerConfig,
-        initial_state: Option<InitialState>,
-        expects_initial_status: bool,
-    ) -> Result<Self, ServerError> {
-        let network = Self::watch(&poll, &mut channel)?;
-        let worker = Worker::new(
-            network,
-            channel,
-            scm,
-            sessions,
-            pool,
-            backends,
-            http,
-            https,
-            tcp,
-            server_config,
-            initial_state,
-            expects_initial_status,
-        )?;
-        Ok(Self::around(poll, worker))
-    }
-
-    /// Have `poll` report the events of what the network of a worker does not watch: the
-    /// channel to the main process, and the statsd socket. Answers that network.
-    fn watch(poll: &Poll, channel: &mut ProxyChannel) -> Result<Registry, ServerError> {
-        register(
-            poll.registry(),
-            channel,
-            Token(0),
-            Interest::READABLE | Interest::WRITABLE,
-        )
-        .map_err(ServerError::RegisterChannel)?;
-
-        METRICS.with(|metrics| {
-            if let Some(statsd) = (*metrics.borrow_mut()).socket_mut::<MetricSocket>() {
-                register(
-                    poll.registry(),
-                    &mut statsd.socket,
-                    Token(2),
-                    Interest::WRITABLE,
-                )
-                .expect("should register the metrics socket");
-            }
-        });
-
-        poll.registry()
-            .try_clone()
-            .map_err(ServerError::CloneRegistry)
-    }
-
-    fn around(poll: Poll, worker: Worker<Mio>) -> Self {
-        Server {
-            poll,
-            worker,
-            current_poll_errors: 0,
-            max_poll_errors: 10000, // TODO: make it configurable?
-        }
-    }
-
-    /// The server runs in a loop until a shutdown is ordered
-    pub fn run(&mut self) {
-        let mut events = Events::with_capacity(1024); // TODO: make event capacity configurable?
-        self.start();
-
-        loop {
-            self.check_for_poll_errors();
-
-            let timeout = self.before_wait();
-
-            match self.poll.poll(&mut events, timeout) {
-                Ok(_) => self.current_poll_errors = 0,
-                Err(error) => {
-                    error!("Error while polling events: {:?}", error);
-                    self.current_poll_errors += 1;
-                    continue;
-                }
-            }
-
-            let events = events.iter();
-            let events = events.map(|event| (Token(event.token().0), Ready::from(event)));
-            match self.turn(events) {
-                AfterTurn::Wait => {}
-                AfterTurn::Stop => return,
-            }
-        }
-    }
-
-    fn check_for_poll_errors(&mut self) {
-        if self.current_poll_errors >= self.max_poll_errors {
-            error!(
-                "Something is going very wrong. Last {} poll() calls failed, crashing..",
-                self.current_poll_errors
-            );
-            panic!(
-                "poll() calls failed {} times in a row",
-                self.current_poll_errors
-            );
-        }
-    }
-}
-
-impl Deref for Server {
-    type Target = Worker<Mio>;
-
-    fn deref(&self) -> &Worker<Mio> {
-        &self.worker
-    }
-}
-
-impl DerefMut for Server {
-    fn deref_mut(&mut self) -> &mut Worker<Mio> {
-        &mut self.worker
-    }
-}
-
 impl<R: Runtime> Worker<R> {
     /// A worker that has what `config` and `initial_state` say. `channel` leads to the
     /// main process, and `scm` gives it the listening sockets of the worker it replaces.
     pub fn try_new_from_config(
         network: R::Network,
-        channel: ProxyChannel<R::Channel>,
+        channel: WorkerChannel<R::Channel>,
         scm: R::Handoff,
         config: ServerConfig,
         initial_state: InitialState,
@@ -673,16 +509,6 @@ impl<R: Runtime> Worker<R> {
         // runs.
         if let Some(cap) = config.basic_auth_max_credential_bytes {
             crate::protocol::mux::auth::set_max_decoded_credential_bytes(cap as usize);
-        }
-        // Same set-once-per-worker-boot pattern for the splice kernel-pipe
-        // capacity. The setter no-ops on `0` so an explicit zero in config
-        // does not collapse the pipe to PAGE_SIZE; the kernel still applies
-        // page-rounding and `/proc/sys/fs/pipe-max-size` clamping at
-        // SplicePipe::new time. Cfg-gated because the splice module only
-        // exists on Linux + `splice` feature.
-        #[cfg(all(target_os = "linux", feature = "splice"))]
-        if let Some(cap) = config.splice_pipe_capacity_bytes {
-            crate::splice::set_pipe_capacity(cap as usize);
         }
         let pool = Rc::new(RefCell::new(Pool::with_capacity(
             config.min_buffers as usize,
@@ -779,7 +605,7 @@ impl<R: Runtime> Worker<R> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         network: R::Network,
-        channel: ProxyChannel<R::Channel>,
+        channel: WorkerChannel<R::Channel>,
         scm: R::Handoff,
         sessions: Rc<RefCell<SessionManager>>,
         pool: Rc<RefCell<Pool>>,
@@ -4804,14 +4630,13 @@ mod eviction_tests {
 mod unservable_connection_tests {
     use std::{io::Read, net::TcpStream as StdTcpStream};
 
-    use mio::net::TcpStream;
     use sozu_command::{
         config::ListenerBuilder,
         proto::command::{ActivateListener, ListenerType, SocketAddress},
     };
 
     use super::{accept_ready_tests::server_with_tcp_listener, *};
-    use crate::testing::provide_port;
+    use crate::{socket::MioStream, testing::provide_port};
 
     /// Give `server` an activated plain HTTP listener.
     fn add_http_listener(server: &mut Server) -> (ListenToken, SocketAddr) {
@@ -4920,7 +4745,7 @@ mod unservable_connection_tests {
         // `epoll_ctl` refuses a file that cannot be polled, with `EPERM`.
         let not_a_socket = OwnedFd::from(File::open("/dev/null").expect("/dev/null must open"));
         server.admission.accept_queue.push_back((
-            TcpStream::from_std(StdTcpStream::from(not_a_socket)),
+            MioStream::from_std(StdTcpStream::from(not_a_socket)),
             http_listener,
             Protocol::HTTPListen,
             Instant::now(),
@@ -4960,6 +4785,7 @@ mod accept_ready_tests {
         proto::command::{
             ActivateListener, DeactivateListener, ListenerHandoff, ListenerType, SocketAddress,
         },
+        scm_socket::ScmSocket,
     };
 
     use super::*;
@@ -8881,6 +8707,7 @@ mod send_queue_tests {
 mod command_channel_read_tests {
     use std::io::Write;
 
+    use mio::Events;
     use sozu_command::{
         channel::delimiter_size,
         proto::command::{HardStop, SoftStop, Status},
@@ -11192,8 +11019,8 @@ mod scm_listener_handoff_tests {
 
     use super::*;
     use crate::{
-        ProxyError,
-        socket::{server_bind, udp_bind},
+        Interest, ProxyError,
+        socket::{register, server_bind, udp_bind},
         testing::{ServerParts, prebuild_server, provide_port},
     };
 
