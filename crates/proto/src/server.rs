@@ -1982,13 +1982,9 @@ impl<R: Runtime> Worker<R> {
                 let mut sessions = self.sessions.borrow_mut();
                 let previous = sessions.max_connections_per_ip;
                 sessions.max_connections_per_ip = *limit;
-                // Disabling the feature on the fly should not leave
-                // stale `(cluster, ip)` entries behind: drain the
-                // bookkeeping so a re-enable starts from a clean slate
-                // and `cluster_ip_at_limit` does not consult dead state.
-                if *limit == 0 {
-                    sessions.clear_cluster_ip_tracking();
-                }
+                // The counters stay whatever the limit: a cluster with a limit of
+                // its own still reads them, and each session gives its slot back
+                // when it closes.
                 info!(
                     "{} updated global max_connections_per_ip from {} to {}",
                     message.id, previous, limit
@@ -2011,14 +2007,7 @@ impl<R: Runtime> Worker<R> {
                 let mut sessions = self.sessions.borrow_mut();
                 let previous = sessions.max_connections_per_subnet;
                 sessions.max_connections_per_subnet = *limit;
-                // Disabling the subnet limiter on the fly should not
-                // leave stale `(cluster, subnet)` entries behind: drain
-                // its bookkeeping so a re-enable starts from a clean
-                // slate. The per-IP buckets are deliberately untouched —
-                // the two limiters are independent.
-                if *limit == 0 {
-                    sessions.clear_cluster_subnet_tracking();
-                }
+                // The counters stay, for the same reasons as those of the per-IP limit.
                 info!(
                     "{} updated global max_connections_per_subnet from {} to {}",
                     message.id, previous, limit
@@ -10320,6 +10309,43 @@ mod remove_cluster_cascade_tests {
         }
     }
 
+    /// A cluster keeps its own limit when the global one is turned off, and what it
+    /// counted with it: a client that is at that limit is still refused. The order
+    /// forgot the connections that were open, those of every cluster, and the
+    /// client got as many again.
+    ///
+    /// TO SEE THIS RED: in `Server::notify`, clear `connections_per_cluster_ip` or
+    /// `connections_per_cluster_subnet` of the sessions when the limit is 0.
+    #[test]
+    fn turning_a_global_limit_off_forgets_no_connection_of_a_cluster_with_its_own() {
+        for order in [
+            RequestType::SetMaxConnectionsPerIp(0),
+            RequestType::SetMaxConnectionsPerSubnet(0),
+        ] {
+            let mut server = bare_server();
+            let (cluster, ip) = ("api", IpAddr::from([203, 0, 113, 9]));
+            let sessions = server.sessions.clone();
+            let refused = |token| {
+                let sessions = sessions.borrow();
+                sessions.cluster_connection_at_limit(token, cluster, &ip, Some(1), Some(0))
+                    && sessions.cluster_connection_at_limit(token, cluster, &ip, Some(0), Some(1))
+            };
+            sessions
+                .borrow_mut()
+                .track_cluster_connection(Token(1), cluster.into(), ip, Some(1));
+            assert!(refused(Token(2)), "premise: the client is at its limit");
+
+            server.notify(WorkerRequest {
+                id: "limit-off".to_owned(),
+                content: order.into(),
+            });
+
+            assert!(refused(Token(2)), "its connection is still open");
+            sessions.borrow_mut().untrack_all_cluster_ip(Token(1));
+            assert!(!refused(Token(2)), "its connection has closed");
+        }
+    }
+
     /// A request-only inverse is safe only after the corresponding `Add`
     /// entered `ConfigState`. A duplicate is rejected before mutation; if the
     /// runtime then refuses it too, applying the inverse would delete the
@@ -12267,9 +12293,8 @@ mod tests {
     }
 
     /// A cluster override can drop to `Some(0)` AFTER a session was
-    /// tracked under a positive limit: `AddCluster` is an upsert and
-    /// clears no counters, and only the GLOBAL `SetMaxConnectionsPerSubnet(0)`
-    /// drains the bookkeeping. The next track for that still-open session
+    /// tracked under a positive limit: no order clears a counter, only the
+    /// end of the session does. The next track for that still-open session
     /// then takes the disabled-limiter early return with its slot already
     /// recorded, which must be an ordinary no-op rather than a panic.
     #[test]
