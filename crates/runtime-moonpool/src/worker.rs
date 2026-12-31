@@ -27,9 +27,12 @@ use sozu_proto::{
     server::{ServerError, Worker},
     turn::AfterTurn,
 };
-use sozu_sim::{Kernel, Socket};
 
-use crate::{MoonpoolNetwork, alarm::Alarm};
+use crate::{
+    MoonpoolNetwork,
+    alarm::Alarm,
+    socket::{Kernel, Socket},
+};
 
 /// The room of each direction of the channel, as Linux gives it to a Unix socket.
 const CHANNEL_ROOM: usize = 212_992;

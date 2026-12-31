@@ -97,7 +97,8 @@ use sozu_proto::{
     },
     retry::{RetryAction, RetryPolicy},
 };
-use sozu_sim::{Campaign, net::SimStream, run_seeds};
+use sozu_runtime_moonpool::net::SimStream;
+use sozu_sim::{Campaign, run_seeds};
 
 /// `SOZU_BACKEND_SELECTION_SIM_SEED`, `SOZU_BACKEND_SELECTION_SIM_SEEDS` and
 /// `SOZU_BACKEND_SELECTION_SIM_STEPS`.

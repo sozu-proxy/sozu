@@ -1,6 +1,6 @@
 //! A random walk ([`moonpool_walk`]) over the beginning of HTTP and HTTPS sessions, from
 //! the accept to the first answer: [`HttpProxy`], [`HttpsProxy`] and their sessions run as
-//! in a worker, on a network held in memory ([`sozu_sim::net`]). The walk plays the
+//! in a worker, on a network held in memory ([`sozu_runtime_moonpool::net`]). The walk plays the
 //! clients, their backend, the event loop and the clock.
 //!
 //! Before its first request a session may wait for a PROXY header, then for the handshake
@@ -83,6 +83,7 @@ use sozu_proto::{
     server::{ListenToken, SessionManager},
     turn::SharedSession,
 };
+use sozu_runtime_moonpool::net::{ConnectionId, Ending, Phase, SimNetwork};
 use sozu_sim::{
     Campaign, Speech, Text,
     event_loop::{self, Cause, EventLoop},
@@ -90,7 +91,6 @@ use sozu_sim::{
     http1::{End, Kind},
     http2::{self, Content, Frame, Limits},
     message::{Message, Start},
-    net::{ConnectionId, Ending, Phase, SimNetwork},
     opening::{LOCAL, PROXY, client_hello, proxy_header, sized},
     tls::{Brings, CERTIFICATE, HOST, KEY, Offer, TlsClient},
 };

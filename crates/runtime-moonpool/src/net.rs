@@ -23,8 +23,8 @@
 //! - **What does not wake it**: bytes left unread, room left unused, connections left
 //!   in the queue of a listener. No event repeats them.
 //!
-//! `net/linux.rs` runs the same steps on a real socket watched by a real epoll,
-//! and compares every answer and every event.
+//! `crates/testing/sim/src/linux.rs` runs the same steps on a real socket watched by a real
+//! epoll, and compares every answer and every event.
 //!
 //! # What is left out
 //!
@@ -38,7 +38,7 @@
 //!
 //! ```
 //! use sozu_proto::{Interest, Token, socket::SocketResult, transport::{Network, Transport}};
-//! use sozu_sim::net::SimNetwork;
+//! use sozu_runtime_moonpool::net::SimNetwork;
 //!
 //! let network = SimNetwork::new(64, 64);
 //! let (client, mut front) = network.accept(([192, 0, 2, 1], 4000).into(), ([192, 0, 2, 2], 443).into());
@@ -71,8 +71,9 @@ use sozu_proto::{
     transport::{self, HttpStream, Network, Transport},
 };
 
-#[cfg(target_os = "linux")]
-pub mod linux;
+pub use secured::Secured;
+
+mod secured;
 
 /// One connection of a [`SimNetwork`]. They are numbered in the order they open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -138,8 +139,12 @@ pub struct ConnectionView {
     /// may have made room since, as `waits_for_room` then says, but what the proxy
     /// still had to write is lost all the same.
     pub left_without_room: bool,
+    /// Whether an event would call it writable: some room is not enough for Linux.
+    pub writable: bool,
     /// Whether the proxy ended its stream, behind the bytes that it wrote.
     pub send_ended: bool,
+    /// Whether the peer ended its own, behind the bytes that it sent.
+    pub peer_ended: bool,
     /// What went wrong, as long as no call told the proxy.
     pub error: Option<ErrorKind>,
     pub ending: Option<Ending>,
@@ -1355,7 +1360,9 @@ impl Socket {
             unsent: self.sending.len(),
             waits_for_room: self.no_room,
             left_without_room: self.left_without_room,
+            writable: self.is_writable(),
             send_ended: self.send_ended,
+            peer_ended: self.peer_ended,
             error: self.error,
             ending: self.ending,
         }
@@ -1406,7 +1413,7 @@ impl Socket {
     }
 }
 
-/// What a real socket cannot show: `linux.rs` compares the rest.
+/// What a real socket cannot show: `crates/testing/sim/src/linux.rs` compares the rest.
 #[cfg(test)]
 mod tests {
     use super::*;

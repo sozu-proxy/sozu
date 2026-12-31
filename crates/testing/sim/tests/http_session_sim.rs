@@ -71,10 +71,10 @@ use sozu_command_lib::{
     },
 };
 use sozu_proto::admission::GATE_LOOK_DELAY;
+use sozu_runtime_moonpool::net::{ConnectionId, ConnectionView, Ending, Phase, SimNetwork};
 use sozu_sim::{
     Campaign, Grammar, Run, SwarmConfig,
     http1::Kind,
-    net::{ConnectionId, ConnectionView, Ending, Phase, SimNetwork},
     peer::{
         Chat, Endpoint, Event, Head, Malformed, Part, Version,
         http1::{self, Http1, chunked},

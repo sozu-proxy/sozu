@@ -37,12 +37,13 @@ use sozu_proto::{
     turn::{AfterTurn, SharedSession},
 };
 
-use crate::{
-    event_loop,
+use sozu_runtime_moonpool::{
+    Kernel, Socket,
+    in_memory::{FirstWorker, InMemory},
     net::{ConnectionId, SimNetwork},
-    runtime::{FirstWorker, InMemory},
-    socket::{Kernel, Socket},
 };
+
+use crate::event_loop;
 
 /// The size of a worker.
 #[derive(Debug, Clone)]

@@ -73,7 +73,8 @@ use sozu_command_lib::{
     ready::Ready,
     scm_socket::ScmSocket,
 };
-use sozu_sim::{Campaign, Kernel, Socket};
+use sozu_runtime_moonpool::{Kernel, Socket};
+use sozu_sim::Campaign;
 
 /// `SOZU_COMMAND_CHANNEL_SIM_SEED`, `SOZU_COMMAND_CHANNEL_SIM_SEEDS` and
 /// `SOZU_COMMAND_CHANNEL_SIM_STEPS`.

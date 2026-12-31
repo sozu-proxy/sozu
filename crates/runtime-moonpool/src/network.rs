@@ -66,12 +66,12 @@ use sozu_proto::{
     transport::Network,
     udp::{UdpNetwork, UdpProbeNetwork},
 };
-use sozu_sim::{
+
+use crate::{
     Socket,
+    alarm::Alarm,
     net::{ConnectionId, Ending, Phase, SimListener, SimNetwork, SimStream},
 };
-
-use crate::alarm::Alarm;
 
 /// How many bytes one poll of a stream carries at most.
 const CHUNK: usize = 16 * 1024;

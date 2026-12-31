@@ -33,7 +33,7 @@
 //! As the event loop does (`worker.rs`): orders, then what moved on the
 //! network, then a poll of each checker. The walk decides when the loop turns
 //! and what time it is. The backends are at the other end of a simulated network
-//! ([`sozu_sim::net`]), and the walk also decides how each connection goes
+//! ([`sozu_runtime_moonpool::net`]), and the walk also decides how each connection goes
 //! (`network.rs`): refused, slow, cut, silent, or answered in pieces that end
 //! where it hurts (`exchange.rs`). The model (`model.rs`) is told what the
 //! backends said, not what the checkers read.

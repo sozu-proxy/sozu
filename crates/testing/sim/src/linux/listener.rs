@@ -15,13 +15,10 @@ use socket2::SockRef;
 use sozu_command_lib::ready::Ready;
 use sozu_proto::transport::{Network, Transport};
 use sozu_runtime_mio::{network::MioNetwork, socket::MioStream};
+use sozu_runtime_moonpool::net::{ConnectionId, Ending, SimListener, SimNetwork, SimStream};
 
 use super::{PATIENCE, TOKEN, address, queued_bytes, simulated_state, state, tcp_info};
-use crate::{
-    campaign_seeds, env_usize,
-    net::{ConnectionId, Ending, SimListener, SimNetwork, SimStream},
-    seed_base,
-};
+use crate::{campaign_seeds, env_usize, seed_base};
 
 /// How long a client waits for the answer of a listener whose queue is full. Linux
 /// would try again after a second.
@@ -202,9 +199,8 @@ impl World for Simulated {
     }
 
     fn facts(&self, client: usize) -> (&'static str, usize) {
-        let kernel = self.network.kernel.borrow();
-        let socket = &kernel.sockets[self.clients[client].0];
-        (simulated_state(socket), socket.arrived.len())
+        let view = self.network.connection(self.clients[client]);
+        (simulated_state(&view), view.unread)
     }
 
     fn close(&mut self) {

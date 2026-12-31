@@ -1,6 +1,6 @@
 //! The network of a worker on Moonpool, held to the one of Linux.
 //!
-//! `sozu_sim::net::linux` makes the same random steps on a socket of the machine, watched
+//! `sozu_sim::linux` makes the same random steps on a socket of the machine, watched
 //! by a real epoll, and on a model of it. The model here is the whole chain: the worker's
 //! side is a [`MoonpoolNetwork`], the peer holds a stream of Moonpool, and the bytes, the
 //! ends of stream, the resets and the connects cross a simulated network in between, a
@@ -28,9 +28,9 @@ use sozu_proto::{
     Interest, Token,
     transport::{Network, Transport},
 };
-use sozu_sim::net::{
-    ConnectionId, Ending, SimListener, SimStream,
-    linux::{self, Facts, Opening, Step, compare_connections, compare_late_connects, listener},
+use sozu_runtime_moonpool::net::{ConnectionId, Ending, SimListener, SimStream};
+use sozu_sim::linux::{
+    self, Facts, Opening, Step, compare_connections, compare_late_connects, listener,
 };
 
 use machines::{Machines, PEER, PeerListener, PeerStream, WORKER};

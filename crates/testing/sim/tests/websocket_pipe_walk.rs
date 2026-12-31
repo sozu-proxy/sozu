@@ -1,6 +1,6 @@
 //! A random walk ([`moonpool_walk`]) over WebSocket sessions: a multiplexer ([`Mux`])
 //! lets an upgrade pass, and a [`Pipe`] takes its two connections over, in the clear and
-//! behind the TLS of [`FrontRustls`], on a network held in memory ([`sozu_sim::net`]).
+//! behind the TLS of [`FrontRustls`], on a network held in memory ([`sozu_runtime_moonpool::net`]).
 //! The walk plays the clients, the backends, the event loop and the clock.
 //!
 //! `crates/testing/sim/tests/tcp_session_walk.rs` walks the pipe of a TCP session. This
@@ -83,11 +83,13 @@ use sozu_proto::{
     transport::{Network, Transport},
     turn::SharedSession,
 };
+use sozu_runtime_moonpool::net::{
+    ConnectionId, ConnectionView, Ending, Secured, SimNetwork, SimStream,
+};
 use sozu_sim::{
     Campaign, Speech,
     event_loop::{self, Cause, EventLoop, count_of, sum_of},
-    net::{ConnectionId, ConnectionView, Ending, SimNetwork, SimStream},
-    tls::{Brings, Handshake, Secured, TlsClient},
+    tls::{Brings, Handshake, TlsClient},
 };
 
 /// `SOZU_WEBSOCKET_PIPE_SIM_SEED`, `SOZU_WEBSOCKET_PIPE_SIM_SEEDS` and

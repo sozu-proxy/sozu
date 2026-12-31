@@ -19,16 +19,22 @@ publish = false
 [dependencies]
 # `AsyncRead` and `AsyncWrite`, which the streams of Moonpool implement.
 futures = { workspace = true }
+# A `Channel` takes a stream that can register with mio, which `Socket` never needs.
+mio = { workspace = true, features = ["os-poll", "net"] }
 # The traits that a runtime of Moonpool gives: network, time, tasks, randomness.
 # Without its default features, which bring tokio.
 moonpool-core = { workspace = true }
-# The random source that a pair of sockets of `sozu-sim` asks for.
+# The random source that a pair of sockets asks for (`src/socket.rs`).
 moonpool-walk = { workspace = true }
+# The version of TLS that a session of a proxy speaks (`src/net/secured.rs`).
+rustls = { workspace = true }
+# The session that `src/net.rs` is told to name a connection after.
+rusty_ulid = { workspace = true }
 sozu-command-lib = { workspace = true }
 # The worker. Its TLS provider is the one of the workspace, as in `sozu-sim`.
 sozu-proto = { workspace = true, features = ["crypto-aws-lc-rs"] }
-# The sockets and the epoll that the worker sees (`sozu_sim::net`).
-sozu-sim = { workspace = true }
 
 [dev-dependencies]
+# The steps that `tests/linux.rs` compares with those of the machine.
+sozu-sim = { workspace = true }
 moonpool-sim = { workspace = true }

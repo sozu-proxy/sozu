@@ -17,13 +17,13 @@ rust-version = "1.98.0"
 publish = false
 
 [dependencies]
-# `src/net/linux.rs` compares the simulated sockets with real ones, and
+# `src/linux.rs` compares the simulated sockets with real ones, and
 # `tests/main_process_simulation.rs` gives the errors and the descriptors of Linux.
 libc = { workspace = true }
 socket2 = { workspace = true }
-# `Socket` (`src/socket.rs`) registers with mio and is the stream of a `Channel`.
+# The epoll of the machine, for `src/linux.rs`.
 mio = { workspace = true, features = ["os-poll", "net"] }
-# The steps that `src/net/linux.rs` draws. And a request ULID is built from the clock
+# The steps that `src/linux.rs` draws. And a request ULID is built from the clock
 # and from a random source: `tests/h2_simulation.rs` supplies both so the ids the core
 # mints are a pure function of the campaign seed, `StdRng::seed_from_u64` instead of the
 # OS-seeded `Context::request_id_rng`. It is no new crate in the graph, `sozu-proto`
@@ -36,25 +36,25 @@ moonpool-walk = { workspace = true }
 # The client of `src/tls.rs`, with the session that it gives to the proxy, and the
 # `ClientHello`s with which `tests/certificate_walk.rs` asks for a certificate.
 rustls = { workspace = true }
-# The session that `src/net.rs` is told to name a connection after, and the ids of the
-# requests that some harnesses collect.
+# The ids of the requests that some harnesses collect.
 rusty_ulid = { workspace = true }
 # Read `seeds/known-failing.toml`.
 serde = { workspace = true, features = ["derive"] }
 # The table of the sessions of a worker, which `src/event_loop.rs` and
 # `tests/admission_walk.rs` build.
 slab = { workspace = true }
-# The readiness words that `src/net.rs` gives, and for the harnesses the proto types
+# The readiness words of a socket, and for the harnesses the proto types
 # (QueryMetricsOptions, ResponseContent, ClusterMetrics, ...) and MetricDetailLevel
 # that tests/metrics_lease_sim.rs reads from sozu-proto's metrics::Aggregator.
 sozu-command-lib = { workspace = true }
-# The cores under test, and the `Network` and `Transport` that `src/net.rs`
-# implements. The TLS provider is the workspace default, `crypto-aws-lc-rs`, so a
+# The cores under test. The TLS provider is the workspace default, `crypto-aws-lc-rs`, so a
 # `--workspace` build, which unifies this dependency's features with the
 # other members', links one rustls provider instead of adding ring to aws-lc-rs.
 sozu-proto = { workspace = true, features = ["crypto-aws-lc-rs"] }
-# The sockets of production, which `src/net/linux.rs` compares with the simulated ones.
+# The sockets of production, which `src/linux.rs` compares with the simulated ones.
 sozu-runtime-mio = { workspace = true, features = ["crypto-aws-lc-rs"] }
+# The network held in memory that the sessions and the workers run on.
+sozu-runtime-moonpool = { workspace = true }
 toml = { workspace = true }
 
 [dev-dependencies]

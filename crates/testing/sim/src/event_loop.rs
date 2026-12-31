@@ -1,4 +1,4 @@
-//! The event loop of a worker, over the network of [`crate::net`].
+//! The event loop of a worker, over the network of [`sozu_runtime_moonpool::net`].
 //!
 //! `Worker::turn` (`crates/proto/src/server.rs`) does more: it takes orders, accepts
 //! connections and probes backends. What decides there whether a session sleeps with
@@ -30,7 +30,7 @@ use sozu_proto::{
     turn::{self, AfterRun, SessionQueue, SharedSession},
 };
 
-use crate::net::SimNetwork;
+use sozu_runtime_moonpool::net::SimNetwork;
 
 /// For the `sometimes_sites` of a harness.
 pub const DROPPED: &str = "an event is dropped because its socket closed in the same turn";
