@@ -490,6 +490,12 @@
 - `sozu metrics get` answers with what its filters name. `--backends` showed every backend of the cluster of the one it names, looked at the first cluster only when several have a backend of this id, and was ignored beside `--clusters`. A `--clusters` list with one cluster that a worker had no metric for made that worker answer nothing, about the others either. And `--names` did not hold for the metrics of the main process.
 - The answer to `sozu metrics get` says what it misses: the clusters and the backends that no worker has a metric for, and the workers that did not give theirs. It was a plain success in both cases.
 
+<!-- changelog-slot:quiet-gauge-in-statsd -->
+
+### Fixed
+
+- A gauge of a cluster or of a backend stays right in statsd however long it keeps its value. Sōzu forgets the statsd metrics of a cluster that did not change for ten minutes, and forgot such a gauge with the connections that it counted: with three connections to a backend for more than ten minutes, a fourth one sent `connections_per_backend` at 1 instead of 4, and their ends then logged errors about a gauge below zero. `sozu metrics get`, `sozu top` and the Prometheus connector were not concerned. A gauge that is not zero is now kept.
+
 <!-- changelog-slot:ids-in-statsd-lines -->
 
 ### Fixed
@@ -632,6 +638,18 @@
 
 - `sozu-client`, and the connectors, no longer repeat the text of a configuration of Sōzu that they cannot read. The error of a syntax error quoted its line, and the one of a wrong type or an unknown word the value, which can be a credential, as a header of a health check. The connectors printed that error on their standard error, which the journal of systemd keeps, and the PKI connector, `sozu-pki-connector` as well as `sozu connector pki`, wrote it to its log too, and to Sentry when it is configured. The error now gives the file, the key, the expected type, and the line and the column of a syntax error. If a journal or a log has such a line, change the credential that it holds.
 - The same holds for the file of each connector and of the exporters, with the `token` of Pulsar and the `dsn` of Sentry: `sozu-pki-connector`, `sozu-prometheus-connector`, `sozu-pulsar-connector` and the commands of `sozu` that run them printed the line, or the value, that they could not read on their standard error.
+
+<!-- changelog-slot:connectors-after-a-restart -->
+
+### Fixed
+
+- `sozu-pulsar-connector` with `deduplicate = true` sends again what a restarted Sōzu has lost, and every order that it cannot judge. It keeps a state of what it sent and left out each order that this state refused. That state outlived a restart of Sōzu, so a frontend or a listener sent again by the topic never reached the new Sōzu. It starts empty with the connector, so after a restart of the connector the removal of a frontend, or the addition of a backend to a cluster of before, was refused there and left out too, without a line in the log. Only the addition of a frontend or a listener that this Sōzu already received from the connector is left out now.
+- `sozu-pulsar-connector` removes a batch file once Sōzu has loaded it. It kept every one until it stopped, private keys included, in a temporary directory that only its user can read, so that the directory grew for as long as the connector ran.
+- `sozu-pki-connector` adds a renewed certificate when Sōzu refuses to replace the old one, as it does once another client of the command socket removed the last certificate of the listener. It sent the same replacement at each check, refused each time, and the listener had no certificate until the connector or Sōzu restarted.
+
+### Changed
+
+- `sozu-client` has the module `lifeline`: `Lifeline`, an idle connection to the command socket that tells when Sōzu restarted. It was a private part of the PKI connector, and the Pulsar connector uses it too.
 
 <!-- changelog-slot:pulsar-connector-acknowledgement -->
 

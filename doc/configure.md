@@ -6917,7 +6917,8 @@ and the gauges wait, and they leave once the collector can be reached.
 
 Metrics are sent at most once per second per key (if updated). Cluster/backend
 metrics that have not been updated for 10 minutes are automatically dropped from
-the network drain.
+the network drain, except a gauge that is not zero, such as
+`connections_per_backend` while a backend keeps its connections.
 
 A name says which process sends the metric: `sozu.WRK-00.<key>` for the first
 worker, `sozu.MAIN.<key>` for the main process, or the tag `origin=WRK-00` or
@@ -6948,7 +6949,8 @@ queued at that moment are dropped.
   the drain immediately drops the cluster's `cluster_metrics`,
   `backend_metrics`, and queued `MetricLine` entries — any unsent statsd
   interval for the cluster is discarded (no final flush). Without an
-  explicit `RemoveCluster`, the existing 10-minute idle GC still applies.
+  explicit `RemoveCluster`, the existing 10-minute idle GC still applies, except
+  to a gauge that is not zero.
 - The **local drain** (queryable via `sozu metrics`) is **cumulative since
   worker start** for both `proxy_metrics` and per-cluster /
   per-backend `cluster_metrics`. There is no implicit hourly reset.

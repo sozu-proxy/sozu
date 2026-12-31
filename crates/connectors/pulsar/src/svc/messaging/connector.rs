@@ -19,6 +19,7 @@ use magnetar::{
 use prometheus::{IntCounterVec, register_int_counter_vec};
 use sozu_client::{
     Client, Sender, channel::ConnectionProperties, config::canonicalize_command_socket,
+    lifeline::Lifeline,
 };
 use sozu_command_lib::{
     config::Config,
@@ -26,11 +27,11 @@ use sozu_command_lib::{
         command::{Request, WorkerRequest, request::RequestType},
         display::format_request_type,
     },
-    state::ConfigState,
+    state::{ConfigState, StateError},
 };
 use tempfile::TempDir;
 use tokio::{
-    fs::File,
+    fs::{File, remove_file},
     io::{AsyncWriteExt, BufWriter},
     task::{JoinError, JoinSet, spawn_blocking as blocking},
     time::{Instant, sleep_until},
@@ -150,13 +151,13 @@ pub struct PulsarConnector {
     /// The subscription tried from `url` meanwhile, see
     /// [`PulsarConnector::look_up_again`]. One at a time
     lookup: JoinSet<Result<(PulsarClient, Consumer), ConnectorError>>,
-    /// A Sōzu state to filter redundant requests.
-    ///
-    /// In order to deduplicate the requests, we feed them to a Sōzu state,
-    /// that will tell us if they are redundant.
-    ///
-    /// Needed: `ConfigState::dispatch()` in `sozu_command_lib` should return a custom error that we could pattern-match on
+    /// What the running Sōzu received from this connector, to filter redundant
+    /// requests. See [`PulsarConnector::is_redundant`]
     config_state: ConfigState,
+    /// Path of the command socket of Sōzu
+    command_socket: PathBuf,
+    /// Connection to the Sōzu that received what `config_state` holds
+    lifeline: Option<Lifeline>,
     /// Either waiting for a request, receiving one to batch, or a tick is reached
     batching_state: BatchingState,
     /// total number of requests ever received
@@ -356,6 +357,12 @@ impl PulsarConnector {
                 .map_err(|error| ConnectorError::CanonicalizeSocket(Box::new(error)))?;
         }
 
+        let command_socket = opts.socket.to_owned();
+        let lifeline = if config.sozu.deduplicate {
+            Lifeline::open(&command_socket).await.ok()
+        } else {
+            None
+        };
         let client = Client::try_new(opts)
             .await
             .map_err(ConnectorError::CreateClient)?;
@@ -373,6 +380,8 @@ impl PulsarConnector {
             broker_lost: false,
             lookup: JoinSet::new(),
             config_state: ConfigState::new(),
+            command_socket,
+            lifeline,
             batching_state: BatchingState::default(),
             requests_received: 0,
             requests_sent: 0,
@@ -466,12 +475,22 @@ impl PulsarConnector {
         Ok(())
     }
 
+    /// Start another batch file, in place of the one that Sōzu loaded: it may
+    /// hold private keys, and the connector runs for months.
     #[tracing::instrument(skip_all)]
     pub async fn recreate_batch_file(&mut self) -> Result<(), ConnectorError> {
-        self.path = self
+        let next = self
             .temp_dir
             .path()
             .join(format!("requests-{}.json", self.requests_sent));
+        let loaded = std::mem::replace(&mut self.path, next);
+        if let Err(err) = remove_file(&loaded).await {
+            warn!(
+                error = err.to_string(),
+                path = loaded.display().to_string(),
+                "Could not remove a batch file"
+            );
+        }
 
         debug!(
             path = self.path.display().to_string(),
@@ -576,14 +595,38 @@ impl PulsarConnector {
             return Ok(());
         }
 
-        // Check if the request is legit and write it on the batch file if it is the case.
-        // if the state returns an error when dispatching a request,
-        // it most probably means the request is redundant
-        if self.config.sozu.deduplicate && self.config_state.dispatch(&request).is_err() {
+        if self.config.sozu.deduplicate && self.is_redundant(&request).await {
             return Ok(());
         }
 
         self.write_request_on_batch_file(&request).await
+    }
+
+    /// Whether Sōzu holds already what `request` adds.
+    ///
+    /// The state that answers knows what this connector sent since it started,
+    /// and not what Sōzu had before. A removal, or an addition to a cluster, of
+    /// which it knows nothing is therefore for Sōzu to judge: it is not
+    /// redundant. Neither is anything that a Sōzu which stopped since had
+    /// received.
+    async fn is_redundant(&mut self, request: &Request) -> bool {
+        let is_held = |state: &mut ConfigState| {
+            matches!(state.dispatch(request), Err(StateError::Exists { .. }))
+        };
+        if !is_held(&mut self.config_state) {
+            return false;
+        }
+        if self.lifeline.as_ref().is_some_and(Lifeline::is_open) {
+            return true;
+        }
+
+        info!("Sōzu restarted, forget what the previous one received");
+        self.lifeline = Lifeline::open(&self.command_socket)
+            .await
+            .inspect_err(|err| warn!(error = err.to_string(), "Could not reach Sōzu"))
+            .ok();
+        self.config_state = ConfigState::new();
+        is_held(&mut self.config_state)
     }
 
     /// Whether a connection is down: the one that brings the messages, or the
