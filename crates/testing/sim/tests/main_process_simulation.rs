@@ -74,6 +74,10 @@
 //!     answers for the names of the certificate that it has for it at that moment, and refuses
 //!     the others. It says when nothing comes any more, so that nobody takes a page that was
 //!     cut for a whole one. One that is told to leave drops the handshakes that are not over.
+//! 18. A visitor over HTTP/2 asks for several pages at once, and has each of them, but for one
+//!     that it said it does not want any more. A worker that is told to leave says so at once,
+//!     then answers all that it was asked, and last says what the last question was that it
+//!     looked at. It leaves once the visitor has ended its side as well.
 //!
 //! # How it is driven
 //!
@@ -91,11 +95,12 @@
 //!
 //! The workers of the machine share a network held in memory (`network.rs`), with an epoll
 //! for each. A listening socket goes from one worker to the next as its descriptor does, with
-//! the visitors that wait on it. A visitor (`traffic.rs`) speaks HTTP/1.1: it comes to a
-//! listener that a client was told of, asks for a page, waits for it or not, and asks again
-//! on the same connection or leaves. A server answers at once, or late. One listener is of
-//! TCP: what a visitor says there goes to a server as it is. Another one is of HTTPS
-//! (`secured.rs`), with certificates that the clients add, replace and remove.
+//! the visitors that wait on it. A visitor (`visitor.rs`) comes to a listener that a client
+//! was told of, asks for a page, waits for it or not, and asks again on the same connection or
+//! leaves. A server (`traffic.rs`) answers at once, or late. One listener is of TCP: what a
+//! visitor says there goes to a server as it is. Another one is of HTTPS (`secured.rs`), with
+//! certificates that the clients add, replace and remove. A visitor speaks HTTP/1.1 there, or
+//! HTTP/2.
 //!
 //! The walk decides what the clients ask, when a worker works, and what goes wrong
 //! (`actors.rs`): a worker refuses an order, does it and does not say so, answers
@@ -107,7 +112,7 @@
 //!
 //! A message arrives whole or not at all: `command_channel_walk.rs` cuts them. What only
 //! the kernel can say (`fork`, `exec`, the signals) is up to `crates/bin/tests/`. Left
-//! out: the traffic over HTTP/2 and UDP, and the health checks with protected values.
+//! out: the traffic over UDP, and the health checks with protected values.
 
 use std::{
     convert::Infallible,
@@ -142,6 +147,8 @@ mod secured;
 mod traffic;
 #[path = "main_process_simulation/trail.rs"]
 mod trail;
+#[path = "main_process_simulation/visitor.rs"]
+mod visitor;
 #[path = "main_process_simulation/worker.rs"]
 mod worker;
 #[path = "main_process_simulation/world.rs"]
@@ -203,6 +210,7 @@ const CUT_OFF: &str = "a TCP session is cut once the time of its listener is ove
 const COUNTED: &str = "a worker that leaves says what it counted";
 const MISDIRECTED: &str = "a visitor asks for a server that its certificate does not name";
 const CUT_IN_HANDSHAKE: &str = "a worker leaves in the middle of the handshake of a visitor";
+const ANSWERS_ALL: &str = "a visitor waits for several pages when its worker leaves";
 
 /// More turns than the main process ever needs before it sleeps.
 const PATIENCE: usize = 200;
@@ -405,6 +413,7 @@ impl Model for World {
             COUNTED,
             MISDIRECTED,
             CUT_IN_HANDSHAKE,
+            ANSWERS_ALL,
         ]
     }
 }

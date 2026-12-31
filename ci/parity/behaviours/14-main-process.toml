@@ -14,7 +14,7 @@ core = true
 [[behaviour]]
 name = "A mutation changes the saved state and the traffic together, for every kind of object"
 tests = ["mutable_commands_runtime_e2e::*"]
-one_runtime = "Not yet for every kind of object: the clients of `main_process_simulation` speak HTTP/1.1 and TCP, and neither TLS nor UDP."
+one_runtime = "Not yet for every kind of object: no client of `main_process_simulation` speaks UDP."
 
 [[behaviour]]
 name = "A change no worker accepted is reverted; one acknowledgement keeps it"

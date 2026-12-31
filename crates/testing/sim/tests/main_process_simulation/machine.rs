@@ -128,6 +128,7 @@ pub enum Event {
         host: &'static str,
         /// The server that it asked for in its handshake, at the HTTPS listener.
         name: Option<&'static str>,
+        is_http2: bool,
         /// It had an answer on this connection already.
         is_regular: bool,
     },

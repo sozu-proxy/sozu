@@ -8,6 +8,7 @@
 
 use std::time::Instant;
 
+use moonpool_walk::Rng;
 use rustls::pki_types::CertificateDer;
 use sozu_command_lib::{
     proto::command::{ListenerType, request::RequestType},
@@ -18,7 +19,10 @@ use sozu_sim::{
     tls::{self, TlsClient},
 };
 
-use crate::{files::SECURED, traffic::SLOWNESS};
+use crate::{
+    files::{HOSTNAMES, SECURED},
+    traffic::SLOWNESS,
+};
 
 /// The rule: what the HTTPS listener of a worker has when this one starts with the configuration
 /// `state`, if it starts with this listener.
@@ -66,6 +70,8 @@ pub struct Handshake {
     client: TlsClient,
     /// The server that it asks for.
     pub name: &'static str,
+    /// What it speaks once the handshake is over.
+    protocol: &'static str,
     /// It takes its time for the last word, which it has been ready to say since then.
     is_slow: bool,
     hesitates: Option<Instant>,
@@ -80,11 +86,23 @@ pub struct Handshake {
 }
 
 impl Handshake {
-    pub fn new(name: &'static str, is_slow: bool) -> Handshake {
+    /// The one of a visitor who would rather speak HTTP/2, or does not know it.
+    pub fn draw(rng: &mut Rng, is_http2: bool) -> Handshake {
+        let name = *rng.pick(&HOSTNAMES).expect("not empty");
+        let protocols = if is_http2 {
+            vec!["h2", "http/1.1"]
+        } else {
+            vec!["http/1.1"]
+        };
+        let offer = tls::Offer {
+            protocols,
+            ..tls::Offer::to(name)
+        };
         Handshake {
-            client: TlsClient::hello(&tls::Offer::to(name)),
+            client: TlsClient::hello(&offer),
             name,
-            is_slow,
+            protocol: offer.protocols[0],
+            is_slow: rng.chance(1, 4),
             hesitates: None,
             is_settled: false,
             waiting: Vec::new(),
@@ -107,6 +125,11 @@ impl Handshake {
         self.client.left(wire.len());
         self.is_settled = self.client.is_ready();
         wire
+    }
+
+    /// Whether all of it has left.
+    pub fn has_said_all(&self) -> bool {
+        self.waiting.is_empty()
     }
 
     /// Say that nothing comes behind.
@@ -133,6 +156,8 @@ impl Handshake {
             let shown = self.client.certificate().expect("a certificate");
             let shown = certificates::label(&CertificateDer::from(shown));
             assert_eq!(Some(shown), self.due, "what {} shows", self.name);
+            let chosen = self.client.protocol();
+            assert_eq!(chosen, Some(self.protocol.as_bytes()), "the best one");
             self.hesitates = self.is_slow.then_some(now);
         }
         bytes
