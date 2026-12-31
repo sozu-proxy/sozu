@@ -169,6 +169,11 @@ const EVENTS_READ_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long the events threads wait before they open a lost connection again.
 const EVENTS_RETRY: Duration = Duration::from_secs(1);
 
+/// The longest wait before another connection to an events socket that closes each
+/// one at once: it has all its readers, or this user is not allowed to read it. The
+/// main process logs each refusal.
+const EVENTS_SOCKET_MAX_RETRY: Duration = Duration::from_secs(60);
+
 /// The connection of a thread to the command socket.
 type CommandChannel = sozu_command_lib::channel::Channel<Request, Response>;
 
@@ -691,15 +696,29 @@ fn events_socket_loop(
     status: StatusSlot,
     socket_connected: &AtomicBool,
 ) {
+    let mut wait = EVENTS_RETRY;
     while !shutdown.load(Ordering::Relaxed) {
         if let Some(open) = stream.take().or_else(|| UnixStream::connect(path).ok()) {
+            let connected_at = Instant::now();
             socket_connected.store(true, Ordering::Relaxed);
             read_events_socket(open, &tx, &shutdown, &status);
             socket_connected.store(false, Ordering::Relaxed);
+            wait = wait_after_a_connection(wait, connected_at.elapsed());
         }
-        if !shutdown.load(Ordering::Relaxed) {
-            std::thread::sleep(EVENTS_RETRY);
+        let lost_at = Instant::now();
+        while !shutdown.load(Ordering::Relaxed) && lost_at.elapsed() < wait {
+            std::thread::sleep(EVENTS_RETRY.min(wait.saturating_sub(lost_at.elapsed())));
         }
+    }
+}
+
+/// How long to wait before the next connection to the events socket, `wait` after the
+/// one before, once a connection that `lasted` so long is closed.
+fn wait_after_a_connection(wait: Duration, lasted: Duration) -> Duration {
+    if lasted < EVENTS_RETRY {
+        (wait * 2).min(EVENTS_SOCKET_MAX_RETRY)
+    } else {
+        EVENTS_RETRY
     }
 }
 
@@ -1283,6 +1302,23 @@ mod events_socket_tests {
             on_the_bus(EventKind::ClusterRemoved);
             assert_eq!(shown(), (EventKind::ClusterRemoved, false));
         });
+    }
+
+    /// A main process that refuses this reader logs it each time: `sozu top` asks less and
+    /// less often, and again at once after a main upgrade.
+    ///
+    /// TO SEE THIS RED: make `wait_after_a_connection` return `EVENTS_RETRY`.
+    #[test]
+    fn a_refused_reader_asks_less_and_less_often() {
+        let mut wait = EVENTS_RETRY;
+        let waits: Vec<u64> = std::iter::repeat_with(|| {
+            wait = wait_after_a_connection(wait, Duration::ZERO);
+            wait.as_secs()
+        })
+        .take(7)
+        .collect();
+        assert_eq!(waits, [2, 4, 8, 16, 32, 60, 60]);
+        assert_eq!(wait_after_a_connection(wait, EVENTS_RETRY), EVENTS_RETRY);
     }
 
     struct StopOnDrop<'a>(&'a AtomicBool);
