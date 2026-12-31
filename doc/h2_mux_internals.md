@@ -1186,7 +1186,7 @@ frontend reads go away.
 
 ### readable() entry point
 
-```rust crates/proto/src/protocol/mux/h2.rs:10273-10277
+```rust crates/proto/src/protocol/mux/h2.rs:10281-10285
 pub fn readable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1376,7 +1376,7 @@ each CONTINUATION frame's payload has actually been read, not derived from a
 
 ### writable() entry point
 
-```rust crates/proto/src/protocol/mux/h2.rs:10461-10465
+```rust crates/proto/src/protocol/mux/h2.rs:10469-10473
 pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1903,7 +1903,7 @@ invariant 26 for why the trailing urgency buckets are the ones that suffer.
 
 ### flush_output_to_socket()
 
-```rust crates/proto/src/protocol/mux/h2.rs:9738
+```rust crates/proto/src/protocol/mux/h2.rs:9746
 fn flush_output_to_socket(&mut self) -> bool {
 ```
 
@@ -2086,7 +2086,7 @@ and `tracestate` headers are extracted from inbound requests:
 At access log emission time (`Stream::generate_access_log`, in
 `crates/proto/src/protocol/mux/stream.rs`):
 
-```rust crates/proto/src/protocol/mux/stream.rs:927-930
+```rust crates/proto/src/protocol/mux/stream.rs:944-947
 #[cfg(feature = "opentelemetry")]
 otel: context.otel.as_ref(),
 #[cfg(not(feature = "opentelemetry"))]
@@ -2160,7 +2160,7 @@ SETTINGS are acknowledged:
 
 On receiving a SETTINGS ACK from the peer:
 
-```rust crates/proto/src/protocol/mux/h2.rs:8192-8194
+```rust crates/proto/src/protocol/mux/h2.rs:8200-8202
 self.hpack.set_decoder_max_allowed_table_size(
     self.local_settings.settings_header_table_size as usize,
 );
@@ -2168,7 +2168,7 @@ self.hpack.set_decoder_max_allowed_table_size(
 
 On receiving the peer's own SETTINGS, in the `SETTINGS_HEADER_TABLE_SIZE` arm:
 
-```rust crates/proto/src/protocol/mux/h2.rs:8206-8212
+```rust crates/proto/src/protocol/mux/h2.rs:8214-8220
 parser::SETTINGS_HEADER_TABLE_SIZE => {
 // Cap to the configured maximum — a malicious peer can
 // advertise up to 4 GB to inflate HPACK encoder memory.

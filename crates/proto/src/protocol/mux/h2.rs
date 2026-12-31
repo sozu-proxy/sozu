@@ -28483,6 +28483,7 @@ pub(super) mod tests {
 
         assert_eq!(context.streams[0].state, StreamState::Recycle);
         assert!(context.streams[0].retry_buffer.is_none());
+        #[cfg(debug_assertions)]
         context.streams[0].check_invariants();
     }
 
