@@ -2744,10 +2744,14 @@ impl<N: Network> HttpsProxy<N> {
             let mut listener = listener.borrow_mut();
             let (front, hsts_origin) = listener.resolve_hsts(front.clone());
 
-            listener.set_tags(front.hostname.to_owned(), front.tags.to_owned());
+            let (hostname, tags) = (front.hostname.to_owned(), front.tags.to_owned());
+
+            // The tags of a frontend that is refused would replace those of the one
+            // that has its hostname.
             listener
                 .add_https_front_with_hsts_origin(front, hsts_origin)
                 .map_err(ProxyError::AddFrontend)?;
+            listener.set_tags(hostname, tags);
         }
         Ok(None)
     }
@@ -7563,10 +7567,8 @@ mod absolute_form_twin_tests {
     const TAG_GONE: &str = "owner=team-removed-twin";
     const TAG_KEPT: &str = "owner=team-kept-twin";
 
-    /// An HTTPS listener holding the twin frontends `kept` and `removed`,
-    /// both on `/app`, after `removed` was taken out the way the command
-    /// path takes a frontend out (`HttpsProxy::remove_https_frontend`).
-    fn proxy_after_removing_a_twin(kept: &str, removed: &str, kept_tagged: bool) -> HttpsProxy {
+    /// A proxy with one HTTPS listener, and its address.
+    fn proxy_with_a_listener() -> (HttpsProxy, SocketAddress) {
         let ServerParts {
             registry,
             sessions,
@@ -7582,7 +7584,17 @@ mod absolute_form_twin_tests {
         proxy
             .add_listener(config, Token(0))
             .expect("could not add the listener");
-        let front = |hostname: &str, cluster: &str, tag: Option<&str>| RequestHttpFrontend {
+        (proxy, address)
+    }
+
+    /// A frontend on `/app`, with one tag at most.
+    fn frontend(
+        address: SocketAddress,
+        hostname: &str,
+        cluster: &str,
+        tag: Option<&str>,
+    ) -> RequestHttpFrontend {
+        RequestHttpFrontend {
             cluster_id: Some(cluster.to_owned()),
             address,
             hostname: hostname.to_owned(),
@@ -7594,17 +7606,51 @@ mod absolute_form_twin_tests {
                 })
                 .unwrap_or_default(),
             ..Default::default()
-        };
+        }
+    }
+
+    /// An HTTPS listener holding the twin frontends `kept` and `removed`,
+    /// both on `/app`, after `removed` was taken out the way the command
+    /// path takes a frontend out (`HttpsProxy::remove_https_frontend`).
+    fn proxy_after_removing_a_twin(kept: &str, removed: &str, kept_tagged: bool) -> HttpsProxy {
+        let (mut proxy, address) = proxy_with_a_listener();
         proxy
-            .add_https_frontend(front(kept, "KEPT", kept_tagged.then_some(TAG_KEPT)))
+            .add_https_frontend(frontend(
+                address,
+                kept,
+                "KEPT",
+                kept_tagged.then_some(TAG_KEPT),
+            ))
             .expect("add the kept twin");
         proxy
-            .add_https_frontend(front(removed, "GONE", Some(TAG_GONE)))
+            .add_https_frontend(frontend(address, removed, "GONE", Some(TAG_GONE)))
             .expect("add the removed twin");
         proxy
-            .remove_https_frontend(front(removed, "GONE", Some(TAG_GONE)))
+            .remove_https_frontend(frontend(address, removed, "GONE", Some(TAG_GONE)))
             .expect("remove the twin");
         proxy
+    }
+
+    /// An order that is refused changes nothing: the tags of the frontend in place
+    /// stay, as they do on an HTTP listener.
+    ///
+    /// TO SEE THIS RED: in `HttpsProxy::add_https_frontend`, set the tags before
+    /// the frontend is added.
+    #[test]
+    fn a_refused_https_frontend_leaves_the_tags_of_the_one_in_place() {
+        let (mut proxy, address) = proxy_with_a_listener();
+        let host = "x.example.net";
+        proxy
+            .add_https_frontend(frontend(address, host, "KEPT", Some(TAG_KEPT)))
+            .expect("add a frontend");
+
+        proxy
+            .add_https_frontend(frontend(address, host, "OTHER", Some(TAG_GONE)))
+            .expect_err("its place is taken");
+
+        let listener = proxy.listeners[&Token(0)].borrow();
+        let tags = listener.get_tags(host).expect("the frontend has tags");
+        assert_eq!(tags.concatenated, TAG_KEPT);
     }
 
     /// The HTTPS mirror of `removing_one_twin_drops_its_tags_for_both_spellings`
@@ -7613,7 +7659,7 @@ mod absolute_form_twin_tests {
     /// other twin routes both spellings with its own tags, and no lookup of
     /// either spelling reaches the removed twin's tags.
     ///
-    /// To SEE THIS RED: drop the `form` comparisons from
+    /// To SEE THIS RED: drop the comparison of `form` from
     /// `Router::has_hostname` (`crates/proto/src/router/mod.rs`): the removed
     /// spelling then still counts as installed and its tags survive.
     #[test]

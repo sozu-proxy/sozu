@@ -439,7 +439,9 @@ impl Stream {
     ///   slot reuse).
     /// - a `Recycle` slot is fully reset — no counted request can be left
     ///   pending on a slot advertised as reusable, or `create_stream` would
-    ///   resurrect a stale `http.active_requests` charge.
+    ///   resurrect a stale `http.active_requests` charge, and no copy of a
+    ///   request, which every session of the worker would find missing in its
+    ///   capture budget.
     /// - a `Linked` stream names a backend token; the `Linked(token)`
     ///   discriminant and `linked_token()` must agree (the access-log and
     ///   reverse-index lookups both depend on this equivalence).
@@ -458,6 +460,10 @@ impl Stream {
             debug_assert!(
                 !self.request_counted,
                 "a Recycle slot must not carry a counted request (active-requests leak)"
+            );
+            debug_assert!(
+                self.retry_buffer.is_none(),
+                "a Recycle slot must not hold the copy of a request (capture budget leak)"
             );
         }
         // `linked_token()` is the canonical accessor for the backend token; it
@@ -615,6 +621,17 @@ impl Stream {
     /// holding the copy would only cost memory.
     pub fn forget_upstream_replay(&mut self) {
         self.retry_buffer = None;
+    }
+
+    /// Give the slot back: its request has ended, and
+    /// `Context::create_stream` (`crates/proto/src/protocol/mux/mod.rs`) may take
+    /// it for the next one. Returns the state it leaves.
+    ///
+    /// The copy of a request that ends without a byte of response goes now. An
+    /// HTTP/2 connection can keep the slot for as long as it stays open.
+    pub(super) fn recycle(&mut self) -> StreamState {
+        self.forget_upstream_replay();
+        std::mem::replace(&mut self.state, StreamState::Recycle)
     }
 
     /// May this stream's request be re-issued on a fresh upstream

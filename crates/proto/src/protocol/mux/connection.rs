@@ -763,11 +763,25 @@ impl<Front: transport::Transport> Connection<Front> {
         }
     }
 
-    fn pre_end_stream_client_bookkeeping<L>(&self, context: &mut Context<L>)
+    /// Release what [`Self::start_stream`] charged for `stream`, which ends.
+    ///
+    /// A connection that is being dropped still owes the charge of each stream
+    /// that it carries. The dead-backend sweep of `Mux::ready_inner`
+    /// (`crates/proto/src/protocol/mux/mod.rs`) pays for those that are linked to
+    /// it when it runs, and this one is no more.
+    fn pre_end_stream_client_bookkeeping<L>(&self, stream: GlobalStreamId, context: &mut Context<L>)
     where
         L: ListenerHandler + L7ListenerHandler,
     {
-        if let Position::Client(_, backend, BackendStatus::Connected) = self.position() {
+        let Position::Client(_, backend, status) = self.position() else {
+            return;
+        };
+        let charged = match status {
+            BackendStatus::Connected => true,
+            BackendStatus::Disconnecting => self.carries(stream),
+            BackendStatus::Connecting(_) | BackendStatus::KeepAlive => false,
+        };
+        if charged {
             // Pairs with the `StreamsStarted(1)` in
             // `post_start_stream_client_bookkeeping`.
             context.record_backend_delta(backend, BackendChange::StreamsEnded(1));
@@ -776,6 +790,14 @@ impl<Front: transport::Transport> Connection<Front> {
                 log_module_context!(),
                 backend
             );
+        }
+    }
+
+    /// Whether `stream` is one of those of this connection.
+    fn carries(&self, stream: GlobalStreamId) -> bool {
+        match self {
+            Connection::H1(c) => c.core.stream == Some(stream),
+            Connection::H2(c) => c.core.carries(stream),
         }
     }
 
@@ -807,7 +829,7 @@ impl<Front: transport::Transport> Connection<Front> {
     where
         L: ListenerHandler + L7ListenerHandler,
     {
-        self.pre_end_stream_client_bookkeeping(context);
+        self.pre_end_stream_client_bookkeeping(stream, context);
         forward!(self, end_stream(stream, context))
     }
 
@@ -820,11 +842,14 @@ impl<Front: transport::Transport> Connection<Front> {
     /// guard as the charge, so the pair holds whatever status the connection
     /// is in: a freshly-dialled one is `BackendStatus::Connecting` and was
     /// never charged, so this correctly emits nothing for it.
-    pub(super) fn release_start_stream_charge<L>(&self, context: &mut Context<L>)
-    where
+    pub(super) fn release_start_stream_charge<L>(
+        &self,
+        stream: GlobalStreamId,
+        context: &mut Context<L>,
+    ) where
         L: ListenerHandler + L7ListenerHandler,
     {
-        self.pre_end_stream_client_bookkeeping(context);
+        self.pre_end_stream_client_bookkeeping(stream, context);
     }
 
     pub(super) fn start_stream<L>(

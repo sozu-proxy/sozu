@@ -2735,7 +2735,7 @@ mod tests {
     /// (`crates/proto/src/protocol/mux/stream.rs`). A request the kept twin serves
     /// carries the kept twin's tags, whichever spelling it uses.
     ///
-    /// To SEE THIS RED: drop the `form` comparisons from
+    /// To SEE THIS RED: drop the comparison of `form` from
     /// `Router::has_hostname` (`crates/proto/src/router/mod.rs`). The removed
     /// spelling then still counts as installed, its key survives, and the
     /// unrouted rows of that spelling log `owner=team-removed-twin`.
