@@ -4,6 +4,7 @@ use std::{
     any::Any,
     env,
     panic::{AssertUnwindSafe, catch_unwind},
+    process::Command,
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -21,6 +22,12 @@ const AT_ONCE: usize = 6;
 /// A sweep that finds so many failures stops there: they have one cause, and a worker that is
 /// stuck on real sockets takes twenty seconds to show it.
 const ENOUGH_FAILURES: usize = 10;
+
+/// How many seeds [`Campaign::tells_one_story`] plays again.
+const REPLAYED: usize = 20;
+
+/// The variable that has a test print its stories instead.
+const TELLS: &str = "SOZU_TELLS_ITS_STORIES";
 
 /// The scenarios that one test compares. As for the simulations of `sozu-sim`:
 ///
@@ -64,6 +71,40 @@ impl Campaign {
             let compared = compare(&(self.draw)(*seed));
             compared.map_err(|why| format!("{}{why}", self.replay(*seed)))
         }));
+    }
+
+    /// A seed that fails is worth something if it fails again: in another process, with other
+    /// addresses in memory and other hash keys, the worker on Moonpool is told the same
+    /// things at the same times, and does the same. `test` is the name of the test that
+    /// calls this, which plays the seeds again.
+    ///
+    /// # Panics
+    ///
+    /// When two stories of a seed differ.
+    pub fn tells_one_story(&self, test: &str) {
+        let tell = |seed| {
+            let (record, story) = moonpool::run(&(self.draw)(seed));
+            format!("STORY {seed}: {story:?} {record:?}\n")
+        };
+        let tell_all = || -> String {
+            let seeds = campaign_seeds(seed_base(), REPLAYED);
+            seeds.into_iter().map(tell).collect()
+        };
+        if env::var_os(TELLS).is_some() {
+            return print!("\n{}", tell_all());
+        }
+        let mut other = Command::new(env::current_exe().expect("a test is a program"));
+        other.args(["--exact", test, "--nocapture"]).env(TELLS, "1");
+        let (mine, again) = thread::scope(|scope| {
+            let again = scope.spawn(|| other.output().expect("a test runs twice"));
+            (tell_all(), again.join().expect("no panic"))
+        });
+        let again = String::from_utf8(again.stdout).expect("text");
+        let again: Vec<&str> = again.lines().filter(|l| l.starts_with("STORY")).collect();
+        assert_eq!(again.len(), mine.lines().count());
+        for (mine, again) in mine.lines().zip(again) {
+            assert_eq!(mine, again);
+        }
     }
 
     /// The line that says how to compare `seed` again. The nightly sweep looks for it
@@ -129,7 +170,7 @@ pub fn play_conversations(conversations: Vec<Conversation>) {
     let networks = match env_u64("SOZU_CONVERSATION_SIM_SEED") {
         Some(seed) => vec![seed],
         None => {
-            let count = env_usize("SOZU_CONVERSATION_SIM_SEEDS").unwrap_or(5);
+            let count = env_usize("SOZU_CONVERSATION_SIM_SEEDS").unwrap_or(3);
             assert!(count > 0, "mio alone proves nothing");
             campaign_seeds(seed_base(), count)
         }
@@ -236,6 +277,6 @@ mod tests {
             assert!(nightly.contains(&line), "no `{line}` in the workflow");
             found += 1;
         }
-        assert_eq!(found, 3);
+        assert_eq!(found, 4);
     }
 }

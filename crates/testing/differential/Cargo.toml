@@ -24,6 +24,8 @@ moonpool-core = { workspace = true, features = ["tokio-providers"] }
 moonpool-sim = { workspace = true }
 # The generator of random numbers that a seed starts.
 moonpool-walk = { workspace = true }
+# What a client of TLS offers and hears (`sozu_sim::tls`).
+rustls = { workspace = true }
 socket2 = { workspace = true }
 sozu-command-lib = { workspace = true }
 sozu-lib = { workspace = true, features = ["crypto-aws-lc-rs"] }

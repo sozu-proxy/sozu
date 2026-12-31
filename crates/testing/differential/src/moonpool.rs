@@ -35,9 +35,10 @@ const WORKER: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
 const CLIENTS: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
 const PEERS: IpAddr = IpAddr::V4(CLIENTS);
 
-/// How long a peer waits before it says that the worker is stuck. No deadline of a worker
-/// is as long, so one that wakes up by chance has done it by then.
-const PATIENCE: Duration = Duration::from_secs(300);
+/// How long a peer waits before it says that the worker is stuck. The `front` deadline is
+/// longer, but where a client goes silent: a connection that the worker forgets, and closes
+/// at that deadline, is stuck too.
+const PATIENCE: Duration = Duration::from_secs(50);
 
 /// How long the main process waits before it asks again whether the worker runs.
 const A_WHILE: Duration = Duration::from_millis(1);

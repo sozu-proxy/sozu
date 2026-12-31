@@ -3,9 +3,11 @@
 
 use std::time::Duration;
 
+use rustls::AlertDescription;
 use sozu_command_lib::proto::command::{SocketAddress, request::RequestType};
+use sozu_sim::tls::{Offer, TlsClient};
 
-use crate::scenario::{Proxied, Timeouts};
+use crate::scenario::{Goodbye, Proxied, Timeouts, Tls};
 
 /// What some clients, some backends and the main process do, in this order. A step starts
 /// once the one before is over, so nothing depends on who is faster.
@@ -45,6 +47,8 @@ pub(crate) enum Refused {
 pub(crate) enum Front {
     /// The host `served` has a backend, and `refused-0` the one that [`Refused`] says.
     Http,
+    /// The same, over TLS.
+    Https,
     Tcp(Proxied),
 }
 
@@ -62,6 +66,15 @@ pub fn http(name: &'static str, steps: Vec<Step>) -> Conversation {
         refused: Refused::AtOnce,
         looks_for_zombies: None,
         steps,
+    }
+}
+
+/// The same on an HTTPS listener. Before its first step a client goes through the handshake
+/// of [`Offer::to`] with the host `served`, unless this step is about the handshake.
+pub fn https(name: &'static str, steps: Vec<Step>) -> Conversation {
+    Conversation {
+        front: Front::Https,
+        ..http(name, steps)
     }
 }
 
@@ -166,20 +179,27 @@ pub enum Halt {
 #[derive(Clone, Debug)]
 pub enum Does {
     Connects,
+    /// It goes through the handshake of TLS.
+    Greets(Tls),
+    /// It tries, and one side refuses the other, which it says so.
+    GreetsInVain(Tls, &'static str),
     /// It writes so many bytes, a pause, and so on.
     Sends(Vec<u8>, usize),
     /// It writes so many bytes, a pause, and so on until the worker closes the connection.
     SendsUntilAClose(usize),
     HearsHead(Expected),
     Hears(Vec<u8>),
+    /// At least one byte, and what comes with it.
+    HearsSomething,
     /// Everything until the end of the stream.
     HearsAPage,
     /// The same, but how much there is depends on who is faster.
     HearsAnything,
     HearsTheEnd,
     HearsAReset,
-    /// Either of them.
+    /// Any end of the connection.
     HearsAClose,
+    HearsTheAlert(AlertDescription),
     /// Nothing comes for that long.
     HearsNothingFor(Duration),
     /// The same, or the end of the stream.
@@ -187,7 +207,21 @@ pub enum Does {
     /// The 28 bytes of a PROXY header, version 2, for TCP over IPv4.
     HearsAProxyHeader,
     Ends,
+    /// It ends its stream without the `close_notify` of TLS.
+    EndsAtOnce,
+    /// It says that nothing comes behind (`close_notify`), and leaves its stream open.
+    SaysGoodbye,
+    /// It writes a record that nobody can open.
+    SaysNonsense,
     Resets,
+}
+
+impl Does {
+    /// Whether a client does it before any handshake.
+    pub(crate) fn comes_before_tls(&self) -> bool {
+        let is_the_handshake = matches!(self, Does::Greets(_) | Does::GreetsInVain(..));
+        is_the_handshake || matches!(self, Does::Connects)
+    }
 }
 
 /// The head that a peer has to hear.
@@ -202,8 +236,57 @@ pub struct Expected {
 }
 
 impl Who {
+    /// Connect, and nothing else: over TLS, what it sends next is no record.
     pub fn connects(self) -> Step {
         Step::Peer(self, Does::Connects)
+    }
+
+    /// Go through the handshake that `offer` starts. What both sides agree on is in the
+    /// record.
+    pub fn greets(self, offer: Offer) -> Step {
+        let tls = Tls {
+            offer,
+            ..Tls::default()
+        };
+        Step::Peer(self, Does::Greets(tls))
+    }
+
+    /// The same, but its last word there waits for the first thing that the client says,
+    /// and leaves with it.
+    pub fn greets_eagerly(self, offer: Offer) -> Step {
+        let tls = Tls {
+            offer,
+            is_eager: true,
+            ..Tls::default()
+        };
+        Step::Peer(self, Does::Greets(tls))
+    }
+
+    /// Start the same, which ends with `told`, and the worker closes the connection.
+    pub fn greets_in_vain(self, offer: Offer, told: &'static str) -> Step {
+        let tls = Tls {
+            offer,
+            goodbye: Goodbye::Nothing,
+            ..Tls::default()
+        };
+        Step::Peer(self, Does::GreetsInVain(tls, told))
+    }
+
+    /// Hear this alert, and nothing before.
+    pub fn hears_the_alert(self, alert: AlertDescription) -> Step {
+        Step::Peer(self, Does::HearsTheAlert(alert))
+    }
+
+    pub fn says_goodbye(self) -> Step {
+        Step::Peer(self, Does::SaysGoodbye)
+    }
+
+    pub fn says_nonsense(self) -> Step {
+        Step::Peer(self, Does::SaysNonsense)
+    }
+
+    pub fn ends_at_once(self) -> Step {
+        Step::Peer(self, Does::EndsAtOnce)
     }
 
     /// Write all of it. See [`Who::sends_to`] for more than a few thousand bytes.
@@ -241,6 +324,11 @@ impl Who {
         Step::Peer(self, Does::Hears(bytes.into()))
     }
 
+    /// Read some bytes, whatever they are.
+    pub fn hears_something(self) -> Step {
+        Step::Peer(self, Does::HearsSomething)
+    }
+
     /// Read what Sōzu writes of its own behind a head, until the end of the stream.
     pub fn hears_a_page(self) -> Step {
         Step::Peer(self, Does::HearsAPage)
@@ -265,7 +353,7 @@ impl Who {
         Step::Peer(self, Does::HearsAReset)
     }
 
-    /// Hear the end of the stream or a reset, and nothing before. A worker that closes on
+    /// Hear the end of the stream, an alert or a reset, and nothing before. A worker that closes on
     /// bytes that it did not read sends a reset, on Linux too, and whether it read them
     /// depends on when they came.
     pub fn hears_a_close(self) -> Step {
@@ -326,6 +414,11 @@ pub fn soft_stop(meanwhile: Vec<Step>) -> Step {
 /// nobody serves them. So the end of such a conversation asks for no close.
 pub fn hard_stop() -> Step {
     Step::Stop(Halt::Hard, Vec::new())
+}
+
+/// The first bytes of a client that makes `offer`.
+pub fn hello(offer: &Offer) -> Vec<u8> {
+    TlsClient::hello(offer).outgoing().to_vec()
 }
 
 pub use crate::play::proxy_header;

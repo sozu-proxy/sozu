@@ -5611,6 +5611,7 @@ dependencies = [
  "moonpool-core",
  "moonpool-sim",
  "moonpool-walk",
+ "rustls",
  "socket2",
  "sozu-command-lib",
  "sozu-lib",

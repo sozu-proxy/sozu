@@ -15,7 +15,9 @@ use moonpool_core::{LocalNetworkProvider, LocalTcpListener, Providers, TokioProv
 use socket2::{Domain, SockRef, Socket, Type};
 use sozu_command_lib::{
     channel::Channel,
-    proto::command::{ResponseStatus, WorkerRequest, WorkerResponse, request::RequestType},
+    proto::command::{
+        ListenerType, ResponseStatus, WorkerRequest, WorkerResponse, request::RequestType,
+    },
     ready::Ready,
     scm_socket::{Listeners, ScmSocket},
 };
@@ -106,9 +108,11 @@ impl Worker {
         let its_scm = ScmSocket::new(its_scm.into_raw_fd()).expect("a socket");
         let mut listeners = Listeners::default();
         let inherited = vec![(places.front.into(), front.as_raw_fd())];
-        match scenario.traffic.is_http() {
-            true => listeners.http = inherited,
-            false => listeners.tcp = inherited,
+        match scenario.traffic.listener() {
+            ListenerType::Http => listeners.http = inherited,
+            ListenerType::Https => listeners.tls = inherited,
+            ListenerType::Tcp => listeners.tcp = inherited,
+            ListenerType::Udp => unreachable!("no scenario has it"),
         }
         scm.send_listeners(&listeners).expect("a socket to send on");
         let thread = thread::spawn(move || {

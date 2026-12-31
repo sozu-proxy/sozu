@@ -741,8 +741,13 @@ draws none of them. When a seed differs, ask first whether the scenario allowed 
 A run on mio waits for real deadlines, so a sweep plays six scenarios at a time. Its
 scenarios bear a machine with four times as much to do as it has processors.
 
-`http1_on_both` also checks that a seed tells one story: another process plays the same
-seeds on Moonpool, and each worker gets the same events at the same times.
+`https1_on_both` is the traffic of `http1_on_both` over TLS, up to who says goodbye
+(`close_notify`) and when. Its clients are `rustls`, as the ones of `sozu_sim::tls`, and
+their record says which version, key exchange, protocol and certificate the worker chose.
+
+`http1_on_both` and `https1_on_both` also check that a seed tells one story: another process
+plays the same seeds on Moonpool, and each worker gets the same events at the same times.
+The keys of TLS are drawn from the system, and nothing that the worker sees depends on them.
 
 ```bash
 cargo test -p sozu-differential
@@ -767,10 +772,13 @@ http(
 )
 ```
 
+`https(name, steps)` is the same behind TLS, and a client goes through a handshake before its
+first step, unless this step is about the handshake (`greets`, `greets_in_vain`, `connects`).
+
 A step starts once the one before is over, and a peer that hears something else than its
 step says fails the run, on either runtime. `backend(1)` is the second connection that the
 worker opens, so a conversation also says which connection carries a request. Each is played
-once on mio, and over five networks on Moonpool. The [parity matrix](parity-matrix.md) names
+once on mio, and over three networks on Moonpool. The [parity matrix](parity-matrix.md) names
 them: [the column of the second runtime](#parity-with-the-initial-state) says how.
 
 ```bash

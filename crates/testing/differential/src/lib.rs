@@ -18,6 +18,7 @@
 //! matters by itself: `tests/conversations/` holds those that the parity matrix names.
 
 mod campaign;
+mod certificates;
 pub mod conversation;
 pub mod mio;
 pub mod moonpool;
@@ -27,10 +28,11 @@ mod record;
 mod scenario;
 
 pub use campaign::{Campaign, play_conversations};
+pub use certificates::{Certificate, OTHER, SERVED};
 pub use conversation::Conversation;
 use play::{Places, World};
 pub use record::{Counters, Record};
 pub use scenario::{
-    Answer, Body, Client, End, Exchange, Expects, Fault, Framing, Host, Leave, Nap, Pace, Paces,
-    Proxied, Scenario, Talk, Timeouts, Traffic,
+    Answer, Body, Client, End, Exchange, Expects, Fault, Framing, Goodbye, Host, Leave, Nap, Pace,
+    Paces, Proxied, Scenario, Talk, Timeouts, Tls, Traffic,
 };
