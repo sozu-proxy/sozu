@@ -475,7 +475,7 @@ fn the_rpm_does_not_install_over_the_saved_state() {
 /// among the tests of a file, and this test does not say which ones it runs.
 ///
 /// TO SEE THIS RED: take the line of `events_socket_e2e` out of
-/// `.github/workflows/ci.yml`, where it was missing until 3.0.0.
+/// `.github/workflows/ci.yml`, where it was missing until 2.4.0.
 #[test]
 fn ci_runs_every_test_file_with_an_ignored_test() {
     let workflow = fs::read_to_string(repository().join(".github/workflows/ci.yml"))
