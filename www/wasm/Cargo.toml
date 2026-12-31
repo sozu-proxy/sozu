@@ -1,0 +1,27 @@
+# The code of Sōzu that runs in the page: built once into `../lib/garden.wasm`,
+# which is committed, so that the site stays plain files. `www/README.md` gives
+# the command. It is not a member of the workspace: nothing here ships with
+# Sōzu, and its features must not be unified with those of the proxy.
+[package]
+name = "sozu-garden"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+kawa = { path = "../../crates/kawa", default-features = false }
+moonpool-walk = "0.9"
+rand = { version = "0.10", default-features = false, features = ["std", "std_rng"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]

@@ -2,7 +2,7 @@
 // the places, the labels of the objects, and the dialogs.
 import { V, clamp } from './kit.js';
 import { h, icon, rich } from './dom.js';
-import { PLACES } from './places/land.js';
+import { PLACES, TRIP } from './places/land.js';
 import { METHODS, address, readRequest, summary } from './request.js';
 import { language, t } from './text.js';
 
@@ -133,24 +133,51 @@ export class Ui {
       world.places[place.id].panel(content);
       body.append(content);
     } else body.append(h('p', { class: 'text' }, t('notReady')));
-    const next = PLACES[place.n % PLACES.length];
     const n = world.features(place.id).length;
     body.append(
       h(
         'div',
         { class: 'foot' },
+        (this.next = this.#next(place)),
         h(
           'button',
           { class: 'line', type: 'button', onclick: () => this.features(place) },
           n === 1 ? t('oneFeature') : t('features', { n: n || '…' }),
         ),
-        h(
-          'button',
-          { class: 'line', type: 'button', onclick: () => world.visit(next) },
-          t('next', { place: t(`${next.id}.name`) }),
-        ),
       ),
     );
+  }
+
+  /** Where to go from here: after the request, or to the next place. */
+  #next(place) {
+    const { world } = this;
+    const go = (key, next, done) =>
+      h(
+        'button',
+        { class: `line${done ? ' chip' : ''}`, type: 'button', onclick: () => world.visit(next, done) },
+        h('span', {}, t(key, { place: t(`${next.id}.name`) })),
+      );
+    const at = TRIP.indexOf(place.id);
+    if (at >= 0 && at < TRIP.length - 1) {
+      // A request that was refused goes no further: its line is all that is left.
+      const refused = at >= 2 && (world.answer?.status ?? 200) !== 200;
+      const id = refused ? TRIP.at(-1) : TRIP[at + 1];
+      return go(
+        'follow',
+        PLACES.find(p => p.id === id),
+        () => world.places[id].play(),
+      );
+    }
+    const others = [...PLACES.slice(place.n), ...PLACES.slice(0, place.n)];
+    return go(
+      'next',
+      others.find(p => world.places[p.id]),
+    );
+  }
+  /** What became of the request changed: so did where it goes. */
+  follow() {
+    const { place } = this.world;
+    if (place && this.next?.isConnected) this.next.replaceWith((this.next = this.#next(place)));
   }
 
   #places() {

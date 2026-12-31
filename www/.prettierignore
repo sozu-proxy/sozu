@@ -1,4 +1,7 @@
 lib/
 fonts/
 data/
+wasm/
 test/router-cases.txt
+README.md
+package.json

@@ -7,6 +7,9 @@ import { C, THREE, V, curve, fuse, hash, lerp, lineMat, placed } from '../kit.js
  * where its number goes on the map, `stop` where the visitor stands (`tall`:
  * on a phone held upright), `ready` whether there is something to do there.
  */
+/** The way of a request, from the gate to the line that tells it. */
+export const TRIP = ['gate', 'river', 'rules', 'arcade', 'lanterns', 'pavilion'];
+
 export const PLACES = [
   {
     id: 'gate',
@@ -16,7 +19,13 @@ export const PLACES = [
     tall: { at: [-1.1, 41.5], y: 3, look: [-1.1, 2.1, 26] },
     ready: true,
   },
-  { id: 'river', sign: [-13.6, 4.6, 17.2], map: [-14.5, 24.5], stop: { at: [-4.4, 19.8], y: 2.6, look: [-13.6, 1.1, 16.6] } },
+  {
+    id: 'river',
+    sign: [-13.4, 4.2, 10.2],
+    map: [-14, 9.4],
+    stop: { at: [-4.4, 19.8], y: 2.6, look: [-12.6, 1.2, 11] },
+    ready: true,
+  },
   {
     id: 'rules',
     sign: [16.4, 6.6, 14.8],
@@ -25,15 +34,22 @@ export const PLACES = [
     tall: { at: [3.4, 16.2], y: 5, look: [15.6, 1.5, 14.6] },
     ready: true,
   },
-  { id: 'arcade', sign: [6.6, 4.8, -6], map: [12.6, -7.4], stop: { at: [10.9, 3.6], y: 2.4, look: [6.6, 1.6, -7] } },
-  { id: 'lanterns', sign: [4, 5, -37], map: [18.5, -40], stop: { at: [-1.6, -26], y: 2.4, look: [4.4, 1.2, -38] } },
+  { id: 'arcade', sign: [6.6, 4.8, -6], map: [12.6, -7.4], stop: { at: [10.9, 3.6], y: 2.4, look: [6.6, 1.6, -7] }, ready: true },
+  {
+    id: 'lanterns',
+    sign: [8.2, 5.2, -36],
+    map: [17.5, -39.4],
+    stop: { at: [-1.6, -26], y: 2.4, look: [8, 1, -35.4] },
+    ready: true,
+  },
   { id: 'waters', sign: [-27.5, 4.8, 14.5], map: [-31, 6], stop: { at: [-20.6, 15.2], y: 2.6, look: [-28, 0.9, 13.8] } },
   {
     id: 'pavilion',
-    sign: [27, 6.8, 1],
-    map: [31, 8.4],
-    stop: { at: [20.4, 2.8], y: 2.4, look: [27.4, 2, 0.8] },
-    tall: { at: [19.2, 3], y: 2.6, look: [27.4, 2.2, 1.2] },
+    sign: [27.2, 9.2, 0.9],
+    map: [31.6, 8.8],
+    stop: { at: [20.4, 2.8], y: 2.4, look: [27.2, 2.8, 0.9] },
+    tall: { at: [19.2, 3], y: 2.6, look: [27.2, 2.8, 0.9] },
+    ready: true,
   },
   { id: 'quay', sign: [24, 4.4, -18], map: [31, -26], stop: { at: [23.2, -9.4], y: 2.8, look: [24.6, 0.7, -19] } },
   {
@@ -44,7 +60,13 @@ export const PLACES = [
     tall: { at: [10.7, 7.6], y: 2.8, look: [1.6, 1.5, 5] },
   },
   { id: 'workshop', sign: [-22, 6.6, -28], map: [-31, -27], stop: { at: [-13.4, -25.2], y: 2.4, look: [-22, 1.8, -28] } },
-  { id: 'moon', sign: [-25, 5, -52], map: [-33.5, -52], stop: { at: [-23.4, -41.4], y: 3, look: [-25.2, 0.7, -52] } },
+  {
+    id: 'moon',
+    sign: [-25, 5, -52],
+    map: [-33.5, -52],
+    stop: { at: [-23.4, -41.4], y: 3, look: [-25.2, 0.7, -52] },
+    ready: true,
+  },
   { id: 'tomorrow', sign: [3, 7.4, -58], map: [12.5, -58], stop: { at: [2, -43.4], y: 2.6, look: [2.6, 2.2, -57] } },
   {
     id: 'hill',
@@ -170,10 +192,8 @@ const WAYS = [
 
 export const LINES = WAYS.map(([line]) => line);
 
-const FLAT = -Math.PI / 2;
-
 /** A pavilion: four posts and a roof. */
-function pavilion(k, x, z, s, rot) {
+export function pavilion(k, x, z, s, rot) {
   const roof = new THREE.ConeGeometry(4.6, 1.9, 4, 10, true);
   const p = roof.attributes.position;
   for (let i = 0; i < p.count; i++) p.setY(i, p.getY(i) + 0.5 * (1 - (p.getY(i) + 0.95) / 1.9) ** 3);
@@ -214,41 +234,6 @@ function bridge(k, x, z, rot, length) {
 }
 
 const DECOR = {
-  river(k) {
-    k.basin(-13.6, 17.6, 1.7, { h: 1, fill: 0.85 });
-    k.basin(-15.6, 13.4, 0.8, { fill: 0.7 });
-    k.basin(-14.2, 11.6, 0.7, { fill: 0.35 });
-    const bamboo = k.bamboo(-13.2, 17.4, { rot: 2.6 });
-    return t => bamboo.cycle(t, 9);
-  },
-  arcade(k) {
-    for (const [x, z, r] of [
-      [9.5, -1.5, 0.5],
-      [7.2, -5.4, 0.55],
-      [4.6, -9.2, 0.62],
-      [1.6, -12.6, 0.7],
-    ])
-      k.gate(x, z, { rot: Math.PI / 2 + r, s: 0.92, curtain: 0.5 });
-  },
-  lanterns(k) {
-    [
-      [-8, -36],
-      [-2, -38],
-      [4, -39],
-      [10, -37],
-      [16, -34],
-    ].forEach(([x, z], i) => {
-      k.river(
-        [
-          [4, -26.6],
-          [lerp(4, x, 0.5), -31],
-          [x, z + 0.9],
-        ],
-        { w: 0.55, op: 0.75 },
-      );
-      k.lantern(x, z, { s: 1.7, on: i === 3 ? 0 : 1 });
-    });
-  },
   waters(k) {
     k.river(
       [
@@ -280,26 +265,6 @@ const DECOR = {
         );
       }
     };
-  },
-  pavilion(k) {
-    pavilion(k, 27, 1, 1.15, -0.5);
-    const board = k.board({
-      at: [27.4, 2.3, 1],
-      w: 3.6,
-      h: 2,
-      rot: [0, -0.5 - Math.PI / 2 + 0.6, 0],
-      draw(g, W, H) {
-        g.fillStyle = '#cfeedd';
-        g.font = '500 46px Kode';
-        g.fillText('sozu top', 34, 70);
-        g.strokeStyle = '#74dfe6';
-        g.lineWidth = 5;
-        g.beginPath();
-        for (let i = 0; i < 60; i++) g.lineTo(34 + i * 12.4, H * 0.76 - 90 * Math.exp(-(((i - 38) / 9) ** 2)) - 30 * hash(i));
-        g.stroke();
-      },
-    });
-    board.show(1);
   },
   quay(k) {
     const deck = new THREE.Mesh(
@@ -342,15 +307,6 @@ const DECOR = {
     k.stone(-15, -29.4, 1.1, { seed: 7, ghost: true, ring: false });
     const crystal = k.crystal(-26.6, 1.2, -23.6, { s: 0.6 });
     return t => (crystal.rotation.y = t * 0.2);
-  },
-  moon(k) {
-    const [x, z] = [-25, -52];
-    k.basin(x, z, 5, { h: 0.5, fill: 0.9 });
-    const moon = new THREE.Mesh(new THREE.CircleGeometry(1.5, 40), new THREE.MeshBasicMaterial({ color: '#e6f0ea' }));
-    moon.rotation.x = FLAT;
-    moon.position.set(x + 1.7, 0.53, z - 1.6);
-    k.add(moon);
-    for (let i = 0; i < 5; i++) k.stone(x - 2.9 + i * 0.95, z + 1.9 - 0.5 * (i % 2), 0.34, { seed: i, ghost: true, ring: false });
   },
   tomorrow(k) {
     const z = -56;
