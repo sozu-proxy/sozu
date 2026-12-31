@@ -557,7 +557,7 @@ Each harness is one file of `crates/testing/sim/tests/`, and one campaign:
 | `websocket_pipe_walk` | `WEBSOCKET_PIPE` | WebSocket sessions, in the clear and behind TLS: `Mux`, which lets an upgrade pass, `Pipe`, which takes its connections over, and `FrontRustls` | 1000 × 400 |
 | `session_start_walk` | `SESSION_START` | the beginning of HTTP and HTTPS sessions, from the accept to the first answer, and the proxies that hold them, `HttpProxy` and `HttpsProxy`: the PROXY header, the handshake of TLS, a TLS connection that breaks, the bytes that tell HTTP/2 from HTTP/1.1, and `request_timeout` | 1000 × 300 |
 | `main_process_simulation` | `MAIN_PROCESS` | the whole main process, `CommandHub`, between its clients and simulated workers: orders, saved states, upgrades, stops and restarts, and what the audit trail says of them | 256 × 400 |
-| `http_session_sim` | `HTTP_SESSION` | whole HTTP sessions, `Mux`: clients and backends that speak HTTP/1.1 or HTTP/2, whose requests, answers, windows, resets, silences and departures may cross at any byte, and whose heads may be longer than a buffer | 256 × 400 |
+| `http_session_sim` | `HTTP_SESSION` | whole HTTP sessions, `Mux`: clients and backends that speak HTTP/1.1 or HTTP/2, whose requests, answers, windows, resets, silences and departures may cross at any byte, and whose heads may be longer than a buffer, on a whole worker that may be full | 256 × 400 |
 
 What they share is the library of the crate, `crates/testing/sim/src/`: the
 variables of §3, the swarm draw, the registry of known seeds, the verdict, a pair
@@ -662,6 +662,17 @@ an alert, anywhere up to the answer: that has to close the session at once.
 
 All three also tell the worker to stop (`EventLoop::stop`) in the middle of a header, a
 handshake, a connect, an upgrade or a tunnel.
+
+These three harnesses look at a session after every call, so they need a loop of their
+own. `http_session_sim.rs` looks at what the clients and the backends see, and runs the
+worker of production: `Worker` (`crates/testing/sim/src/worker.rs`) holds a
+`sozu_lib::server::Worker` whose runtime is in memory
+(`crates/testing/sim/src/runtime.rs`). The harness plays its main process, which sends
+the clusters and the backends as orders on the command channel and checks each answer.
+The worker accepts its clients itself, so some wait at the door of a full worker, some are
+let go, and others lose their session to make room. The harness reads in the counters how
+many were, and accepts no more than that. Take this worker for a new harness, unless it
+has to see a session between two calls.
 
 ### A worker on Moonpool
 

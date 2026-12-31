@@ -145,6 +145,14 @@ pub struct ConnectionView {
     pub ending: Option<Ending>,
 }
 
+impl ConnectionView {
+    /// Whether it is a client without a session: it waits in the queue of a listener, or
+    /// the worker accepted it and keeps it in its own queue until there is room.
+    pub fn is_outside(&self) -> bool {
+        self.queued || (!self.dialed && self.held && self.token.is_none())
+    }
+}
+
 /// What a harness can see of a listener that is open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListenerView {

@@ -1,9 +1,11 @@
 //! Whole HTTP sessions, between clients and backends that do anything HTTP allows.
 //!
 //! The worker of `sozu_sim::worker` serves simulated clients and dials simulated
-//! backends. Everything between the two is the code of a real worker: `HttpSession` from
-//! the first byte of a client, `Mux`, its router, its connections and its deadlines, on
-//! an event loop that takes the same steps, over sockets that give their events as Linux
+//! backends. Everything between the two is the code of a real worker, which is
+//! `sozu_lib::server::Worker` itself: its turns, its accept queue and the sessions that it
+//! closes to make room, the orders that it reads from its main process, then
+//! `HttpSession` from the first byte of a client, `Mux`, its router, its connections and
+//! its deadlines. Only its sockets are simulated, and they give their events as Linux
 //! does. Each client and each cluster speaks HTTP/1.1 or HTTP/2. A seed runs one worker
 //! after the other, and each has its own limits, timeouts and peers.
 //!
@@ -21,7 +23,8 @@
 //! asked. Everything else that a client can see needs an [`Excuse`], and that is
 //! something that a peer or the network did: a client that went silent, a backend that
 //! died before the end of its answer. The model knows nothing of streams or of
-//! readiness, and one thing of buffers: a head is as long as one at most.
+//! readiness, and two things of buffers: a head is as long as one at most, and a client
+//! that never spoke gives those that it holds to a request that lacks one.
 //!
 //! # What it holds the worker to
 //!
@@ -31,6 +34,9 @@
 //! - A session that can move does: once everybody cooperates, every request ends
 //!   without any time passing ([`Harness::settle`]). It does not run for nothing
 //!   either.
+//! - A client waits at the door only while the worker is full, and can close nobody who
+//!   never spoke. The worker closes a session, or a connection that it had no room for,
+//!   as many times as it says so ([`World::makes_room`]).
 //! - A request reaches a second backend only if the first cannot have acted on it.
 //! - A connection to a backend carries a second request only when nothing is left of
 //!   the first.
@@ -63,6 +69,7 @@ use sozu_command_lib::{
         RulePosition, SocketAddress,
     },
 };
+use sozu_lib::admission::GATE_LOOK_DELAY;
 use sozu_sim::{
     Campaign, Grammar, Run, SwarmConfig,
     http1::Kind,
@@ -207,8 +214,6 @@ enum Action {
     OpenWindow,
     /// A peer changes a setting, or asks whether the worker is there.
     Chat,
-    /// The worker closes the session that has been quiet for the longest.
-    Evict,
     /// A backend leaves the configuration.
     RemoveBackend,
     /// One that left comes back.
@@ -258,10 +263,10 @@ enum Place {
     Answer,
 }
 
-impl Grammar<41> for Action {
+impl Grammar<40> for Action {
     const SIM: &'static str = "http_session";
     const MANDATORY: usize = 9;
-    const TABLE: [(Self, u32); 41] = [
+    const TABLE: [(Self, u32); 40] = [
         (Action::Turn, 30),
         (Action::Settle, 2),
         (Action::Connect, 3),
@@ -300,7 +305,6 @@ impl Grammar<41> for Action {
         (Action::Route, 1),
         (Action::OpenWindow, 6),
         (Action::Chat, 2),
-        (Action::Evict, 1),
         (Action::RemoveBackend, 1),
         (Action::AddBackend, 1),
     ];
@@ -369,6 +373,9 @@ struct Exchange {
     unreachable: BTreeSet<SocketAddr>,
     got: Got,
     excuses: BTreeSet<Excuse>,
+    /// The clients that have said nothing and held buffers since before the worker read it.
+    /// The worker closes them before it refuses a request for want of a buffer.
+    silent_holders: BTreeSet<ConnectionId>,
     /// The worker had the whole answer when everybody went silent. It waits for the client,
     /// so nothing may take its place.
     in_hand: bool,
@@ -463,7 +470,7 @@ enum Excuse {
     NoBackend,
     /// Nobody said anything for as long as a timeout.
     Silence,
-    /// The worker closed its session to make room.
+    /// The worker closed its session to make room, or had no room for it.
     Evicted,
     /// The worker stops, and did not hold the request yet.
     Stopping,
@@ -705,7 +712,7 @@ impl Exchange {
                 excused(Excuse::BackendFailed)
                     || excused(Excuse::NoBackend)
                     || silence
-                    || excused(Excuse::NoBuffer)
+                    || (excused(Excuse::NoBuffer) && self.silent_holders.is_empty())
                     || self.is_given_up()
             }
             _ => false,
@@ -834,6 +841,8 @@ struct Client {
     sent: usize,
     /// How much it receives at once until everybody cooperates, at most.
     gulp: usize,
+    /// It connects, and never says anything.
+    shy: bool,
     /// Nothing more is asked on it.
     closing: bool,
     /// The last stream that the worker says it looks at, over HTTP/2.
@@ -864,6 +873,8 @@ struct Client {
     served: bool,
     /// The worker closed its session to make room.
     evicted: bool,
+    /// For how long it has been outside while the worker had room.
+    outside: Duration,
     /// How things stood when the worker let go of the connection, once it did.
     parting: Option<Parting>,
 }
@@ -1098,12 +1109,16 @@ struct World {
     congested: bool,
     /// How many clients there are at once, at most. More happens to each when they are few.
     crowd: usize,
+    /// How often a client connects without a word.
+    shyness: f64,
     twists: BTreeSet<Twist>,
     exchanges: Vec<Exchange>,
     clients: Vec<Client>,
     links: BTreeMap<ConnectionId, Link>,
     /// The connections as the last turn of the worker found them.
     before: Rc<BTreeMap<ConnectionId, ConnectionView>>,
+    /// Whether that turn is not over, and the peers move in the middle of it.
+    interrupts: bool,
     /// How long the connections that nobody answered have waited.
     dialing: BTreeMap<ConnectionId, Duration>,
     /// The backends that refused a connection, and how long ago.
@@ -1116,10 +1131,12 @@ struct World {
     /// The backends that are out of the configuration.
     removed: BTreeSet<SocketAddr>,
     retired: BTreeMap<ConnectionId, Retired>,
+    /// The clients that held buffers without a word when the last turn of the worker ended.
+    silent_holders: BTreeSet<ConnectionId>,
     /// How long ago the worker was told to stop.
     stopping: Option<Duration>,
     /// What the peers may do.
-    swarm: SwarmConfig<Action, 41>,
+    swarm: SwarmConfig<Action, 40>,
     /// How likely one of them is to move at each call that the worker makes to the network.
     haste: f64,
     /// What they do then.
@@ -1409,6 +1426,7 @@ impl World {
             shut: None,
             asked: Duration::ZERO,
             answered: Duration::ZERO,
+            silent_holders: BTreeSet::new(),
             refused: false,
             unended: false,
             crowded: false,
@@ -1420,7 +1438,15 @@ impl World {
 /// The clients.
 impl World {
     fn connects(&mut self, id: ConnectionId, version: Version) {
-        log!(self, "client {} connects, {version:?}", self.clients.len());
+        let shy = self.random.random_bool(self.shyness);
+        // What nobody says is in no version.
+        let version = if shy { Version::Http1 } else { version };
+        let manner = if shy { ", and says nothing" } else { "" };
+        log!(
+            self,
+            "client {} connects, {version:?}{manner}",
+            self.clients.len()
+        );
         self.network.set_send_buffer(id, self.to_clients);
         self.clients.push(Client {
             id,
@@ -1437,6 +1463,7 @@ impl World {
                 true => self.pick(&[0, 100, 3000, 20_000]).expect("one of them"),
                 false => self.gulp(),
             },
+            shy,
             closing: false,
             told: None,
             broken: None,
@@ -1451,6 +1478,7 @@ impl World {
             unsettled: Duration::ZERO,
             served: false,
             evicted: false,
+            outside: Duration::ZERO,
             parting: None,
         });
     }
@@ -1476,7 +1504,7 @@ impl World {
                 Version::Http1 => client.held.is_empty(),
                 Version::Http2 => client.streams.len() < 12,
             };
-            room && !client.closing
+            room && !client.closing && !client.shy
         });
         clients
     }
@@ -1563,7 +1591,14 @@ impl World {
         self.served(reached.map(|exchange| exchange.client).collect())
     }
 
-    /// Those of these clients that the worker still serves.
+    /// Whether the worker took a client in, and did not close its connection since. Before
+    /// that the client waits in the queue of the listener, and no deadline runs.
+    fn is_served(&self, client: ConnectionId) -> bool {
+        let view = self.network.connection(client);
+        view.held && !view.is_outside()
+    }
+
+    /// Those of these clients that the worker still serves, or will once it lets them in.
     fn served(&self, mut clients: BTreeSet<usize>) -> BTreeSet<usize> {
         clients.retain(|client| self.network.connection(self.clients[*client].id).held);
         clients
@@ -1906,6 +1941,10 @@ impl World {
                         0
                     }
                     None => {
+                        if self.interrupts {
+                            // The worker may have closed them in this turn.
+                            exchange.silent_holders.clear();
+                        }
                         exchange.check_default_answer(id, own, streams, flood.is_some());
                         if own == 507
                             && !exchange.excuses.contains(&Excuse::LongAnswer)
@@ -3120,7 +3159,9 @@ impl World {
         clients.retain(|client| {
             let client = &self.clients[*client];
             let knows = client.left || client.ended;
-            (client.left || client.gulp > 0) && self.is_reached(client.id, knows)
+            // Why the worker let it go is known once the turn is over ([`Self::makes_room`]).
+            let settled = !self.interrupts || self.network.connection(client.id).held;
+            settled && (client.left || client.gulp > 0) && self.is_reached(client.id, knows)
         });
         clients
     }
@@ -3160,9 +3201,7 @@ impl World {
             Action::BackendSends => !self.speaking_links().is_empty(),
             Action::BackendReceives => !self.reached_links().is_empty(),
             Action::Next(twist) => !self.twists.contains(&twist),
-            Action::ClientLeaves | Action::ClientEnds | Action::Evict => {
-                !self.present_clients().is_empty()
-            }
+            Action::ClientLeaves | Action::ClientEnds => !self.present_clients().is_empty(),
             Action::ClientCancels | Action::ClientBreaks => {
                 let mut clients = self.present_clients().into_iter();
                 clients.any(|client| self.clients[client].version == Version::Http2)
@@ -3187,7 +3226,6 @@ impl World {
             | Action::Rush(_)
             | Action::Connect
             | Action::Sleep
-            | Action::Evict
             | Action::RemoveBackend
             | Action::AddBackend => unreachable!("the harness does it"),
             Action::Next(twist) => {
@@ -3362,7 +3400,9 @@ impl World {
         };
         if let Some(action) = action.filter(|action| self.swarm.is_enabled(*action)) {
             log!(self, "meanwhile, {action:?}");
+            self.interrupts = true;
             self.act(action);
+            self.interrupts = false;
             assert_reachable!("the peers move while the worker works");
         }
     }
@@ -3385,13 +3425,33 @@ impl World {
         }
     }
 
-    /// The worker may have closed the session of one of these clients to make room.
-    fn evicts(&mut self, mut clients: BTreeSet<usize>) {
-        let still = self.served(clients.clone());
-        clients.retain(|client| !still.contains(client));
-        assert_sometimes!(!clients.is_empty(), "a session is closed to make room");
-        for number in clients {
-            log!(self, "client {number} is evicted");
+    /// In its last turn the worker closed the sessions of `evicted` clients to make room,
+    /// and let `refused` others go that it had no room for.
+    fn makes_room(&mut self, evicted: usize, refused: usize) {
+        let before = Rc::clone(&self.before);
+        let mut gone: Vec<usize> = (0..self.clients.len()).collect();
+        gone.retain(|client| {
+            let id = self.clients[*client].id;
+            before.get(&id).is_some_and(|view| view.held) && !self.network.connection(id).held
+        });
+        let unheard = |client: &usize| {
+            let view = self.network.connection(self.clients[*client].id);
+            (view.read, view.written) == (0, 0)
+        };
+        // Those that said something make room only where the worker may close them for that.
+        let silent = refused + if self.limits.evicts { 0 } else { evicted };
+        assert!(
+            gone.len() >= evicted + refused
+                && gone.iter().filter(|client| unheard(client)).count() >= silent,
+            "{evicted} sessions and {refused} connections make room, not {gone:?}"
+        );
+        assert_sometimes!(evicted > 0, "a session is closed to make room");
+        assert_sometimes!(refused > 0, "a client finds no room");
+        if evicted == 0 {
+            gone.retain(|client| refused > 0 && unheard(client));
+        }
+        for number in gone {
+            log!(self, "client {number} makes room");
             let client = &mut self.clients[number];
             (client.evicted, client.closing) = (true, true);
             for id in client.streams.values() {
@@ -3444,9 +3504,10 @@ impl World {
             }
         }
         // Once the worker has closed a connection, no time that passes explains why.
+        let served = self.clients.iter().map(|client| self.is_served(client.id));
+        let served: Vec<bool> = served.collect();
         for exchange in &mut self.exchanges {
-            let client = self.clients[exchange.client].id;
-            if self.network.connection(client).held {
+            if served[exchange.client] {
                 exchange.quiet += time;
                 exchange.asked += time;
                 exchange.answered += time;
@@ -3458,7 +3519,11 @@ impl World {
             // An opening that came, and that the worker does not read, is no fault of the
             // client.
             let come = view.read + view.unread;
-            for (stream, id) in client.streams.iter().filter(|_| view.held) {
+            for (stream, id) in client
+                .streams
+                .iter()
+                .filter(|_| view.held && !view.is_outside())
+            {
                 if let Some((shut, _)) = &mut self.exchanges[*id].shut
                     && client.window(*stream, come) == 0
                 {
@@ -3468,7 +3533,7 @@ impl World {
         }
         for (number, client) in self.clients.iter_mut().enumerate() {
             let view = self.network.connection(client.id);
-            if !view.held {
+            if !view.held || view.is_outside() {
                 continue;
             }
             client.work.time_passes(time);
@@ -3543,7 +3608,7 @@ impl World {
         for id in 0..self.exchanges.len() {
             let exchange = &self.exchanges[id];
             let client = &self.clients[exchange.client];
-            if !self.network.connection(client.id).held {
+            if !self.is_served(client.id) {
                 continue;
             }
             let dialed = exchange.cluster.is_some_and(|it| overdue.contains(&it));
@@ -3749,6 +3814,9 @@ impl World {
     fn check_ends(&self) {
         for (number, client) in self.clients.iter().enumerate() {
             let connection = self.network.connection(client.id);
+            if connection.is_outside() {
+                continue;
+            }
             let ends = client.awaits();
             let ends = ends.map(|(it, id)| self.exchanges[id].whole_at(client.peer.end_of(it)));
             let mut whole = ends.flatten().filter(|end| *end <= client.sent);
@@ -3802,7 +3870,9 @@ impl Harness {
         let network = SimNetwork::new(to_backends, received);
         // A buffer of a worker that speaks HTTP/2 holds a whole frame.
         let http2 = random.random_bool(0.9);
-        config.h2c_prior_knowledge = Some(http2);
+        // Or it speaks it to its backends only, and then takes the buffers of a client
+        // before its first word.
+        config.h2c_prior_knowledge = Some(http2 && random.random_bool(0.8));
         let version = || match http2 && random.random_bool(0.5) {
             true => Version::Http2,
             false => Version::Http1,
@@ -3813,11 +3883,12 @@ impl Harness {
             buffers: pick(&[8, ENOUGH_BUFFERS, ENOUGH_BUFFERS, ENOUGH_BUFFERS]),
             // Of which the pool makes no more.
             buffer_size: if http2 { 16_400 } else { 4096 },
-            connections: 50,
+            connections: pick(&[4, 50, 50, 50]),
+            evicts: random.random_bool(0.5),
             connections_per_ip: pick(&[0, 0, 1, 2]) as u64,
         };
         let seed = current_sim_seed();
-        let mut worker = Worker::new(network.clone(), config.clone(), limits.clone(), seed);
+        let worker = Worker::new(network.clone(), config.clone(), limits.clone(), seed);
         // An empty value hides the field.
         let edits = [(ADDED, "sozu"), (HIDDEN, "")].into_iter();
         let edits = edits.map(|(name, value)| Header {
@@ -3859,12 +3930,14 @@ impl Harness {
             largest: (to_backends.min(to_clients).min(received) * 20).clamp(20_000, 1_000_000),
             slowness: [0.0, 0.0, 0.2, 0.5][random.random_range(0..4)],
             congested,
-            crowd: pick(&[1, 2, 4, 50]),
+            crowd: pick(&[1, 2, 6, 50]),
+            shyness: [0.0, 0.0, 0.3, 0.6][random.random_range(0..4)],
             twists: BTreeSet::new(),
             exchanges: Vec::new(),
             clients: Vec::new(),
             links: BTreeMap::new(),
             before: Rc::default(),
+            interrupts: false,
             dialing: BTreeMap::new(),
             refusals: BTreeMap::new(),
             limits: limits.clone(),
@@ -3872,6 +3945,7 @@ impl Harness {
             lost: BTreeSet::new(),
             removed: BTreeSet::new(),
             retired: BTreeMap::new(),
+            silent_holders: BTreeSet::new(),
             stopping: None,
             swarm,
             haste: [0.0, 0.0, 0.05, 0.3][random.random_range(0..4)],
@@ -3919,20 +3993,13 @@ impl Harness {
                     // The next deadline comes, and no other.
                     _ => {
                         self.run_dry();
-                        self.worker.event_loop().wait(Duration::from_secs(70))
+                        self.worker.wait(Duration::from_secs(70))
                     }
                 };
                 self.sleep(time);
                 if ctx.random().random_bool(0.3) {
                     self.clients_listen();
                 }
-            }
-            Action::Evict => {
-                let world = self.world.borrow();
-                let served = world.served((0..world.clients.len()).collect());
-                drop(world);
-                self.worker.evict();
-                self.world.borrow_mut().evicts(served);
             }
             Action::RemoveBackend | Action::AddBackend => {
                 let mut world = self.world.borrow_mut();
@@ -3964,11 +4031,12 @@ impl Harness {
         drop(world);
         let port = 1000 + self.world.borrow().clients.len();
         let peer = SocketAddr::from((CLIENT, port as u16));
-        let version = match self.world.borrow().http2 && ctx.random().random_bool(0.5) {
+        let http2 = self.world.borrow().config.h2c_prior_knowledge == Some(true);
+        let version = match http2 && ctx.random().random_bool(0.5) {
             true => Version::Http2,
             false => Version::Http1,
         };
-        if let Some(id) = self.worker.accept(peer) {
+        if let Some(id) = self.worker.connect(peer) {
             self.world.borrow_mut().connects(id, version);
         }
     }
@@ -3990,8 +4058,19 @@ impl Harness {
             spent.map(|(id, _)| (*id, written(&world, *id))).collect();
         drop(world);
 
+        let for_want_of_room = || {
+            let refused = ["listener.connection_capped", "accept_queue.timeout"];
+            let refused: i64 = refused.map(|it| self.worker.count(it)).iter().sum();
+            (self.worker.count("sessions.evicted"), refused)
+        };
+        let (evicted, refused) = for_want_of_room();
         let was_busy = self.worker.turn();
+        let (evicted, refused) = (
+            for_want_of_room().0 - evicted,
+            for_want_of_room().1 - refused,
+        );
         let world = &mut *self.world.borrow_mut();
+        world.makes_room(evicted as usize, refused as usize);
         if was_busy {
             log!(world, "turn");
         }
@@ -4011,12 +4090,23 @@ impl Harness {
             self.worker.buffers_in_use(),
             "the sessions do not hold what they say"
         );
+        // A worker that stops closes nobody to make room.
+        let holders = world.clients.iter().map(|client| client.id);
+        let holders = holders.filter(|_| world.stopping.is_none());
+        let holders = holders.filter(|id| self.worker.is_silent_holder(*id));
+        let holders: BTreeSet<ConnectionId> = holders.collect();
         for exchange in &mut world.exchanges {
             let client = world.clients[exchange.client].id;
             let known = before.get(&client).map_or(0, |view| view.read);
             let read = world.network.connection(client).read;
+            exchange.silent_holders.retain(|id| holders.contains(id));
             if known < exchange.head.end && exchange.head.end <= read {
                 exchange.asked = Duration::ZERO;
+                exchange.silent_holders = world
+                    .silent_holders
+                    .intersection(&holders)
+                    .copied()
+                    .collect();
                 if !exchange.refused {
                     exchange.quiet = Duration::ZERO;
                 }
@@ -4030,6 +4120,7 @@ impl Harness {
                 exchange.answered = Duration::ZERO;
             }
         }
+        world.silent_holders = holders;
         for client in &world.clients {
             let known = before.get(&client.id).map_or(0, |view| view.read);
             let read = world.network.connection(client.id).read;
@@ -4133,12 +4224,33 @@ impl Harness {
         self.run_dry();
         let mut left = time;
         while !left.is_zero() {
-            let step = self.worker.event_loop().wait(left);
-            self.worker.event_loop().advance(step);
+            let step = self.worker.wait(left);
+            self.worker.advance(step);
             self.world.borrow_mut().time_passes(step);
+            self.clients_queue(step);
             left -= step;
             self.run_dry();
             self.world.borrow().check_deadlines();
+        }
+    }
+
+    /// A worker that has room looks at the queue of its listener, and at its own, once in a
+    /// while, whatever closed the door.
+    fn clients_queue(&mut self, time: Duration) {
+        let has_room = self.worker.has_room();
+        let world = &mut *self.world.borrow_mut();
+        for (number, client) in world.clients.iter_mut().enumerate() {
+            let outside = world.network.connection(client.id).is_outside();
+            client.outside = match outside && has_room {
+                true => client.outside + time,
+                false => Duration::ZERO,
+            };
+            assert!(
+                client.outside <= GATE_LOOK_DELAY + TICK,
+                "client {number} is left outside for {:?}, and there is room",
+                client.outside
+            );
+            assert_sometimes!(outside, "a client waits until there is room");
         }
     }
 
@@ -4202,6 +4314,9 @@ impl Harness {
         let world = self.world.borrow();
         let connection = |id| world.network.connection(id);
         for (number, client) in world.clients.iter().enumerate() {
+            if connection(client.id).is_outside() {
+                continue;
+            }
             if let Some(oldest) = client.streams.values().next() {
                 panic!(
                     "client {number} waits for ever for the answer to {oldest}: {:?}",
@@ -4309,7 +4424,8 @@ impl Harness {
                     self.settle();
                     self.sleep(TICK * 2);
                 }
-                assert_eq!(self.worker.sessions(), (0, 0), "the worker never stops");
+                assert_eq!(self.worker.sessions(), (0, 0), "a session holds the stop");
+                assert!(self.worker.is_over(), "it holds nobody, and goes on");
             }
             Finale::Silence => {}
         }
@@ -4326,7 +4442,7 @@ impl Harness {
         let left = self.worker.sessions();
         assert_eq!(left, (0, 0), "sessions are left: {connections:?}");
         assert_eq!(self.worker.buffers_in_use(), 0, "buffers are left");
-        self.worker.event_loop().check_timers();
+        self.worker.check_nothing_waits();
         assert_eq!(self.worker.count("http.infinite_loop.error"), 0);
         for backends in self.worker.backends().borrow().backends.values() {
             for backend in backends.backends() {

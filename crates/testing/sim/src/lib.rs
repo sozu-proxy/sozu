@@ -16,8 +16,9 @@
 //!   first two have in common, and [`draft`] draws some for either;
 //! - [`net`] is a network whose sockets and epoll answer like Linux's, for a core
 //!   that holds its connections;
-//! - [`event_loop`] drives whole sessions over that network, as a worker does, and
-//!   [`worker`] is one that serves an HTTP listener from that loop;
+//! - [`event_loop`] drives whole sessions over that network, as a worker does, for a
+//!   harness that looks at each of their steps, and [`worker`] is a whole worker over the
+//!   same network ([`runtime`]);
 //! - [`peer`] is one side of a connection that speaks HTTP/1.1 or HTTP/2: the clients
 //!   and the backends of such a worker;
 //! - [`opening`] is what a client sends before its own bytes, and [`tls`] both ends of
@@ -41,6 +42,7 @@ pub mod net;
 pub mod opening;
 pub mod peer;
 mod registry;
+pub mod runtime;
 mod socket;
 mod speech;
 mod swarm;
