@@ -40,9 +40,9 @@ of the second runtime.
 | [TCP](#tcp) | 8 | 179 | 37 | 6 |  | 5 | 1 | 2 |
 | [PROXY protocol](#proxy-protocol) | 6 | 43 | 8 |  | 1 | 5 | 1 |  |
 | [UDP](#udp) | 9 | 78 | 18 | 7 | 1 |  |  |  |
-| [Admission, limits and timers](#admission-limits-and-timers) | 8 | 55 | 16 |  | 2 |  |  |  |
-| [Listeners and shutdown](#listeners-and-shutdown) | 8 | 128 | 38 |  | 1 |  |  |  |
-| [Metrics](#metrics) | 9 | 69 | 15 | 5 | 2 |  |  |  |
+| [Admission, limits and timers](#admission-limits-and-timers) | 8 | 55 | 16 |  | 2 | 7 | 1 |  |
+| [Listeners and shutdown](#listeners-and-shutdown) | 8 | 128 | 38 |  | 1 | 6 | 2 |  |
+| [Metrics](#metrics) | 9 | 69 | 15 | 5 | 2 | 1 | 7 | 1 |
 | [Logs](#logs) | 6 | 43 | 3 |  | 1 |  |  |  |
 | [HTTP/1, reading requests](#http1-reading-requests) | 31 | 31 | 16 |  | 4 | 8 | 23 |  |
 | [HTTP/1, reading responses](#http1-reading-responses) | 17 | 7 | 18 |  | 2 | 14 | 3 |  |
@@ -82,7 +82,7 @@ of the second runtime.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |  |  |  |
 | [Real services](#real-services) | 3 |  | 10 |  |  |  |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |  |  |  |
-| **Distinct tests** | 1381 | 3458 | 955 | 45 | | 340 | 568 | 3 |
+| **Distinct tests** | 1381 | 3458 | 955 | 45 | | 354 | 578 | 4 |
 
 ## Configuration file
 
@@ -465,47 +465,47 @@ Flows between clients and backends: admission, affinity, expiry, limits, and the
 
 Which connection a worker takes, which one it closes to make room, and when a deadline fires.
 
-| Behaviour | Unit | E2E | Simulation | Fuzz |
-|---|--:|--:|--:|--:|
-| The accept gate closes when a resource runs out, and reopens once it is back<br><sub>`sozu_lib::server::accept_ready_tests::*`</sub><br><sub>`sozu_lib::server::tests::*gate*`</sub><br><sub>`sozu_lib::http::tests::an_accept_refused_for_buffers_*`</sub><br><sub>`sozu_e2e::tests::tests::test_max_connections`</sub> | 15 | 1 |  |  |
-| At the connection cap or with a dry pool, silent connections make room, oldest first<br><sub>`sozu_lib::server::silent_connection_tests::*`</sub><br><sub>`sozu_lib::server::eviction_tests::*`</sub><br><sub>`sozu_lib::frontend_silence_tests::*`</sub><br><sub>`sozu_e2e::tests::silent_connection_tests::*`</sub><br><sub>`sozu_e2e::tests::eviction_tests::*`</sub> | 15 | 8 |  |  |
-| Nobody waits while a worker has room, or may close sessions to make some<br><sub>**Gap:** No test of the initial state. The simulation `admission_walk` proves it since.</sub> |  |  |  |  |
-| A client already accepted finds the buffers it needs while silent connections hold some<br><sub>**Gap:** No test of the initial state. `silent_connection_tests::*` came with the fix, and the simulation `admission_walk` after it.</sub> |  |  |  |  |
-| A source holds no more connections to a cluster than its limit, and is told so<br><sub>`sozu_lib::server::tests::*`</sub><br><sub>`sozu_e2e::tests::cluster_ip_limit_tests::*`</sub><br><sub>`sozu_e2e::tests::tcp_sni_tests::test_tcp_sni_per_ip_limiter_*`</sub> | 6 | 7 |  |  |
-| The timer wheel fires each deadline once, up to half a tick early, never for a successor<br><sub>`sozu_lib::timer::test::*`</sub> | 11 |  |  |  |
-| An event reaches the session it was meant for, and a yielded session is resumed without one<br><sub>`sozu_lib::readiness_tests::*`</sub><br><sub>`sozu_lib::server::event_owner_tests::*`</sub><br><sub>`sozu_lib::server::yielded_sessions_tests::*`</sub> | 6 |  |  |  |
-| Accepted connections are counted per source network, within a fixed number of buckets<br><sub>`sozu_lib::server::accept_telemetry_tests::*`</sub> | 4 |  |  |  |
+| Behaviour | Unit | E2E | Simulation | Fuzz | Moonpool |
+|---|--:|--:|--:|--:|--:|
+| The accept gate closes when a resource runs out, and reopens once it is back<br><sub>`sozu_lib::server::accept_ready_tests::*`</sub><br><sub>`sozu_lib::server::tests::*gate*`</sub><br><sub>`sozu_lib::http::tests::an_accept_refused_for_buffers_*`</sub><br><sub>`sozu_e2e::tests::tests::test_max_connections`</sub><br><sub>On both runtimes: worker_that_is_full, worker_without_a_buffer</sub> | 15 | 1 |  |  | played |
+| At the connection cap or with a dry pool, silent connections make room, oldest first<br><sub>`sozu_lib::server::silent_connection_tests::*`</sub><br><sub>`sozu_lib::server::eviction_tests::*`</sub><br><sub>`sozu_lib::frontend_silence_tests::*`</sub><br><sub>`sozu_e2e::tests::silent_connection_tests::*`</sub><br><sub>`sozu_e2e::tests::eviction_tests::*`</sub><br><sub>On both runtimes: silent_connections_that_make_room, connection_that_rests_and_makes_room</sub> | 15 | 8 |  |  | played |
+| Nobody waits while a worker has room, or may close sessions to make some<br><sub>**Gap:** No test of the initial state. The simulation `admission_walk` proves it since.</sub><br><sub>On both runtimes: clients_that_wait_outside_a_full_worker</sub> |  |  |  |  | played |
+| A client already accepted finds the buffers it needs while silent connections hold some<br><sub>**Gap:** No test of the initial state. `silent_connection_tests::*` came with the fix, and the simulation `admission_walk` after it.</sub><br><sub>On both runtimes: clients_that_give_their_buffers</sub> |  |  |  |  | played |
+| A source holds no more connections to a cluster than its limit, and is told so<br><sub>`sozu_lib::server::tests::*`</sub><br><sub>`sozu_e2e::tests::cluster_ip_limit_tests::*`</sub><br><sub>`sozu_e2e::tests::tcp_sni_tests::test_tcp_sni_per_ip_limiter_*`</sub><br><sub>On both runtimes: source_that_has_its_connection, tcp_source_that_has_its_connection</sub> | 6 | 7 |  |  | played |
+| The timer wheel fires each deadline once, up to half a tick early, never for a successor<br><sub>`sozu_lib::timer::test::*`</sub><br><sub>On both runtimes: client_that_sends_nothing, back_timeout_between_two_requests</sub> | 11 |  |  |  | played |
+| An event reaches the session it was meant for, and a yielded session is resumed without one<br><sub>`sozu_lib::readiness_tests::*`</sub><br><sub>`sozu_lib::server::event_owner_tests::*`</sub><br><sub>`sozu_lib::server::yielded_sessions_tests::*`</sub><br><sub>On both runtimes: sessions_that_take_the_place_of_others, clients_that_connect_and_leave</sub> | 6 |  |  |  | played |
+| Accepted connections are counted per source network, within a fixed number of buckets<br><sub>`sozu_lib::server::accept_telemetry_tests::*`</sub> | 4 |  |  |  | core |
 
 ## Listeners and shutdown
 
 Adding, patching, stopping and draining, without a request lost or a socket leaked.
 
-| Behaviour | Unit | E2E | Simulation | Fuzz |
-|---|--:|--:|--:|--:|
-| A listener can be added, activated, stopped, removed and activated again<br><sub>`sozu_lib::server::listener_lifecycle_tests::*`</sub><br><sub>`sozu_e2e::tests::listener_reactivation_tests::*`</sub> | 26 | 5 |  |  |
-| A listener added next to another takes over its frontends, answers and certificates<br><sub>`sozu_lib::http::listener_sibling_tests::*`</sub><br><sub>`sozu_lib::https::listener_sibling_tests::*`</sub><br><sub>`sozu_e2e::tests::tests::test_listener_added_on_an_interface_serves_existing_frontends`</sub> | 39 | 1 |  |  |
-| A patch changes the fields it names, on a live listener, or changes nothing<br><sub>`sozu_lib::http::tests::*patch*`</sub><br><sub>`sozu_lib::http::tests::a_listener_answers_reload_*`</sub><br><sub>`sozu_lib::https::listener_sibling_tests::*patch*`</sub><br><sub>`sozu_e2e::tests::listener_update_tests::*`</sub> | 8 | 16 |  |  |
-| A listener rejects a setting it does not know, and maps every knob to its own effect<br><sub>`sozu_lib::http::tests::*`</sub><br><sub>`sozu_lib::https::tests::*`</sub> | 47 |  |  |  |
-| A soft stop lets sessions finish until the deadline, a hard stop does not<br><sub>`sozu_lib::soft_stop_drain_tests::*`</sub><br><sub>`sozu_lib::server::soft_stop_drain_tests::*`</sub><br><sub>`sozu_lib::server::closing_sessions_tests::*`</sub><br><sub>`sozu_e2e::tests::drain_tests::*`</sub><br><sub>`sozu_e2e::tests::tests::test_soft_stop`</sub><br><sub>`sozu_e2e::tests::tests::test_hard_stop`</sub> | 10 | 12 |  |  |
-| A worker that drains applies the orders about its listeners, and never listens again<br><sub>**Gap:** The initial state forgot the listeners of a worker at its soft stop, so an order about one was reported as failed though the new workers had applied it. The tests of `draining_listener_tests`, `a_worker_that_leaves_is_not_asked_to_listen_nor_to_stop_listening`, `test_a_frontend_added_during_an_upgrade_is_taken_by_both_workers` and `test_h2_request_during_the_drain_follows_a_frontend_added_meanwhile` came with the fix. The simulation `main_process_simulation` asks for it since.</sub> |  |  |  |  |
-| `close sessions` closes what its target names, and nothing else<br><sub>`sozu_lib::session_target_tests::*`</sub><br><sub>`sozu_e2e::tests::close_sessions_tests::*`</sub> | 2 | 4 |  |  |
-| A worker answers each order once, however large the answer or short the channel<br><sub>`sozu_lib::server::send_queue_tests::*`</sub> | 4 |  |  |  |
+| Behaviour | Unit | E2E | Simulation | Fuzz | Moonpool |
+|---|--:|--:|--:|--:|--:|
+| A listener can be added, activated, stopped, removed and activated again<br><sub>`sozu_lib::server::listener_lifecycle_tests::*`</sub><br><sub>`sozu_e2e::tests::listener_reactivation_tests::*`</sub><br><sub>On both runtimes: listener_that_stops_and_listens_again, listener_that_is_removed_and_comes_back, listener_that_stops_twice</sub> | 26 | 5 |  |  | played |
+| A listener added next to another takes over its frontends, answers and certificates<br><sub>`sozu_lib::http::listener_sibling_tests::*`</sub><br><sub>`sozu_lib::https::listener_sibling_tests::*`</sub><br><sub>`sozu_e2e::tests::tests::test_listener_added_on_an_interface_serves_existing_frontends`</sub> | 39 | 1 |  |  | core |
+| A patch changes the fields it names, on a live listener, or changes nothing<br><sub>`sozu_lib::http::tests::*patch*`</sub><br><sub>`sozu_lib::http::tests::a_listener_answers_reload_*`</sub><br><sub>`sozu_lib::https::listener_sibling_tests::*patch*`</sub><br><sub>`sozu_e2e::tests::listener_update_tests::*`</sub><br><sub>On both runtimes: patch_of_a_live_listener, patch_that_is_refused, tcp_session_that_drains_when_its_listener_is_told</sub> | 8 | 16 |  |  | played |
+| A listener rejects a setting it does not know, and maps every knob to its own effect<br><sub>`sozu_lib::http::tests::*`</sub><br><sub>`sozu_lib::https::tests::*`</sub> | 47 |  |  |  | core |
+| A soft stop lets sessions finish until the deadline, a hard stop does not<br><sub>`sozu_lib::soft_stop_drain_tests::*`</sub><br><sub>`sozu_lib::server::soft_stop_drain_tests::*`</sub><br><sub>`sozu_lib::server::closing_sessions_tests::*`</sub><br><sub>`sozu_e2e::tests::drain_tests::*`</sub><br><sub>`sozu_e2e::tests::tests::test_soft_stop`</sub><br><sub>`sozu_e2e::tests::tests::test_hard_stop`</sub><br><sub>On both runtimes: tcp_session_that_drains, tcp_session_that_drains_too_long, answer_once_the_worker_stops, idle_connection_when_the_worker_stops, hard_stop, hard_stop_in_a_drain</sub> | 10 | 12 |  |  | played |
+| A worker that drains applies the orders about its listeners, and never listens again<br><sub>**Gap:** The initial state forgot the listeners of a worker at its soft stop, so an order about one was reported as failed though the new workers had applied it. The tests of `draining_listener_tests`, `a_worker_that_leaves_is_not_asked_to_listen_nor_to_stop_listening`, `test_a_frontend_added_during_an_upgrade_is_taken_by_both_workers` and `test_h2_request_during_the_drain_follows_a_frontend_added_meanwhile` came with the fix. The simulation `main_process_simulation` asks for it since.</sub><br><sub>On both runtimes: tcp_session_that_drains_longer_than_it_had_to, listener_that_goes_in_a_drain</sub> |  |  |  |  | played |
+| `close sessions` closes what its target names, and nothing else<br><sub>`sozu_lib::session_target_tests::*`</sub><br><sub>`sozu_e2e::tests::close_sessions_tests::*`</sub><br><sub>On both runtimes: sessions_of_a_cluster_that_are_closed, sessions_of_a_backend_that_are_closed, tcp_sessions_that_are_closed</sub> | 2 | 4 |  |  | played |
+| A worker answers each order once, however large the answer or short the channel<br><sub>`sozu_lib::server::send_queue_tests::*`</sub><br><sub>On both runtimes: answer_that_the_channel_cannot_hold</sub> | 4 |  |  |  | played |
 
 ## Metrics
 
 What is counted, under which labels, for how long, and how it leaves the process.
 
-| Behaviour | Unit | E2E | Simulation | Fuzz |
-|---|--:|--:|--:|--:|
-| A counter, a gauge and a histogram keep their value, never go below zero, and do not allocate<br><sub>`sozu_lib::metrics::local_drain::tests::*`</sub> | 21 |  |  |  |
-| Rows disappear with their cluster or backend, and a late event does not bring them back<br><sub>`sozu_lib::metrics::local_drain::tests::*remove*`</sub><br><sub>`sozu_lib::metrics::local_drain::tests::*tombstone*`</sub><br><sub>`sozu_lib::metrics::network_drain::tests::*`</sub><br><sub>`sozu_e2e::tests::metrics_lifecycle_tests::*`</sub> | 14 | 15 |  |  |
-| A session of a removed cluster never counts for the cluster that took its name<br><sub>`sozu_lib::metrics::tests::*incarnation*`</sub><br><sub>`sozu_lib::metrics::tests::*implicit*`</sub><br><sub>`sozu_lib::metrics::tests::*capture*`</sub><br><sub>`sozu_e2e::tests::metrics_lifecycle_tests::*old_*`</sub><br><sub>`external_session_metrics_literal::*`</sub> | 11 | 5 |  |  |
-| The level of detail follows the configuration, raised for a while by a lease<br><sub>`sozu_lib::metrics::tests::*`</sub> | 34 |  |  |  |
-| Leases keep their invariants under random clients and clocks (simulation)<br><sub>`crates/testing/sim/tests/metrics_lease_sim.rs::*`</sub> |  |  | 5 |  |
-| The collector receives whole lines, after an outage too<br><sub>`sozu_lib::metrics::writer::tests::*`</sub> | 6 |  |  |  |
-| A query for metrics answers with the metrics, the clusters and the backends that it names, and says which ones have none<br><sub>**Gap:** The initial state showed other backends, and nothing at all for a list with one cluster without a metric. `a_query_answers_with_what_it_names_and_no_more` and `an_id_without_a_metric_is_named_in_the_answer` came with the fix.</sub> |  |  |  |  |
-| A line for statsd stays whole, whatever the ids of its cluster and of its backend<br><sub>**Gap:** The initial state wrote the ids as they are, and the `:` of an address cut the line. `an_id_does_not_cut_the_line_that_holds_it` came with the fix.</sub> |  |  |  |  |
-| Every key the code emits is one of the declared names<br><sub>`metric_names::*`</sub> | 1 |  |  |  |
+| Behaviour | Unit | E2E | Simulation | Fuzz | Moonpool |
+|---|--:|--:|--:|--:|--:|
+| A counter, a gauge and a histogram keep their value, never go below zero, and do not allocate<br><sub>`sozu_lib::metrics::local_drain::tests::*`</sub> | 21 |  |  |  | core |
+| Rows disappear with their cluster or backend, and a late event does not bring them back<br><sub>`sozu_lib::metrics::local_drain::tests::*remove*`</sub><br><sub>`sozu_lib::metrics::local_drain::tests::*tombstone*`</sub><br><sub>`sozu_lib::metrics::network_drain::tests::*`</sub><br><sub>`sozu_e2e::tests::metrics_lifecycle_tests::*`</sub> | 14 | 15 |  |  | core |
+| A session of a removed cluster never counts for the cluster that took its name<br><sub>`sozu_lib::metrics::tests::*incarnation*`</sub><br><sub>`sozu_lib::metrics::tests::*implicit*`</sub><br><sub>`sozu_lib::metrics::tests::*capture*`</sub><br><sub>`sozu_e2e::tests::metrics_lifecycle_tests::*old_*`</sub><br><sub>`external_session_metrics_literal::*`</sub> | 11 | 5 |  |  | core |
+| The level of detail follows the configuration, raised for a while by a lease<br><sub>`sozu_lib::metrics::tests::*`</sub><br><sub>On both runtimes: lease_on_the_metrics_that_ends</sub> | 34 |  |  |  | played |
+| Leases keep their invariants under random clients and clocks (simulation)<br><sub>`crates/testing/sim/tests/metrics_lease_sim.rs::*`</sub> |  |  | 5 |  | core |
+| The collector receives whole lines, after an outage too<br><sub>`sozu_lib::metrics::writer::tests::*`</sub><br><sub>**On mio only:** The lines leave in UDP datagrams, which the second runtime does not carry yet.</sub> | 6 |  |  |  | no |
+| A query for metrics answers with the metrics, the clusters and the backends that it names, and says which ones have none<br><sub>**Gap:** The initial state showed other backends, and nothing at all for a list with one cluster without a metric. `a_query_answers_with_what_it_names_and_no_more` and `an_id_without_a_metric_is_named_in_the_answer` came with the fix.</sub> |  |  |  |  | core |
+| A line for statsd stays whole, whatever the ids of its cluster and of its backend<br><sub>**Gap:** The initial state wrote the ids as they are, and the `:` of an address cut the line. `an_id_does_not_cut_the_line_that_holds_it` came with the fix.</sub> |  |  |  |  | core |
+| Every key the code emits is one of the declared names<br><sub>`metric_names::*`</sub> | 1 |  |  |  | core |
 
 ## Logs
 
