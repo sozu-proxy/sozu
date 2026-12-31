@@ -183,11 +183,9 @@ pub async fn play<P: LocalProviders>(
                 let all = calls.callers.iter().enumerate();
                 join_all(all.map(|(n, caller)| calls::caller(world, n, caller))).await;
             }
-            Traffic::Tcp(proxied, talks) => {
-                let all = talks.iter().enumerate();
-                let all = all.map(|(n, (talk, paces))| {
-                    talk::client(world, n, *proxied, *talk, paces.client)
-                });
+            Traffic::Tcp(_, relays) => {
+                let all = relays.iter().enumerate();
+                let all = all.map(|(n, relay)| talk::client(world, n, relay));
                 join_all(all).await;
             }
             Traffic::Written(conversation) => {
@@ -304,8 +302,8 @@ async fn accept<P: LocalProviders>(
                     match &scenario.traffic {
                         Traffic::Http(clients) => http::backend(world, clients, stream).await,
                         Traffic::Http2(calls) => calls::callee(world, calls, stream).await,
-                        Traffic::Tcp(proxied, talks) => {
-                            talk::backend(world, *proxied, talks, stream).await;
+                        Traffic::Tcp(proxied, relays) => {
+                            talk::backend(world, *proxied, relays, stream).await;
                         }
                         Traffic::Written(_) => unreachable!("its steps accept"),
                     }

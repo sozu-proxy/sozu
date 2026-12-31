@@ -22,7 +22,7 @@ use sozu_sim::{
     },
 };
 
-use crate::scenario::{Goodbye, Host, Mood, Paces, Tls, paces, padding, size, tls};
+use crate::scenario::{Goodbye, Header, Host, Mood, Paces, Tls, paces, padding, size, tls};
 
 /// Why a peer gives up on a stream (RFC 9113 §7).
 const INTERNAL_ERROR: u32 = 2;
@@ -62,6 +62,8 @@ pub struct Caller {
     /// How long after the others it comes.
     pub late: Duration,
     pub speaks: Speaks,
+    /// `None` without a proxy in front. All the clients of a listener have one, or none.
+    pub header: Option<Header>,
     /// `None` in the clear.
     pub tls: Option<Tls>,
     /// A wave has one call over HTTP/1.1.
@@ -349,6 +351,7 @@ fn caller(rng: &mut Rng, mood: Mood, speaks: Speaks, is_secure: bool) -> Caller 
     Caller {
         late: Duration::from_micros(rng.below(3_000)),
         speaks,
+        header: None,
         tls,
         waves,
         parts,

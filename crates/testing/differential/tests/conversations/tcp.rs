@@ -5,14 +5,14 @@ use std::time::Duration;
 use sozu_command_lib::proto::command::{RequestTcpFrontend, request::RequestType};
 use sozu_differential::{
     Conversation, Proxied,
-    conversation::{backend, both, client, proxy_header, speech, tcp, wait},
+    conversation::{Step, backend, both, client, hello, proxy_header, speech, tcp, wait},
 };
-use sozu_sim::opening::client_hello;
+use sozu_sim::{opening::client_hello, tls::Offer};
 
 use crate::local_proxy_header;
 
 pub fn all() -> Vec<Conversation> {
-    [relays(), openings(), headers()].concat()
+    [relays(), openings(), headers(), greetings()].concat()
 }
 
 fn relays() -> Vec<Conversation> {
@@ -90,13 +90,27 @@ fn relays() -> Vec<Conversation> {
     ]
 }
 
+/// Have a listener choose the cluster `served` by the name that a client asks for.
+fn by_name(order: &mut RequestType) {
+    if let RequestType::AddTcpFrontend(RequestTcpFrontend { sni, .. }) = order {
+        *sni = Some("served".to_owned());
+    }
+}
+
+/// A name, and more bytes behind it than a buffer of the worker holds.
+fn long_opening() -> Vec<u8> {
+    [client_hello("served"), speech(50_000)].concat()
+}
+
 /// The first bytes of a client choose its cluster.
 fn openings() -> Vec<Conversation> {
-    let by_name: fn(&mut RequestType) = |order| {
-        if let RequestType::AddTcpFrontend(RequestTcpFrontend { sni, .. }) = order {
-            *sni = Some("served".to_owned());
-        }
+    let offers = |protocol| {
+        hello(&Offer {
+            protocols: vec![protocol],
+            ..Offer::to("served")
+        })
     };
+    let http2 = offers("h2");
     let hello = || client_hello("served");
     let raw = |name, steps| tcp(name, Proxied::Nowhere, steps).where_the_worker(by_name);
     vec![
@@ -120,6 +134,26 @@ fn openings() -> Vec<Conversation> {
                 client(0).hears_the_end(),
             ],
         ),
+        // The worker chooses before it read everything, and nothing tells it of the rest again.
+        raw(
+            "client_hello_with_more_behind",
+            vec![client(0).sends_to(backend(0), long_opening())],
+        ),
+        raw(
+            "client_hello_of_another_protocol",
+            vec![
+                client(0).sends(http2.clone()),
+                backend(0).hears(http2),
+                client(1).sends(offers("http/1.1")),
+                client(1).hears_the_end(),
+            ],
+        )
+        .where_the_worker(|order| {
+            by_name(order);
+            if let RequestType::AddTcpFrontend(frontend) = order {
+                frontend.alpn = vec!["h2".to_owned()];
+            }
+        }),
         raw(
             "client_hello_malformed",
             vec![
@@ -199,6 +233,35 @@ fn headers() -> Vec<Conversation> {
             ],
         ),
         tcp(
+            "proxy_header_in_front_of_a_client_hello",
+            Proxied::FromClient,
+            vec![
+                client(0).sends_by(9, [proxy_header(), client_hello("served")].concat()),
+                backend(0).hears(client_hello("served")),
+            ],
+        )
+        .where_the_worker(by_name),
+        // The new one names the same client.
+        tcp(
+            "proxy_header_replaced",
+            Proxied::Replaced,
+            vec![
+                client(0).sends([proxy_header(), client_hello("served")].concat()),
+                backend(0).hears(proxy_header()),
+                backend(0).hears(client_hello("served")),
+            ],
+        )
+        .where_the_worker(by_name),
+        tcp(
+            "proxy_header_replaced_in_front_of_a_long_opening",
+            Proxied::Replaced,
+            vec![both(
+                vec![client(0).sends([proxy_header(), long_opening()].concat())],
+                vec![backend(0).hears([proxy_header(), long_opening()].concat())],
+            )],
+        )
+        .where_the_worker(by_name),
+        tcp(
             "proxy_header_from_a_source_that_is_trusted",
             Proxied::FromClient,
             vec![
@@ -213,6 +276,58 @@ fn headers() -> Vec<Conversation> {
             vec![client(0).sends(proxy_header()), client(0).hears_a_close()],
         )
         .where_the_worker(|order| trusts(order, "10.0.0.0/8")),
+    ]
+}
+
+/// The backend speaks first, as the one of a mail or of a database does, whatever the worker
+/// has to do before it lets the two of them talk.
+fn greetings() -> Vec<Conversation> {
+    let greets = |from_the_client: &[u8], to_the_backend: Vec<Step>| {
+        let talk = vec![
+            client(0).sends(from_the_client),
+            backend(0).sends("welcome"),
+            client(0).hears("welcome"),
+            client(0).sends("hello"),
+        ];
+        [talk, to_the_backend, vec![backend(0).hears("hello")]].concat()
+    };
+    let header = || vec![backend(0).hears(proxy_header())];
+    let name = client_hello("served");
+    vec![
+        tcp(
+            "backend_that_speaks_first",
+            Proxied::Nowhere,
+            vec![
+                client(0).connects(),
+                backend(0).sends("welcome"),
+                client(0).hears("welcome"),
+                client(0).sends("hello"),
+                backend(0).hears("hello"),
+            ],
+        ),
+        tcp(
+            "backend_that_speaks_before_its_proxy_header",
+            Proxied::ToBackend,
+            vec![
+                client(0).connects(),
+                backend(0).sends("welcome"),
+                client(0).hears("welcome"),
+                client(0).sends("hello"),
+                backend(0).hears_a_proxy_header(),
+                backend(0).hears("hello"),
+            ],
+        ),
+        tcp(
+            "backend_that_speaks_before_a_relayed_header",
+            Proxied::Through,
+            greets(&proxy_header(), header()),
+        ),
+        tcp(
+            "backend_that_speaks_before_it_hears_a_name",
+            Proxied::Nowhere,
+            greets(&name, vec![backend(0).hears(name.clone())]),
+        )
+        .where_the_worker(by_name),
     ]
 }
 

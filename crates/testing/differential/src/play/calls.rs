@@ -8,7 +8,7 @@ use futures::{
     select,
     stream::FuturesUnordered,
 };
-use moonpool_core::{LocalNetworkProvider, LocalProviders};
+use moonpool_core::LocalProviders;
 use sozu_sim::{
     http1::Kind,
     peer::{Chat, Endpoint, Event, Head, Part, http1::chunked},
@@ -244,19 +244,13 @@ pub async fn caller<P: LocalProviders>(world: &World<P>, number: usize, caller: 
     let who = format!("client {number}");
     world.sleep(caller.late).await;
     let play = async {
-        let front = world.places.front.to_string();
-        let stream = match world.providers.network().connect(&front).await {
-            Ok(stream) => stream,
-            Err(error) => return world.fail(&who, format!("cannot connect: {:?}", error.kind())),
-        };
         let pace = caller.paces.client;
-        let (mut ear, mut mouth) = wire::open(world, Side::Client, stream, pace);
-        if let Some(tls) = &caller.tls {
-            match ear.greet(&mut mouth, tls).await {
-                Ok(greeting) => world.say(&who, greeting),
-                Err(refusal) => return world.fail(&who, refusal.to_string()),
-            }
-        }
+        let header = caller.header.map(|header| header.of(number));
+        let header = header.unwrap_or_default();
+        let reached = wire::reach(world, &who, pace, &header, caller.tls.as_ref()).await;
+        let Some((mut ear, mouth)) = reached else {
+            return;
+        };
         let line = Line::new(caller.speaks, Kind::Response, caller.tls.is_some());
         let lead = async {
             call_all(world, number, caller, &line).await;

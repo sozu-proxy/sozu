@@ -60,7 +60,7 @@ pub enum Traffic {
     Http(Vec<Client>),
     /// One side of the worker speaks HTTP/2 at least.
     Http2(Calls),
-    Tcp(Proxied, Vec<(Talk, Paces)>),
+    Tcp(Proxied, Vec<Relay>),
     /// No seed drew it. It only draws the network.
     Written(Conversation),
 }
@@ -72,6 +72,15 @@ impl Traffic {
             Traffic::Http2(_) => true,
             Traffic::Written(its) => its.speaks_http2 || its.is_served_in_http2,
             Traffic::Http(_) | Traffic::Tcp(..) => false,
+        }
+    }
+
+    /// Whether a client of HTTP says whose connection it is before anything else.
+    pub(crate) fn is_proxied(&self) -> bool {
+        match self {
+            Traffic::Http(clients) => clients.iter().any(|its| its.header.is_some()),
+            Traffic::Http2(calls) => calls.callers.iter().any(|its| its.header.is_some()),
+            Traffic::Tcp(..) | Traffic::Written(_) => false,
         }
     }
 
@@ -105,6 +114,43 @@ pub enum Proxied {
     ToBackend,
     /// The client sends one, and the worker hands it to the backend.
     Through,
+    /// The client sends one, and the worker writes another to the backend. It only does so
+    /// where the first bytes of the client choose the cluster.
+    Replaced,
+}
+
+impl Proxied {
+    /// Whether clients start with one.
+    pub(crate) fn comes_from_clients(self) -> bool {
+        match self {
+            Proxied::FromClient | Proxied::Through | Proxied::Replaced => true,
+            Proxied::Nowhere | Proxied::ToBackend => false,
+        }
+    }
+
+    /// Whether backends hear one first.
+    pub(crate) fn goes_to_backends(self) -> bool {
+        match self {
+            Proxied::ToBackend | Proxied::Through | Proxied::Replaced => true,
+            Proxied::Nowhere | Proxied::FromClient => false,
+        }
+    }
+}
+
+/// What a proxy in front of the worker says of a client, in a header of version 2.
+#[derive(Clone, Copy, Debug)]
+pub struct Header {
+    pub source: Source,
+    /// The length of what it says besides the addresses.
+    pub additions: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Source {
+    V4,
+    V6,
+    /// The proxy speaks for itself, so the addresses count for nothing.
+    Nobody,
 }
 
 /// How a peer uses its side of a connection.
@@ -141,6 +187,8 @@ pub struct Client {
     pub nap: Option<Nap>,
     pub leave: Leave,
     pub paces: Paces,
+    /// `None` without a proxy in front. All the clients of a listener have one, or none.
+    pub header: Option<Header>,
     /// `None` in the clear.
     pub tls: Option<Tls>,
 }
@@ -279,6 +327,28 @@ pub enum Fault {
     Silence(usize),
 }
 
+/// One connection to a TCP listener.
+#[derive(Clone, Debug)]
+pub struct Relay {
+    pub talk: Talk,
+    pub paces: Paces,
+    /// What the client starts with, where [`Proxied`] says that it does.
+    pub header: Option<Header>,
+    /// How it asks for a backend by its name. All the clients of a listener do, and in the
+    /// same way, or none.
+    pub asks: Option<Asks>,
+}
+
+/// How a client of a TCP listener says who it wants.
+#[derive(Clone, Debug)]
+pub enum Asks {
+    /// The two peers have a session of TLS. The worker reads the name in its first message,
+    /// and opens nothing of it.
+    InTls(Tls),
+    /// With such a message, and what the client has to say comes behind it at once.
+    AndGoesOn,
+}
+
 /// Two peers that send bytes to each other through the worker.
 #[derive(Clone, Copy, Debug)]
 pub struct Talk {
@@ -294,6 +364,8 @@ pub enum End {
     /// The client ends its stream behind its last byte, and the backend once it has the
     /// end of the client's.
     ClientEarly,
+    /// The same, but not before the backend heard something.
+    ClientOnceHeard,
     BackendEarly,
     /// The client ends its stream once it received everything.
     Client,
@@ -312,7 +384,8 @@ impl Scenario {
             _ => Mood::Awake,
         };
         let clients = 1 + rng.below(4);
-        let clients = (0..clients).map(|_| client(&mut rng, mood)).collect();
+        let mut clients: Vec<_> = (0..clients).map(|_| client(&mut rng, mood)).collect();
+        come_through_a_proxy(seed, clients.iter_mut().map(|client| &mut client.header));
         Scenario {
             seed,
             timeouts: timeouts(mood == Mood::Silent),
@@ -340,10 +413,13 @@ impl Scenario {
             _ => Mood::Awake,
         };
         let is_secure = rng.chance(1, 2);
+        let mut calls = calls::draw(&mut rng, mood, is_secure);
+        let headers = calls.callers.iter_mut().map(|caller| &mut caller.header);
+        come_through_a_proxy(seed, headers);
         Scenario {
             seed,
             timeouts: timeouts(mood == Mood::Silent),
-            traffic: Traffic::Http2(calls::draw(&mut rng, mood, is_secure)),
+            traffic: Traffic::Http2(calls),
         }
     }
 
@@ -402,13 +478,43 @@ impl Scenario {
             Proxied::ToBackend,
             Proxied::Through,
         ];
-        let proxied = *rng.pick(&proxied).expect("four ways");
+        let mut proxied = *rng.pick(&proxied).expect("four ways");
         let clients = 1 + rng.below(4);
-        let clients = (0..clients).map(|_| (talk(&mut rng, 1), paces(&mut rng)));
+        let all = [Source::V4, Source::V6, Source::Nobody];
+        let clients = (0..clients).map(|_| Relay {
+            talk: talk(&mut rng, 1),
+            paces: paces(&mut rng),
+            header: proxied.comes_from_clients().then(|| header(&mut rng, &all)),
+            asks: None,
+        });
+        let mut clients: Vec<_> = clients.collect();
+        let ways = [None, Some(true), Some(false)];
+        if let Some(in_tls) = *rng.pick(&ways).expect("three ways") {
+            for client in &mut clients {
+                client.asks = Some(match in_tls {
+                    true => Asks::InTls(relayed_tls(&mut rng)),
+                    false => Asks::AndGoesOn,
+                });
+                if !in_tls {
+                    // A worker that chooses by name closes when its client leaves before the
+                    // backend is there (`SniPreread::front_gone`, in
+                    // `crates/proto/src/protocol/tcp_preread/shell.rs`), so who is faster
+                    // would decide.
+                    match client.talk.end {
+                        End::ClientEarly => client.talk.end = End::ClientOnceHeard,
+                        End::Client => client.talk.down = client.talk.down.max(1),
+                        _ => {}
+                    }
+                }
+            }
+            if proxied == Proxied::Through && rng.chance(1, 2) {
+                proxied = Proxied::Replaced;
+            }
+        }
         Scenario {
             seed,
             timeouts: timeouts(false),
-            traffic: Traffic::Tcp(proxied, clients.collect()),
+            traffic: Traffic::Tcp(proxied, clients),
         }
     }
 }
@@ -421,6 +527,23 @@ pub(crate) enum Mood {
     Silent,
     /// Some nap. The network that suits them is narrow, so nobody sends much.
     Sleepy,
+}
+
+/// One time in four, have the clients of HTTP come through a proxy.
+fn come_through_a_proxy<'a>(seed: u64, headers: impl Iterator<Item = &'a mut Option<Header>>) {
+    let mut rng = Rng::new(seed ^ 0x7078);
+    if rng.chance(1, 4) {
+        // An HTTP listener serves nobody behind a header that gives no address.
+        headers.for_each(|its| *its = Some(header(&mut rng, &[Source::V4, Source::V6])));
+    }
+}
+
+fn header(rng: &mut Rng, sources: &[Source]) -> Header {
+    Header {
+        source: *rng.pick(sources).expect("some"),
+        // The last one makes the longest header that the worker takes, for IPv6: 232 bytes.
+        additions: [0, 0, 5, 180][rng.below(4) as usize],
+    }
 }
 
 fn timeouts(silent: bool) -> Timeouts {
@@ -489,6 +612,7 @@ fn client(rng: &mut Rng, mood: Mood) -> Client {
         exchanges,
         leave,
         paces: paces(rng),
+        header: None,
         tls: None,
     }
 }
@@ -513,6 +637,16 @@ pub(crate) fn tls(rng: &mut Rng) -> Tls {
         goodbye: [Goodbye::Nothing, Goodbye::WithTheEnd, Goodbye::Alone][rng.below(3) as usize],
         is_eager: rng.chance(1, 3),
     }
+}
+
+/// The same, for a worker that lets it through.
+fn relayed_tls(rng: &mut Rng) -> Tls {
+    let mut tls = tls(rng);
+    // Such a worker does not close behind a last word.
+    if tls.goodbye == Goodbye::Alone {
+        tls.goodbye = Goodbye::WithTheEnd;
+    }
+    tls
 }
 
 /// One of `exchanges` but the last one, whose client naps before it has the whole answer.
@@ -752,6 +886,11 @@ mod tests {
             "heard: false",
             "Silence(",
             "switch: Some(",
+            "header: None",
+            "source: V4",
+            "source: V6",
+            "additions: 0",
+            "additions: 180",
         ];
         for case in of_http {
             assert!(http.contains(case), "no {case} in HTTP");
@@ -779,6 +918,7 @@ mod tests {
             "served: Http2(",
             "tls: Some(",
             "tls: None",
+            "header: Some(",
             "initial_window: 1,",
             "starts_alone: true",
             "padding: Some(",
@@ -806,12 +946,20 @@ mod tests {
             "Tcp(FromClient",
             "Tcp(ToBackend",
             "Tcp(Through",
+            "Tcp(Replaced",
             "end: ClientEarly",
             "end: BackendEarly",
             "end: Client ",
             "end: Backend ",
             "end: ClientResets",
             "end: BackendResets",
+            "source: V6",
+            "source: Nobody",
+            "additions: 180",
+            "asks: None",
+            "asks: Some(InTls(",
+            "asks: Some(AndGoesOn)",
+            "end: ClientOnceHeard",
         ];
         for case in of_tcp {
             assert!(tcp.contains(case), "no {case} in TCP");

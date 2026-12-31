@@ -25,7 +25,7 @@ use rustls::{
     },
     crypto::CryptoProvider,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject},
-    version::TLS13,
+    version::{TLS12, TLS13},
 };
 /// A certificate for tests, whose name is [`HOST`]. Its key is one of RSA, whose
 /// signatures all have one length: two runs of a seed send as many bytes.
@@ -62,7 +62,7 @@ impl Handshake {
         // One group on both sides, so that no provider asks for another round.
         provider.kx_groups.truncate(1);
         let provider = Arc::new(provider);
-        let mut server = server_config(Arc::clone(&provider), &[&TLS13]);
+        let mut server = server_config(Arc::clone(&provider), &[&TLS13], CERTIFICATE, KEY);
         // Nothing is left to send once the handshake is over.
         server.send_tls13_tickets = 0;
         Handshake {
@@ -119,12 +119,14 @@ impl Offer {
     }
 }
 
-/// A server that shows [`CERTIFICATE`].
+/// A server that shows `certificate`.
 fn server_config(
     provider: Arc<CryptoProvider>,
     versions: &[&'static SupportedProtocolVersion],
+    certificate: &str,
+    key: &str,
 ) -> ServerConfig {
-    let (certificate, key) = identity(CERTIFICATE, KEY);
+    let (certificate, key) = identity(certificate, key);
     ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(versions)
         .expect("the provider has these versions")
@@ -183,6 +185,89 @@ fn pass<A, B>(from: &mut ConnectionCommon<A>, to: &mut ConnectionCommon<B>) {
     while !wire.is_empty() {
         to.read_tls(&mut wire).expect("a slice gives it");
         to.process_new_packets().expect("a good record");
+    }
+}
+
+/// The server of a connection that the proxy does not open.
+#[derive(Debug)]
+pub struct TlsServer {
+    session: ServerConnection,
+    /// The records that have not left.
+    outgoing: Vec<u8>,
+}
+
+impl TlsServer {
+    /// It shows `certificate`, which is PEM as its `key`, and takes any protocol that the
+    /// client offers first.
+    ///
+    /// # Panics
+    ///
+    /// When the key is not the one of the certificate.
+    pub fn new(certificate: &str, key: &str) -> Self {
+        let provider = Arc::new(sozu_proto::crypto::default_provider());
+        let mut config = server_config(provider, &[&TLS13, &TLS12], certificate, key);
+        // Nothing comes behind the handshake on its own.
+        config.send_tls13_tickets = 0;
+        TlsServer {
+            session: ServerConnection::new(Arc::new(config)).expect("a server"),
+            outgoing: Vec::new(),
+        }
+    }
+
+    /// Whether the handshake is over.
+    pub fn is_ready(&self) -> bool {
+        !self.session.is_handshaking()
+    }
+
+    /// The name that the client asked for, once it is there.
+    pub fn name(&self) -> Option<&str> {
+        self.session.server_name()
+    }
+
+    /// Put `bytes` in records.
+    pub fn say(&mut self, bytes: &[u8]) {
+        self.session.writer().write_all(bytes).expect("room for it");
+        self.make_records();
+    }
+
+    /// Say that nothing comes behind.
+    pub fn end(&mut self) {
+        self.session.send_close_notify();
+        self.make_records();
+    }
+
+    /// Take the bytes that it has to send.
+    pub fn take_outgoing(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.outgoing)
+    }
+
+    /// The bytes of the client that `wire` completes, or the reason why the connection
+    /// cannot go on.
+    pub fn hear(&mut self, mut wire: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut heard = Vec::new();
+        while !wire.is_empty() && !self.is_told_the_end() {
+            self.session.read_tls(&mut wire).expect("a slice gives it");
+            let state = self.session.process_new_packets()?;
+            self.make_records();
+            let from = heard.len();
+            heard.resize(from + state.plaintext_bytes_to_read(), 0);
+            let mut reader = self.session.reader();
+            reader.read_exact(&mut heard[from..]).expect("it is there");
+        }
+        Ok(heard)
+    }
+
+    /// Whether the client said that nothing comes behind.
+    pub fn is_told_the_end(&mut self) -> bool {
+        let state = self.session.process_new_packets();
+        state.is_ok_and(|state| state.peer_has_closed())
+    }
+
+    fn make_records(&mut self) {
+        while self.session.wants_write() {
+            let written = self.session.write_tls(&mut self.outgoing);
+            written.expect("a vector takes it");
+        }
     }
 }
 
@@ -501,8 +586,8 @@ mod tests {
     };
 
     use super::{
-        Brings, HEADER, HOST, Handshake, KEYS_IN_A_ROW, Offer, Read, TlsClient, Write,
-        server_config,
+        Brings, CERTIFICATE, HEADER, HOST, Handshake, KEY, KEYS_IN_A_ROW, Offer, Read, TlsClient,
+        Write, server_config,
     };
 
     /// What TLS 1.3 puts behind the bytes of a record: the type of its content and the tag
@@ -574,7 +659,12 @@ mod tests {
         let mut provider = sozu_proto::crypto::default_provider();
         let second = [NamedGroup::X25519, NamedGroup::secp256r1];
         provider.kx_groups.retain(|group| group.name() == second[1]);
-        let mut server = server_config(Arc::new(provider.clone()), &[&TLS12, &TLS13]);
+        let mut server = server_config(
+            Arc::new(provider.clone()),
+            &[&TLS12, &TLS13],
+            CERTIFICATE,
+            KEY,
+        );
         server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let offer = |version, first: NamedGroup| Offer {
             name: Some(HOST),

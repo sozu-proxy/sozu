@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use futures::future;
-use moonpool_core::{LocalNetworkProvider, LocalProviders};
+use moonpool_core::LocalProviders;
 use sozu_sim::{
     http1::Kind,
     peer::{
@@ -62,20 +62,13 @@ pub async fn client<P: LocalProviders>(world: &World<P>, number: usize, client: 
     let who = format!("client {number}");
     world.sleep(client.late).await;
     let play = async {
-        let front = world.places.front.to_string();
-        let stream = match world.providers.network().connect(&front).await {
-            Ok(stream) => stream,
-            Err(error) => return world.fail(&who, format!("cannot connect: {:?}", error.kind())),
+        let header = client.header.map(|header| header.of(number));
+        let header = header.unwrap_or_default();
+        let tls = client.tls.as_ref();
+        let reached = wire::reach(world, &who, client.paces.client, &header, tls).await;
+        let Some((ear, mouth)) = reached else {
+            return;
         };
-        let (mut ear, mut mouth) = wire::open(world, Side::Client, stream, client.paces.client);
-        if let Some(tls) = &client.tls {
-            match ear.greet(&mut mouth, tls).await {
-                Ok(greeting) => world.say(&who, greeting),
-                Err(refusal) => {
-                    return world.fail(&who, refusal.to_string());
-                }
-            }
-        }
         let progress = Shared::<Progress>::default();
         let ask = ask(world, &who, number, client, mouth, &progress);
         let listen = listen(world, &who, number, client, ear, &progress);
