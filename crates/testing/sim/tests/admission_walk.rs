@@ -2223,21 +2223,9 @@ impl Worker {
         let mut sessions = self.sessions.borrow_mut();
         match rng.below(5) {
             // `SetMaxConnectionsPerIp` and `SetMaxConnectionsPerSubnet`: zero
-            // turns the limit off, and forgets what was counted for it.
-            0 => {
-                sessions.max_connections_per_ip = rng.below(4);
-                if sessions.max_connections_per_ip == 0 {
-                    sessions.clear_cluster_ip_tracking();
-                    self.held_by_ip = Held::default();
-                }
-            }
-            1 => {
-                sessions.max_connections_per_subnet = rng.below(4);
-                if sessions.max_connections_per_subnet == 0 {
-                    sessions.clear_cluster_subnet_tracking();
-                    self.held_by_subnet = Held::default();
-                }
-            }
+            // turns the limit off, and forgets nothing of what was counted.
+            0 => sessions.max_connections_per_ip = rng.below(4),
+            1 => sessions.max_connections_per_subnet = rng.below(4),
             2 => self.http2_backends[cluster] = !self.http2_backends[cluster],
             _ => self.overrides[cluster] = (own_limit(rng), own_limit(rng)),
         }

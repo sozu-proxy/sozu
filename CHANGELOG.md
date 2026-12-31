@@ -2174,6 +2174,15 @@
 - A client that speaks HTTP/1.0 no longer waits for `front_timeout` (60 seconds by default) behind a response. Such a client waits for the connection to close unless it sends `Connection: keep-alive`: `ab` without `-k` is one. Sōzu closed it only when the backend closed its own connection, so never with an HTTP/2 backend, nor with an HTTP/1.1 one that does not look at the version of the request, and the client then read a `408` page behind the response. Sōzu now closes the connection behind the response, which says so. A client that asked for `keep-alive` keeps it when the response has a length or no content, and the response says that too.
 - Such a client is no longer sent what HTTP/1.0 does not have: interim responses, `103 Early Hints` for one, which it took for the response, and the chunks that Sōzu makes of an HTTP/2 response without a length, whose sizes it took for content.
 
+<!-- changelog-slot:limits-and-removed-frontends -->
+
+### Fixed
+
+- `sozu connection-limit set 0` and `sozu subnet-connection-limit set 0` no longer make a cluster with a limit of its own forget its open connections. A client that was at that limit could open as many again, and more each time the order was sent.
+- A UDP flow keeps working both ways when its frontend is removed, until it ends. The datagrams of the client were dropped as `udp.datagrams.dropped.no_backend` while those of the backend still reached it, each one keeping the flow open. New flows are refused, as before.
+- A worker refuses a listener, an HTTP or HTTPS frontend, or a TCP or UDP frontend on an address that another cluster holds, when its own configuration refuses it. It answered ok and held a second listener on the same address, or routed to another cluster than its configuration said. The main process refuses such an order before it reaches a worker, so this took a worker that no longer agreed with it.
+- A TCP or UDP listener removed before its frontends no longer leaves an entry for each of them in the memory of the worker.
+
 <!-- changelog-slot:response-cut-behind-interim -->
 
 ### Fixed

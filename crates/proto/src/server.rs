@@ -171,6 +171,37 @@ fn is_frontend_removal(request: &Request) -> bool {
     )
 }
 
+/// Whether an addition that the state refused with `error` must not reach the
+/// proxies. They would take it, answer ok, and hold something that the state
+/// does not: a second listener on the key of the first, of which an order then
+/// finds either one; a second rule for one route, or a listener that routes to
+/// another cluster, that the removal the state knows of leaves behind. A TCP or
+/// UDP frontend that is there already goes through: the proxies are left as
+/// they are, and ok is the right answer. For one of another cluster, TCP has
+/// its own refusal (`TcpListener::validate_new_tcp_front`,
+/// `crates/proto/src/tcp.rs`).
+fn is_refused_addition(request: &Request, error: &StateError) -> bool {
+    match request.request_type {
+        Some(
+            RequestType::AddHttpListener(_)
+            | RequestType::AddHttpsListener(_)
+            | RequestType::AddHttpsListenerWithClientAuth(_)
+            | RequestType::AddTcpListener(_)
+            | RequestType::AddUdpListener(_),
+        ) => true,
+        Some(
+            RequestType::AddHttpFrontend(_)
+            | RequestType::AddHttpFrontendWithHeaderPredicates(_)
+            | RequestType::AddHttpsFrontend(_)
+            | RequestType::AddHttpsFrontendWithHeaderPredicates(_),
+        ) => matches!(error, StateError::Exists { .. }),
+        Some(RequestType::AddUdpFrontend(_)) => {
+            matches!(error, StateError::UdpFrontendAddressTaken { .. })
+        }
+        _ => false,
+    }
+}
+
 /// Build the `WorkerMetricDetailStatus` content payload returned in
 /// every successful `SetMetricDetail` worker response. The master
 /// collects these across the fan-out and assembles them into
@@ -1997,13 +2028,9 @@ impl<R: Runtime> Worker<R> {
                 let mut sessions = self.sessions.borrow_mut();
                 let previous = sessions.max_connections_per_ip;
                 sessions.max_connections_per_ip = *limit;
-                // Disabling the feature on the fly should not leave
-                // stale `(cluster, ip)` entries behind: drain the
-                // bookkeeping so a re-enable starts from a clean slate
-                // and `cluster_ip_at_limit` does not consult dead state.
-                if *limit == 0 {
-                    sessions.clear_cluster_ip_tracking();
-                }
+                // The counters stay whatever the limit: a cluster with a limit of
+                // its own still reads them, and each session gives its slot back
+                // when it closes.
                 info!(
                     "{} updated global max_connections_per_ip from {} to {}",
                     message.id, previous, limit
@@ -2026,14 +2053,7 @@ impl<R: Runtime> Worker<R> {
                 let mut sessions = self.sessions.borrow_mut();
                 let previous = sessions.max_connections_per_subnet;
                 sessions.max_connections_per_subnet = *limit;
-                // Disabling the subnet limiter on the fly should not
-                // leave stale `(cluster, subnet)` entries behind: drain
-                // its bookkeeping so a re-enable starts from a clean
-                // slate. The per-IP buckets are deliberately untouched —
-                // the two limiters are independent.
-                if *limit == 0 {
-                    sessions.clear_cluster_subnet_tracking();
-                }
+                // The counters stay, for the same reasons as those of the per-IP limit.
                 info!(
                     "{} updated global max_connections_per_subnet from {} to {}",
                     message.id, previous, limit
@@ -2267,6 +2287,13 @@ impl<R: Runtime> Worker<R> {
                 // whatever cluster owns it: applying the removal to them
                 // could evict another cluster's route or listener mapping.
                 // Refuse it without touching them.
+                push_queue(WorkerResponse::error(
+                    request.id,
+                    format!("Could not execute order on config state: {e}"),
+                ));
+                return Ok(());
+            }
+            if is_refused_addition(&request.content, &e) {
                 push_queue(WorkerResponse::error(
                     request.id,
                     format!("Could not execute order on config state: {e}"),
@@ -10433,6 +10460,114 @@ mod remove_cluster_cascade_tests {
         }
     }
 
+    /// A cluster keeps its own limit when the global one is turned off, and what it
+    /// counted with it: a client that is at that limit is still refused. The order
+    /// forgot the connections that were open, those of every cluster, and the
+    /// client got as many again.
+    ///
+    /// TO SEE THIS RED: in `Server::notify`, clear `connections_per_cluster_ip` or
+    /// `connections_per_cluster_subnet` of the sessions when the limit is 0.
+    #[test]
+    fn turning_a_global_limit_off_forgets_no_connection_of_a_cluster_with_its_own() {
+        for order in [
+            RequestType::SetMaxConnectionsPerIp(0),
+            RequestType::SetMaxConnectionsPerSubnet(0),
+        ] {
+            let mut server = bare_server();
+            let (cluster, ip) = ("api", IpAddr::from([203, 0, 113, 9]));
+            let sessions = server.sessions.clone();
+            let refused = |token| {
+                let sessions = sessions.borrow();
+                sessions.cluster_connection_at_limit(token, cluster, &ip, Some(1), Some(0))
+                    && sessions.cluster_connection_at_limit(token, cluster, &ip, Some(0), Some(1))
+            };
+            sessions
+                .borrow_mut()
+                .track_cluster_connection(Token(1), cluster.into(), ip, Some(1));
+            assert!(refused(Token(2)), "premise: the client is at its limit");
+
+            server.notify(WorkerRequest {
+                id: "limit-off".to_owned(),
+                content: order.into(),
+            });
+
+            assert!(refused(Token(2)), "its connection is still open");
+            sessions.borrow_mut().untrack_all_cluster_ip(Token(1));
+            assert!(!refused(Token(2)), "its connection has closed");
+        }
+    }
+
+    /// What the state of a worker refuses to add must not reach its proxies:
+    /// they took it and answered ok, so a second listener shared the address of
+    /// the first, and a frontend routed where the state did not say. The main
+    /// process heard ok, and nothing removed the surplus.
+    ///
+    /// TO SEE THIS RED: in `Worker::notify_proxys_inner`, drop the early answer
+    /// to a refused addition.
+    #[test]
+    fn an_addition_that_the_state_refuses_never_reaches_the_proxies() {
+        let address = || SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        let (http, https, tcp, udp) = (address(), address(), address(), address());
+        let rule = |cluster: &str, address, position: RulePosition| RequestHttpFrontend {
+            position: position.into(),
+            address,
+            ..http_front(Some(cluster), "example.com", "/")
+        };
+        let udp_rule = |cluster: &str| RequestUdpFrontend {
+            cluster_id: cluster.to_owned(),
+            address: udp,
+            tags: Default::default(),
+        };
+        let listeners = [
+            RequestType::AddHttpListener(ListenerBuilder::new_http(http).to_http(None).unwrap()),
+            RequestType::AddHttpsListener(ListenerBuilder::new_https(https).to_tls(None).unwrap()),
+            RequestType::AddTcpListener(ListenerBuilder::new_tcp(tcp).to_tcp(None).unwrap()),
+            RequestType::AddUdpListener(ListenerBuilder::new_udp(udp).to_udp(None).unwrap()),
+        ];
+        let mut server = bare_server();
+        let order = |server: &mut Server, order: RequestType| -> (i32, String) {
+            let mut responses = send(server, "order", order);
+            assert_eq!(responses.len(), 1, "{responses:?}");
+            let response = responses.remove(0);
+            (response.status, response.message)
+        };
+        let (ok, failure) = (ResponseStatus::Ok as i32, ResponseStatus::Failure as i32);
+        for listener in &listeners {
+            assert_eq!(order(&mut server, listener.to_owned()).0, ok);
+        }
+        for front in [
+            RequestType::AddHttpFrontend(rule("held", http, RulePosition::Tree)),
+            RequestType::AddHttpsFrontend(rule("held", https, RulePosition::Tree)),
+            RequestType::AddUdpFrontend(udp_rule("held")),
+        ] {
+            assert_eq!(order(&mut server, front).0, ok);
+        }
+        let slots = server.sessions.borrow().slab.len();
+        let (listening, state) = (server.base_sessions_count, server.config_state.to_owned());
+
+        let refused = [
+            RequestType::AddHttpFrontend(rule("held", http, RulePosition::Pre)),
+            RequestType::AddHttpsFrontend(rule("held", https, RulePosition::Pre)),
+            RequestType::AddUdpFrontend(udp_rule("other")),
+        ];
+        for addition in listeners.into_iter().chain(refused) {
+            let what = format!("{addition:?}");
+            let (status, message) = order(&mut server, addition);
+            assert_eq!(status, failure, "{what}");
+            assert!(
+                message.starts_with("Could not execute order on config state"),
+                "{what}: {message}"
+            );
+        }
+        assert_eq!(server.sessions.borrow().slab.len(), slots);
+        assert_eq!(server.base_sessions_count, listening);
+        assert_eq!(server.config_state.hash_state(), state.hash_state());
+
+        // The frontend that is there already changes nothing: still ok.
+        let again = RequestType::AddUdpFrontend(udp_rule("held"));
+        assert_eq!(order(&mut server, again).0, ok);
+    }
+
     /// A request-only inverse is safe only after the corresponding `Add`
     /// entered `ConfigState`. A duplicate is rejected before mutation; if the
     /// runtime then refuses it too, applying the inverse would delete the
@@ -12380,9 +12515,8 @@ mod tests {
     }
 
     /// A cluster override can drop to `Some(0)` AFTER a session was
-    /// tracked under a positive limit: `AddCluster` is an upsert and
-    /// clears no counters, and only the GLOBAL `SetMaxConnectionsPerSubnet(0)`
-    /// drains the bookkeeping. The next track for that still-open session
+    /// tracked under a positive limit: no order clears a counter, only the
+    /// end of the session does. The next track for that still-open session
     /// then takes the disabled-limiter early return with its slot already
     /// recorded, which must be an ordinary no-op rather than a panic.
     #[test]

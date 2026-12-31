@@ -710,8 +710,8 @@ impl SessionManager {
     /// a second allocation and a second per-session entry forever for a
     /// feature they do not use. The cost is that enabling the cap at
     /// runtime does not retroactively count sessions already in flight;
-    /// the counter converges as those sessions close. The per-IP path
-    /// has the same shape of gap after `clear_cluster_ip_tracking`.
+    /// the counter converges as those sessions close. The per-IP path has
+    /// no such gap.
     pub fn track_cluster_subnet(
         &mut self,
         token: Token,
@@ -723,10 +723,9 @@ impl SessionManager {
             // No assertion that nothing is recorded for this token: that
             // is NOT an invariant. A cluster override can drop to
             // `Some(0)` after a session was tracked under a positive
-            // limit — `AddCluster` is an upsert and clears no counters,
-            // and only the global `SetMaxConnectionsPerSubnet(0)` drains
-            // the bookkeeping. The stale slot is harmless (a `0` limit
-            // never refuses) and is released normally on session close.
+            // limit, and so can the global limit: no order clears a counter.
+            // The stale slot is harmless (a `0` limit never refuses) and is
+            // released normally on session close.
             return;
         }
         let subnet = self.subnet_key(&ip);
@@ -889,39 +888,6 @@ impl SessionManager {
     /// claims, and only the second one is checkable from outside.
     pub fn subnet_tracking_is_empty(&self) -> bool {
         self.cluster_subnet_tracks.is_empty() && self.connections_per_cluster_subnet.is_empty()
-    }
-
-    /// Wipe every per-(cluster, source-SUBNET) accounting bucket.
-    /// Called by the runtime `SetMaxConnectionsPerSubnet(0)` path.
-    /// Deliberately does NOT touch the per-IP buckets: the two limiters
-    /// are independent, and disabling one must not silently reset the
-    /// other's live counters.
-    pub fn clear_cluster_subnet_tracking(&mut self) {
-        self.cluster_subnet_tracks.clear();
-        self.connections_per_cluster_subnet.clear();
-        debug_assert!(
-            self.cluster_subnet_tracks.is_empty() && self.connections_per_cluster_subnet.is_empty(),
-            "clear must wipe both the subnet reverse index and the subnet forward count map"
-        );
-        #[cfg(debug_assertions)]
-        self.check_invariants();
-    }
-
-    /// Wipe every per-(cluster, source-IP) accounting bucket. Called by
-    /// the runtime `SetMaxConnectionsPerIp(0)` path so disabling the
-    /// feature does not leave dead bookkeeping behind that a future
-    /// re-enable would consult.
-    pub fn clear_cluster_ip_tracking(&mut self) {
-        self.cluster_ip_tracks.clear();
-        self.connections_per_cluster_ip.clear();
-        // Both halves of the per-(cluster, ip) accounting are now empty; a
-        // future re-enable starts from a clean slate.
-        debug_assert!(
-            self.cluster_ip_tracks.is_empty() && self.connections_per_cluster_ip.is_empty(),
-            "clear must wipe both the reverse index and the forward count map"
-        );
-        #[cfg(debug_assertions)]
-        self.check_invariants();
     }
 
     /// The slab is at capacity once its session slots, those of listeners and
