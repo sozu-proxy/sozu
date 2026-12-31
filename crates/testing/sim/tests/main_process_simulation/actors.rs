@@ -455,6 +455,10 @@ impl World {
 
     pub fn client_changes(&mut self) {
         let mut rng = self.machine.rng.borrow_mut().fork();
+        // Few machines have so many listeners that a worker gives them in several messages.
+        if self.machine.crowd > 0 && rng.chance(1, 8) {
+            return self.client_upgrades_worker();
+        }
         let change = draw_change(&self.machine, &mut rng);
         self.client_sends(change, &mut rng);
     }
