@@ -5766,6 +5766,7 @@ dependencies = [
  "futures",
  "moonpool-core",
  "moonpool-sim",
+ "moonpool-walk",
  "sozu-command-lib",
  "sozu-lib",
  "sozu-sim",

@@ -681,6 +681,13 @@ send a reset, a peer that closed answers nothing to what still comes, and a rese
 back bytes that had arrived. These tests fail the day it changes, and then the comparison
 can play less by itself.
 
+`MoonpoolWorker` is a whole worker over that network: `sozu_lib::server::Worker`, the one
+that `Server` runs on mio, with the clock of the providers and a channel held in memory.
+`MainProcess` is the other end of that channel, and gives it orders. Its loop fails when a
+wait ends with neither an event nor its deadline, so the first rule holds in every run.
+A worker leaves its timers and its metrics to its thread: give each one a thread.
+`tests/worker.rs` is the example.
+
 ```bash
 cargo test -p sozu-runtime-moonpool
 ```
