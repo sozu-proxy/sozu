@@ -3252,13 +3252,9 @@ pub fn load_static_config(
         // never enters ConfigState. The `warn!` is not redundant with the
         // `return_processing`: at startup there is no client (`client == None`,
         // see the audit comment above) and the processing line goes nowhere.
-        if let Some(reason) = request.request_type.as_mut().and_then(|request_type| {
-            keep_certificates(request_type);
-            salt_cluster_credentials(&server.state, request_type)
-                .and_then(|()| validate_request(request_type, RequestOrigin::Authored))
-                .and_then(|()| validate_authored_tcp_load_metric(&server.state, request_type))
-                .err()
-        }) {
+        if let Some(reason) = (request.request_type.as_mut())
+            .and_then(|request_type| gate_file_entry(&server.state, request_type).err())
+        {
             warn!("Skipping invalid config entry: {}", reason);
             client.return_processing(format!("Skipping invalid config entry: {reason}"));
             continue;
@@ -5112,7 +5108,7 @@ pub(crate) fn judge_tls_client(
 /// the `answers` map names that status too. Any other order carries none.
 ///
 /// [`validate_cluster_request`] compiles those of a cluster, and `sozu config
-/// check` (`check_answer_pages` in `crates/bin/src/ctl/mod.rs`) both kinds. The
+/// check` (`check_entries` in `crates/bin/src/ctl/mod.rs`) both kinds. The
 /// gate of a listener, [`validate_listener_request`], merges them on its own
 /// in `sozu-lib` (`HttpListener::validate_config` in `crates/proto/src/http.rs`
 /// and its HTTPS twin): the test
@@ -5237,6 +5233,19 @@ fn validate_request(request: &RequestType, origin: RequestOrigin) -> Result<(), 
         validate_client_crls_current(request, unix_now())?;
     }
     validate_frontend_request(request)
+}
+
+/// The gates of an entry of a configuration file, before `state` takes it: what
+/// [`load_static_config`] skips, and what `sozu config check` says that it skips
+/// (`Rehearsal::take` in `crates/bin/src/command/rehearsal.rs`).
+pub(super) fn gate_file_entry(
+    state: &ConfigState,
+    request: &mut RequestType,
+) -> Result<(), String> {
+    keep_certificates(request);
+    salt_cluster_credentials(state, request)?;
+    validate_request(request, RequestOrigin::Authored)?;
+    validate_authored_tcp_load_metric(state, request)
 }
 
 /// Refuse, in a replay, an order on running workers.
