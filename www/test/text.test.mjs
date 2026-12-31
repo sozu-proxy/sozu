@@ -75,7 +75,8 @@ test('each key and each command of the inventory is in the code of Sōzu', () =>
     if (f.st === 'coming' || /gateway/i.test(f.en.n)) continue; // not in this repository
     // The words made of several parts: max_connections, health-check. Rust
     // spells some of the options of the command line another way.
-    for (const word of f.k.match(/[A-Za-z]\w*(?:-\w+)*/g) ?? []) {
+    // The French line has its own when it holds words to translate.
+    for (const word of `${f.k} ${f.fr.k ?? ''}`.match(/[A-Za-z]\w*(?:-\w+)*/g) ?? []) {
       if (!/[_-]/.test(word) || built.has(word)) continue;
       const pascal = word.replaceAll(/(?:^|-)(\w)/g, (_, c) => c.toUpperCase());
       if (![word, word.replaceAll('-', '_'), pascal].some(w => words.includes(w))) missing.push(`${word} (${f.en.n})`);

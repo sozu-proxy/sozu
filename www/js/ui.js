@@ -3,6 +3,7 @@
 import { V, clamp } from './kit.js';
 import { h, icon, rich } from './dom.js';
 import { feature, find } from './features.js';
+import { about } from './flat.js';
 import { PLACES, TRIP } from './places/land.js';
 import { METHODS, address, readRequest, summary } from './request.js';
 import { language, t } from './text.js';
@@ -402,40 +403,4 @@ function nearest([x0, y0], [w, tall], taken, [left, top, right]) {
       if (far < least && free(x, y)) [best, least] = [[x, y], far];
     }
   return best;
-}
-
-/** The licence, the code and who publishes the site. */
-const about = () => {
-  const link = (href, text) => h('a', { href }, t(text));
-  return h(
-    'p',
-    { class: 'text' },
-    `${t('about')} `,
-    link('https://github.com/sozu-proxy/sozu', 'source'),
-    '. ',
-    link('https://www.sozu.io/legal-notice/', 'legal'),
-    '.',
-  );
-};
-
-/** The page of a browser without WebGL: the places and what each one does. */
-export function flatPage(features) {
-  document.documentElement.classList.add('flat');
-  $('flat')?.remove();
-  const section = ({ id, n }) =>
-    h(
-      'section',
-      { id: `flat-${id}` },
-      h('h2', {}, `${n}. ${t(`${id}.name`)}`),
-      h('p', {}, ...rich(t(`${id}.lead`))),
-      h(
-        'details',
-        {},
-        h('summary', {}, t('features', { n: features(id).length })),
-        h('ul', { class: 'features' }, features(id).map(feature)),
-      ),
-    );
-  document.body.append(
-    h('main', { id: 'flat' }, h('h1', {}, t('title')), h('p', {}, t('noWebgl')), PLACES.map(section), about()),
-  );
 }

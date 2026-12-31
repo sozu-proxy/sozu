@@ -17,7 +17,8 @@ import { Tomorrow } from './places/tomorrow.js';
 import { Waters } from './places/waters.js';
 import * as sozu from './sozu.js';
 import { Sound } from './sound.js';
-import { Ui, flatPage } from './ui.js';
+import { flatPage, otherLanguage } from './flat.js';
+import { Ui } from './ui.js';
 import { View } from './view.js';
 import { Paths, Visitor } from './walk.js';
 import { ROUTE } from './route.js';
@@ -329,24 +330,16 @@ function welcome() {
     ),
     h(
       'div',
-      {},
-      h(
-        'button',
-        {
-          type: 'button',
-          lang: language() === 'fr' ? 'en' : 'fr',
-          style: 'margin-left:-14px;min-height:44px',
-          onclick: () => world.switchLanguage(),
-        },
-        t('language'),
-      ),
+      { class: 'also' },
+      otherLanguage(() => world.switchLanguage()),
+      h('a', { href: '?flat' }, t('flat.link')),
     ),
   );
 }
 
 const openFlat = () => {
-  flatPage(features);
-  $('welcome').remove();
+  $('welcome')?.remove();
+  flatPage(features, query.has('flat'), world.switchLanguage);
 };
 
 async function start() {

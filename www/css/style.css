@@ -893,6 +893,19 @@ mark {
 #welcome button {
   min-height: 54px;
 }
+#welcome .also {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+}
+#welcome .also > * {
+  min-height: 44px;
+  padding: 0;
+  line-height: 44px;
+}
+#welcome .also a {
+  color: inherit;
+}
 body.entered #welcome {
   display: none;
 }
@@ -924,6 +937,35 @@ body:not(.entered) :is(#top, #panel, #signs, #labels) {
 #flat section {
   display: grid;
   gap: 8px;
+  scroll-margin-top: 24px;
+}
+#flat section[hidden] {
+  display: none;
+}
+#flat .row > * {
+  flex: 0 0 auto;
+}
+#flat a.line {
+  padding: 0 14px;
+  border: 1px solid #3d7370;
+  border-radius: 10px;
+  line-height: 42px;
+}
+#flat summary {
+  padding: 10px 0;
+  cursor: pointer;
+}
+#flat ol {
+  padding-left: 28px;
+}
+#flat ol a {
+  display: block;
+  padding-top: 8px;
+}
+#flat ol small {
+  display: block;
+  padding-bottom: 8px;
+  color: var(--soft);
 }
 #measure {
   position: fixed;
