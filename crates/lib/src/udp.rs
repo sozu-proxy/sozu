@@ -1,4 +1,4 @@
-//! UDP load-balancing I/O shell + mio event-loop wiring (issue #1273).
+//! UDP load-balancing I/O shell + event-loop wiring (issue #1273).
 //!
 //! This module is the **impure** half of the UDP datapath: it owns every
 //! syscall, the buffer copies, the per-flow connected upstream sockets, the
@@ -8,11 +8,11 @@
 //! `UdpFlow` two-level split) through `ManagerInput` / `Output`.
 //!
 //! Architecture (mirrors `tcp.rs`, but UDP is **one-listener-many-flows**):
-//! - [`UdpListener`] wraps the single `mio::net::UdpSocket` a listener binds.
+//! - [`UdpListener`] wraps the single socket a listener binds.
 //!   There is **no accept loop** — a readable event means "datagrams waiting",
 //!   not "a new connection".
 //! - [`UdpProxy`] holds the listeners, the per-listener [`UdpManager`]s, the
-//!   shared `BackendMap`, the session slab and the registry. It does **not**
+//!   shared `BackendMap`, the session slab and the network. It does **not**
 //!   implement `ProxyConfiguration` / `L7Proxy` (their signatures are
 //!   `TcpStream`-bound); the server calls its inherent
 //!   [`notify`](UdpProxy::notify) directly.
@@ -21,6 +21,9 @@
 //!   `update_readiness` demuxes by token (listener-token = client recv;
 //!   upstream-token = backend recv). It owns the per-flow connected sockets and
 //!   the `upstream_token -> FlowId` map.
+//!
+//! The sockets are those of a [`UdpNetwork`]: the kernel's, watched by the
+//! `mio::Registry` of the worker, or those of a runtime that simulates them.
 //!
 //! UDP never goes through `accept()` / `create_session()`: a `Protocol::UDP`
 //! listener readable event falls through `Server::ready`'s generic arm into
@@ -39,7 +42,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mio::{Registry, net::UdpSocket, unix::SourceFd};
+use mio::{Registry, net::UdpSocket};
 use sozu_command::{
     listener_key::ListenerKey,
     logging::ansi_palette,
@@ -65,7 +68,7 @@ use crate::{
         },
     },
     server::{SessionManager, TIMER},
-    socket::{register, reregister, udp_bind, udp_connect},
+    socket::ServerBindError,
     sozu_command::{ready::Ready, state::ClusterId},
 };
 
@@ -328,10 +331,59 @@ impl WriteQueue {
     }
 }
 
-/// One UDP listener: a single `mio::net::UdpSocket` plus its routing config.
+/// The sockets of the UDP proxy: those that the clients send to, one for each listener,
+/// and those of the flows, each connected to its backend. The latter are the sockets of
+/// the health probes ([`UdpProbeNetwork`]).
+///
+/// The events are edge-triggered, as those of a connection are: see
+/// [`Transport`](crate::transport::Transport).
+pub trait UdpNetwork: UdpProbeNetwork + Sized {
+    /// Open a socket that receives the datagrams sent to `address`, and only those that
+    /// come through the network interface `interface` when it is given.
+    fn bind_datagram(
+        &self,
+        address: SocketAddr,
+        interface: Option<&str>,
+    ) -> Result<Self::Datagram, ServerBindError>;
+
+    /// The address that `socket` receives on: the one it was bound to, with the port that
+    /// the network chose for port 0.
+    fn datagram_address(&self, socket: &Self::Datagram) -> io::Result<SocketAddr>;
+
+    /// Change the events of a `socket` that is registered. One that has room for a
+    /// datagram and is now asked for [`Interest::WRITABLE`] says so at once.
+    fn reregister_datagram(
+        &self,
+        socket: &mut Self::Datagram,
+        token: Token,
+        interest: Interest,
+    ) -> io::Result<()>;
+
+    /// Send `payload` as one datagram to `address`. `ErrorKind::WouldBlock` means that
+    /// the socket has no room for it.
+    fn send_to(
+        &self,
+        socket: &Self::Datagram,
+        payload: &[u8],
+        address: SocketAddr,
+    ) -> io::Result<usize>;
+
+    /// Receive one datagram, cut to the size of `buffer`, with the address of who sent
+    /// it. `ErrorKind::WouldBlock` means that none is waiting.
+    fn recv_from(
+        &self,
+        socket: &Self::Datagram,
+        buffer: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr)>;
+
+    /// The same network, for the session of a listener.
+    fn try_clone(&self) -> io::Result<Self>;
+}
+
+/// One UDP listener: a single socket plus its routing config.
 /// Unlike a TCP listener there is no accept loop — a readable event is a batch
 /// of datagrams the session drains to `WouldBlock`.
-pub struct UdpListener {
+pub struct UdpListener<S = UdpSocket> {
     active: SessionIsToBeClosed,
     address: SocketAddr,
     /// The address the registered socket is actually bound to, read once from
@@ -349,10 +401,10 @@ pub struct UdpListener {
     local_address: SocketAddr,
     cluster_id: Option<ClusterId>,
     config: UdpListenerConfig,
-    socket: Option<UdpSocket>,
+    socket: Option<S>,
     /// A socket this listener holds but has NOT registered.
     ///
-    /// `activate()` parks an inherited socket here when `Registry::register`
+    /// `activate()` parks an inherited socket here when its registration
     /// fails, instead of letting the `?` drop and close a descriptor
     /// `Listeners::get_*` has already removed from the SCM table (sozu#1342).
     /// The next activation reuses it rather than binding a second one.
@@ -363,7 +415,7 @@ pub struct UdpListener {
     /// socket, `accept` accepts on it. A parked socket is none of those things,
     /// and putting it there made a failed registration answer `ENOENT` from
     /// `deregister` and fail the whole soft stop.
-    parked_socket: Option<UdpSocket>,
+    parked_socket: Option<S>,
     /// Whether the socket this listener holds (`socket`, or `parked_socket`
     /// after a failed registration) was handed in by the supervisor over SCM
     /// instead of bound by [`activate`](Self::activate). Set by every
@@ -376,7 +428,7 @@ pub struct UdpListener {
     token: Token,
 }
 
-impl ListenerHandler for UdpListener {
+impl<S> ListenerHandler for UdpListener<S> {
     fn get_addr(&self) -> &SocketAddr {
         &self.address
     }
@@ -402,7 +454,7 @@ impl ListenerHandler for UdpListener {
     }
 }
 
-impl UdpListener {
+impl<S> UdpListener<S> {
     /// The `public_address` of this listener, if it has one: the address that
     /// clients reach.
     fn configured_public_address(&self) -> Option<SocketAddr> {
@@ -420,7 +472,7 @@ impl UdpListener {
         key.matches(&self.address, self.config.interface.as_deref())
     }
 
-    fn new(config: UdpListenerConfig, token: Token) -> Result<UdpListener, ListenerError> {
+    fn new(config: UdpListenerConfig, token: Token) -> Result<Self, ListenerError> {
         Ok(UdpListener {
             cluster_id: None,
             socket: None,
@@ -435,25 +487,13 @@ impl UdpListener {
         })
     }
 
-    /// Validate that a worker can build this UDP listener configuration WITHOUT
-    /// constructing the full listener or binding a socket. UDP listener
-    /// construction has no fallible config today (no rustls context, no answer
-    /// templates; a bad bind surfaces later as an `ActivateListener` failure),
-    /// so this currently always succeeds. It exists for surface parity with the
-    /// HTTP/HTTPS validators the main process calls before committing an
-    /// `Add*Listener` to `ConfigState` and fanning it out (sozu#1301), and is
-    /// the hook for any future UDP-config validation.
-    pub fn validate_config(_config: &UdpListenerConfig) -> Result<(), ListenerError> {
-        Ok(())
-    }
-
     /// Bind (or adopt an SCM-passed) socket and register it `READABLE`. The
     /// READABLE registration is what drives `Server::ready` for this listener —
     /// there is no accept path.
-    pub fn activate(
+    pub fn activate<N: UdpNetwork<Datagram = S>>(
         &mut self,
-        registry: &Registry,
-        udp_socket: Option<UdpSocket>,
+        network: &N,
+        udp_socket: Option<S>,
     ) -> Result<Token, ProxyError> {
         if self.active {
             return Ok(self.token);
@@ -489,16 +529,18 @@ impl UdpListener {
             // The parked socket keeps the origin it was parked with.
             (None, Some(parked)) => (parked, self.socket_inherited),
             (None, None) => (
-                udp_bind(address, self.config.interface.as_deref())
+                network
+                    .bind_datagram(address, self.config.interface.as_deref())
                     .map_err(|e| ProxyError::BindToSocket(address, e))?,
                 false,
             ),
         };
 
-        let registration = register(registry, &mut socket, self.token, Interest::READABLE)
+        let registration = network
+            .register_datagram(&mut socket, self.token)
             .map_err(ProxyError::RegisterListener);
         if let Err(error) = registration {
-            // Park the socket instead of letting the `?` drop it. `register`
+            // Park the socket instead of letting the `?` drop it. The registration
             // is fallible (EEXIST for a descriptor still registered because
             // `notify_deactivate_listener` only logs a failed deregister,
             // EBADF, ENOMEM), and a socket still held in a local is dropped —
@@ -515,7 +557,7 @@ impl UdpListener {
         // Read the bound address once, now, rather than per datagram. A
         // `getsockname` failure on a socket that just registered is not
         // expected; keep the configured address rather than fail activation.
-        self.local_address = socket.local_addr().unwrap_or(address);
+        self.local_address = network.datagram_address(&socket).unwrap_or(address);
         self.socket = Some(socket);
         self.socket_inherited = from_scm;
         self.active = true;
@@ -543,19 +585,33 @@ impl UdpListener {
     }
 }
 
+impl UdpListener {
+    /// Validate that a worker can build this UDP listener configuration WITHOUT
+    /// constructing the full listener or binding a socket. UDP listener
+    /// construction has no fallible config today (no rustls context, no answer
+    /// templates; a bad bind surfaces later as an `ActivateListener` failure),
+    /// so this currently always succeeds. It exists for surface parity with the
+    /// HTTP/HTTPS validators the main process calls before committing an
+    /// `Add*Listener` to `ConfigState` and fanning it out (sozu#1301), and is
+    /// the hook for any future UDP-config validation.
+    pub fn validate_config(_config: &UdpListenerConfig) -> Result<(), ListenerError> {
+        Ok(())
+    }
+}
+
 /// The UDP proxy. Holds the listeners, one `UdpManager` per listener token, the
-/// shared `BackendMap`, the session slab and a cloned registry. Does NOT
+/// shared `BackendMap`, the session slab and the network. Does NOT
 /// implement `ProxyConfiguration` / `L7Proxy`; the server drives it through the
 /// inherent [`notify`](Self::notify) plus the activate/give-back helpers.
-pub struct UdpProxy {
+pub struct UdpProxy<N: UdpNetwork = Registry> {
     fronts: HashMap<ClusterId, Token>,
     backends: Rc<RefCell<BackendMap>>,
-    listeners: HashMap<Token, Rc<RefCell<UdpListener>>>,
+    listeners: HashMap<Token, Rc<RefCell<UdpListener<N::Datagram>>>>,
     /// The built listener session per listener token. The server inserts the
     /// same `Rc` into the slab at the listener token; the proxy keeps a clone so
     /// it can drive per-flow teardown (soft/hard stop) without downcasting the
     /// slab's `dyn ProxySession`. Cleared on listener removal/stop.
-    listener_sessions: HashMap<Token, Rc<RefCell<UdpListenerSession>>>,
+    listener_sessions: HashMap<Token, Rc<RefCell<UdpListenerSession<N>>>>,
     /// One sans-io manager per listener token, sharing the listener's lifecycle.
     managers: HashMap<Token, Rc<RefCell<UdpManager>>>,
     /// Cluster routing for each listener token (set by the UDP frontend).
@@ -578,7 +634,7 @@ pub struct UdpProxy {
     /// borrow: the server calls into this proxy (`add_listener`) while it
     /// holds the `SessionManager` mutably.
     subnet_prefixes: (u32, u32),
-    registry: Registry,
+    network: N,
     sessions: Rc<RefCell<SessionManager>>,
     #[allow(dead_code)]
     pool: Rc<RefCell<Pool>>,
@@ -600,46 +656,18 @@ pub struct UdpProxy {
     /// Endpoint-bound active health prober (TCP probe + hysteresis +
     /// fail-open). Driven from the server event loop via
     /// [`UdpProxy::health_poll`] / [`UdpProxy::health_ready`].
-    health: UdpHealthChecker<Registry>,
+    health: UdpHealthChecker<N>,
 }
 
-/// The datagrams of the UDP probes, on the sockets the flows use
-/// ([`udp_connect`]) and watched by the event loop. The connections of their
-/// companion TCP probes are those of every other health check: see
-/// `Network for Registry` in `crates/lib/src/backends.rs`.
-impl UdpProbeNetwork for Registry {
-    type Datagram = UdpSocket;
-
-    fn connect_datagram(&self, address: SocketAddr) -> io::Result<UdpSocket> {
-        udp_connect(address).map_err(io::Error::other)
-    }
-
-    fn register_datagram(&self, socket: &mut UdpSocket, token: Token) -> io::Result<()> {
-        register(self, socket, token, Interest::READABLE)
-    }
-
-    fn deregister_datagram(&self, socket: &mut UdpSocket) -> io::Result<()> {
-        self.deregister(socket)
-    }
-
-    fn send(&self, socket: &UdpSocket, payload: &[u8]) -> io::Result<usize> {
-        socket.send(payload)
-    }
-
-    fn recv(&self, socket: &UdpSocket, buffer: &mut [u8]) -> io::Result<usize> {
-        socket.recv(buffer)
-    }
-}
-
-impl UdpProxy {
+impl<N: UdpNetwork> UdpProxy<N> {
     pub fn new(
-        registry: Registry,
+        network: N,
         sessions: Rc<RefCell<SessionManager>>,
         pool: Rc<RefCell<Pool>>,
         backends: Rc<RefCell<BackendMap>>,
         max_connections: usize,
         buffer_size: usize,
-    ) -> UdpProxy {
+    ) -> Self {
         // Fixed seed, identical on every worker and across restarts: HRW/Maglev
         // affinity must be reproducible cluster-wide. A per-worker/per-restart
         // random seed (as a `process::id()` + `Instant::now()` mix would be)
@@ -661,7 +689,7 @@ impl UdpProxy {
             cluster_flow_limits: HashMap::new(),
             subnet_prefixes,
             fronts: HashMap::new(),
-            registry,
+            network,
             sessions,
             pool,
             hash_seed,
@@ -674,8 +702,8 @@ impl UdpProxy {
     /// Drive the UDP health prober one event-loop step (server calls this once
     /// per iteration, mirroring `HealthChecker::poll`). Non-blocking.
     ///
-    /// The prober borrows `self.registry` directly. It must not clone it:
-    /// `Registry::try_clone` is an `fcntl(F_DUPFD_CLOEXEC)` of the epoll
+    /// The prober borrows `self.network` directly. It must not clone it:
+    /// `UdpNetwork::try_clone` of a worker is an `fcntl(F_DUPFD_CLOEXEC)` of the epoll
     /// descriptor and dropping the clone is a `close`, so a clone here cost
     /// two syscalls on **every** event-loop turn, with or without a UDP
     /// cluster, and silently skipped health probing whenever the worker was
@@ -684,11 +712,11 @@ impl UdpProxy {
         // The clock is read only when there is something to give it to.
         if !self.health.is_idle() {
             self.health
-                .poll(&self.backends, &self.registry, clock::now());
+                .poll(&self.backends, &self.network, clock::now());
         }
     }
 
-    /// Record mio readiness for a UDP health-probe socket.
+    /// Record the readiness of a UDP health-probe socket.
     pub fn health_ready(&mut self, token: Token) {
         self.health.ready(token);
     }
@@ -874,7 +902,7 @@ impl UdpProxy {
     pub fn activate_listener(
         &self,
         addr: &ListenerKey,
-        udp_socket: Option<UdpSocket>,
+        udp_socket: Option<N::Datagram>,
     ) -> Result<Token, ProxyError> {
         let listener = self
             .listeners
@@ -882,7 +910,7 @@ impl UdpProxy {
             .find(|listener| listener.borrow().is(addr))
             .ok_or(ProxyError::NoListenerFound(addr.clone()))?;
 
-        listener.borrow_mut().activate(&self.registry, udp_socket)
+        listener.borrow_mut().activate(&self.network, udp_socket)
     }
 
     /// Whether the real [`UdpListenerSession`] for `token` is already
@@ -928,7 +956,7 @@ impl UdpProxy {
 
     /// Drop the flow manager of the listener at `token`, so that
     /// [`build_session`](Self::build_session) answers `None` for it, as it
-    /// does when `Registry::try_clone` fails, for tests of the server's answer
+    /// does when `UdpNetwork::try_clone` fails, for tests of the server's answer
     /// to a session it cannot build (`crates/lib/src/server.rs`).
     #[cfg(test)]
     pub(crate) fn forget_manager(&mut self, token: Token) {
@@ -940,15 +968,18 @@ impl UdpProxy {
     /// token**, replacing the `ListenSession` placeholder, so the generic
     /// readiness path reaches `UdpListenerSession::update_readiness`. Returns
     /// `None` if the listener token is unknown.
-    pub fn build_session(&mut self, token: Token) -> Option<Rc<RefCell<UdpListenerSession>>> {
+    pub fn build_session(&mut self, token: Token) -> Option<Rc<RefCell<UdpListenerSession<N>>>>
+    where
+        N: 'static,
+    {
         let listener = self.listeners.get(&token)?.clone();
         let manager = self.managers.get(&token)?.clone();
-        let registry = self.registry.try_clone().ok()?;
+        let network = self.network.try_clone().ok()?;
         let session = Rc::new(RefCell::new(UdpListenerSession::new(
             listener,
             manager,
             self.backends.clone(),
-            registry,
+            network,
             self.sessions.clone(),
             token,
         )));
@@ -957,7 +988,10 @@ impl UdpProxy {
         Some(session)
     }
 
-    pub(crate) fn listener_fds(&self) -> Vec<(ListenerKey, RawFd)> {
+    pub(crate) fn listener_fds(&self) -> Vec<(ListenerKey, RawFd)>
+    where
+        N::Datagram: AsRawFd,
+    {
         self.listeners
             .values()
             .filter_map(|listener| {
@@ -977,7 +1011,7 @@ impl UdpProxy {
     /// registered `READABLE` only. A datagram left in the queue would divert
     /// every later reply into it and nothing would ever drain it, so the queue
     /// is discarded (and counted) with the socket it was waiting on.
-    pub fn give_back_listeners(&mut self) -> Vec<(ListenerKey, UdpSocket)> {
+    pub fn give_back_listeners(&mut self) -> Vec<(ListenerKey, N::Datagram)> {
         self.listeners
             .iter()
             .filter_map(|(token, listener)| {
@@ -1000,7 +1034,7 @@ impl UdpProxy {
     pub fn give_back_listener(
         &mut self,
         address: &ListenerKey,
-    ) -> Result<(Token, UdpSocket), ProxyError> {
+    ) -> Result<(Token, N::Datagram), ProxyError> {
         let listener = self
             .listeners
             .values()
@@ -1031,7 +1065,7 @@ impl UdpProxy {
     ///
     /// `Server::notify_activate_listener` binds and registers the socket first
     /// and builds the listener's session second. A failure of the second step
-    /// (`Registry::try_clone` answers `EMFILE` once the worker is out of
+    /// (`UdpNetwork::try_clone` answers `EMFILE` once the worker is out of
     /// descriptors) is reported to the control plane as a failed activation, and
     /// whatever the first step did must not outlive that answer: a listener
     /// left active keeps its socket registered under a token whose slab slot
@@ -1056,7 +1090,7 @@ impl UdpProxy {
     /// registration.
     pub fn abandon_activation(&mut self, address: &ListenerKey) -> Result<(), ProxyError> {
         let (token, mut socket) = self.give_back_listener(address)?;
-        if let Err(error) = self.registry.deregister(&mut socket) {
+        if let Err(error) = self.network.deregister_datagram(&mut socket) {
             error!(
                 "{} could not deregister the UDP socket of {} while abandoning its activation: {}",
                 log_module_context!(),
@@ -1218,7 +1252,11 @@ impl UdpProxy {
     /// PPv2/affinity) are populated by [`apply_cluster`](Self::apply_cluster)
     /// when an `AddCluster` carries a `udp` block; absent that they stay at the
     /// proto defaults.
-    fn cluster_config_for(&self, listener: &UdpListener, _token: Token) -> ClusterConfig {
+    fn cluster_config_for(
+        &self,
+        listener: &UdpListener<N::Datagram>,
+        _token: Token,
+    ) -> ClusterConfig {
         let cluster = listener.cluster_id.clone().unwrap_or_default();
         let mut cfg = ClusterConfig {
             cluster: cluster.clone(),
@@ -1287,7 +1325,7 @@ impl UdpProxy {
             }
         }
         self.health
-            .set_cluster(&cluster.cluster_id, settings, &self.registry);
+            .set_cluster(&cluster.cluster_id, settings, &self.network);
 
         // 1c. Cache the UDP knobs so a frontend added in EITHER order picks them
         // up via `cluster_config_for`. An `AddCluster` without a `udp` block
@@ -1373,7 +1411,7 @@ impl UdpProxy {
                 }
                 self.cluster_udp_config.remove(cluster_id.as_str());
                 self.cluster_flow_limits.remove(cluster_id.as_str());
-                self.health.remove_cluster(&cluster_id, &self.registry);
+                self.health.remove_cluster(&cluster_id, &self.network);
                 WorkerResponse::ok(message.id)
             }
             RequestType::SoftStop(_) => {
@@ -1405,7 +1443,7 @@ impl UdpProxy {
                     l.borrow_mut()
                         .socket
                         .take()
-                        .map(|mut sock| self.registry.deregister(&mut sock));
+                        .map(|mut sock| self.network.deregister_datagram(&mut sock));
                 }
                 WorkerResponse::processing(message.id)
             }
@@ -1423,7 +1461,7 @@ impl UdpProxy {
                     l.borrow_mut()
                         .socket
                         .take()
-                        .map(|mut sock| self.registry.deregister(&mut sock));
+                        .map(|mut sock| self.network.deregister_datagram(&mut sock));
                 }
                 self.managers.clear();
                 WorkerResponse::ok(message.id)
@@ -1558,15 +1596,15 @@ fn clamp_max_rx(configured: usize, buffer_size: usize) -> usize {
 /// The `ProxySession` backing one UDP listener. The server's generic readiness
 /// path drives this (UDP is not in the listen-accept arm). It owns the per-flow
 /// connected upstream sockets and demuxes events by token.
-pub struct UdpListenerSession {
+pub struct UdpListenerSession<N: UdpNetwork = Registry> {
     /// The listener this session serves.
-    listener: Rc<RefCell<UdpListener>>,
+    listener: Rc<RefCell<UdpListener<N::Datagram>>>,
     /// The sans-io manager for this listener.
     manager: Rc<RefCell<UdpManager>>,
     /// Shared backend map for LB selection.
     backends: Rc<RefCell<BackendMap>>,
-    /// Cloned mio registry for per-flow socket (de)registration.
-    registry: Registry,
+    /// The network of the proxy, to open and watch the sockets of the flows.
+    network: N,
     /// Slab the per-flow upstream tokens are inserted into (the same `Rc` the
     /// listener-session is registered under: multi-token pattern).
     sessions: Rc<RefCell<SessionManager>>,
@@ -1575,7 +1613,7 @@ pub struct UdpListenerSession {
     /// Listener address (for logging).
     address: SocketAddr,
     /// Per-flow connected upstream sockets, keyed by their slab token.
-    upstream_sockets: HashMap<Token, UdpSocket>,
+    upstream_sockets: HashMap<Token, N::Datagram>,
     /// Per-flow bounded egress queues for the forward path, keyed by the
     /// upstream token. A datagram lands here only when the connected upstream
     /// socket returns `WouldBlock`; the socket is then reregistered
@@ -1637,16 +1675,16 @@ pub struct UdpListenerSession {
     timer_handle: Option<crate::timer::Timeout>,
 }
 
-impl UdpListenerSession {
+impl<N: UdpNetwork> UdpListenerSession<N> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        listener: Rc<RefCell<UdpListener>>,
+        listener: Rc<RefCell<UdpListener<N::Datagram>>>,
         manager: Rc<RefCell<UdpManager>>,
         backends: Rc<RefCell<BackendMap>>,
-        registry: Registry,
+        network: N,
         sessions: Rc<RefCell<SessionManager>>,
         listener_token: Token,
-    ) -> UdpListenerSession {
+    ) -> Self {
         let (address, max_rx) = {
             let l = listener.borrow();
             (l.address, l.config.max_rx_datagram_size as usize)
@@ -1655,7 +1693,7 @@ impl UdpListenerSession {
             listener,
             manager,
             backends,
-            registry,
+            network,
             sessions,
             listener_token,
             address,
@@ -1705,7 +1743,8 @@ impl UdpListenerSession {
                 let Some(socket) = listener.socket.as_ref() else {
                     return;
                 };
-                socket.recv_from(&mut self.recv_buf).map(|(len, src)| {
+                let received = self.network.recv_from(socket, &mut self.recv_buf);
+                received.map(|(len, src)| {
                     let dst = announced_destination(
                         src,
                         listener.configured_public_address(),
@@ -1789,7 +1828,7 @@ impl UdpListenerSession {
                 let Some(socket) = self.upstream_sockets.get(&upstream_token) else {
                     return;
                 };
-                socket.recv(&mut self.recv_buf)
+                self.network.recv(socket, &mut self.recv_buf)
             };
             match result {
                 Ok(len) => {
@@ -1898,7 +1937,7 @@ impl UdpListenerSession {
         // closes too, and the line that says so names both ends.
         let client = self.in_flight_client.unwrap_or(self.address);
         self.flow_endpoints.insert(flow, (client, Some(backend)));
-        let mut socket = match udp_connect(backend) {
+        let mut socket = match self.network.connect_datagram(backend) {
             Ok(socket) => socket,
             Err(e) => {
                 // EMFILE/ENFILE/connect refusal → shed this flow, never panic.
@@ -1965,12 +2004,7 @@ impl UdpListenerSession {
             entry.insert(listener_session);
             token
         };
-        if let Err(e) = register(
-            &self.registry,
-            &mut socket,
-            upstream_token,
-            Interest::READABLE,
-        ) {
+        if let Err(e) = self.network.register_datagram(&mut socket, upstream_token) {
             error!(
                 "{} could not register upstream socket: {}",
                 log_context!(self),
@@ -2083,7 +2117,7 @@ impl UdpListenerSession {
             }
             return;
         }
-        match socket.send(&transmit.payload) {
+        match self.network.send(socket, &transmit.payload) {
             Ok(_) => {}
             Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
                 // Kernel send buffer full: enqueue (bounded) and arm WRITABLE so
@@ -2109,12 +2143,11 @@ impl UdpListenerSession {
 
     /// Reregister a flow's connected upstream socket for `READABLE | WRITABLE`
     /// so a queued forward datagram gets a writable wake (the edge-triggered
-    /// analog of `signal_pending_write`). Idempotent enough — mio coalesces a
+    /// analog of `signal_pending_write`). Idempotent enough — the network coalesces a
     /// repeated interest set.
     fn arm_upstream_writable(&mut self, token: Token) {
         if let Some(socket) = self.upstream_sockets.get_mut(&token)
-            && let Err(e) = reregister(
-                &self.registry,
+            && let Err(e) = self.network.reregister_datagram(
                 socket,
                 token,
                 Interest::READABLE | Interest::WRITABLE,
@@ -2133,7 +2166,9 @@ impl UdpListenerSession {
     /// writable edge (a permanently-WRITABLE UDP socket would busy-loop).
     fn disarm_upstream_writable(&mut self, token: Token) {
         if let Some(socket) = self.upstream_sockets.get_mut(&token)
-            && let Err(e) = reregister(&self.registry, socket, token, Interest::READABLE)
+            && let Err(e) = self
+                .network
+                .reregister_datagram(socket, token, Interest::READABLE)
         {
             debug!(
                 "{} could not disarm WRITABLE on upstream socket: {}",
@@ -2155,7 +2190,7 @@ impl UdpListenerSession {
             count_egress_drops(EgressDrop::SocketGone, queue.discard());
             return;
         };
-        let emptied = queue.drain(|_dst, payload| match socket.send(payload) {
+        let emptied = queue.drain(|_dst, payload| match self.network.send(socket, payload) {
             Ok(_) => SendOutcome::Sent,
             Err(ref e) if e.kind() == ErrorKind::WouldBlock => SendOutcome::WouldBlock,
             Err(_) => SendOutcome::Dropped,
@@ -2186,7 +2221,8 @@ impl UdpListenerSession {
                 count_egress_drops(EgressDrop::SocketGone, 1);
                 return;
             };
-            socket.send_to(&transmit.payload, transmit.dst)
+            self.network
+                .send_to(socket, &transmit.payload, transmit.dst)
         };
         match send_result {
             Ok(_) => {}
@@ -2212,14 +2248,12 @@ impl UdpListenerSession {
     /// client-return datagram gets a writable wake. The listener token routes
     /// the writable event back into `update_readiness`.
     fn arm_client_writable(&mut self) {
-        let listener = self.listener.borrow();
-        let fd = match listener.socket.as_ref() {
-            Some(socket) => socket.as_raw_fd(),
-            None => return,
+        let mut listener = self.listener.borrow_mut();
+        let Some(socket) = listener.socket.as_mut() else {
+            return;
         };
-        if let Err(e) = reregister(
-            &self.registry,
-            &mut SourceFd(&fd),
+        if let Err(e) = self.network.reregister_datagram(
+            socket,
             self.listener_token,
             Interest::READABLE | Interest::WRITABLE,
         ) {
@@ -2234,17 +2268,14 @@ impl UdpListenerSession {
     /// Drop the listener socket back to `READABLE`-only once the client-return
     /// queue is empty (a permanently-WRITABLE listener would busy-loop).
     fn disarm_client_writable(&mut self) {
-        let listener = self.listener.borrow();
-        let fd = match listener.socket.as_ref() {
-            Some(socket) => socket.as_raw_fd(),
-            None => return,
+        let mut listener = self.listener.borrow_mut();
+        let Some(socket) = listener.socket.as_mut() else {
+            return;
         };
-        if let Err(e) = reregister(
-            &self.registry,
-            &mut SourceFd(&fd),
-            self.listener_token,
-            Interest::READABLE,
-        ) {
+        if let Err(e) =
+            self.network
+                .reregister_datagram(socket, self.listener_token, Interest::READABLE)
+        {
             debug!(
                 "{} could not disarm WRITABLE on listener socket: {}",
                 log_context!(self),
@@ -2262,7 +2293,7 @@ impl UdpListenerSession {
     /// error, and the counter is the one the egress paths already use for a
     /// socket that is gone (`udp.datagrams.dropped.unknown_flow`, see
     /// `UdpListenerSession::on_send_to_backend`), once per datagram. Nothing
-    /// here touches the registry: the caller deregisters the socket, so there
+    /// here touches the network: the caller deregisters the socket, so there
     /// is no WRITABLE interest left to disarm.
     fn discard_client_queue(&mut self) {
         count_egress_drops(EgressDrop::SocketGone, self.client_write_queue.discard());
@@ -2276,12 +2307,13 @@ impl UdpListenerSession {
     /// in FIFO order until `WouldBlock` or empty; on empty, drops WRITABLE.
     fn drain_client_queue(&mut self) {
         let emptied = self.listener.borrow().socket.as_ref().map(|socket| {
-            self.client_write_queue
-                .drain(|dst, payload| match socket.send_to(payload, *dst) {
+            self.client_write_queue.drain(|dst, payload| {
+                match self.network.send_to(socket, payload, *dst) {
                     Ok(_) => SendOutcome::Sent,
                     Err(ref e) if e.kind() == ErrorKind::WouldBlock => SendOutcome::WouldBlock,
                     Err(_) => SendOutcome::Dropped,
-                })
+                }
+            })
         });
         match emptied {
             Some(true) => self.disarm_client_writable(),
@@ -2340,7 +2372,7 @@ impl UdpListenerSession {
     fn on_close_flow(&mut self, flow: FlowId, reason: Option<CloseReason>) {
         if let Some(token) = self.flow_to_upstream.remove(&flow) {
             if let Some(mut socket) = self.upstream_sockets.remove(&token)
-                && let Err(e) = self.registry.deregister(&mut socket)
+                && let Err(e) = self.network.deregister_datagram(&mut socket)
             {
                 debug!("{} deregister upstream on close: {}", log_context!(self), e);
             }
@@ -2482,7 +2514,7 @@ impl UdpListenerSession {
     }
 }
 
-impl ProxySession for UdpListenerSession {
+impl<N: UdpNetwork + 'static> ProxySession for UdpListenerSession<N> {
     fn protocol(&self) -> Protocol {
         Protocol::UDPListen
     }
@@ -2542,9 +2574,8 @@ impl ProxySession for UdpListenerSession {
         // Deregister + drop the listener socket. Never shutdown(Both) — UDP has
         // no connection to shut down; just deregister + drop the fds.
         let mut listener = self.listener.borrow_mut();
-        if let Some(socket) = listener.socket.as_ref() {
-            let fd = socket.as_raw_fd();
-            let _ = self.registry.deregister(&mut SourceFd(&fd));
+        if let Some(socket) = listener.socket.as_mut() {
+            let _ = self.network.deregister_datagram(socket);
         }
         listener.active = false;
     }
@@ -2596,6 +2627,7 @@ pub(crate) use {log_context, log_flow_context, log_module_context};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::socket::{register, udp_connect};
 
     use std::cell::Cell;
 
@@ -3225,7 +3257,7 @@ mod tests {
 
         let token = Token(usize::MAX - 1);
         register(
-            &session.borrow().registry,
+            &session.borrow().network,
             &mut socket,
             token,
             Interest::READABLE,
@@ -4872,7 +4904,7 @@ mod tests {
             (DropReason::Shed, names::udp::DROPPED_SHED),
             (DropReason::UnknownFlow, names::udp::DROPPED_UNKNOWN_FLOW),
         ] {
-            check(name, 1, &mut || UdpListenerSession::record_drop(reason));
+            check(name, 1, &mut || <UdpListenerSession>::record_drop(reason));
         }
 
         let reply = || crate::protocol::udp::Transmit {
@@ -4979,6 +5011,7 @@ mod activation_abandon_tests {
     use super::*;
     use crate::{
         InheritedSocketFate,
+        socket::udp_bind,
         testing::{ServerParts, prebuild_server, provide_port},
     };
 
@@ -5100,5 +5133,366 @@ mod activation_abandon_tests {
             .recv_from(&mut buffer)
             .expect("the datagram queued before the failed activation must still be there");
         assert_eq!(&buffer[..length], QUEUED);
+    }
+}
+
+/// The UDP proxy on sockets without a kernel, which refuse a datagram when the test says
+/// so. A real socket takes every datagram that these tests could send.
+#[cfg(test)]
+mod network_tests {
+    use sozu_command::config::ListenerBuilder;
+
+    use super::*;
+    use crate::{
+        testing::{ServerParts, prebuild_server},
+        transport::{MemoryTransport, Network},
+    };
+
+    const LISTENER: SocketAddr = loopback(53);
+    const BACKEND: SocketAddr = loopback(5353);
+    const CLIENT: SocketAddr = loopback(41_000);
+    const BOTH: Interest = Interest::READABLE.add(Interest::WRITABLE);
+
+    const fn loopback(port: u16) -> SocketAddr {
+        SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port)
+    }
+
+    /// A datagram, with who sent it or who it goes to.
+    type Datagram = (Vec<u8>, SocketAddr);
+
+    #[derive(Default)]
+    struct Wire {
+        /// Who the socket is connected to, `None` for the one of a listener.
+        backend: Option<SocketAddr>,
+        watched: Option<(Token, Interest)>,
+        received: VecDeque<Datagram>,
+        sent: Vec<Datagram>,
+        /// How many datagrams the socket still takes.
+        room: usize,
+        closed: bool,
+    }
+
+    /// Every socket ever opened, the first one being the listener's.
+    #[derive(Clone, Default)]
+    struct Wires(Rc<RefCell<Vec<Wire>>>);
+
+    struct Socket(Wires, usize);
+
+    impl Drop for Socket {
+        fn drop(&mut self) {
+            self.with(|wire| wire.closed = true);
+        }
+    }
+
+    impl Socket {
+        fn with<T>(&self, on: impl FnOnce(&mut Wire) -> T) -> T {
+            self.0.with(self.1, on)
+        }
+
+        fn send(&self, payload: &[u8], address: SocketAddr) -> io::Result<usize> {
+            self.with(|wire| {
+                wire.room = wire.room.checked_sub(1).ok_or(ErrorKind::WouldBlock)?;
+                wire.sent.push((payload.to_vec(), address));
+                Ok(payload.len())
+            })
+        }
+
+        fn receive(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            let next = self.with(|wire| wire.received.pop_front());
+            let (payload, from) = next.ok_or(ErrorKind::WouldBlock)?;
+            let length = payload.len().min(buffer.len());
+            buffer[..length].copy_from_slice(&payload[..length]);
+            Ok((length, from))
+        }
+    }
+
+    impl Wires {
+        fn with<T>(&self, socket: usize, on: impl FnOnce(&mut Wire) -> T) -> T {
+            on(&mut self.0.borrow_mut()[socket])
+        }
+
+        fn open(&self, backend: Option<SocketAddr>) -> Socket {
+            let mut wires = self.0.borrow_mut();
+            wires.push(Wire {
+                backend,
+                room: usize::MAX,
+                ..Wire::default()
+            });
+            Socket(self.clone(), wires.len() - 1)
+        }
+
+        fn receives(&self, socket: usize, payload: &[u8], from: SocketAddr) {
+            self.with(socket, |wire| {
+                wire.received.push_back((payload.to_vec(), from))
+            });
+        }
+
+        /// The payloads that left by `socket`, all of them for `address`.
+        fn sent(&self, socket: usize, address: SocketAddr) -> Vec<String> {
+            self.with(socket, |wire| {
+                let text = |(payload, to): &Datagram| {
+                    assert_eq!(*to, address);
+                    String::from_utf8_lossy(payload).into_owned()
+                };
+                wire.sent.iter().map(text).collect()
+            })
+        }
+
+        fn watched(&self, socket: usize) -> Option<(Token, Interest)> {
+            self.with(socket, |wire| wire.watched)
+        }
+    }
+
+    impl Network for Wires {
+        type Stream = MemoryTransport;
+        type Listener = std::convert::Infallible;
+
+        fn dial(&self, _: SocketAddr, _: Option<&str>) -> io::Result<MemoryTransport> {
+            Err(ErrorKind::Unsupported.into())
+        }
+
+        fn register(&self, _: &mut MemoryTransport, _: Token, _: Interest) -> io::Result<()> {
+            Err(ErrorKind::Unsupported.into())
+        }
+
+        fn deregister(&self, _: &mut MemoryTransport) -> io::Result<()> {
+            Err(ErrorKind::Unsupported.into())
+        }
+    }
+
+    impl UdpProbeNetwork for Wires {
+        type Datagram = Socket;
+
+        fn connect_datagram(&self, address: SocketAddr) -> io::Result<Socket> {
+            Ok(self.open(Some(address)))
+        }
+
+        fn register_datagram(&self, socket: &mut Socket, token: Token) -> io::Result<()> {
+            let before = socket.with(|wire| wire.watched.replace((token, Interest::READABLE)));
+            assert_eq!(before, None, "a socket is registered once");
+            Ok(())
+        }
+
+        fn deregister_datagram(&self, socket: &mut Socket) -> io::Result<()> {
+            let before = socket.with(|wire| wire.watched.take());
+            before.map(drop).ok_or(ErrorKind::NotFound.into())
+        }
+
+        fn send(&self, socket: &Socket, payload: &[u8]) -> io::Result<usize> {
+            let backend = socket.with(|wire| wire.backend);
+            socket.send(payload, backend.expect("the socket of a flow is connected"))
+        }
+
+        fn recv(&self, socket: &Socket, buffer: &mut [u8]) -> io::Result<usize> {
+            socket.receive(buffer).map(|(length, _)| length)
+        }
+    }
+
+    impl UdpNetwork for Wires {
+        fn bind_datagram(
+            &self,
+            address: SocketAddr,
+            _: Option<&str>,
+        ) -> Result<Socket, ServerBindError> {
+            assert_eq!(address, LISTENER);
+            Ok(self.open(None))
+        }
+
+        fn datagram_address(&self, _: &Socket) -> io::Result<SocketAddr> {
+            Ok(LISTENER)
+        }
+
+        fn reregister_datagram(
+            &self,
+            socket: &mut Socket,
+            token: Token,
+            interest: Interest,
+        ) -> io::Result<()> {
+            let before = socket.with(|wire| wire.watched.replace((token, interest)));
+            let before = before.map(|(token, _)| token);
+            assert_eq!(
+                before,
+                Some(token),
+                "under the token it was registered with"
+            );
+            Ok(())
+        }
+
+        fn send_to(
+            &self,
+            socket: &Socket,
+            payload: &[u8],
+            address: SocketAddr,
+        ) -> io::Result<usize> {
+            assert_eq!(socket.with(|wire| wire.backend), None);
+            socket.send(payload, address)
+        }
+
+        fn recv_from(&self, socket: &Socket, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            socket.receive(buffer)
+        }
+
+        fn try_clone(&self) -> io::Result<Self> {
+            Ok(self.to_owned())
+        }
+    }
+
+    /// A proxy whose listener has one flow, from [`CLIENT`] to [`BACKEND`]: the sockets,
+    /// the token of the listener and the session.
+    #[allow(clippy::type_complexity)]
+    fn one_flow() -> (
+        Wires,
+        UdpProxy<Wires>,
+        Token,
+        Rc<RefCell<UdpListenerSession<Wires>>>,
+    ) {
+        let ServerParts {
+            sessions,
+            pool,
+            backends,
+            ..
+        } = prebuild_server(16, 16384, false).expect("could not prebuild a test server");
+        backends
+            .borrow_mut()
+            .add_backend("dns", Backend::new("dns-1", BACKEND, None, None, None));
+
+        let wires = Wires::default();
+        let mut proxy = UdpProxy::new(
+            wires.to_owned(),
+            sessions.clone(),
+            pool,
+            backends,
+            16,
+            16384,
+        );
+        let config = ListenerBuilder::new_udp(LISTENER.into()).to_udp(None);
+        let config = config.expect("could not build a UdpListenerConfig");
+        let mut sessions = sessions.borrow_mut();
+        let entry = sessions.slab.vacant_entry();
+        let token = Token(entry.key());
+        proxy.add_listener(config, token).expect("a new listener");
+        proxy
+            .activate_listener(&LISTENER.into(), None)
+            .expect("the network binds the address");
+        let session = proxy.build_session(token).expect("the listener is known");
+        entry.insert(session.to_owned());
+        drop(sessions);
+        proxy.apply_cluster(&Cluster {
+            cluster_id: "dns".to_owned(),
+            ..Default::default()
+        });
+        proxy
+            .add_udp_front(RequestUdpFrontend {
+                cluster_id: "dns".to_owned(),
+                address: LISTENER.into(),
+                ..Default::default()
+            })
+            .expect("the listener takes the frontend");
+
+        wires.receives(0, b"first", CLIENT);
+        session
+            .borrow_mut()
+            .update_readiness(token, Ready::READABLE);
+        assert_eq!(wires.sent(1, BACKEND), ["first"]);
+        assert_eq!(wires.watched(0), Some((token, Interest::READABLE)));
+        (wires, proxy, token, session)
+    }
+
+    /// Have the session serve one event of `socket`, under the token that watches it.
+    fn event(
+        wires: &Wires,
+        session: &Rc<RefCell<UdpListenerSession<Wires>>>,
+        socket: usize,
+        ready: Ready,
+    ) {
+        let (token, _) = wires.watched(socket).expect("the socket is registered");
+        session.borrow_mut().update_readiness(token, ready);
+    }
+
+    /// What a backend answers while the socket of the listener is full waits, is sent in
+    /// its order once there is room, and only then is the socket no longer watched for
+    /// writes, which would wake the worker for nothing.
+    ///
+    /// To SEE THIS RED: in `UdpListenerSession::on_send_to_client`, drop the call to
+    /// `arm_client_writable` or the branch that keeps the order, or in
+    /// `drain_client_queue` drop the call to `disarm_client_writable`.
+    #[test]
+    fn answers_wait_for_room_on_the_socket_of_the_listener() {
+        let (wires, _proxy, token, session) = one_flow();
+        wires.with(0, |wire| wire.room = 0);
+        wires.receives(1, b"one", BACKEND);
+        event(&wires, &session, 1, Ready::READABLE);
+        assert_eq!(wires.sent(0, CLIENT), [""; 0]);
+        assert_eq!(wires.watched(0), Some((token, BOTH)));
+
+        wires.with(0, |wire| wire.room = 2);
+        wires.receives(1, b"two", BACKEND);
+        wires.receives(1, b"three", BACKEND);
+        event(&wires, &session, 1, Ready::READABLE);
+        assert_eq!(wires.sent(0, CLIENT), [""; 0], "behind the one that waits");
+
+        event(&wires, &session, 0, Ready::WRITABLE);
+        assert_eq!(wires.sent(0, CLIENT), ["one", "two"]);
+        assert_eq!(wires.watched(0), Some((token, BOTH)), "one is left");
+
+        wires.with(0, |wire| wire.room = 9);
+        event(&wires, &session, 0, Ready::WRITABLE);
+        assert_eq!(wires.sent(0, CLIENT), ["one", "two", "three"]);
+        assert_eq!(wires.watched(0), Some((token, Interest::READABLE)));
+    }
+
+    /// The same the other way, on the socket of the flow.
+    ///
+    /// To SEE THIS RED: in `UdpListenerSession::on_send_to_backend`, drop the call to
+    /// `arm_upstream_writable` or the branch that keeps the order, or in
+    /// `drain_upstream_queue` drop the call to `disarm_upstream_writable`.
+    #[test]
+    fn questions_wait_for_room_on_the_socket_of_their_flow() {
+        let (wires, _proxy, _, session) = one_flow();
+        let (upstream, _) = wires.watched(1).expect("the flow is open");
+        wires.with(1, |wire| wire.room = 0);
+        wires.receives(0, b"one", CLIENT);
+        event(&wires, &session, 0, Ready::READABLE);
+        assert_eq!(wires.watched(1), Some((upstream, BOTH)));
+
+        wires.with(1, |wire| wire.room = 1);
+        wires.receives(0, b"two", CLIENT);
+        event(&wires, &session, 0, Ready::READABLE);
+        assert_eq!(
+            wires.sent(1, BACKEND),
+            ["first"],
+            "behind the one that waits"
+        );
+
+        event(&wires, &session, 1, Ready::WRITABLE);
+        assert_eq!(wires.sent(1, BACKEND), ["first", "one"]);
+        assert_eq!(wires.watched(1), Some((upstream, BOTH)), "one is left");
+
+        wires.with(1, |wire| wire.room = 9);
+        event(&wires, &session, 1, Ready::WRITABLE);
+        assert_eq!(wires.sent(1, BACKEND), ["first", "one", "two"]);
+        assert_eq!(wires.watched(1), Some((upstream, Interest::READABLE)));
+        assert_eq!(wires.0.borrow().len(), 2, "one socket for the whole flow");
+    }
+
+    /// Nothing stays open nor watched behind a listener that is taken away.
+    ///
+    /// To SEE THIS RED: in `UdpListenerSession::on_close_flow`, drop the call to
+    /// `deregister_datagram`.
+    #[test]
+    fn a_listener_that_stops_leaves_no_socket() {
+        let (wires, mut proxy, _, session) = one_flow();
+        let (_, mut socket) = proxy
+            .give_back_listener(&LISTENER.into())
+            .expect("the listener is active");
+        assert!(wires.with(1, |wire| wire.closed && wire.watched.is_none()));
+        assert!(!wires.with(0, |wire| wire.closed), "it was handed over");
+        assert_eq!(
+            proxy.network.deregister_datagram(&mut socket).ok(),
+            Some(())
+        );
+        drop(socket);
+        assert!(wires.with(0, |wire| wire.closed && wire.watched.is_none()));
+        assert_eq!(session.borrow().upstream_sockets.len(), 0);
     }
 }
