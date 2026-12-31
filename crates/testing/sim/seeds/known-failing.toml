@@ -251,6 +251,24 @@ issue = "https://github.com/sozu-proxy/sozu/issues/1960"
 note = "the same, for another client"
 
 [[seed]]
+harness = "websocket_pipe_walk"
+seed = "0x2c00722"
+steps = 400
+moonpool = "0.9.0"
+commit = "0b554d165"
+issue = "https://github.com/sozu-proxy/sozu/pull/2112"
+note = "a client went on speaking behind the alert that the proxy answered to its broken record: rustls sends nothing more"
+
+[[seed]]
+harness = "websocket_pipe_walk"
+seed = "0x2c00fc9"
+steps = 400
+moonpool = "0.9.0"
+commit = "0b554d165"
+issue = "https://github.com/sozu-proxy/sozu/pull/2112"
+note = "the same, for another client"
+
+[[seed]]
 harness = "main_process_simulation"
 seed = "1310914"
 steps = 400
