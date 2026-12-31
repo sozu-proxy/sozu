@@ -38,6 +38,14 @@ impl Act {
                     words(format!("{says:?}"))
                 )
             }
+            Act::Learns { verdicts, .. } => {
+                let that = match verdicts.first() {
+                    _ if verdicts.len() > 1 => "several are not as they were",
+                    Some(Verdict { is_up: true, .. }) => "one is back",
+                    _ => "one is out",
+                };
+                format!("Learns that {that}")
+            }
             Act::Insists(order) => format!("Insists {}", words(format!("{order:?}"))),
             Act::Calls(.., gets)
             | Act::Asks { gets, .. }
@@ -56,9 +64,7 @@ impl Act {
 }
 
 /// What a run does, without a worker: whoever may serve a client does.
-fn acts(seed: u64) -> Vec<Act> {
-    let mut rng = Rng::new(seed);
-    let changes = Changes::draw(&mut rng);
+fn acts(seed: u64, changes: &Changes) -> Vec<Act> {
     let (_, mut model, mut rng) = changes.begin(seed);
     let mut acts = Vec::new();
     for _ in 0..changes.acts {
@@ -71,6 +77,13 @@ fn acts(seed: u64) -> Vec<Act> {
     acts.extend(model.rest());
     acts.extend(model.end(changes.finale));
     acts
+}
+
+type Draw = fn(&mut Rng) -> Changes;
+
+/// The same, of the runs that `draw` draws.
+fn drawn(seeds: u64, draw: Draw) -> impl Iterator<Item = Act> {
+    (0..seeds).flat_map(move |seed| acts(seed, &draw(&mut Rng::new(seed))))
 }
 
 /// What is rare, or takes several acts to come to.
@@ -110,12 +123,32 @@ const RARE: [&str; 33] = [
     "WaitsOutside",
 ];
 
-/// To SEE THIS RED: have `Model::draw_arrival` give `None` when the worker is shut.
+/// The same, once health checks say who is well.
+const RARE_WITH_CHECKS: [&str; 9] = [
+    "Asks Again",
+    "Asks Page503",
+    "Calls Close",
+    "Learns that one is back",
+    "Learns that one is out",
+    "Learns that several are not as they were",
+    "RemoveCheck Yes",
+    "Rests",
+    "SetCheck MainRefuses",
+];
+
+/// To SEE THIS RED: have `Model::draw_arrival` give `None` when the worker is shut, or
+/// `Model::draw_turn` never go back on a turn.
 #[test]
 fn the_seeds_draw_what_is_rare() {
-    let drawn: BTreeSet<String> = (0..2_000).flat_map(acts).map(|act| act.kind()).collect();
-    let missing: Vec<_> = RARE.iter().filter(|kind| !drawn.contains(**kind)).collect();
-    assert!(missing.is_empty(), "{missing:?} never come");
+    let runs = [
+        (2_000, Changes::draw as Draw, &RARE[..]),
+        (500, Changes::draw_with_checks, &RARE_WITH_CHECKS[..]),
+    ];
+    for (seeds, draw, rare) in runs {
+        let drawn: BTreeSet<String> = drawn(seeds, draw).map(|act| act.kind()).collect();
+        let missing: Vec<_> = rare.iter().filter(|kind| !drawn.contains(**kind)).collect();
+        assert!(missing.is_empty(), "{missing:?} never come among {drawn:?}");
+    }
 }
 
 /// Why these seeds never give `order` to a worker. An order that is new has to be in one
@@ -144,6 +177,8 @@ fn left_out(order: &RequestType) -> Option<&'static str> {
         | SetMaxConnectionsPerSubnet(_)
         | QueryMaxConnectionsPerSubnet(_)
         | SetMaxConnectionAttempts(_)
+        | SetHealthCheck(_)
+        | RemoveHealthCheck(_)
         | CloseSessions(_) => None,
         SoftStop(_) | HardStop(_) | Status(_) | QueryClustersHashes(_) | QueryMetrics(_) => {
             Some("the player gives it itself (`play/changes.rs`)")
@@ -174,12 +209,10 @@ fn left_out(order: &RequestType) -> Option<&'static str> {
         | RemoveCertificate(_)
         | QueryCertificatesFromTheState(_)
         | QueryCertificatesFromWorkers(_) => Some("no listener of this traffic speaks TLS"),
-        SetHealthCheck(_)
-        | RemoveHealthCheck(_)
-        | QueryHealthChecks(_)
-        | SetProtectedHealthCheck(_)
+        QueryHealthChecks(_) => Some("it changes nothing"),
+        SetProtectedHealthCheck(_)
         | QueryProtectedHealthCheckSupport(_)
-        | ProtectedHealthCheckOrder(_) => Some("no backend of this traffic is probed"),
+        | ProtectedHealthCheckOrder(_) => Some("no probe of this traffic holds a secret"),
         AddUdpListener(_) | UpdateUdpListener(_) | AddUdpFrontend(_) | RemoveUdpFrontend(_) => {
             Some("Moonpool has no UDP")
         }
@@ -213,6 +246,7 @@ fn the_seeds_draw_every_order_that_they_can() {
     let sites = Sites {
         fronts: std::array::from_fn(|front| at(80 + front as u16)),
         backends: std::array::from_fn(|backend| at(90 + backend as u16)),
+        beside: 9000,
     };
     let timeouts = Timeouts {
         front: 1,
@@ -221,17 +255,22 @@ fn the_seeds_draw_every_order_that_they_can() {
     };
     let mut drawn = BTreeSet::new();
     for seed in 0..200 {
-        let changes = Changes::draw(&mut Rng::new(seed));
-        for act in acts(seed) {
-            if let Act::Orders(order, _) = act {
-                let order = request(order, &changes, &sites, timeouts);
-                assert_eq!(left_out(&order), None, "{order:?}");
-                let name = format!("{order:?}");
-                let end = name.find(|c: char| !c.is_ascii_alphanumeric());
-                drawn.insert(name[..end.unwrap_or(name.len())].to_owned());
+        let rng = || Rng::new(seed);
+        for changes in [
+            Changes::draw(&mut rng()),
+            Changes::draw_with_checks(&mut rng()),
+        ] {
+            for act in acts(seed, &changes) {
+                if let Act::Orders(order, _) = act {
+                    let order = request(order, &changes, &sites, timeouts);
+                    assert_eq!(left_out(&order), None, "{order:?}");
+                    let name = format!("{order:?}");
+                    let end = name.find(|c: char| !c.is_ascii_alphanumeric());
+                    drawn.insert(name[..end.unwrap_or(name.len())].to_owned());
+                }
             }
         }
     }
     // As many as the first arm of `left_out` names.
-    assert_eq!(drawn.len(), 22, "{drawn:?}");
+    assert_eq!(drawn.len(), 24, "{drawn:?}");
 }

@@ -6,12 +6,14 @@
 //!
 //! [`Model`] draws each act and says what has to come of it.
 
+mod health;
 mod model;
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
 use moonpool_walk::Rng;
 
+pub use health::{Check, Mood, Secrecy, Verdict};
 pub use model::Model;
 
 /// Where the worker may listen. The first ones speak HTTP, the others TCP.
@@ -41,6 +43,8 @@ pub struct Changes {
     pub finale: Finale,
     /// The worker has room for everybody without one.
     pub room: Option<Room>,
+    /// Clusters check their backends, which are not always well.
+    pub checks: bool,
 }
 
 /// How many clients the worker may hold, fewer than those that come.
@@ -84,8 +88,26 @@ impl Changes {
                 is_of_buffers: rng.chance(1, 2),
                 evicts: rng.chance(1, 2),
             }),
+            checks: false,
         }
     }
+
+    /// The same, where backends fall ill. It has fewer acts, since a worker takes seconds to
+    /// know.
+    pub fn draw_with_checks(rng: &mut Rng) -> Self {
+        Changes {
+            acts: 5 + rng.below(20) as usize,
+            room: None,
+            checks: true,
+            ..Changes::draw(rng)
+        }
+    }
+}
+
+/// Whether a cluster serves nobody once all its backends are out. It uses them all
+/// otherwise.
+pub fn fails_closed(cluster: usize) -> bool {
+    cluster % 2 == 1
 }
 
 pub fn speaks_http(front: usize) -> bool {
@@ -139,6 +161,9 @@ pub enum Order {
     LimitAttempts(u32),
     /// Close the sessions of a cluster, or those that hold a connection to one backend.
     CloseSessions(usize, Option<usize>),
+    /// Have a cluster check its backends, as this says from there on.
+    SetCheck(usize, Check),
+    RemoveCheck(usize),
 }
 
 /// What comes of an order.
@@ -188,6 +213,15 @@ pub enum Act {
     /// The worker is given an order that its main process does not take, and keeps what it
     /// has.
     Insists(Order),
+    /// A backend does something else with the probes.
+    Turns(usize, Mood),
+    /// The worker says this of the backends, within that time, and nothing else.
+    Learns {
+        verdicts: BTreeSet<Verdict>,
+        within: Duration,
+    },
+    /// Nobody does anything for some seconds, and the worker says nothing of the backends.
+    Rests,
     /// Nobody listens there.
     KnocksInVain(usize),
     /// A client connects to a listener of HTTP, and asks nothing. One that `is_mute` does not

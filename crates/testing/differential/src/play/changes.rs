@@ -16,7 +16,7 @@ use futures::{
 use moonpool_core::{LocalNetworkProvider, LocalProviders, LocalTcpListener, LocalTimeProvider};
 use sozu_command_lib::{
     proto::command::{
-        HardStop, QueryClustersHashes, ResponseStatus, SoftStop, Status, WorkerResponse,
+        EventKind, HardStop, QueryClustersHashes, ResponseStatus, SoftStop, Status, WorkerResponse,
         request::RequestType, response_content::ContentType,
     },
     state::ConfigState,
@@ -32,12 +32,16 @@ use sozu_sim::{
 };
 
 use super::{
-    Counters, Ear, Listener, Mouth, Shared, Side, Stream, Tally, Worker, World, http::words,
-    metrics, speech, wire,
+    Counters, Ear, Listener, Mouth, Shared, Side, Stream, Tally, Worker, World,
+    http::words,
+    metrics,
+    probes::{Probes, number},
+    speech, wire,
 };
 use crate::{
     changes::{
-        Act, BACKENDS, Changes, Finale, Gets, Hold, Model, Order, Says, Source, speaks_http,
+        Act, BACKENDS, Changes, Finale, Gets, Hold, Model, Order, Says, Source, Verdict,
+        speaks_http,
     },
     orders,
     scenario::{Pace, Scenario},
@@ -49,6 +53,9 @@ const SHORT: usize = 700;
 /// How many the answer has that others act beside: more than what waits in the sockets and in
 /// the buffers of the worker, on Moonpool.
 const LONG: usize = 300_000;
+
+/// How long nobody does anything: longer than two probes are apart.
+const A_REST: Duration = Duration::from_secs(4);
 
 /// A client and the number of its request.
 type Exchange = (usize, usize);
@@ -68,6 +75,9 @@ struct Backends {
     /// process does, and on mio it is a thread of this one. So nobody says how a connection
     /// ends.
     is_cut: bool,
+    /// Clusters check them.
+    are_checked: bool,
+    probes: Probes,
 }
 
 /// A client.
@@ -98,6 +108,9 @@ struct Stage<'a, P: LocalProviders, W> {
     /// What the main process holds.
     state: ConfigState,
     guests: BTreeMap<usize, Guest<'a, P>>,
+    /// The clusters where a backend came back while another one went. Whether nobody was
+    /// left in between depends on which probe ended first.
+    crossed: BTreeSet<usize>,
 }
 
 /// Play `changes`, and give the last counters of the worker.
@@ -106,29 +119,46 @@ pub async fn play<P: LocalProviders, W: Worker>(
     scenario: &Scenario,
     changes: &Changes,
     listeners: &[Listener<P>; BACKENDS],
-    worker: W,
+    start: impl FnOnce() -> W,
 ) -> Counters {
+    let (known, model, _) = changes.begin(scenario.seed);
     let backends = Backends {
         is_cut: matches!(changes.finale, Finale::SoftThenHard | Finale::Hard),
+        are_checked: changes.checks,
+        probes: Probes::new(model.moods()),
         ..Backends::default()
     };
-    let stage = Stage {
+    for order in known {
+        backends.probes.expects(order);
+        backends.probes.follow(world, order);
+    }
+    let mut stage = Stage {
         world,
         scenario,
         changes,
         backends: &backends,
-        worker: Some(worker),
+        worker: None,
         state: orders::state(scenario, &world.places, false),
         guests: BTreeMap::new(),
+        crossed: BTreeSet::new(),
     };
     let acts = async {
+        if changes.checks {
+            // Its first probes leave at once.
+            backends.probes.is_ready().await;
+        }
+        stage.worker = Some(start());
         let counters = stage.follow().await;
         backends.is_over.change(|its| *its = true);
+        backends.probes.end();
         counters
     };
     let numbered = listeners.iter().enumerate();
     let serve = numbered.map(|(number, its)| backends.serve(world, number, its));
-    let (counters, _) = future::join(acts, future::join_all(serve)).await;
+    let beside = (0..BACKENDS).filter(|_| changes.checks);
+    let beside = beside.map(|number| backends.probes.serve(world, number));
+    let serve = future::join(future::join_all(serve), future::join_all(beside));
+    let (counters, _) = future::join(acts, serve).await;
     counters.unwrap_or_else(|failure| {
         world.log.fail(failure);
         Counters::default()
@@ -145,6 +175,7 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
             // To ask is to wake the worker: what has to come of the act has to come first.
             if model.is_over() {
                 self.settles(&model).await?;
+                self.learns(BTreeSet::new(), Duration::ZERO).await?;
             }
         }
         let finale = self.changes.finale;
@@ -159,10 +190,30 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
             let number = numbers.next().expect("no end");
             self.act(number, act, &mut model).await?;
         }
+        if matches!(finale, Finale::Quiet) {
+            self.are_well(&model).await?;
+        }
         let worker = self.worker.take().expect("it runs");
         match finale {
             Finale::Quiet => {
-                let mut counters = super::stop(self.world, worker).await;
+                let stops = super::stop(self.world, worker);
+                let mut counters = self.in_time(stops).await?;
+                // How many probes there were depends on how long it took.
+                let of_probes = [
+                    names::health_check::SUCCESS,
+                    names::health_check::FAILURE,
+                    names::health_check::HEALTHY_BACKENDS,
+                ];
+                counters.retain(|name, _| !of_probes.iter().any(|its| name.ends_with(its)));
+                for cluster in &self.crossed {
+                    for of_who_is_left in [
+                        names::backend::AVAILABLE,
+                        names::cluster::AVAILABLE_RECOVERED,
+                        names::cluster::NO_AVAILABLE_BACKENDS,
+                    ] {
+                        counters.remove(&format!("cluster-{cluster} {of_who_is_left}"));
+                    }
+                }
                 // The requests that the worker writes hold addresses, which have no length.
                 counters.retain(|name, _| !name.ends_with(" bytes_out"));
                 counters.remove("back_bytes_out");
@@ -172,6 +223,42 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
             Finale::Soft | Finale::SoftThenHard | Finale::Hard => {
                 self.in_time(worker.gone()).await?;
                 Ok(Counters::default())
+            }
+        }
+    }
+
+    /// The gauges have to say what the checks found. The one of the probes says it once the
+    /// next one ended.
+    async fn are_well(&mut self, model: &Model) -> Result<(), Failure> {
+        let time = self.world.providers.time().clone();
+        let since = time.now();
+        loop {
+            let counters = super::metrics(self.worker.as_mut().expect("it runs")).await;
+            let mut late = None;
+            for (cluster, [total, well, found_well]) in model.health() {
+                let gauge = |what| counters.get(&format!("cluster-{cluster} {what}")).copied();
+                let served = [
+                    names::cluster::TOTAL_BACKENDS,
+                    names::cluster::AVAILABLE_BACKENDS,
+                ];
+                let found = served.map(gauge);
+                if total > 0 && found != [Some(total), Some(well)] {
+                    return Err(format!(
+                        "{well} of the {total} backends of cluster {cluster} are well, not {found:?}"
+                    ));
+                }
+                // Without a verdict yet, nothing says how many are well.
+                let found = gauge(names::health_check::HEALTHY_BACKENDS).unwrap_or(found_well);
+                if total > 0 && found != found_well {
+                    late = Some(format!(
+                        "{found} of cluster {cluster} were found well, not {found_well}"
+                    ));
+                }
+            }
+            match late {
+                None => return Ok(()),
+                Some(late) if time.now() - since > A_REST => return Err(late),
+                Some(_) => self.world.sleep(Duration::from_millis(100)).await,
             }
         }
     }
@@ -189,6 +276,8 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
         // A long answer takes its time.
         let patience = match act {
             Act::Meets(_) => 10 * self.world.patience,
+            Act::Learns { within, .. } => within + self.world.patience,
+            Act::Rests => A_REST + self.world.patience,
             _ => self.world.patience,
         };
         let done = time.timeout(patience, self.play(act, model)).await;
@@ -204,6 +293,15 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
                 self.world
                     .say("the worker", format!("{:?}", answer.status()));
                 self.is_as_told().await
+            }
+            Act::Turns(backend, mood) => {
+                self.backends.probes.turns(self.world, backend, mood).await;
+                Ok(())
+            }
+            Act::Learns { verdicts, within } => self.learns(verdicts, within).await,
+            Act::Rests => {
+                self.world.sleep(A_REST).await;
+                self.learns(BTreeSet::new(), Duration::ZERO).await
             }
             Act::KnocksInVain(front) => match self.connect(front).await {
                 Ok(_) => Err("somebody listens".to_owned()),
@@ -363,6 +461,7 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
             }
             Act::Loses(client) => self.is_closed(client).await,
             Act::Stops { at_once, goes_on } => {
+                self.backends.probes.stops();
                 let order = match at_once {
                     true => RequestType::HardStop(HardStop {}),
                     false => RequestType::SoftStop(SoftStop {}),
@@ -398,6 +497,7 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
         let heard = match self.state.dispatch(&request.clone().into()) {
             Err(_) => Says::MainRefuses,
             Ok(()) => {
+                self.backends.probes.expects(order);
                 let answer = self.ask(request).await;
                 let content = answer.content.and_then(|its| its.content_type);
                 match (ResponseStatus::try_from(answer.status), content) {
@@ -430,7 +530,61 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
         if heard != says {
             return Err(format!("{heard:?} comes of it"));
         }
+        if says == Says::Yes {
+            self.backends.probes.follow(self.world, order);
+        }
         self.is_as_told().await
+    }
+
+    /// The worker has to say these `verdicts` of the backends, and no other.
+    async fn learns(
+        &mut self,
+        mut verdicts: BTreeSet<Verdict>,
+        within: Duration,
+    ) -> Result<(), Failure> {
+        if !self.changes.checks {
+            return Ok(());
+        }
+        let goes = |cluster| {
+            verdicts
+                .iter()
+                .any(|its| !its.is_up && its.cluster == cluster)
+        };
+        let back = verdicts.iter().filter(|its| its.is_up);
+        let crossed = back.map(|its| its.cluster).filter(|&cluster| goes(cluster));
+        self.crossed.extend(crossed);
+        let since = self.world.providers.time().now();
+        loop {
+            for event in self.worker.as_mut().expect("it runs").news() {
+                let is_up = match event.kind() {
+                    EventKind::HealthCheckHealthy => true,
+                    EventKind::HealthCheckUnhealthy => false,
+                    _ => continue,
+                };
+                let number = |name: Option<String>| {
+                    let name = name?;
+                    name.split_once('-')?.1.parse().ok()
+                };
+                let verdict = number(event.cluster_id).zip(number(event.backend_id));
+                let (cluster, backend) = verdict.ok_or("a verdict on nobody")?;
+                let verdict = Verdict {
+                    cluster,
+                    backend,
+                    is_up,
+                };
+                if !verdicts.remove(&verdict) {
+                    return Err(format!("the worker says {verdict:?}"));
+                }
+            }
+            let passed = self.world.providers.time().now() - since;
+            if verdicts.is_empty() {
+                return Ok(());
+            }
+            if passed > within + self.world.patience {
+                return Err(format!("the worker never says {verdicts:?}"));
+            }
+            self.world.sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// The worker has to hold what the main process holds.
@@ -784,19 +938,25 @@ impl Backends {
 
     /// One connection of the worker. Its first bytes say what it speaks.
     async fn backend<P: LocalProviders>(&self, world: &World<P>, number: usize, stream: Stream<P>) {
+        let came = world.providers.time().now();
         let (mut ear, mouth) = wire::open(world, Side::Backend, stream, Pace::QUICK);
         let mut first = Vec::new();
         while first.len() < CALL.len() {
             match ear.hear().await {
                 Ok(bytes) => first.extend_from_slice(bytes),
+                Err(_) if self.are_checked && first.is_empty() => {
+                    return self.probes.only_connected(world, came);
+                }
                 Err(end) => return world.say("a silent connection", end.to_string()),
             }
         }
-        let (who, end) = match first.starts_with(CALL.as_bytes()) {
-            true => self.echoes(number, ear, mouth, first).await,
-            false => self.answers(number, ear, mouth, first).await,
+        let ended = match first.starts_with(CALL.as_bytes()) {
+            true => Some(self.echoes(number, ear, mouth, first).await),
+            false => self.answers(number, came, ear, mouth, first).await,
         };
-        if !self.is_cut {
+        if let Some((who, end)) = ended
+            && !self.is_cut
+        {
             world.say(&who, end);
         }
     }
@@ -829,14 +989,15 @@ impl Backends {
         }
     }
 
-    /// Answer each request.
+    /// Answer each request, or the only one of a probe.
     async fn answers<P: LocalProviders>(
         &self,
-        number: usize,
+        backend: usize,
+        came: Duration,
         mut ear: Ear<'_, P>,
         mut mouth: Mouth<P>,
         first: Vec<u8>,
-    ) -> (String, String) {
+    ) -> Option<(String, String)> {
         let world = ear.world;
         let mut reader = Reader::new(Kind::Request);
         reader.push(&first);
@@ -854,10 +1015,16 @@ impl Backends {
                 },
                 Err(error) => break format!("no HTTP: {error}"),
             };
+            if number(&asked).is_some() {
+                let mood = self.probes.mood(backend);
+                let answers = self.probes.answers(backend, mood, came, &asked, ear, mouth);
+                answers.await;
+                return None;
+            }
             let exchange = exchange(asked.field("x-exchange"));
-            self.comes(exchange, number, who.is_none());
+            self.comes(exchange, backend, who.is_none());
             let who = who.get_or_insert_with(|| name(exchange));
-            world.say(who, format!("at {number}: {}", words(&asked)));
+            world.say(who, format!("at {backend}: {}", words(&asked)));
             let size = asked.field("x-size").unwrap_or_default();
             let size = size.parse().expect("a number");
             let fields = [
@@ -885,7 +1052,7 @@ impl Backends {
             }
             let _ = mouth.say(world, &rest, Pace::QUICK).await;
         };
-        (who.unwrap_or_default(), end)
+        Some((who.unwrap_or_default(), end))
     }
 
     fn comes(&self, exchange: Exchange, backend: usize, is_first: bool) {

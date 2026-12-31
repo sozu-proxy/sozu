@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use rustls::AlertDescription;
 use sozu_command_lib::proto::command::{
-    ServerConfig, SocketAddress, request::RequestType, response_content::ContentType,
+    EventKind, ServerConfig, SocketAddress, request::RequestType, response_content::ContentType,
 };
 use sozu_sim::{
     peer::{
@@ -182,7 +182,7 @@ impl Step {
             Step::Peer(_, does) => is_it(does),
             Step::Both(some, others) => any(some) || any(others),
             Step::Stop(_, meanwhile) => any(meanwhile),
-            Step::Wait(_) | Step::Order(..) => false,
+            Step::Wait(_) | Step::Order(..) | Step::Tells(_) | Step::NobodyComesFor(_) => false,
         }
     }
 }
@@ -210,10 +210,25 @@ pub enum Step {
     Wait(Duration),
     /// Two series of steps, at the same time.
     Both(Vec<Step>, Vec<Step>),
-    /// The main process gives an order. It knows where the worker listens.
-    Order(fn(SocketAddress) -> RequestType, Reply),
+    /// The main process gives an order, about this place.
+    Order(Place, fn(SocketAddress) -> RequestType, Reply),
+    /// The worker says that these happened to its backends, in this order, and nothing else
+    /// since the last time. Behind the last step of a conversation that has this one, it has
+    /// nothing more to say.
+    Tells(Vec<EventKind>),
+    /// The worker opens no connection for that long.
+    NobodyComesFor(Duration),
     /// The main process has the worker stop, which it has done once the steps are over.
     Stop(Halt, Vec<Step>),
+}
+
+/// What the main process knows the address of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// Where the worker listens.
+    Front,
+    /// Where the backends do.
+    Backend,
 }
 
 /// What the worker has to answer to an order.
@@ -676,7 +691,12 @@ pub fn both(some: Vec<Step>, others: Vec<Step>) -> Step {
 
 /// The worker does as it is told.
 pub fn order(order: fn(SocketAddress) -> RequestType) -> Step {
-    Step::Order(order, Reply::Yes)
+    Step::Order(Place::Front, order, Reply::Yes)
+}
+
+/// The same, for an order about the backend.
+pub fn order_about_the_backend(order: fn(SocketAddress) -> RequestType) -> Step {
+    Step::Order(Place::Backend, order, Reply::Yes)
 }
 
 /// The same, and its answer holds what `is_it` looks for.
@@ -684,12 +704,22 @@ pub fn order_that_tells(
     order: fn(SocketAddress) -> RequestType,
     is_it: fn(&ContentType) -> bool,
 ) -> Step {
-    Step::Order(order, Reply::With(is_it))
+    Step::Order(Place::Front, order, Reply::With(is_it))
 }
 
 /// The worker refuses the order.
 pub fn order_in_vain(order: fn(SocketAddress) -> RequestType) -> Step {
-    Step::Order(order, Reply::No)
+    Step::Order(Place::Front, order, Reply::No)
+}
+
+/// The worker says that these happened to its backends, and nothing else since the last time.
+pub fn tells(events: &[EventKind]) -> Step {
+    Step::Tells(events.to_vec())
+}
+
+/// The worker opens no connection for `time`.
+pub fn nobody_comes_for(time: Duration) -> Step {
+    Step::NobodyComesFor(time)
 }
 
 /// The worker stops once its sessions are over, or at its drain deadline.

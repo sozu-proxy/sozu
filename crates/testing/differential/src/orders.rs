@@ -6,18 +6,20 @@ use sozu_command_lib::{
     config::{BUFFERS_PER_SESSION, ConfigBuilder, FileConfig, ListenerBuilder},
     logging::{LOGGER, setup_default_logging},
     proto::command::{
-        ActivateListener, AddBackend, AddCertificate, CloseSessions, Cluster, DeactivateListener,
-        InitialState, ListenerType, LoadBalancingParams, PathRule, ProxyProtocolConfig,
-        QueryMaxConnectionsPerIp, QueryMaxConnectionsPerSubnet, RemoveBackend, RemoveListener,
-        ReplaceHttpFrontend, RequestHttpFrontend, RequestTcpFrontend, RulePosition, ServerConfig,
-        UpdateHttpListenerConfig, UpdateTcpListenerConfig, request::RequestType,
+        ActivateListener, AddBackend, AddCertificate, BackendTlsConfig, BackendTlsVerification,
+        CloseSessions, Cluster, DeactivateListener, HealthCheckConfig, HealthCheckMethod,
+        HealthCheckMode, InitialState, ListenerType, LoadBalancingParams, PathRule,
+        ProxyProtocolConfig, QueryMaxConnectionsPerIp, QueryMaxConnectionsPerSubnet, RemoveBackend,
+        RemoveListener, ReplaceHttpFrontend, RequestHttpFrontend, RequestTcpFrontend, RulePosition,
+        ServerConfig, SetHealthCheck, UpdateHttpListenerConfig, UpdateTcpListenerConfig,
+        request::RequestType,
     },
     state::ConfigState,
 };
 
 use crate::{
     certificates::{self, Certificate},
-    changes::{Changes, Order, Rule, speaks_http},
+    changes::{Changes, Check, Order, Rule, Secrecy, fails_closed, speaks_http},
     conversation::{Front, Refused},
     play::{Places, SERVED, Sites, refused},
     scenario::{Proxied, Scenario, Timeouts, Traffic},
@@ -25,6 +27,12 @@ use crate::{
 
 /// The one of TCP.
 const TCP: &str = "tcp";
+
+/// What a probe asks for, before the number of its check.
+pub const PROBED: &str = "/health/";
+
+/// The name of every backend that is probed over TLS.
+pub const PROBED_NAME: &str = "app.internal";
 
 /// The configuration of a worker: the one that it has without a file, or almost.
 pub fn server_config(scenario: &Scenario) -> ServerConfig {
@@ -281,6 +289,7 @@ pub fn request(order: Order, changes: &Changes, sites: &Sites, timeouts: Timeout
             proxy_protocol: changes
                 .proxied
                 .then_some(ProxyProtocolConfig::ExpectHeader.into()),
+            fail_open: (changes.checks && fails_closed(number)).then_some(false),
             ..Default::default()
         }),
         Order::RemoveCluster(number) => RequestType::RemoveCluster(cluster(number)),
@@ -318,6 +327,43 @@ pub fn request(order: Order, changes: &Changes, sites: &Sites, timeouts: Timeout
             backend_id: backend.map(name),
             address: None,
         }),
+        Order::SetCheck(number, check) => RequestType::SetHealthCheck(SetHealthCheck {
+            cluster_id: cluster(number),
+            config: health_check(check, sites),
+        }),
+        Order::RemoveCheck(number) => RequestType::RemoveHealthCheck(cluster(number)),
+    }
+}
+
+fn health_check(check: Check, sites: &Sites) -> HealthCheckConfig {
+    let mode = match (check.secrecy, check.asks) {
+        (Secrecy::None, true) => HealthCheckMode::Http,
+        (Secrecy::None, false) => HealthCheckMode::Tcp,
+        (_, true) => HealthCheckMode::Https,
+        (_, false) => HealthCheckMode::Tls,
+    };
+    let authority = include_str!("../../e2e/assets/health_tls/ca.pem");
+    let tls = |verification: BackendTlsVerification, trusts: &[&str]| BackendTlsConfig {
+        server_name: Some(PROBED_NAME.to_owned()),
+        verification: Some(verification.into()),
+        ca_certificates: trusts.iter().map(|its| (*its).to_owned()).collect(),
+    };
+    HealthCheckConfig {
+        uri: format!("{PROBED}{}", check.number),
+        interval: check.interval,
+        timeout: check.timeout,
+        healthy_threshold: check.rises,
+        unhealthy_threshold: check.falls,
+        expected_status: check.status.into(),
+        mode: mode.into(),
+        port: check.beside.then_some(sites.beside.into()),
+        method: check.is_brief.then_some(HealthCheckMethod::Head.into()),
+        tls: match check.secrecy {
+            Secrecy::None => None,
+            Secrecy::FromAnybody => Some(tls(BackendTlsVerification::None, &[])),
+            Secrecy::FromItself => Some(tls(BackendTlsVerification::CaCertificates, &[authority])),
+        },
+        ..Default::default()
     }
 }
 

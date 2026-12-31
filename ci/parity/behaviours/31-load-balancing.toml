@@ -11,6 +11,7 @@ tests = [
   "sozu_e2e::tests::tcp_load_metric_tests::*",
   "sozu_e2e::tests::tests::test_blue_green",
 ]
+core = true
 
 [[behaviour]]
 name = "Two workers seeded by the system never pick in step, and one seed gives one sequence"
@@ -18,6 +19,7 @@ tests = [
   "sozu_lib::backends::backends_test::*seed*",
   "sozu_lib::retry::tests::one_seed_*",
 ]
+core = true
 
 [[behaviour]]
 name = "The backend set follows orders: add, update, remove, and announce a removal once unused"
@@ -32,10 +34,12 @@ tests = [
   "sozu_lib::server::add_cluster_validation_tests::*",
   "doc:sozu_lib::crates/lib/src/backends.rs*",
 ]
+runtimes = ["backend_that_is_removed_and_comes_back"]
 
 [[behaviour]]
 name = "Several ids at one address share the weight, the load and the shard slot of one backend"
 tests = ["sozu_lib::backends::same_address_tests::*"]
+core = true
 
 [[behaviour]]
 name = "A sticky cookie, then an affinity key, keep a client on its backend"
@@ -47,6 +51,7 @@ tests = [
   "sozu_e2e::tests::tests::test_stick",
   "sozu_e2e::tests::tests::test_keep_alive_does_not_carry_a_sticky_cookie_over",
 ]
+core = true
 
 [[behaviour]]
 name = "A shard limits the backends a client reaches, and refuses or spills over once exhausted"
@@ -54,6 +59,7 @@ tests = [
   "sozu_lib::backends::backends_test::*shard*",
   "sozu_e2e::tests::shuffle_sharding_tests::*",
 ]
+core = true
 
 [[behaviour]]
 name = "A backend never holds more connections than its cap, and all of them full is not an outage"
@@ -62,6 +68,7 @@ tests = [
   "sozu_lib::server::max_connections_tests::*",
   "sozu_e2e::tests::backend_max_connections_tests::*",
 ]
+runtimes = ["backend_that_is_full"]
 
 [[behaviour]]
 name = "With every backend down, the cluster fails open or closed as configured"
@@ -73,6 +80,10 @@ tests = [
   "sozu_e2e::tests::tests::test_health_check_fail_open",
   "sozu_e2e::tests::udp_tests::test_udp_failopen_some_backends_down",
 ]
+runtimes = [
+  "cluster_that_serves_with_all_its_backends_out",
+  "cluster_that_serves_nobody_with_all_its_backends_out",
+]
 
 [[behaviour]]
 name = "The availability of a cluster is reported once per change"
@@ -80,6 +91,7 @@ tests = [
   "sozu_lib::backends::backends_test::*availab*",
   "sozu_lib::backends::backends_test::*rollup*",
 ]
+runtimes = ["probes_that_say_it_twice", "errors_that_take_a_backend_out"]
 
 [[behaviour]]
 name = "A backend that refused is left aside for a growing delay, and a retry goes elsewhere"
@@ -88,6 +100,7 @@ tests = [
   "sozu_lib::backends::exclusion_tests::*",
   "sozu_e2e::tests::backend_failover_tests::*",
 ]
+runtimes = ["backend_that_refuses_and_is_left_aside", "tcp_backend_refuses"]
 
 [[behaviour]]
 name = "A backend reached through a unix socket, by path or abstract name, is dialled as configured"
@@ -97,11 +110,18 @@ tests = [
   "unix_backend_verb::*",
   "sozu_e2e::tests::unix_backend_tests::*",
 ]
+one_runtime = "Moonpool 0.9 has no Unix socket."
 
 [[behaviour]]
 name = "A pooled backend connection is reused only when it is live, clean and below its stream cap"
 tests = ["sozu_lib::protocol::mux::router::backend_selection_order_tests::*"]
+runtimes = [
+  "kept_connection_that_ends_under_a_request",
+  "both_connections_are_kept",
+  "backend_that_writes_past_its_answer",
+]
 
 [[behaviour]]
 name = "Selection keeps its invariants under random clusters, failures and clocks (simulation)"
 tests = ["backend_selection_sim::*"]
+core = true

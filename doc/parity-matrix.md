@@ -35,8 +35,8 @@ this column waits for its step of the second runtime.
 | [Connectors](#connectors) | 8 | 45 |  |  | 1 |  |  |  |  |
 | [Buffer pool](#buffer-pool) | 13 | 52 |  |  | 6 |  |  |  |  |
 | [Request routing](#request-routing) | 19 | 214 | 51 |  | 6 |  |  |  |  |
-| [Backend selection](#backend-selection) | 13 | 216 | 42 | 2 |  |  |  |  |  |
-| [Health of the backends](#health-of-the-backends) | 13 | 72 | 24 |  | 8 |  |  |  |  |
+| [Backend selection](#backend-selection) | 13 | 216 | 42 | 2 |  | 6 |  | 6 | 1 |
+| [Health of the backends](#health-of-the-backends) | 13 | 72 | 24 |  | 8 | 9 |  | 1 | 3 |
 | [TLS](#tls) | 12 | 161 | 56 |  | 2 | 9 |  | 3 |  |
 | [TCP](#tcp) | 8 | 179 | 37 | 6 |  | 5 |  | 1 | 2 |
 | [PROXY protocol](#proxy-protocol) | 6 | 43 | 8 |  | 1 | 5 |  | 1 |  |
@@ -83,7 +83,7 @@ this column waits for its step of the second runtime.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |  |  |  |  |
 | [Real services](#real-services) | 3 |  | 10 |  |  |  |  |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |  |  |  |  |
-| **Distinct tests** | 1381 | 3458 | 955 | 45 | | 354 | 38 | 601 | 9 |
+| **Distinct tests** | 1381 | 3458 | 955 | 45 | | 369 | 38 | 608 | 13 |
 
 ## Configuration file
 
@@ -363,41 +363,41 @@ From a host, a path, a method and headers to a cluster, an answer or a refusal.
 
 From a cluster to one backend: policy, weight, stickiness, shards, caps, and what a refused connection changes.
 
-| Behaviour | Unit | E2E | Simulation | Fuzz |
-|---|--:|--:|--:|--:|
-| Each policy picks its pinned sequence, by weight, and falls back when it has no key<br><sub>`sozu_lib::load_balancing::test::*`</sub><br><sub>`sozu_lib::backends::backends_test::a_tcp_dial_reads_requests_*`</sub><br><sub>`backend_selection::*`</sub><br><sub>`sozu_e2e::tests::lb_weight_tests::*`</sub><br><sub>`sozu_e2e::tests::tcp_load_metric_tests::*`</sub><br><sub>`sozu_e2e::tests::tests::test_blue_green`</sub> | 52 | 4 |  |  |
-| Two workers seeded by the system never pick in step, and one seed gives one sequence<br><sub>`sozu_lib::backends::backends_test::*seed*`</sub><br><sub>`sozu_lib::retry::tests::one_seed_*`</sub> | 6 |  |  |  |
-| The backend set follows orders: add, update, remove, and announce a removal once unused<br><sub>`sozu_lib::backends::backends_test::it_should_*`</sub><br><sub>`sozu_lib::backends::backends_test::removing_a*`</sub><br><sub>`sozu_lib::backends::backends_test::removing_one_*`</sub><br><sub>`sozu_lib::backends::backends_test::upserting_*`</sub><br><sub>`sozu_lib::backends::backends_test::a_config_update_*`</sub><br><sub>`sozu_lib::backends::backends_test::the_connection_time_average_*`</sub><br><sub>`sozu_lib::server::remove_cluster_cascade_tests::*`</sub><br><sub>`sozu_lib::server::add_cluster_validation_tests::*`</sub><br><sub>`doc:sozu_lib::crates/lib/src/backends.rs*`</sub> | 32 |  |  |  |
-| Several ids at one address share the weight, the load and the shard slot of one backend<br><sub>`sozu_lib::backends::same_address_tests::*`</sub> | 9 |  |  |  |
-| A sticky cookie, then an affinity key, keep a client on its backend<br><sub>`sozu_lib::backends::backends_test::*sticky*`</sub><br><sub>`sozu_lib::protocol::mux::router::affinity_key_tests::*`</sub><br><sub>`sozu_lib::protocol::mux::router::backend_selector_tests::*`</sub><br><sub>`sozu_e2e::tests::affinity_key_tests::*`</sub><br><sub>`sozu_e2e::tests::tests::test_stick`</sub><br><sub>`sozu_e2e::tests::tests::test_keep_alive_does_not_carry_a_sticky_cookie_over`</sub> | 16 | 9 |  |  |
-| A shard limits the backends a client reaches, and refuses or spills over once exhausted<br><sub>`sozu_lib::backends::backends_test::*shard*`</sub><br><sub>`sozu_e2e::tests::shuffle_sharding_tests::*`</sub> | 12 | 4 |  |  |
-| A backend never holds more connections than its cap, and all of them full is not an outage<br><sub>`sozu_lib::backends::max_connections_tests::*`</sub><br><sub>`sozu_lib::server::max_connections_tests::*`</sub><br><sub>`sozu_e2e::tests::backend_max_connections_tests::*`</sub> | 17 | 3 |  |  |
-| With every backend down, the cluster fails open or closed as configured<br><sub>`sozu_lib::backends::backends_test::*fail_open*`</sub><br><sub>`sozu_lib::backends::backends_test::*fail_closed*`</sub><br><sub>`sozu_lib::server::fail_open_tests::*`</sub><br><sub>`sozu_e2e::tests::fail_open_tests::*`</sub><br><sub>`sozu_e2e::tests::tests::test_health_check_fail_open`</sub><br><sub>`sozu_e2e::tests::udp_tests::test_udp_failopen_some_backends_down`</sub> | 20 | 6 |  |  |
-| The availability of a cluster is reported once per change<br><sub>`sozu_lib::backends::backends_test::*availab*`</sub><br><sub>`sozu_lib::backends::backends_test::*rollup*`</sub> | 11 |  |  |  |
-| A backend that refused is left aside for a growing delay, and a retry goes elsewhere<br><sub>`sozu_lib::retry::tests::*`</sub><br><sub>`sozu_lib::backends::exclusion_tests::*`</sub><br><sub>`sozu_e2e::tests::backend_failover_tests::*`</sub> | 15 | 12 |  |  |
-| A backend reached through a unix socket, by path or abstract name, is dialled as configured<br><sub>`sozu_lib::backends::unix_path_tests::*`</sub><br><sub>`sozu_lib::server::health_check_port_unix_tests::*`</sub><br><sub>`unix_backend_verb::*`</sub><br><sub>`sozu_e2e::tests::unix_backend_tests::*`</sub> | 13 | 4 |  |  |
-| A pooled backend connection is reused only when it is live, clean and below its stream cap<br><sub>`sozu_lib::protocol::mux::router::backend_selection_order_tests::*`</sub> | 22 |  |  |  |
-| Selection keeps its invariants under random clusters, failures and clocks (simulation)<br><sub>`backend_selection_sim::*`</sub> |  |  | 2 |  |
+| Behaviour | Unit | E2E | Simulation | Fuzz | Moonpool |
+|---|--:|--:|--:|--:|--:|
+| Each policy picks its pinned sequence, by weight, and falls back when it has no key<br><sub>`sozu_lib::load_balancing::test::*`</sub><br><sub>`sozu_lib::backends::backends_test::a_tcp_dial_reads_requests_*`</sub><br><sub>`backend_selection::*`</sub><br><sub>`sozu_e2e::tests::lb_weight_tests::*`</sub><br><sub>`sozu_e2e::tests::tcp_load_metric_tests::*`</sub><br><sub>`sozu_e2e::tests::tests::test_blue_green`</sub> | 52 | 4 |  |  | core |
+| Two workers seeded by the system never pick in step, and one seed gives one sequence<br><sub>`sozu_lib::backends::backends_test::*seed*`</sub><br><sub>`sozu_lib::retry::tests::one_seed_*`</sub> | 6 |  |  |  | core |
+| The backend set follows orders: add, update, remove, and announce a removal once unused<br><sub>`sozu_lib::backends::backends_test::it_should_*`</sub><br><sub>`sozu_lib::backends::backends_test::removing_a*`</sub><br><sub>`sozu_lib::backends::backends_test::removing_one_*`</sub><br><sub>`sozu_lib::backends::backends_test::upserting_*`</sub><br><sub>`sozu_lib::backends::backends_test::a_config_update_*`</sub><br><sub>`sozu_lib::backends::backends_test::the_connection_time_average_*`</sub><br><sub>`sozu_lib::server::remove_cluster_cascade_tests::*`</sub><br><sub>`sozu_lib::server::add_cluster_validation_tests::*`</sub><br><sub>`doc:sozu_lib::crates/lib/src/backends.rs*`</sub><br><sub>On both runtimes: backend_that_is_removed_and_comes_back</sub> | 32 |  |  |  | played |
+| Several ids at one address share the weight, the load and the shard slot of one backend<br><sub>`sozu_lib::backends::same_address_tests::*`</sub> | 9 |  |  |  | core |
+| A sticky cookie, then an affinity key, keep a client on its backend<br><sub>`sozu_lib::backends::backends_test::*sticky*`</sub><br><sub>`sozu_lib::protocol::mux::router::affinity_key_tests::*`</sub><br><sub>`sozu_lib::protocol::mux::router::backend_selector_tests::*`</sub><br><sub>`sozu_e2e::tests::affinity_key_tests::*`</sub><br><sub>`sozu_e2e::tests::tests::test_stick`</sub><br><sub>`sozu_e2e::tests::tests::test_keep_alive_does_not_carry_a_sticky_cookie_over`</sub> | 16 | 9 |  |  | core |
+| A shard limits the backends a client reaches, and refuses or spills over once exhausted<br><sub>`sozu_lib::backends::backends_test::*shard*`</sub><br><sub>`sozu_e2e::tests::shuffle_sharding_tests::*`</sub> | 12 | 4 |  |  | core |
+| A backend never holds more connections than its cap, and all of them full is not an outage<br><sub>`sozu_lib::backends::max_connections_tests::*`</sub><br><sub>`sozu_lib::server::max_connections_tests::*`</sub><br><sub>`sozu_e2e::tests::backend_max_connections_tests::*`</sub><br><sub>On both runtimes: backend_that_is_full</sub> | 17 | 3 |  |  | played |
+| With every backend down, the cluster fails open or closed as configured<br><sub>`sozu_lib::backends::backends_test::*fail_open*`</sub><br><sub>`sozu_lib::backends::backends_test::*fail_closed*`</sub><br><sub>`sozu_lib::server::fail_open_tests::*`</sub><br><sub>`sozu_e2e::tests::fail_open_tests::*`</sub><br><sub>`sozu_e2e::tests::tests::test_health_check_fail_open`</sub><br><sub>`sozu_e2e::tests::udp_tests::test_udp_failopen_some_backends_down`</sub><br><sub>On both runtimes: cluster_that_serves_with_all_its_backends_out, cluster_that_serves_nobody_with_all_its_backends_out</sub> | 20 | 6 |  |  | played |
+| The availability of a cluster is reported once per change<br><sub>`sozu_lib::backends::backends_test::*availab*`</sub><br><sub>`sozu_lib::backends::backends_test::*rollup*`</sub><br><sub>On both runtimes: probes_that_say_it_twice, errors_that_take_a_backend_out</sub> | 11 |  |  |  | played |
+| A backend that refused is left aside for a growing delay, and a retry goes elsewhere<br><sub>`sozu_lib::retry::tests::*`</sub><br><sub>`sozu_lib::backends::exclusion_tests::*`</sub><br><sub>`sozu_e2e::tests::backend_failover_tests::*`</sub><br><sub>On both runtimes: backend_that_refuses_and_is_left_aside, tcp_backend_refuses</sub> | 15 | 12 |  |  | played |
+| A backend reached through a unix socket, by path or abstract name, is dialled as configured<br><sub>`sozu_lib::backends::unix_path_tests::*`</sub><br><sub>`sozu_lib::server::health_check_port_unix_tests::*`</sub><br><sub>`unix_backend_verb::*`</sub><br><sub>`sozu_e2e::tests::unix_backend_tests::*`</sub><br><sub>**On mio only:** Moonpool 0.9 has no Unix socket.</sub> | 13 | 4 |  |  | no |
+| A pooled backend connection is reused only when it is live, clean and below its stream cap<br><sub>`sozu_lib::protocol::mux::router::backend_selection_order_tests::*`</sub><br><sub>On both runtimes: kept_connection_that_ends_under_a_request, both_connections_are_kept, backend_that_writes_past_its_answer</sub> | 22 |  |  |  | played |
+| Selection keeps its invariants under random clusters, failures and clocks (simulation)<br><sub>`backend_selection_sim::*`</sub> |  |  | 2 |  | core |
 
 ## Health of the backends
 
 Active probes and passive detection, for HTTP/1.1, prior-knowledge HTTP/2, TCP and UDP.
 
-| Behaviour | Unit | E2E | Simulation | Fuzz |
-|---|--:|--:|--:|--:|
-| A probe answer gives the right verdict, over HTTP/1.1 and HTTP/2, whole or cut<br><sub>`sozu_lib::health_check::tests::*`</sub><br><sub>`sozu_e2e::tests::health_check_mode_tests::*`</sub> | 40 | 15 |  |  |
-| Thresholds decide when a backend goes down and comes back<br><sub>`sozu_lib::health_check::tests::test_health_state_transitions`</sub><br><sub>`sozu_e2e::tests::tests::test_health_check_*`</sub> | 1 | 6 |  |  |
-| Setting, changing or removing a check never leaves a stale verdict<br><sub>`sozu_lib::server::remove_health_check_tests::*`</sub><br><sub>`sozu_lib::backends::backends_test::*health_check*`</sub><br><sub>`sozu_lib::backends::passive_detection_tests::removing_the_health_check_*`</sub><br><sub>`sozu_e2e::tests::health_check_mode_tests::test_remove_health_check_*`</sub> | 13 | 1 |  |  |
-| Real traffic takes a failing backend out, at layer 4 or 7, and a check brings it back<br><sub>`sozu_lib::backends::passive_detection_tests::*`</sub><br><sub>`sozu_e2e::tests::passive_detection_tests::*`</sub> | 11 | 3 |  |  |
-| UDP backends are probed out of band, even when no descriptor is free<br><sub>`sozu_lib::udp::health::tests::*`</sub><br><sub>`udp_health_descriptor_exhaustion::*`</sub><br><sub>`sozu_e2e::tests::health_check_mode_tests::*udp*`</sub> | 9 | 1 |  |  |
-| However a backend accepts, answers or leaves, a probe ends by its deadline and gives its connection back<br><sub>**Gap:** No test of the initial state. `health_check_walk::*` proves it since.</sub> |  |  |  |  |
-| Two cycles are an interval apart, and a prober never has two probes in flight to one backend<br><sub>**Gap:** No test of the initial state. `health_check_walk::*` proves it since.</sub> |  |  |  |  |
-| A new check applies from the next cycle on, and the probes in flight end under the thresholds they left with<br><sub>**Gap:** No test of the initial state. `health_check_walk::*` proves it since.</sub> |  |  |  |  |
-| The events, the counters and the gauges of health checks agree with the health of the backends<br><sub>**Gap:** No test of the initial state. `health_check_walk::*` proves it since.</sub> |  |  |  |  |
-| `UDP_PROBE` judges a UDP backend by its replies to the configured datagram, and by nothing else<br><sub>**Gap:** No test of the initial state. `health_check_mode_tests::test_udp_probe_*` proves it since.</sub> |  |  |  |  |
-| A value of `udp.health` that no probe can work with is replaced, and the backends are still judged<br><sub>**Gap:** No test of the initial state. `sozu_lib::udp::health::tests::an_unusable_value_*` proves it since.</sub> |  |  |  |  |
-| `backend.available` reads 1 only once neither the health check nor failed connections keep the backend out<br><sub>**Gap:** No test of the initial state. `passive_detection_tests::test_backend_available_*` proves it since.</sub> |  |  |  |  |
-| A worker that stops probes until its last session ends, and does not wait for a probe in flight<br><sub>**Gap:** No test of the initial state. `health_check_mode_tests::a_stopping_worker_*` proves it since.</sub> |  |  |  |  |
+| Behaviour | Unit | E2E | Simulation | Fuzz | Moonpool |
+|---|--:|--:|--:|--:|--:|
+| A probe answer gives the right verdict, over HTTP/1.1 and HTTP/2, whole or cut<br><sub>`sozu_lib::health_check::tests::*`</sub><br><sub>`sozu_e2e::tests::health_check_mode_tests::*`</sub><br><sub>On both runtimes: probe_whose_answer_comes_in_pieces, probe_over_http2</sub> | 40 | 15 |  |  | played |
+| Thresholds decide when a backend goes down and comes back<br><sub>`sozu_lib::health_check::tests::test_health_state_transitions`</sub><br><sub>`sozu_e2e::tests::tests::test_health_check_*`</sub><br><sub>On both runtimes: probes_that_say_it_twice</sub> | 1 | 6 |  |  | played |
+| Setting, changing or removing a check never leaves a stale verdict<br><sub>`sozu_lib::server::remove_health_check_tests::*`</sub><br><sub>`sozu_lib::backends::backends_test::*health_check*`</sub><br><sub>`sozu_lib::backends::passive_detection_tests::removing_the_health_check_*`</sub><br><sub>`sozu_e2e::tests::health_check_mode_tests::test_remove_health_check_*`</sub><br><sub>On both runtimes: check_that_is_removed_while_its_backend_is_out, check_that_changes_under_a_probe</sub> | 13 | 1 |  |  | played |
+| Real traffic takes a failing backend out, at layer 4 or 7, and a check brings it back<br><sub>`sozu_lib::backends::passive_detection_tests::*`</sub><br><sub>`sozu_e2e::tests::passive_detection_tests::*`</sub><br><sub>On both runtimes: errors_that_take_a_backend_out</sub> | 11 | 3 |  |  | played |
+| UDP backends are probed out of band, even when no descriptor is free<br><sub>`sozu_lib::udp::health::tests::*`</sub><br><sub>`udp_health_descriptor_exhaustion::*`</sub><br><sub>`sozu_e2e::tests::health_check_mode_tests::*udp*`</sub><br><sub>**On mio only:** The second runtime has no UDP yet.</sub> | 9 | 1 |  |  | no |
+| However a backend accepts, answers or leaves, a probe ends by its deadline and gives its connection back<br><sub>**Gap:** No test of the initial state. `health_check_walk::*` proves it since.</sub><br><sub>On both runtimes: probe_that_nobody_answers, probe_whose_answer_comes_in_pieces</sub> |  |  |  |  | played |
+| Two cycles are an interval apart, and a prober never has two probes in flight to one backend<br><sub>**Gap:** No test of the initial state. `health_check_walk::*` proves it since.</sub><br><sub>On both runtimes: probe_that_is_longer_than_an_interval</sub> |  |  |  |  | played |
+| A new check applies from the next cycle on, and the probes in flight end under the thresholds they left with<br><sub>**Gap:** No test of the initial state. `health_check_walk::*` proves it since.</sub><br><sub>On both runtimes: check_that_changes_under_a_probe</sub> |  |  |  |  | played |
+| The events, the counters and the gauges of health checks agree with the health of the backends<br><sub>**Gap:** No test of the initial state. `health_check_walk::*` proves it since.</sub><br><sub>On both runtimes: probes_that_say_it_twice, cluster_that_serves_with_all_its_backends_out</sub> |  |  |  |  | played |
+| `UDP_PROBE` judges a UDP backend by its replies to the configured datagram, and by nothing else<br><sub>**Gap:** No test of the initial state. `health_check_mode_tests::test_udp_probe_*` proves it since.</sub><br><sub>**On mio only:** The second runtime has no UDP yet.</sub> |  |  |  |  | no |
+| A value of `udp.health` that no probe can work with is replaced, and the backends are still judged<br><sub>**Gap:** No test of the initial state. `sozu_lib::udp::health::tests::an_unusable_value_*` proves it since.</sub><br><sub>**On mio only:** The second runtime has no UDP yet.</sub> |  |  |  |  | no |
+| `backend.available` reads 1 only once neither the health check nor failed connections keep the backend out<br><sub>**Gap:** No test of the initial state. `passive_detection_tests::test_backend_available_*` proves it since.</sub> |  |  |  |  | core |
+| A worker that stops probes until its last session ends, and does not wait for a probe in flight<br><sub>**Gap:** No test of the initial state. `health_check_mode_tests::a_stopping_worker_*` proves it since.</sub><br><sub>On both runtimes: worker_that_stops_and_still_probes</sub> |  |  |  |  | played |
 
 ## TLS
 

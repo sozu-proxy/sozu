@@ -14,9 +14,12 @@ use sozu_sim::tls::{TlsClient, TlsServer};
 
 use super::{PAUSES, Side, Stream, World};
 use crate::{
-    certificates::{Certificate, SERVED},
+    certificates::Certificate,
     scenario::{Goodbye, Pace, Tls},
 };
+
+/// The first byte of a connection that begins with a ClientHello (RFC 8446 §5.1).
+pub(super) const HANDSHAKE: u8 = 22;
 
 /// What both halves of a connection know of its TLS, `None` in the clear.
 type Session = Option<Rc<RefCell<Peer>>>;
@@ -24,7 +27,7 @@ type Session = Option<Rc<RefCell<Peer>>>;
 /// One end of a session of TLS.
 enum Peer {
     Client(TlsClient),
-    /// A backend, for a client that the worker lets through.
+    /// A backend, for a client that the worker lets through or for a probe.
     Server(TlsServer),
 }
 
@@ -207,7 +210,7 @@ impl<P: LocalProviders> Ear<'_, P> {
         mouth.session = Some(Rc::clone(&session));
         mouth.goodbye = tls.goodbye;
         loop {
-            let is_ready = session.borrow().is_ready();
+            let is_ready = session.borrow_mut().client().is_ready();
             if !(is_ready && tls.is_eager) {
                 let sent = mouth.send_records(self.world, self.pace).await;
                 sent.map_err(|_| Refusal::Theirs(Ending::Reset))?;
@@ -246,22 +249,28 @@ impl<P: LocalProviders> Ear<'_, P> {
         ))
     }
 
-    /// Have a backend go through the handshake of a client that the worker lets through.
-    /// `wire` came already. It gives the name that the client asked for.
+    /// Have a backend that shows `certificate` go through the handshake of a client that the
+    /// worker lets through, or of a probe. `wire` came already. It gives the name that the
+    /// other side asked for, or how the handshake ended.
     pub async fn serve(
         &mut self,
         mouth: &mut Mouth<P>,
+        certificate: Certificate,
         goodbye: Goodbye,
         mut wire: Vec<u8>,
     ) -> Result<String, Ending> {
-        let session = Rc::new(RefCell::new(Peer::Server(SERVED.server())));
+        let session = Rc::new(RefCell::new(Peer::Server(certificate.server())));
         self.session = Some(Rc::clone(&session));
         mouth.session = Some(Rc::clone(&session));
         mouth.goodbye = goodbye;
         loop {
             let heard = session.borrow_mut().hear(&wire);
-            self.early.extend(heard.expect("a good handshake"));
             let sent = mouth.send_records(self.world, self.pace).await;
+            match heard {
+                Ok(bytes) => self.early.extend(bytes),
+                Err(Error::AlertReceived(alert)) => return Err(Ending::Alert(alert)),
+                Err(error) => panic!("a good handshake: {error}"),
+            }
             sent.map_err(|_| Ending::Reset)?;
             if session.borrow().is_ready() {
                 break;

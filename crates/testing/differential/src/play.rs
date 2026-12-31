@@ -4,6 +4,7 @@ mod calls;
 mod changes;
 mod frames;
 mod http;
+mod probes;
 mod talk;
 mod wire;
 mod written;
@@ -26,7 +27,7 @@ use futures::{
 };
 use moonpool_core::{LocalNetworkProvider, LocalProviders, LocalTcpListener, LocalTimeProvider};
 use sozu_command_lib::proto::command::{
-    ListenerType, QueryMetricsOptions, ResponseStatus, SoftStop, WorkerResponse,
+    Event, ListenerType, QueryMetricsOptions, ResponseStatus, SoftStop, WorkerResponse,
     request::RequestType, response_content::ContentType,
 };
 use sozu_lib::metrics::names;
@@ -91,7 +92,17 @@ pub struct Places {
 pub struct Sites {
     /// Nobody listens there, unless the worker does.
     pub fronts: [SocketAddr; FRONTS],
+    /// Each one has a machine of its own.
     pub backends: [SocketAddr; BACKENDS],
+    /// The port where each of them may listen beside, for probes only.
+    pub beside: u16,
+}
+
+impl Sites {
+    /// Where `backend` listens beside.
+    pub(crate) fn beside_of(&self, backend: usize) -> SocketAddr {
+        SocketAddr::new(self.backends[backend].ip(), self.beside)
+    }
 }
 
 impl Places {
@@ -116,6 +127,8 @@ pub struct World<P: LocalProviders> {
     pub reset: Rc<dyn Fn(Stream<P>)>,
     /// How long a peer waits for a worker before it calls it stuck.
     pub patience: Duration,
+    /// Time only passes while everybody waits, so what takes some is late.
+    pub is_exact: bool,
     log: Log,
     heard: Bytes,
     /// Over HTTP/2.
@@ -137,6 +150,9 @@ struct Bytes {
 pub trait Worker {
     /// What it answers to `order`, in the end.
     fn ask(&mut self, order: RequestType) -> impl Future<Output = WorkerResponse>;
+
+    /// The events that it told since the last call. To look at them does not wake it.
+    fn news(&mut self) -> Vec<Event>;
 
     /// Have it do `order`, without a wait for its answer.
     async fn tell(&mut self, order: RequestType) {
@@ -182,31 +198,37 @@ async fn metrics(worker: &mut impl Worker) -> Counters {
 }
 
 /// Play `scenario`. The backends accept on `listener`, or on the ones of the [`Sites`].
-pub async fn play<P: LocalProviders>(
+pub async fn play<P: LocalProviders, W: Worker>(
     world: &World<P>,
     scenario: &Scenario,
     listener: Listener<P>,
     sites: [Listener<P>; BACKENDS],
-    worker: impl Worker,
+    start: impl FnOnce() -> W,
 ) -> Record {
     let over = Shared::<bool>::default();
     let clients = async {
-        match &scenario.traffic {
+        let worker = match &scenario.traffic {
             Traffic::Http(clients) => {
+                let worker = start();
                 let all = clients.iter().enumerate();
                 join_all(all.map(|(n, client)| http::client(world, n, client))).await;
+                worker
             }
             Traffic::Http2(calls) => {
+                let worker = start();
                 let all = calls.callers.iter().enumerate();
                 join_all(all.map(|(n, caller)| calls::caller(world, n, caller))).await;
+                worker
             }
             Traffic::Tcp(_, relays) => {
+                let worker = start();
                 let all = relays.iter().enumerate();
                 let all = all.map(|(n, relay)| talk::client(world, n, relay));
                 join_all(all).await;
+                worker
             }
             Traffic::Written(conversation) => {
-                let left = written::play(world, conversation, &listener, worker).await;
+                let left = written::play(world, conversation, &listener, start()).await;
                 return match left {
                     Some(worker) => stop(world, worker).await,
                     // Nobody answers for a worker that stopped.
@@ -214,9 +236,9 @@ pub async fn play<P: LocalProviders>(
                 };
             }
             Traffic::Changed(changes) => {
-                return changes::play(world, scenario, changes, &sites, worker).await;
+                return changes::play(world, scenario, changes, &sites, start).await;
             }
-        }
+        };
         let counters = stop(world, worker).await;
         over.change(|over| *over = true);
         counters
@@ -346,12 +368,14 @@ impl<P: LocalProviders> World<P> {
         places: Places,
         reset: Rc<dyn Fn(Stream<P>)>,
         patience: Duration,
+        is_exact: bool,
     ) -> Self {
         World {
             providers,
             places,
             reset,
             patience,
+            is_exact,
             log: Log::default(),
             heard: Bytes::default(),
             said: Bytes::default(),
@@ -444,7 +468,7 @@ impl std::fmt::Display for Tally {
 
 /// A value that tasks of one thread wait on.
 #[derive(Default)]
-struct Shared<T> {
+pub(crate) struct Shared<T> {
     value: RefCell<T>,
     waiting: RefCell<Vec<Waker>>,
 }
@@ -457,13 +481,13 @@ impl<T> Shared<T> {
         }
     }
 
-    fn change<R>(&self, change: impl FnOnce(&mut T) -> R) -> R {
+    pub(crate) fn change<R>(&self, change: impl FnOnce(&mut T) -> R) -> R {
         let result = change(&mut self.value.borrow_mut());
         self.waiting.take().into_iter().for_each(Waker::wake);
         result
     }
 
-    async fn until(&self, is_so: impl Fn(&T) -> bool) {
+    pub(crate) async fn until(&self, is_so: impl Fn(&T) -> bool) {
         future::poll_fn(|cx| {
             if is_so(&self.value.borrow()) {
                 return Poll::Ready(());

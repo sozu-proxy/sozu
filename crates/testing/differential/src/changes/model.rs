@@ -1,13 +1,17 @@
 //! What comes of each act. A [`Model`] holds what the orders add up to for an operator who
 //! reads the documentation, and none of how Sōzu does it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use moonpool_walk::Rng;
 
 use super::{
-    Act, BACKENDS, CLUSTERS, Changes, FRONTS, Finale, Gets, HOSTS, HTTP_CLUSTERS, HTTP_FRONTS,
-    Hold, MOST_CLIENTS, Order, Room, Rule, Says, Source, speaks_http,
+    Act, BACKENDS, CLUSTERS, Changes, Check, FRONTS, Finale, Gets, HOSTS, HTTP_CLUSTERS,
+    HTTP_FRONTS, Hold, MOST_CLIENTS, Mood, Order, Room, Rule, Says, Source, Verdict, fails_closed,
+    speaks_http,
 };
 
 impl Changes {
@@ -17,14 +21,19 @@ impl Changes {
         let mut model = Model {
             proxied: self.proxied,
             room: self.room,
+            has_checks: self.checks,
             ..Model::default()
         };
+        if self.checks {
+            model.moods.fill_with(|| Mood::draw(&mut rng));
+        }
         // Most often it has what it takes to serve somebody.
         let known = (0..self.known).filter_map(|_| match model.what_is_missing(&mut rng) {
             Some(order) if rng.chance(3, 4) => (model.obey(order) == Says::Yes).then_some(order),
             _ => model.draw_known(&mut rng),
         });
         let known = known.collect();
+        model.learns();
         (known, model, rng)
     }
 }
@@ -109,6 +118,15 @@ struct Outside {
 #[derive(Default)]
 pub struct Model {
     proxied: bool,
+    has_checks: bool,
+    checks: BTreeMap<usize, Check>,
+    /// How many checks there were.
+    checked: usize,
+    moods: [Mood; BACKENDS],
+    /// The backends that the check of a cluster keeps out, by the cluster.
+    out: BTreeSet<(usize, usize)>,
+    /// How many were well as the check of a cluster went.
+    found_well: BTreeMap<usize, usize>,
     listeners: BTreeMap<usize, Listener>,
     /// The backends of each cluster.
     clusters: BTreeMap<usize, BTreeSet<usize>>,
@@ -145,6 +163,24 @@ impl Model {
         clients.filter(|its| its.at == At::IsMute).count()
     }
 
+    /// What each backend does with probes.
+    pub fn moods(&self) -> [Mood; BACKENDS] {
+        self.moods
+    }
+
+    /// How many backends each cluster that checks them has, or had checks, how many of these
+    /// are well, and how many the last check found well.
+    pub fn health(&self) -> impl Iterator<Item = (usize, [i64; 3])> {
+        let clusters = self.checks.keys().chain(self.found_well.keys());
+        clusters.map(|cluster| {
+            let total = self.clusters[cluster].len();
+            let out = self.out.iter().filter(|(its, _)| its == cluster).count();
+            let well = total - out;
+            let found = self.found_well.get(cluster).copied().unwrap_or(well);
+            (*cluster, [total, well, found].map(|count| count as i64))
+        })
+    }
+
     /// Nothing more comes of the last act.
     pub fn is_over(&self) -> bool {
         self.next.is_empty()
@@ -173,10 +209,14 @@ impl Model {
         self.now += 1;
         let act = self.draw_one(rng);
         self.lets_in();
+        self.learns();
         act
     }
 
     fn draw_one(&mut self, rng: &mut Rng) -> Act {
+        if self.has_checks && rng.chance(1, 3) {
+            return self.draw_turn(rng);
+        }
         loop {
             // A worker that is shut is worth more clients.
             let (orders, arrivals) = if self.is_shut { (1, 6) } else { (3, 5) };
@@ -365,6 +405,16 @@ impl Model {
     }
 
     fn draw_order(&mut self, rng: &mut Rng) -> Order {
+        if self.has_checks && rng.chance(1, 3) {
+            let known: Vec<_> = self.clusters.keys().copied().collect();
+            let any = rng.below(CLUSTERS as u64) as usize;
+            let cluster = rng.pick(&known).copied().unwrap_or(any);
+            if rng.chance(1, 4) {
+                return Order::RemoveCheck(cluster);
+            }
+            self.checked += 1;
+            return Order::SetCheck(cluster, Check::draw(rng, self.checked));
+        }
         let front = rng.below(FRONTS as u64) as usize;
         let http = rng.chance(3, 5);
         let cluster = self.any_cluster(rng, http);
@@ -446,8 +496,10 @@ impl Model {
                 };
                 listener.drains = number % 2 == 1;
             }
+            // It comes without a check, whatever it had.
             Order::AddCluster(cluster) => {
                 self.clusters.entry(cluster).or_default();
+                self.remove_check(cluster);
             }
             Order::RemoveCluster(cluster) => {
                 if self.clusters.remove(&cluster).is_none() {
@@ -455,7 +507,21 @@ impl Model {
                 }
                 self.rules.retain(|_, its| *its != cluster);
                 self.lines.retain(|_, its| *its != cluster);
+                self.remove_check(cluster);
                 self.retire(|line| line.cluster == cluster);
+            }
+            Order::SetCheck(cluster, check) => {
+                if !self.clusters.contains_key(&cluster) {
+                    return Says::MainRefuses;
+                }
+                self.checks.insert(cluster, check);
+                self.found_well.remove(&cluster);
+            }
+            Order::RemoveCheck(cluster) => {
+                if !self.clusters.contains_key(&cluster) {
+                    return Says::MainRefuses;
+                }
+                self.remove_check(cluster);
             }
             Order::AddRule(rule, cluster) => {
                 if self.rules.contains_key(&rule) {
@@ -507,6 +573,7 @@ impl Model {
                 if !backends.is_some_and(|backends| backends.remove(&backend)) {
                     return Says::MainRefuses;
                 }
+                self.out.remove(&(cluster, backend));
                 self.retire(|line| (line.cluster, line.backend) == (cluster, backend));
             }
             // Who was counted stays counted.
@@ -535,6 +602,96 @@ impl Model {
             }
         }
         Says::Yes
+    }
+
+    /// Without a check, every backend is well.
+    fn remove_check(&mut self, cluster: usize) {
+        let had_one = self.checks.remove(&cluster).is_some();
+        self.out.retain(|(its, _)| *its != cluster);
+        match self.clusters.get(&cluster) {
+            // Nobody counts them again.
+            Some(backends) if had_one && !backends.is_empty() => {
+                self.found_well.insert(cluster, backends.len());
+            }
+            Some(_) => {}
+            None => {
+                self.found_well.remove(&cluster);
+            }
+        }
+    }
+
+    /// What the checks have yet to say of the backends.
+    fn due(&self) -> BTreeSet<Verdict> {
+        let checked = self.checks.iter().flat_map(|(&cluster, check)| {
+            let backends = self.clusters[&cluster].iter();
+            backends.map(move |&backend| Verdict {
+                cluster,
+                backend,
+                is_up: check.passes(self.moods[backend]),
+            })
+        });
+        let is_known = |its: &Verdict| its.is_up != self.out.contains(&(its.cluster, its.backend));
+        checked.filter(|its| !is_known(its)).collect()
+    }
+
+    /// The worker learns how the backends are, once the rest of what comes of an act came.
+    fn learns(&mut self) {
+        let verdicts = self.due();
+        if verdicts.is_empty() {
+            return;
+        }
+        for its in &verdicts {
+            let place = (its.cluster, its.backend);
+            match its.is_up {
+                true => self.out.remove(&place),
+                false => self.out.insert(place),
+            };
+        }
+        let checks = verdicts.iter().map(|its| &self.checks[&its.cluster]);
+        let within = checks.map(Check::patience).max().unwrap_or(Duration::ZERO);
+        self.next.insert(0, Act::Learns { verdicts, within });
+    }
+
+    /// A backend falls ill or recovers.
+    fn draw_turn(&mut self, rng: &mut Rng) -> Act {
+        let backend = rng.below(BACKENDS as u64) as usize;
+        let mood = Mood::draw(rng);
+        let before = std::mem::replace(&mut self.moods[backend], mood);
+        let due = self.due();
+        // One probe must not be enough to know: the next act comes before the second one.
+        let takes_time = |its: &Verdict| {
+            let check = &self.checks[&its.cluster];
+            2 <= if its.is_up { check.rises } else { check.falls }
+        };
+        let one = due.iter().nth(rng.below(4) as usize).copied();
+        if let Some(Verdict {
+            cluster, backend, ..
+        }) = one
+            && due.iter().all(takes_time)
+            && rng.chance(1, 2)
+        {
+            // The worker does not have the time to learn that.
+            let mut clients = self.clients.values();
+            let streams = clients.any(|its| its.at == At::Streams);
+            let order = match rng.below(4) {
+                0 => Some(Order::RemoveCheck(cluster)),
+                // What becomes of a session depends on whether it is served.
+                1 if !streams => Some(Order::RemoveBackend(cluster, backend)),
+                2 => Some(Order::AddCluster(cluster)),
+                _ => None,
+            };
+            let act = match order {
+                Some(order) => Act::Orders(order, self.obey(order)),
+                None => {
+                    self.moods[backend] = before;
+                    Act::Turns(backend, before)
+                }
+            };
+            self.next
+                .extend(self.due().is_empty().then_some(Act::Rests));
+            self.next.push(act);
+        }
+        Act::Turns(backend, mood)
     }
 
     fn retire(&mut self, is_one: impl Fn(&Line) -> bool) {
@@ -933,8 +1090,17 @@ impl Model {
             self.clients.remove(&client);
             return Gets::Page(429);
         }
-        let backends = self.clusters.get(&cluster).cloned().unwrap_or_default();
-        if backends.is_empty() {
+        let mut backends = self.clusters.get(&cluster).cloned().unwrap_or_default();
+        // One that is open and that rests is used again, whatever its backend became.
+        let its = &self.clients[&client];
+        let mut lines = its.lines.iter();
+        let open = lines.find(|line| line.cluster == cluster && !line.is_retired);
+        let open = open.map(|line| line.backend);
+        let is_well = |backend: &usize| !self.out.contains(&(cluster, *backend));
+        if backends.iter().any(is_well) || fails_closed(cluster) {
+            backends.retain(is_well);
+        }
+        if backends.is_empty() && open.is_none() {
             self.clients.remove(&client);
             return Gets::Page(503);
         }
@@ -944,10 +1110,7 @@ impl Model {
             its.network_counted_in.insert(cluster);
         }
         its.asks = Some(cluster);
-        // One that is open and that rests is used again.
-        let mut lines = its.lines.iter();
-        let open = lines.find(|line| line.cluster == cluster && !line.is_retired);
-        open.map_or(Gets::From(backends), |line| Gets::Again(line.backend))
+        open.map_or(Gets::From(backends), Gets::Again)
     }
 
     /// The worker opened a connection to `backend` for the last request of `client`.

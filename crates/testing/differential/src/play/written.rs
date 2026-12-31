@@ -11,7 +11,9 @@ use futures::{
     future::{self, LocalBoxFuture},
 };
 use moonpool_core::{LocalNetworkProvider, LocalProviders, LocalTcpListener, LocalTimeProvider};
-use sozu_command_lib::proto::command::{HardStop, ResponseStatus, SoftStop, request::RequestType};
+use sozu_command_lib::proto::command::{
+    Event, EventKind, HardStop, ResponseStatus, SoftStop, request::RequestType,
+};
 
 use super::talk::read_proxy_header;
 use super::{
@@ -20,7 +22,7 @@ use super::{
     wire::{self, Refusal},
 };
 use crate::{
-    conversation::{Act, Conversation, Does, Expected, Front, Halt, Reply, Step, Who},
+    conversation::{Act, Conversation, Does, Expected, Front, Halt, Place, Reply, Step, Who},
     scenario::{Pace, Tls},
 };
 
@@ -29,6 +31,9 @@ pub(super) const BETWEEN_PIECES: Duration = Duration::from_millis(1);
 
 /// The same, for one that writes until the worker has enough.
 const UNTIL_A_CLOSE: Duration = Duration::from_millis(20);
+
+/// How long the main process waits before it looks for news again.
+const BETWEEN_NEWS: Duration = Duration::from_millis(5);
 
 /// Everybody in a conversation.
 struct Stage<'a, P: LocalProviders, W> {
@@ -40,6 +45,8 @@ struct Stage<'a, P: LocalProviders, W> {
     worker: RefCell<Option<W>>,
     /// Whether a hard stop ended it.
     was_cut: Cell<bool>,
+    /// Whether some step hears what it tells.
+    is_heard: Cell<bool>,
     ears: RefCell<BTreeMap<Who, Listens<'a, P>>>,
     mouths: RefCell<BTreeMap<Who, Mouth<P>>>,
 }
@@ -76,6 +83,7 @@ pub async fn play<P: LocalProviders, W: Worker>(
         }),
         worker: RefCell::new(Some(worker)),
         was_cut: Cell::new(false),
+        is_heard: Cell::new(false),
         ears: RefCell::default(),
         mouths: RefCell::default(),
     };
@@ -117,10 +125,13 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
                         let both = future::join(self.follow(some), self.follow(others)).await;
                         both.0.and(both.1)?;
                     }
-                    Step::Order(order, reply) => {
+                    Step::Order(place, order, reply) => {
                         let mut worker = self.worker.take().ok_or("the worker stopped")?;
-                        let front = self.world.places.front.into();
-                        let answer = worker.ask(order(front)).await;
+                        let place = match place {
+                            Place::Front => self.world.places.front,
+                            Place::Backend => self.world.places.backend,
+                        };
+                        let answer = worker.ask(order(place.into())).await;
                         self.worker.replace(Some(worker));
                         let content = answer.content.as_ref();
                         let content = content.and_then(|its| its.content_type.as_ref());
@@ -131,6 +142,13 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
                         };
                         if !is_right {
                             return Err(format!("{answer:?} answers an order"));
+                        }
+                    }
+                    Step::Tells(expected) => self.tells(expected).await?,
+                    Step::NobodyComesFor(time) => {
+                        let clock = self.world.providers.time();
+                        if clock.timeout(*time, self.listener.accept()).await.is_ok() {
+                            return Err("the worker opens a connection too soon".to_owned());
                         }
                     }
                     Step::Stop(halt, meanwhile) => {
@@ -156,6 +174,26 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
             Ok(())
         }
         .boxed_local()
+    }
+
+    /// Hear of what happened to the backends.
+    async fn tells(&self, expected: &[EventKind]) -> Result<(), Failure> {
+        self.is_heard.set(true);
+        let time = self.world.providers.time();
+        let since = time.now();
+        let mut told = Vec::new();
+        loop {
+            let news = self.worker.borrow_mut().as_mut().map(Worker::news);
+            let news = news.ok_or("the worker stopped")?;
+            told.extend(news.iter().map(Event::kind));
+            if told == expected {
+                return Ok(());
+            }
+            if !expected.starts_with(&told) || time.now() - since > self.world.patience {
+                return Err(format!("the worker tells {told:?}, not {expected:?}"));
+            }
+            self.world.sleep(BETWEEN_NEWS).await;
+        }
     }
 
     async fn patiently(&self, who: Who, does: &Does) -> Result<(), Failure> {
@@ -344,10 +382,16 @@ impl<'a, P: LocalProviders, W: Worker> Stage<'a, P, W> {
             self.patiently(who, &Does::HearsAClose).await?;
         }
         let time = self.world.providers.time();
-        match time.timeout(LAST_ACCEPT, self.listener.accept()).await {
-            Ok(_) => Err("the worker opened a connection that no step speaks of".to_owned()),
-            Err(_) => Ok(()),
+        let last = time.timeout(LAST_ACCEPT, self.listener.accept()).await;
+        if last.is_ok() {
+            return Err("the worker opened a connection that no step speaks of".to_owned());
         }
+        if let (true, Some(worker)) = (self.is_heard.get(), &mut *self.worker.borrow_mut())
+            && let Some(event) = worker.news().first()
+        {
+            return Err(format!("the worker tells {:?} too", event.kind()));
+        }
+        Ok(())
     }
 }
 
