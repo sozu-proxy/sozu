@@ -11,6 +11,7 @@ tests = [
   "sozu_command_lib::parser::test::*",
 ]
 fuzz = ["fuzz_command_channel"]
+simulations = ["command_channel_walk"]
 
 [[behaviour]]
 name = "A length outside the accepted range closes the channel; a payload that does not decode is skipped"
@@ -22,6 +23,7 @@ tests = [
   "sozu_e2e::tests::command_channel_security_tests::*",
 ]
 fuzz = ["fuzz_command_channel"]
+simulations = ["command_channel_walk"]
 
 [[behaviour]]
 name = "Channel buffers grow by doubling up to their ceiling and shrink once drained"
@@ -31,6 +33,7 @@ tests = [
   "sozu_command_lib::channel::tests::channel_new_clamps_*",
   "sozu_command_lib::buffer::growable::tests::*",
 ]
+simulations = ["command_channel_walk"]
 
 [[behaviour]]
 name = "A blocking read keeps its deadline under signals; a closed peer or a socket error is reported"
@@ -41,23 +44,28 @@ tests = [
   "sozu_command_lib::channel::tests::a_refused_*",
   "sozu_command_lib::ready::tests::*",
 ]
+simulations = ["command_channel_walk"]
 
 [[behaviour]]
 name = "A channel is frozen and restored with its pending bytes, and an invalid snapshot is refused"
 tests = ["sozu_command_lib::channel::tests::channel_snapshot_*"]
+simulations = ["command_channel_walk"]
 
 [[behaviour]]
 name = "Listeners cross processes as descriptors, in bounded batches, and close on error"
 tests = ["sozu_command_lib::scm_socket::tests::*"]
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "Each verb keeps its wire tag, and an older worker refuses what it cannot honour"
 tests = ["sozu_command_lib::request::tests::*"]
+core = true
 
 [[behaviour]]
 name = "A client gets a refusal for a request that this version does not know, or that no client may send"
 tests = []
 gap = "The initial state did not answer. `an_order_that_no_client_may_give_is_refused` came with the fix."
+core = true
 
 [[behaviour]]
 name = "Listener keys carry an optional interface and keep the bare address form"
@@ -65,14 +73,17 @@ tests = [
   "sozu_command_lib::listener_key::tests::*",
   "crates/command/src/listener_key.rs::listener_interface_is_refused_off_linux",
 ]
+core = true
 
 [[behaviour]]
 name = "Certificates are named from their SAN, or from the CN without one"
 tests = ["sozu_command_lib::certificate::tests::*"]
+core = true
 
 [[behaviour]]
 name = "Basic-auth entries parse in both forms and are salted once"
 tests = ["sozu_command_lib::basic_auth::tests::*"]
+core = true
 
 [[behaviour]]
 name = "Trusted networks and frontend tags are read, folded and refused as written"
@@ -80,6 +91,7 @@ tests = [
   "sozu_command_lib::trusted_sources::tests::*",
   "sozu_command_lib::tags::tests::*",
 ]
+core = true
 
 [[behaviour]]
 name = "Answers render as tables: metrics, listeners, sparklines"
@@ -87,15 +99,19 @@ tests = [
   "sozu_command_lib::proto::display::tests::*",
   "sozu_command_lib::response::tests::*",
 ]
+core = true
 
 [[behaviour]]
 name = "Metrics of several workers merge: counts, gauges, percentiles, histograms"
 tests = ["sozu_command_lib::proto::tests::merge_*"]
+core = true
 
 [[behaviour]]
 name = "Debug output of a request or a response never shows user-controlled or secret material"
 tests = ["sozu_command_lib::proto::tests::*debug*"]
+core = true
 
 [[behaviour]]
 name = "systemd is told the state through `NOTIFY_SOCKET`, by path or abstract name"
 tests = ["sozu_command_lib::sd_notify::tests::*"]
+core = true

@@ -14,6 +14,7 @@ tests = [
   "upgrade_cli_result::*",
   "worker_close_log_e2e::*",
 ]
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "A replacement that is not ready is fenced, and the old worker listens again"
@@ -22,6 +23,7 @@ tests = [
   "sozu::command::server::tests::replacement_fence_*",
   "sozu::command::server::tests::reversible_*",
 ]
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "Listeners are handed over in batches, reconciled when a batch is late or wrong"
@@ -34,21 +36,25 @@ tests = [
   "sozu_lib::server::scm_listener_handoff_tests::*",
   "upgrade_fd_inheritance_e2e::*",
 ]
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "A worker that says nothing during its upgrade listens again once it answers"
 tests = []
 gap = "The initial state left it without a listening socket until someone asked for another upgrade of it, and did not say so. `a_worker_that_answers_after_its_upgrade_was_given_up_listens_again` and `a_worker_that_wakes_up_after_its_upgrade_was_given_up_serves_again` came with the fix, and the simulation `main_process_simulation` asks for it since."
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "The copies of listening sockets that come after an upgrade was given up are closed"
 tests = []
 gap = "The initial state left them unread until someone asked for another upgrade of the worker: the port of a listener that was removed stayed open, and nobody accepted its connections. `a_batch_that_comes_after_its_upgrade_was_given_up_is_closed` came with the fix, and the simulation `main_process_simulation` asks for it since."
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "An order that nobody acknowledged is undone without ending a handoff of listeners"
 tests = []
 gap = "No test of the initial state, which told no worker to undo an order. `an_order_that_is_undone_does_not_end_a_handoff_of_listening_sockets` passes there as it is, and proves it since. The simulation `main_process_simulation` asks for it too."
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "The main process is replaced with its clients, tasks, routes and pending bytes"
@@ -67,20 +73,24 @@ tests = [
   "main_upgrade_notify_e2e::*",
   "upgrade_keeps_draining_worker_e2e::*",
 ]
+simulations = ["main_process_simulation", "command_channel_walk"]
 
 [[behaviour]]
 name = "The main process sleeps while the workers that an upgrade replaced exit"
 tests = []
 gap = "The initial state kept a core busy until each one had exited. `the_loop_sleeps_while_a_worker_that_closed_its_channel_exits` came with the fix, and the simulation `main_process_simulation` after it."
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "The orders in flight are undone newest first after the main process was replaced too"
 tests = []
 gap = "The initial state undid each one on its own, the oldest first. `unanswered_orders_are_undone_newest_first_across_an_upgrade` and `an_order_of_an_older_main_process_is_undone_on_its_own` came with the fix, and the simulation `main_process_simulation` after it."
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "The snapshot is bounded, authenticated by its frame, and wiped on both sides"
 tests = ["sozu::upgrade::tests::*", "main_upgrade_v3_memory_e2e::*"]
+core = true
 
 [[behaviour]]
 name = "A candidate that refuses, dies or is stopped leaves the old main process in charge"
@@ -89,6 +99,7 @@ tests = [
   "upgrade_pid_file_failure_e2e::*",
   "sozu::command::server::tests::precommit_sigterm_*",
 ]
+simulations = ["main_process_simulation"]
 
 [[behaviour]]
 name = "Upgrading from a published version keeps the traffic, or refuses with it intact"
@@ -98,3 +109,4 @@ tests = [
   "sozu::command::server::tests::legacy_*",
   "sozu::command::sessions::tests::legacy_*",
 ]
+one_runtime = "It takes the binary of a published version, and a simulation has one version of the code."

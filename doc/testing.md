@@ -1619,14 +1619,18 @@ does on mio. A family says of each of its behaviours, or of none, whether it hol
 
 ```toml
 runtimes = ["tunnel"]              # conversations of `sozu-differential` that show it on both
+simulations = ["a_walk"]           # simulations of `sozu-sim` that show it, with the main process and its workers on Moonpool
 core = true                        # the runtime has no part in it: the same code decides once the bytes are there
 one_runtime = "why"                # Moonpool cannot play it, or not yet
 ```
 
-When in doubt between the first two, write the conversation: what the runtime says matters as soon as the
-behaviour depends on how bytes are cut, on an end or a reset, on room in a socket, on a deadline, or on the
-order of two events. The check fails when a behaviour has no answer in a family that gives some, when a name
-is not one of a conversation, and when no behaviour names a conversation.
+A conversation is about one worker. What takes several of them, or the main process, is for a simulation:
+the tests that the behaviour names show it on mio.
+
+When in doubt between a conversation and `core`, write the conversation: what the runtime says matters as soon
+as the behaviour depends on how bytes are cut, on an end or a reset, on room in a socket, on a deadline, or on
+the order of two events. The check fails when a behaviour has no answer in a family that gives some, when a
+name is not one of a conversation or of a simulation, and when no behaviour names a conversation.
 
 What it cannot see is listed in the header of the script. The main one: a test weakened outside its
 verdicts, by fewer iterations, a shorter payload or a longer timeout. Reviewing the diff of a test stays

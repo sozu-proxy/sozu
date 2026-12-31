@@ -27,6 +27,8 @@ use crate::{HELD_FOR_A_SKIP, RELOADED, machine::Machine, objects::object, trail:
 pub const CONFIGURATION: &str = "config.toml";
 /// Another one, that a client names in a reload.
 pub const RELOAD: &str = "reload.toml";
+/// Where the main process tells what becomes of the servers, if its configuration says so.
+const EVENTS: &str = "events.sock";
 /// The state that it starts with, and that a client has it save.
 pub const SAVED_STATE: &str = "state.json";
 /// Another one, that a client has it load.
@@ -97,6 +99,15 @@ pub fn write_configuration(machine: &Machine, name: &str, rng: &mut Rng, may_be_
         rng.pick(&[1, 10]).expect("not empty"),
         rng.chance(3, 4),
     );
+    if rng.chance(1, 2) {
+        let path = machine.path(EVENTS);
+        let most = 1 + rng.index(crate::LISTENERS).expect("not empty");
+        writeln!(
+            text,
+            "events_socket = {path:?}\nevents_socket_max_readers = {most}"
+        )
+        .expect("a string takes all");
+    }
     if rng.chance(1, 2) {
         let path = machine.path(SAVED_STATE);
         let follows = rng.chance(1, 2);

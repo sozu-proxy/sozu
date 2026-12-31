@@ -15,7 +15,7 @@ use sozu_command_lib::{
 
 use crate::{
     CLIENTS, LEFT_UNREAD, LISTENERS, PATIENCE,
-    events::backend_down,
+    events::{Reader, Unseen, backend_down},
     files::{self, CONFIGURATION, OTHER_STATE, RELOAD, SAVED_STATE, draw_change, is_about_crowd},
     history::{Answer, Reception},
     machine::{Event, Fault, shuffle},
@@ -455,6 +455,10 @@ impl World {
 
     pub fn client_changes(&mut self) {
         let mut rng = self.machine.rng.borrow_mut().fork();
+        // Few machines have so many listeners that a worker gives them in several messages.
+        if self.machine.crowd > 0 && rng.chance(1, 8) {
+            return self.client_upgrades_worker();
+        }
         let change = draw_change(&self.machine, &mut rng);
         self.client_sends(change, &mut rng);
     }
@@ -554,6 +558,33 @@ impl World {
         }
     }
 
+    /// Somebody reads the socket of the events from now on, or somebody who did leaves.
+    pub fn reader_comes(&mut self) {
+        let Some(path) = self.events_socket() else {
+            return;
+        };
+        if self.has_newcomer() {
+            return;
+        }
+        let number = self.machine.rng.borrow_mut().index(LISTENERS);
+        if let Some(leaves) = number.filter(|number| *number < self.readers.len()) {
+            self.readers.swap_remove(leaves);
+            let may_be_known = false;
+            self.unseen = Some(Unseen::Leaves { may_be_known });
+        } else {
+            let workers = self.machine.workers.borrow();
+            self.readers.push(Reader::new(&path, workers.iter()));
+            self.unseen = Some(Unseen::Comes);
+        }
+        self.is_stirred = true;
+    }
+
+    /// Whether the main process has yet to see somebody come, or a reader leave. They do it
+    /// one at a time, so that the model knows who it sees.
+    fn has_newcomer(&self) -> bool {
+        self.newcomer.is_some() || self.unseen.is_some()
+    }
+
     /// The workers that still run although the main process gave up on the stop of the
     /// service, since it cannot tell that they have ended.
     fn workers_in_the_way(&self) -> Vec<u32> {
@@ -630,7 +661,7 @@ impl World {
         let is_full = asking.count() == CLIENTS;
         let id = match rng.pick(&idle) {
             Some(id) if is_full || rng.chance(3, 4) => *id,
-            _ if self.newcomer.is_some() || is_full => return,
+            _ if self.has_newcomer() || is_full => return,
             _ => {
                 let id = self.arrivals;
                 self.arrivals += 1;

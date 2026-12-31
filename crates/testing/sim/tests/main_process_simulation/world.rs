@@ -24,10 +24,10 @@ use sozu_command_lib::{
 
 use crate::{
     FOLLOWED, GIVEN_IN_PARTS, HEARD_FROM_BOTH, KEPT, LEASED_BY_SOME, LEFT_OUT, LISTENERS_HELD,
-    LISTENS_AGAIN, LOADED, MAIN_STOPPED, MAIN_UPGRADED, NEVER_ANSWERED, NONE_STARTS, SAVED_LAST,
-    SPARED, STOP_GIVEN_UP, STOPPED_ALREADY, TWO_AT_ONCE, UPGRADED,
+    LISTENS_AGAIN, LOADED, MAIN_STOPPED, MAIN_UPGRADED, NEVER_ANSWERED, NONE_STARTS, NUMBERS_GO_ON,
+    ONE_TOO_MANY, SAVED_LAST, SPARED, STOP_GIVEN_UP, STOPPED_ALREADY, TWO_AT_ONCE, UPGRADED,
     actors::is_stop,
-    events::{Fate, SUBSCRIBED, Subscriber},
+    events::{Fate, Numbers, Reader, SUBSCRIBED, Subscriber, Unseen},
     files::{self, CONFIGURATION, SAVED_STATE, read_records},
     history::{History, Kind, STOP_TASK, Tally},
     machine::{
@@ -206,6 +206,13 @@ pub struct World {
     reading: Option<Reading>,
     /// What the clients that listen were told in this turn.
     heard: Vec<(usize, Response)>,
+    /// Those who read the socket of the events.
+    pub readers: Vec<Reader>,
+    /// What the main process has yet to see of them.
+    pub unseen: Option<Unseen>,
+    numbers: Numbers,
+    /// The main process goes on with the numbers of the one that it replaced.
+    goes_on: bool,
     /// The workers that a client had replaced since the last rest, and how many
     /// processes had been launched by the first time.
     upgraded: BTreeMap<WorkerId, u32>,
@@ -250,9 +257,11 @@ fn start(machine: &Rc<Machine>) -> (CommandHub, Config) {
         faults: machine.faults.borrow().to_owned(),
     });
     let listener = UnixListener::bind(&config.command_socket).expect("a command socket");
+    let events = config.events_socket_path().expect("a path");
+    let events = events.map(|path| UnixListener::bind(path).expect("a socket for the events"));
     let host = Host::new(machine, machine.generation.get());
     let executable = "/usr/bin/sozu".to_owned();
-    let mut hub = CommandHub::with_system(host, listener, None, config.to_owned(), executable)
+    let mut hub = CommandHub::with_system(host, listener, events, config.to_owned(), executable)
         .expect("a main process");
     hub.handle_sigterm().expect("the signal is watched");
     hub.boot().expect("the workers start");
@@ -291,6 +300,10 @@ impl World {
             earlier_fates: 0,
             reading: None,
             heard: Vec::new(),
+            readers: Vec::new(),
+            unseen: None,
+            numbers: Numbers::new(),
+            goes_on: false,
             upkeep: BTreeSet::new(),
             upgraded: BTreeMap::new(),
             abandoned: BTreeSet::new(),
@@ -359,6 +372,13 @@ impl World {
         }
         self.machine.next_generation(true);
         remove_file(&self.hub.config.command_socket).expect("the command socket");
+        if let Some(path) = self.events_socket() {
+            remove_file(path).expect("the socket of the events");
+        }
+        self.readers.clear();
+        self.unseen = None;
+        self.numbers.clear();
+        self.goes_on = false;
         let mut rng = self.machine.rng.borrow_mut().fork();
         if rng.chance(1, 2) {
             files::write_configuration(&self.machine, CONFIGURATION, &mut rng, false);
@@ -481,6 +501,7 @@ impl World {
         self.collect();
         self.reading = None;
         self.tell_events();
+        self.tell_readers(successor.is_some());
         self.machine.is_stopping.set(self.stop.is_some());
         if flow == ControlFlow::Break(false) {
             sometimes!(self.doubts.state_to_save, SAVED_LAST);
@@ -554,6 +575,9 @@ impl World {
             reported.truncate(last.expect("the client that asked") + 1);
         }
         let is_interrupted = self.machine.is_interrupted.get();
+        if let Some(Unseen::Leaves { may_be_known }) = &mut self.unseen {
+            *may_be_known |= is_interrupted;
+        }
         let sessions = self.hub.workers.iter();
         let unread: BTreeSet<u32> = sessions
             .filter(|(token, session)| {
@@ -594,6 +618,13 @@ impl World {
                 for _ in 0..self.machine.signals.take() {
                     // The first one lets the workers finish, the next one does not.
                     self.main_stops(self.stop.is_some(), now);
+                }
+                continue;
+            }
+            if self.unseen.is_some() && !self.tokens.contains_key(&token) {
+                // Who reads says nothing until it leaves.
+                if self.unseen.take() == Some(Unseen::Comes) {
+                    self.main_sees_reader();
                 }
                 continue;
             }
@@ -1665,6 +1696,42 @@ impl World {
         }
     }
 
+    /// The main process sees who came to read the events, or that somebody who did has left.
+    fn main_sees_reader(&mut self) {
+        let known = self.readers.iter().filter(|reader| !reader.waits()).count();
+        if let Some(reader) = self.readers.iter_mut().find(|reader| reader.waits()) {
+            let has_too_many = known == self.config.events_socket_max_readers;
+            sometimes!(has_too_many, ONE_TOO_MANY);
+            reader.is_seen(has_too_many);
+            // It gives a number to those that it accepts, as it does to its clients.
+            self.arrivals += usize::from(!has_too_many);
+        }
+    }
+
+    /// Where the main process tells of the servers, if it does.
+    pub fn events_socket(&self) -> Option<String> {
+        self.config.events_socket_path().expect("a path")
+    }
+
+    /// The main process ended a turn, and told those who read the socket of the events. When it
+    /// ends, they have to come again to the one that takes its place.
+    fn tell_readers(&mut self, is_replaced: bool) {
+        let has_ended = is_replaced || self.hub.run_state == ServerState::Stopping;
+        let workers = self.machine.workers.borrow();
+        let told = |worker| {
+            let number = self.machine.number(worker);
+            (number, &*workers[&number].events)
+        };
+        let known = self.numbers.len();
+        let numbers = &mut self.numbers;
+        (self.readers).retain_mut(|reader| reader.hears(workers.iter(), told, numbers, has_ended));
+        sometimes!(self.goes_on && self.numbers.len() > known, NUMBERS_GO_ON);
+        self.goes_on |= is_replaced && !self.numbers.is_empty();
+        // The next one has yet to see those who wait, and knows nothing of the others.
+        self.unseen
+            .take_if(|unseen| has_ended && *unseen != Unseen::Comes);
+    }
+
     /// The main process put these `lines` on the trail, one for each change of the metrics
     /// that a worker collects, once it has read of it.
     fn check_levels(&self, lines: &[Value]) {
@@ -1861,6 +1928,14 @@ impl World {
             assert!(may_wait, "client {id} was not told: {waiting:?}");
         }
         self.check_events();
+        for reader in &self.readers {
+            reader.check(self.machine.workers.borrow().iter());
+        }
+        let unseen = self.unseen.take();
+        assert!(
+            matches!(unseen, None | Some(Unseen::Leaves { may_be_known: true })),
+            "the main process does not see who reads its events: {unseen:?}"
+        );
         self.check_alarm(sleep);
         self.machine.note(Event::Slept {
             at: self.machine.clock.get(),
