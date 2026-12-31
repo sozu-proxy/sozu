@@ -181,6 +181,11 @@ pub trait Transport {
         None
     }
 
+    /// Have the next [`Self::socket_read`] ask the socket, whatever an earlier one
+    /// found: the caller reads without an event, and one may be on its way. Nothing
+    /// to do for a connection that asks each time.
+    fn forget_empty_socket(&mut self) {}
+
     /// Give up on the bytes still held, for a session that closes without them:
     /// [`Self::socket_wants_write`] answers `false` from then on.
     fn discard_pending(&mut self) {}
@@ -280,6 +285,10 @@ impl<S: SocketHandler> Transport for S {
 
     fn bytes_sent(&self) -> Option<usize> {
         SocketHandler::bytes_sent(self)
+    }
+
+    fn forget_empty_socket(&mut self) {
+        SocketHandler::forget_empty_socket(self)
     }
 
     fn discard_pending(&mut self) {
@@ -679,6 +688,10 @@ impl Transport for FrontRustls<MemoryTransport> {
     fn socket_write_vectored(&mut self, bufs: &[IoSlice]) -> (usize, SocketResult) {
         let (size, result, _) = self.write_plaintext_vectored(bufs);
         (size, result)
+    }
+
+    fn forget_empty_socket(&mut self) {
+        self.recv_memory.forget_empty_socket();
     }
 
     fn socket_wants_write(&self) -> bool {

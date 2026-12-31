@@ -2685,7 +2685,8 @@ impl<
     /// Whether the last `Mux::timeout` left work that only `Mux::ready` can do and
     /// that no socket event will announce: a dial that failed, a request the
     /// timeout answered, whose frames still hold the frontend back, a linger that
-    /// it started behind a GOAWAY, or a session to close, whose time is over or
+    /// it started behind a GOAWAY, a read that decides whether an HTTP/2 client
+    /// acknowledged the SETTINGS in time, or a session to close, whose time is over or
     /// whose client ended its stream and waits for nothing more. The session answers
     /// `ProxySession::needs_ready_pass` with this, and `Server::timeout` then runs the
     /// pass.
@@ -2694,6 +2695,7 @@ impl<
             || self.abandoned_request().is_some()
             || self.timeouts.is_over
             || self.has_unread_h2_linger()
+            || matches!(&self.frontend, Connection::H2(h2) if h2.core.owes_settings_ack_read())
             || (self.frontend.readiness().event.is_hup() && !self.frontend_exchange_in_flight())
     }
 
@@ -4983,6 +4985,18 @@ impl<
         // `cancel_timed_out_streams` below reaps on this snapshot.
         self.context.now = clock::now();
         self.context.now_wall_ms = clock::unix_millis();
+        // A client whose acknowledgement of the SETTINGS is overdue may have it in
+        // the socket: `Self::needs_ready_pass` asks for a read, and the timer goes
+        // on to the end of the time for it (`ConnectionH2::poll_timeout`). The idle
+        // deadline stays as it is, due once the acknowledgement is there: clearing
+        // it here would leave an idle client without a timer.
+        if token == self.frontend_token
+            && let Connection::H2(h2) = &mut self.frontend
+            && h2.read_before_settings_ack_timeout(self.context.now)
+        {
+            self.timeouts.frontend.triggered();
+            return StateResult::Continue;
+        }
         // Consume the wheel entry and re-validate it BEFORE the per-token
         // branches, so both of them share one gate. See
         // `Mux::consume_timer_entry`.
@@ -5015,8 +5029,8 @@ impl<
         // RFC 9113 §6.5: the frontend's timer also carries the deadline of
         // the SETTINGS acknowledgement (`ConnectionH2::poll_timeout`), which
         // the read and write passes only check when the client sends or
-        // reads something. A client that never acknowledges and stays silent
-        // is answered GOAWAY(SETTINGS_TIMEOUT) here, by the flush below,
+        // reads something. A client whose reads stay paused to the end of the
+        // time above is answered GOAWAY(SETTINGS_TIMEOUT) here, by the flush below,
         // instead of the idle-timeout handling of its streams: the GOAWAY
         // ends the connection and every stream on it.
         let settings_ack_expired = if self.frontend_token == token
@@ -11762,6 +11776,108 @@ mod tests {
         assert_eq!(result, StateResult::Continue);
         assert!(mux.frontend.is_lingering(), "the client may still send");
         assert!(!mux.needs_ready_pass(), "its next event is soon enough");
+    }
+
+    /// The timer of a client reaches its SETTINGS deadline before the event of the
+    /// acknowledgement that waits in the socket: the session reads it and goes on. When its
+    /// reads are paused, it has one more second, which the timer ends without any event.
+    ///
+    /// TO SEE THIS RED: for the first half, drop the call of
+    /// `read_before_settings_ack_timeout` from `Mux::timeout_inner`. For the second one,
+    /// drop `settings_ack_read_until` from `ConnectionH2::poll_timeout`.
+    #[test]
+    fn the_settings_deadline_of_a_client_waits_for_one_read() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 64, 16384)));
+        let overdue = || {
+            let mut mux = memory_client(&pool, true, b"");
+            let Connection::H2(h2) = &mut mux.frontend else {
+                unreachable!("the frontend speaks HTTP/2")
+            };
+            h2.core.settings_sent_at = Some(Instant::now() - Duration::from_secs(60));
+            h2.core.readiness.event = Ready::EMPTY;
+            h2.socket.arrived = SETTINGS_ACK.to_vec();
+            mux
+        };
+        let mut mux = overdue();
+        assert_eq!(fire_front_timer(&mut mux), (true, vec![]));
+        let Connection::H2(h2) = &mux.frontend else {
+            unreachable!("the frontend speaks HTTP/2")
+        };
+        assert_eq!(h2.core.settings_sent_at, None, "the session read it");
+        // Its idle timeout passed as well, and still ends it.
+        assert!(mux.frontend.poll_timeout().is_some(), "no timer is left");
+        assert_eq!(
+            mux.timeouts.frontend.deadline(),
+            mux.frontend.poll_timeout()
+        );
+
+        let mut mux = overdue();
+        mux.frontend
+            .readiness_mut()
+            .interest
+            .remove(Ready::READABLE);
+        let before = Instant::now();
+        assert_eq!(fire_front_timer(&mut mux), (true, vec![]));
+        assert!(!mux.needs_ready_pass(), "its reads are paused");
+        let end = mux.frontend.poll_timeout().expect("a timer is set");
+        let second = Duration::from_secs(1);
+        assert!(end >= before + second && end <= Instant::now() + second);
+        std::thread::sleep(end.saturating_duration_since(Instant::now()));
+        let already_sent = mux.frontend.socket_handler_mut().sent.len();
+        mux.timeout(Token(0), &mut SessionMetrics::new(None));
+        quiet_pass(&mut mux);
+        let sent = &mux.frontend.socket_handler_mut().sent[already_sent..];
+        assert_eq!(h2_goaways(sent), [(0, H2Error::SettingsTimeout as u32)]);
+    }
+
+    /// A read over TLS that found the socket empty is remembered until the next event
+    /// (`RecvMemory`). The read that a late SETTINGS deadline asks for comes without one,
+    /// from the timer as from a pass that another socket woke, and has to ask the socket.
+    ///
+    /// TO SEE THIS RED: in `H2Shell::read_before_settings_ack_timeout`, drop the call of
+    /// `forget_empty_socket`.
+    #[test]
+    fn the_settings_deadline_of_a_tls_client_reads_the_socket_without_an_event() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        for timer in [true, false] {
+            let (mut mux, mut wire, mut client) = mux_over_tls(&pool, true);
+            let mut send = |mux: &mut Mux<_, _>, frame: &[u8]| {
+                use std::io::Write;
+                client.writer().write_all(frame).expect("room for a frame");
+                client.write_tls(&mut wire).expect("the record must leave");
+                test_support::wait_for_input(mux.frontend.socket());
+            };
+            // A PING, whose read finds the socket empty behind it.
+            send(
+                &mut mux,
+                &[&[0, 0, 8, 6, 0, 0, 0, 0, 0][..], &[0; 8]].concat(),
+            );
+            let read = pass(&mut mux, Token(0), Ready::READABLE | Ready::WRITABLE);
+            assert_eq!(read, SessionResult::Continue, "timer: {timer}");
+
+            let Connection::H2(h2) = &mut mux.frontend else {
+                unreachable!("the frontend speaks HTTP/2")
+            };
+            h2.core.settings_sent_at = Some(Instant::now() - Duration::from_secs(60));
+            send(&mut mux, &SETTINGS_ACK);
+            if timer {
+                front_timeout_elapsed(&mut mux);
+                let result = mux.timeout(Token(0), &mut SessionMetrics::new(None));
+                assert_eq!(result, StateResult::Continue);
+                assert!(mux.needs_ready_pass(), "nothing asks for the read");
+            }
+            let woken = if timer { Ready::EMPTY } else { Ready::WRITABLE };
+            mux.frontend.readiness_mut().interest.insert(woken);
+            let read = pass(&mut mux, Token(0), woken);
+            assert_eq!(read, SessionResult::Continue, "timer: {timer}");
+            let Connection::H2(h2) = &mux.frontend else {
+                unreachable!("the frontend speaks HTTP/2")
+            };
+            assert_eq!(h2.core.settings_sent_at, None, "timer: {timer}");
+            // A GOAWAY ends that wait as well, and moves the state.
+            let goes_on = matches!(h2.core.state, h2::H2State::Header);
+            assert!(goes_on, "timer: {timer}, {:?}", h2.core.state);
+        }
     }
 
     /// A soft stop and an idle timeout that meet send no GOAWAY twice: the advisory one

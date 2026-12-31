@@ -423,6 +423,11 @@ const DEFAULT_MAX_PENDING_WINDOW_UPDATES: usize = 1 + DEFAULT_MAX_CONCURRENT_STR
 /// sending GOAWAY with SETTINGS_TIMEOUT error code.
 const SETTINGS_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long a connection may go on, from the first pass that finds the
+/// acknowledgement overdue, to read what already waited in its socket. See
+/// [`ConnectionH2::settings_ack_read_until`].
+const SETTINGS_ACK_READ_TIME: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Wire size of the SETTINGS frame `serializer::gen_settings` writes.
 const SETTINGS_FRAME_SIZE: usize =
     parser::FRAME_HEADER_SIZE + (parser::SETTINGS_ENTRY_SIZE * parser::SETTINGS_COUNT) as usize;
@@ -879,6 +884,13 @@ pub struct ConnectionH2 {
     /// If the peer does not ACK within SETTINGS_ACK_TIMEOUT, we send GOAWAY
     /// with SettingsTimeout error.
     pub settings_sent_at: Option<Instant>,
+    /// Set by the first pass that finds the acknowledgement overdue. A worker
+    /// that was held up may have it unread in the socket, so the peer is not late
+    /// before a read finds the socket empty. This bounds the wait for that read:
+    /// neither a peer that never stops sending nor a connection whose reads are
+    /// paused goes on past it. Means nothing while the acknowledgement is not
+    /// overdue.
+    settings_ack_read_until: Option<Instant>,
     /// Queued proxy-emitted RST_STREAM frames, their pending-queue bound and
     /// the lifetime count the session log reports,
     /// encapsulated so nothing outside `h2_control_tx.rs` can reach the raw
@@ -1965,7 +1977,16 @@ impl ConnectionH2 {
     /// write passes nothing to wake on, so only the timer can reach that
     /// deadline. `Mux::timeout_inner` (`crates/lib/src/protocol/mux/mod.rs`) tells
     /// the two apart through [`Self::expire_settings_ack`].
+    ///
+    /// Once that deadline has passed, the end of the read that it allows
+    /// ([`Self::read_before_settings_ack_timeout`]) comes before the idle one.
     pub fn poll_timeout(&self) -> Option<Instant> {
+        if self.position.is_server()
+            && self.settings_ack_overdue()
+            && self.settings_ack_read_until.is_some()
+        {
+            return self.settings_ack_read_until;
+        }
         match (self.timeout_deadline, self.settings_ack_deadline()) {
             (Some(timeout), Some(settings_ack)) => Some(timeout.min(settings_ack)),
             (timeout, settings_ack) => timeout.or(settings_ack),
@@ -1995,6 +2016,52 @@ impl ConnectionH2 {
         self.settings_sent_at.is_some_and(|sent_at| {
             self.now.saturating_duration_since(sent_at) >= SETTINGS_ACK_TIMEOUT
         })
+    }
+
+    /// Whether an overdue acknowledgement is not waited for any more: nothing
+    /// asked for a read first, or the time for it is over.
+    fn settings_ack_expired(&self) -> bool {
+        self.settings_ack_overdue()
+            && self
+                .settings_ack_read_until
+                .is_none_or(|until| self.now >= until)
+    }
+
+    /// Ask for a read before an overdue acknowledgement ends the connection, once.
+    /// Answers whether this call did.
+    ///
+    /// Called with the clock of the pass adopted, before each check of
+    /// `Self::settings_ack_expired`, by the owner of the socket
+    /// (`H2Shell::read_before_settings_ack_timeout`): the read has to ask the socket.
+    /// `Self::input_ran_out` ends the wait. A read that is paused stays so, and its
+    /// wait ends with its time.
+    pub fn read_before_settings_ack_timeout(&mut self) -> bool {
+        if !self.settings_ack_overdue() || self.settings_ack_read_until.is_some() {
+            return false;
+        }
+        self.settings_ack_read_until = self.now.checked_add(SETTINGS_ACK_READ_TIME);
+        if self.readiness.interest.is_readable() {
+            // Its event may be later in the batch that woke this pass, or not come.
+            self.readiness.event.insert(Ready::READABLE);
+        }
+        true
+    }
+
+    /// Whether the read of [`Self::read_before_settings_ack_timeout`] is still to do,
+    /// and nothing holds it back.
+    pub(super) fn owes_settings_ack_read(&self) -> bool {
+        self.settings_ack_overdue()
+            && self.settings_ack_read_until.is_some()
+            && self.readiness.filter_interest().is_readable()
+    }
+
+    /// The end of a read that left some of its space empty. Unless `status` says that
+    /// the socket has more, an acknowledgement that is overdue is not in it.
+    fn input_ran_out(&mut self, status: SocketResult) -> MuxResult {
+        if status != SocketResult::Continue && self.settings_ack_overdue() {
+            return self.settings_ack_timeout();
+        }
+        MuxResult::Continue
     }
 
     /// Give up on the acknowledgement: GOAWAY(SETTINGS_TIMEOUT), RFC 9113
@@ -2027,7 +2094,7 @@ impl ConnectionH2 {
         // `writable`, so adopt its snapshot here, as
         // `Self::cancel_timed_out_streams` does.
         self.now = now;
-        self.settings_ack_overdue()
+        self.settings_ack_expired()
             .then(|| self.settings_ack_timeout())
     }
 
@@ -2188,6 +2255,7 @@ impl ConnectionH2 {
             },
             flood_detector: h2_flood_detector::H2FloodDetector::new(flood_config, now),
             settings_sent_at: None,
+            settings_ack_read_until: None,
             control_tx: h2_control_tx::H2ControlTx::new(connection_config.max_concurrent_streams),
             discarded_field_block: None,
             pending_discarded_block: None,
@@ -2886,8 +2954,9 @@ impl ConnectionH2 {
         // connection-level timer for all; per-stream deadlines catch it.
         self.cancel_timed_out_streams(context, endpoint);
 
-        // RFC 9113 §6.5: check if peer has timed out on SETTINGS ACK
-        if self.settings_ack_overdue() {
+        // RFC 9113 §6.5: check if peer has timed out on SETTINGS ACK, once
+        // what it sent has been read (`Self::read_before_settings_ack_timeout`)
+        if self.settings_ack_expired() {
             return H2ReadTarget::Done(self.settings_ack_timeout());
         }
 
@@ -3054,7 +3123,7 @@ impl ConnectionH2 {
                         // Header/Frame forever even after the peer is gone.
                         self.stream_table.set_expect_read(None);
                     }
-                    return MuxResult::Continue;
+                    return self.input_ran_out(status);
                 } else if skipping {
                     // `amount` was capped to the room in `zero`; the debt is
                     // what `expect_read` still names.
@@ -3065,7 +3134,7 @@ impl ConnectionH2 {
                     if remaining > 0 {
                         self.stream_table
                             .set_expect_read(Some((stream_id, remaining)));
-                        return MuxResult::Continue;
+                        return self.input_ran_out(status);
                     }
                     self.stream_table.set_expect_read(None);
                 } else if size == amount {
@@ -3082,7 +3151,7 @@ impl ConnectionH2 {
                             return self.force_disconnect();
                         }
                     }
-                    return MuxResult::Continue;
+                    return self.input_ran_out(status);
                 }
             }
         }
@@ -4955,8 +5024,9 @@ impl ConnectionH2 {
             self.control_tx.clear_pending();
         }
 
-        // RFC 9113 §6.5: check if peer has timed out on SETTINGS ACK
-        if self.settings_ack_overdue() {
+        // RFC 9113 §6.5: check if peer has timed out on SETTINGS ACK, once
+        // what it sent has been read (`Self::read_before_settings_ack_timeout`)
+        if self.settings_ack_expired() {
             return H2ControlFlushTarget::Done(self.settings_ack_timeout());
         }
 
@@ -6611,6 +6681,7 @@ impl ConnectionH2 {
             Ok(_) => {
                 self.metric_events.push(MetricEvent::SettingsFrameSent);
                 self.settings_sent_at = Some(self.now);
+                self.settings_ack_read_until = None;
                 true
             }
             Err(error) => {
@@ -10024,6 +10095,17 @@ impl<Front: transport::Transport> H2Shell<Front> {
         is_queued
     }
 
+    /// [`ConnectionH2::read_before_settings_ack_timeout`], with the clock of the pass.
+    /// The read it asks for may come without an event, so it has to ask the socket.
+    pub(super) fn read_before_settings_ack_timeout(&mut self, now: Instant) -> bool {
+        self.core.adopt_now(now);
+        let asks = self.core.read_before_settings_ack_timeout();
+        if asks {
+            self.socket.forget_empty_socket();
+        }
+        asks
+    }
+
     /// [`ConnectionH2::expire_settings_ack`], settled.
     ///
     /// Reaches `ConnectionH2::force_disconnect` through the
@@ -10305,6 +10387,7 @@ impl<Front: transport::Transport> H2Shell<Front> {
         E: Endpoint,
         L: ListenerHandler + L7ListenerHandler,
     {
+        self.read_before_settings_ack_timeout(context.now);
         match self.core.poll_read_target(
             context,
             &mut ShellEndpoint::new(&mut endpoint, &self.socket, &self.local_rtt),
@@ -10413,6 +10496,9 @@ impl<Front: transport::Transport> H2Shell<Front> {
     {
         // Entry point: adopt the mux's snapshot for this pass.
         self.core.adopt_now(context.now);
+        // The acknowledgement may wait in the socket: this pass still writes, and
+        // the read that follows it judges.
+        self.read_before_settings_ack_timeout(context.now);
         // Only this pass's writes may withhold its TLS re-arm.
         self.core.kernel_refused_write = false;
         self.core.prune_inactive_streams_while_closing(context);
@@ -15230,6 +15316,182 @@ pub(super) mod tests {
                     (late && !acknowledges).then_some(H2Error::SettingsTimeout as u32),
                     "after {after} ms, acknowledged: {acknowledges}"
                 );
+            }
+        }
+    }
+
+    /// A connection of each side that sent its SETTINGS at `context.now` and has read
+    /// those of its peer, but no acknowledgement. The first is that of a client, the
+    /// second that of a backend. Its peer has read all it sent.
+    fn waiting_for_settings_ack(
+        pool: &Rc<RefCell<Pool>>,
+        context: &mut Context<TestListener>,
+        router: &mut Router,
+    ) -> [H2Shell<PacedSocket>; 2] {
+        let mut sides = [
+            paced_backend(pool, usize::MAX),
+            paced_backend(pool, usize::MAX),
+        ];
+        sides[0].core.position = Position::Server;
+        for connection in &mut sides {
+            frames_after(connection, context, router, &settings_frame_of(&[]));
+            connection.socket.wire.clear();
+            connection.core.settings_sent_at = Some(context.now);
+            connection.core.readiness.event = Ready::EMPTY;
+        }
+        sides
+    }
+
+    /// The error code of the GOAWAY on the wire of `connection` after a few write passes,
+    /// which something else than the GOAWAY asked for.
+    fn goaway_written(
+        connection: &mut H2Shell<PacedSocket>,
+        context: &mut Context<TestListener>,
+        router: &mut Router,
+    ) -> Option<u32> {
+        for _ in 0..4 {
+            connection.writable(context, EndpointClient(router));
+        }
+        let frames = peer_frames(&connection.socket.wire).expect("whole frames on the wire");
+        error_code_of(&frames, 7, 0)
+    }
+
+    const SETTINGS_TIMEOUT: Option<u32> = Some(H2Error::SettingsTimeout as u32);
+
+    /// A worker that was held up past the deadline may have the acknowledgement of its
+    /// SETTINGS unread in the socket, behind other frames. That peer is not late, whichever
+    /// of the read and the write comes first, and whether its event has come or not.
+    ///
+    /// TO SEE THIS RED: in `H2Shell::readable_inner`, or in `H2Shell::writable_inner`,
+    /// drop the call of `read_before_settings_ack_timeout`.
+    #[test]
+    fn an_acknowledgement_of_the_settings_that_waited_in_the_socket_is_not_late() {
+        for (write_first, after) in [(false, 5000), (false, 60_000), (true, 5000), (true, 60_000)] {
+            let pool = make_pool_for_invariant_16();
+            let mut context = test_context(&pool);
+            let mut router = Router::new(Duration::from_secs(300), Duration::from_secs(300));
+            let sides = waiting_for_settings_ack(&pool, &mut context, &mut router);
+            context.now += Duration::from_millis(after);
+            for mut connection in sides {
+                let case = format!(
+                    "{:?}, {after} ms, write first: {write_first}",
+                    connection.core.position
+                );
+                for _ in 0..5 {
+                    let ping = orphan_frame(6, 0, 0, 8, &[0; 8]);
+                    connection.socket.inbound.extend(ping);
+                }
+                let ack = orphan_frame(4, parser::FLAG_ACK, 0, 0, b"");
+                connection.socket.inbound.extend(ack);
+
+                if write_first {
+                    let said = goaway_written(&mut connection, &mut context, &mut router);
+                    assert_eq!(said, None, "{case}, before the read");
+                    let work = connection.core.readiness.filter_interest();
+                    assert!(work.is_readable(), "nothing asks for the read: {case}");
+                }
+                let frames = frames_after(&mut connection, &mut context, &mut router, b"");
+                assert_eq!(error_code_of(&frames, 7, 0), None, "{case}");
+                assert_eq!(connection.core.settings_sent_at, None, "{case}");
+            }
+        }
+    }
+
+    /// A silent peer is cut by the first pass at the deadline: the read that this pass
+    /// asks for finds the socket empty. A frame cut short by the end of what the peer sent
+    /// does not help it.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::input_ran_out`, answer `Continue` always.
+    #[test]
+    fn a_peer_with_nothing_more_to_read_is_cut_at_the_settings_deadline() {
+        let ack = orphan_frame(4, parser::FLAG_ACK, 0, 0, b"");
+        for inbound in [&b""[..], &ack[..5]] {
+            let pool = make_pool_for_invariant_16();
+            let mut context = test_context(&pool);
+            let mut router = Router::new(Duration::from_secs(300), Duration::from_secs(300));
+            let sides = waiting_for_settings_ack(&pool, &mut context, &mut router);
+            let sent_at = context.now;
+            for mut connection in sides {
+                let case = format!("{:?}, unread: {inbound:?}", connection.core.position);
+                connection.socket.inbound.extend(inbound);
+                context.now = sent_at + SETTINGS_ACK_TIMEOUT - Duration::from_millis(1);
+                let said = goaway_written(&mut connection, &mut context, &mut router);
+                assert_eq!(said, None, "too early: {case}");
+
+                context.now = sent_at + SETTINGS_ACK_TIMEOUT;
+                goaway_written(&mut connection, &mut context, &mut router);
+                assert!(connection.core.owes_settings_ack_read(), "{case}");
+                connection.readable(&mut context, EndpointClient(&mut router));
+                let said = goaway_written(&mut connection, &mut context, &mut router);
+                assert_eq!(said, SETTINGS_TIMEOUT, "{case}");
+            }
+        }
+    }
+
+    /// A peer that always has more to read and never acknowledges the SETTINGS is cut when
+    /// the time for that read is over, from the read pass as from the write pass.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::settings_ack_expired`, answer `false` as long as
+    /// `settings_ack_read_until` is set.
+    #[test]
+    fn a_peer_that_never_stops_sending_is_cut_soon_after_the_settings_deadline() {
+        for write in [false, true] {
+            let pool = make_pool_for_invariant_16();
+            let mut context = test_context(&pool);
+            let mut router = Router::new(Duration::from_secs(300), Duration::from_secs(300));
+            let sides = waiting_for_settings_ack(&pool, &mut context, &mut router);
+            let sent_at = context.now;
+            for mut connection in sides {
+                let case = format!("{:?}, write: {write}", connection.core.position);
+                let mut cut_after = None;
+                for after in (4500..8000).step_by(100) {
+                    context.now = sent_at + Duration::from_millis(after);
+                    // One pass reads the head of a frame or its payload, never both.
+                    let ping = orphan_frame(6, 0, 0, 8, &[0; 8]);
+                    connection.socket.inbound.extend(ping);
+                    if !write || after < 6000 {
+                        connection.core.readiness.event.insert(Ready::READABLE);
+                        connection.readable(&mut context, EndpointClient(&mut router));
+                    }
+                    assert!(!connection.socket.inbound.is_empty(), "premise: {case}");
+                    let said = goaway_written(&mut connection, &mut context, &mut router);
+                    if said.is_some() {
+                        assert_eq!(said, SETTINGS_TIMEOUT, "{case}");
+                        cut_after = Some(after);
+                        break;
+                    }
+                }
+                assert_eq!(cut_after, Some(6000), "{case}");
+            }
+        }
+    }
+
+    /// A connection whose reads are paused at the deadline cannot look for the
+    /// acknowledgement. It keeps its pause, and is cut when the time for that read is over:
+    /// by its timer on a frontend, and by the next pass on both sides.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::read_before_settings_ack_timeout`, set no time
+    /// when the interest in reads is gone, and answer `true`.
+    #[test]
+    fn a_connection_whose_reads_are_paused_is_cut_soon_after_the_settings_deadline() {
+        let pool = make_pool_for_invariant_16();
+        let mut context = test_context(&pool);
+        let mut router = Router::new(Duration::from_secs(300), Duration::from_secs(300));
+        let sides = waiting_for_settings_ack(&pool, &mut context, &mut router);
+        let sent_at = context.now;
+        for mut connection in sides {
+            let case = format!("{:?}", connection.core.position);
+            connection.core.readiness.interest.remove(Ready::READABLE);
+            for (after, cut) in [(5000, None), (5999, None), (6000, SETTINGS_TIMEOUT)] {
+                context.now = sent_at + Duration::from_millis(after);
+                let said = goaway_written(&mut connection, &mut context, &mut router);
+                assert_eq!(said, cut, "after {after} ms: {case}");
+                let reads = connection.core.readiness.interest.is_readable();
+                assert!(cut.is_some() || !reads, "the pause ended: {case}");
+                if cut.is_none() && connection.core.position.is_server() {
+                    let end = sent_at + SETTINGS_ACK_TIMEOUT + SETTINGS_ACK_READ_TIME;
+                    assert_eq!(connection.core.poll_timeout(), Some(end));
+                }
             }
         }
     }

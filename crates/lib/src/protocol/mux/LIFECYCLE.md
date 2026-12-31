@@ -1872,12 +1872,19 @@ Two independent per-stream deadlines, both from
    backend that is due at the same time, and `Mux::timeout_inner` runs it before
    the 504 of the frontend timer too: a stream past its deadline is reset, not
    answered.
-2. Then that same call optionally fires `goaway(SettingsTimeout)` if the
-   SETTINGS ACK is overdue (`ConnectionH2::poll_read_target`, `h2.rs`) — before
-   any read is offered.
-3. Then `ConnectionH2::handle_read` consumes the frame / payload.
+2. Then that same call looks at the SETTINGS ACK deadline. The first pass that
+   finds it passed only opens one second in which to read what already waited
+   in the socket (`H2Shell::read_before_settings_ack_timeout`, `h2.rs`, which
+   `H2Shell::readable_inner` calls first). Past that second, the call fires
+   `goaway(SettingsTimeout)` before any read is offered.
+3. Then `ConnectionH2::handle_read` consumes the frame / payload. A read that
+   finds the socket empty while the ACK is overdue fires the same GOAWAY
+   (`ConnectionH2::input_ran_out`).
 4. `writable()` mirrors this check, via `flush_pending_control_frames`
-   (`ConnectionH2::flush_pending_control_frames`, `h2.rs`).
+   (`ConnectionH2::flush_pending_control_frames`, `h2.rs`), and
+   `H2Shell::writable_inner` opens that second first. So does the frontend
+   timer, which then asks for a pass (`Mux::needs_ready_pass`) and leaves the
+   idle deadline as it is: one that passes during that second waits for its end.
 5. If the frontend timer fires while streams are linked, the timeout logic in
    `Mux::timeout` (`mod.rs`) decides per-stream; backend timer fires independently.
 6. Loop budget (`MAX_LOOP_ITERATIONS = 10_000`, `mod.rs`) is a hard backstop

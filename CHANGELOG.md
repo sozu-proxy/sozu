@@ -38,6 +38,12 @@
 
 - **BREAKING (library API).** A `sozu_lib::metrics::MetricSocket` is made by `MetricSocket::connect_to`, and no longer from its two fields.
 
+<!-- changelog-slot:settings-ack-unread-in-the-socket -->
+
+### Fixed
+
+- Sōzu no longer ends an HTTP/2 connection with `GOAWAY(SETTINGS_TIMEOUT)` when the peer did acknowledge its SETTINGS in time. A worker that was held up for five seconds, for instance on a host short of CPU, checked the deadline before it read the acknowledgement that waited in the socket. It now reads the socket first, for a client as for a backend. A peer that sent nothing more is still cut at five seconds. One that never stops sending, or whose reads are paused, is cut one second after Sōzu first finds it late, and that second can also exceed the idle timeout of a client. Releases 2.0.0 to 2.3.8 are affected.
+
 <!-- changelog-slot:worker-leaves-on-an-oversized-order -->
 
 ### Changed

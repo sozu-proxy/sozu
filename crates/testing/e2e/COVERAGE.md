@@ -379,7 +379,10 @@ carried it (`ConnectionH2::poll_timeout`, answered by `Mux::timeout_inner`):
 `test_h2_settings_ack_timeout_goaways_the_frontend` still pokes with a PING
 every 500 ms past the budget, which exercises the read and write passes'
 half, and `test_h2_settings_ack_timeout_goaways_a_silent_frontend` sends
-nothing, which leaves the timer's. Check where a deadline is evaluated
+nothing, which leaves the timer's. An ACK that waited in the socket of a
+worker held up past the deadline does not show on the wire of these tests:
+`an_acknowledgement_of_the_settings_that_waited_in_the_socket_is_not_late`
+(`h2.rs`) injects the instant. Check where a deadline is evaluated
 before concluding it did not fire.
 
 ## Status assertions: what a HEADERS block can falsify

@@ -175,6 +175,10 @@ pub trait SocketHandler {
     fn bytes_sent(&self) -> Option<usize> {
         None
     }
+    /// Have the next [`Self::socket_read`] ask the kernel, whatever an earlier one
+    /// found. For a caller that reads without an event: a handler that remembers
+    /// an empty socket until the next event would answer from that memory.
+    fn forget_empty_socket(&mut self) {}
     /// Give up on what this handler still holds for its peer: from then on
     /// [`Self::socket_wants_write`] reports nothing to flush. Nothing to do
     /// for a handler that keeps nothing back.
@@ -958,8 +962,13 @@ impl RecvMemory {
         }
     }
 
-    fn event_delivered(&mut self, events: Ready) {
+    /// Forget what an earlier `recv` proved: an event may be on its way.
+    pub fn forget_empty_socket(&mut self) {
         self.drained = false;
+    }
+
+    fn event_delivered(&mut self, events: Ready) {
+        self.forget_empty_socket();
         if events.is_hup() || events.is_error() {
             self.hup_seen = true;
         }
@@ -1850,6 +1859,10 @@ impl SocketHandler for FrontRustls {
 
     fn bytes_sent(&self) -> Option<usize> {
         Some(self.bytes_sent)
+    }
+
+    fn forget_empty_socket(&mut self) {
+        self.recv_memory.forget_empty_socket();
     }
 
     fn discard_pending(&mut self) {

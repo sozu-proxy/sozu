@@ -95,6 +95,7 @@ ConnectionH2
  |                                         // total_rst_streams_queued (log only), max_pending
  |                                         // (bound on what is pending) and overflowed
  |-- settings_sent_at: Option<Instant>      // SETTINGS ACK timeout tracking
+ |-- settings_ack_read_until: Option<Instant> // end of the last read before that timeout
  |-- zero: GenericHttpStream                // Per-frame read landing zone: frame headers and
  |                                         // stream-0 payloads. Input only since #1604, and
  |                                         // not a HEADERS+CONTINUATION reassembly buffer —
@@ -333,7 +334,8 @@ share the ring's bound and eviction with reset streams. The refusals keep
 their own accounting: the flood-pressure, draining and
 `SETTINGS_MAX_CONCURRENT_STREAMS` refusals each count one glitch once the
 client acknowledged Sōzu's SETTINGS, and none before (bounded by
-`SETTINGS_ACK_TIMEOUT`, 5 s, past which the connection ends); a buffer-pool
+`SETTINGS_ACK_TIMEOUT`, 5 s, and the one second at most that a last read of
+the socket can take, past which the connection ends); a buffer-pool
 refusal counts nothing. Where a refusal counts a glitch, a client opening
 refused streams to spend their allowances meets the glitch budget first;
 where it does not, each refused HEADERS buys at most two more header blocks
@@ -669,7 +671,7 @@ must be attributed proportionally.
 
 A **free function**, not a method:
 
-```rust crates/lib/src/protocol/mux/h2.rs:474-482
+```rust crates/lib/src/protocol/mux/h2.rs:479-487
 fn distribute_overhead(
     metrics: &mut SessionMetrics,
     overhead_bin: &mut usize,
@@ -746,7 +748,7 @@ the free function directly rather than through the `&mut self` wrapper — a
 spelling choice, not a constraint, since the wrapper would credit the same
 shares at this site:
 
-```rust crates/lib/src/protocol/mux/h2.rs:5377-5390
+```rust crates/lib/src/protocol/mux/h2.rs:5447-5460
 let stream_bytes = (
     stream.metrics.bin + stream.metrics.backend_bin,
     stream.metrics.bout + stream.metrics.backend_bout,
@@ -772,7 +774,7 @@ This one keeps a line rather than a symbol: `generate_access_log` has four call
 sites in `h2.rs` and the paragraph below is about this call's arguments, not the
 method.
 
-```rust crates/lib/src/protocol/mux/h2.rs:5428-5434
+```rust crates/lib/src/protocol/mux/h2.rs:5498-5504
 let events = stream.generate_access_log(
     false,
     Some("H2::Complete"),
@@ -812,7 +814,7 @@ taken at the top of `H2WritePhase::Flush`'s post-flush tail
 (`ConnectionH2::poll_write_target`, `crates/lib/src/protocol/mux/h2.rs`) and passes `stream.linked_token()` straight
 out of it:
 
-```rust crates/lib/src/protocol/mux/h2.rs:3968-3969
+```rust crates/lib/src/protocol/mux/h2.rs:4037-4038
                         let (client_rtt, server_rtt) =
                             self.snapshot_rtts(endpoint, stream.linked_token());
 ```
@@ -1186,7 +1188,7 @@ frontend reads go away.
 
 ### readable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:10185-10189
+```rust crates/lib/src/protocol/mux/h2.rs:10267-10271
 pub fn readable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1376,7 +1378,7 @@ each CONTINUATION frame's payload has actually been read, not derived from a
 
 ### writable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:10372-10376
+```rust crates/lib/src/protocol/mux/h2.rs:10455-10459
 pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1471,8 +1473,21 @@ application frames, in order:
 2. **SETTINGS ACK timeout check**: If peer hasn't ACK'd within 5 seconds,
    sends GOAWAY(SETTINGS_TIMEOUT). On a frontend the deadline is also on the
    connection's timer (`ConnectionH2::poll_timeout`), so a client that stays
-   silent gets the same GOAWAY from `Mux::timeout_inner` through
-   `ConnectionH2::expire_settings_ack`.
+   silent gets the same GOAWAY.
+
+   A worker that was held up may find the deadline passed while the ACK waits
+   in the socket. So the first pass that finds it passed, be it a read, a write
+   or the timer, asks for a read (`H2Shell::read_before_settings_ack_timeout`).
+   That read may come without an event, so a TLS connection first forgets that
+   an earlier one found the socket empty (`RecvMemory::forget_empty_socket`).
+   The GOAWAY follows as soon as a read finds the socket empty
+   (`ConnectionH2::input_ran_out`): a silent peer gets no more time. That wait
+   lasts one second at most (`SETTINGS_ACK_READ_TIME`), for a peer that never
+   stops sending as for a connection whose reads are paused. Meanwhile the
+   timer of a frontend does not end it for being idle, so the idle timeout can
+   be exceeded by as much (`ConnectionH2::poll_timeout`). When it is over,
+   the next read or write pass sends the GOAWAY, or, on a frontend, the timer
+   through `ConnectionH2::expire_settings_ack`.
 3. **WINDOW_UPDATE frames**: `H2FlowControl::drain_window_updates_into`
    (`h2_flow_control.rs`) serializes every queued entry into room reserved at
    the end of the output queue and removes what it wrote — coalescing already
@@ -1890,7 +1905,7 @@ invariant 26 for why the trailing urgency buckets are the ones that suffer.
 
 ### flush_output_to_socket()
 
-```rust crates/lib/src/protocol/mux/h2.rs:9662
+```rust crates/lib/src/protocol/mux/h2.rs:9733
 fn flush_output_to_socket(&mut self) -> bool {
 ```
 
@@ -2147,7 +2162,7 @@ SETTINGS are acknowledged:
 
 On receiving a SETTINGS ACK from the peer:
 
-```rust crates/lib/src/protocol/mux/h2.rs:8116-8118
+```rust crates/lib/src/protocol/mux/h2.rs:8187-8189
 self.hpack.set_decoder_max_allowed_table_size(
     self.local_settings.settings_header_table_size as usize,
 );
@@ -2155,7 +2170,7 @@ self.hpack.set_decoder_max_allowed_table_size(
 
 On receiving the peer's own SETTINGS, in the `SETTINGS_HEADER_TABLE_SIZE` arm:
 
-```rust crates/lib/src/protocol/mux/h2.rs:8130-8136
+```rust crates/lib/src/protocol/mux/h2.rs:8201-8207
 parser::SETTINGS_HEADER_TABLE_SIZE => {
 // Cap to the configured maximum — a malicious peer can
 // advertise up to 4 GB to inflate HPACK encoder memory.
