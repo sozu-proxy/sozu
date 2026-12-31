@@ -44,6 +44,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "A worker that drains applies the orders about its listeners, and never listens again"
+tests = []
+gap = "The initial state forgot the listeners of a worker at its soft stop, so an order about one was reported as failed though the new workers had applied it. The tests of `draining_listener_tests`, `a_worker_that_leaves_is_not_asked_to_listen_nor_to_stop_listening`, `test_a_frontend_added_during_an_upgrade_is_taken_by_both_workers` and `test_h2_request_during_the_drain_follows_a_frontend_added_meanwhile` came with the fix. The simulation `main_process_simulation` asks for it since."
+
+[[behaviour]]
 name = "`close sessions` closes what its target names, and nothing else"
 tests = [
   "sozu_lib::session_target_tests::*",

@@ -1,7 +1,7 @@
 //! End-to-end tests for the soft-stop drain of TCP and WebSocket sessions
 //! (`drain_timeout_seconds`, sozu-proxy/sozu#1982).
 //!
-//! A soft stop takes the listeners away at once. A TCP session, or a
+//! A soft stop closes the listening sockets at once. A TCP session, or a
 //! WebSocket session on an HTTP or HTTPS listener, whose listener sets
 //! `drain_timeout_seconds` keeps forwarding both ways until a peer closes it
 //! or the deadline, counted from the soft stop, elapses
@@ -52,6 +52,8 @@ const BUDGET: Duration = Duration::from_secs(2);
 /// checked every 100 ms, this leaves room for a loaded host.
 const STOP_BUDGET: Duration = Duration::from_secs(3);
 
+const GET_REQUEST: &str = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+const OK_RESPONSE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong";
 const UPGRADE_REQUEST: &str = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
 const UPGRADE_RESPONSE: &str =
     "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
@@ -221,6 +223,18 @@ pub(super) fn reap(mut worker: Worker) -> bool {
         worker.hard_stop();
     }
     worker.wait_for_server_stop()
+}
+
+/// Give `order` to `worker`, and say whether it answers ok.
+pub(super) fn takes_order(worker: &mut Worker, order: RequestType) -> bool {
+    worker.send_proxy_request_type(order);
+    let expected_id = worker.command_id.last.to_owned();
+    while let Some(response) = worker.read_proxy_response() {
+        if response.id == expected_id {
+            return response.status == ResponseStatus::Ok as i32;
+        }
+    }
+    false
 }
 
 fn verdict(passed: bool) -> State {
@@ -587,6 +601,97 @@ fn test_upgrade_drains_the_old_worker_tcp_session() {
             "worker upgrade: the old worker keeps forwarding its TCP session while the new one \
              serves new connections, and stops once that session closes",
             try_upgrade_drains_a_tcp_session,
+        ),
+        State::Success,
+    );
+}
+
+// =========================================================================
+// Orders to a worker that drains
+// =========================================================================
+
+/// An upgrade while a backend prepares its response: the old worker stays until
+/// that response is sent. The main process gives each order to both workers, and
+/// reports a failure when one of them refuses it.
+fn try_frontend_added_during_an_upgrade() -> State {
+    let front_address = create_local_address();
+    let (config, listeners, state) = Worker::empty_config();
+    let (mut old_worker, mut backends) = setup_sync_test(
+        "DRAIN-ORDERS-OLD",
+        config,
+        listeners,
+        state,
+        front_address,
+        1,
+        false,
+    );
+    let mut backend = backends.pop().expect("setup_sync_test returns one backend");
+    backend.set_response(OK_RESPONSE);
+    backend.connect();
+    let mut client = Client::new("IN-FLIGHT", front_address, GET_REQUEST);
+    client.connect();
+    client.send();
+    if !backend.accept(0) || backend.receive(0).is_none() {
+        reap(old_worker);
+        return State::Undecided;
+    }
+
+    let mut new_worker = old_worker.upgrade("DRAIN-ORDERS-NEW");
+    let draining = gauge_reaches(&mut old_worker, LIVE, 0);
+    let added = RequestType::AddHttpFrontend(RequestHttpFrontend {
+        hostname: "added.example".to_owned(),
+        ..Worker::default_http_frontend("cluster_0", front_address)
+    });
+    let old_takes_it = takes_order(&mut old_worker, added.to_owned());
+    let new_takes_it = takes_order(&mut new_worker, added);
+
+    let answered = backend.send(0).is_some() && {
+        let front = client.stream.as_mut().expect("the client is connected");
+        read_until_contains(front, "\r\n\r\npong", BUDGET)
+    };
+    let old_stopped = stops_within(&old_worker, STOP_BUDGET);
+    let old_joined = reap(old_worker);
+
+    let request = GET_REQUEST.replace("localhost", "added.example");
+    let mut new_client = Client::new("ADDED", front_address, request);
+    new_client.connect();
+    new_client.send();
+    let served = backend.accept(1)
+        && backend.receive(1).is_some()
+        && backend.send(1).is_some()
+        && read_until_contains(
+            new_client.stream.as_mut().expect("the client is connected"),
+            "\r\n\r\npong",
+            BUDGET,
+        );
+    new_worker.soft_stop();
+    let new_joined = reap(new_worker);
+
+    println!(
+        "draining: {draining}, old takes it: {old_takes_it}, new takes it: {new_takes_it}, \
+         answered: {answered}, old stopped: {old_stopped}, old joined: {old_joined}, \
+         served: {served}, new joined: {new_joined}"
+    );
+    verdict(
+        draining
+            && old_takes_it
+            && new_takes_it
+            && answered
+            && old_stopped
+            && old_joined
+            && served
+            && new_joined,
+    )
+}
+
+#[test]
+fn test_a_frontend_added_during_an_upgrade_is_taken_by_both_workers() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "a frontend added while the old worker finishes a response is taken by both \
+             workers, and the response is whole",
+            try_frontend_added_during_an_upgrade,
         ),
         State::Success,
     );

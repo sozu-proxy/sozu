@@ -1485,9 +1485,14 @@ impl<N: UdpNetwork> UdpProxy<N> {
                     session.borrow_mut().close_all_flows(now);
                 }
                 self.listener_sessions.clear();
-                let listeners = std::mem::take(&mut self.listeners);
-                for l in listeners.values() {
-                    l.borrow_mut()
+                // The listeners stay, for the orders that name them until the
+                // worker leaves. Their sockets do not, nor does one parked by a
+                // failed activation, which is bound too.
+                for listener in self.listeners.values() {
+                    let mut listener = listener.borrow_mut();
+                    listener.active = false;
+                    listener.parked_socket = None;
+                    listener
                         .socket
                         .take()
                         .map(|mut sock| self.network.deregister_datagram(&mut sock));
@@ -5419,6 +5424,43 @@ mod activation_abandon_tests {
             proxy.inherited_socket_fate(&key),
             InheritedSocketFate::Refused
         );
+    }
+
+    /// A soft stop keeps the listener, and must still close a socket that a failed
+    /// activation left parked on it: it is bound, so the kernel would go on queueing
+    /// datagrams that this worker never reads.
+    ///
+    /// To SEE THIS RED: in the `SoftStop` arm of `UdpProxy::notify`, delete
+    /// `listener.parked_socket = None;`. The address is then still in use.
+    #[test]
+    fn a_soft_stop_closes_a_parked_socket() {
+        use sozu_command::proto::command::SoftStop;
+
+        let (mut proxy, address, key) = proxy_with_a_listener();
+        let inherited =
+            udp_bind(address.into(), None).expect("could not bind the inherited socket");
+        proxy
+            .activate_listener(&key, Some(inherited))
+            .expect("could not activate the listener on the inherited socket");
+        proxy
+            .abandon_activation(&key)
+            .expect("an active listener can be taken back");
+        assert!(
+            StdUdpSocket::bind(SocketAddr::from(address)).is_err(),
+            "the parked socket must hold the address before the stop"
+        );
+
+        proxy.notify(WorkerRequest {
+            id: "test-soft-stop".to_owned(),
+            content: RequestType::SoftStop(SoftStop {}).into(),
+        });
+
+        assert!(
+            proxy.listeners.contains_key(&Token(0)),
+            "a soft stop must keep the listener"
+        );
+        StdUdpSocket::bind(SocketAddr::from(address))
+            .expect("a soft stop must close the parked socket");
     }
 
     /// An inherited socket has already left the SCM table, so an abandoned

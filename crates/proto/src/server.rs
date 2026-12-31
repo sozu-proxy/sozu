@@ -2558,20 +2558,14 @@ impl<R: Runtime> Worker<R> {
                 // `base_sessions_count` counts those reserved slots, so it is
                 // lowered only where a slot is released, below. An address the
                 // proxy does not hold has no slot to release: a listener this
-                // worker refused to add, or one a soft stop already dropped
-                // from the proxy's map, whose slot stays in the slab until the
-                // worker exits. Lowering the count for it would put the count
-                // under the slots still in the slab, and the soft-stop exit
-                // test (`slab.len() <= base_sessions_count`) could never hold
-                // again.
+                // worker refused to add, or one it removed already. Lowering
+                // the count for it would put the count under the slots still in
+                // the slab, and the soft-stop exit test
+                // (`slab.len() <= base_sessions_count`) could never hold again.
                 let address = remove.listener_key();
-                let listen_token = match listener_type {
-                    Ok(ListenerType::Http) => self.http.borrow().listener_token(&address),
-                    Ok(ListenerType::Https) => self.https.borrow().listener_token(&address),
-                    Ok(ListenerType::Tcp) => self.tcp.borrow().listener_token(&address),
-                    Ok(ListenerType::Udp) => self.udp.borrow().listener_token(&address),
-                    Err(_) => None,
-                };
+                let listen_token = listener_type
+                    .ok()
+                    .and_then(|proxy| self.listener_token(proxy, &address));
                 let response = match listener_type {
                     Ok(ListenerType::Http) => self.http.borrow_mut().notify(request),
                     Ok(ListenerType::Https) => self.https.borrow_mut().notify(request),
@@ -3228,15 +3222,13 @@ impl<R: Runtime> Worker<R> {
         let address = activate.listener_key();
 
         // A soft stop is terminal: the worker leaves once its last session is
-        // gone. The main process scatters listener orders to a `Stopping`
-        // worker like to the others, and the soft stop emptied every proxy's
-        // listener map, so an `AddListener` for a new address is accepted here.
-        // Activating it would bind a fresh `SO_REUSEPORT` socket: the kernel
+        // gone. Until then it keeps its listeners and accepts new ones.
+        // Activating one would bind a fresh `SO_REUSEPORT` socket: the kernel
         // would hand this worker a share of the address's new connections and
         // the same turn's `shut_down_sessions` would close each one before a
         // byte is read. Refuse before anything is bound or taken from the SCM
         // table; the address stays served by the workers that are not draining.
-        // The listener the worker added stays inactive in its slab slot, which
+        // The listener stays inactive in its slab slot, which
         // `base_sessions_count` already counts, so the drain still ends.
         if self.shutting_down.is_some() {
             return worker_response_error(
@@ -3496,6 +3488,16 @@ impl<R: Runtime> Worker<R> {
             );
         }
         worker_response_error(req_id, reason)
+    }
+
+    /// The token of the listener that the proxy of `proxy` holds at `address`.
+    fn listener_token(&self, proxy: ListenerType, address: &ListenerKey) -> Option<Token> {
+        match proxy {
+            ListenerType::Http => self.http.borrow().listener_token(address),
+            ListenerType::Https => self.https.borrow().listener_token(address),
+            ListenerType::Tcp => self.tcp.borrow().listener_token(address),
+            ListenerType::Udp => self.udp.borrow().listener_token(address),
+        }
     }
 
     fn notify_deactivate_listener(
@@ -4113,6 +4115,9 @@ impl<R: Runtime> Worker<R> {
             } = match step {
                 // Dropping the socket closes the connection.
                 Step::Expire(_) | Step::Refuse(_) => continue,
+                // A stopping worker takes no new client: one accepted before the soft
+                // stop, and still without a session, is closed too.
+                Step::Create(_) if self.shutting_down.is_some() => continue,
                 Step::Evict(tokens) => {
                     self.shut_down_sessions_by_frontend_tokens(tokens);
                     continue;
@@ -6268,7 +6273,7 @@ mod soft_stop_drain_tests {
         }
     }
 
-    fn insert_pipe(
+    pub(super) fn insert_pipe(
         server: &Server,
         kind: DrainedSession,
         drain_timeout: Option<Duration>,
@@ -7606,8 +7611,8 @@ mod listener_lifecycle_tests {
     /// `base_sessions_count` counts the slab slots that are not client
     /// sessions, so it may only fall when a slot is actually released. A
     /// `RemoveListener` for an address the proxy does not know (a listener the
-    /// worker refused to add, or one a soft stop already dropped from the
-    /// proxy's map) releases no slot, and must leave the count where it was.
+    /// worker refused to add, or one it removed already) releases no slot, and
+    /// must leave the count where it was.
     ///
     /// To SEE THIS RED: in the `RemoveListener` arm of `Worker::notify_proxys`,
     /// move `self.base_sessions_count -= 1;` out of the
@@ -7644,20 +7649,16 @@ mod listener_lifecycle_tests {
     }
 
     /// The soft-stop exit test is `slab.len() <= base_sessions_count`. A soft
-    /// stop empties every proxy's listener map but leaves the listener slots in
-    /// the slab, and `ListenSession::shutting_down` never closes them, so the
-    /// worker leaves the drain only through that count. A `RemoveListener` that
-    /// reaches the draining worker after the stop (an untargeted scatter does)
-    /// finds no listener to release, and must not lower the count under the
-    /// slots that are still there: the worker would then never answer the
-    /// `SoftStop` it was given.
+    /// stop leaves the listeners and their slots, and
+    /// `ListenSession::shutting_down` never closes them, so the worker leaves
+    /// the drain only through that count. A `RemoveListener` that reaches the
+    /// draining worker after the stop (an untargeted scatter does) must not
+    /// lower the count under the slots that are still there: the worker would
+    /// then never answer the `SoftStop` it was given.
     ///
     /// To SEE THIS RED: in the `RemoveListener` arm of `Worker::notify_proxys`,
-    /// move `self.base_sessions_count -= 1;` out of the
-    /// `if let Some(token) = listen_token` block to just before
-    /// `let address = remove.listener_key();`, as it was before the fix. The
-    /// assertion then fails with "a draining worker holding no client session
-    /// must finish its soft stop".
+    /// delete the call of `remove_listener_slot`. The assertion then fails with
+    /// "a draining worker holding no client session must finish its soft stop".
     #[test]
     fn a_remove_listener_after_a_soft_stop_does_not_stall_the_drain() {
         let mut server = bare_server();
@@ -7693,12 +7694,11 @@ mod listener_lifecycle_tests {
 
     /// A soft stop is terminal: the worker stops accepting and leaves once the
     /// last session is gone (`doc/lifetime_of_a_session.md`, soft stop). The
-    /// main process scatters `AddListener` / `ActivateListener` to `Stopping`
-    /// workers too, and the soft stop emptied the proxy's listener map, so a
-    /// listener added for a NEW address during the drain is accepted and
-    /// activated: it binds a fresh `SO_REUSEPORT` socket and registers it, the
-    /// kernel hands the draining worker a share of the new connections, and
-    /// the same turn's `shut_down_sessions` closes each one before a byte is
+    /// main process scatters `AddListener` to `Stopping` workers too, and
+    /// `ActivateListener` when they all stop. Activating a listener added for a
+    /// NEW address during the drain would bind a fresh `SO_REUSEPORT` socket: the
+    /// kernel would hand the draining worker a share of the new connections, and
+    /// the same turn's `shut_down_sessions` would close each one before a byte is
     /// read. A draining worker must refuse to bring a listener back, so the
     /// address must not be reachable afterwards.
     ///
@@ -8592,6 +8592,656 @@ mod listener_lifecycle_tests {
             threshold,
             "the listener must leave the session slots, and so the gate, where they were"
         );
+    }
+}
+
+/// The main process keeps sending configuration orders to a worker that is
+/// draining. The soft stop closes the listening sockets of that worker and
+/// keeps its listeners, so an order about one is applied and answered like on
+/// any other worker, and no order gives the worker a socket again.
+#[cfg(test)]
+mod draining_listener_tests {
+    use std::io::{ErrorKind, Read};
+
+    use sozu_command::{
+        config::ListenerBuilder,
+        proto::command::{
+            ActivateListener, AddCertificate, CertificateAndKey, CloseSessions, DeactivateListener,
+            HealthCheckConfig, ListenerType, PathRule, RemoveCertificate, RemoveListener,
+            ReplaceCertificate, ReplaceHttpFrontend, RequestHttpFrontend, RequestTcpFrontend,
+            RequestUdpFrontend, RulePosition, SetHealthCheck, SetMetricDetail, SocketAddress,
+            SoftStop,
+        },
+    };
+
+    use super::{listener_lifecycle_tests::bare_server, soft_stop_drain_tests::insert_pipe, *};
+    use crate::{L7ListenerHandler, protocol::http::parser::Method, testing::provide_port};
+
+    const PROTOCOLS: [ListenerType; 4] = [
+        ListenerType::Http,
+        ListenerType::Https,
+        ListenerType::Tcp,
+        ListenerType::Udp,
+    ];
+
+    /// Give `order` to the worker as the main process does, and return its answer.
+    #[track_caller]
+    fn ask(server: &mut Server, order: RequestType) -> WorkerResponse {
+        server.notify(WorkerRequest {
+            id: "test-order".to_owned(),
+            content: order.into(),
+        });
+        let mut answers: Vec<WorkerResponse> = QUEUE.with(|queue| {
+            queue
+                .borrow_mut()
+                .drain(..)
+                .filter(|answer| answer.id == "test-order")
+                .collect()
+        });
+        assert_eq!(answers.len(), 1, "one answer per order: {answers:?}");
+        answers.remove(0)
+    }
+
+    #[track_caller]
+    fn accepted(server: &mut Server, order: RequestType) {
+        let answer = ask(server, order.to_owned());
+        assert_eq!(
+            answer.status,
+            ResponseStatus::Ok as i32,
+            "{order:?} must be answered ok: {answer:?}"
+        );
+    }
+
+    fn add_listener_order(proxy: ListenerType, address: SocketAddress) -> RequestType {
+        match proxy {
+            ListenerType::Http => RequestType::AddHttpListener(
+                ListenerBuilder::new_http(address).to_http(None).unwrap(),
+            ),
+            ListenerType::Https => RequestType::AddHttpsListener(
+                ListenerBuilder::new_https(address).to_tls(None).unwrap(),
+            ),
+            ListenerType::Tcp => {
+                RequestType::AddTcpListener(ListenerBuilder::new_tcp(address).to_tcp(None).unwrap())
+            }
+            ListenerType::Udp => {
+                RequestType::AddUdpListener(ListenerBuilder::new_udp(address).to_udp(None).unwrap())
+            }
+        }
+    }
+
+    fn patch_order(proxy: ListenerType, address: SocketAddress) -> RequestType {
+        match proxy {
+            ListenerType::Http => RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
+                address,
+                drain_timeout_seconds: Some(42),
+                ..Default::default()
+            }),
+            ListenerType::Https => RequestType::UpdateHttpsListener(UpdateHttpsListenerConfig {
+                address,
+                drain_timeout_seconds: Some(42),
+                ..Default::default()
+            }),
+            ListenerType::Tcp => RequestType::UpdateTcpListener(UpdateTcpListenerConfig {
+                address,
+                drain_timeout_seconds: Some(42),
+                ..Default::default()
+            }),
+            ListenerType::Udp => RequestType::UpdateUdpListener(UpdateUdpListenerConfig {
+                address,
+                front_timeout: Some(42),
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn activate_order(proxy: ListenerType, address: SocketAddress) -> RequestType {
+        RequestType::ActivateListener(ActivateListener {
+            interface: None,
+            address,
+            proxy: proxy as i32,
+            from_scm: false,
+        })
+    }
+
+    fn deactivate_order(proxy: ListenerType, address: SocketAddress) -> RequestType {
+        RequestType::DeactivateListener(DeactivateListener {
+            interface: None,
+            address,
+            proxy: proxy as i32,
+            to_scm: false,
+        })
+    }
+
+    fn remove_order(proxy: ListenerType, address: SocketAddress) -> RequestType {
+        RequestType::RemoveListener(RemoveListener {
+            interface: None,
+            address,
+            proxy: proxy as i32,
+        })
+    }
+
+    fn listener_token(
+        server: &Server,
+        proxy: ListenerType,
+        address: SocketAddress,
+    ) -> Option<Token> {
+        server.listener_token(proxy, &address.into())
+    }
+
+    /// Whether anything of this worker is still bound to `address`. A socket
+    /// that sets no `SO_REUSEPORT` cannot bind a UDP address that is taken, and
+    /// the port reservation of the tests never listens on the TCP one.
+    fn is_bound(proxy: ListenerType, address: SocketAddress) -> bool {
+        let address: SocketAddr = address.into();
+        match proxy {
+            ListenerType::Udp => std::net::UdpSocket::bind(address).is_err(),
+            _ => std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok(),
+        }
+    }
+
+    fn order_soft_stop(server: &mut Server) {
+        server.shutting_down = Some("test-soft-stop".to_owned());
+        server.soft_stop_at = Some(Instant::now());
+        let entries = server.sessions.borrow().slab.len();
+        server.last_sessions_len = entries;
+        server.notify_proxys(WorkerRequest {
+            id: "test-soft-stop".to_owned(),
+            content: RequestType::SoftStop(SoftStop {}).into(),
+        });
+    }
+
+    /// A worker that served `proxy` at the returned address, and drains one
+    /// session after its soft stop.
+    fn draining_worker(proxy: ListenerType) -> (Server, SocketAddress, Token) {
+        let mut server = bare_server();
+        let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        accepted(&mut server, add_listener_order(proxy, address));
+        accepted(&mut server, activate_order(proxy, address));
+        assert!(is_bound(proxy, address), "premise: the listener is active");
+        let (session, _) = insert_pipe(
+            &server,
+            DrainedSession::Tcp,
+            Some(Duration::from_secs(3600)),
+        );
+        order_soft_stop(&mut server);
+        assert!(
+            !server.shut_down_sessions(),
+            "premise: a session holds the soft stop open"
+        );
+        assert!(!is_bound(proxy, address), "the soft stop closes the socket");
+        (server, address, session)
+    }
+
+    /// The last session of `server` ends: the worker must answer its soft stop.
+    #[track_caller]
+    fn assert_the_drain_ends(server: &mut Server, session: Token) {
+        assert!(!server.shut_down_sessions(), "a session is still open");
+        server.shut_down_sessions_by_frontend_tokens(HashSet::from([session]));
+        assert!(
+            server.shut_down_sessions(),
+            "the drain must end with the last session: slab.len() = {}, base_sessions_count = {}",
+            server.sessions.borrow().slab.len(),
+            server.base_sessions_count
+        );
+    }
+
+    fn http_front(address: SocketAddress, cluster_id: &str) -> RequestHttpFrontend {
+        RequestHttpFrontend {
+            cluster_id: Some(cluster_id.to_owned()),
+            address,
+            hostname: "drain.example".to_owned(),
+            path: PathRule::prefix("/".to_owned()),
+            position: RulePosition::Tree as i32,
+            ..Default::default()
+        }
+    }
+
+    /// The cluster that `listener` gives a request of the frontend above.
+    fn route<L: L7ListenerHandler>(listener: &Rc<RefCell<L>>) -> Option<String> {
+        listener
+            .borrow()
+            .frontend_from_request(
+                "drain.example",
+                "/",
+                &Method::Get,
+                &crate::router::NoHeaders,
+            )
+            .ok()?
+            .cluster_id
+            .map(|cluster_id| cluster_id.to_string())
+    }
+
+    /// The frontends change under the listener that the open sessions hold, so
+    /// a request that is not routed yet follows them.
+    ///
+    /// To SEE THIS RED: clear `listeners` in `HttpProxy::soft_stop`. The patch
+    /// is then answered "found no listener at".
+    #[test]
+    fn a_draining_worker_applies_the_orders_about_its_http_listener() {
+        let (mut server, address, session) = draining_worker(ListenerType::Http);
+        accepted(&mut server, patch_order(ListenerType::Http, address));
+        accepted(
+            &mut server,
+            RequestType::AddHttpFrontend(http_front(address, "first")),
+        );
+        let token = listener_token(&server, ListenerType::Http, address).unwrap();
+        let listener = server.http.borrow().get_listener(&token).unwrap();
+        assert_eq!(
+            listener.borrow().drain_timeout(),
+            Some(Duration::from_secs(42))
+        );
+        assert_eq!(route(&listener).as_deref(), Some("first"));
+
+        accepted(
+            &mut server,
+            RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend {
+                frontend: http_front(address, "second"),
+                current_cluster_id: Some("first".to_owned()),
+            }),
+        );
+        assert_eq!(route(&listener).as_deref(), Some("second"));
+
+        accepted(
+            &mut server,
+            RequestType::RemoveHttpFrontend(http_front(address, "second")),
+        );
+        assert_eq!(route(&listener), None);
+        assert_the_drain_ends(&mut server, session);
+    }
+
+    /// As for HTTP, and the certificates, which name a listener too.
+    ///
+    /// To SEE THIS RED: clear `listeners` in `HttpsProxy::soft_stop`.
+    #[test]
+    fn a_draining_worker_applies_the_orders_about_its_https_listener() {
+        let (mut server, address, session) = draining_worker(ListenerType::Https);
+        accepted(&mut server, patch_order(ListenerType::Https, address));
+        accepted(
+            &mut server,
+            RequestType::AddHttpsFrontend(http_front(address, "first")),
+        );
+        let token = listener_token(&server, ListenerType::Https, address).unwrap();
+        let listener = server.https.borrow().get_listener(&token).unwrap();
+        assert_eq!(
+            listener.borrow().drain_timeout(),
+            Some(Duration::from_secs(42))
+        );
+        assert_eq!(route(&listener).as_deref(), Some("first"));
+
+        accepted(
+            &mut server,
+            RequestType::ReplaceHttpsFrontend(ReplaceHttpFrontend {
+                frontend: http_front(address, "second"),
+                current_cluster_id: Some("first".to_owned()),
+            }),
+        );
+        assert_eq!(route(&listener).as_deref(), Some("second"));
+
+        accepted(
+            &mut server,
+            RequestType::RemoveHttpsFrontend(http_front(address, "second")),
+        );
+        assert_eq!(route(&listener), None);
+        accepted(
+            &mut server,
+            RequestType::AddCertificate(AddCertificate {
+                address,
+                certificate: CertificateAndKey {
+                    certificate: include_str!("../assets/local-certificate.pem").to_owned(),
+                    key: include_str!("../assets/local-key.pem").to_owned(),
+                    ..Default::default()
+                },
+                expired_at: None,
+            }),
+        );
+        assert_the_drain_ends(&mut server, session);
+    }
+
+    /// To SEE THIS RED: clear `listeners` in the `SoftStop` arm of
+    /// `TcpProxy::notify`.
+    #[test]
+    fn a_draining_worker_applies_the_orders_about_its_tcp_listener() {
+        let (mut server, address, session) = draining_worker(ListenerType::Tcp);
+        let front = RequestTcpFrontend {
+            cluster_id: "first".to_owned(),
+            address,
+            ..Default::default()
+        };
+        accepted(&mut server, patch_order(ListenerType::Tcp, address));
+        accepted(&mut server, RequestType::AddTcpFrontend(front.to_owned()));
+        assert_eq!(
+            server
+                .tcp
+                .borrow()
+                .listener_cluster(&address.into())
+                .as_deref(),
+            Some("first")
+        );
+
+        accepted(&mut server, RequestType::RemoveTcpFrontend(front));
+        assert_eq!(server.tcp.borrow().listener_cluster(&address.into()), None);
+        assert_the_drain_ends(&mut server, session);
+    }
+
+    /// The flows of a UDP listener are closed by the soft stop and its flow
+    /// manager admits no other, whatever an order changes in its settings.
+    ///
+    /// To SEE THIS RED: in the `SoftStop` arm of `UdpProxy::notify`, take the
+    /// listeners out of the map, as the `HardStop` arm does.
+    #[test]
+    fn a_draining_worker_applies_the_orders_about_its_udp_listener() {
+        let (mut server, address, session) = draining_worker(ListenerType::Udp);
+        let front = RequestUdpFrontend {
+            cluster_id: "first".to_owned(),
+            address,
+            ..Default::default()
+        };
+        accepted(&mut server, patch_order(ListenerType::Udp, address));
+        accepted(&mut server, RequestType::AddUdpFrontend(front.to_owned()));
+        assert_eq!(
+            server
+                .udp
+                .borrow()
+                .listener_cluster(&address.into())
+                .as_deref(),
+            Some("first")
+        );
+        let token = listener_token(&server, ListenerType::Udp, address).unwrap();
+        let manager = server.udp.borrow().manager(token).unwrap();
+        assert!(
+            manager.borrow().is_draining(),
+            "an order must not let a new flow in"
+        );
+
+        accepted(&mut server, RequestType::RemoveUdpFrontend(front));
+        assert_eq!(server.udp.borrow().listener_cluster(&address.into()), None);
+        assert_the_drain_ends(&mut server, session);
+    }
+
+    /// `RemoveListener` finds the listener, so it releases its slot and counts
+    /// it out once. A second one finds nothing and leaves both alone, even when
+    /// the slab has given the slot to someone else since.
+    ///
+    /// To SEE THIS RED: clear the listeners in any of the four soft stops.
+    #[test]
+    fn a_listener_removed_during_the_drain_gives_its_slot_back_once() {
+        for proxy in PROTOCOLS {
+            let (mut server, address, session) = draining_worker(proxy);
+            let slab_len = server.sessions.borrow().slab.len();
+            let base_sessions_count = server.base_sessions_count;
+            let token = listener_token(&server, proxy, address)
+                .unwrap_or_else(|| panic!("a draining worker keeps its {proxy:?} listener"));
+
+            accepted(&mut server, remove_order(proxy, address));
+            assert!(!server.sessions.borrow().slab.contains(token.0));
+            assert_eq!(server.sessions.borrow().slab.len(), slab_len - 1);
+            assert_eq!(server.base_sessions_count, base_sessions_count - 1);
+
+            // The slab gives the slot to the next session, here a backend connection.
+            let (reused, _) = insert_pipe(
+                &server,
+                DrainedSession::Tcp,
+                Some(Duration::from_secs(3600)),
+            );
+            assert_eq!(reused, token, "premise: the slab gives the freed key first");
+            ask(&mut server, remove_order(proxy, address));
+            assert!(server.sessions.borrow().slab.contains(reused.0));
+            assert_eq!(server.base_sessions_count, base_sessions_count - 1);
+
+            server.shut_down_sessions_by_frontend_tokens(HashSet::from([reused]));
+            assert_the_drain_ends(&mut server, session);
+        }
+    }
+
+    /// Whatever is ordered about its listeners, a draining worker takes no
+    /// client: the kernel would give it a share of those of the workers that
+    /// replace it.
+    ///
+    /// To SEE THIS RED: remove the `shutting_down` guard of
+    /// `Worker::notify_activate_listener`.
+    #[test]
+    fn no_order_gives_a_draining_worker_a_listening_socket() {
+        for proxy in PROTOCOLS {
+            let (mut server, address, session) = draining_worker(proxy);
+            for order in [
+                patch_order(proxy, address),
+                activate_order(proxy, address),
+                deactivate_order(proxy, address),
+                activate_order(proxy, address),
+                remove_order(proxy, address),
+                add_listener_order(proxy, address),
+                activate_order(proxy, address),
+            ] {
+                let is_refused = matches!(
+                    order,
+                    RequestType::ActivateListener(_) | RequestType::DeactivateListener(_)
+                );
+                let answer = ask(&mut server, order.to_owned());
+                assert_eq!(
+                    answer.status == ResponseStatus::Failure as i32,
+                    is_refused,
+                    "{order:?}: {answer:?}"
+                );
+                assert!(!is_bound(proxy, address), "{order:?} opened a socket");
+                assert_eq!(
+                    server.active_listener_fds(),
+                    Listeners::default(),
+                    "{order:?} left a socket to hand over"
+                );
+            }
+            assert_the_drain_ends(&mut server, session);
+        }
+    }
+
+    /// Every kind of order that a client has the main process send to all the workers.
+    /// They succeed on a worker that has an active listener for `proxy` at `address`.
+    fn orders_about(proxy: ListenerType, address: SocketAddress) -> Vec<RequestType> {
+        let cluster = || Cluster {
+            cluster_id: "first".to_owned(),
+            ..Default::default()
+        };
+        let backend = AddBackend {
+            cluster_id: "first".to_owned(),
+            backend_id: "first-0".to_owned(),
+            address: SocketAddress::new_v4(127, 0, 0, 1, 1),
+            ..Default::default()
+        };
+        let http = http_front(address, "first");
+        let replacement = ReplaceHttpFrontend {
+            frontend: http.to_owned(),
+            current_cluster_id: Some("first".to_owned()),
+        };
+        let tcp = RequestTcpFrontend {
+            cluster_id: "first".to_owned(),
+            address,
+            ..Default::default()
+        };
+        let udp = RequestUdpFrontend {
+            cluster_id: "first".to_owned(),
+            address,
+            ..Default::default()
+        };
+        let certificate = CertificateAndKey {
+            certificate: include_str!("../assets/local-certificate.pem").to_owned(),
+            key: include_str!("../assets/local-key.pem").to_owned(),
+            ..Default::default()
+        };
+        let fingerprint =
+            sozu_command::certificate::calculate_fingerprint(certificate.certificate.as_bytes())
+                .map(hex::encode)
+                .unwrap();
+        let mut orders = vec![
+            RequestType::AddCluster(cluster()),
+            RequestType::SetHealthCheck(SetHealthCheck {
+                cluster_id: "first".to_owned(),
+                config: HealthCheckConfig {
+                    uri: "/".to_owned(),
+                    interval: 10,
+                    timeout: 5,
+                    healthy_threshold: 3,
+                    unhealthy_threshold: 3,
+                    ..Default::default()
+                },
+            }),
+            RequestType::RemoveHealthCheck("first".to_owned()),
+            RequestType::AddBackend(backend.to_owned()),
+            RequestType::RemoveBackend(RemoveBackend {
+                cluster_id: backend.cluster_id.to_owned(),
+                backend_id: backend.backend_id.to_owned(),
+                address: backend.address,
+            }),
+            RequestType::SetMaxConnectionsPerIp(10),
+            RequestType::SetMaxConnectionsPerSubnet(10),
+            RequestType::SetMaxConnectionAttempts(3),
+            RequestType::ConfigureMetrics(MetricsConfiguration::Enabled as i32),
+            RequestType::SetMetricDetail(SetMetricDetail {
+                client_id: "top".to_owned(),
+                detail: Some(MetricDetail::DetailBackend as i32),
+                ..Default::default()
+            }),
+            RequestType::Logging("info".to_owned()),
+            patch_order(proxy, address),
+        ];
+        orders.extend(match proxy {
+            ListenerType::Http => vec![
+                RequestType::AddHttpFrontend(http.to_owned()),
+                RequestType::ReplaceHttpFrontend(replacement),
+                RequestType::RemoveHttpFrontend(http.to_owned()),
+                RequestType::AddHttpFrontend(http),
+            ],
+            ListenerType::Https => vec![
+                RequestType::AddHttpsFrontend(http.to_owned()),
+                RequestType::ReplaceHttpsFrontend(replacement),
+                RequestType::RemoveHttpsFrontend(http.to_owned()),
+                RequestType::AddHttpsFrontend(http),
+                RequestType::AddCertificate(AddCertificate {
+                    address,
+                    certificate: certificate.to_owned(),
+                    expired_at: None,
+                }),
+                RequestType::ReplaceCertificate(ReplaceCertificate {
+                    address,
+                    new_certificate: certificate,
+                    old_fingerprint: fingerprint.to_owned(),
+                    new_expired_at: None,
+                }),
+                RequestType::RemoveCertificate(RemoveCertificate {
+                    address,
+                    fingerprint,
+                }),
+            ],
+            ListenerType::Tcp => vec![
+                RequestType::AddTcpFrontend(tcp.to_owned()),
+                RequestType::RemoveTcpFrontend(tcp.to_owned()),
+                RequestType::AddTcpFrontend(tcp),
+            ],
+            ListenerType::Udp => vec![
+                RequestType::AddUdpFrontend(udp.to_owned()),
+                RequestType::RemoveUdpFrontend(udp.to_owned()),
+                RequestType::AddUdpFrontend(udp),
+            ],
+        });
+        // The cluster takes its last frontend with it.
+        orders.extend([
+            RequestType::RemoveCluster("first".to_owned()),
+            deactivate_order(proxy, address),
+            activate_order(proxy, address),
+            remove_order(proxy, address),
+            add_listener_order(proxy, address),
+            RequestType::CloseSessions(CloseSessions {
+                cluster_id: "first".to_owned(),
+                ..Default::default()
+            }),
+        ]);
+        orders
+    }
+
+    /// The main process tells a client that its order failed as soon as one worker refuses
+    /// it, and asks the one that leaves too. That one refuses what is about its listening
+    /// sockets, which the main process does not ask it (`Server::scatter_on`,
+    /// `crates/bin/src/command/server.rs`), and nothing else.
+    ///
+    /// To SEE THIS RED: clear the listeners in any of the four soft stops.
+    #[test]
+    fn a_draining_worker_only_refuses_what_is_about_its_sockets() {
+        for proxy in PROTOCOLS {
+            let (mut draining, address, _) = draining_worker(proxy);
+            let mut serving = bare_server();
+            accepted(&mut serving, add_listener_order(proxy, address));
+            accepted(&mut serving, activate_order(proxy, address));
+            for order in orders_about(proxy, address) {
+                accepted(&mut serving, order.to_owned());
+                let is_about_socket = matches!(
+                    order,
+                    RequestType::ActivateListener(_) | RequestType::DeactivateListener(_)
+                );
+                let answer = ask(&mut draining, order.to_owned());
+                assert_eq!(
+                    answer.status == ResponseStatus::Failure as i32,
+                    is_about_socket,
+                    "{order:?}: {answer:?}"
+                );
+            }
+            // `CloseSessions`, the last order, ended the session that held the drain open.
+            assert!(draining.shut_down_sessions(), "the drain must end");
+        }
+    }
+
+    /// A connection accepted before the soft stop, and still without a session
+    /// when it comes, is closed: a stopping worker takes no new client. With
+    /// its listener kept, it could get a session, which `drain_timeout_seconds`
+    /// would then hold open.
+    ///
+    /// To SEE THIS RED: remove the `shutting_down` arm of
+    /// `Worker::create_sessions`.
+    #[test]
+    fn a_connection_queued_before_the_soft_stop_gets_no_session() {
+        for proxy in [ListenerType::Http, ListenerType::Https, ListenerType::Tcp] {
+            let mut server = bare_server();
+            let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+            accepted(&mut server, add_listener_order(proxy, address));
+            accepted(&mut server, activate_order(proxy, address));
+            accepted(&mut server, patch_order(proxy, address));
+            let protocol = match proxy {
+                ListenerType::Http => Protocol::HTTPListen,
+                ListenerType::Https => Protocol::HTTPSListen,
+                _ => {
+                    accepted(
+                        &mut server,
+                        RequestType::AddTcpFrontend(RequestTcpFrontend {
+                            cluster_id: "first".to_owned(),
+                            address,
+                            ..Default::default()
+                        }),
+                    );
+                    Protocol::TCPListen
+                }
+            };
+            let token = listener_token(&server, proxy, address).unwrap();
+            let mut client = std::net::TcpStream::connect(SocketAddr::from(address)).unwrap();
+            server.accept(ListenToken(token.0), protocol);
+            assert_eq!(server.admission.accept_queue.len(), 1, "premise");
+            let slab_len = server.sessions.borrow().slab.len();
+
+            order_soft_stop(&mut server);
+            server.create_sessions();
+
+            assert!(server.admission.accept_queue.is_empty());
+            assert_eq!(
+                server.sessions.borrow().slab.len(),
+                slab_len,
+                "a stopping worker must give no session to a {proxy:?} client"
+            );
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let read = client.read(&mut [0]);
+            assert!(
+                !matches!(&read, Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)),
+                "the connection must be closed: {read:?}"
+            );
+            assert!(server.shut_down_sessions());
+        }
     }
 }
 

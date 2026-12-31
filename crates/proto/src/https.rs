@@ -1534,8 +1534,8 @@ impl HttpsListener {
     /// How long a soft stop lets the WebSocket sessions of this listener keep forwarding,
     /// from its `drain_timeout_seconds`: `None` when unset or `0`, the
     /// historical close on the first pass of the soft stop. Read on every
-    /// pass of the drain (`HttpsSession::soft_stop_drain`), so it is the value the listener holds
-    /// when the worker soft-stops that counts.
+    /// pass of the drain (`HttpsSession::soft_stop_drain`), so a patch also counts for the
+    /// sessions that are draining already.
     pub fn drain_timeout(&self) -> Option<std::time::Duration> {
         crate::drain_timeout_from_seconds(self.config.drain_timeout_seconds)
     }
@@ -3015,25 +3015,25 @@ impl<N: Network> HttpsProxy<N> {
         Ok(token)
     }
 
+    /// Close every listening socket. The listeners stay: the sessions still open keep
+    /// them, and the orders that change them go on until the worker leaves.
     pub fn soft_stop(&mut self) -> Result<(), ProxyError> {
-        self.close_listeners()
-            .map_err(|error| ProxyError::SoftStop {
-                proxy_protocol: "HTTPS".to_owned(),
-                error,
-            })
+        self.close_sockets().map_err(|error| ProxyError::SoftStop {
+            proxy_protocol: "HTTPS".to_owned(),
+            error,
+        })
     }
 
     pub fn hard_stop(&mut self) -> Result<(), ProxyError> {
-        self.close_listeners()
-            .map_err(|error| ProxyError::HardStop {
-                proxy_protocol: "HTTPS".to_owned(),
-                error,
-            })
+        self.listeners.clear();
+        self.close_sockets().map_err(|error| ProxyError::HardStop {
+            proxy_protocol: "HTTPS".to_owned(),
+            error,
+        })
     }
 
-    /// Forget every listener, and close its socket.
-    fn close_listeners(&mut self) -> Result<(), String> {
-        self.listeners.clear();
+    /// Close the socket of every listener.
+    fn close_sockets(&mut self) -> Result<(), String> {
         let errors = self.sockets.close_all(&self.registry);
         match errors.is_empty() {
             true => Ok(()),

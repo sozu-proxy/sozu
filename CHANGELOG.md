@@ -25,6 +25,13 @@
 
 - **BREAKING (library API).** `sozu_command_lib::proto::command::WorkerInfos` has a field `missing`, and `sozu_lib::socket::ServerBindError` a variant `BindDenied`.
 
+<!-- changelog-slot:draining-worker-keeps-its-listeners -->
+
+### Fixed
+
+- An order about a listener no longer fails because a worker is leaving. After `sozu upgrade`, or `sozu upgrade --worker`, the worker that is replaced goes on with its open sessions, and answered `found no listener` to a change of a frontend, a certificate or a listener. The client was told that its order had failed, although the new workers had applied it. Such an order now also applies to the worker that is leaving: an HTTP/2 request whose headers are still arriving follows it. The main process no longer asks that worker to activate or deactivate a listener while another worker does it. A leaving worker of 2.3.8 or earlier still refuses the frontend, certificate and listener changes: the upgrade that leaves such a version does not gain this.
+- A change of `drain_timeout_seconds` also counts for the sessions that a leaving worker is already draining. The new deadline is counted from the start of the soft stop.
+
 <!-- changelog-slot:upgrade-honours-timeout -->
 
 ### Fixed

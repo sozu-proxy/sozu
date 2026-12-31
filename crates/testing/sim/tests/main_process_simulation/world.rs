@@ -23,9 +23,9 @@ use sozu_command_lib::{
 };
 
 use crate::{
-    FOLLOWED, GIVEN_IN_PARTS, HEARD_FROM_BOTH, KEPT, LEASED_BY_SOME, LISTENERS_HELD, LISTENS_AGAIN,
-    LOADED, MAIN_STOPPED, MAIN_UPGRADED, NEVER_ANSWERED, NONE_STARTS, SAVED_LAST, SPARED,
-    STOP_GIVEN_UP, STOPPED_ALREADY, TWO_AT_ONCE, UPGRADED,
+    FOLLOWED, GIVEN_IN_PARTS, HEARD_FROM_BOTH, KEPT, LEASED_BY_SOME, LEFT_OUT, LISTENERS_HELD,
+    LISTENS_AGAIN, LOADED, MAIN_STOPPED, MAIN_UPGRADED, NEVER_ANSWERED, NONE_STARTS, SAVED_LAST,
+    SPARED, STOP_GIVEN_UP, STOPPED_ALREADY, TWO_AT_ONCE, UPGRADED,
     actors::is_stop,
     events::{Fate, SUBSCRIBED, Subscriber},
     files::{self, CONFIGURATION, SAVED_STATE, read_records},
@@ -36,7 +36,7 @@ use crate::{
     },
     objects::{
         Listener, active_listeners, assert_same, clusters, hashes, is_about_listener, label,
-        object, rules, whole,
+        object, opens_or_closes, rules, whole,
     },
     trail::Trail,
     worker::{Exit, Worker, bound_sockets, identities, open_sockets, read_all},
@@ -890,6 +890,14 @@ impl World {
         let mut open = BTreeSet::new();
         let unsettled = &self.unsettled;
         let has_handed_over = std::mem::take(&mut self.has_handed_over);
+        let mut sessions = self.hub.workers.values();
+        let one_stays = sessions.any(|session| {
+            let number = self.machine.number(session.id);
+            let worker = &workers[&number];
+            let has_spoken = !unread.contains(&number) && worker.has_spoken;
+            let has_finished = has_spoken && worker.finished.is_some();
+            session.is_active() && !worker.is_known_to_have_finished && !has_finished
+        });
         for session in self.hub.workers.values() {
             let number = self.machine.number(session.id);
             let has_left = session.run_state == RunState::Stopped;
@@ -925,6 +933,14 @@ impl World {
                     continue;
                 }
                 for entry in order.entries.clone() {
+                    // One that drains has no socket to open or to close any more.
+                    if one_stays
+                        && !session.is_active()
+                        && opens_or_closes(self.history.entries[entry].request())
+                    {
+                        sometimes!(true, LEFT_OUT);
+                        continue;
+                    }
                     worker.due.push_back(entry);
                     let asked = &mut self.history.entries[entry].asked;
                     asked.insert(number, Default::default());
