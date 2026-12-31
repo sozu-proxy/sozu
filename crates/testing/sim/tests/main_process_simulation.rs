@@ -43,7 +43,10 @@
 //!     the name of this client, even if it has left.
 //! 12. A client that listens to the events is told once, and in order, of each line of
 //!     the trail that has one, of each worker that dies or starts without an order, and
-//!     of what each worker says of its backends. A new main process goes on.
+//!     of what each worker says of its backends. A new main process goes on. Who reads the
+//!     socket of the events (`events_socket`) is told of the backends only, and each time
+//!     with the next number. It has to come again when the main process is replaced, and
+//!     the new one goes on with the numbers. One reader too many is turned away.
 //! 13. A visitor who comes while a worker is replaced finds a door: a listening socket is
 //!     always open, and a worker accepts on it. Whoever has a session gets an answer to what
 //!     it asked, also when the worker is told to leave meanwhile: the page of a server that
@@ -98,8 +101,7 @@
 //!
 //! A message arrives whole or not at all: `command_channel_walk.rs` cuts them. What only
 //! the kernel can say (`fork`, `exec`, the signals) is up to `crates/bin/tests/`. Left
-//! out: the traffic over TLS, HTTP/2 and UDP, the health checks with protected values, and
-//! the readers of `events_socket`.
+//! out: the traffic over TLS, HTTP/2 and UDP, and the health checks with protected values.
 
 use std::{
     convert::Infallible,
@@ -184,6 +186,8 @@ const SPARED: &str = "a worker that finished its stop is asked nothing more";
 const LEFT_OUT: &str = "a worker that drains is not asked to open or to close a socket";
 const STOPPED_ALREADY: &str = "a worker leaves without an answer to a second order to stop";
 const HEARD_FROM_BOTH: &str = "a client listens to a main process, then to the next one";
+const NUMBERS_GO_ON: &str = "the next main process goes on with the numbers of the events";
+const ONE_TOO_MANY: &str = "somebody who comes for the events is turned away, one too many";
 const SERVED_BY_HEIR: &str = "a visitor waits for the worker that replaces the one it came to";
 const FINISHED: &str = "a worker serves its visitors before it leaves";
 const OUTLIVES: &str = "a TCP session goes on while its worker leaves";
@@ -212,6 +216,8 @@ pub enum Action {
     ClientUpgradesMain,
     /// A client listens to the events from now on.
     ClientListens,
+    /// Somebody reads the socket of the events from now on, or leaves it.
+    ReaderComes,
     /// A client stops the service.
     ClientStops,
     /// A client leaves, without the answer it waits for if there is one.
@@ -245,6 +251,7 @@ impl Model for World {
             Action::ClientRetriesUpgrade,
             Action::ClientUpgradesMain,
             Action::ClientListens,
+            Action::ReaderComes,
             Action::ClientStops,
             Action::ClientLeaves,
             Action::SystemStops,
@@ -276,7 +283,7 @@ impl Model for World {
                 | Action::ClientUpgradesMain,
                 _,
             ) => 8,
-            (Action::ClientListens, _) => 3,
+            (Action::ClientListens | Action::ReaderComes, _) => 3,
             (Action::ClientLeaves | Action::WorkerDies | Action::LaunchesFail, _) => 2,
             (Action::ClientStops | Action::SystemStops, _) => 1,
         }
@@ -294,6 +301,7 @@ impl Model for World {
                 Action::ClientRetriesUpgrade => self.client_retries_upgrade(),
                 Action::ClientUpgradesMain => self.client_upgrades_main(),
                 Action::ClientListens => self.client_listens(),
+                Action::ReaderComes => self.reader_comes(),
                 Action::ClientStops => self.client_stops(is_settling),
                 Action::ClientLeaves => self.client_leaves(),
                 Action::SystemStops => self.system_stops(),
@@ -375,6 +383,8 @@ impl Model for World {
             LISTENERS_HELD,
             HEARD_OF_WORKER,
             HEARD_FROM_BOTH,
+            NUMBERS_GO_ON,
+            ONE_TOO_MANY,
             SPARED,
             LEFT_OUT,
             STOPPED_ALREADY,

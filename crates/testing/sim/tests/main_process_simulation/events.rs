@@ -1,18 +1,28 @@
 //! What the main process tells a client that listens to its events, as `sozu events` does:
 //! the lines of the audit trail that have one, the workers that die or start without an
-//! order, and what the workers say of their backends.
+//! order, and what the workers say of their backends. The last ones are also for whoever
+//! reads the socket of the events (`events_socket`), who asks for nothing.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ops::Range,
 };
 
+use mio::net::UnixStream;
 use moonpool_walk::sometimes;
 use serde_json::Value;
 use sozu::command::server::WorkerId;
-use sozu_command_lib::proto::command::{Event, EventKind, Response, response_content::ContentType};
+use sozu_command_lib::{
+    channel::Channel,
+    proto::command::{
+        BackendEvent, Event, EventKind, Request, Response, response_content::ContentType,
+    },
+};
 
-use crate::{HEARD_OF_WORKER, worker::Worker};
+use crate::{
+    HEARD_OF_WORKER,
+    worker::{Worker, read_all},
+};
 
 /// The verb of the line that a client gets when it begins to listen.
 pub const SUBSCRIBED: &str = "events_subscribed";
@@ -67,6 +77,167 @@ pub fn backend_down() -> Event {
         kind: EventKind::BackendDown.into(),
         backend_id: Some("a backend".to_owned()),
         ..Event::default()
+    }
+}
+
+/// The numbers of the events that somebody read on their socket. Each comes with the process
+/// of the worker that told it, and says which one of its events it is.
+pub type Numbers = BTreeMap<u64, (u32, usize)>;
+
+/// Whether the socket of the events tells of this `event`.
+fn is_of_server(event: &Event) -> bool {
+    matches!(
+        event.kind(),
+        EventKind::BackendDown
+            | EventKind::BackendUp
+            | EventKind::HealthCheckHealthy
+            | EventKind::HealthCheckUnhealthy
+            | EventKind::NoAvailableBackends
+            | EventKind::ClusterRecovered
+    )
+}
+
+/// What the main process made of somebody who came.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Door {
+    /// It has yet to look.
+    Unseen,
+    TurnedAway,
+    /// It accepted it in this turn.
+    JustIn,
+    In,
+}
+
+/// What the main process has yet to see of who reads the socket of the events.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Unseen {
+    Comes,
+    /// It finds this out as well when it writes to that reader, and so it `may_be_known` once a
+    /// wait was cut short, which reports nothing.
+    Leaves {
+        may_be_known: bool,
+    },
+}
+
+/// Somebody who reads the socket of the events.
+pub struct Reader {
+    channel: Channel<Request, Response>,
+    door: Door,
+    /// For each process of a worker, the first one of its events that it was not told.
+    next: BTreeMap<u32, usize>,
+    /// How many events of each one the main process may have read before it accepted it.
+    may_miss: BTreeMap<u32, usize>,
+    /// The number of the last event that it was told.
+    last: Option<u64>,
+}
+
+impl Reader {
+    /// Somebody comes to the socket at `path`, between two turns of the main process.
+    pub fn new<'a>(path: &str, workers: impl Iterator<Item = (&'a u32, &'a Worker)>) -> Reader {
+        let stream = UnixStream::connect(path).expect("the socket of the events");
+        let next = workers.map(|(process, worker)| (*process, worker.events_read));
+        Reader {
+            channel: Channel::new(stream, 4_096, 1 << 20),
+            door: Door::Unseen,
+            next: next.collect(),
+            may_miss: BTreeMap::new(),
+            last: None,
+        }
+    }
+
+    /// Whether the main process has yet to look at it.
+    pub fn waits(&self) -> bool {
+        self.door == Door::Unseen
+    }
+
+    /// The main process looks at who came, and turns it away if it has too many.
+    pub fn is_seen(&mut self, has_too_many: bool) {
+        assert!(self.waits(), "it is seen once");
+        self.door = if has_too_many {
+            Door::TurnedAway
+        } else {
+            Door::JustIn
+        };
+    }
+
+    /// The main process ended a turn, and it may be its end too (`has_ended`). `told` gives
+    /// the process of a worker and the events that it told. Returns whether this reader
+    /// stays.
+    pub fn hears<'a>(
+        &mut self,
+        workers: impl Iterator<Item = (&'a u32, &'a Worker)>,
+        told: impl Fn(WorkerId) -> (u32, &'a [Event]),
+        numbers: &mut Numbers,
+        has_ended: bool,
+    ) -> bool {
+        if self.door == Door::JustIn {
+            self.door = Door::In;
+            let read = workers.map(|(process, worker)| (*process, worker.events_read));
+            self.may_miss = read.collect();
+        }
+        for response in read_all(&mut self.channel) {
+            let content = response.content.and_then(|content| content.content_type);
+            let Some(ContentType::BackendEvent(event)) = content else {
+                panic!("the socket of the events tells of something else");
+            };
+            assert_eq!(self.door, Door::In, "it is told of {event:?}");
+            let (process, events) = told(event.worker_id);
+            let number = self.hears_from(process, events, &event);
+            let is_next = self.last.is_none_or(|last| event.sequence == last + 1);
+            assert!(is_next, "{event:?} comes after the number {:?}", self.last);
+            self.last = Some(event.sequence);
+            let its = (process, number);
+            let same = numbers.insert(event.sequence, its).unwrap_or(its);
+            assert_eq!(same, its, "two events have the number {}", event.sequence);
+        }
+        // The next main process knows nothing of the readers of this one.
+        let is_over = self.door == Door::TurnedAway || (self.door == Door::In && has_ended);
+        let is_out = self.channel.readiness.is_hup();
+        assert_eq!(is_out, is_over, "whether the link of a reader is closed");
+        !is_over
+    }
+
+    /// It is told of this `event`, one of those that the worker `process` told. Returns which
+    /// one.
+    fn hears_from(&mut self, process: u32, events: &[Event], event: &BackendEvent) -> usize {
+        let number = event.cluster_id.as_ref().and_then(|id| id.parse().ok());
+        let number: usize = number.expect("the number of the event");
+        let said = Event {
+            kind: event.kind,
+            cluster_id: event.cluster_id.to_owned(),
+            backend_id: event.backend_id.to_owned(),
+            address: event.address,
+            ..Event::default()
+        };
+        assert_eq!(Some(&said), events.get(number), "process {process} said it");
+        assert!(
+            is_of_server(&said),
+            "the socket of the events tells of {said:?}"
+        );
+        let next = self.next.insert(process, number + 1).unwrap_or_default();
+        let missed = self.may_miss.remove(&process).unwrap_or_default();
+        let from = next.max(missed.min(number));
+        assert!(
+            from <= number && !events[from..number].iter().any(is_of_server),
+            "a reader is told of the event {number} of process {process}, and knows {next}"
+        );
+        number
+    }
+
+    /// The main process sleeps: it told this reader all that it read of the `workers`.
+    pub fn check<'a>(&self, workers: impl Iterator<Item = (&'a u32, &'a Worker)>) {
+        assert_eq!(self.door, Door::In, "nobody opens to it");
+        for (process, worker) in workers {
+            let next = self.next.get(process).copied().unwrap_or_default();
+            let missed = self.may_miss.get(process).copied().unwrap_or_default();
+            let from = next.max(missed).min(worker.events_read);
+            let due = &worker.events[from..worker.events_read];
+            assert!(
+                !due.iter().any(is_of_server),
+                "a reader is not told of worker {}: {due:?}",
+                worker.id
+            );
+        }
     }
 }
 
