@@ -186,6 +186,8 @@ RUN_END = re.compile(
     r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured"
 )
 DOC_LINE_NUMBER = re.compile(r" \(line \d+\)$")
+# `crates/x/src/y.rs - y::item (line 12)`: the directory of the crate it documents.
+DOC_TEST = re.compile(r"^((?:\S+?/)??)src/\S+ - .*\(line \d+\)$")
 
 
 class Run:
@@ -200,6 +202,25 @@ class Run:
     def unnamed(self):
         """Tests the totals count but whose own line another output broke."""
         return max(0, self.announced - len(self.ran) - len(self.ignored))
+
+    def documented(self):
+        """The directory of the crate whose documentation this run tests."""
+        matches = map(DOC_TEST.match, (*self.ran, *self.ignored))
+        return next((match[1] for match in matches if match), None)
+
+    def goes_on_in(self, other):
+        """Whether `other` tests the rest of the same documentation.
+
+        `rustdoc` compiles in one program the examples that can be, and runs the
+        others apart. Their names say it, because the next `Doc-tests` can be
+        read before the second run."""
+        documented = self.documented()
+        return documented is not None and documented == other.documented()
+
+    def take(self, other):
+        self.announced += other.announced
+        self.ran.update(other.ran)
+        self.ignored |= other.ignored
 
 
 def parse_log(text):
@@ -267,7 +288,10 @@ def parse_log(text):
             # The totals of a nested run are those of the run it announced.
             if total == run.announced:
                 run.ran.update((name, False) for name in listed_failures or ())
-                step_runs.append(run)
+                if step_runs and step_runs[-1].goes_on_in(run):
+                    step_runs[-1].take(run)
+                else:
+                    step_runs.append(run)
                 run = None
             listed_failures = None
             continue
@@ -2052,6 +2076,38 @@ def self_test():
         "the tests of an example are read",
         (example.passed, example.problems),
         ({"shown::reads_it"}, []),
+    )
+    apart = JobResult.from_log(
+        log_of(
+            "##[group]Run the documentation of two crates",
+            "   Doc-tests one",
+            "running 2 tests",
+            "test one/src/lib.rs - (line 3) ... ignored",
+            "test one/src/a.rs - a::kept (line 12) ... ok",
+            "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out;",
+            # The next crate is announced before what `rustdoc` runs apart.
+            "   Doc-tests two",
+            "running 1 test",
+            "test one/src/a.rs - a::kept (line 40) - compile fail ... ok",
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
+            "running 1 test",
+            "test two/src/a.rs - a::kept (line 12) ... ok",
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
+        )
+    )
+    expect(
+        "the examples that rustdoc runs apart are those of the same crate",
+        (apart.passed, apart.ignored, apart.unnamed.total(), apart.problems),
+        (
+            {
+                "doc:one::one/src/a.rs - a::kept",
+                "doc:one::one/src/a.rs - a::kept #2",
+                "doc:two::two/src/a.rs - a::kept",
+            },
+            {"doc:one::one/src/lib.rs -"},
+            0,
+            [],
+        ),
     )
 
     # Tests against the initial state.
