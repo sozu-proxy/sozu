@@ -21,7 +21,7 @@ use std::{
 use futures::{
     FutureExt, StreamExt,
     future::{self, join_all},
-    select,
+    select_biased,
     stream::FuturesUnordered,
 };
 use moonpool_core::{LocalNetworkProvider, LocalProviders, LocalTcpListener, LocalTimeProvider};
@@ -315,7 +315,9 @@ async fn accept<P: LocalProviders>(
     );
     loop {
         let mut next = pin!(listener.accept().fuse());
-        select! {
+        // `select!` starts where a number says that all the threads of the process share, so a
+        // seed would tell another story beside other tests.
+        select_biased! {
             accepted = next => {
                 let (stream, _) = accepted.expect("a listener accepts");
                 serving.push(async {

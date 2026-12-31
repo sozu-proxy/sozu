@@ -780,8 +780,11 @@ and the comparison is with it as much as between the two runs. After each order 
 has to hold the state that its main process holds, by the hash of each cluster.
 
 Each of the five also checks that a seed tells one story: another process plays the same
-seeds on Moonpool, and each worker gets the same events at the same times. The keys of TLS are
-drawn from the system, and nothing that the worker sees depends on them.
+seeds on Moonpool, from the last to the first, and each worker gets the same events at the same
+times. The keys of TLS are drawn from the system, and nothing that the worker sees depends on
+them. A harness that waits for two things at once does so with `select_biased!`:
+`futures::select!` looks first at a branch that depends on the other threads of the process, so
+clippy refuses it (`clippy.toml`).
 
 ```bash
 cargo test -p sozu-differential

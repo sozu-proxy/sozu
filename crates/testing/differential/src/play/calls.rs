@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use futures::{
     FutureExt, StreamExt,
     future::{self, Either, join_all},
-    select,
+    select_biased,
     stream::FuturesUnordered,
 };
 use moonpool_core::LocalProviders;
@@ -484,7 +484,7 @@ pub async fn callee<P: LocalProviders>(world: &World<P>, calls: &Calls, stream: 
                     .until(|its| !its.asked.is_empty() || its.is_over)
                     .fuse();
                 let mut more = std::pin::pin!(more);
-                select! {
+                select_biased! {
                     () = more => {}
                     () = answers.select_next_some() => continue,
                 }
