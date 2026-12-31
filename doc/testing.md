@@ -326,6 +326,10 @@ without an image on Docker Hub, and `docker build .` reproduces it.
 `Parity (tests)` holds a pull request to the jobs it has. They repeat all the tests of the initial state but sixteen,
 which need ring, OpenSSL or FIPS, so a move that is not declared shows on the pull request.
 
+The simulations run side by side, half as many programs at a time as the machine has processors
+(`.github/scripts/test_side_by_side.py`). Those of `crates/runtime-moonpool` and of `crates/testing/differential` wait
+in real time, and a busy machine makes them late, so only one of these runs at a time.
+
 The benchmarks (Criterion, bombardier, the logger) are in `.github/workflows/benchmarks.yml` and run on `main` after a
 merge, and on a tag. No number they print is compared with a threshold, and no merge waits for them. On `main` one run
 goes at a time and the next one measures the latest commit, so when several merges land within the 40 minutes of a run,
