@@ -381,7 +381,8 @@ Retention of the live log stream depends on the sink:
   size-bounded at ~4 GB — time coverage varies with traffic.
 - `tcp://` / `udp://`: forwarded to the remote collector; retention becomes the
   collector's responsibility. Confirm DPA coverage before routing logs to a
-  third party.
+  third party. What Sōzu does with its records while a `tcp://` collector is
+  slow or away is in [`debugging_strategies.md`](debugging_strategies.md#when-a-tcp-collector-is-slow-or-away).
 - `unix://`: the process that reads the socket retains them.
 - `file://`: Sōzu appends to the file and keeps it open. Rotating and
   retaining it are the operator's to arrange.

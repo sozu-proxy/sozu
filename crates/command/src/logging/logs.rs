@@ -9,6 +9,7 @@ use std::{
     os::unix::{fs::OpenOptionsExt, net::SocketAddr as UnixSocketAddr},
     path::Path,
     str::FromStr,
+    time::Instant,
 };
 
 use mio::net::UnixDatagram;
@@ -16,7 +17,10 @@ use prost::{Message, encoding::encoded_len_varint};
 
 use crate::{
     config::{Config, DEFAULT_LOG_TARGET},
-    logging::{LogAddress, LogDuration, LogError, LogMessage, RequestRecord},
+    logging::{
+        LogAddress, LogDuration, LogError, LogMessage, RequestRecord,
+        outage::{Outage, first_dial},
+    },
     proto::command::{ProtobufAccessLog, ProtobufAccessLogFormat},
     writer::MultiLineWriter,
 };
@@ -123,17 +127,21 @@ impl From<&Option<AccessLogFormat>> for ProtobufAccessLogFormat {
 pub struct InnerLogger {
     directives: Vec<LogDirective>,
     backend: LoggerBackend,
-    /// inherited from the config's `log_target`, used to revive the backend
+    /// inherited from the config's `log_target`, used to open the backend again
     log_target: String,
     pub colored: bool,
     /// target of the access logs
     access_backend: Option<LoggerBackend>,
-    /// used to revive the backend for access logs
+    /// used to open the backend of the access logs again
     access_logs_target: Option<String>,
     /// how to format the access logs
     access_format: AccessLogFormat,
     access_colored: bool,
     buffer: LoggerBuffer,
+    /// Of `backend`, and of the access logs when they have no backend of their own.
+    outage: Outage,
+    /// Of `access_backend`.
+    access_outage: Outage,
 }
 
 pub struct Logger {
@@ -173,6 +181,8 @@ impl Default for Logger {
                 access_format: AccessLogFormat::Ascii,
                 access_colored: false,
                 buffer: LoggerBuffer(Vec::with_capacity(4096)),
+                outage: Outage::default(),
+                access_outage: Outage::default(),
             },
             tag: "UNINITIALIZED".to_string(),
             pid: 0,
@@ -425,6 +435,13 @@ impl InnerLogger {
     /// A `trace!` keeps its line breaks: many are dumps to read over several
     /// lines, and a release build has none unless it asks for `logs-trace`.
     pub fn log(&mut self, level: LogLevel, args: Arguments) {
+        if self.outage.is_on()
+            && !self
+                .outage
+                .is_over(&mut self.backend, &self.log_target, Instant::now())
+        {
+            return;
+        }
         let written = match level {
             LogLevel::Trace => self
                 .buffer
@@ -437,6 +454,8 @@ impl InnerLogger {
                 "Could not write log to {}: {e:?}",
                 self.backend.as_ref()
             ));
+            self.outage
+                .begin(&mut self.backend, &self.log_target, Instant::now());
         }
     }
 
@@ -444,7 +463,14 @@ impl InnerLogger {
     ///
     /// Protobuf access logs are written with a prost length delimiter before, and 2 empty bytes after
     pub fn log_access(&mut self, log: RequestRecord) -> bool {
-        let backend = self.access_backend.as_mut().unwrap_or(&mut self.backend);
+        let target = self.access_logs_target.as_ref().unwrap_or(&self.log_target);
+        let (backend, outage) = match self.access_backend.as_mut() {
+            Some(backend) => (backend, &mut self.access_outage),
+            None => (&mut self.backend, &mut self.outage),
+        };
+        if outage.is_on() && !outage.is_over(backend, target, Instant::now()) {
+            return false;
+        }
 
         let io_result = match self.access_format {
             AccessLogFormat::Protobuf => {
@@ -495,14 +521,7 @@ impl InnerLogger {
                 "Could not write access log to {}: {e:?}",
                 backend.as_ref()
             ));
-            print_line(format_args!(
-                "Trying to revive the backend of access logs to {:?}, or defaulting to {}",
-                self.access_logs_target, self.log_target
-            ));
-            let log_target = self.access_logs_target.as_ref().unwrap_or(&self.log_target);
-            if let Err(err) = backend.revive(log_target) {
-                eprint_line(format_args!("could not revive logger backend: {err}"));
-            }
+            outage.begin(backend, target, Instant::now());
             false
         } else {
             true
@@ -535,11 +554,6 @@ pub enum LoggerBackend {
 }
 
 impl LoggerBackend {
-    fn revive(&mut self, log_target: &str) -> Result<(), LogError> {
-        *self = target_to_backend(log_target)?;
-        Ok(())
-    }
-
     /// Hand one complete record to the target, whole.
     ///
     /// A datagram holds one record. The other targets are streams, and each
@@ -926,7 +940,7 @@ fn target_or_default(target: &str) -> LoggerBackend {
 pub const LOG_FILE_MODE: u32 = 0o640;
 
 /// A log target as the configuration writes it, read and not opened.
-enum LogTarget<'a> {
+pub(super) enum LogTarget<'a> {
     Stdout,
     Udp(SocketAddr),
     Tcp(&'a str),
@@ -938,7 +952,7 @@ enum LogTarget<'a> {
 /// bound or connected. [`target_to_backend`] opens what this returns, and
 /// [`check_target`] only looks at it, so the two cannot disagree on what a
 /// target names.
-fn parse_target(target: &str) -> Result<LogTarget<'_>, LogError> {
+pub(super) fn parse_target(target: &str) -> Result<LogTarget<'_>, LogError> {
     if target == "stdout" {
         return Ok(LogTarget::Stdout);
     }
@@ -984,7 +998,7 @@ fn parse_target(target: &str) -> Result<LogTarget<'_>, LogError> {
     ))
 }
 
-/// Whether `TcpStream::connect` would find a host and a port in this text. It
+/// Whether [`first_dial`] would find a host and a port in this text. It
 /// asks no resolver about the host: whether a name exists is for the proxy to
 /// find out, when it connects.
 fn names_a_host_and_a_port(addr: &str) -> bool {
@@ -1002,12 +1016,7 @@ pub fn target_to_backend(target: &str) -> Result<LoggerBackend, LogError> {
 
             Ok(LoggerBackend::Udp(socket, address))
         }
-        LogTarget::Tcp(addr) => {
-            let tcp_stream =
-                TcpStream::connect(addr).map_err(|e| LogError::TcpConnect(target.to_owned(), e))?;
-
-            Ok(LoggerBackend::Tcp(tcp_stream))
-        }
+        LogTarget::Tcp(addr) => first_dial(target, addr).map(LoggerBackend::Tcp),
         LogTarget::Unix(addr) => {
             let socket = UnixDatagram::unbound().map_err(LogError::CreateUnixSocket)?;
 
@@ -1457,7 +1466,8 @@ mod tests {
     //! `perf(logging)` CHANGELOG entry).
     use super::{
         AccessLogFormat, InnerLogger, LogLevel, Logger, LoggerBackend, LoggerBuffer, Metadata,
-        encode_protobuf_access_log, now, read_logging_spec, target_to_backend, write_stream_record,
+        Outage, encode_protobuf_access_log, now, read_logging_spec, target_to_backend,
+        write_stream_record,
     };
     use crate::{
         logging::{EndpointRecord, LogContext, RequestRecord},
@@ -2033,6 +2043,8 @@ mod tests {
             access_format: AccessLogFormat::Protobuf,
             access_colored: false,
             buffer: LoggerBuffer(Vec::with_capacity(4096)),
+            outage: Outage::default(),
+            access_outage: Outage::default(),
         });
 
         // The longest messages are twice as long as the buffer of the file.
@@ -2058,6 +2070,84 @@ mod tests {
         for tag in TAGS {
             let of_worker = read.iter().filter(|(of, _)| of == tag).map(|(_, id)| *id);
             assert!(of_worker.eq(0..RECORDS), "{tag}: every record, in order");
+        }
+    }
+
+    fn protobuf_logger(log_target: String) -> InnerLogger {
+        InnerLogger {
+            directives: Vec::new(),
+            backend: target_to_backend(&log_target).expect("the target opens"),
+            log_target,
+            colored: false,
+            access_backend: None,
+            access_logs_target: None,
+            access_format: AccessLogFormat::Protobuf,
+            access_colored: false,
+            buffer: LoggerBuffer(Vec::with_capacity(4096)),
+            outage: Outage::default(),
+            access_outage: Outage::default(),
+        }
+    }
+
+    /// A collector that takes connections and reads nothing holds the worker, which
+    /// writes its logs from its event loop, for a moment. It used to hold it until it
+    /// read, with every client of the worker.
+    ///
+    /// TO SEE THIS RED: in `bounded` (`crates/command/src/logging/outage.rs`), set no
+    /// write timeout: the test waits for its thirty seconds.
+    #[test]
+    fn a_collector_that_stops_reading_does_not_hold_the_worker() {
+        const RECORDS: u64 = 60;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind the collector");
+        let target = format!("tcp://{}", listener.local_addr().expect("its address"));
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut logger = protobuf_logger(target);
+            let message = "m".repeat(1024 * 1024);
+            let sent = (0..RECORDS)
+                .filter(|id| {
+                    logger.log_access(protobuf_access_record(&message, "WRK-00", *id as u128))
+                })
+                .count();
+            let _ = done.send(sent as u64);
+        });
+        let sent = finished
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the worker is held by its collector");
+        assert!((1..RECORDS).contains(&sent), "{sent} records");
+    }
+
+    /// The log of a process finds its collector again after a restart, as the access
+    /// logs do. It was lost until the process started again.
+    ///
+    /// TO SEE THIS RED: in `InnerLogger::log`, do not begin an outage.
+    #[test]
+    fn the_main_log_reaches_a_collector_that_restarted() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind the collector");
+        let target = format!("tcp://{}", listener.local_addr().expect("its address"));
+        let mut logger = protobuf_logger(target);
+        drop(listener.accept().expect("the first connection"));
+        listener.set_nonblocking(true).expect("nonblocking");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut peer = loop {
+            assert!(std::time::Instant::now() < deadline, "no new connection");
+            logger.log(LogLevel::Info, format_args!("lost\n"));
+            match listener.accept() {
+                Ok((peer, _)) => break peer,
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        logger.log(LogLevel::Info, format_args!("found\n"));
+        peer.set_nonblocking(false).expect("blocking");
+        peer.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("a bounded read");
+        let mut read = Vec::new();
+        while !read.ends_with(b"found\n") {
+            let mut bytes = [0; 256];
+            let count = peer.read(&mut bytes).expect("the line of after");
+            assert!(count > 0, "closed after {read:?}");
+            read.extend_from_slice(&bytes[..count]);
         }
     }
 
@@ -2094,6 +2184,8 @@ mod tests {
             access_format: AccessLogFormat::Protobuf,
             access_colored: false,
             buffer: LoggerBuffer(Vec::with_capacity(4096)),
+            outage: Outage::default(),
+            access_outage: Outage::default(),
         };
 
         let first_message = "A".repeat(1024 * 1024);

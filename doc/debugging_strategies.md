@@ -20,7 +20,8 @@ sozu -c /etc/config.toml state save -f "sozu-state-$(date -Iseconds).txt"
 
 There are three configuration options related to logging:
 
-* `log_level`: sets logging verbosity
+* `log_level`: sets logging verbosity. `sozu logging <filter>` changes it while Sōzu runs; a filter takes
+  64 KiB at most and holds no NUL character, since the workers get it in their environment
 * `log_target`: where logs are sent. It can have the following formats:
   * `stdout`
   * `udp://127.0.0.1:9876`
@@ -39,7 +40,24 @@ record is one `log_access` call, but not one syscall:
 | `file://`  | **fewer than one** | wrapped in a `MultiLineWriter`, which fills a 4096-byte buffer and flushes only whole lines, so one `write(2)` carries every record that fits. Measured at 0.10 writes per record with ~360-byte records. |
 | `stdout`   | one                | the record is rendered into a reused buffer and written at once, however long it is. |
 | `unix://`, `udp://` | one        | same reused buffer, sent as a single datagram, which is also what keeps a datagram framed. |
-| `tcp://`   | one                | same reused buffer, written with `write_all` because a stream may accept fewer bytes than offered. |
+| `tcp://`   | one                | same reused buffer, written with `write_all` because a stream may accept fewer bytes than offered. The wait has a limit, see below. |
+
+#### When a `tcp://` collector is slow or away
+
+Sōzu serves its clients before it logs. A record waits 200 ms at most for the collector to make some
+room, once the buffers of the kernel are full: megabytes of records. Past that, or when the connection
+is lost, Sōzu closes the connection and drops the records until the collector takes another one:
+
+- it connects again at once, then every ten seconds, and never waits for the answer;
+- each process says on its standard output that it drops records, then that it is connected again and
+  how many it dropped. A dropped access log also counts in `unsent-access-logs`;
+- the log of `log_target` comes back as the access logs do.
+
+A target that names its host asks the resolver at each of these connections, and the worker waits for
+that answer: give an IP address if the resolver may be slow. When Sōzu starts, it waits five seconds at
+most for each address of the collector.
+
+#### Who writes in the middle of a line
 
 Every process of a Sōzu writes to the same file or the same standard output, and a client chooses how
 long some values of a line are. A write to either one therefore never ends in the middle of a line,
