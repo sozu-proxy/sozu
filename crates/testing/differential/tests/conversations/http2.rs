@@ -26,7 +26,7 @@ const SETTINGS_TIMEOUT: u32 = 4;
 const STREAM_CLOSED: u32 = 5;
 const FRAME_SIZE_ERROR: u32 = 6;
 const REFUSED_STREAM: u32 = 7;
-const CANCEL: u32 = 8;
+pub const CANCEL: u32 = 8;
 
 /// What a side that gives up on no stream yet says in GOAWAY (RFC 9113 §6.8).
 const ANY_STREAM: u32 = (1 << 31) - 1;
@@ -75,7 +75,7 @@ fn small(initial_window: u32) -> Settings {
 }
 
 /// The request goes to the second host, which only some conversations serve.
-fn asks_the_other_host(client: On) -> Step {
+pub fn asks_the_other_host(client: On) -> Step {
     client.does(Act::Head(
         ["GET", "/", "HTTP/1.1"],
         vec![("host", "refused-0".to_owned())],

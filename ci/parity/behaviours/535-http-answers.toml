@@ -4,6 +4,7 @@ note = "The pages Sōzu writes itself, and their templates."
 [[behaviour]]
 name = "Every answer Sōzu can give has a built-in page, and all of them load without error"
 tests = ["sozu_lib::protocol::kawa_h1::answers::tests::default_templates_all_parse"]
+core = true
 
 [[behaviour]]
 name = "Every built-in answer page closes the client connection"
@@ -13,12 +14,14 @@ tests = [
   "sozu_lib::protocol::kawa_h1::answers::tests::every_frontend_answer_status_has_an_overridable_template",
   "sozu_lib::protocol::mux::answers::tests::every_frontend_answer_status_renders_and_records_that_status",
 ]
+runtimes = ["pages_of_sozu"]
 
 [[behaviour]]
 name = "An answer page closes the client connection when its Connection header lists the close option, alone or among others"
 tests = [
   "sozu_lib::protocol::kawa_h1::answers::tests::a_template_listing_the_close_option_closes_the_connection",
 ]
+core = true
 
 [[behaviour]]
 name = "A frontend configured to answer directly responds with its configured status (403, 404, 500 or 503)"
@@ -31,6 +34,7 @@ tests = [
   "sozu_lib::protocol::kawa_h1::answers::tests::every_frontend_answer_status_has_an_overridable_template",
   "sozu_lib::protocol::mux::answers::tests::every_frontend_answer_status_renders_and_records_that_status",
 ]
+runtimes = ["answers_of_a_frontend_alone", "answer_of_a_frontend_beside_a_stream"]
 
 [[behaviour]]
 name = "The listener's own page for a status replaces the built-in one"
@@ -41,16 +45,19 @@ tests = [
   "sozu_lib::protocol::kawa_h1::answers::tests::every_frontend_answer_status_has_an_overridable_template",
   "sozu_lib::protocol::kawa_h1::answers::tests::legacy_to_map_roundtrip",
 ]
+core = true
 
 [[behaviour]]
 name = "A cluster's own page for a status wins over the listener's, until the cluster's pages are removed"
 tests = ["sozu_lib::protocol::kawa_h1::answers::tests::cluster_overrides_listener"]
+core = true
 
 [[behaviour]]
 name = "Updating a cluster's pages replaces the whole set, or changes nothing when one of the new pages is invalid"
 tests = [
   "sozu_lib::protocol::kawa_h1::answers::tests::replace_cluster_answers_replaces_the_whole_set",
 ]
+core = true
 
 [[behaviour]]
 name = "Pages given in the legacy per-status fields are still served, and the new answers map wins when both define a status"
@@ -58,17 +65,20 @@ tests = [
   "sozu_lib::protocol::kawa_h1::answers::tests::legacy_to_map_roundtrip",
   "sozu_lib::protocol::kawa_h1::answers::tests::merge_legacy_into_map_prefers_new",
 ]
+core = true
 
 [[behaviour]]
 name = "An update of a listener replaces a page that the listener was created with"
 tests = []
 gap = "The initial state answered `Ok` and went on with the page of the configuration file, and dropped an update of the page of status 429. `an_updated_page_replaces_the_one_that_the_listener_serves` and `test_an_updated_page_is_served` came with the fix."
+core = true
 
 [[behaviour]]
 name = "A page configured for a status is refused when its status line carries another status"
 tests = [
   "sozu_lib::protocol::kawa_h1::answers::tests::a_403_or_500_template_must_carry_its_status",
 ]
+core = true
 
 [[behaviour]]
 name = "A page under a name Sōzu does not know is accepted whatever its status, is never served and does not stop the worker"
@@ -77,18 +87,22 @@ tests = [
   "sozu_e2e::tests::h1_security_tests::the_unselectable_000_guard_reads_the_status_line_not_the_whole_answer",
   "sozu_lib::protocol::kawa_h1::answers::tests::an_unrecognised_custom_answer_may_carry_an_out_of_range_status",
 ]
+core = true
 
 [[behaviour]]
 name = "A page that declares a chunked body is refused"
 tests = ["sozu_lib::protocol::kawa_h1::answers::tests::template_new_rejects_chunked_template"]
+core = true
 
 [[behaviour]]
 name = "A page that uses a header-only variable in its body is refused"
 tests = ["sozu_lib::protocol::kawa_h1::answers::tests::template_new_rejects_header_only_in_body"]
+core = true
 
 [[behaviour]]
 name = "A page that uses a single-use variable twice is refused"
 tests = ["sozu_lib::protocol::kawa_h1::answers::tests::template_new_rejects_variable_once_reused"]
+core = true
 
 [[behaviour]]
 name = "The variables of a page's body are replaced with the values of the request, even when they follow each other"
@@ -97,15 +111,18 @@ tests = [
   "sozu_lib::protocol::kawa_h1::answers::tests::template_fill_substitutes_body_variable",
   "sozu_lib::protocol::kawa_h1::answers::tests::template_new_accepts_known_variable",
 ]
+core = true
 
 [[behaviour]]
 name = "The page of a 400, 408, 502, 503 or 504 says what went wrong: the reason, where the parser stopped, the timeout that ran out, and the refused octets of a request but never those of a backend"
 tests = []
 gap = "The initial state left all of it empty in these pages. `an_answer_says_what_the_parser_or_the_timer_knows_of_its_cause`, `the_page_of_a_timeout_gives_the_time_that_ran_out` and `test_a_default_answer_says_what_went_wrong` came with the fix."
+core = true
 
 [[behaviour]]
 name = "A page's header whose variable is empty is left out of the answer (WWW-Authenticate without a realm)"
 tests = ["sozu_lib::protocol::kawa_h1::answers::tests::template_fill_elides_header_when_empty"]
+core = true
 
 [[behaviour]]
 name = "A Content-Length written in a page is recomputed from the rendered body and sent exactly once"
@@ -113,12 +130,14 @@ tests = [
   "sozu_lib::protocol::kawa_h1::answers::tests::a_markup_body_escapes_the_bytes_the_client_chose",
   "sozu_lib::protocol::kawa_h1::answers::tests::template_new_accepts_literal_content_length",
 ]
+core = true
 
 [[behaviour]]
 name = "A page without Content-Length is sent without one"
 tests = [
   "sozu_lib::protocol::kawa_h1::answers::tests::template_new_does_not_synthesise_content_length",
 ]
+core = true
 
 [[behaviour]]
 name = "Built-in answer pages show the request path HTML-escaped, never as markup, over HTTP/1.1 and HTTP/2"
@@ -127,6 +146,7 @@ tests = [
   "sozu_e2e::tests::default_answer_escaping_tests::test_h2_default_answer_escapes_the_request_target",
   "sozu_lib::protocol::kawa_h1::answers::tests::no_built_in_page_carries_markup_from_a_request",
 ]
+core = true
 
 [[behaviour]]
 name = "Built-in answer pages declare text/html; charset=utf-8 and X-Content-Type-Options: nosniff"
@@ -135,6 +155,7 @@ tests = [
   "sozu_e2e::tests::default_answer_escaping_tests::test_h2_default_answer_escapes_the_request_target",
   "sozu_lib::protocol::kawa_h1::answers::tests::no_built_in_page_carries_markup_from_a_request",
 ]
+core = true
 
 [[behaviour]]
 name = "Request values shown in a custom HTML, XML or untyped answer page are escaped, so that they never render as markup"
@@ -142,10 +163,12 @@ tests = [
   "sozu_lib::protocol::kawa_h1::answers::tests::a_markup_body_escapes_the_bytes_the_client_chose",
   "sozu_lib::protocol::kawa_h1::answers::tests::content_type_lines_that_disagree_escape_as_markup",
 ]
+core = true
 
 [[behaviour]]
 name = "Request values shown in a JSON answer page are escaped as the inside of a JSON string"
 tests = ["sozu_lib::protocol::kawa_h1::answers::tests::a_json_body_escapes_the_value_as_a_string"]
+core = true
 
 [[behaviour]]
 name = "Request values shown in a plain-text answer page, or in a header of any answer, are left as they are"
@@ -154,10 +177,12 @@ tests = [
   "sozu_lib::protocol::kawa_h1::answers::tests::any_other_media_type_keeps_the_value_as_it_is",
   "sozu_lib::protocol::kawa_h1::answers::tests::content_type_lines_that_disagree_escape_as_markup",
 ]
+core = true
 
 [[behaviour]]
 name = "A value that needs no escaping is written to the answer page without being copied"
 tests = ["sozu_lib::protocol::kawa_h1::answers::tests::a_value_with_nothing_to_escape_is_borrowed"]
+core = true
 
 [[behaviour]]
 name = "The route shown in an answer page holds the method, host and path as far as they are known"
@@ -167,10 +192,12 @@ tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::test_get_route_method_and_authority_only",
   "sozu_lib::protocol::kawa_h1::editor::tests::test_get_route_method_only",
 ]
+core = true
 
 [[behaviour]]
 name = "A default answer is sent at once, without waiting for another event on the client socket"
 tests = ["sozu_lib::protocol::mux::answers::tests::set_default_answer_arms_writable_and_signals"]
+runtimes = ["pages_of_sozu", "default_answer_in_http2"]
 
 [[behaviour]]
 name = "A backend response that fails before any byte of it reached the client is replaced with a 502"
@@ -178,27 +205,37 @@ tests = [
   "sozu_e2e::tests::tests::test_http_behaviors",
   "sozu_lib::protocol::mux::shared::tests::an_errored_response_already_handed_to_the_client_is_not_replaced",
 ]
+runtimes = [
+  "answer_that_is_no_http",
+  "answer_cut_in_its_head",
+  "new_connection_that_ends_under_a_request",
+  "new_connection_that_is_reset_under_a_request",
+]
 
 [[behaviour]]
 name = "The 400 that refuses a rewritten path on HTTPS carries the frontend's Strict-Transport-Security"
 tests = [
   "sozu_lib::protocol::mux::router::tests::a_refused_rewritten_path_on_https_keeps_the_hsts_edit_for_its_400",
 ]
+core = true
 
 [[behaviour]]
 name = "An answer page whose Content-Length lines disagree is refused"
 tests = []
 gap = "No test of the initial state, where two equal lines made `Template::new` panic. `template_new_drops_the_lines_kawa_elides` came with the fix, #2064."
+core = true
 
 [[behaviour]]
 name = "An answer page that uses a body-only variable in a header is refused"
 tests = []
 gap = "No test of the initial state. `kawa_h1::answers::tests::a_page_with_body_only_text_in_a_header_is_refused` proves it since."
+core = true
 
 [[behaviour]]
 name = "A default answer whose status has no page of its own is sent as the 503 page"
 tests = []
 gap = "No test of the initial state. `mux::answers::tests::a_status_without_a_page_is_answered_with_the_503_one_and_counted_apart` proves it since."
+core = true
 
 [[behaviour]]
 name = "A frontend that answers directly never contacts a backend, with or without a cluster"
@@ -209,10 +246,16 @@ tests = [
   "sozu_e2e::tests::frontend_answer_tests::test_answer_https_keeps_hsts_drops_frontend_header_edits",
   "sozu_e2e::tests::frontend_answer_tests::test_answer_statuses_clusterless_and_listener_template",
 ]
+runtimes = [
+  "answers_of_a_frontend_alone",
+  "answers_of_a_frontend_without_a_cluster",
+  "answer_of_a_frontend_beside_a_stream",
+]
 
 [[behaviour]]
 name = "A frontend that answers directly does so whatever the request: GET, HEAD, a body of either framing, or Expect: 100-continue"
 tests = ["sozu_e2e::tests::frontend_answer_tests::test_answer_h1_methods_and_bodies"]
+runtimes = ["answers_of_a_frontend_alone"]
 
 [[behaviour]]
 name = "A frontend that answers directly for one path leaves the other paths of its host forwarded to the backend"
@@ -221,18 +264,21 @@ tests = [
   "sozu_e2e::tests::frontend_answer_tests::test_answer_h2c_with_and_without_data",
   "sozu_e2e::tests::frontend_answer_tests::test_answer_https_h2_multiplexed",
 ]
+core = true
 
 [[behaviour]]
 name = "A frontend that answers directly serves the listener's own page, never the one of its cluster"
 tests = [
   "sozu_e2e::tests::frontend_answer_tests::test_answer_statuses_clusterless_and_listener_template",
 ]
+core = true
 
 [[behaviour]]
 name = "A frontend that answers directly sends its Strict-Transport-Security header, but none of its other response header edits"
 tests = [
   "sozu_e2e::tests::frontend_answer_tests::test_answer_https_keeps_hsts_drops_frontend_header_edits",
 ]
+core = true
 
 [[behaviour]]
 name = "A request that no frontend matches is answered 404"
@@ -240,7 +286,9 @@ tests = [
   "sozu_e2e::tests::tests::test_builtin_404_default_answer_closes_connection",
   "sozu_e2e::tests::tests::test_http_behaviors",
 ]
+runtimes = ["pages_of_sozu"]
 
 [[behaviour]]
 name = "A request routed to a cluster without any backend is answered 503"
 tests = ["sozu_e2e::tests::tests::test_http_behaviors"]
+core = true
