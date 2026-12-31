@@ -404,6 +404,7 @@ impl SimNetwork {
 
 impl Network for SimNetwork {
     type Stream = SimStream;
+    type Listener = std::convert::Infallible;
 
     fn dial(&self, address: SocketAddr, unix_path: Option<&str>) -> io::Result<SimStream> {
         let mut kernel = self.call();

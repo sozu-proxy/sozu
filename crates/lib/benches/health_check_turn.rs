@@ -94,6 +94,7 @@ enum Nowhere {
 
 impl Network for Nowhere {
     type Stream = Silence;
+    type Listener = std::convert::Infallible;
 
     fn dial(&self, _: SocketAddr, _: Option<&str>) -> io::Result<Silence> {
         match self {
@@ -342,6 +343,7 @@ struct SecuredNetwork {
 
 impl Network for SecuredNetwork {
     type Stream = Secured;
+    type Listener = std::convert::Infallible;
 
     fn dial(&self, _: SocketAddr, _: Option<&str>) -> io::Result<Secured> {
         let wire = Rc::new(RefCell::new(Wire {

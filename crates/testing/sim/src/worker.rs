@@ -26,7 +26,7 @@ use sozu_command_lib::proto::command::{
     filtered_metrics::Inner as Metric, response_content::ContentType,
 };
 use sozu_lib::{
-    Protocol, Token,
+    Protocol, ProxyConfiguration, Token,
     backends::{Backend, BackendMap},
     http::HttpProxy,
     metrics::{METRICS, names},
@@ -153,7 +153,7 @@ impl Worker {
         let listener = ListenToken(self.listener.0);
         let proxy = Rc::clone(&self.proxy);
         let mut its = self.proxy.borrow_mut();
-        its.open_session(stream, peer, listener, Duration::ZERO, proxy)
+        its.create_session(stream, peer, listener, Duration::ZERO, proxy)
             .ok()?;
         self.event_loop.opened();
         Some(id)

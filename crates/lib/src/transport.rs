@@ -29,8 +29,8 @@ use socket2::SockRef;
 use crate::{
     Interest, Token,
     socket::{
-        FrontRustls, SocketHandler, SocketResult, TransportProtocol, plain_socket_read,
-        plain_socket_write, plain_socket_write_vectored, stats::socket_rtt,
+        FrontRustls, ServerBindError, SocketHandler, SocketResult, TransportProtocol,
+        plain_socket_read, plain_socket_write, plain_socket_write_vectored, stats::socket_rtt,
     },
 };
 
@@ -388,8 +388,8 @@ pub trait HttpsStream: HttpStream + Read + Write {
         + AsMut<FrontRustls<Self>>;
 }
 
-/// The network, as a proxy sees it. It opens the connections to the backends, and
-/// reports the events of every connection it was asked to watch.
+/// The network, as a proxy sees it. It opens the connections to the backends, accepts
+/// those of the clients, and reports the events of every one it was asked to watch.
 ///
 /// The one of a worker is its `mio::Registry`, over the sockets of the kernel. A
 /// simulation brings its own, and then it decides how a connect ends and in which
@@ -401,6 +401,13 @@ pub trait HttpsStream: HttpStream + Read + Write {
 pub trait Network {
     /// A connection of this network. The logs name it by its `Debug`.
     type Stream: Transport + fmt::Debug;
+
+    /// A socket of this network that takes connections. The logs name it by its
+    /// `Debug`.
+    ///
+    /// A network that only dials names [`Infallible`](std::convert::Infallible), which
+    /// has no value, and leaves out the calls from [`Self::listen`] on: they refuse.
+    type Listener: fmt::Debug;
 
     /// Start to connect to `address`, or to the Unix socket `unix_path` when it
     /// is given, without waiting for the answer.
@@ -424,6 +431,44 @@ pub trait Network {
     /// Report no more events of `stream`. Dropping it does the same, without this
     /// call.
     fn deregister(&self, stream: &mut Self::Stream) -> io::Result<()>;
+
+    /// Open a socket that takes connections on `address`, and only those that come
+    /// through the network interface `interface` when it is given.
+    fn listen(
+        &self,
+        _address: SocketAddr,
+        _interface: Option<&str>,
+    ) -> Result<Self::Listener, ServerBindError> {
+        Err(ServerBindError::SocketCreationError(
+            ErrorKind::Unsupported.into(),
+        ))
+    }
+
+    /// Have the connections that `listener` accepts send small writes at once, as
+    /// [`Transport::set_nodelay`] does for one. It holds for those that are established
+    /// after this call, not for those that wait already.
+    fn set_listener_nodelay(&self, _listener: &Self::Listener) -> io::Result<()> {
+        Err(ErrorKind::Unsupported.into())
+    }
+
+    /// Report under `token` that `listener` has connections to accept. The event comes
+    /// once for what is there, see [`Transport`]: [`Self::accept`] is to be called until
+    /// it answers `ErrorKind::WouldBlock`.
+    fn register_listener(&self, _listener: &mut Self::Listener, _token: Token) -> io::Result<()> {
+        Err(ErrorKind::Unsupported.into())
+    }
+
+    /// Report no more connections of `listener`. Those that nobody accepted stay, for
+    /// whoever has the socket next.
+    fn deregister_listener(&self, _listener: &mut Self::Listener) -> io::Result<()> {
+        Err(ErrorKind::Unsupported.into())
+    }
+
+    /// Take the next connection that waits on `listener`, with the address of its peer.
+    /// It is not registered yet. `ErrorKind::WouldBlock` says that none is left.
+    fn accept(&self, _listener: &Self::Listener) -> io::Result<(Self::Stream, SocketAddr)> {
+        Err(ErrorKind::Unsupported.into())
+    }
 }
 
 /// A connection of the network `N`, as the multiplexer of an HTTP session has it.
@@ -693,6 +738,7 @@ pub(crate) struct MemoryNetwork;
 #[cfg(test)]
 impl Network for MemoryNetwork {
     type Stream = MemoryTransport;
+    type Listener = std::convert::Infallible;
 
     fn dial(&self, address: SocketAddr, unix_path: Option<&str>) -> io::Result<MemoryTransport> {
         if unix_path.is_some() {

@@ -9,12 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mio::{
-    Registry,
-    net::{TcpListener as MioTcpListener, TcpStream},
-};
+use mio::Registry;
 use rusty_ulid::Ulid;
-use socket2::SockRef;
 use sozu_command::{
     listener_key::ListenerKey,
     logging::CachedTags,
@@ -39,6 +35,7 @@ use crate::{
     SessionIsToBeClosed, SessionMetrics, SessionResult, StateMachineBuilder, StateResult, Token,
     backends::BackendMap,
     clock,
+    listen_socket::ListenSockets,
     pool::Pool,
     protocol::{
         Pipe, SessionState,
@@ -52,7 +49,6 @@ use crate::{
     },
     router::{HstsOrigin, RequestHeaders, RouteResult, Router, RouterError},
     server::{ListenToken, SessionManager},
-    socket::{register, server_bind},
     timer::TimeoutContainer,
     transport::{HttpStream, Named, Network},
 };
@@ -864,40 +860,10 @@ pub type Hostname = String;
 /// that never asked for it; clients that want HTTP/2 there use the TLS ALPN
 /// path (`HttpsListener`, selector `h2`).
 pub struct HttpListener {
-    active: bool,
     address: SocketAddr,
     answers: Rc<RefCell<HttpAnswers>>,
     config: HttpListenerConfig,
     fronts: Router,
-    listener: Option<MioTcpListener>,
-    /// A socket this listener holds but has NOT registered.
-    ///
-    /// `activate()` parks an inherited socket here when `Registry::register`
-    /// fails, instead of letting the `?` drop and close a descriptor
-    /// `Listeners::get_*` has already removed from the SCM table (sozu#1342).
-    /// The next activation reuses it rather than binding a second one.
-    ///
-    /// Deliberately NOT `listener`: every other consumer reads that field's
-    /// `Some` as "registered and live" — `soft_stop` and `hard_stop`
-    /// deregister it and report the failure, `give_back_listener` hands it
-    /// back as an activated socket, `accept` accepts on it. A parked socket is
-    /// none of those things, and putting it there made a failed registration
-    /// answer `ENOENT` from `deregister` and fail the whole soft stop.
-    parked_listener: Option<MioTcpListener>,
-    /// Set by `activate()`, cleared by the first `accept()` that answers
-    /// `WouldBlock`: while set, `accept()` sets `TCP_NODELAY` on each socket
-    /// it returns.
-    ///
-    /// `activate()` sets `TCP_NODELAY` on the listening socket, and the kernel
-    /// copies it to every socket whose handshake completes afterwards, so a
-    /// steady-state accept needs no `setsockopt(2)` of its own
-    /// (sozu-proxy/sozu#1586). A connection that completed its handshake
-    /// BEFORE that call does not get it: the flag is copied when the
-    /// handshake completes, not when the socket is accepted. That is the
-    /// backlog of a socket inherited from a worker that never set the flag,
-    /// and whatever a fresh socket queued between `listen(2)` and
-    /// `activate()`. The first accept drain takes exactly that backlog.
-    nodelay_backlog: bool,
     /// The peers this listener accepts a PROXY protocol header from, parsed
     /// from `config.proxy_protocol_trusted_sources`. `accept()` closes a
     /// connection from any other peer before a session exists for it.
@@ -1110,6 +1076,9 @@ pub struct HttpProxy<N: Network = Registry> {
     backends: Rc<RefCell<BackendMap>>,
     clusters: HashMap<ClusterId, Cluster>,
     listeners: HashMap<Token, Rc<RefCell<HttpListener>>>,
+    /// What the active listeners accept on. It is not in the listeners: a session keeps
+    /// the one it came in on, and must not keep its socket open.
+    sockets: ListenSockets<N::Listener>,
     pool: Rc<RefCell<Pool>>,
     registry: N,
     sessions: Rc<RefCell<SessionManager>>,
@@ -1126,6 +1095,7 @@ impl<N: Network> HttpProxy<N> {
             backends,
             clusters: HashMap::new(),
             listeners: HashMap::new(),
+            sockets: ListenSockets::new("HTTP"),
             pool,
             registry,
             sessions,
@@ -1223,18 +1193,14 @@ impl<N: Network> HttpProxy<N> {
     /// [`activate_listener`](Self::activate_listener) for `addr`. See
     /// [`crate::InheritedSocketFate`].
     ///
-    /// The event loop is single-threaded, so nothing can change the listener's
-    /// `active` flag between this answer and the `activate_listener` call that
-    /// acts on it.
+    /// The event loop is single-threaded, so nothing can give the listener a socket
+    /// or take it away between this answer and the `activate_listener` call that acts
+    /// on it.
     pub fn inherited_socket_fate(&self, addr: &ListenerKey) -> crate::InheritedSocketFate {
         use crate::InheritedSocketFate;
-        match self
-            .listeners
-            .values()
-            .find(|listener| listener.borrow().is(addr))
-        {
+        match self.listener_token(addr) {
             None => InheritedSocketFate::Unclaimed,
-            Some(listener) if listener.borrow().active => InheritedSocketFate::Refused,
+            Some(token) if self.sockets.is_serving(token) => InheritedSocketFate::Refused,
             Some(_) => InheritedSocketFate::Adopted,
         }
     }
@@ -1249,61 +1215,28 @@ impl<N: Network> HttpProxy<N> {
     /// once, at the end of the lifetime.
     pub fn listener_token(&self, address: &ListenerKey) -> Option<Token> {
         self.listeners
-            .iter()
-            .find(|(_, listener)| listener.borrow().is(address))
-            .map(|(token, _)| *token)
+            .values()
+            .map(|listener| listener.borrow())
+            .find(|listener| listener.is(address))
+            .map(|listener| listener.token)
     }
 
-    pub(crate) fn listener_fds(&self) -> Vec<(ListenerKey, RawFd)> {
-        self.listeners
-            .values()
-            .filter_map(|listener| {
-                let listener = listener.borrow();
-                let socket = listener.listener.as_ref()?;
-                Some((listener.key(), socket.as_raw_fd()))
-            })
-            .collect()
-    }
-
-    pub fn give_back_listeners(&mut self) -> Vec<(ListenerKey, MioTcpListener)> {
-        self.listeners
-            .values()
-            .filter_map(|listener| {
-                let mut owned = listener.borrow_mut();
-                if let Some(listener) = owned.listener.take() {
-                    // Reset `active` so a subsequent `activate()` re-binds
-                    // instead of short-circuiting on the stale flag.
-                    owned.active = false;
-                    return Some((owned.key(), listener));
-                }
-
-                None
-            })
-            .collect()
+    pub fn give_back_listeners(&mut self) -> Vec<(ListenerKey, N::Listener)> {
+        self.sockets.give_back_all()
     }
 
     pub fn give_back_listener(
         &mut self,
         address: &ListenerKey,
-    ) -> Result<(Token, MioTcpListener), ProxyError> {
-        let listener = self
-            .listeners
-            .values()
-            .find(|listener| listener.borrow().is(address))
+    ) -> Result<(Token, N::Listener), ProxyError> {
+        let token = self
+            .listener_token(address)
             .ok_or(ProxyError::NoListenerFound(address.clone()))?;
-
-        let mut owned = listener.borrow_mut();
-
-        let taken_listener = owned
-            .listener
-            .take()
+        let socket = self
+            .sockets
+            .give_back(token)
             .ok_or(ProxyError::UnactivatedListener)?;
-
-        // Reset `active` so a subsequent `activate()` re-binds instead of
-        // short-circuiting on the stale flag.
-        owned.active = false;
-
-        Ok((owned.token, taken_listener))
+        Ok((token, socket))
     }
 
     /// Every listener on `address`, whatever its interface. Frontends and
@@ -1496,18 +1429,23 @@ impl<N: Network> HttpProxy<N> {
     }
 }
 
+/// What another worker is handed of the sockets.
+impl<N: Network<Listener: AsRawFd>> HttpProxy<N> {
+    pub(crate) fn listener_fds(&self) -> Vec<(ListenerKey, RawFd)> {
+        self.sockets
+            .serving()
+            .map(|(key, socket)| (key.clone(), socket.as_raw_fd()))
+            .collect()
+    }
+}
+
 /// What opens and closes the sockets that a listener accepts on.
-impl HttpProxy {
+impl<N: Network> HttpProxy<N> {
     pub fn remove_listener(&mut self, remove: RemoveListener) -> Result<(), ProxyError> {
         let len = self.listeners.len();
         let remove_address = remove.listener_key();
-        // Close the sockets first: a session still holding the listener
-        // object would keep an open socket alive past the map entry.
-        for listener in self.listeners.values() {
-            let mut listener = listener.borrow_mut();
-            if listener.is(&remove_address) {
-                listener.close_sockets(&self.registry);
-            }
+        if let Some(token) = self.listener_token(&remove_address) {
+            self.sockets.close(&self.registry, token);
         }
         self.listeners
             .retain(|_, l| !l.borrow().is(&remove_address));
@@ -1523,69 +1461,46 @@ impl HttpProxy {
     }
 
     pub fn activate_listener(
-        &self,
+        &mut self,
         addr: &ListenerKey,
-        tcp_listener: Option<MioTcpListener>,
+        tcp_listener: Option<N::Listener>,
     ) -> Result<Token, ProxyError> {
-        let listener = self
-            .listeners
-            .values()
-            .find(|listener| listener.borrow().is(addr))
+        let token = self
+            .listener_token(addr)
             .ok_or(ProxyError::NoListenerFound(addr.clone()))?;
-
-        listener
-            .borrow_mut()
-            .activate(&self.registry, tcp_listener)
-            .map_err(|listener_error| ProxyError::ListenerActivation {
+        self.sockets
+            .open(&self.registry, token, addr.clone(), tcp_listener)
+            .map_err(|error| ProxyError::ListenerActivation {
                 address: addr.address,
-                listener_error,
-            })
+                listener_error: error.into_listener_error(addr.address),
+            })?;
+        Ok(token)
     }
 
     pub fn soft_stop(&mut self) -> Result<(), ProxyError> {
-        let listeners = std::mem::take(&mut self.listeners);
-        let mut socket_errors = vec![];
-        for l in listeners.values() {
-            if let Some(mut sock) = l.borrow_mut().listener.take() {
-                debug!("{} deregistering socket {:?}", log_module_context!(), sock);
-                if let Err(e) = self.registry.deregister(&mut sock) {
-                    let error = format!("socket {sock:?}: {e:?}");
-                    socket_errors.push(error);
-                }
-            }
-        }
-
-        if !socket_errors.is_empty() {
-            return Err(ProxyError::SoftStop {
-                proxy_protocol: "HTTP".to_string(),
-                error: format!("Error deregistering listen sockets: {socket_errors:?}"),
-            });
-        }
-
-        Ok(())
+        self.close_listeners()
+            .map_err(|error| ProxyError::SoftStop {
+                proxy_protocol: "HTTP".to_owned(),
+                error,
+            })
     }
 
     pub fn hard_stop(&mut self) -> Result<(), ProxyError> {
-        let mut listeners = std::mem::take(&mut self.listeners);
-        let mut socket_errors = vec![];
-        for (_, l) in listeners.drain() {
-            if let Some(mut sock) = l.borrow_mut().listener.take() {
-                debug!("{} deregistering socket {:?}", log_module_context!(), sock);
-                if let Err(e) = self.registry.deregister(&mut sock) {
-                    let error = format!("socket {sock:?}: {e:?}");
-                    socket_errors.push(error);
-                }
-            }
-        }
+        self.close_listeners()
+            .map_err(|error| ProxyError::HardStop {
+                proxy_protocol: "HTTP".to_owned(),
+                error,
+            })
+    }
 
-        if !socket_errors.is_empty() {
-            return Err(ProxyError::HardStop {
-                proxy_protocol: "HTTP".to_string(),
-                error: format!("Error deregistering listen sockets: {socket_errors:?}"),
-            });
+    /// Forget every listener, and close its socket.
+    fn close_listeners(&mut self) -> Result<(), String> {
+        self.listeners.clear();
+        let errors = self.sockets.close_all(&self.registry);
+        match errors.is_empty() {
+            true => Ok(()),
+            false => Err(format!("Error deregistering listen sockets: {errors:?}")),
         }
-
-        Ok(())
     }
 }
 
@@ -1610,34 +1525,6 @@ impl HttpListener {
         key.matches(&self.address, self.config.interface.as_deref())
     }
 
-    /// Stop listening: close this listener's sockets and deregister them.
-    ///
-    /// Sessions accepted on this listener clone the `Rc` that owns it, so
-    /// dropping the proxy's map entry does not drop the socket while any of
-    /// them is alive: it would stay open, listening and registered in epoll
-    /// under a slab token `RemoveListener` has just freed, completing
-    /// handshakes into a backlog nobody accepts until the last session of
-    /// the listener closed (H2, WebSocket and TCP pipes keep it for as long
-    /// as they live). Taking the socket out of the listener is what closes
-    /// it, as `HttpProxy::give_back_listener` and `HttpProxy::soft_stop`
-    /// (`crates/lib/src/http.rs`) do. The parked socket of a failed
-    /// `HttpListener::activate` is bound and listening too, so it goes as well.
-    fn close_sockets(&mut self, registry: &Registry) {
-        // A socket-less listener is not active, as after `give_back_listener`.
-        self.active = false;
-        self.parked_listener = None;
-        if let Some(mut socket) = self.listener.take()
-            && let Err(error) = registry.deregister(&mut socket)
-        {
-            error!(
-                "{} error deregistering HTTP listen socket {:?}: {:?}",
-                log_module_context!(),
-                socket,
-                error
-            );
-        }
-    }
-
     pub fn new(config: HttpListenerConfig, token: Token) -> Result<HttpListener, ListenerError> {
         // Defense in depth, as `update_config`: the main-process state
         // refuses an unknown mode, a raw protobuf client may not.
@@ -1650,14 +1537,10 @@ impl HttpListener {
             config.expect_proxy,
         )?);
         Ok(HttpListener {
-            active: false,
             address: config.address.into(),
             answers: Rc::new(RefCell::new(answers)),
             config,
             fronts: Router::new(),
-            listener: None,
-            parked_listener: None,
-            nodelay_backlog: false,
             proxy_sources,
             tags: BTreeMap::new(),
             token,
@@ -1700,87 +1583,6 @@ impl HttpListener {
             config.expect_proxy,
         )?;
         Ok(())
-    }
-
-    pub fn activate(
-        &mut self,
-        registry: &Registry,
-        tcp_listener: Option<MioTcpListener>,
-    ) -> Result<Token, ListenerError> {
-        if self.active {
-            return Ok(self.token);
-        }
-        let address: SocketAddr = self.config.address.into();
-
-        // Reuse a socket a previous attempt parked here after a failed
-        // registration, rather than binding a second one. Taking it
-        // unconditionally is what keeps the two from coexisting: if the caller
-        // ALSO handed one over, the parked socket is disposed of deliberately
-        // below instead of being silently overwritten.
-        let parked = self.parked_listener.take();
-        let mut listener = match (tcp_listener, parked) {
-            (Some(inherited), Some(parked)) => {
-                // Not reachable while `Listeners::get_*` removes the entry it
-                // hands over and `scm_listeners` is written once: a parked
-                // socket means this address's entry was already consumed, so
-                // the caller cannot have another. Neither of those is enforced
-                // here, so dispose of the loser explicitly and loudly rather
-                // than letting an assignment close it — that silent close is
-                // sozu#1342 itself.
-                warn!(
-                    "{} closing the socket parked on the HTTP listener for {}: an \
-                     inherited socket arrived for the same address and is the one being \
-                     activated",
-                    log_module_context!(),
-                    address
-                );
-                drop(parked);
-                inherited
-            }
-            (Some(inherited), None) => inherited,
-            (None, Some(parked)) => parked,
-            (None, None) => server_bind(address, self.config.interface.as_deref()).map_err(
-                |server_bind_error| ListenerError::Activation {
-                    address,
-                    error: server_bind_error.to_string(),
-                },
-            )?,
-        };
-
-        // Once per listener, on whichever socket won above — freshly bound,
-        // inherited over SCM_RIGHTS from a worker that may never have set it,
-        // or parked by a failed registration. Every socket this listener
-        // accepts from now on inherits it; see `nodelay_backlog` for the ones
-        // already queued.
-        if let Err(e) = SockRef::from(&listener).set_tcp_nodelay(true) {
-            error!(
-                "{} error setting nodelay on listen socket({:?}): {:?}",
-                log_module_context!(),
-                listener,
-                e
-            );
-        }
-
-        let registration = register(registry, &mut listener, self.token, Interest::READABLE)
-            .map_err(ListenerError::SocketRegistration);
-        if let Err(error) = registration {
-            // Park the socket instead of letting the `?` drop it. `register`
-            // is fallible (EEXIST for a descriptor still registered because
-            // `notify_deactivate_listener` only logs a failed deregister,
-            // EBADF, ENOMEM), and a socket still held in a local is dropped —
-            // and closed — on the way out. For an SCM-inherited socket that is
-            // the sozu#1342 close in a second place: `Listeners::get_*` has
-            // already removed the entry, so nothing else owns the descriptor.
-            // It goes to `parked_listener`, never to `listener`, because every other
-            // consumer of that field reads `Some` as "registered and live".
-            self.parked_listener = Some(listener);
-            return Err(error);
-        }
-
-        self.listener = Some(listener);
-        self.nodelay_backlog = true;
-        self.active = true;
-        Ok(self.token)
     }
 
     /// Apply a partial-update patch to this listener's live configuration.
@@ -1995,57 +1797,11 @@ impl HttpListener {
             .remove_http_front(&http_front)
             .map_err(ListenerError::RemoveFrontend)
     }
-
-    /// Accept the next connection this listener keeps.
-    ///
-    /// A connection from a peer outside `proxy_protocol_trusted_sources` is
-    /// closed here and the next one is taken, so the caller never sees it:
-    /// no session, buffer or timer is spent on it, and the edge-triggered
-    /// drain of `Server::accept` (`crates/lib/src/server.rs`) still runs until
-    /// `WouldBlock`.
-    fn accept(&mut self) -> Result<(TcpStream, SocketAddr), AcceptError> {
-        let Some(ref sock) = self.listener else {
-            error!(
-                "{} cannot accept connections, no listening socket available",
-                log_module_context!()
-            );
-            return Err(AcceptError::NoListenSocket);
-        };
-        loop {
-            match sock.accept() {
-                Ok((frontend_sock, peer)) => {
-                    if !self.proxy_sources.admits(&peer) {
-                        self.proxy_sources
-                            .refuse(frontend_sock, &peer, &self.address);
-                        continue;
-                    }
-                    if self.nodelay_backlog
-                        && let Err(e) = frontend_sock.set_nodelay(true)
-                    {
-                        error!(
-                            "{} error setting nodelay on front socket({:?}): {:?}",
-                            log_module_context!(),
-                            frontend_sock,
-                            e
-                        );
-                    }
-                    return Ok((frontend_sock, peer));
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    // The backlog queued before `activate()` is drained.
-                    self.nodelay_backlog = false;
-                    return Err(AcceptError::WouldBlock);
-                }
-                Err(e) => {
-                    error!("{} accept() IO error: {:?}", log_module_context!(), e);
-                    return Err(AcceptError::IoError);
-                }
-            }
-        }
-    }
 }
 
-impl ProxyConfiguration for HttpProxy {
+impl<N: Network<Stream: HttpStream> + 'static> ProxyConfiguration for HttpProxy<N> {
+    type Stream = N::Stream;
+
     fn notify(&mut self, request: WorkerRequest) -> WorkerResponse {
         let request_id = request.id.clone();
 
@@ -2181,31 +1937,17 @@ impl ProxyConfiguration for HttpProxy {
         }
     }
 
-    fn accept(&mut self, token: ListenToken) -> Result<(TcpStream, SocketAddr), AcceptError> {
-        if let Some(listener) = self.listeners.get(&Token(token.0)) {
-            listener.borrow_mut().accept()
-        } else {
-            Err(AcceptError::NoListenSocket)
-        }
+    fn accept(&mut self, token: ListenToken) -> Result<(N::Stream, SocketAddr), AcceptError> {
+        let token = Token(token.0);
+        let Some(listener) = self.listeners.get(&token) else {
+            return Err(AcceptError::NoListenSocket);
+        };
+        let listener = listener.borrow();
+        self.sockets
+            .accept(&self.registry, token, &listener.proxy_sources)
     }
 
     fn create_session(
-        &mut self,
-        frontend_sock: TcpStream,
-        peer: SocketAddr,
-        listener_token: ListenToken,
-        wait_time: Duration,
-        proxy: Rc<RefCell<Self>>,
-    ) -> Result<(), AcceptError> {
-        self.open_session(frontend_sock, peer, listener_token, wait_time, proxy)
-    }
-}
-
-impl<N: Network<Stream: HttpStream> + 'static> HttpProxy<N> {
-    /// Start the session of `frontend_sock`, which the listener behind
-    /// `listener_token` accepted from `peer`. See
-    /// [`ProxyConfiguration::create_session`], which only takes a socket of the kernel.
-    pub fn open_session(
         &mut self,
         mut frontend_sock: N::Stream,
         peer: SocketAddr,
@@ -2220,7 +1962,7 @@ impl<N: Network<Stream: HttpStream> + 'static> HttpProxy<N> {
             .ok_or(AcceptError::IoError)?;
 
         // No `set_nodelay` here: the socket has `TCP_NODELAY` from its
-        // listener, or from `HttpListener::accept` if it was queued before the
+        // listener, or from `HttpProxy::accept` if it was queued before the
         // listener set it.
         let mut session_manager = self.sessions.borrow_mut();
         let slab_len_before = session_manager.slab.len();
@@ -2996,16 +2738,12 @@ mod tests {
             .expect("Could not create default HTTP listener config");
 
         let listener = HttpListener {
-            parked_listener: None,
-            nodelay_backlog: false,
             proxy_sources: ProxySourceGate::default(),
-            listener: None,
             address: address.into(),
             fronts,
             answers: Rc::new(RefCell::new(HttpAnswers::new(&BTreeMap::new()).unwrap())),
             config: default_config,
             token: Token(0),
-            active: true,
             tags: BTreeMap::new(),
         };
 
@@ -4496,13 +4234,13 @@ mod tests {
     ///
     /// The kernel copies `TCP_NODELAY` from a listening socket to each socket
     /// it accepts, at the moment the handshake completes. The listener sets it
-    /// once in `activate`. The first accept drain still sets it per connection
+    /// once, when it is activated. The first accept drain still sets it per connection
     /// for whatever was already in the backlog, so this test drains that pass
     /// first, until `WouldBlock`, and only then opens the connection whose flag
     /// it reads: that one can only have it from the listener.
     ///
-    /// To SEE THIS RED: in `HttpListener::activate`, delete the
-    /// `SockRef::from(&listener).set_tcp_nodelay(true)` block. The listener then
+    /// To SEE THIS RED: in `ListenSockets::open` (`crates/lib/src/listen_socket.rs`),
+    /// delete the call to `Network::set_listener_nodelay`. The listener then
     /// has no flag to pass on and the accepted socket reads `false`.
     #[test]
     fn a_steady_state_accepted_socket_inherits_nodelay_and_its_peer_address() {
@@ -4566,8 +4304,8 @@ mod tests {
     /// header from whoever connected and report the client address it
     /// claims.
     ///
-    /// To SEE THIS RED: drop the `self.proxy_sources.admits(&peer)` branch of
-    /// `HttpListener::accept`. The first call then hands over the unlisted
+    /// To SEE THIS RED: drop the `proxy_sources.admits(&peer)` branch of
+    /// `ListenSockets::accept` (`crates/lib/src/listen_socket.rs`). The first call then hands over the unlisted
     /// connection queued first.
     #[test]
     fn a_connection_from_outside_the_trusted_sources_is_closed_at_accept() {

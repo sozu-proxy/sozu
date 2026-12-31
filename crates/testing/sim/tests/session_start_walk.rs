@@ -73,7 +73,7 @@ use sozu_command_lib::proto::command::{
     RequestHttpFrontend, TlsVersion,
 };
 use sozu_lib::{
-    AcceptError, Protocol, Token,
+    AcceptError, Protocol, ProxyConfiguration, Token,
     backends::{Backend, BackendMap},
     clock,
     http::HttpProxy,
@@ -1502,12 +1502,12 @@ impl Worker {
             None => {
                 let proxy = Rc::clone(&self.http);
                 let mut http = self.http.borrow_mut();
-                http.open_session(stream, address, listener, Duration::ZERO, proxy)
+                http.create_session(stream, address, listener, Duration::ZERO, proxy)
             }
             Some(_) => {
                 let proxy = Rc::clone(&self.https);
                 let mut https = self.https.borrow_mut();
-                https.open_session(stream, address, listener, Duration::ZERO, proxy)
+                https.create_session(stream, address, listener, Duration::ZERO, proxy)
             }
         };
         self.world.borrow_mut().serving = None;

@@ -108,9 +108,9 @@ header is cut (`a_header_read_in_memory_leaves_the_payload_unread`,
 A fourth piece sits in front of them and is not a `SessionState`:
 `ProxySourceGate` (`crates/lib/src/protocol/proxy_protocol/source.rs`), the
 accept-time filter of a listener that names its
-`proxy_protocol_trusted_sources`. Each listener holds one, and its accept
-path — `HttpListener::accept` (`crates/lib/src/http.rs`), `HttpsListener::accept`
-(`crates/lib/src/https.rs`), `TcpProxy::accept` (`crates/lib/src/tcp.rs`) — asks
+`proxy_protocol_trusted_sources`. Each listener holds one, and the accept
+path that the three proxies share, `ListenSockets::accept`
+(`crates/lib/src/listen_socket.rs`), asks
 `ProxySourceGate::admits` for every connection `accept(2)` returns. A
 connection from a peer outside the list goes to `ProxySourceGate::refuse` and
 the loop takes the next one, so none of the three states above is ever built

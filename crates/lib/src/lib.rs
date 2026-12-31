@@ -350,6 +350,7 @@ mod event;
 pub mod features;
 pub mod health_check;
 pub mod http;
+mod listen_socket;
 pub mod load_balancing;
 pub mod pool;
 mod probe_schedule;
@@ -390,7 +391,6 @@ use std::{
 use backends::BackendError;
 pub use event::{Interest, Token};
 use hex::FromHexError;
-use mio::net::TcpStream;
 use protocol::http::{answers::HttpAnswers, answers::TemplateError, parser::Method};
 use router::RouterError;
 use rusty_ulid::Ulid;
@@ -1240,7 +1240,7 @@ pub enum AcceptError {
 ///
 /// `Server::notify_activate_listener` asks BEFORE it pulls a descriptor out of
 /// the SCM table, because `Listeners::get_*` removes the entry as it hands it
-/// over while `activate()` returns on its `if self.active` guard without
+/// over while the activation of an active listener returns without
 /// consuming anything. Taking a descriptor that nothing will consume drops the
 /// owning wrapper on the floor and closes the inherited socket unused — the
 /// accept backlog or receive buffer with it (sozu#1342).
@@ -1250,11 +1250,11 @@ pub enum InheritedSocketFate {
     /// socket. Take the descriptor.
     Adopted,
     /// A listener exists at the address and is already active on a socket of
-    /// its own. `activate()` short-circuits, so nothing consumes this
+    /// its own. The activation short-circuits, so nothing consumes this
     /// descriptor **now**. Close it deliberately.
     ///
-    /// Not because it could never be adopted: `give_back_listener` clears
-    /// `active` and keeps the listener object, so `DeactivateListener` followed
+    /// Not because it could never be adopted: `give_back_listener` takes the
+    /// socket and keeps the listener object, so `DeactivateListener` followed
     /// by `ActivateListener` — an operator-reachable feature, covered by
     /// `crates/testing/e2e/src/tests/listener_reactivation_tests.rs` — brings this address back
     /// to [`Adopted`](Self::Adopted). Closing here is therefore irreversible:
@@ -1433,16 +1433,20 @@ pub enum ProxyError {
 
 use self::server::ListenToken;
 pub trait ProxyConfiguration {
+    /// The connection of a client, on the network of the proxy: the `TcpStream` of a
+    /// worker.
+    type Stream;
+
     fn notify(&mut self, message: WorkerRequest) -> WorkerResponse;
     /// Accept one connection on the listener behind `token`, returning the
     /// socket together with the peer address `accept(2)` reported for it.
-    fn accept(&mut self, token: ListenToken) -> Result<(TcpStream, SocketAddr), AcceptError>;
+    fn accept(&mut self, token: ListenToken) -> Result<(Self::Stream, SocketAddr), AcceptError>;
     /// Build the session for a socket [`Self::accept`] returned. `peer` is the
     /// address `accept(2)` returned with it, so the session never has to ask
     /// the kernel again with `getpeername(2)`.
     fn create_session(
         &mut self,
-        socket: TcpStream,
+        socket: Self::Stream,
         peer: SocketAddr,
         token: ListenToken,
         wait_time: Duration,

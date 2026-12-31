@@ -543,6 +543,7 @@ impl Network {
 
 impl transport::Network for Network {
     type Stream = SimStream;
+    type Listener = std::convert::Infallible;
 
     fn dial(&self, address: SocketAddr, unix_path: Option<&str>) -> io::Result<SimStream> {
         let endpoint = match unix_path {

@@ -7,7 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mio::{Registry, net::TcpStream};
+use mio::{
+    Registry,
+    net::{TcpListener, TcpStream},
+};
 use rand::{
     Rng, SeedableRng,
     rngs::{StdRng, SysRng},
@@ -31,7 +34,7 @@ use crate::{
     },
     retry::{self, RetryPolicy},
     server::{self, push_event},
-    socket::register,
+    socket::{ServerBindError, register, server_bind},
     transport::Network,
 };
 
@@ -521,6 +524,7 @@ pub fn connect_backend(address: SocketAddr, unix_path: Option<&str>) -> std::io:
 /// `mio::Poll` of this registry returns.
 impl Network for Registry {
     type Stream = TcpStream;
+    type Listener = TcpListener;
 
     fn dial(&self, address: SocketAddr, unix_path: Option<&str>) -> std::io::Result<TcpStream> {
         connect_backend(address, unix_path)
@@ -537,6 +541,30 @@ impl Network for Registry {
 
     fn deregister(&self, stream: &mut TcpStream) -> std::io::Result<()> {
         Registry::deregister(self, stream)
+    }
+
+    fn listen(
+        &self,
+        address: SocketAddr,
+        interface: Option<&str>,
+    ) -> Result<TcpListener, ServerBindError> {
+        server_bind(address, interface)
+    }
+
+    fn set_listener_nodelay(&self, listener: &TcpListener) -> std::io::Result<()> {
+        socket2::SockRef::from(listener).set_tcp_nodelay(true)
+    }
+
+    fn register_listener(&self, listener: &mut TcpListener, token: Token) -> std::io::Result<()> {
+        register(self, listener, token, Interest::READABLE)
+    }
+
+    fn deregister_listener(&self, listener: &mut TcpListener) -> std::io::Result<()> {
+        Registry::deregister(self, listener)
+    }
+
+    fn accept(&self, listener: &TcpListener) -> std::io::Result<(TcpStream, SocketAddr)> {
+        listener.accept()
     }
 }
 

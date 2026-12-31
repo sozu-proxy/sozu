@@ -16,7 +16,6 @@
 
 use std::{cell::Cell, net::SocketAddr};
 
-use mio::net::TcpStream;
 use sozu_command::{logging::ansi_palette, trusted_sources::TrustedSources};
 
 use crate::metrics::names;
@@ -73,7 +72,7 @@ impl ProxySourceGate {
     /// The socket is dropped as it is. Nothing was read from it, so a peer
     /// that already sent bytes gets a reset and one that did not gets an
     /// orderly close; neither learns more than that the port is open.
-    pub fn refuse(&self, socket: TcpStream, peer: &SocketAddr, listener: &SocketAddr) {
+    pub fn refuse<S>(&self, socket: S, peer: &SocketAddr, listener: &SocketAddr) {
         debug_assert!(
             !self.admits(peer),
             "only a peer the gate does not admit may be refused"
@@ -104,9 +103,9 @@ impl ProxySourceGate {
     }
 }
 
-/// What the accept tests of the three listener kinds share: each of
-/// `HttpProxy::accept`, `HttpsProxy::accept` and `TcpProxy::accept` carries
-/// its own copy of the loop, so each is driven through the same scenario.
+/// What the accept tests of the three listener kinds share: `HttpProxy::accept`,
+/// `HttpsProxy::accept` and `TcpProxy::accept` are each driven through the same
+/// scenario.
 #[cfg(test)]
 pub(crate) mod testing {
     use std::{
@@ -315,7 +314,7 @@ mod tests {
             accepted
                 .set_nonblocking(true)
                 .expect("mio sockets are non-blocking");
-            listed.refuse(TcpStream::from_std(accepted), &peer, &address);
+            listed.refuse(mio::net::TcpStream::from_std(accepted), &peer, &address);
             assert_eq!(
                 untrusted_source_count() - before,
                 refusal,

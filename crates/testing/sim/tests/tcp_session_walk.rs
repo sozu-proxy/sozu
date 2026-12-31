@@ -67,7 +67,7 @@ use sozu_command_lib::{
     ready::Ready,
 };
 use sozu_lib::{
-    Protocol, Token,
+    Protocol, ProxyConfiguration, Token,
     backends::{Backend, BackendMap, PassiveDetection},
     clock,
     metrics::names::{self, tcp::sni_preread},
@@ -637,7 +637,7 @@ impl Worker {
             who
         };
         cx.record(Event::Opened(who, client));
-        let opened = self.proxy.borrow_mut().open_session(
+        let opened = self.proxy.borrow_mut().create_session(
             stream,
             address,
             ListenToken(service.listener.0),
