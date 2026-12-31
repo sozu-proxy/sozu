@@ -1,7 +1,7 @@
 //! event loop management
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     io::Error as IoError,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -1553,7 +1553,7 @@ impl<R: Runtime> Worker<R> {
     fn close_sessions(&mut self, target: &SessionTarget) -> ClosedSessions {
         // One slab entry per token: a session appears under its frontend
         // token and under each backend token, so deduplicate by frontend.
-        let mut targeted: HashMap<Token, Rc<RefCell<dyn ProxySession>>> = HashMap::new();
+        let mut targeted: BTreeMap<Token, Rc<RefCell<dyn ProxySession>>> = BTreeMap::new();
         for (_key, session) in self.sessions.borrow().slab.iter() {
             let borrowed = session.borrow();
             if borrowed.targets(target) {

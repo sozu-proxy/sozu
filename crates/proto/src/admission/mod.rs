@@ -21,7 +21,7 @@
 //!   listeners that wait for the gate.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeSet, HashSet, VecDeque},
     net::SocketAddr,
     time::{Duration, Instant},
 };
@@ -149,7 +149,7 @@ pub struct Admission<S> {
     /// `command::config::DEFAULT_EVICT_ON_QUEUE_FULL` for the rationale.
     pub(crate) evict_on_queue_full: bool,
     /// The listeners known to have connections to accept.
-    pub(crate) accept_ready: HashSet<ListenToken>,
+    pub(crate) accept_ready: BTreeSet<ListenToken>,
     /// Earliest instant at which [`Self::parked_listeners`] may hand
     /// `accept_ready` over again after an `accept(2)` failed on a live listener
     /// (see [`ACCEPT_RETRY_DELAY`]). `None` while no such failure is pending.
@@ -177,7 +177,7 @@ impl<S> Admission<S> {
             accept_queue_timeout,
             accept_queue: VecDeque::new(),
             evict_on_queue_full,
-            accept_ready: HashSet::new(),
+            accept_ready: BTreeSet::new(),
             accept_retry_at: None,
             deferred: false,
             gate_look_at: None,
@@ -1299,5 +1299,30 @@ mod tests {
         }
         assert_eq!(closed, silent[..2], "the two it takes, oldest first");
         assert_eq!(worker.free_buffers, BUFFERS_PER_REQUEST);
+    }
+
+    /// Sessions closed together go in the order of their slots, and so do the listeners
+    /// that a turn accepts from. The order of a hash set changes from one process to the
+    /// next, and what a worker did could not be played again.
+    ///
+    /// TO SEE THIS RED: take the sort out of `close` (`crates/proto/src/turn.rs`), or make
+    /// `Admission::accept_ready` a `HashSet`.
+    #[test]
+    fn a_worker_goes_through_its_sessions_and_its_listeners_in_the_same_order_every_time() {
+        let mut worker = Worker::new(20, false);
+        let sessions: Vec<Token> = (0..16).map(|_| worker.open_silent_session()).collect();
+        worker.close(&sessions.iter().copied().collect());
+        // The slab gives the slot that was freed last first.
+        let slots: Vec<Token> = (0..16).map(|_| worker.open_silent_session()).collect();
+        assert!(slots.iter().eq(sessions.iter().rev()));
+
+        let listeners = (0..16).map(ListenToken);
+        for listener in listeners.clone() {
+            let sessions = worker.sessions.borrow();
+            worker.admission.listener_ready(listener, &sessions);
+        }
+        let sessions = worker.sessions.borrow();
+        let parked = worker.admission.parked_listeners(worker.now, &sessions);
+        assert!(parked.into_iter().eq(listeners));
     }
 }
