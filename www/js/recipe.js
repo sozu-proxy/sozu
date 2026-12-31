@@ -11,6 +11,7 @@ export const PARTS = [
   'connector-pulsar',
   'exporter-prometheus',
   'exporter-pulsar',
+  'connector-acme',
   'tui',
   'splice',
   'opentelemetry',

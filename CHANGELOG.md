@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:connector-acme -->
+
+### Added
+
+- `sozu connector acme` obtains certificates from an ACME server such as Let's Encrypt, renews them when two thirds of their lifetime are over, and loads them into an HTTPS listener of a running Sōzu ([#926](https://github.com/sozu-proxy/sozu/issues/926)). It needs the Cargo feature `connector-acme`, which is off by default: no published package has the command. The new crate `sozu-acme-connector` runs it, and has a program of its own.
+  - It answers the DNS-01 challenge only, wildcards included, with dynamic updates signed with a TSIG key (RFC 2136 and RFC 8945): the primary name server of the zone has to take them, as BIND, Knot DNS and PowerDNS do.
+  - The keys and the certificates are in a directory that the account of the connector alone can read. A certificate that is still valid is loaded without a new order when the connector starts, and again when Sōzu restarts.
+  - A renewal that fails, or a new certificate that Sōzu refuses, leaves the former one in place, and the connector tries again later. See [its README](crates/connectors/acme/README.md).
+
 <!-- changelog-slot:config-check-left-out -->
 
 ### Fixed

@@ -401,9 +401,9 @@ write that directory can make Sōzu append its log to another file.
 
 The `sozu` commands (`sozu status`, `sozu state save`, …) never open these
 targets: a command writes its own log lines to its standard output, at
-`log_level`. `sozu connector pki`, `sozu connector pulsar`,
-`sozu exporter prometheus` and `sozu exporter pulsar` run as services and do use
-them, with `--json` too. Their errors, warnings and information lines go there as
+`log_level`. `sozu connector acme`, `sozu connector pki`,
+`sozu connector pulsar`, `sozu exporter prometheus` and `sozu exporter pulsar`
+run as services and do use them, with `--json` too. Their errors, warnings and information lines go there as
 `log_level` says; their debug and trace lines are never written, even with
 `log_level = "trace"`.
 

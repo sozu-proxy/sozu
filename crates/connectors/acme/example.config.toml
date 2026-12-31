@@ -1,0 +1,63 @@
+# Socket address on which to expose the metrics server
+listening-address = "127.0.0.1:3000"
+# Duration between two checks, which send Sōzu what it lost with a restart or refused, in
+# milliseconds, at least 1
+interval = 30_000
+# Directory where the connector keeps the private key of its account and the certificates
+# with their keys. The connector creates it, for its own account only.
+state-directory = "/var/lib/sozu-acme"
+
+[sozu]
+# Listener on which it will load certificates
+listener = "0.0.0.0:443"
+# Path to Sōzu's configuration file
+configuration = "path/to/sozu/config.toml"
+
+[acme]
+# Let's Encrypt, to try the connector. Browsers do not trust these certificates.
+directory-url = "https://acme-staging-v02.api.letsencrypt.org/directory"
+# Let's Encrypt, for the certificates to serve.
+# directory-url = "https://acme-v02.api.letsencrypt.org/directory"
+
+# Read the terms of service of the ACME server, then write `true`: the connector does not
+# start with `false`. For Let's Encrypt: https://letsencrypt.org/repository/
+accept-terms-of-service = false
+# Optional. Where the ACME server can write to you.
+contacts = ["mailto:admin@example.com"]
+# Optional. The profile of the certificates, if the ACME server has several.
+# profile = "shortlived"
+# Optional. The authorities of an ACME server of your own, in PEM. Those of the system by
+# default.
+# ca-file = "/etc/ssl/private-ca.pem"
+
+[dns]
+# How long a change of the zone takes to reach every name server, in seconds, one hour at
+# most. The ACME server asks any of them.
+propagation-delay = 30
+
+# The primary name server of the zones, which takes dynamic updates (RFC 2136) signed with
+# a TSIG key: BIND, Knot DNS and PowerDNS do.
+[dns.rfc2136]
+server = "192.0.2.53:53"
+# Every domain below is in one of these zones.
+zones = ["example.com"]
+key-name = "sozu-acme"
+# "hmac-sha256", "hmac-sha384" or "hmac-sha512"
+key-algorithm = "hmac-sha256"
+# A file that holds the secret of the key in base64 and nothing else, and that other
+# accounts cannot read.
+secret-file = "/etc/sozu/connector/acme-tsig.secret"
+
+# One section for each certificate.
+[[certificates]]
+# For the log and for the name of its file.
+name = "example"
+domains = ["example.com", "*.example.com"]
+
+# Optional. Fill in the `dsn` or remove this section: the program does not start
+# with the value below.
+[sentry]
+# The Data Source Name of our API
+dsn = "https://..."
+# See https://docs.rs/sentry/0.49.6/sentry/struct.ClientOptions.html#structfield.environment
+environment = "production"

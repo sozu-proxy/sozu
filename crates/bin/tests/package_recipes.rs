@@ -625,7 +625,7 @@ fn every_package_recipe_builds_the_vector_scan() {
     }
 }
 
-/// The features of the connector and exporter commands.
+/// The features of the connector and exporter commands that a package can have.
 const COMMANDS: [&str; 4] = [
     "connector-pki",
     "connector-pulsar",
@@ -767,13 +767,15 @@ fn no_release_archive_is_built_with_fips() {
 }
 
 /// A recipe builds the connector and exporter commands with aws-lc-rs, in FIPS mode
-/// or not, and none of them with ring or OpenSSL. The shell recipes refuse a
-/// provider they do not know.
+/// or not, and none of them with ring or OpenSSL. No recipe builds the one that a default
+/// build does not have, `sozu connector acme`. The shell recipes refuse a provider they do
+/// not know.
 ///
 /// TO SEE THIS RED, each measured on 2026-12-28: take `connector-pki` out of any of
 /// the four recipes (`Dockerfile with crypto-aws-lc-rs: connector-pki`), or add it to
 /// the ring build of one (`os-build/linux-rpm/sozu.spec with crypto-ring:
-/// connector-pki`).
+/// connector-pki`). Measured on 2026-12-31: add `connector-acme` to a recipe
+/// (``Dockerfile with crypto-aws-lc-rs: no package has `sozu connector acme` ``).
 #[test]
 fn the_aws_lc_rs_packages_alone_have_the_connector_and_exporter_commands() {
     for recipe in RECIPES {
@@ -830,6 +832,10 @@ fn the_aws_lc_rs_packages_alone_have_the_connector_and_exporter_commands() {
                     "{recipe} with {provider}: {command}"
                 );
             }
+            assert!(
+                !builds_feature(&builds[0], "connector-acme"),
+                "{recipe} with {provider}: no package has `sozu connector acme`"
+            );
         }
     }
 }
