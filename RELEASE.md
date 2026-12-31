@@ -73,13 +73,13 @@ Move the contents of `## [Unreleased]` into a new `## X.Y.Z - DATE` release sect
 
 ## Publish the new version
 
-Update `version` in each per-crate `[package]` table, keeping all thirteen in lockstep — the twelve workspace members plus the out-of-workspace `crates/testing/fuzz/` crate:
+Update `version` in each per-crate `[package]` table, keeping all fourteen in lockstep — the thirteen workspace members plus the out-of-workspace `crates/testing/fuzz/` crate:
 
 - `crates/bin/Cargo.toml`, `crates/lib/Cargo.toml`, `crates/command/Cargo.toml`, `crates/testing/e2e/Cargo.toml`
-- `crates/testing/sim/Cargo.toml` and `crates/runtime-moonpool/Cargo.toml` (workspace members) and `crates/testing/fuzz/Cargo.toml` (excluded from the workspace by its own `[workspace]` table, but version-locked to the release)
+- `crates/testing/sim/Cargo.toml`, `crates/testing/differential/Cargo.toml` and `crates/runtime-moonpool/Cargo.toml` (workspace members) and `crates/testing/fuzz/Cargo.toml` (excluded from the workspace by its own `[workspace]` table, but version-locked to the release)
 - the crates that had their own repository, whose version histories were abandoned when they moved into this one: `crates/kawa/Cargo.toml` (Apache-2.0, was 0.7.3), `crates/poule/Cargo.toml` (MIT, was 0.3.2), `crates/client/Cargo.toml` (was 0.7.2), and the three connectors `crates/connectors/prometheus/Cargo.toml` (was 0.5.4), `crates/connectors/pulsar/Cargo.toml` (was 0.3.0), `crates/connectors/pki/Cargo.toml` (was 0.3.0)
 
-The release workflow's preflight job (`.github/workflows/release.yml`) validates that all thirteen match the pushed tag and aborts the release if any drift remains. It covered only the first four until 2.2.0, which is why 2.1.1 shipped and then needed a follow-up commit to align `crates/testing/fuzz/`.
+The release workflow's preflight job (`.github/workflows/release.yml`) validates that all fourteen match the pushed tag and aborts the release if any drift remains. It covered only the first four until 2.2.0, which is why 2.1.1 shipped and then needed a follow-up commit to align `crates/testing/fuzz/`.
 
 Also bump `Version:` in `os-build/linux-rpm/sozu.spec` — its `Source0` resolves `…/archive/%{version}.tar.gz`, so a stale value fetches the wrong source tarball. (`os-build/archlinux/PKGBUILD` needs no bump: `pkgname` is `sozu-git` and its `pkgver()` derives the real version from `git describe --tags`.)
 
@@ -97,7 +97,7 @@ The crates published from this repository, in mandatory dependency order, are:
 6. `crates/lib/` (`sozu-lib`)
 7. `crates/bin/` (`sozu`)
 
-`crates/testing/e2e/` (`sozu-e2e`), `crates/testing/sim/` (`sozu-sim`), `crates/runtime-moonpool/` (`sozu-runtime-moonpool`) and `crates/testing/fuzz/` (`sozu-fuzz`) all carry `publish = false` and are never published.
+`crates/testing/e2e/` (`sozu-e2e`), `crates/testing/sim/` (`sozu-sim`), `crates/runtime-moonpool/` (`sozu-runtime-moonpool`), `crates/testing/differential/` (`sozu-differential`) and `crates/testing/fuzz/` (`sozu-fuzz`) all carry `publish = false` and are never published.
 
 > **Before the next release:** the account that publishes must own every crate of this list, or be in a team that does: `cargo owner --list <crate>` tells. On 2026-12-28, `sozu-pki-connector`, `sozu-prometheus-connector` and `sozu-pulsar-connector` each had one owner on crates.io, a person, not the same for the three, and none of the teams that own `sozu`. `sozu` depends on the three, so it cannot be published when step 5 fails for one of them. The owner of each one has to add the releaser: `cargo owner --add <login> <crate>`.
 

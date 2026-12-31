@@ -10,6 +10,7 @@ members = [
   "crates/connectors/pki",
   "crates/connectors/prometheus",
   "crates/connectors/pulsar",
+  "crates/testing/differential",
   "crates/testing/e2e",
   "crates/testing/sim",
 ]
@@ -152,6 +153,8 @@ sozu-prometheus-connector = { version = "^2.3.8", path = "crates/connectors/prom
 sozu-pulsar-connector = { version = "^2.3.8", path = "crates/connectors/pulsar" }
 sozu-command-lib = { version = "^2.3.8", path = "crates/command" }
 sozu-lib = { version = "^2.3.8", path = "crates/lib", default-features = false }
+# The other runtime of a worker, for `sozu-differential`. Neither is ever published.
+sozu-runtime-moonpool = { path = "crates/runtime-moonpool" }
 # The network of `sozu-runtime-moonpool`. Never published, as its two users.
 sozu-sim = { path = "crates/testing/sim" }
 subtle = "^2.6.1"

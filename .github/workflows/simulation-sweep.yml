@@ -104,6 +104,7 @@ jobs:
   # │   `seeds` is what runs in about 3 minutes on 4 cores, `knob`  │
   # │   is the harness's own `Campaign::knob`. Debug build, or the  │
   # │   `debug_assert!` of the simulated code would be compiled out.│
+  # │   `package` is for a harness of another crate.                │
   # └──────────────────────────────────────────────────────────────┘
   simulation-sweeps:
     name: ${{ matrix.harness }} seed sweep (moonpool-sim)
@@ -137,8 +138,12 @@ jobs:
           - {harness: session_start_walk, knob: SESSION_START, seeds: 4096, steps: 300}
           - {harness: main_process_simulation, knob: MAIN_PROCESS, seeds: 512, steps: 400}
           - {harness: http_session_sim, knob: HTTP_SESSION, seeds: 1024, steps: 400}
+          # The seed says how long a scenario is: these two have no steps.
+          - {package: sozu-differential, harness: http1_on_both, knob: HTTP1_ON_BOTH, seeds: 1200, steps: 0}
+          - {package: sozu-differential, harness: tcp_on_both, knob: TCP_ON_BOTH, seeds: 2400, steps: 0}
     # Every value goes through an env var, the safe pattern for the inputs.
     env:
+      PACKAGE: ${{ matrix.package || 'sozu-sim' }}
       HARNESS: ${{ matrix.harness }}
       KNOB: ${{ matrix.knob }}
       SEEDS: ${{ matrix.seeds }}
@@ -163,7 +168,7 @@ jobs:
           workspaces: . -> target/
 
       - name: Build
-        run: cargo test -p sozu-sim --locked --test "$HARNESS" --no-run
+        run: cargo test -p "$PACKAGE" --locked --test "$HARNESS" --no-run
 
       # The lines dropped are those Sōzu logs: 300 MB of them for the H2 core.
       - name: Sweep (debug, asserts live)
@@ -171,7 +176,7 @@ jobs:
         run: |
           set -o pipefail
           env "SOZU_${KNOB}_SIM_SEEDS=$SEEDS" "SOZU_${KNOB}_SIM_STEPS=$STEPS" \
-            cargo test -p sozu-sim --locked --test "$HARNESS" seed_sweep -- --nocapture 2>&1 \
+            cargo test -p "$PACKAGE" --locked --test "$HARNESS" seed_sweep -- --nocapture 2>&1 \
             | grep -a -v -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z ' \
             | tee sweep.log
 

@@ -1,0 +1,595 @@
+//! What the peers of a worker do, and how a seed draws it.
+
+use std::time::Duration;
+
+use moonpool_walk::Rng;
+
+/// What clients and backends do, and the patience of the worker.
+///
+/// Two right workers have to give the same [`Record`](crate::Record), whatever the network
+/// does between them and their peers. So nothing in it depends on who is faster:
+///
+/// - each client has its own requests, and no client waits for another one;
+/// - an exchange that ends the connection is the last one of its client, and leaves no
+///   byte of a request unread: a socket that is closed on unread bytes is reset, and a
+///   reset may overtake an answer;
+/// - nobody counts what came of an answer that its backend cut: the worker closes at once,
+///   and drops what a slow client had not made room for. Its head may be in there, so the
+///   backend waits until the client has it, unless there is room for it for sure;
+/// - a peer resets a connection that has nothing on its way;
+/// - who ends a raw stream behind its last byte leaves the other one nothing to say: a
+///   worker does not pass on a half-close (`crates/lib/src/protocol/pipe.rs`), and ends
+///   the connection once what came is delivered;
+/// - a deadline of the worker elapses because a peer went silent, never because it was
+///   slow: all the pauses in a message are thirty times shorter than the shortest of them,
+///   for a machine that runs many tests.
+#[derive(Clone, Debug)]
+pub struct Scenario {
+    pub seed: u64,
+    pub timeouts: Timeouts,
+    pub traffic: Traffic,
+}
+
+/// What a socket of the worker holds at least, when no client naps.
+pub(crate) const LEAST_ROOM: usize = 4_096;
+
+/// The deadlines of the listener, in seconds.
+#[derive(Clone, Copy, Debug)]
+pub struct Timeouts {
+    pub front: u32,
+    pub back: u32,
+    pub request: u32,
+}
+
+#[derive(Clone, Debug)]
+pub enum Traffic {
+    Http(Vec<Client>),
+    Tcp(Proxied, Vec<(Talk, Paces)>),
+}
+
+/// Where a TCP connection has a PROXY header, version 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proxied {
+    Nowhere,
+    /// The client sends one, and the worker keeps it.
+    FromClient,
+    /// The worker writes one to the backend.
+    ToBackend,
+    /// The client sends one, and the worker hands it to the backend.
+    Through,
+}
+
+/// How a peer uses its side of a connection.
+#[derive(Clone, Copy, Debug)]
+pub struct Paces {
+    pub client: Pace,
+    pub backend: Pace,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Pace {
+    /// It writes that many bytes, then pauses, and does so a few times.
+    pub writes: usize,
+    /// The same, for what it reads.
+    pub reads: usize,
+    pub pause: Duration,
+}
+
+/// One client, on one connection.
+#[derive(Clone, Debug)]
+pub struct Client {
+    /// How long after the others it comes.
+    pub late: Duration,
+    pub exchanges: Vec<Exchange>,
+    pub nap: Option<Nap>,
+    pub leave: Leave,
+    pub paces: Paces,
+}
+
+/// A client stops reading for a while, close to the end of an answer. What is left of it
+/// takes most of the room that a small network has, and the next head may not find enough.
+#[derive(Clone, Copy, Debug)]
+pub struct Nap {
+    /// The number of the answer.
+    pub answer: usize,
+    /// How many bytes of its body are left.
+    pub left: usize,
+    pub time: Duration,
+}
+
+/// How a client ends its connection, when the last answer did not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leave {
+    /// It ends its stream once it has its answers.
+    End,
+    /// It ends its stream behind its last request, and waits for the answers.
+    EndEarly,
+    /// It resets the connection once it has its answers.
+    Reset,
+    /// It says nothing more, and waits until the worker has enough.
+    Wait,
+}
+
+/// One request, and what its backend answers.
+#[derive(Clone, Debug)]
+pub struct Exchange {
+    pub method: &'static str,
+    pub host: Host,
+    pub body: Body,
+    pub expects: Expects,
+    /// How long a field of the request is, that says nothing.
+    pub padding: usize,
+    /// The request says that it is the last one.
+    pub last: bool,
+    /// The client does not wait for the answers to the requests before.
+    pub pipelined: bool,
+    /// The client stops in the middle of the head.
+    pub unfinished: bool,
+    pub answer: Answer,
+}
+
+/// Whether the client asks for a `100 Continue` before it sends the body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Expects {
+    Nothing,
+    /// It does, and waits for it.
+    Waits,
+    /// It does, and does not wait. The backend writes it once it has the body, in one
+    /// piece with the answer.
+    GoesOn,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Host {
+    Served,
+    /// Its backend listens on nothing.
+    Refused,
+    /// No cluster has it.
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Body {
+    pub framing: Framing,
+    pub size: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Framing {
+    None,
+    Length,
+    /// In chunks of this size.
+    Chunked(usize),
+    /// Until the connection ends.
+    Close,
+}
+
+#[derive(Clone, Debug)]
+pub struct Answer {
+    /// A `103 Early Hints` comes first.
+    pub hints: bool,
+    /// As [`Exchange::padding`].
+    pub padding: usize,
+    pub status: u16,
+    pub body: Body,
+    /// It says that it is the last one of the backend's connection.
+    pub last: bool,
+    pub fault: Option<Fault>,
+    /// It is a `101`, and this is what follows.
+    pub switch: Option<Talk>,
+}
+
+/// What goes wrong with an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// The backend ends its stream once it wrote so much of it, in thousandths. When it is
+    /// `heard`, it waits first until the client has the heads in there.
+    Cut { at: usize, heard: bool },
+    /// The backend writes so much of it, and then nothing.
+    Silence(usize),
+}
+
+/// Two peers that send bytes to each other through the worker.
+#[derive(Clone, Copy, Debug)]
+pub struct Talk {
+    /// How many bytes the client sends, and the backend.
+    pub up: usize,
+    pub down: usize,
+    pub end: End,
+}
+
+/// How it ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// The client ends its stream behind its last byte, and the backend once it has the
+    /// end of the client's.
+    ClientEarly,
+    BackendEarly,
+    /// The client ends its stream once it received everything.
+    Client,
+    Backend,
+    ClientResets,
+    BackendResets,
+}
+
+impl Scenario {
+    /// HTTP/1.1, as `seed` says.
+    pub fn http(seed: u64) -> Self {
+        let mut rng = Rng::new(seed);
+        let mood = match rng.below(10) {
+            0 => Mood::Silent,
+            1..=3 => Mood::Sleepy,
+            _ => Mood::Awake,
+        };
+        let clients = 1 + rng.below(4);
+        let clients = (0..clients).map(|_| client(&mut rng, mood)).collect();
+        Scenario {
+            seed,
+            timeouts: timeouts(mood == Mood::Silent),
+            traffic: Traffic::Http(clients),
+        }
+    }
+
+    fn clients(&self) -> &[Client] {
+        match &self.traffic {
+            Traffic::Http(clients) => clients,
+            Traffic::Tcp(..) => &[],
+        }
+    }
+
+    /// [`Nap::left`] of the first client that naps.
+    pub(crate) fn left_by_a_nap(&self) -> Option<usize> {
+        self.clients()
+            .iter()
+            .find_map(|client| Some(client.nap?.left))
+    }
+
+    /// Whether an answer ends in its middle, because its backend leaves or says nothing more.
+    pub(crate) fn cuts_an_answer(&self) -> bool {
+        let mut exchanges = self.clients().iter().flat_map(|client| &client.exchanges);
+        exchanges.any(|exchange| {
+            let fault = exchange.answer.fault;
+            matches!(fault, Some(Fault::Cut { .. } | Fault::Silence(1..)))
+        })
+    }
+
+    /// TCP, as `seed` says.
+    pub fn tcp(seed: u64) -> Self {
+        let mut rng = Rng::new(seed);
+        let proxied = [
+            Proxied::Nowhere,
+            Proxied::FromClient,
+            Proxied::ToBackend,
+            Proxied::Through,
+        ];
+        let proxied = *rng.pick(&proxied).expect("four ways");
+        let clients = 1 + rng.below(4);
+        let clients = (0..clients).map(|_| (talk(&mut rng, 1), paces(&mut rng)));
+        Scenario {
+            seed,
+            timeouts: timeouts(false),
+            traffic: Traffic::Tcp(proxied, clients.collect()),
+        }
+    }
+}
+
+/// What the peers of a scenario are ready to do beside the rest.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mood {
+    Awake,
+    /// Some go silent. Such a scenario lasts as long as a deadline.
+    Silent,
+    /// Some nap. The network that suits them is narrow, so nobody sends much.
+    Sleepy,
+}
+
+fn timeouts(silent: bool) -> Timeouts {
+    match silent {
+        true => Timeouts {
+            front: 4,
+            back: 3,
+            request: 3,
+        },
+        false => Timeouts {
+            front: 60,
+            back: 30,
+            request: 10,
+        },
+    }
+}
+
+fn client(rng: &mut Rng, mood: Mood) -> Client {
+    let count = 1 + rng.below(6);
+    let mut exchanges: Vec<_> = (0..count).map(|_| exchange(rng)).collect();
+    let naps = mood == Mood::Sleepy && count > 1 && rng.chance(2, 3);
+    let last = exchanges.last_mut().expect("at least one");
+    let mut leave = [Leave::End, Leave::EndEarly, Leave::Reset][rng.below(3) as usize];
+    match rng.below(if mood == Mood::Silent { 14 } else { 10 }) {
+        // What follows a `101` is no message, and nothing else fills a buffer behind a head.
+        _ if naps && rng.chance(1, 3) => switch(rng, last),
+        0 => last.last = true,
+        1 => last.answer.last = true,
+        2 => {
+            last.answer.body.framing = Framing::Close;
+            last.method = "GET";
+            last.answer.status = 200;
+        }
+        3 => {
+            last.answer.fault = Some(Fault::Cut {
+                at: rng.below(1000) as usize,
+                heard: true,
+            });
+        }
+        4 => without_body(last, Host::Refused),
+        5 => without_body(last, Host::Unknown),
+        6 => switch(rng, last),
+        7..=9 => {}
+        10 => last.answer.fault = Some(Fault::Silence(0)),
+        11 => last.answer.fault = Some(Fault::Silence(rng.below(1000) as usize)),
+        12 => {
+            last.unfinished = true;
+            without_body(last, Host::Served);
+        }
+        _ => leave = Leave::Wait,
+    }
+    if mood == Mood::Sleepy {
+        exchanges.iter_mut().for_each(Exchange::shorten);
+    }
+    let late = Duration::from_micros(rng.below(3_000));
+    let nap = naps.then(|| nap(rng, &mut exchanges));
+    for exchange in &mut exchanges {
+        let has_room = mood != Mood::Sleepy && exchange.answers_with_a_head_that_fits();
+        if let Some(Fault::Cut { heard, .. }) = &mut exchange.answer.fault {
+            *heard = !has_room;
+        }
+    }
+    Client {
+        late,
+        nap,
+        exchanges,
+        leave,
+        paces: paces(rng),
+    }
+}
+
+/// One of `exchanges` but the last one, whose client naps before it has the whole answer.
+fn nap(rng: &mut Rng, exchanges: &mut [Exchange]) -> Nap {
+    // One time in two it is the last but one: what is special comes last.
+    let others = exchanges.len() - 1;
+    let number = match rng.chance(1, 2) {
+        true => others - 1,
+        false => rng.below(others as u64) as usize,
+    };
+    let nap = Nap {
+        answer: number,
+        left: 200 + rng.below(3_000) as usize,
+        time: Duration::from_millis(5 + rng.below(20)),
+    };
+    let napped = &mut exchanges[number];
+    napped.method = if napped.method == "HEAD" {
+        "GET"
+    } else {
+        napped.method
+    };
+    napped.answer.status = 200;
+    napped.answer.body.size += nap.left;
+    exchanges[number + 1].answer.hints |= rng.chance(1, 2);
+    // The next answers have to come meanwhile.
+    for exchange in exchanges {
+        exchange.pipelined = true;
+        if exchange.expects == Expects::Waits {
+            exchange.expects = Expects::GoesOn;
+        }
+    }
+    nap
+}
+
+/// Have `exchange` end in a tunnel.
+fn switch(rng: &mut Rng, exchange: &mut Exchange) {
+    exchange.method = "GET";
+    exchange.body.framing = Framing::None;
+    exchange.expects = Expects::Nothing;
+    exchange.answer.switch = Some(talk(rng, 0));
+}
+
+impl Exchange {
+    /// Whether the head of its answer finds room in the socket of a client that does not
+    /// nap: nothing is before it, and it is short.
+    fn answers_with_a_head_that_fits(&self) -> bool {
+        let has_interim = self.answer.hints || self.expects == Expects::GoesOn;
+        !self.pipelined && !has_interim && self.answer.padding + 1_000 < LEAST_ROOM
+    }
+
+    /// Take the longest bodies away.
+    fn shorten(&mut self) {
+        let mut sizes = vec![&mut self.body.size, &mut self.answer.body.size];
+        if let Some(talk) = &mut self.answer.switch {
+            sizes.extend([&mut talk.up, &mut talk.down]);
+        }
+        for size in sizes {
+            *size = (*size).min(40_000);
+        }
+    }
+}
+
+fn without_body(exchange: &mut Exchange, host: Host) {
+    exchange.host = host;
+    exchange.method = "GET";
+    exchange.body.framing = Framing::None;
+    exchange.expects = Expects::Nothing;
+}
+
+fn exchange(rng: &mut Rng) -> Exchange {
+    let method = *rng
+        .pick(&["GET", "GET", "POST", "POST", "PUT", "HEAD", "DELETE"])
+        .expect("some");
+    let body = match method {
+        "POST" | "PUT" => body(rng),
+        _ => Body {
+            framing: Framing::None,
+            size: 0,
+        },
+    };
+    let status = rng.pick(&[200, 200, 200, 201, 204, 304, 404, 500]);
+    let status = *status.expect("some");
+    Exchange {
+        method,
+        host: Host::Served,
+        body,
+        expects: match rng.below(8) {
+            0 if body.framing != Framing::None => Expects::Waits,
+            1 if body.framing != Framing::None => Expects::GoesOn,
+            _ => Expects::Nothing,
+        },
+        padding: padding(rng),
+        last: false,
+        pipelined: rng.chance(1, 3),
+        unfinished: false,
+        answer: Answer {
+            hints: rng.chance(1, 6),
+            padding: padding(rng),
+            status,
+            body: self::body(rng),
+            last: false,
+            fault: None,
+            switch: None,
+        },
+    }
+}
+
+/// Most often none. The longest ones fill half a buffer of the worker, so that the next head
+/// is cut at its end.
+fn padding(rng: &mut Rng) -> usize {
+    match rng.below(4) {
+        0 => rng.below(8_000) as usize,
+        _ => 0,
+    }
+}
+
+fn body(rng: &mut Rng) -> Body {
+    let framing = match rng.below(2) {
+        0 => Framing::Length,
+        _ => Framing::Chunked(1 + rng.below(40_000) as usize),
+    };
+    Body {
+        framing,
+        size: size(rng),
+    }
+}
+
+/// Often around the size of a buffer of the worker (16 KiB), sometimes more than the network
+/// holds.
+fn size(rng: &mut Rng) -> usize {
+    let size = match rng.below(8) {
+        0 => 0,
+        1..=3 => rng.below(2_000),
+        4 | 5 => 15_000 + rng.below(3_000),
+        6 => rng.below(100_000),
+        _ => rng.below(600_000),
+    };
+    size as usize
+}
+
+/// `least` is what the client has to send before the backend knows it.
+fn talk(rng: &mut Rng, least: usize) -> Talk {
+    let ends = [
+        End::ClientEarly,
+        End::BackendEarly,
+        End::Client,
+        End::Backend,
+        End::ClientResets,
+        End::BackendResets,
+    ];
+    let end = *rng.pick(&ends).expect("six ways");
+    let (up, down) = (least + size(rng), size(rng));
+    match end {
+        End::ClientEarly => Talk { up, down: 0, end },
+        End::BackendEarly => Talk {
+            up: least,
+            down,
+            end,
+        },
+        _ => Talk { up, down, end },
+    }
+}
+
+fn paces(rng: &mut Rng) -> Paces {
+    Paces {
+        client: pace(rng),
+        backend: pace(rng),
+    }
+}
+
+fn pace(rng: &mut Rng) -> Pace {
+    let mut piece = || match rng.below(3) {
+        0 => 1 + rng.below(200) as usize,
+        1 => 1 + rng.below(50_000) as usize,
+        _ => usize::MAX,
+    };
+    Pace {
+        writes: piece(),
+        reads: piece(),
+        pause: Duration::from_micros(rng.below(3_000)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sweep that never draws a case says nothing of it. TO SEE THIS RED: give a `Client`
+    /// one way less to end.
+    #[test]
+    fn two_hundred_seeds_draw_every_case() {
+        let drawn = |draw: fn(u64) -> Scenario| -> String {
+            (0..200).map(|seed| format!("{:?}", draw(seed))).collect()
+        };
+        let http = drawn(Scenario::http);
+        let of_http = [
+            "leave: End,",
+            "leave: EndEarly",
+            "leave: Reset",
+            "leave: Wait",
+            "host: Served",
+            "host: Refused",
+            "host: Unknown",
+            "expects: Waits",
+            "expects: GoesOn",
+            "framing: Length",
+            "framing: Chunked",
+            "framing: Close",
+            "method: \"HEAD\"",
+            "status: 204",
+            "status: 304",
+            "last: true",
+            "pipelined: true",
+            "nap: Some(",
+            "unfinished: true",
+            "hints: true",
+            "Cut {",
+            "heard: true",
+            "heard: false",
+            "Silence(",
+            "switch: Some(",
+        ];
+        for case in of_http {
+            assert!(http.contains(case), "no {case} in HTTP");
+        }
+        let tcp = drawn(Scenario::tcp);
+        let of_tcp = [
+            "Tcp(Nowhere",
+            "Tcp(FromClient",
+            "Tcp(ToBackend",
+            "Tcp(Through",
+            "end: ClientEarly",
+            "end: BackendEarly",
+            "end: Client ",
+            "end: Backend ",
+            "end: ClientResets",
+            "end: BackendResets",
+        ];
+        for case in of_tcp {
+            assert!(tcp.contains(case), "no {case} in TCP");
+        }
+    }
+}
