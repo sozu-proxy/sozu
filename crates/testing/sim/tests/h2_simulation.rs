@@ -976,6 +976,8 @@ impl H2Harness {
                 ..
             } = self;
             let mut endpoint = SimEndpoint(endpoint);
+            connection.adopt_now(context.now);
+            connection.read_before_settings_ack_timeout();
             match connection.poll_read_target(context, &mut endpoint) {
                 H2ReadTarget::Done(result) => result,
                 H2ReadTarget::Skip(stream_id) => {
@@ -1056,6 +1058,7 @@ impl H2Harness {
         // Entry point: adopt this harness's snapshot for the pass, exactly as
         // the shell adopts the mux's.
         self.connection.adopt_now(self.context.now);
+        self.connection.read_before_settings_ack_timeout();
         let Self {
             connection,
             context,

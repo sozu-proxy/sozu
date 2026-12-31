@@ -468,6 +468,10 @@ impl Transport for Secured {
         Some(self.0.bytes_sent)
     }
 
+    fn forget_empty_socket(&mut self) {
+        self.0.recv_memory.forget_empty_socket();
+    }
+
     fn discard_pending(&mut self) {
         self.0.peer_reset = true;
     }

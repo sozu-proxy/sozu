@@ -1,0 +1,12 @@
+# The web server of Clever Cloud keeps a script or a style sheet for a year, and
+# the names here do not change from one version to the next. So a browser asks
+# for each file again, and gets a 304 when it already has it. The variable
+# `SERVER_CONFIG_FILE` of the application names this file.
+
+[[advanced.headers]]
+source = "**"
+headers = { Cache-Control = "no-cache" }
+
+[[advanced.headers]]
+source = "/fonts/**"
+headers = { Cache-Control = "public, max-age=31536000" }

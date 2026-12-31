@@ -9,5 +9,6 @@
 # `git merge` and `git rebase` only.
 CHANGELOG.md merge=union
 
-# three.js and its addons, as published.
+# three.js and its addons, as published, and what `www/wasm/build.py` writes.
 www/lib/** linguist-vendored
+www/lib/garden.wasm binary
