@@ -190,7 +190,7 @@ pub enum SubCmd {
     },
     #[clap(
         name = "upgrade",
-        about = "upgrade the main process, then every worker; with --worker, that worker only. Give a longer --timeout."
+        about = "upgrade the main process, then every worker; with --worker, that worker only. Without --worker, each worker has 60 seconds between two messages: a longer --timeout lengthens that, a shorter one does not shorten it, and 0 removes the limit."
     )]
     Upgrade {
         #[clap(
