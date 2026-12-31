@@ -3,6 +3,12 @@
 It needs `rpm-build`, `util-linux`, `sudo` and the `builddep` command of dnf. It installs
 the other build dependencies itself.
 
+It writes `sozu` and `sozu-selinux`, the SELinux policy, which `sozu` requires on a system
+whose policy is `targeted`: install the two together. See
+[Running Sōzu from the RPM with SELinux](../../doc/recipes.md#running-sōzu-from-the-rpm-with-selinux).
+
+The two packages were built and tried on Fedora 45, SELinux enforcing, on 2026-12-31.
+
 The `rpm_build.sh` script provides two ways to build sozu:
 
 ### Option 1 (build from sources)

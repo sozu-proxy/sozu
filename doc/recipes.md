@@ -199,6 +199,95 @@ it, the new main process and its workers included.
 The `sozu` commands reach an instance through its configuration file:
 `sozu --config /etc/sozu/edge.toml status`.
 
+# Running Sōzu from the RPM with SELinux
+
+On a system whose SELinux policy is `targeted`, the RPM brings `sozu-selinux`. It
+confines the service, instances of `sozu@.service` included, to the domain `sozu_t`. The
+`sozu` commands that you type stay in your own domain.
+
+By default, the service:
+
+- connects to a backend on any TCP port;
+- listens on the ports of HTTP only, those that `semanage port -l` lists for
+  `http_port_t` (80, 443, 8008, 8009, 8443 and others) and `http_cache_port_t` (8080 and
+  others);
+- reads the certificates and keys of `/etc/sozu`, `/etc/pki` and `/etc/letsencrypt`;
+- writes under `/var/lib/sozu`, `/run/sozu`, `/run/sozu-<instance>` and `/var/log/sozu`,
+  and its log files in `/var/log` itself;
+- does not read the processes of the users: the audit trail says `actor_comm=unknown`.
+
+It also runs without the capability that lets root ignore the mode of a file. A key that
+belongs to another account and is closed to the others, such as `-rw------- acme`, is
+refused, although Sōzu runs as root: give the file to root.
+
+## Before upgrading from an RPM up to 2.3.8
+
+The policy of those RPMs confined nothing. **If a listener uses a port outside of the
+list above, declare this port before you install the new package**, for each protocol
+that it uses:
+
+```sh
+sudo semanage port -a -t http_port_t -p tcp 7777 # `-p udp` for a UDP listener
+```
+
+A port that has a type of its own (`semanage port -l | grep -w 9090`) belongs to another
+service in the policy, and `-a` refuses it. If this machine does not run that service, use
+`-m` in place of `-a`. If it does, leave the type alone and let Sōzu listen on any port:
+`setsebool -P sozu_bind_any on`.
+
+The installation of `sozu-selinux` ends with a warning that names each such
+port that it finds in the configuration files of `/etc/sozu` or in the states saved in
+`/var/lib/sozu`. `/usr/libexec/sozu/check-ports` prints it again, and reads the files that
+you name if yours are elsewhere. It does not know a listener that was added with
+`sozu listener` and not saved.
+
+Without the command, nothing breaks at the installation, nor at the `sozu upgrade` that
+follows: the listening sockets go from one process to the next. But a process that starts
+later cannot open the port any more, and logs `failed to activate listener with address
+0.0.0.0:7777: … Permission denied`:
+
+- Sōzu, at its next restart, serves the other listeners;
+- a worker that crashes is not replaced, and Sōzu runs with one worker less;
+- a worker of 2.3.8 that crashes before `sozu upgrade` is started again without end.
+
+So if the warning shows, do what it says first, then `sozu upgrade`.
+
+A policy change of your own that allowed `init_t` something for Sōzu has no more effect.
+Look for its counterpart below.
+
+## Ports and paths outside of the defaults
+
+| Need | Command |
+|---|---|
+| listen on another port | `semanage port -a -t http_port_t -p tcp 7777` (see above for a port that has a type of its own) |
+| listen on any port, TCP and UDP | `setsebool -P sozu_bind_any on` |
+| reach backends on the ports of HTTP only | `setsebool -P sozu_connect_any off` |
+| name the command behind a client in the audit trail | `setsebool -P sozu_read_user_processes on`: Sōzu can then also read the environment of the shells of root |
+| certificates in another directory | `semanage fcontext -a -t cert_t '/srv/certs(/.*)?'`, then `restorecon -R /srv/certs` |
+| saved state in another directory | the same with `sozu_var_lib_t` |
+| log files in another directory | the same with `sozu_log_t` |
+| command socket and PID file in another directory | the same with `sozu_var_run_t` |
+
+A `unix://` target of the logs works for the socket of syslog. Another one belongs to
+a service that has a type of its own, and needs a module of yours.
+
+`semanage` is in the package `policycoreutils-python-utils`, which `sozu-selinux`
+installs.
+
+## When something is refused
+
+`ausearch -m avc -ts recent` lists what SELinux refused. To know whether SELinux is the
+cause, let Sōzu alone through, without turning SELinux off, and put it back after the
+test:
+
+```sh
+sudo semanage permissive -a sozu_t
+sudo semanage permissive -d sozu_t
+```
+
+If a legitimate use of Sōzu is refused with none of the settings above for it, open an
+issue with the lines of `ausearch`.
+
 # High availability architecture
 
 TODO

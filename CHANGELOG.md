@@ -31,6 +31,17 @@
 ### Changed
 
 - **BREAKING (library API).** In `sozu_lib::metrics`, the statsd lines leave on any `StatsdSocket`, a new trait with one method, and no longer on a `mio::net::UdpSocket` alone. `Aggregator::set_up_remote` takes such a socket, already connected to the collector, in place of a `UdpSocket` and an address. `Aggregator::socket` and `Aggregator::socket_mut` name the type they look for: `socket_mut::<MetricSocket>()` finds the one that `metrics::setup` makes. `metrics::setup`, `metrics::udp_bind` and `MetricSocket` do not change, and neither does what a collector receives.
+<!-- changelog-slot:selinux-policy -->
+
+### Changed
+
+- **BREAKING (RPM).** Under SELinux, the service of the RPM runs in a domain of its own, `sozu_t`, and no longer in the one of systemd. It reaches a backend on any port, and listens on the ports of HTTP only (`http_port_t` and `http_cache_port_t`, such as 80, 443, 8080 and 8443). **If a listener uses another port, run `semanage port -a -t http_port_t -p tcp <port>` (`-p udp` for a UDP listener) before you install the new package**: without it, the port stays open through the hot upgrade, and is refused at the next restart of Sōzu or of a worker. The installation prints a warning that names the ports that it finds. The audit trail says `actor_comm=unknown` unless the boolean `sozu_read_user_processes` is on. The policy is in a package of its own, `sozu-selinux`, which `sozu` requires: install both. [Running Sōzu from the RPM with SELinux](doc/recipes.md#running-sōzu-from-the-rpm-with-selinux) has the settings for other ports and paths.
+
+### Fixed
+
+- With the SELinux policy of the RPM, Sōzu answered 503 for a backend on a port such as 18080, which it was not allowed to reach. `sozu_connect_any` had no effect, `systemctl reload` was refused after the first installation, and Sōzu could not read its saved state again once `restorecon` had run.
+- `rpm_build.sh` also copies the packages without an architecture.
+
 <!-- changelog-slot:package-trials -->
 
 ### Fixed

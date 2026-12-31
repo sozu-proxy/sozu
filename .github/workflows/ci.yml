@@ -59,7 +59,7 @@ concurrency:
 # namespace nor a release secret runs on the self-hosted runners on Clever
 # Cloud (label `clever-sozu`): a fixed pool, one job per machine at a time, so
 # a job waits for a free machine instead of failing. The two `proc-observer`
-# jobs, `systemd-hardening` and `dockerhub` stay on GitHub-hosted runners for
+# jobs, `systemd-hardening`, `selinux-policy` and `dockerhub` stay on GitHub-hosted runners for
 # those four reasons, and `kawa-aarch64` because it needs an ARM machine.
 #   - GitHub runs at most 20 of its own machines at a time for this repository,
 #     all workflows together. On 2026-12-24, 26 pull requests pushed within
@@ -107,7 +107,8 @@ jobs:
   # │                                                               │
   # │   .github/scripts/ci_plan.sh decides. The conditions name the │
   # │   answers that leave a job out, and start with `!cancelled()`:│
-  # │   if this job fails, everything runs.                         │
+  # │   if this job fails, everything runs. It also says whether    │
+  # │   `os-build/` changed, for `selinux-policy`.                  │
   # └──────────────────────────────────────────────────────────────┘
   plan:
     name: Plan
@@ -118,6 +119,7 @@ jobs:
       contents: read
     outputs:
       tests: ${{ steps.plan.outputs.tests }}
+      packages: ${{ steps.plan.outputs.packages }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -1737,6 +1739,36 @@ jobs:
       - name: Run the packaged units with the hardening drop-in
         run: sudo os-build/systemd/test-hardening.sh target/release/sozu
 
+  # The SELinux policy of the RPM, compiled against the policy of each distribution that
+  # the package supports: the interfaces that it uses come from there and differ. The
+  # script also reads what the result allows. It loads nothing in the kernel, which has no
+  # SELinux on these runners: RELEASE.md has the trial of a running Sōzu.
+  #
+  # The images follow their tag on purpose: a change of the policy of the distribution is
+  # what this job must see. GitHub-hosted because it needs Docker.
+  #
+  # It runs only when `os-build/` changes, on a pull request and in the merge queue alike:
+  # it needs the mirrors of the distributions, and no other merge should.
+  selinux-policy:
+    name: SELinux policy (${{ matrix.image }})
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.packages != 'unchanged' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - fedora:45
+          - quay.io/centos/centos:stream9
+          - quay.io/centos/centos:stream10
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Compile the policy and check its rules
+        run: docker run --rm -v "$PWD:/src:ro" "${{ matrix.image }}" /src/os-build/selinux/check-policy.sh
+
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group E — Docker validation and main publication              │
   # └──────────────────────────────────────────────────────────────┘
@@ -1805,6 +1837,7 @@ jobs:
       - parity-tests
       - build-sozu
       - systemd-hardening
+      - selinux-policy
       - dockerhub
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1817,7 +1850,8 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           # A merge group may skip a test only if it changes nothing but the
-          # site, whatever else `plan` answered.
+          # site, whatever else `plan` answered, and `selinux-policy` only if it does
+          # not touch `os-build/`.
           MAY_SKIP: >-
             ${{ github.event_name == 'pull_request' && 'pipeline-full proc-observer-full fuzz build-sozu dockerhub' || '' }}
             ${{ github.event_name == 'push' && needs.plan.outputs.tests == 'none'
@@ -1828,5 +1862,6 @@ jobs:
             ${{ needs.plan.outputs.tests == 'site'
             && 'cargo-audit udp-simulation connectors parity-tests build-sozu systemd-hardening' || '' }}
             ${{ needs.plan.outputs.tests == 'site' && github.event_name != 'push' && 'dockerhub' || '' }}
+            ${{ needs.plan.outputs.packages == 'unchanged' && 'selinux-policy' || '' }}
         run: .github/scripts/merge_gate.sh .github/workflows/ci.yml
 ...

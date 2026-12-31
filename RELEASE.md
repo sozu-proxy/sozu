@@ -74,6 +74,23 @@ probe before restoring traffic. See
 Qualify the supported handoff under the shipped systemd units or record the
 explicitly accepted controlled restart procedure for that deployment.
 
+### RPM and SELinux
+
+CI compiles the SELinux policy and checks its rules, and runs no Sōzu under it: that takes a
+kernel with SELinux. Do it by hand for each release that changes `os-build/selinux`,
+`os-build/systemd` or what Sōzu opens, on a virtual machine of each system that
+[the README of the RPM](os-build/linux-rpm/README.md) names, SELinux enforcing and
+`semodule -DB` run first, so that no refusal is silent:
+
+- install the previous RPM, start it with a listener of each protocol, install the new
+  one, then run `sozu upgrade` twice;
+- check HTTP, HTTPS, HTTP/2, TCP and UDP traffic, a reload, `sozu state save`, a killed
+  worker, a restart and a stop, with and without `hardening.conf`, and an instance of
+  `sozu@.service`;
+- check that every process is in `sozu_t` (`ps -eZ`), that `restorecon -nR` on the paths of
+  the package changes nothing, and that `ausearch -m avc` shows no refusal for Sōzu,
+  but those of `/proc/<pid>` when a command connects.
+
 ### Update the changelog
 
 Move the contents of `## [Unreleased]` into a new `## X.Y.Z - DATE` release section and reset the unreleased block. Do this **before** pushing the tag — the release workflow's `awk` extractor at `.github/workflows/release.yml` keys off the `## <version>` heading (the `## X.Y.Z - DATE` form used by every released section; a bracketed `## [X.Y.Z]` is also accepted) and reads until the next `## ` heading or an exact `<!-- release-notes:end -->` line. For a long changelog, put a concise release summary and a link to the complete tagged changelog before that boundary, and preserve the detailed entries below it. Do the same move in `crates/client/CHANGELOG.md` and `crates/connectors/prometheus/CHANGELOG.md`, which have an unreleased section of their own. GitHub release bodies are limited to 125000 characters; the workflow fails explicitly above that limit. If the section is missing, the draft release body falls back to a placeholder and the workflow emits a `::warning::`.
