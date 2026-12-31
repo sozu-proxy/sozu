@@ -26,6 +26,7 @@ use crate::{
 
 pub mod channel;
 pub mod config;
+pub mod lifeline;
 pub mod socket;
 pub mod transport;
 #[cfg(feature = "unpooled")]

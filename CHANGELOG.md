@@ -631,6 +631,16 @@
 - `sozu-client`, and the connectors, no longer repeat the text of a configuration of Sōzu that they cannot read. The error of a syntax error quoted its line, and the one of a wrong type or an unknown word the value, which can be a credential, as a header of a health check. The connectors printed that error on their standard error, which the journal of systemd keeps, and the PKI connector, `sozu-pki-connector` as well as `sozu connector pki`, wrote it to its log too, and to Sentry when it is configured. The error now gives the file, the key, the expected type, and the line and the column of a syntax error. If a journal or a log has such a line, change the credential that it holds.
 - The same holds for the file of each connector and of the exporters, with the `token` of Pulsar and the `dsn` of Sentry: `sozu-pki-connector`, `sozu-prometheus-connector`, `sozu-pulsar-connector` and the commands of `sozu` that run them printed the line, or the value, that they could not read on their standard error.
 
+<!-- changelog-slot:connectors-after-a-restart -->
+
+### Fixed
+
+- `sozu-pki-connector` adds a renewed certificate when Sōzu refuses to replace the old one, as it does once another client of the command socket removed the last certificate of the listener. It sent the same replacement at each check, refused each time, and the listener had no certificate until the connector or Sōzu restarted.
+
+### Changed
+
+- `sozu-client` has the module `lifeline`: `Lifeline`, an idle connection to the command socket that tells when Sōzu restarted. It was a private part of the PKI connector.
+
 <!-- changelog-slot:pulsar-connector-acknowledgement -->
 
 ### Fixed

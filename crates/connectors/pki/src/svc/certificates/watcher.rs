@@ -4,8 +4,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    io::{ErrorKind, Read},
-    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
     time::Duration,
@@ -13,14 +11,19 @@ use std::{
 
 use prometheus::{IntCounterVec, register_int_counter_vec};
 use sozu_client::{
-    Client, DEFAULT_REQUEST_TIMEOUT, Sender, channel::ConnectionProperties,
-    config::canonicalize_command_socket, socket,
+    Client, Sender,
+    channel::ConnectionProperties,
+    config::canonicalize_command_socket,
+    lifeline::{self, Lifeline},
 };
 use sozu_command_lib::{
     certificate::Fingerprint,
-    proto::{command::request::RequestType, display::format_request_type},
+    proto::{
+        command::{AddCertificate, request::RequestType},
+        display::format_request_type,
+    },
 };
-use tokio::time::{interval, timeout};
+use tokio::time::interval;
 use tracing::{debug, error, info, trace};
 
 use crate::svc::{
@@ -70,49 +73,8 @@ pub enum Error {
     CreateClient(sozu_client::Error),
     #[error("failed to canonicalize path to command socket, {0}")]
     CanonicalizeSocket(Box<sozu_client::config::Error>),
-    #[error("failed to connect to Sōzu's command socket '{0}', {1}")]
-    Connect(PathBuf, socket::Error),
-    #[error("Sōzu's command socket '{0}' accepted no connection within {1:?}")]
-    Unreachable(PathBuf, Duration),
-}
-
-// -----------------------------------------------------------------------------
-// Lifeline
-
-/// An idle connection to Sōzu's command socket, held to learn that Sōzu
-/// restarted.
-///
-/// A Sōzu that starts without a saved state holds none of the certificates it
-/// was sent before, and no answer of the command socket tells one run of Sōzu
-/// from the next. The end of a connection does: the kernel closes it with the
-/// process that accepted it. The connections of [`Client`] cannot serve here,
-/// because its pool replaces them on its own.
-///
-/// A hot upgrade keeps it open: the main process hands its connections over to
-/// the one that takes its place, along with the certificates.
-struct Lifeline(UnixStream);
-
-impl Lifeline {
-    /// Connect to `path`, and wait for Sōzu to listen on it as long as a
-    /// request of [`Client`] would.
-    async fn open(path: &PathBuf) -> Result<Self, Error> {
-        timeout(DEFAULT_REQUEST_TIMEOUT, socket::connect(path))
-            .await
-            .map_err(|_| Error::Unreachable(path.to_owned(), DEFAULT_REQUEST_TIMEOUT))?
-            .map(|stream| Self(stream.into()))
-            .map_err(|err| Error::Connect(path.to_owned(), err))
-    }
-
-    /// Whether the Sōzu that accepted this connection still runs.
-    ///
-    /// The stream is non-blocking and Sōzu sends nothing to a client that
-    /// asked nothing: an open connection has nothing to read.
-    fn is_open(&self) -> bool {
-        match (&self.0).read(&mut [0; 64]) {
-            Ok(read) => read > 0,
-            Err(err) => matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted),
-        }
-    }
+    #[error("{0}")]
+    Lifeline(#[from] lifeline::Error),
 }
 
 // -----------------------------------------------------------------------------
@@ -304,8 +266,22 @@ impl Watcher {
                     "Send certificate request to Sōzu"
                 );
 
+                // Sōzu replaces nothing on a listener that holds no certificate,
+                // and another client may have removed the last one.
+                let addition = match &request {
+                    RequestType::ReplaceCertificate(replace) => {
+                        Some(RequestType::AddCertificate(AddCertificate {
+                            address: replace.address,
+                            certificate: replace.new_certificate.to_owned(),
+                            expired_at: replace.new_expired_at,
+                        }))
+                    }
+                    _ => None,
+                };
+
                 // A request that Sōzu refuses leaves `self.metadata` as it is,
-                // so the next iteration sends it again.
+                // so the next iteration sends it again. A replacement is then
+                // accepted, and removes the old certificate if it is there.
                 if self.send(&path, request).await? {
                     match metadata.get(&path) {
                         Some(meta) => self.metadata.insert(path, meta.to_owned()),
@@ -325,6 +301,8 @@ impl Watcher {
                         total = len,
                         "Successfully sent request to Sōzu"
                     );
+                } else if let Some(addition) = addition {
+                    self.send(&path, addition).await?;
                 }
             }
 
@@ -407,6 +385,7 @@ mod tests {
         fs,
         net::Shutdown,
         num::NonZeroU64,
+        os::unix::net::UnixStream,
         os::unix::{fs::symlink, net::UnixListener},
         sync::{Mutex, MutexGuard},
         thread,
@@ -418,7 +397,7 @@ mod tests {
         state::ConfigState,
     };
     use tempfile::TempDir;
-    use tokio::time::sleep;
+    use tokio::time::{sleep, timeout};
 
     use super::*;
     use crate::svc::{config::Sozu, logging::capture};
@@ -709,6 +688,49 @@ mod tests {
         bench.restart(|_| ConfigState::new());
         bench.write("first", RENEWED);
 
+        bench.lookup().await;
+        assert_eq!(bench.held(), HashSet::from([fingerprint(RENEWED)]));
+    }
+
+    /// Another client removed the certificate from Sōzu. The connector asked to
+    /// replace it at each lookup, was refused each time, and the certificate that
+    /// followed was never served.
+    ///
+    /// TO SEE THIS RED: in `Watcher::lookup`, send no `addition`.
+    #[tokio::test]
+    async fn a_renewed_certificate_that_sozu_no_longer_holds_is_added() {
+        let mut bench = Bench::start(&[("first", FIRST)]).await;
+        bench.requests();
+
+        let removal = message::remove(LISTENER.parse().expect("an address"), &fingerprint(FIRST));
+        let removed = bench.run().state.dispatch(&removal.into());
+        removed.expect("another client to remove the certificate");
+        bench.write("first", RENEWED);
+        bench.lookup().await;
+        assert_eq!(bench.held(), HashSet::from([fingerprint(RENEWED)]));
+
+        bench.lookup().await;
+        bench.lookup().await;
+        let requests: Vec<_> = [
+            ("ReplaceCertificate", false),
+            ("AddCertificate", true),
+            ("ReplaceCertificate", true),
+        ]
+        .map(|(kind, accepted)| (kind.to_owned(), accepted))
+        .to_vec();
+        assert_eq!(bench.requests(), requests);
+        assert_eq!(bench.held(), HashSet::from([fingerprint(RENEWED)]));
+    }
+
+    /// A replacement refused for another reason, such as a worker that did not answer in
+    /// time, leaves the old certificate: it goes with the next lookup.
+    #[tokio::test]
+    async fn a_replacement_that_failed_once_removes_the_old_certificate_later() {
+        let mut bench = Bench::start(&[("first", FIRST)]).await;
+
+        bench.write("first", RENEWED);
+        bench.run().refusals = 1;
+        bench.lookup().await;
         bench.lookup().await;
         assert_eq!(bench.held(), HashSet::from([fingerprint(RENEWED)]));
     }
