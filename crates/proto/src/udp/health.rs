@@ -1100,9 +1100,15 @@ mod tests {
         ];
         for (mode, replies, passes) in cases {
             let case = format!("{mode:?}, replies: {replies}");
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap();
-            let service = std::net::UdpSocket::bind(address).unwrap();
+            // The UDP port of the same number may be taken.
+            let (address, listener, service) = (0..100)
+                .find_map(|_| {
+                    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                    let address = listener.local_addr().unwrap();
+                    let service = std::net::UdpSocket::bind(address).ok()?;
+                    Some((address, listener, service))
+                })
+                .expect("a port free for both");
             let poll = mio::Poll::new().unwrap();
             let network = MioNetwork::of(&poll).unwrap();
             let backend_map = Rc::new(RefCell::new(BackendMap::new()));
