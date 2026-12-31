@@ -253,7 +253,7 @@ releases the slot and purges `Admission::accept_ready`
 (`Admission::listener_removed`); their clients see the connection close.
 
 A `remove-listener` that matches no listener of the
-proxy (an address it never held, or one a draining worker already emptied) is
+proxy (an address it never held, or one it removed already) is
 still answered `ok`, leaves the proxy's listeners as they are, and logs
 `no HTTP listener to remove` / `no HTTPS listener to remove` at `info`; the TCP
 and UDP proxies answer an error instead.
@@ -1328,7 +1328,9 @@ old socket's last close still comes before the next `epoll_wait`.
 A soft stop (`sozu shutdown`, a worker upgrade, or `SIGTERM` to the main
 process, [#1555](https://github.com/sozu-proxy/sozu/issues/1555)) stops the
 listeners from accepting — each proxy's `soft_stop` (`HttpProxy::soft_stop`
-and its siblings) deregisters and drops its listener sockets — then calls
+and its siblings) deregisters and drops its listener sockets, and keeps its
+listeners. A connection that was accepted and still waits for its session gets
+none: `Worker::create_sessions` closes it. The worker then calls
 `Worker::shut_down_sessions` once per event-loop turn: each session's
 `ProxySession::soft_stop_drain` says whether it may close now. For every session
 but a draining TCP or WebSocket one (below), that is its `shutting_down` answer.
@@ -1402,8 +1404,8 @@ but a draining TCP or WebSocket one (below), that is its `shutting_down` answer.
   then the pipe forwards both ways as usual and ends when a peer closes it
   (`Pipe::check_connections`). The timeout is read from the listener on every
   pass (`TcpListener::drain_timeout`, `HttpListener::drain_timeout`,
-  `HttpsListener::drain_timeout`), through the `Rc` the session holds once the
-  soft stop has taken the listener out of the proxy's map. Each pass sets
+  `HttpsListener::drain_timeout`), through the `Rc` the session holds, so a
+  patch of the listener counts for the sessions that drain. Each pass sets
   `server.drain.tcp_sessions` and `server.drain.websocket_sessions` to the
   sessions still draining, counted afresh rather than decremented so they
   cannot underflow, and logs at `info` once when the drain starts and on every
@@ -1413,7 +1415,8 @@ but a draining TCP or WebSocket one (below), that is its `shutting_down` answer.
   every flow manager in `Drain` (no new flow is admitted), then closes every
   existing flow at once through `UdpListenerSession::close_all_flows`, so
   `udp.active_flows` returns to zero and a reply still in flight may be lost,
-  then clears the listener sessions and deregisters the listener sockets.
+  then clears the listener sessions, and deregisters and closes the listener
+  sockets.
 
 When the last session is gone the worker answers the main process and leaves
 its event loop, flushing the log backends first so a `file://` access log keeps
@@ -1424,32 +1427,37 @@ slots that are not client sessions: the channel, timer and metrics slots
 reserved when the worker is built, and one slot per added listener, which the
 drain never closes (`ListenSession` and `UdpListenerSession` both answer `false`
 to `shutting_down`).
-A soft stop empties each proxy's listener map but leaves those slots in the
-slab, so they stay counted until the worker exits. `RemoveListener`
-(`Worker::notify_proxys`) releases a listener's slot and lowers the count in the
-same step, and only when the proxy still holds the listener at that address. A
-`RemoveListener` for an address the proxy does not hold, such as a listener this
-worker refused to add or one a soft stop already dropped from the map, releases
-nothing and leaves the count alone; lowering it anyway would put the count under
-the slots still in the slab, and the worker would never answer the `SoftStop`.
+A soft stop keeps the listeners of each proxy, and their slots with them.
+`RemoveListener` (`Worker::notify_proxys`) releases a listener's slot and lowers
+the count in the same step, during a drain too, and only when the proxy still
+holds the listener at that address. A `RemoveListener` for an address the proxy
+does not hold, such as a listener this worker refused to add or one it removed
+already, releases nothing and leaves the count alone; lowering it anyway would
+put the count under the slots still in the slab, and the worker would never
+answer the `SoftStop`.
 
-A soft stop is terminal, so a draining worker takes no listener back. The main
-process scatters listener orders to a `Stopping` worker as it does to the others,
-and the emptied listener maps accept an `AddListener` for a new address. Its
+A draining worker applies the orders it gets as the others do, because its
+sessions still read their listener. A request that is not routed yet, such as an
+HTTP/2 one whose header block is still arriving, follows a frontend added,
+removed or replaced during the drain, and a patch of the listener counts for the
+sessions that are still open.
+
+A soft stop is terminal, so a draining worker takes no listener back. An
 `ActivateListener` is refused (`Worker::notify_activate_listener`, whatever the
 protocol, before any socket is bound or taken from the SCM table) with a failure
 naming the address: activating it would bind a fresh `SO_REUSEPORT` socket, the
 kernel would hand the worker a share of the address's new connections, and the
 same turn's `Worker::shut_down_sessions` would close each one before a byte is
-read. The refusal rolls the worker's own `ConfigState` back, so the listener stays
-inactive there, and the listener the worker added holds the slab slot
-`base_sessions_count` already counts, so the drain still ends. The main process
-counts the refusal as a failed worker of the order (`WorkerTask::on_finish`,
-`crates/bin/src/command/requests.rs`), as it counted the `NoListenerFound` a draining
-worker used to answer to the activation of a listener that existed before the
-stop, which this refusal replaces: the order answers a failure that lists each
-worker's answer, the draining one's included, and the address stays served by the
-workers that are not draining.
+read. For a listener that was inactive, the refusal rolls the worker's own
+`ConfigState` back, so it stays inactive there. A `DeactivateListener` is refused as well, for the listener is
+not active.
+
+Such a refusal would fail an order that the workers which go on serving have
+applied. The main process therefore asks a `Stopping` worker neither to activate
+nor to deactivate a listener when another worker takes the order
+(`Server::scatter_on`, `crates/bin/src/command/server.rs`). When every worker is
+`Stopping`, all of them are asked, and the client is told that the order failed.
+Every other order goes to a `Stopping` worker as it does to the others.
 
 A hard stop (`sozu shutdown --hard`, or a second `SIGTERM` during a soft stop)
 closes every session at once, a draining TCP or WebSocket session included: the

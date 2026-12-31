@@ -2997,6 +2997,16 @@ impl Server {
             } else {
                 HashMap::new()
             };
+        // A worker that leaves has closed its listening sockets and refuses these orders. Its
+        // refusal would fail an order that the workers which go on serving apply, so it is
+        // asked only when nobody else is.
+        let spares_leaving_workers = matches!(
+            request.request_type,
+            Some(RequestType::ActivateListener(_) | RequestType::DeactivateListener(_))
+        ) && self
+            .workers
+            .values()
+            .any(|worker| worker.is_active() && Self::receives_broadcast(worker, &startup_workers));
         self.scatter_on_matching(request, task_id, request_id, &|worker| match target {
             Some(id) => id == worker.id && worker.takes_orders(),
             None if is_stop => match shutdown_replacements.get(&worker.id) {
@@ -3010,7 +3020,10 @@ impl Server {
                 // (`CommandHub::fail_in_flight_requests_of_worker`).
                 None => worker.run_state != RunState::Stopped,
             },
-            None => Self::receives_broadcast(worker, &startup_workers),
+            None => {
+                Self::receives_broadcast(worker, &startup_workers)
+                    && (worker.is_active() || !spares_leaving_workers)
+            }
         });
     }
 
@@ -7139,6 +7152,190 @@ pub(super) mod tests {
 
         hub.handle_worker_response(7, WorkerResponse::ok(&farewell.id));
         assert!(!hub.server.is_worker_reachable(7));
+    }
+
+    /// The replacement of worker 7 is ready: worker 7 drains and worker 8 serves. The main
+    /// process knows an HTTP listener that nobody listens on. Returns its activation and
+    /// its deactivation.
+    fn drain_the_old_worker(fixture: &mut UpgradeReadinessFixture) -> [RequestType; 2] {
+        use sozu_command_lib::proto::command::{
+            ActivateListener, DeactivateListener, ListenerType,
+        };
+
+        let hub = &mut fixture.hub;
+        next_listener_handoff_order(hub, &mut fixture._new_side);
+        hub.handle_worker_response(8, status_answer(&fixture.readiness_id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+        next_listener_handoff_order(hub, &mut fixture.old_side);
+        assert_eq!(worker_state(&hub.server, 7), Some(RunState::Stopping));
+        assert_eq!(worker_state(&hub.server, 8), Some(RunState::Running));
+
+        let address = add_active_http_listener(hub, 8093);
+        let deactivation = RequestType::DeactivateListener(DeactivateListener {
+            address,
+            proxy: ListenerType::Http.into(),
+            to_scm: false,
+            interface: None,
+        });
+        let accepted = hub.server.state.dispatch(&deactivation.to_owned().into());
+        accepted.expect("an active listener");
+        let activation = RequestType::ActivateListener(ActivateListener {
+            address,
+            proxy: ListenerType::Http.into(),
+            from_scm: false,
+            interface: None,
+        });
+        [activation, deactivation]
+    }
+
+    /// A worker that leaves refuses to listen and to stop listening: it has closed its
+    /// sockets. The client was told that the order had failed, though the worker that takes
+    /// over had done it. Every other order still goes to both.
+    ///
+    /// TO SEE THIS RED: in `Server::scatter_on`, let `spares_leaving_workers` be `false`.
+    #[test]
+    fn a_worker_that_leaves_is_not_asked_to_listen_nor_to_stop_listening() {
+        use sozu_command_lib::proto::command::Cluster;
+
+        let mut fixture = upgrade_readiness_fixture();
+        let orders = drain_the_old_worker(&mut fixture);
+        let hub = &mut fixture.hub;
+        let (token, mut client_peer) = register_observable_client(hub);
+        let cluster = RequestType::AddCluster(Cluster {
+            cluster_id: "red".to_owned(),
+            ..Default::default()
+        });
+        for (order, is_for_both) in [(cluster, true)]
+            .into_iter()
+            .chain(orders.map(|order| (order, false)))
+        {
+            let (server, client) = hub.get_client_mut(&token).expect("client");
+            server.handle_client_request(client, order.to_owned().into());
+            let to_new = next_listener_handoff_order(hub, &mut fixture._new_side);
+            assert_eq!(to_new.content.request_type.as_ref(), Some(&order));
+            hub.handle_worker_response(8, WorkerResponse::ok(&to_new.id));
+            let to_old = drain_worker_requests(&mut hub.server, &mut fixture.old_side);
+            assert_eq!(to_old.len(), usize::from(is_for_both), "{to_old:?}");
+            for order in to_old {
+                hub.handle_worker_response(7, WorkerResponse::ok(&order.id));
+            }
+            hub.finish_ready_tasks(Instant::now());
+            flush_client_responses(hub, token, &mut client_peer);
+            let progress = client_peer.read_message().expect("the order is accepted");
+            assert_eq!(progress.status(), ResponseStatus::Processing);
+            let answer = client_peer.read_message().expect("the order is over");
+            assert_eq!(answer.status(), ResponseStatus::Ok, "{answer:?}");
+        }
+    }
+
+    /// The same, for the activation that a saved state holds.
+    ///
+    /// TO SEE THIS RED: in `Server::scatter_on`, let `spares_leaving_workers` be `false`.
+    #[test]
+    fn a_state_loaded_while_a_worker_leaves_has_the_others_listen() {
+        let mut fixture = upgrade_readiness_fixture();
+        let [activation, _] = drain_the_old_worker(&mut fixture);
+        let hub = &mut fixture.hub;
+        let accepted = hub.server.state.dispatch(&activation.to_owned().into());
+        accepted.expect("an inactive listener");
+        let files = tempfile::tempdir().expect("a directory");
+        let path = files.path().join("state.json");
+        crate::command::requests::write_state_file(&hub.server.state, &path).expect("saved");
+        hub.server.state = ConfigState::new();
+
+        let (token, mut client_peer) = register_observable_client(hub);
+        let (server, client) = hub.get_client_mut(&token).expect("client");
+        let path = path.display().to_string();
+        crate::command::requests::load_state(server, Some(client), &path);
+        let is_activation =
+            |order: &WorkerRequest| order.content.request_type.as_ref() == Some(&activation);
+        for (worker, side, activations) in [
+            (7, &mut fixture.old_side, 0),
+            (8, &mut fixture._new_side, 1),
+        ] {
+            let orders = drain_worker_requests(&mut hub.server, side);
+            let asked = orders.iter().filter(|order| is_activation(order)).count();
+            assert_eq!(asked, activations, "worker {worker}: {orders:?}");
+            assert_eq!(orders.len(), 1 + activations, "worker {worker}: {orders:?}");
+            for order in orders {
+                hub.handle_worker_response(worker, WorkerResponse::ok(&order.id));
+            }
+        }
+        hub.finish_ready_tasks(Instant::now());
+        flush_client_responses(hub, token, &mut client_peer);
+        let mut answers = std::iter::from_fn(|| client_peer.read_message().ok());
+        let answer = answers.by_ref().last().expect("the load is over");
+        assert_eq!(answer.status(), ResponseStatus::Ok, "{answer:?}");
+        assert_eq!(hub.server.state.http_listeners.len(), 1);
+        assert!(hub.server.state.http_listeners.values().all(|l| l.active));
+    }
+
+    /// When every worker leaves, they are asked all the same: with nobody to ask, the order
+    /// would be reported as done.
+    ///
+    /// TO SEE THIS RED: in `Server::scatter_on`, let `spares_leaving_workers` look at the
+    /// order only.
+    #[test]
+    fn an_activation_is_refused_when_every_worker_leaves() {
+        let mut fixture = upgrade_readiness_fixture();
+        let [activation, _] = drain_the_old_worker(&mut fixture);
+        let hub = &mut fixture.hub;
+        for worker in hub.server.workers.values_mut() {
+            worker.run_state = RunState::Stopping;
+        }
+        let (token, mut client_peer) = register_observable_client(hub);
+        let (server, client) = hub.get_client_mut(&token).expect("client");
+        server.handle_client_request(client, activation.to_owned().into());
+        for (worker, side) in [
+            (7, &mut fixture.old_side),
+            (8, &mut fixture._new_side),
+            (9, &mut fixture._other_side),
+        ] {
+            let order = next_listener_handoff_order(hub, side);
+            assert_eq!(order.content.request_type.as_ref(), Some(&activation));
+            hub.handle_worker_response(worker, WorkerResponse::error(&order.id, "it leaves"));
+        }
+        hub.finish_ready_tasks(Instant::now());
+        flush_client_responses(hub, token, &mut client_peer);
+        let progress = client_peer.read_message().expect("the order is accepted");
+        assert_eq!(progress.status(), ResponseStatus::Processing);
+        let answer = client_peer.read_message().expect("the order is over");
+        assert_eq!(answer.status(), ResponseStatus::Failure, "{answer:?}");
+    }
+
+    /// A worker that is starting gets no order sent to all before it is ready, so those that
+    /// leave are still the only ones to ask.
+    ///
+    /// TO SEE THIS RED: in `Server::scatter_on`, let `spares_leaving_workers` not look at
+    /// `Server::receives_broadcast`.
+    #[test]
+    fn an_activation_is_refused_when_the_worker_that_stays_is_starting() {
+        let mut fixture = upgrade_readiness_fixture();
+        let [activation, _] = drain_the_old_worker(&mut fixture);
+        let hub = &mut fixture.hub;
+        for worker in hub.server.workers.values_mut() {
+            worker.run_state = match worker.id {
+                8 => RunState::NotAnswering,
+                _ => RunState::Stopping,
+            };
+        }
+        assert!(hub.server.startup_workers.is_empty(), "premise");
+        let (token, mut client_peer) = register_observable_client(hub);
+        let (server, client) = hub.get_client_mut(&token).expect("client");
+        server.handle_client_request(client, activation.to_owned().into());
+        for (worker, side) in [(7, &mut fixture.old_side), (9, &mut fixture._other_side)] {
+            let order = next_listener_handoff_order(hub, side);
+            assert_eq!(order.content.request_type.as_ref(), Some(&activation));
+            hub.handle_worker_response(worker, WorkerResponse::error(&order.id, "it leaves"));
+        }
+        let to_new = drain_worker_requests(&mut hub.server, &mut fixture._new_side);
+        assert!(to_new.is_empty(), "{to_new:?}");
+        hub.finish_ready_tasks(Instant::now());
+        flush_client_responses(hub, token, &mut client_peer);
+        let progress = client_peer.read_message().expect("the order is accepted");
+        assert_eq!(progress.status(), ResponseStatus::Processing);
+        let answer = client_peer.read_message().expect("the order is over");
+        assert_eq!(answer.status(), ResponseStatus::Failure, "{answer:?}");
     }
 
     /// A worker that has finished its stop did not do what it was asked before, and did

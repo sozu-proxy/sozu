@@ -586,20 +586,23 @@ same keys:
 [the one for Prometheus](#serve-the-metrics-to-prometheus) and
 [the one for Apache Pulsar](#publish-the-events-of-the-backends).
 
-Two companion connectors change the configuration of a running Sōzu, over its
+Three companion connectors change the configuration of a running Sōzu, over its
 command socket. Each one is a program of its own, and also a command of the
 `sozu` binary, when that binary has its feature:
 
 | Command | Feature | What it does |
 |---------|---------|--------------|
+| `sozu connector acme` | `connector-acme` | Obtains certificates from an ACME server such as Let's Encrypt, renews them and loads them: see [below](#obtain-certificates-from-an-acme-server) |
 | `sozu connector pki` | `connector-pki` | Loads the certificates of a directory, and follows its changes |
 | `sozu connector pulsar` | `connector-pulsar` | Applies the requests it reads from a Pulsar topic: see [below](#apply-requests-from-a-topic) |
 
-A default build from source has both. So do the published packages with aws-lc-rs:
-the `-crypto-aws-lc-rs` archives, the Docker image, and the RPM and Arch
+A default build from source has the last two. So do the published packages with
+aws-lc-rs: the `-crypto-aws-lc-rs` archives, the Docker image, and the RPM and Arch
 packages as their recipes build them by default. The `-crypto-ring` and
 `-crypto-openssl` archives have neither, nor does an image or a package built with
 ring or OpenSSL: take another one, or run the program of the connector.
+`sozu connector acme` is in none of them: build Sōzu from source with
+`--features connector-acme`.
 `sozu --version` names each feature, with `+` when the binary has it. A build with
 `--no-default-features` has to name those it wants:
 
@@ -641,6 +644,36 @@ sozu --config /etc/sozu/config.toml connector pki --connector-config /etc/sozu/c
 
 The account of the connector has to read the private keys of the directory and to
 use the command socket.
+
+### Obtain certificates from an ACME server
+
+This is the connector of `crates/connectors/acme`, in the binary of Sōzu. It orders
+certificates from an ACME server, Let's Encrypt for example, renews them when two
+thirds of their lifetime are over, and loads them into an HTTPS listener. No build has
+it by default:
+
+```bash
+cargo build -p sozu --release --locked --features connector-acme
+```
+
+It proves to the ACME server that you control a domain with a DNS record (the DNS-01
+challenge), wildcards included. It adds and removes this record with dynamic updates
+signed with a TSIG key (RFC 2136), so the domain has to be in a zone whose primary name
+server takes them, such as BIND, Knot DNS or PowerDNS. It answers no other challenge.
+
+Start from its [`example.config.toml`](../crates/connectors/acme/example.config.toml),
+which names the staging server of Let's Encrypt.
+[Its README](../crates/connectors/acme/README.md) says how to create the TSIG key, what
+each key of the file is, when a certificate is renewed, and what the connector does not
+do.
+
+```bash
+sozu --config /etc/sozu/config.toml connector acme --connector-config /etc/sozu/connector/acme.toml
+```
+
+The connector keeps the private keys of its account and of the certificates in its
+`state-directory`, which its own account alone can read. It does not start before you
+accept the terms of service of the ACME server in its file.
 
 ## Serve the metrics to Prometheus
 

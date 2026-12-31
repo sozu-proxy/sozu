@@ -2619,8 +2619,8 @@ impl TcpListener {
     /// How long a soft stop lets the TCP sessions of this listener keep forwarding,
     /// from its `drain_timeout_seconds`: `None` when unset or `0`, the
     /// historical close on the first pass of the soft stop. Read on every
-    /// pass of the drain (`TcpSession::soft_stop_drain`), so it is the value the listener holds
-    /// when the worker soft-stops that counts.
+    /// pass of the drain (`TcpSession::soft_stop_drain`), so a patch also counts for the
+    /// sessions that are draining already.
     pub fn drain_timeout(&self) -> Option<std::time::Duration> {
         crate::drain_timeout_from_seconds(self.config.drain_timeout_seconds)
     }
@@ -3572,11 +3572,9 @@ impl<N: Network> TcpProxy<N> {
         Ok(token)
     }
 
-    /// Forget every listener, and close its socket. A socket that cannot be
+    /// Close the socket of every listener. A socket that cannot be
     /// deregistered does not fail the stop: it is closed all the same.
-    fn close_listeners(&mut self) {
-        self.listeners.clear();
-        self.fronts.clear();
+    fn close_sockets(&mut self) {
         self.sockets.close_all(&self.registry);
     }
 }
@@ -3610,12 +3608,16 @@ impl<N: Network + 'static> ProxyConfiguration for TcpProxy<N> {
                     log_module_context!(),
                     message.id
                 );
-                self.close_listeners();
+                // The listeners stay: the sessions still open keep them, and the
+                // orders that change them go on until the worker leaves.
+                self.close_sockets();
                 WorkerResponse::processing(message.id)
             }
             RequestType::HardStop(_) => {
                 info!("{} {} hard shutdown", log_module_context!(), message.id);
-                self.close_listeners();
+                self.listeners.clear();
+                self.fronts.clear();
+                self.close_sockets();
                 WorkerResponse::ok(message.id)
             }
             RequestType::Status(_) => {

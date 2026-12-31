@@ -133,15 +133,20 @@ const OPTIONAL_SUBCOMMANDS: [(&str, bool); 3] = [
     ),
     (
         "connector",
-        cfg!(any(feature = "connector-pulsar", feature = "connector-pki")),
+        cfg!(any(
+            feature = "connector-acme",
+            feature = "connector-pki",
+            feature = "connector-pulsar"
+        )),
     ),
 ];
 
 /// The connectors and the exporters, which have a feature each: `sozu connector`
 /// alone says nothing of the ones this build has.
-const SERVICES: [(&str, &str, bool); 4] = [
+const SERVICES: [(&str, &str, bool); 5] = [
     ("connector", "pulsar", cfg!(feature = "connector-pulsar")),
     ("connector", "pki", cfg!(feature = "connector-pki")),
+    ("connector", "acme", cfg!(feature = "connector-acme")),
     ("exporter", "pulsar", cfg!(feature = "exporter-pulsar")),
     (
         "exporter",
@@ -199,10 +204,12 @@ fn a_service_needs_its_own_feature() {
     let needs = |command: &str| needs_a_feature(&words(command).expect("the words"));
     let pulsar = cfg!(feature = "connector-pulsar");
     let pki = cfg!(feature = "connector-pki");
+    let acme = cfg!(feature = "connector-acme");
 
     assert_eq!(needs("sozu -c sozu.toml connector pulsar"), !pulsar);
     assert_eq!(needs("sozu -c sozu.toml connector pki"), !pki);
-    assert_eq!(needs("sozu connector"), !pulsar && !pki);
+    assert_eq!(needs("sozu -c sozu.toml connector acme"), !acme);
+    assert_eq!(needs("sozu connector"), !pulsar && !pki && !acme);
 
     let pulsar = cfg!(feature = "exporter-pulsar");
     let prometheus = cfg!(feature = "exporter-prometheus");

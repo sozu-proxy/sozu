@@ -918,20 +918,21 @@ jobs:
     steps: *proc-observer-steps
 
   # ┌──────────────────────────────────────────────────────────────┐
-  # │ Group B‴ — the crates that had their own repository:          │
-  # │   sozu-client, the three companion connectors, poule and kawa │
+  # │ Group B‴ — the crates beside the proxy:                       │
+  # │   sozu-client, the four companion connectors, poule and kawa  │
   # └──────────────────────────────────────────────────────────────┘
-  # None of these five packages was named by any job until this one
-  # (sozu#2003). `default-members` leaves out `sozu-client` and the three
-  # connectors (`Cargo.toml`), so the root `cargo build` and `cargo clippy`
-  # steps of `pipeline` never compiled them; and its test steps name only
-  # `-p sozu-command-lib`, `-p sozu-lib`, `-p sozu` and `-p sozu-e2e`, with
-  # no `cargo test --workspace` anywhere, so `poule`'s own tests
-  # (`crates/poule/test/{test,buffer}.rs`) never ran either. A `sozu-command-lib`
-  # change or a dependency bump could therefore break a connector with every
-  # job green — the same shape of gap that was closed for `sozu-command-lib`
-  # itself (sozu#1539, see `Test sozu-command-lib` above) and, before that,
-  # package by package for whatever crate the fix at hand was about.
+  # No job named `sozu-client`, `poule` and the connectors for pki,
+  # Prometheus and Pulsar until this one (sozu#2003). `default-members`
+  # leaves out `sozu-client` and the connectors (`Cargo.toml`), so the root
+  # `cargo build` and `cargo clippy` steps of `pipeline` never compiled them;
+  # and its test steps name only `-p sozu-command-lib`, `-p sozu-lib`,
+  # `-p sozu` and `-p sozu-e2e`, with no `cargo test --workspace` anywhere,
+  # so `poule`'s own tests (`crates/poule/test/{test,buffer}.rs`) never ran
+  # either. A `sozu-command-lib` change or a dependency bump could therefore
+  # break a connector with every job green — the same shape of gap that was
+  # closed for `sozu-command-lib` itself (sozu#1539, see
+  # `Test sozu-command-lib` above) and, before that, package by package for
+  # whatever crate the fix at hand was about.
   #
   # Pointing the gate at them turned up two things, both fixed in the commits
   # that precede this job: six `clippy::result_large_err` errors across three
@@ -944,7 +945,7 @@ jobs:
   # ran, plus clippy and the tests without its default features.
   #
   # It is its own job rather than a `pipeline` step because nothing in these
-  # six crates varies by crypto provider or by the cells' feature flags, so
+  # seven crates varies by crypto provider or by the cells' feature flags, so
   # nine cells would re-run one identical result nine times. The flags are
   # not merely redundant but rejected: `cargo clippy -p sozu-pki-connector
   # --no-default-features --features crypto-ring,opentelemetry,splice,simd`
@@ -974,9 +975,9 @@ jobs:
     env:
       # Every package here is reached through `sozu-command-lib`, whose
       # `build.rs` runs `prost-build`: no Rust file compiles before `protoc`
-      # succeeds. `cmake` is a fallback of `aws-lc-sys`, which all three
+      # succeeds. `cmake` is a fallback of `aws-lc-sys`, which all four
       # connectors reach — the pulsar one through `magnetar`'s
-      # `crypto-aws-lc-rs`, the other two through the TLS of their Sentry
+      # `crypto-aws-lc-rs`, the other three through the TLS of their Sentry
       # client. `sozu-client` alone would need `protoc` only, and `poule`
       # neither.
       PACKAGES: >-
@@ -984,6 +985,7 @@ jobs:
         -p sozu-prometheus-connector
         -p sozu-pki-connector
         -p sozu-pulsar-connector
+        -p sozu-acme-connector
         -p poule
     steps:
       # The self-hosted image carries these and a job there has no `sudo`, so
@@ -1045,14 +1047,17 @@ jobs:
       # without the others. It also compiles `sozu-lib`, which the crates above do
       # not reach.
       #
+      # `sozu connector acme` is not in the default: no other step of a pull request
+      # runs its tests in `sozu`.
+      #
       # Hence `--no-default-features`: on top of the default, every line below
       # would be the build with the four. `$base` is the rest of the default.
       #
       # Each feature is linted alone: with the others beside it, a `#[cfg]`
       # that forgets one of them still compiles. The first iteration has none of
-      # the four, as the packages with ring or OpenSSL: no other job of a pull
+      # them, as the packages with ring or OpenSSL: no other job of a pull
       # request lints `sozu` that way. In `crates/bin/tests/`, the features change the
-      # three targets named here only: the cells of the matrix run all of that
+      # four targets named here only: the cells of the matrix run all of that
       # directory with the four, or with none.
       #
       # The tests run with one connector and one exporter too:
@@ -1063,11 +1068,12 @@ jobs:
       - name: Lint and test the connector and exporter commands of sozu
         run: |
           base=jemallocator,simd,crypto-aws-lc-rs
-          for features in "" connector-pki connector-pulsar exporter-prometheus exporter-pulsar connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar; do
+          all=connector-acme,connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar
+          for features in "" connector-acme connector-pki connector-pulsar exporter-prometheus exporter-pulsar "$all"; do
             cargo clippy --locked --all-targets -p sozu --no-default-features --features "$base,$features" -- -D warnings
           done
           cargo test --locked -p sozu --no-default-features --features "$base,connector-pki,exporter-prometheus" --lib --test documented_commands --verbose
-          cargo test --locked -p sozu --no-default-features --features "$base,connector-pki,connector-pulsar,exporter-prometheus,exporter-pulsar" --lib --test documented_commands --test connector_pki_log_target --test exporter_prometheus_log_target --verbose
+          cargo test --locked -p sozu --no-default-features --features "$base,$all" --lib --test documented_commands --test connector_acme_log_target --test connector_pki_log_target --test exporter_prometheus_log_target --verbose
 
       # The third set is that of the `sozu` binary.
       - name: Lint kawa

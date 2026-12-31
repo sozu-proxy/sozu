@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:connector-acme -->
+
+### Added
+
+- `sozu connector acme` obtains certificates from an ACME server such as Let's Encrypt, renews them when two thirds of their lifetime are over, and loads them into an HTTPS listener of a running Sōzu ([#926](https://github.com/sozu-proxy/sozu/issues/926)). It needs the Cargo feature `connector-acme`, which is off by default: no published package has the command. The new crate `sozu-acme-connector` runs it, and has a program of its own.
+  - It answers the DNS-01 challenge only, wildcards included, with dynamic updates signed with a TSIG key (RFC 2136 and RFC 8945): the primary name server of the zone has to take them, as BIND, Knot DNS and PowerDNS do.
+  - The keys and the certificates are in a directory that the account of the connector alone can read. A certificate that is still valid is loaded without a new order when the connector starts, and again when Sōzu restarts.
+  - A renewal that fails, or a new certificate that Sōzu refuses, leaves the former one in place, and the connector tries again later. See [its README](crates/connectors/acme/README.md).
+
 <!-- changelog-slot:config-check-left-out -->
 
 ### Fixed
@@ -24,6 +33,13 @@
 ### Changed
 
 - **BREAKING (library API).** `sozu_command_lib::proto::command::WorkerInfos` has a field `missing`, and `sozu_lib::socket::ServerBindError` a variant `BindDenied`.
+
+<!-- changelog-slot:draining-worker-keeps-its-listeners -->
+
+### Fixed
+
+- An order about a listener no longer fails because a worker is leaving. After `sozu upgrade`, or `sozu upgrade --worker`, the worker that is replaced goes on with its open sessions, and answered `found no listener` to a change of a frontend, a certificate or a listener. The client was told that its order had failed, although the new workers had applied it. Such an order now also applies to the worker that is leaving: an HTTP/2 request whose headers are still arriving follows it. The main process no longer asks that worker to activate or deactivate a listener while another worker does it. A leaving worker of 2.3.8 or earlier still refuses the frontend, certificate and listener changes: the upgrade that leaves such a version does not gain this.
+- A change of `drain_timeout_seconds` also counts for the sessions that a leaving worker is already draining. The new deadline is counted from the start of the soft stop.
 
 <!-- changelog-slot:upgrade-honours-timeout -->
 

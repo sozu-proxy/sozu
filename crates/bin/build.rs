@@ -58,10 +58,12 @@ fn main() {
         // size and dep graph).
         ("TUI", "tui"),
         // `sozu exporter pulsar`, `sozu connector pulsar`, `sozu connector
-        // pki` and `sozu exporter prometheus`.
+        // pki`, `sozu exporter prometheus` and `sozu connector acme`, the only one
+        // that a default build does not have.
         ("EXPORTER_PULSAR", "exporter-pulsar"),
         ("CONNECTOR_PULSAR", "connector-pulsar"),
         ("CONNECTOR_PKI", "connector-pki"),
+        ("CONNECTOR_ACME", "connector-acme"),
         ("EXPORTER_PROMETHEUS", "exporter-prometheus"),
     ];
 

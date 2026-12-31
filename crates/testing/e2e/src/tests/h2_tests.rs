@@ -23,6 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::drain_tests::{gauge_reaches, takes_order};
 use super::h2_flood_threshold_tests::pump_frames;
 use super::h2_utils::{
     H2_ERROR_ENHANCE_YOUR_CALM, H2_ERROR_FLOW_CONTROL_ERROR, H2_ERROR_FRAME_SIZE_ERROR,
@@ -42,6 +43,7 @@ use crate::{
             build_h2_client, build_https_client, format_error_chain, resolve_concurrent_requests,
             resolve_post_request, resolve_request, resolve_request_timeout,
         },
+        sync_backend::Backend as SyncBackend,
     },
     port_registry::{attach_reserved_https_listener, bind_std_listener, bind_tokio_listener},
     sched::{current_tid, run_queue_delay},
@@ -1725,6 +1727,91 @@ fn try_h2_graceful_drain_deadline_with_a_linked_stream_sends_final_goaway() -> S
     } else {
         State::Fail
     }
+}
+
+/// A request whose header block is still arriving at the soft stop is served, and
+/// routed when the block is complete. The worker takes the orders of the main
+/// process until then, so a frontend added after the soft stop is the one the
+/// request follows. Without it, the request goes to the first cluster.
+fn try_h2_request_during_the_drain_follows_a_frontend_added_meanwhile() -> State {
+    let test_name = "H2 drain added frontend";
+    let (mut worker, front_port, first_seen, release_response, mut backend) =
+        start_h2_graceful_deadline_fixture("H2-DRAIN-ADDED-FRONTEND", 60);
+    release_response.store(true, Ordering::Relaxed);
+    let front_address: SocketAddr = format!("127.0.0.1:{front_port}").parse().unwrap();
+    let added_address = create_local_address();
+    let mut added_backend = SyncBackend::new(
+        "ADDED",
+        added_address,
+        "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n",
+    );
+    added_backend.connect();
+
+    let Some((mut tls, second_half)) =
+        open_stream_one_mid_header_block(&mut worker, front_port, test_name, "/added")
+    else {
+        worker.soft_stop();
+        let _ = worker.wait_for_server_stop();
+        let _ = backend.stop_and_get_aggregator();
+        return State::Fail;
+    };
+
+    worker.soft_stop();
+    let draining = gauge_reaches(&mut worker, sozu_lib::metrics::names::server::LIVE, 0);
+    let taken = [
+        RequestType::AddCluster(Worker::default_cluster("added")),
+        RequestType::AddBackend(Worker::default_backend(
+            "added",
+            "added-0",
+            added_address,
+            None,
+        )),
+        RequestType::AddHttpsFrontend(RequestHttpFrontend {
+            path: PathRule::prefix("/added".to_owned()),
+            ..Worker::default_http_frontend("added", front_address)
+        }),
+    ]
+    .map(|order| takes_order(&mut worker, order));
+
+    let continuation = H2Frame::continuation(1, second_half, true);
+    let sent = tls.write_all(&continuation.encode()).is_ok() && tls.flush().is_ok();
+    let routed = sent
+        && taken == [true; 3]
+        && added_backend.accept(0)
+        && added_backend.receive(0).is_some()
+        && added_backend.send(0).is_some();
+
+    // Sozu ends its side behind the final GOAWAY, then waits for the client's.
+    let data = read_all_available(&mut tls, Duration::from_secs(5));
+    drop(tls);
+    let stopped = worker.wait_for_server_stop();
+    let _ = backend.stop_and_get_aggregator();
+    let frames = parse_h2_frames(&data);
+    log_frames(test_name, &frames);
+    let answered = stream_status_matches(&frames, 1, 201);
+    let elsewhere = first_seen.load(Ordering::Relaxed);
+
+    println!(
+        "{test_name} - draining={draining} taken={taken:?} routed={routed} \
+         answered={answered} elsewhere={elsewhere} stopped={stopped}"
+    );
+    if draining && routed && answered && !elsewhere && stopped {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_h2_request_during_the_drain_follows_a_frontend_added_meanwhile() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H2: a request that ends during a soft stop follows a frontend added since",
+            try_h2_request_during_the_drain_follows_a_frontend_added_meanwhile
+        ),
+        State::Success
+    );
 }
 
 // ============================================================================

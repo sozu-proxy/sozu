@@ -41,7 +41,7 @@ of the second runtime.
 | [PROXY protocol](#proxy-protocol) | 6 | 43 | 8 |  | 1 | 5 | 1 |  |
 | [UDP](#udp) | 9 | 78 | 18 | 7 | 1 |  |  |  |
 | [Admission, limits and timers](#admission-limits-and-timers) | 8 | 55 | 16 |  | 2 |  |  |  |
-| [Listeners and shutdown](#listeners-and-shutdown) | 7 | 128 | 38 |  |  |  |  |  |
+| [Listeners and shutdown](#listeners-and-shutdown) | 8 | 128 | 38 |  | 1 |  |  |  |
 | [Metrics](#metrics) | 9 | 69 | 15 | 5 | 2 |  |  |  |
 | [Logs](#logs) | 6 | 43 | 3 |  | 1 |  |  |  |
 | [HTTP/1, reading requests](#http1-reading-requests) | 31 | 31 | 16 |  | 4 | 8 | 23 |  |
@@ -82,7 +82,7 @@ of the second runtime.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 55 | 45 | 75 |  | 17 |  |  |  |
 | [Real services](#real-services) | 3 |  | 10 |  |  |  |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |  |  |  |
-| **Distinct tests** | 1380 | 3458 | 955 | 45 | | 340 | 568 | 3 |
+| **Distinct tests** | 1381 | 3458 | 955 | 45 | | 340 | 568 | 3 |
 
 ## Configuration file
 
@@ -487,6 +487,7 @@ Adding, patching, stopping and draining, without a request lost or a socket leak
 | A patch changes the fields it names, on a live listener, or changes nothing<br><sub>`sozu_lib::http::tests::*patch*`</sub><br><sub>`sozu_lib::http::tests::a_listener_answers_reload_*`</sub><br><sub>`sozu_lib::https::listener_sibling_tests::*patch*`</sub><br><sub>`sozu_e2e::tests::listener_update_tests::*`</sub> | 8 | 16 |  |  |
 | A listener rejects a setting it does not know, and maps every knob to its own effect<br><sub>`sozu_lib::http::tests::*`</sub><br><sub>`sozu_lib::https::tests::*`</sub> | 47 |  |  |  |
 | A soft stop lets sessions finish until the deadline, a hard stop does not<br><sub>`sozu_lib::soft_stop_drain_tests::*`</sub><br><sub>`sozu_lib::server::soft_stop_drain_tests::*`</sub><br><sub>`sozu_lib::server::closing_sessions_tests::*`</sub><br><sub>`sozu_e2e::tests::drain_tests::*`</sub><br><sub>`sozu_e2e::tests::tests::test_soft_stop`</sub><br><sub>`sozu_e2e::tests::tests::test_hard_stop`</sub> | 10 | 12 |  |  |
+| A worker that drains applies the orders about its listeners, and never listens again<br><sub>**Gap:** The initial state forgot the listeners of a worker at its soft stop, so an order about one was reported as failed though the new workers had applied it. The tests of `draining_listener_tests`, `a_worker_that_leaves_is_not_asked_to_listen_nor_to_stop_listening`, `test_a_frontend_added_during_an_upgrade_is_taken_by_both_workers` and `test_h2_request_during_the_drain_follows_a_frontend_added_meanwhile` came with the fix. The simulation `main_process_simulation` asks for it since.</sub> |  |  |  |  |
 | `close sessions` closes what its target names, and nothing else<br><sub>`sozu_lib::session_target_tests::*`</sub><br><sub>`sozu_e2e::tests::close_sessions_tests::*`</sub> | 2 | 4 |  |  |
 | A worker answers each order once, however large the answer or short the channel<br><sub>`sozu_lib::server::send_queue_tests::*`</sub> | 4 |  |  |  |
 

@@ -1,0 +1,62 @@
+[package]
+name = "sozu-acme-connector"
+description = "This application obtains certificates from an ACME server and loads them into Sōzu"
+homepage = "https://sozu.io"
+version = "2.3.8"
+rust-version = "1.98.0"
+edition = "2024"
+# Apache-2.0 as the other connectors, NOT sozu's AGPL/LGPL.
+license = "Apache-2.0"
+repository = "https://github.com/sozu-proxy/sozu"
+authors = ["Florentin Dubois <florentin.dubois@clever-cloud.com>"]
+# `RELEASE.md` says what this asks of the publication of `sozu`.
+publish = false
+
+# Every feature that chooses a crypto provider names aws-lc-rs. `ring` in any of them
+# would put `rustls/ring` in the build of `sozu`.
+[dependencies]
+async-trait = { workspace = true }
+axum = { workspace = true, features = ["http1", "tokio"] }
+base64 = { workspace = true }
+config = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+# `dnssec-aws-lc-rs` is what brings TSIG.
+hickory-proto = { workspace = true, features = ["dnssec-aws-lc-rs"] }
+http-body-util = { workspace = true }
+httpdate = { workspace = true }
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-rustls = { workspace = true, features = ["http1"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
+instant-acme = { workspace = true }
+# The logger of the process that runs the library, Sōzu's in `crates/bin/`.
+log = { workspace = true }
+paw = { workspace = true }
+prometheus = { workspace = true }
+rand = { workspace = true }
+rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }
+rustls = { workspace = true, features = ["aws-lc-rs"] }
+rustls-native-certs = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sentry = { workspace = true, features = ["backtrace", "contexts", "panic", "reqwest", "rustls"] }
+sentry-tracing = { workspace = true }
+sozu-client = { workspace = true }
+sozu-command-lib = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+# The fake ACME server reads the requests of the client, and checks their signatures.
+aws-lc-rs = { workspace = true }
+# The fake Sōzu answers over a `sozu-command-lib` channel, which is built from a mio
+# socket.
+mio = { workspace = true, features = ["net", "os-poll"] }
+# Reads the certificate requests that the fake ACME server receives.
+rcgen = { workspace = true, features = ["aws_lc_rs", "pem", "x509-parser"] }
+# Its order is the reference of the one that this connector sends.
+sozu-pki-connector = { workspace = true }
+time = { workspace = true }
+tokio-rustls = { workspace = true }

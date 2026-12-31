@@ -401,9 +401,9 @@ write that directory can make Sōzu append its log to another file.
 
 The `sozu` commands (`sozu status`, `sozu state save`, …) never open these
 targets: a command writes its own log lines to its standard output, at
-`log_level`. `sozu connector pki`, `sozu connector pulsar`,
-`sozu exporter prometheus` and `sozu exporter pulsar` run as services and do use
-them, with `--json` too. Their errors, warnings and information lines go there as
+`log_level`. `sozu connector acme`, `sozu connector pki`,
+`sozu connector pulsar`, `sozu exporter prometheus` and `sozu exporter pulsar`
+run as services and do use them, with `--json` too. Their errors, warnings and information lines go there as
 `log_level` says; their debug and trace lines are never written, even with
 `log_level = "trace"`.
 
@@ -578,11 +578,11 @@ drain_timeout_seconds = 120
 - A hard stop (`sozu shutdown --hard`) closes every session at once, draining or
   not. `sozu cluster close-sessions` does not drain either: it closes a TCP or
   WebSocket session at once (see `doc/configure_cli.md`).
-- The value is read from the listener when the soft stop runs, so a patch
+- The value is read from the listener for as long as the soft stop runs, so a patch
   (`sozu listener <protocol> update --drain-timeout-seconds`) applies to every
-  session already open, not only to new ones. A patch sent once a worker is
-  soft-stopping does not reach its sessions: the soft stop took its listeners
-  out of the maps a patch looks them up in.
+  session already open, not only to new ones. A patch sent while a worker drains
+  applies to the sessions that it drains: the new deadline still counts from the
+  soft stop, and one that has passed closes them at once.
 - The CLI sets it with `--drain-timeout-seconds` on `sozu listener {tcp,http,https}
   add` and `update`; `sozu listener list` shows it.
 - Two gauges follow a draining worker, `server.drain.tcp_sessions` and
@@ -6540,7 +6540,7 @@ request on, while an open HTTP/1.1 connection keeps the old one until it closes
 | `h2_max_header_fields`                    | `u32` (≥ 1)     | per-connection setup | `128`                   | Materialized header fields per HEADERS/trailers block, cookie crumbs included (RFC 9113 §8.2.3); also the H1 chunked request trailer bound. `0` refuses every request. |
 | `h2_stream_idle_timeout_seconds`          | `u32`           | per-connection setup | `max(30, back_timeout)` | Per-stream idle timeout (slow-multiplex Slowloris defence). When unset, inherits `back_timeout` floored at 30 s, and a silent stream has the time of its backend connections on top (46.5 s with the defaults, see "The default stream idle timeout"); set explicitly to cap below `back_timeout`. |
 | `h2_graceful_shutdown_deadline_seconds`   | `u32`           | per-connection setup | `5`                     | Forced-close deadline after `GOAWAY(NO_ERROR)` on soft-stop. `0` = wait forever.                                                                             |
-| `drain_timeout_seconds`                   | `u32` (seconds) | at soft stop         | `0`                     | How long a WebSocket session keeps forwarding after a soft stop; `0` closes it at once. Read when the soft stop runs, so it applies to sessions already open (see "Draining TCP and WebSocket sessions on soft stop") |
+| `drain_timeout_seconds`                   | `u32` (seconds) | at soft stop         | `0`                     | How long a WebSocket session keeps forwarding after a soft stop; `0` closes it at once. Read while the soft stop runs, so it applies to sessions already open, those that are draining included (see "Draining TCP and WebSocket sessions on soft stop") |
 
 #### HTTP-only fields
 
@@ -6568,7 +6568,7 @@ The mTLS keys (`client_auth`, `client_ca_certificates`, `client_ca_crls`) change
 | `front_timeout`   | `u32` (seconds) | session-at-accept | `60`    | Forms one idle timeout with `back_timeout`: a byte received from either side restarts both, and the shorter one closes the connection |
 | `back_timeout`    | `u32` (seconds) | session-at-accept | `30`    | See `front_timeout`. To keep idle connections longer than 30 seconds, raise both |
 | `connect_timeout` | `u32` (seconds) | session-at-accept | `3`     |       |
-| `drain_timeout_seconds` | `u32` (seconds) | at soft stop | `0` | How long a TCP session keeps forwarding after a soft stop; `0` closes it at once. Read when the soft stop runs, so it applies to sessions already open |
+| `drain_timeout_seconds` | `u32` (seconds) | at soft stop | `0` | How long a TCP session keeps forwarding after a soft stop; `0` closes it at once. Read while the soft stop runs, so it applies to sessions already open, those that are draining included |
 
 #### UDP listeners
 
