@@ -931,6 +931,10 @@ body:not(.entered) :is(#top, #panel, #signs, #labels) {
   font-size: 44px;
   line-height: 1.1;
 }
+/* They only take the focus for a screen reader to start there. */
+#flat :is(h1, section):focus {
+  outline: none;
+}
 #flat section {
   display: grid;
   gap: 8px;
