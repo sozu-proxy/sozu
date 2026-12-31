@@ -834,7 +834,14 @@ impl World {
         };
         let order = self.push(Kind::Stop { is_hard }, vec![request.into()], now);
         stop.is_hard = is_hard;
-        stop.lost.extend(&self.dying);
+        let workers = self.machine.workers.borrow();
+        // One that still waits to be told to serve is not asked.
+        let is_asked = |id: &&WorkerId| {
+            let worker = &workers[&self.machine.number(**id)];
+            worker.heir_of.is_none() || worker.told_to_listen.is_some()
+        };
+        stop.lost.extend(self.dying.iter().filter(is_asked));
+        drop(workers);
         stop.orders.push(order);
         self.stop = Some(stop);
         // It interrupts the replacements of workers.
