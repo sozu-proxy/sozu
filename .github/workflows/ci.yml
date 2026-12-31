@@ -1414,13 +1414,13 @@ jobs:
           workspaces: . -> target/
 
       - name: Clippy
-        run: cargo clippy -p sozu-sim --all-targets --locked -- -D warnings
+        run: cargo clippy -p sozu-sim -p sozu-runtime-moonpool --all-targets --locked -- -D warnings
 
       # The lines dropped are those Sōzu logs, 10 MB of them for the H2 core.
       - name: Every simulation (debug, asserts live)
         run: |
           set -o pipefail
-          cargo test -p sozu-sim --locked \
+          cargo test -p sozu-sim -p sozu-runtime-moonpool --locked \
             | grep -a -v -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z '
 
       # The HTTP/1 parser of `kawa` is chosen in part when it is compiled. The step

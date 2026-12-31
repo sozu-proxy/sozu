@@ -71,8 +71,8 @@ use sozu_lib::{
     transport::{self, HttpStream, Network, Transport},
 };
 
-#[cfg(all(test, target_os = "linux"))]
-mod linux;
+#[cfg(target_os = "linux")]
+pub mod linux;
 
 /// One connection of a [`SimNetwork`]. They are numbered in the order they open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -153,6 +153,8 @@ pub struct ListenerView {
     pub token: Option<Token>,
     /// The connections that the proxy did not accept yet, the oldest first.
     pub queue: Vec<ConnectionId>,
+    /// Whether the queue is full: the next client that connects hears nothing.
+    pub is_full: bool,
 }
 
 /// The network of one simulated worker, and the kernel under it. A clone is the
@@ -215,8 +217,7 @@ impl SimNetwork {
         let mut kernel = self.kernel.borrow_mut();
         let mut there = kernel.listeners.iter().filter(|(_, l)| l.address == local);
         let (listener, its) = there.next().ok_or(ErrorKind::ConnectionRefused)?;
-        // `sk_acceptq_is_full`: one more than what was asked for.
-        if its.queue.len() > its.backlog {
+        if its.is_full() {
             return Err(ErrorKind::WouldBlock);
         }
         let listener = *listener;
@@ -379,6 +380,21 @@ impl SimNetwork {
         }
         kernel.wake_for_room(id);
         bytes
+    }
+
+    /// How many bytes the peer can still [send](Self::send) before the receive buffer
+    /// is full.
+    pub fn receive_room(&self, id: ConnectionId) -> usize {
+        let socket = &self.kernel.borrow().sockets[id.0];
+        socket.receive_buffer - socket.arrived.len()
+    }
+
+    /// The first bytes that the proxy wrote and the peer did not receive, up to `max`.
+    /// They stay where they are, for something that carries them to a peer of its own,
+    /// and calls [`Self::receive`] for those that it could carry.
+    pub fn unsent(&self, id: ConnectionId, max: usize) -> Vec<u8> {
+        let sending = &self.kernel.borrow().sockets[id.0].sending;
+        sending.iter().take(max).copied().collect()
     }
 
     /// Change how many bytes the proxy can write before the peer receives them.
@@ -1081,11 +1097,17 @@ impl Listening {
         (!self.queue.is_empty()).then_some((token, Ready::READABLE))
     }
 
+    /// `sk_acceptq_is_full`: the queue holds one more than what was asked for.
+    fn is_full(&self) -> bool {
+        self.queue.len() > self.backlog
+    }
+
     fn view(&self) -> ListenerView {
         ListenerView {
             address: self.address,
             token: self.token,
             queue: self.queue.iter().copied().collect(),
+            is_full: self.is_full(),
         }
     }
 }
@@ -1505,6 +1527,7 @@ mod tests {
             address: front,
             token: Some(Token(1)),
             queue: vec![waiting],
+            is_full: false,
         };
         assert_eq!(network.listeners(), [view]);
         assert!(network.connection(waiting).queued);

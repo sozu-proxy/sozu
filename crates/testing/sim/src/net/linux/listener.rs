@@ -30,7 +30,7 @@ use crate::{
 const NO_ANSWER: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone, Copy)]
-enum Step {
+pub enum Step {
     Register,
     Deregister,
     EpollWait,
@@ -45,7 +45,7 @@ enum Step {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Answer {
+pub enum Answer {
     Done,
     Failed(ErrorKind),
     Event(Option<Ready>),
@@ -56,7 +56,7 @@ enum Answer {
 
 /// One of the two kernels, with one listener and its clients. A client has the number
 /// of the connect that opened it.
-trait World {
+pub trait World {
     fn register(&mut self) -> io::Result<()>;
     fn deregister(&mut self) -> io::Result<()>;
     /// `expected`: see `World::epoll_wait` of the parent module.
@@ -114,7 +114,14 @@ trait World {
     }
 }
 
-struct Simulated {
+/// See `Model` of the parent module.
+pub trait Model: World + Sized {
+    fn open(backlog: usize) -> Self;
+    fn settle(&mut self);
+}
+
+/// A [`SimNetwork`] whose clients are played by hand.
+pub struct Simulated {
     network: SimNetwork,
     listener: Option<SimListener>,
     clients: Vec<ConnectionId>,
@@ -124,8 +131,8 @@ struct Simulated {
 /// The listener and the clients of [`Simulated`].
 const LOCAL: u8 = 1;
 
-impl Simulated {
-    fn new(backlog: usize) -> Self {
+impl Model for Simulated {
+    fn open(backlog: usize) -> Self {
         let network = SimNetwork::new(4096, 4096);
         network.set_backlog(backlog);
         let listener = network.listen(address(LOCAL), None).expect("a listener");
@@ -136,6 +143,9 @@ impl Simulated {
             accepted: Vec::new(),
         }
     }
+
+    /// It has nothing left to do.
+    fn settle(&mut self) {}
 }
 
 impl World for Simulated {
@@ -353,8 +363,8 @@ enum Client {
 }
 
 /// The two worlds, and what each of their clients can still do.
-struct Pair {
-    simulated: Simulated,
+struct Pair<M> {
+    simulated: M,
     real: Real,
     clients: Vec<Client>,
     accepted: Vec<usize>,
@@ -362,10 +372,10 @@ struct Pair {
     steps: Vec<Step>,
 }
 
-impl Pair {
+impl<M: Model> Pair<M> {
     fn new(backlog: usize) -> Self {
         Pair {
-            simulated: Simulated::new(backlog),
+            simulated: M::open(backlog),
             real: Real::new(backlog),
             clients: Vec::new(),
             accepted: Vec::new(),
@@ -409,7 +419,8 @@ impl Pair {
     }
 
     /// Wait until the machine has done what the simulated kernel did at once.
-    fn settle(&self) {
+    fn settle(&mut self) {
+        self.simulated.settle();
         let facts = |world: &dyn World| {
             let accepted = self.accepted.iter().map(|client| world.facts(*client));
             (world.waiting(), accepted.collect::<Vec<_>>())
@@ -434,6 +445,7 @@ impl Pair {
     /// same end in both worlds.
     fn close(mut self) {
         self.simulated.close();
+        self.simulated.settle();
         self.real.close();
         for (client, its) in self.clients.iter().enumerate() {
             if *its == Client::Gone || self.accepted.contains(&client) {
@@ -465,14 +477,9 @@ fn draw(rng: &mut StdRng, clients: usize) -> Step {
     }
 }
 
-/// Random steps on both kernels, as `a_connection_answers_like_one_of_linux`, whose
+/// Random steps on both kernels, as `compare_connections` of the parent module, whose
 /// variable says how many seeds here too.
-///
-/// To SEE THIS RED: in `SimNetwork::connect`, wake the listener only when its queue was
-/// empty, or let the queue hold one connection less; in `Socket::leave_the_queue`, end
-/// the stream instead of a reset.
-#[test]
-fn a_listener_answers_like_one_of_linux() {
+pub fn compare_listeners<M: Model>() {
     let count = env_usize("SOZU_NET_SIM_SEEDS").unwrap_or(400);
     for seed in campaign_seeds(seed_base(), count) {
         let mut rng = StdRng::seed_from_u64(seed);
@@ -483,7 +490,7 @@ fn a_listener_answers_like_one_of_linux() {
         } else {
             64
         };
-        let mut pair = Pair::new(backlog);
+        let mut pair = Pair::<M>::new(backlog);
         if rng.random_bool(0.8) {
             pair.step(Step::Register);
         }
@@ -495,4 +502,12 @@ fn a_listener_answers_like_one_of_linux() {
         }
         pair.close();
     }
+}
+
+/// To SEE THIS RED: in `SimNetwork::connect`, wake the listener only when its queue was
+/// empty, or let the queue hold one connection less; in `Socket::leave_the_queue`, end
+/// the stream instead of a reset.
+#[test]
+fn a_listener_answers_like_one_of_linux() {
+    compare_listeners::<Simulated>();
 }

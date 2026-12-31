@@ -3,6 +3,9 @@
 //! this is what makes a bug that a simulation finds a bug of production, and what
 //! keeps the simulated kernel from being kinder than the real one.
 //!
+//! What carries the bytes between a [`SimNetwork`] and peers of its own can be compared
+//! in the same way, as a [`Model`] (`crates/runtime-moonpool/tests/linux.rs`).
+//!
 //! What the two cannot share is how many bytes a full connection holds, because
 //! Linux counts its own structures. [`Step::Crowd`] and [`Step::Fill`] write until
 //! the connection is in the state they want, whatever that takes.
@@ -30,7 +33,7 @@ use sozu_lib::{
 use super::{ConnectionId, Ending, Phase, SimNetwork, SimStream};
 use crate::{campaign_seeds, env_usize, seed_base};
 
-mod listener;
+pub mod listener;
 
 /// How long the machine may take to do what the simulated kernel does at once.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -46,7 +49,7 @@ const FILLING: [u8; 1000] = [0; 1000];
 
 /// How the connection starts.
 #[derive(Debug, Clone, Copy)]
-enum Opening {
+pub enum Opening {
     /// A client connected, and the proxy accepted.
     Accepted,
     /// The proxy dialed, and the peer accepted.
@@ -58,7 +61,7 @@ enum Opening {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Step {
+pub enum Step {
     Register(Interest),
     Deregister,
     EpollWait,
@@ -86,7 +89,7 @@ enum Step {
 
 /// What a step answered.
 #[derive(Debug, PartialEq, Eq)]
-enum Answer {
+pub enum Answer {
     Done,
     Bytes(Vec<u8>),
     Written(usize),
@@ -98,17 +101,37 @@ enum Answer {
 
 /// What can be asked about a connection without changing it.
 #[derive(Debug, PartialEq, Eq)]
-struct Facts {
-    state: &'static str,
-    unread: usize,
+pub struct Facts {
+    pub state: &'static str,
+    pub unread: usize,
     /// Whether the peer received everything, the end of the stream included. Only
     /// asked when a wake-up depends on it, because Linux may acknowledge 40 ms
     /// late.
-    received: Option<bool>,
+    pub received: Option<bool>,
+}
+
+impl Facts {
+    /// Those of a connection of `network`.
+    pub fn of(network: &SimNetwork, id: ConnectionId) -> Self {
+        let kernel = network.kernel.borrow();
+        let socket = &kernel.sockets[id.0];
+        let waits = socket.phase == Phase::Established && (socket.send_ended || socket.no_room);
+        let received = socket.sending.is_empty() && (!socket.send_ended || socket.ending.is_some());
+        Facts {
+            state: simulated_state(socket),
+            unread: socket.arrived.len(),
+            received: waits.then_some(received),
+        }
+    }
+}
+
+/// Whether the epoll of `network` would call the connection writable.
+pub fn is_writable(network: &SimNetwork, id: ConnectionId) -> bool {
+    network.kernel.borrow().sockets[id.0].is_writable()
 }
 
 /// One of the two kernels, with one connection and its peer.
-trait World {
+pub trait World {
     type Stream: Transport;
 
     fn stream(&mut self) -> &mut Self::Stream;
@@ -190,7 +213,26 @@ trait World {
     }
 }
 
-struct Simulated {
+/// The world that is held to Linux. It does at once what the machine takes time for.
+pub trait Model: World + Sized {
+    fn open(opening: Opening) -> Self;
+    /// Do all that is left to do, as long as nobody makes another step.
+    fn settle(&mut self);
+    fn facts(&self) -> Facts;
+    /// Whether [`World::crowd`] or [`World::fill`] left the connection without room.
+    fn is_full(&self) -> bool;
+    /// The peer of an [`Opening::Silent`] accepts the connect at last, or nobody listens
+    /// there any more.
+    fn answer_late(&mut self, accepts: bool);
+    /// Whether it is known to answer `step` otherwise than Linux as things are, and the
+    /// comparison leaves the step out. Who says so writes why, and holds it with a test.
+    fn differs(&self, _step: Step) -> bool {
+        false
+    }
+}
+
+/// A [`SimNetwork`] whose peers are played by hand.
+pub struct Simulated {
     network: SimNetwork,
     id: ConnectionId,
     stream: SimStream,
@@ -201,8 +243,8 @@ struct Simulated {
     peer_closed: bool,
 }
 
-impl Simulated {
-    fn new(opening: Opening) -> Self {
+impl Model for Simulated {
+    fn open(opening: Opening) -> Self {
         let network = SimNetwork::new(4096, 1 << 20);
         let (peer, local) = (address(1), address(2));
         let (id, stream) = match opening {
@@ -228,7 +270,7 @@ impl Simulated {
     }
 
     /// The kernel of the peer takes what the proxy wrote.
-    fn deliver(&mut self) {
+    fn settle(&mut self) {
         if self.full {
             return;
         }
@@ -240,14 +282,17 @@ impl Simulated {
     }
 
     fn facts(&self) -> Facts {
-        let kernel = self.network.kernel.borrow();
-        let socket = &kernel.sockets[self.id.0];
-        let waits = socket.phase == Phase::Established && (socket.send_ended || socket.no_room);
-        let received = socket.sending.is_empty() && (!socket.send_ended || socket.ending.is_some());
-        Facts {
-            state: simulated_state(socket),
-            unread: socket.arrived.len(),
-            received: waits.then_some(received),
+        Facts::of(&self.network, self.id)
+    }
+
+    fn is_full(&self) -> bool {
+        self.full
+    }
+
+    fn answer_late(&mut self, accepts: bool) {
+        match accepts {
+            true => self.network.establish(self.id),
+            false => self.network.refuse(self.id, ErrorKind::ConnectionRefused),
         }
     }
 }
@@ -278,7 +323,7 @@ impl World for Simulated {
 
     fn crowd(&mut self) {
         self.full = true;
-        while self.network.kernel.borrow().sockets[self.id.0].is_writable() {
+        while is_writable(&self.network, self.id) {
             self.stream.raw_write(&FILLING).expect("some room");
         }
     }
@@ -298,7 +343,7 @@ impl World for Simulated {
 
     fn peer_receives(&mut self) -> Vec<u8> {
         self.full = false;
-        self.deliver();
+        self.settle();
         std::mem::take(&mut self.received)
     }
 
@@ -664,8 +709,8 @@ fn address(host: u8) -> SocketAddr {
 }
 
 /// The two worlds, and what is left of the peer.
-struct Pair {
-    simulated: Simulated,
+pub struct Pair<M> {
+    simulated: M,
     real: Real,
     /// The peer can still send.
     peer_sends: bool,
@@ -677,11 +722,11 @@ struct Pair {
     next: u8,
 }
 
-impl Pair {
-    fn new(opening: Opening) -> Self {
+impl<M: Model> Pair<M> {
+    pub fn new(opening: Opening) -> Self {
         let connected = matches!(opening, Opening::Accepted | Opening::Dialed);
         let mut pair = Pair {
-            simulated: Simulated::new(opening),
+            simulated: M::open(opening),
             real: Real::new(opening),
             peer_sends: connected,
             peer_holds: connected,
@@ -693,7 +738,10 @@ impl Pair {
     }
 
     /// Whether the peer is in a state to make this step.
-    fn allows(&self, step: Step) -> bool {
+    pub fn allows(&self, step: Step) -> bool {
+        if self.simulated.differs(step) {
+            return false;
+        }
         match step {
             Step::PeerSends(_) | Step::PeerEnds => self.peer_sends,
             Step::PeerReceives | Step::PeerCloses | Step::PeerResets => self.peer_holds,
@@ -704,13 +752,13 @@ impl Pair {
             }
             // The acknowledgments that come with what the peer sends may free a few
             // bytes of a full buffer, or not.
-            Step::Write(_) => !self.simulated.full,
+            Step::Write(_) => !self.simulated.is_full(),
             _ => true,
         }
     }
 
     /// Make the step in both worlds, and compare what they answer.
-    fn step(&mut self, step: Step) -> Answer {
+    pub fn step(&mut self, step: Step) -> Answer {
         self.steps.push(step);
         let size = match step {
             Step::Write(size) | Step::PeerSends(size) => size,
@@ -760,7 +808,7 @@ impl Pair {
     /// Wait until the machine has done what the simulated kernel did at once. This
     /// also compares the two states.
     fn settle(&mut self) {
-        self.simulated.deliver();
+        self.simulated.settle();
         let expected = self.simulated.facts();
         let deadline = Instant::now() + PATIENCE;
         loop {
@@ -779,7 +827,7 @@ impl Pair {
     }
 
     /// The proxy closes its socket, and the peer sees the same end in both worlds.
-    fn close(self) {
+    pub fn close(self) {
         // Once the connection is over, the peer knows its end already.
         if !self.peer_holds || self.simulated.facts().state == "closed" {
             return;
@@ -827,12 +875,7 @@ fn draw(rng: &mut StdRng) -> Step {
 
 /// Random steps on both kernels. The seeds are those of a sweep, and
 /// `SOZU_NET_SIM_SEEDS` says how many.
-///
-/// To SEE THIS RED: in `Kernel::send`, wake only when `arrived` was empty; in
-/// `Socket::poll`, forget `no_room`; or in `Socket::read`, answer the error before
-/// the bytes.
-#[test]
-fn a_connection_answers_like_one_of_linux() {
+pub fn compare_connections<M: Model>() {
     let count = env_usize("SOZU_NET_SIM_SEEDS").unwrap_or(400);
     for seed in campaign_seeds(seed_base(), count) {
         let mut rng = StdRng::seed_from_u64(seed);
@@ -843,7 +886,7 @@ fn a_connection_answers_like_one_of_linux() {
             _ => Opening::Silent,
         };
         eprintln!("seed {seed}: {opening:?}");
-        let mut pair = Pair::new(opening);
+        let mut pair = Pair::<M>::new(opening);
         // Most connections are watched from the start, as in the proxy.
         if rng.random_bool(0.7) {
             pair.step(Step::Register(draw_interest(&mut rng)));
@@ -861,10 +904,9 @@ fn a_connection_answers_like_one_of_linux() {
 /// On the loopback a connect has ended before anyone can wait for it. Here the
 /// first `SYN` is dropped, and the answer comes to the one that Linux sends a second
 /// later.
-#[test]
-fn a_connect_that_ends_late_wakes_like_one_of_linux() {
+pub fn compare_late_connects<M: Model>() {
     let [mut accepted, mut refused] = [Opening::Silent; 2].map(|opening| {
-        let mut pair = Pair::new(opening);
+        let mut pair = Pair::<M>::new(opening);
         pair.step(Step::Register(Interest::READABLE | Interest::WRITABLE));
         assert_eq!(pair.step(Step::EpollWait), Answer::Event(None));
         for step in [Step::Write(10), Step::Read(10)] {
@@ -875,10 +917,9 @@ fn a_connect_that_ends_late_wakes_like_one_of_linux() {
 
     let queue = accepted.real.listener.as_ref().expect("the listener");
     queue.accept().expect("room for one more connection");
-    accepted.simulated.network.establish(accepted.simulated.id);
+    accepted.simulated.answer_late(true);
     refused.real.listener = None;
-    let (network, id) = (&refused.simulated.network, refused.simulated.id);
-    network.refuse(id, ErrorKind::ConnectionRefused);
+    refused.simulated.answer_late(false);
 
     for pair in [&mut accepted, &mut refused] {
         pair.settle();
@@ -897,6 +938,19 @@ fn a_connect_that_ends_late_wakes_like_one_of_linux() {
         pair.step(Step::Write(10));
         pair.step(Step::Read(10));
     }
+}
+
+/// To SEE THIS RED: in `Kernel::send`, wake only when `arrived` was empty; in
+/// `Socket::poll`, forget `no_room`; or in `Socket::read`, answer the error before
+/// the bytes.
+#[test]
+fn a_connection_answers_like_one_of_linux() {
+    compare_connections::<Simulated>();
+}
+
+#[test]
+fn a_connect_that_ends_late_wakes_like_one_of_linux() {
+    compare_late_connects::<Simulated>();
 }
 
 /// What the comparison counts on: nothing leaves a full connection before the peer

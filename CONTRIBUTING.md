@@ -24,6 +24,7 @@ The crates of the Cargo workspace live under `crates/`:
 - `crates/command` is a library wrapping the communication protocol of the unix socket. You'd typically use it to make tools to drive the proxy.
 - `crates/kawa` is the HTTP representation and HTTP/1.1 parser `lib` is built on, and `crates/poule` its buffer pool.
 - `crates/testing/e2e` is the integration test harness that spawns real workers plus mock clients and backends.
+- `crates/testing/sim` holds the deterministic simulations, and `crates/runtime-moonpool` runs a worker on a simulated network. Both are for tests only.
 - `crates/client` is an async client for that unix socket, and `crates/connectors/{pki,prometheus,pulsar}` are the applications built on it.
 
 The `crates/testing/fuzz/` crate (cargo-fuzz targets `fuzz_frame_parser`, `fuzz_hpack_decoder`, `fuzz_kawa_h1` and others) lives outside the Cargo workspace and is built from the repository root with `cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz <target>`.

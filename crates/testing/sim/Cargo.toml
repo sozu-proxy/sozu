@@ -17,8 +17,18 @@ rust-version = "1.98.0"
 publish = false
 
 [dependencies]
+# `src/net/linux.rs` compares the simulated sockets with real ones, and
+# `tests/main_process_simulation.rs` gives the errors and the descriptors of Linux.
+libc = { workspace = true }
+socket2 = { workspace = true }
 # `Socket` (`src/socket.rs`) registers with mio and is the stream of a `Channel`.
 mio = { workspace = true, features = ["os-poll", "net"] }
+# The steps that `src/net/linux.rs` draws. And a request ULID is built from the clock
+# and from a random source: `tests/h2_simulation.rs` supplies both so the ids the core
+# mints are a pure function of the campaign seed, `StdRng::seed_from_u64` instead of the
+# OS-seeded `Context::request_id_rng`. It is no new crate in the graph, `sozu-lib`
+# already depends on it.
+rand = { workspace = true }
 # moonpool-sim drives the seeded runtime / virtual clock / RNG / fault injection.
 moonpool-sim = { workspace = true }
 # moonpool-walk draws random sequences of actions for a core that has no I/O.
@@ -47,21 +57,11 @@ toml = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
-# `src/net/linux.rs` compares the simulated sockets with real ones, and
-# `tests/main_process_simulation.rs` gives the errors and the descriptors of Linux.
-libc = { workspace = true }
-socket2 = { workspace = true }
 # What `tests/client_sim.rs` drives: the client with its pool, over a stream of
 # its own, on Tokio's clock, which `test-util` can pause.
 bb8 = { workspace = true }
 sozu-client = { workspace = true, features = ["unpooled"] }
 tokio = { workspace = true, features = ["net", "rt", "sync", "test-util", "time"] }
-# A request ULID is built from the clock and from a random source.
-# `tests/h2_simulation.rs` supplies both so the ids the core mints are a pure
-# function of the campaign seed: `StdRng::seed_from_u64` replaces the OS-seeded
-# `Context::request_id_rng`. It is no new crate in the graph — `sozu-lib` already
-# depends on it, and this crate is `publish = false`.
-rand = { workspace = true }
 # The sessions of the main process, for `tests/command_channel_walk.rs`. Neither
 # jemalloc nor a second rustls provider: the harnesses share one build.
 sozu = { workspace = true, features = ["crypto-aws-lc-rs"] }
