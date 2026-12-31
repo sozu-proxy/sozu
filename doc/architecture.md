@@ -504,13 +504,14 @@ events socket, and it does so as a richer `BackendEvent`.
 
 ### Where a backend transition comes from
 
-Three places in a worker observe a transition, and each is a choke point that
+Four places in a worker observe a transition, and each is a choke point that
 already emits the matching metric:
 
 | Source | Symbol | Emits |
 |---|---|---|
 | Passive detection — connect and response failures seen on the data path | `publish_passive_outcome` (`crates/proto/src/backends.rs`) | `BACKEND_DOWN`, `BACKEND_UP` |
 | Active health checks — the probe scheduler | `HealthChecker::record_check_result` (`crates/proto/src/health_check.rs`) | `HEALTH_CHECK_HEALTHY`, `HEALTH_CHECK_UNHEALTHY` |
+| Active health checks of a UDP cluster (`udp.health`) | `UdpHealthChecker::record` (`crates/proto/src/udp/health.rs`) | `HEALTH_CHECK_HEALTHY`, `HEALTH_CHECK_UNHEALTHY` |
 | Cluster availability rollup | `BackendMap::record_cluster_availability` (`crates/proto/src/backends.rs`) | `NO_AVAILABLE_BACKENDS`, `CLUSTER_RECOVERED` |
 
 Detection is **per worker**: each worker runs its own health checker and its own
@@ -526,6 +527,7 @@ WORKER (one per process, single-threaded mio loop)
 │
 ├── publish_passive_outcome ─┐
 ├── record_check_result ─────┼──▶ push_event (crates/proto/src/server.rs)
+├── UdpHealthChecker::record ┤           │
 └── record_cluster_availability ┘        │
                                          ▼
                                 QUEUE (thread-local VecDeque)

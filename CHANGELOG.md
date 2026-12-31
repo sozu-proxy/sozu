@@ -17,6 +17,13 @@
 
 - `sozu config check` names each entry of the file that Sōzu leaves out when it starts, and fails (#2271). It answered `Configuration file is valid` for a frontend whose route another cluster already has, for two `tcp` or `udp` clusters on one address, for a hostname such as `.example.com`, and for a private key that does not go with its certificate. Sōzu starts without such an entry, with one line in its log: when the entry protects a path, the path is open. The check also finds two frontends whose hostnames differ by their case only, which the workers refuse. A frontend written twice with the same settings is named in a `warning:` line, and the file stays valid. A start and a reload do not change.
   - **A file that this command found valid may now fail.** The packaged systemd units ignore the result (`ExecStartPre=-`). A unit of your own that runs `sozu config check` without that `-` no longer starts Sōzu with such a file: run the command before you upgrade.
+<!-- changelog-slot:events-of-a-verdict -->
+
+### Fixed
+
+- A backend of a UDP cluster that its health check (`[clusters.<id>.udp.health]`) marks UP or DOWN is said on the events, as `HEALTH_CHECK_HEALTHY` or `HEALTH_CHECK_UNHEALTHY`, like the backends of the other clusters. `sozu events`, the events socket and `sozu exporter pulsar` heard nothing of it, unless the whole cluster went down.
+- An event about a backend leaves the worker at once. On a worker without traffic it waited for up to one second.
+
 <!-- changelog-slot:health-probe-reads-first -->
 
 ### Fixed

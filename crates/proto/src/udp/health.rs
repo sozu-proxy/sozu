@@ -55,7 +55,7 @@ use sozu_command::{
     state::ClusterId,
 };
 
-use crate::backends::{Backend, BackendMap, publish_availability};
+use crate::backends::{Backend, BackendMap, publish_availability, push_health_event};
 use crate::metrics::names;
 use crate::probe_schedule::ProbeSchedule;
 use crate::probe_tokens::ProbeTokens;
@@ -626,7 +626,8 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
 
     /// Apply a probe result to the `HealthState` of the backend
     /// `incarnation` it was launched for, with rise/fall hysteresis, log +
-    /// count transitions, and re-evaluate cluster availability so fail-open /
+    /// count transitions, tell the readers of the events, and re-evaluate cluster
+    /// availability so fail-open /
     /// recovery transitions surface. A result whose incarnation left the
     /// cluster (removed, or replaced by a re-add of the same id and address)
     /// is dropped; it never lands on a sibling at the same address nor on the
@@ -665,6 +666,7 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
                 );
                 incr!(names::udp::BACKEND_HEALTH);
                 publish_availability(&backend, Some(cluster_id), None);
+                push_health_event(&backend, cluster_id);
             }
         } else if backend.health.record_failure(fall) {
             warn!(
@@ -676,6 +678,7 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
             );
             incr!(names::udp::BACKEND_HEALTH);
             publish_availability(&backend, Some(cluster_id), None);
+            push_health_event(&backend, cluster_id);
         }
         drop(backend);
         backend_map.record_cluster_availability(cluster_id);
@@ -876,6 +879,54 @@ mod tests {
         assert!(!is_healthy(&backend_map));
         UdpHealthChecker::record(&backend_map, cluster, &b1, true, rise, fall);
         assert!(is_healthy(&backend_map));
+    }
+
+    /// A backend marked DOWN, then UP, is said on the events as it is for the HTTP and TCP
+    /// checks: once each time, with the backend.
+    ///
+    /// To SEE THIS RED: in `UdpHealthChecker::record`, drop a call of `push_health_event`.
+    #[test]
+    fn a_verdict_that_changes_is_an_event() {
+        use sozu_command::proto::command::{Event, EventKind, response_content::ContentType};
+
+        use crate::server::QUEUE;
+
+        let cluster = "dns";
+        let address: SocketAddr = ([127, 0, 0, 1], 5353).into();
+        let backend_map = Rc::new(RefCell::new(BackendMap::new()));
+        backend_map
+            .borrow_mut()
+            .add_backend(cluster, Backend::new("b1", address, None, None, None));
+        let b1 = Rc::downgrade(&backend_map.borrow().backends[cluster].backends[0]);
+        QUEUE.with(|queue| queue.borrow_mut().clear());
+
+        // One more of each than it takes: only the change is an event.
+        for success in [false, false, false, true, true, true] {
+            UdpHealthChecker::record(&backend_map, cluster, &b1, success, 2, 2);
+        }
+
+        let queued = QUEUE.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
+        let verdicts: Vec<Event> = queued
+            .into_iter()
+            .filter_map(|response| match response.content?.content_type? {
+                ContentType::Event(event) => Some(event),
+                _ => None,
+            })
+            .filter(|event| event.backend_id.is_some())
+            .collect();
+        let expected = [
+            EventKind::HealthCheckUnhealthy,
+            EventKind::HealthCheckHealthy,
+        ];
+        let expected = expected.map(|kind| Event {
+            kind: kind as i32,
+            cluster_id: Some(cluster.to_owned()),
+            backend_id: Some("b1".to_owned()),
+            address: Some(address.into()),
+            metric_detail: None,
+            worker_id: None,
+        });
+        assert_eq!(verdicts, expected);
     }
 
     /// The health of the backend `backend_id` in `cluster`.

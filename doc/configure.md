@@ -3149,6 +3149,10 @@ checks, bound to the endpoint:
 Sōzu looks for a reply once more before it fails a probe that is out of time, so one
 that came while the worker itself was held up counts.
 
+A backend marked up or down is an event, `HEALTH_CHECK_HEALTHY` or
+`HEALTH_CHECK_UNHEALTHY`, as for the other health checks: see
+[Events](./health_checks.md#events).
+
 A value out of these bounds does not keep the configuration from loading. A
 `tcp_port` that is no port is ignored, and the other keys take a `0` for a `1`.
 When the cluster is added, each worker logs a warning about `tcp_port` and the two

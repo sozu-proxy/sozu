@@ -1194,6 +1194,8 @@ impl<R: Runtime> Worker<R> {
         if !self.closing_sessions.is_empty() {
             self.drive_closing_sessions();
         }
+        // Behind all that makes events: the next turn may come only when the wait runs out.
+        self.send_queue();
         AfterTurn::Wait
     }
 
@@ -9606,6 +9608,31 @@ mod command_channel_read_tests {
             main.sock.write_all(&bytes).expect("the socket has room");
             assert_eq!(server.turn([(Token(0), ready)]), after, "{case}");
         }
+    }
+
+    /// An event that a turn makes leaves with that turn. A worker without traffic only
+    /// starts the next one when its wait runs out, one second later.
+    ///
+    /// To SEE THIS RED: in `Worker::turn`, drop the last call of `Worker::send_queue`.
+    #[test]
+    fn an_event_leaves_with_the_turn_that_makes_it() {
+        let (mut server, mut main) = bare_server_with_command_channel(1000, 10000);
+        server.start();
+        server.channel.handle_events(Ready::WRITABLE);
+        assert_eq!(server.turn([]), AfterTurn::Wait);
+        // `Worker::turn` reads what the sockets report behind its first `send_queue`.
+        let while_served = std::iter::from_fn(|| {
+            push_event(Event {
+                kind: EventKind::HealthCheckUnhealthy as i32,
+                ..Default::default()
+            });
+            None
+        });
+        assert_eq!(server.turn(while_served), AfterTurn::Wait);
+        assert!(QUEUE.with(|queue| queue.borrow().is_empty()));
+        let limit = Some(Duration::from_secs(5));
+        let event = main.read_message_blocking_timeout(limit);
+        assert_eq!(event.expect("the event").id, "EVENT");
     }
 
     /// The network of a worker watches neither its channel nor its statsd socket: who

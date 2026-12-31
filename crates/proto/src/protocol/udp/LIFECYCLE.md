@@ -609,7 +609,9 @@ the listener (the module doc of `crates/proto/src/udp/health.rs`, MASTER-PLAN §
 
 Results feed `Backend::health` through rise/fall hysteresis
 (`HealthState`), steering only **new** selections — a flow already pinned to a
-now-unhealthy backend stays until idle-timeout (the flow table pins it). Probes
+now-unhealthy backend stays until idle-timeout (the flow table pins it). A verdict that
+changes is an event, as for the other probes (`push_health_event`,
+`crates/proto/src/backends.rs`). Probes
 run **non-blocking in the event loop** (`UdpProxy::health_poll` `udp.rs`,
 called once per event-loop turn by `Worker::turn`, `crates/proto/src/server.rs`; `health_owns_token`/`health_ready` route readiness,
 `udp.rs`, `Worker::ready`'s UDP health arm, `crates/proto/src/server.rs`). No background threads — consistent with the
