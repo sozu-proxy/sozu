@@ -1884,9 +1884,10 @@ message Cluster {
     // when a frontend sets `required_auth = true` — those requests are
     // rejected with a 401.
     repeated string authorized_hashes = 11;
-    // Realm string emitted in `WWW-Authenticate: Basic realm="…"` when an
-    // unauthenticated request is rejected. Treated as an opaque value (no
-    // template substitution). Defaults to a generic realm if unset.
+    // Value of the `WWW-Authenticate` header of the 401 that an unauthenticated
+    // request gets, whole: `Basic realm="staff"`, not the realm alone. Treated
+    // as an opaque value (no template substitution). There is no default: when
+    // it is unset, the answer has no such header, and a browser does not prompt.
     optional string www_authenticate = 12;
     // Per-cluster override for the global `max_connections_per_ip`.
     // `None` (field absent) inherits the global default. `Some(0)` is

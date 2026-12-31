@@ -4746,9 +4746,10 @@ pub struct FileClusterConfig {
     /// Empty list disables auth even when a frontend sets
     /// `required_auth = true` — such requests are rejected with 401.
     pub authorized_hashes: Option<Vec<String>>,
-    /// Realm string emitted in `WWW-Authenticate: Basic realm="…"` when
-    /// an unauthenticated request is rejected. Treated as an opaque
-    /// value (no template substitution).
+    /// Value of the `WWW-Authenticate` header of the 401 that an
+    /// unauthenticated request gets, whole: `Basic realm="staff"`, not the
+    /// realm alone. Treated as an opaque value (no template substitution).
+    /// When it is unset, the answer has no such header.
     pub www_authenticate: Option<String>,
     /// Override the global per-(cluster, source-IP) connection limit for
     /// this cluster. `None` (field absent) inherits the global default
