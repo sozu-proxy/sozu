@@ -650,6 +650,13 @@ accepts its clients itself. `SimNetwork::connect` puts a client in its queue, an
 `crates/testing/sim/src/linux/listener.rs` compares it with a listening socket of
 Linux in the same way.
 
+Several workers can run on that network, each a process of the same machine.
+`SimNetwork::another_process` gives the next one an epoll of its own, and
+`SimNetwork::share` gives it a listening socket that another one has, as when the main
+process replaces a worker. The clients in the queue stay there until one of the two
+accepts them, and they are reset if both close the socket first. The comparison with
+Linux plays that too, with two epolls.
+
 The world also moves in the middle of a pass: `SimNetwork::meanwhile` runs a step of
 the harness before each call of the proxy.
 
@@ -681,8 +688,9 @@ worker of production: `Worker` (`crates/testing/sim/src/worker.rs`) holds a
 the clusters and the backends as orders on the command channel and checks each answer.
 The worker accepts its clients itself, so some wait at the door of a full worker, some are
 let go, and others lose their session to make room. The harness reads in the counters how
-many were, and accepts no more than that. Take this worker for a new harness, unless it
-has to see a session between two calls.
+many were, and accepts no more than that. Several of these workers can share a thread, each
+with its own clock, timers, metrics and logger. Take this worker for a new harness, unless
+it has to see a session between two calls.
 
 ### A worker on Moonpool
 
@@ -932,6 +940,12 @@ What drives a core, or measures what it did, has no caller to give it the time:
 per worker thread. In production it is the system's. A harness holds a
 `clock::GivenClock` for the length of a run and moves it with `advance`, so all of
 them see the same instant. `sans_io.rs` lists these files too.
+
+The clock is not the only thing that a worker has for its whole thread: its timers, its
+metrics and its logger are there too. A harness that runs several workers on one thread
+keeps each in a `GivenThread` (`crates/proto/src/thread.rs`), which puts the variables of
+this worker in place for the time of a turn. `sans_io.rs` also fails when a
+`thread_local!` is neither swapped there nor listed with what makes it harmless.
 
 ### Recipe: adding a simulator over another core
 

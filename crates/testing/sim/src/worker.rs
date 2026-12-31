@@ -3,7 +3,9 @@
 //! [`Worker`] is `sozu_proto::server::Worker`, the one of production, over the sockets of a
 //! [`SimNetwork`]: its event loop, its accept queue, its proxies, its limits, the timer
 //! wheel and the metrics. This module is what is around it: the clock, the wait for the
-//! events, and a main process that sends it orders and hears the answers.
+//! events, and a main process that sends it orders and hears the answers. Several of them
+//! can share a thread: each has its own timers, metrics, clock and logger
+//! ([`GivenThread`]).
 
 use std::{
     cell::{Cell, RefCell},
@@ -17,6 +19,7 @@ use moonpool_walk::Rng;
 use slab::Slab;
 use sozu_command_lib::{
     channel::Channel,
+    logging::setup_default_logging,
     proto::command::{
         ActivateListener, AddBackend, Cluster, HttpListenerConfig, ListenerType,
         QueryMetricsOptions, RemoveBackend, RequestHttpFrontend, ResponseStatus, ServerConfig,
@@ -32,7 +35,8 @@ use sozu_proto::{
     clock::{self, GivenClock},
     metrics::{METRICS, names},
     pool::Pool,
-    server::{self, ListenSession, QUEUE, SessionManager, TIMER},
+    server::{self, ListenSession, SessionManager, TIMER},
+    thread::GivenThread,
     timer,
     turn::{AfterTurn, SharedSession},
 };
@@ -63,18 +67,27 @@ pub struct Limits {
 pub struct Worker {
     network: SimNetwork,
     address: SocketAddr,
-    worker: RefCell<server::Worker<InMemory>>,
-    /// The descriptor of its end of the channel that its poller watches.
-    channel: Socket,
-    /// The other end, and how many orders were sent on it.
+    its: RefCell<GivenThread<Its>>,
+    /// Its sessions and their buffers. A look at them needs none of the variables of its
+    /// thread, and the harness has many between two turns.
+    sessions: Rc<RefCell<SessionManager>>,
+    pool: Rc<RefCell<Pool>>,
+    /// The other end of its channel, and how many orders were sent on it.
     main: RefCell<Channel<WorkerRequest, WorkerResponse, Socket>>,
     orders: Cell<usize>,
     /// Those that were not answered yet.
     unanswered: RefCell<BTreeMap<String, RequestType>>,
-    /// When its wait ends if no event does it before. `None` when only an event can.
-    wakes_at: Cell<Option<Instant>>,
     /// It left its event loop.
     is_over: Cell<bool>,
+}
+
+/// What a worker has on its thread.
+struct Its {
+    worker: server::Worker<InMemory>,
+    /// The descriptor of its end of the channel that its poller watches.
+    channel: Socket,
+    /// When its wait ends if no event does it before. `None` when only an event can.
+    wakes_at: Option<Instant>,
     sessions: Rc<RefCell<SessionManager>>,
     pool: Rc<RefCell<Pool>>,
     backends: Rc<RefCell<BackendMap>>,
@@ -114,16 +127,11 @@ const CHANNEL: usize = 1 << 20;
 /// spends half its time there.
 const CHANNEL_BUFFER: u64 = 4 << 10;
 
-impl Worker {
-    /// A worker without cluster nor client. `seed` is for the choices of its
-    /// load balancers. The timers, the metrics and the clock belong to the thread, so
-    /// a thread holds one worker at a time.
-    pub fn new(network: SimNetwork, config: HttpListenerConfig, limits: Limits, seed: u64) -> Self {
-        QUEUE.take();
+impl Its {
+    fn new(network: SimNetwork, channel: Socket, limits: &Limits, seed: u64) -> Self {
         let start = Instant::now();
         let clock = GivenClock::new(start, SystemTime::UNIX_EPOCH);
         TIMER.set(timer::Builder::default().build_at(start));
-        METRICS.with_borrow_mut(|metrics| metrics.clear_local());
 
         // The tokens that `Worker::turn` knows by their number.
         let mut slab: Slab<SharedSession> = Slab::with_capacity(limits.connections * 2);
@@ -143,17 +151,11 @@ impl Worker {
         let pool = Rc::new(RefCell::new(pool));
         let backends = Rc::new(RefCell::new(BackendMap::with_seed(seed)));
 
-        let kernel = Kernel {
-            sizes: [CHANNEL; 2],
-            cuts: false,
-            only_changes: false,
-        };
-        let (here, there) = Socket::pair(kernel, Rng::new(seed));
-        let channel = there.duplicate();
-        channel.watch();
+        let watched = channel.duplicate();
+        watched.watch();
         let worker = server::Worker::new(
-            network.clone(),
-            Channel::with_stream(there, CHANNEL_BUFFER, CHANNEL as u64),
+            network,
+            Channel::with_stream(channel, CHANNEL_BUFFER, CHANNEL as u64),
             FirstWorker,
             Rc::clone(&sessions),
             Rc::clone(&pool),
@@ -169,34 +171,90 @@ impl Worker {
             None,
             false,
         );
-        let mut worker = worker.expect("a worker without a kernel has nothing to fail on");
-        worker.start();
-        let wait = worker.before_wait();
-
-        let address = config.address;
-        let its = Worker {
-            network,
-            address: address.into(),
-            worker: RefCell::new(worker),
-            channel,
-            main: RefCell::new(Channel::with_stream(here, CHANNEL_BUFFER, CHANNEL as u64)),
-            orders: Cell::new(0),
-            unanswered: RefCell::default(),
-            wakes_at: Cell::new(wait.map(|wait| clock::now() + wait)),
-            is_over: Cell::new(false),
+        let mut its = Its {
+            worker: worker.expect("a worker without a kernel has nothing to fail on"),
+            channel: watched,
+            wakes_at: None,
             sessions,
             pool,
             backends,
             clock,
         };
-        its.order(RequestType::AddHttpListener(config));
-        its.order(RequestType::ActivateListener(ActivateListener {
+        its.worker.start();
+        its.begin_to_wait();
+        its
+    }
+
+    fn begin_to_wait(&mut self) {
+        let wait = self.worker.before_wait();
+        self.wakes_at = wait.map(|wait| clock::now() + wait);
+    }
+
+    /// See [`Worker::wait`].
+    fn wait(&self, at_most: Duration) -> Duration {
+        self.wakes_at.map_or(at_most, |at| {
+            at.saturating_duration_since(clock::now()).min(at_most)
+        })
+    }
+}
+
+impl Drop for Its {
+    /// The system takes back all that a process held. Here a session holds its proxy, which
+    /// holds the sessions: those that are open would stay for ever.
+    fn drop(&mut self) {
+        let mut sessions = self.sessions.borrow_mut();
+        let tokens: Vec<usize> = sessions.slab.iter().map(|(token, _)| token).collect();
+        let open = tokens.into_iter().map(|token| sessions.slab.remove(token));
+        let open: Vec<SharedSession> = open.collect();
+        // The end of a session may look at the others.
+        drop(sessions);
+        drop(open);
+    }
+}
+
+impl Worker {
+    /// A worker without cluster nor client. `seed` is for the choices of its
+    /// load balancers.
+    pub fn new(network: SimNetwork, config: HttpListenerConfig, limits: Limits, seed: u64) -> Self {
+        let kernel = Kernel {
+            sizes: [CHANNEL; 2],
+            cuts: false,
+            only_changes: false,
+        };
+        let (here, there) = Socket::pair(kernel, Rng::new(seed));
+        let mut its = GivenThread::new(|| Its::new(network.clone(), there, &limits, seed));
+        let (sessions, pool) = its.enter(|its| (Rc::clone(&its.sessions), Rc::clone(&its.pool)));
+        let address = config.address;
+        let worker = Worker {
+            network,
+            address: address.into(),
+            its: RefCell::new(its),
+            sessions,
+            pool,
+            main: RefCell::new(Channel::with_stream(here, CHANNEL_BUFFER, CHANNEL as u64)),
+            orders: Cell::new(0),
+            unanswered: RefCell::default(),
+            is_over: Cell::new(false),
+        };
+        worker.order(RequestType::AddHttpListener(config));
+        worker.order(RequestType::ActivateListener(ActivateListener {
             address,
             proxy: ListenerType::Http.into(),
             from_scm: false,
             interface: None,
         }));
-        its
+        worker
+    }
+
+    /// Do `step` on the thread of the worker.
+    fn enter<R>(&self, step: impl FnOnce(&mut Its) -> R) -> R {
+        self.its.borrow_mut().enter(step)
+    }
+
+    /// Write what it logs to the standard output, as much of it as `RUST_LOG` says.
+    pub fn log(&self) {
+        let logger = self.enter(|_| setup_default_logging(false, "off", "worker"));
+        logger.expect("the standard output is there");
     }
 
     /// The main process sends an order. The worker reads it in its next turn, before
@@ -239,7 +297,7 @@ impl Worker {
 
     /// Let `time` pass.
     pub fn advance(&self, time: Duration) {
-        self.clock.advance(time);
+        self.enter(|its| its.clock.advance(time));
     }
 
     pub fn add_cluster(&self, cluster: Cluster) {
@@ -280,31 +338,33 @@ impl Worker {
             return false;
         }
         let mut events = self.network.epoll_wait();
-        let orders = self.channel.poll();
-        if orders != Ready::EMPTY {
-            events.insert(0, (Token(0), orders));
-        }
-        if events.is_empty() && !self.is_due() {
+        let works = self.enter(|its| {
+            let orders = its.channel.poll();
+            if orders != Ready::EMPTY {
+                events.insert(0, (Token(0), orders));
+            }
             // A turn that nothing asked for would hide what the worker forgot to wake up
             // for.
-            return !self.network.is_quiet();
+            let works = !events.is_empty() || its.wait(TURN).is_zero();
+            if works {
+                self.is_over.set(its.worker.turn(events) == AfterTurn::Stop);
+                its.clock.advance(TURN);
+                its.begin_to_wait();
+            }
+            works
+        });
+        if works {
+            self.hear();
         }
-        let mut worker = self.worker.borrow_mut();
-        self.is_over.set(worker.turn(events) == AfterTurn::Stop);
-        self.clock.advance(TURN);
-        let wait = worker.before_wait();
-        self.wakes_at.set(wait.map(|wait| clock::now() + wait));
-        drop(worker);
-        self.hear();
-        true
+        works || !self.network.is_quiet()
     }
 
     /// How long it waits for an event from now on, `at_most` that long.
     pub fn wait(&self, at_most: Duration) -> Duration {
-        let wakes_at = self.wakes_at.get().filter(|_| !self.is_over());
-        wakes_at.map_or(at_most, |at| {
-            at.saturating_duration_since(clock::now()).min(at_most)
-        })
+        match self.is_over() {
+            true => at_most,
+            false => self.enter(|its| its.wait(at_most)),
+        }
     }
 
     /// Whether there is something to do without waiting for an event.
@@ -324,8 +384,10 @@ impl Worker {
 
     /// Every session closed. None may have left a timer, nor an order without its answer.
     pub fn check_nothing_waits(&self) {
-        let far = clock::now() + Duration::from_secs(3_600);
-        let left = TIMER.with_borrow_mut(|timer| timer.poll_at(far));
+        let left = self.enter(|_| {
+            let far = clock::now() + Duration::from_secs(3_600);
+            TIMER.with_borrow_mut(|timer| timer.poll_at(far))
+        });
         assert_eq!(left, None, "a timer outlived every session");
         let unanswered = self.unanswered.borrow();
         assert!(unanswered.is_empty(), "no answer to {unanswered:?}");
@@ -334,49 +396,61 @@ impl Worker {
     /// Whether it has room for one more client, or can make some. Once it had all the
     /// connections that it may have, it waits to be under nine tenths of them
     /// (`SessionManager::decr`). Until then it lets a client in for each one that it can
-    /// close because it said nothing in time.
+    /// close because it said nothing in time. Each connection to a backend takes a token
+    /// too, and there is no room while they hold too many (`SessionManager::at_capacity`).
     pub fn has_room(&self) -> bool {
-        let sessions = self.sessions.borrow();
-        let free = self.pool.borrow().available();
-        if sessions.nb_connections < sessions.max_connections * 9 / 10
-            && free >= BUFFERS_PER_SESSION
-        {
-            return true;
-        }
-        // The buffers of those that it can close.
-        let mut closable = Vec::new();
-        for (_, session) in sessions.slab.iter() {
-            let session = session.borrow();
-            let since = session.silent_since();
-            if since.is_some_and(|since| clock::now() - since > TIME_TO_SPEAK) {
-                closable.push(session.pool_buffers());
+        self.enter(|its| {
+            let sessions = its.sessions.borrow();
+            let free = its.pool.borrow().available();
+            let has_tokens =
+                |back: usize| sessions.session_slots() - back < sessions.accept_slab_threshold();
+            if sessions.nb_connections < sessions.max_connections * 9 / 10
+                && free >= BUFFERS_PER_SESSION
+                && has_tokens(0)
+            {
+                return true;
             }
-        }
-        !closable.is_empty()
-            && free + closable.iter().sum::<usize>() >= BUFFERS_PER_SESSION
-            && sessions.session_slots() < sessions.accept_slab_threshold()
+            // The buffers of those that it can close, one token each.
+            let mut closable = Vec::new();
+            for (_, session) in sessions.slab.iter() {
+                let session = session.borrow();
+                let since = session.silent_since();
+                if since.is_some_and(|since| clock::now() - since > TIME_TO_SPEAK) {
+                    closable.push(session.pool_buffers());
+                }
+            }
+            !closable.is_empty()
+                && free + closable.iter().sum::<usize>() >= BUFFERS_PER_SESSION
+                && has_tokens(closable.len())
+        })
+    }
+
+    /// Look at the sessions of the worker.
+    fn look<R>(&self, at: impl FnOnce(&SessionManager) -> R) -> R {
+        at(&self.sessions.borrow())
     }
 
     /// How many clients the worker serves, and how many tokens they hold with those
     /// of their backends.
     pub fn sessions(&self) -> (usize, usize) {
-        let sessions = self.sessions.borrow();
         let its_own = [
             Protocol::Channel,
             Protocol::Timer,
             Protocol::Metrics,
             Protocol::HTTPListen,
         ];
-        let held = sessions.slab.iter();
-        let held = held.filter(|(_, session)| !its_own.contains(&session.borrow().protocol()));
-        (sessions.nb_connections, held.count())
+        self.look(|sessions| {
+            let held = sessions.slab.iter();
+            let held = held.filter(|(_, session)| !its_own.contains(&session.borrow().protocol()));
+            (sessions.nb_connections, held.count())
+        })
     }
 
     /// Whether a session still counts for `client` against the limit of `cluster`
     /// ([`Limits::connections_per_ip`]).
     pub fn counts(&self, client: IpAddr, cluster: &str) -> bool {
-        let sessions = self.sessions.borrow();
-        sessions.cluster_ip_at_limit(Token(usize::MAX), cluster, &client, Some(1))
+        let nobody = Token(usize::MAX);
+        self.look(|sessions| sessions.cluster_ip_at_limit(nobody, cluster, &client, Some(1)))
     }
 
     /// How many buffers its sessions hold.
@@ -389,26 +463,28 @@ impl Worker {
     /// (`Worker::make_room_to_serve`).
     pub fn buffers_of(&self, client: ConnectionId) -> usize {
         let token = self.network.connection(client).token;
-        let sessions = self.sessions.borrow();
-        let session = token.and_then(|token| sessions.slab.get(token.0));
-        session.map_or(0, |session| session.borrow().pool_buffers())
+        self.look(|sessions| {
+            let session = token.and_then(|token| sessions.slab.get(token.0));
+            session.map_or(0, |session| session.borrow().pool_buffers())
+        })
     }
 
     /// Whether the session of `client` holds buffers for a client that said nothing yet. It
     /// is the first to go when a request lacks one.
     pub fn is_silent_holder(&self, client: ConnectionId) -> bool {
         let token = self.network.connection(client).token;
-        let sessions = self.sessions.borrow();
-        let session = token.and_then(|token| sessions.slab.get(token.0));
-        session.is_some_and(|session| {
-            let session = session.borrow();
-            session.silent_since().is_some() && session.pool_buffers() > 0
+        self.look(|sessions| {
+            let session = token.and_then(|token| sessions.slab.get(token.0));
+            session.is_some_and(|session| {
+                let session = session.borrow();
+                session.silent_since().is_some() && session.pool_buffers() > 0
+            })
         })
     }
 
     /// The backends, to look at what they count.
     pub fn backends(&self) -> Rc<RefCell<BackendMap>> {
-        Rc::clone(&self.backends)
+        self.enter(|its| Rc::clone(&its.backends))
     }
 
     /// The value of a counter of the whole worker.
@@ -420,7 +496,7 @@ impl Worker {
     /// The values of these counters of the whole worker. Each call goes over all the
     /// metrics that it has.
     pub fn counts_of<const N: usize>(&self, names: [&str; N]) -> [i64; N] {
-        let mut metrics = event_loop::metrics(&names);
+        let mut metrics = self.enter(|_| event_loop::metrics(&names));
         names.map(|name| metrics.remove(name).unwrap_or(0))
     }
 
@@ -432,7 +508,7 @@ impl Worker {
     /// session behind the look at those of `SAMPLED`.
     pub fn gauges(&self) -> Vec<(String, u64)> {
         let mut gauges = Vec::new();
-        for (cluster, backend, name, metric) in Self::metrics(Vec::new()) {
+        for (cluster, backend, name, metric) in self.metrics(Vec::new()) {
             let of_backends = name == names::backend::AVAILABLE
                 || name.starts_with("cluster.") && name.ends_with("_backends");
             let shared = name == names::buffer::IN_USE;
@@ -454,7 +530,7 @@ impl Worker {
         let name = |status: &u16| format!("http.status.{status}");
         let status_of = |its: &str| statuses.iter().find(|status| name(status) == its);
         let mut logged = BTreeMap::new();
-        for (cluster, _, its, metric) in Self::metrics(statuses.iter().map(name).collect()) {
+        for (cluster, _, its, metric) in self.metrics(statuses.iter().map(name).collect()) {
             if let (Metric::Count(count), Some(status)) = (metric, status_of(&its)) {
                 *logged.entry((cluster, *status)).or_default() += count;
             }
@@ -464,12 +540,12 @@ impl Worker {
 
     /// The metrics called `names`, or all of them for no name: the cluster and the backend
     /// that each is about, `""` for none, its name and its value.
-    fn metrics(names: Vec<String>) -> Vec<(String, String, String, Metric)> {
+    fn metrics(&self, names: Vec<String>) -> Vec<(String, String, String, Metric)> {
         let options = QueryMetricsOptions {
             metric_names: names,
             ..Default::default()
         };
-        let answer = METRICS.with_borrow_mut(|metrics| metrics.query(&options));
+        let answer = self.enter(|_| METRICS.with_borrow_mut(|metrics| metrics.query(&options)));
         let Some(ContentType::WorkerMetrics(metrics)) =
             answer.expect("the metrics are on").content_type
         else {
@@ -490,5 +566,182 @@ impl Worker {
             }
         }
         all
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeSet, net::Ipv4Addr, thread};
+
+    use moonpool_walk::Rng;
+    use sozu_command_lib::{
+        config::ListenerBuilder,
+        proto::command::{Cluster, PathRule, RequestHttpFrontend, RulePosition, SocketAddress},
+    };
+    use sozu_runtime_moonpool::net::{ConnectionView, Phase, SimNetwork};
+
+    use super::{Duration, IpAddr, Limits, SocketAddr, Worker};
+    use crate::{Text, campaign_seeds, env_usize, seed_base};
+
+    const CLUSTER: &str = "one.test";
+    const BACKEND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)), 80);
+    const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: one.test\r\n\r\n";
+    const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    const STEPS: usize = 200;
+
+    /// A worker, with clients and a backend that move at random.
+    struct World {
+        worker: Worker,
+        rng: Rng,
+        has_backend: bool,
+    }
+
+    impl World {
+        fn new(seed: u64) -> Self {
+            let mut rng = Rng::new(seed);
+            let address = SocketAddress::new_v4(192, 0, 2, 1, 80);
+            let mut config = ListenerBuilder::new_http(address)
+                .to_http(None)
+                .expect("a valid listener");
+            let mut seconds = || 1 + rng.below(5) as u32;
+            config.front_timeout = seconds();
+            config.back_timeout = seconds();
+            config.request_timeout = seconds();
+            config.connect_timeout = seconds();
+            let limits = Limits {
+                buffers: 100,
+                buffer_size: 4096,
+                connections: 100,
+                evicts: false,
+                connections_per_ip: 0,
+            };
+            let worker = Worker::new(SimNetwork::new(3000, 3000), config, limits, seed);
+            worker.add_cluster(Cluster {
+                cluster_id: CLUSTER.to_owned(),
+                ..Default::default()
+            });
+            worker.add_frontend(RequestHttpFrontend {
+                cluster_id: Some(CLUSTER.to_owned()),
+                address,
+                hostname: CLUSTER.to_owned(),
+                path: PathRule::prefix(String::from("/")),
+                position: RulePosition::Tree.into(),
+                ..Default::default()
+            });
+            World {
+                worker,
+                rng,
+                has_backend: false,
+            }
+        }
+
+        /// Somebody moves, then the worker does all that it has to. What they all can see of
+        /// it.
+        fn step(&mut self) -> Vec<String> {
+            let World { worker, rng, .. } = self;
+            let network = worker.network.clone();
+            let connections = network.connections();
+            let opened = connections.len() as u16;
+            let open = connections.into_iter().filter(|(_, its)| its.held);
+            let (backends, clients): (Vec<_>, Vec<_>) = open.partition(|(_, its)| its.dialed);
+            let mut story = Vec::new();
+            match rng.below(8) {
+                0 => {
+                    let client = (Ipv4Addr::new(198, 51, 100, 1), 4000 + opened);
+                    worker.connect(client.into());
+                }
+                1..4 => {
+                    // It goes on where it was, with a request behind the other.
+                    if let Some((client, its)) = rng.pick(&clients) {
+                        let sent = its.read + its.unread;
+                        let rest = &REQUEST[sent % REQUEST.len()..];
+                        let piece = 1 + rng.below(rest.len() as u64) as usize;
+                        network.send(*client, &rest[..piece]);
+                    }
+                }
+                4 => {
+                    let silent = |(_, its): &&(_, ConnectionView)| its.phase == Phase::Connecting;
+                    for (backend, _) in backends.iter().filter(silent) {
+                        network.establish(*backend);
+                    }
+                }
+                5 => {
+                    for (backend, _) in backends {
+                        let request = Text(network.receive(backend, usize::MAX));
+                        if !request.is_empty() {
+                            story.push(format!("{backend:?} hears {request:?}"));
+                            network.send(backend, RESPONSE);
+                        }
+                    }
+                }
+                6 => {
+                    self.has_backend = !self.has_backend;
+                    match self.has_backend {
+                        true => worker.add_backend(CLUSTER, "it", BACKEND),
+                        false => worker.remove_backend(CLUSTER, "it", BACKEND),
+                    }
+                }
+                _ => worker.advance(worker.wait(Duration::from_secs(1))),
+            }
+            while worker.turn() {}
+
+            for (connection, its) in network.connections() {
+                story.push(format!("{connection:?} is {its:?}"));
+                if !its.dialed {
+                    let answer = Text(network.receive(connection, usize::MAX));
+                    story.push(format!("{connection:?} hears {answer:?}"));
+                }
+            }
+            story.push(format!("it waits {:?}", worker.wait(Duration::MAX)));
+            // It goes over histograms, which is slow.
+            if rng.chance(1, 20) {
+                let metrics = worker.metrics(Vec::new()).into_iter();
+                story.extend(metrics.map(|metric| format!("it counts {metric:?}")));
+            }
+            story
+        }
+    }
+
+    /// Two workers that take turns on one thread, and leave it one after the other, against
+    /// each of them alone on its own. `SOZU_TWO_WORKERS_SIM_SEEDS` says how many times.
+    ///
+    /// TO SEE THIS RED: leave `timer`, `metrics` or `clock` out of `Variables::swap`
+    /// (`crates/proto/src/thread.rs`).
+    #[test]
+    fn two_workers_on_a_thread_do_what_each_does_alone() {
+        let count = env_usize("SOZU_TWO_WORKERS_SIM_SEEDS").unwrap_or(16);
+        let mut unheard = BTreeSet::from(["200", "408", "503", "504"]);
+        for seed in campaign_seeds(seed_base(), count) {
+            let seeds = [2 * seed, 2 * seed + 1];
+            let mut alone = seeds.map(|seed| {
+                let life = move || {
+                    let mut world = World::new(seed);
+                    (0..STEPS).map(|_| world.step()).collect::<Vec<_>>()
+                };
+                thread::spawn(life).join().expect("a life").into_iter()
+            });
+            let mut worlds = seeds.map(World::new).map(Some);
+            let mut turns = Rng::new(seed);
+            while worlds.iter().any(Option::is_some) {
+                let nth = turns.below(2) as usize;
+                let Some(world) = &mut worlds[nth] else {
+                    continue;
+                };
+                let Some(alone) = alone[nth].next() else {
+                    worlds[nth] = None;
+                    continue;
+                };
+                let together = world.step();
+                let mut lines = together.iter().zip(&alone);
+                assert!(
+                    together == alone,
+                    "worker {nth} of seed {seed:#x}: {:#?}",
+                    lines.find(|(together, alone)| together != alone)
+                );
+                let alone = alone.concat();
+                unheard.retain(|status| !alone.contains(&format!("HTTP/1.1 {status} ")));
+            }
+        }
+        assert!(unheard.is_empty(), "nobody hears {unheard:?}");
     }
 }

@@ -31,8 +31,16 @@
 //! Urgent data, TCP Fast Open and keep-alive. The buffers do not grow by
 //! themselves, see [`SimNetwork::set_send_buffer`]. A Unix socket connects at once
 //! and then behaves like a TCP one. There is no network interface to listen on.
-//! Listeners may share an address, as `SO_REUSEPORT` lets those of Sōzu do, but where
-//! Linux spreads the clients over them, the oldest one takes them all.
+//!
+//! # Several processes
+//!
+//! A machine can run several workers, each a process with its own [`SimNetwork`]
+//! ([`SimNetwork::another_process`]): its epoll and its connections are its own, and the
+//! kernel is the same. Their listeners may share an address, as `SO_REUSEPORT` lets those
+//! of Sōzu do, and [`SimNetwork::connect`] says which one a client meets. One listener can
+//! also be in several processes at once ([`SimNetwork::share`]): each of their epolls
+//! tells of a client, the first process that accepts has it, and the socket is closed when
+//! none of them holds it any more.
 //!
 //! # Example
 //!
@@ -56,7 +64,7 @@
 
 use std::{
     cell::{RefCell, RefMut},
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     io::{self, ErrorKind, IoSlice, Read, Write},
     net::{Ipv4Addr, Shutdown, SocketAddr},
@@ -82,6 +90,10 @@ pub struct ConnectionId(usize);
 /// One listener of a [`SimNetwork`], numbered in the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ListenerId(usize);
+
+/// One process of the machine, by the place of its epoll in [`Kernel::woken`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ProcessId(usize);
 
 /// How far a connection is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,7 +174,8 @@ impl ConnectionView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListenerView {
     pub address: SocketAddr,
-    /// The token that its events come under, when it is registered.
+    /// The token that its events come under for the process that looks, when it
+    /// registered it.
     pub token: Option<Token>,
     /// The connections that the proxy did not accept yet, the oldest first.
     pub queue: Vec<ConnectionId>,
@@ -176,6 +189,8 @@ pub struct ListenerView {
 pub struct SimNetwork {
     kernel: Rc<RefCell<Kernel>>,
     meanwhile: Rc<RefCell<Option<Meanwhile>>>,
+    /// The process of this worker.
+    process: ProcessId,
 }
 
 /// The backlog that `server_bind` gives to `listen(2)` (`crates/proto/src/socket.rs`).
@@ -195,7 +210,7 @@ impl SimNetwork {
                 listeners: BTreeMap::new(),
                 opened_listeners: 0,
                 backlog: BACKLOG,
-                woken: Vec::new(),
+                woken: vec![Vec::new()],
                 send_buffer,
                 receive_buffer,
                 failing_dials: BTreeMap::new(),
@@ -203,6 +218,34 @@ impl SimNetwork {
                 failing_registration: None,
             })),
             meanwhile: Rc::default(),
+            process: ProcessId(0),
+        }
+    }
+
+    /// The network of another process of the machine. What the harness does to the peers
+    /// can go through any of them.
+    pub fn another_process(&self) -> SimNetwork {
+        let woken = &mut self.kernel.borrow_mut().woken;
+        woken.push(Vec::new());
+        SimNetwork {
+            kernel: Rc::clone(&self.kernel),
+            meanwhile: Rc::default(),
+            process: ProcessId(woken.len() - 1),
+        }
+    }
+
+    /// Give this process a descriptor of `listener`, whichever process has it, as a message
+    /// between them does (`SCM_RIGHTS`). They have one queue, and any of them can accept
+    /// from it.
+    pub fn share(&self, listener: &SimListener) -> SimListener {
+        let mut kernel = self.kernel.borrow_mut();
+        let is_new = kernel.listener(listener.id).holders.insert(self.process);
+        assert!(is_new, "the process has {listener:?} already");
+        drop(kernel);
+        SimListener {
+            network: self.clone(),
+            id: listener.id,
+            address: listener.address,
         }
     }
 
@@ -216,7 +259,9 @@ impl SimNetwork {
     /// harness plays the client, and gives the stream to the proxy. No listener is
     /// needed: see [`Self::connect`] for a proxy that has its own.
     pub fn accept(&self, peer: SocketAddr, local: SocketAddr) -> (ConnectionId, SimStream) {
-        let id = self.kernel.borrow_mut().open_client(peer, local);
+        let mut kernel = self.kernel.borrow_mut();
+        let id = kernel.open_client(peer, local, Some(self.process));
+        drop(kernel);
         (id, self.stream(id))
     }
 
@@ -226,15 +271,20 @@ impl SimNetwork {
     ///
     /// `ConnectionRefused` says that nobody listens there, and `WouldBlock` that the
     /// queue is full: the client hears nothing, and tries again later.
+    ///
+    /// When several listeners share the address, the port of the client says which one it
+    /// meets, whether or not a process still accepts there. Linux takes a hash of the two
+    /// addresses (`reuseport_select_sock`), and does not look for a better one either.
     pub fn connect(&self, peer: SocketAddr, local: SocketAddr) -> Result<ConnectionId, ErrorKind> {
         let mut kernel = self.kernel.borrow_mut();
-        let mut there = kernel.listeners.iter().filter(|(_, l)| l.address == local);
-        let (listener, its) = there.next().ok_or(ErrorKind::ConnectionRefused)?;
-        if its.is_full() {
+        let there = kernel.listeners.iter().filter(|(_, l)| l.address == local);
+        let there: Vec<_> = there.map(|(id, _)| *id).collect();
+        let nth = usize::from(peer.port()).checked_rem(there.len());
+        let listener = there[nth.ok_or(ErrorKind::ConnectionRefused)?];
+        if kernel.listener(listener).is_full() {
             return Err(ErrorKind::WouldBlock);
         }
-        let listener = *listener;
-        let id = kernel.open_client(peer, local);
+        let id = kernel.open_client(peer, local, None);
         kernel.sockets[id.0].queued = true;
         kernel.listener(listener).queue.push_back(id);
         kernel.wake_listener(listener);
@@ -250,7 +300,8 @@ impl SimNetwork {
     /// Every listener that is open, the oldest first.
     pub fn listeners(&self) -> Vec<ListenerView> {
         let kernel = self.kernel.borrow();
-        kernel.listeners.values().map(Listening::view).collect()
+        let views = kernel.listeners.values().map(|its| its.view(self.process));
+        views.collect()
     }
 
     /// Make every [`Network::dial`] to `address` fail at once with `error`: no
@@ -429,12 +480,12 @@ impl SimNetwork {
     /// but the proxy could not tell their events apart.
     pub fn epoll_wait(&self) -> Vec<(Token, Ready)> {
         let mut kernel = self.kernel.borrow_mut();
-        kernel.check_tokens();
-        let events = std::mem::take(&mut kernel.woken)
+        kernel.check_tokens(self.process);
+        let events = std::mem::take(&mut kernel.woken[self.process.0])
             .into_iter()
             .filter_map(|source| match source {
                 Source::Connection(id) => kernel.sockets[id.0].event(),
-                Source::Listener(id) => kernel.listener(id).event(),
+                Source::Listener(id) => kernel.listener(id).event(self.process),
             })
             .collect();
         kernel.check_invariants();
@@ -443,7 +494,7 @@ impl SimNetwork {
 
     /// Whether nothing woke a socket since the last [`Self::epoll_wait`].
     pub fn is_quiet(&self) -> bool {
-        self.kernel.borrow().woken.is_empty()
+        self.kernel.borrow().woken[self.process.0].is_empty()
     }
 
     /// Run `step` before every call of the proxy that can meet a change: all but the
@@ -466,6 +517,12 @@ impl SimNetwork {
         self.kernel.borrow().sockets[id.0].view()
     }
 
+    /// Whether this process holds the connection: it accepted or dialed it, and did not
+    /// close it.
+    pub fn holds(&self, id: ConnectionId) -> bool {
+        self.kernel.borrow().sockets[id.0].is_held_by(self.process)
+    }
+
     /// The connection `id`, for the proxy.
     fn stream(&self, id: ConnectionId) -> SimStream {
         SimStream {
@@ -481,10 +538,12 @@ impl SimNetwork {
         let mut kernel = self.kernel.borrow_mut();
         let listeners: Vec<_> = kernel.listeners.keys().copied().collect();
         for id in listeners {
-            kernel.close_listener(id);
+            // Its epoll is closed as well.
+            kernel.unwatch_listener(id, self.process);
+            kernel.close_listener(id, self.process);
         }
         for id in (0..kernel.sockets.len()).map(ConnectionId) {
-            if kernel.sockets[id.0].held {
+            if kernel.sockets[id.0].is_held_by(self.process) {
                 kernel.close(id);
             }
         }
@@ -512,7 +571,7 @@ impl Network for SimNetwork {
             kernel.failed_dials.push(address);
             return Err(error.into());
         }
-        let id = kernel.open(address);
+        let id = kernel.open(address, Some(self.process));
         let socket = &mut kernel.sockets[id.0];
         socket.dialed = true;
         if let Some(path) = unix_path {
@@ -535,7 +594,7 @@ impl Network for SimNetwork {
         socket.watch = Some(Watch { token, interest });
         // Epoll looks at once (`ep_insert`): what happened before is not lost.
         if socket.event().is_some() {
-            kernel.woken.push(Source::Connection(stream.id));
+            kernel.woken[self.process.0].push(Source::Connection(stream.id));
         }
         Ok(())
     }
@@ -562,7 +621,7 @@ impl Network for SimNetwork {
         let mut kernel = self.call();
         let id = ListenerId(kernel.opened_listeners);
         kernel.opened_listeners += 1;
-        let listening = Listening::new(address, kernel.backlog);
+        let listening = Listening::new(address, kernel.backlog, self.process);
         kernel.listeners.insert(id, listening);
         drop(kernel);
         Ok(SimListener {
@@ -582,19 +641,19 @@ impl Network for SimNetwork {
             return Err(error.into());
         }
         let its = kernel.listener(listener.id);
-        if its.token.is_some() {
+        if its.watches.contains_key(&self.process) {
             return Err(ErrorKind::AlreadyExists.into());
         }
-        its.token = Some(token);
+        its.watches.insert(self.process, token);
         // As for a connection: the clients that came before are not lost.
-        if its.event().is_some() {
-            kernel.woken.push(Source::Listener(listener.id));
+        if its.event(self.process).is_some() {
+            kernel.woken[self.process.0].push(Source::Listener(listener.id));
         }
         Ok(())
     }
 
     fn deregister_listener(&self, listener: &mut SimListener) -> io::Result<()> {
-        match self.call().unwatch_listener(listener.id) {
+        match self.call().unwatch_listener(listener.id, self.process) {
             Some(_) => Ok(()),
             None => Err(ErrorKind::NotFound.into()),
         }
@@ -609,6 +668,7 @@ impl Network for SimNetwork {
         };
         let socket = &mut kernel.sockets[id.0];
         socket.queued = false;
+        socket.process = Some(self.process);
         let peer = socket.peer;
         kernel.check_invariants();
         drop(kernel);
@@ -617,7 +677,8 @@ impl Network for SimNetwork {
 }
 
 /// A socket of a [`SimNetwork`] that takes connections, as the proxy holds it. Dropping
-/// it closes it, as `close(2)` does: the clients that it did not accept are reset.
+/// it closes it, as `close(2)` does: the clients that it did not accept are reset, unless
+/// another process has the socket too ([`SimNetwork::share`]).
 pub struct SimListener {
     network: SimNetwork,
     id: ListenerId,
@@ -636,7 +697,7 @@ impl Drop for SimListener {
         let Ok(mut kernel) = self.network.kernel.try_borrow_mut() else {
             return;
         };
-        kernel.close_listener(self.id);
+        kernel.close_listener(self.id, self.network.process);
         kernel.check_invariants();
     }
 }
@@ -816,15 +877,16 @@ impl Transport for SimStream {
     }
 }
 
-/// What the kernel holds: the sockets, and one epoll that watches them.
+/// What the kernel holds: the sockets, and the epoll of each process, which watch them.
 struct Kernel {
     sockets: Vec<Socket>,
     /// The listeners that are open, and how many were since the start.
     listeners: BTreeMap<ListenerId, Listening>,
     opened_listeners: usize,
     backlog: usize,
-    /// The ready list of epoll: who woke since the last `epoll_wait`, in order.
-    woken: Vec<Source>,
+    /// The ready list of the epoll of each process: who woke since its last `epoll_wait`,
+    /// in order.
+    woken: Vec<Vec<Source>>,
     send_buffer: usize,
     receive_buffer: usize,
     failing_dials: BTreeMap<SocketAddr, ErrorKind>,
@@ -842,8 +904,12 @@ enum Source {
 /// A socket that takes connections (`LISTEN`).
 struct Listening {
     address: SocketAddr,
-    /// What it is watched under. Nobody watches it for anything but clients to accept.
-    token: Option<Token>,
+    /// The processes that have it. It is closed with the last one.
+    holders: BTreeSet<ProcessId>,
+    /// What the epoll of each process watches it under. Nobody watches it for anything but
+    /// clients to accept. An epoll goes on when its process closes the socket and another
+    /// one still has it.
+    watches: BTreeMap<ProcessId, Token>,
     /// The established connections that wait for `accept(2)`, the oldest first.
     queue: VecDeque<ConnectionId>,
     backlog: usize,
@@ -859,6 +925,9 @@ struct Socket {
     phase: Phase,
     queued: bool,
     held: bool,
+    /// The one that holds it, or held it. `None` as long as no process accepted it.
+    process: Option<ProcessId>,
+    /// What the epoll of this process watches it under.
     watch: Option<Watch>,
 
     /// What the proxy read, and what it wrote.
@@ -973,18 +1042,24 @@ impl From<Mask> for Ready {
 }
 
 impl Kernel {
-    /// A connection with `peer`, before anything happened on it.
-    fn open(&mut self, peer: SocketAddr) -> ConnectionId {
+    /// A connection between `peer` and a process, before anything happened on it.
+    fn open(&mut self, peer: SocketAddr, process: Option<ProcessId>) -> ConnectionId {
         let id = ConnectionId(self.sockets.len());
-        let socket = Socket::new(peer, self.send_buffer, self.receive_buffer);
+        let socket = Socket::new(peer, process, self.send_buffer, self.receive_buffer);
         self.sockets.push(socket);
         self.check_invariants();
         id
     }
 
-    /// The connection of a client at `peer`, which connected to `local`.
-    fn open_client(&mut self, peer: SocketAddr, local: SocketAddr) -> ConnectionId {
-        let id = self.open(peer);
+    /// The connection of a client at `peer`, which connected to `local`. `process` is the
+    /// one that accepted it.
+    fn open_client(
+        &mut self,
+        peer: SocketAddr,
+        local: SocketAddr,
+        process: Option<ProcessId>,
+    ) -> ConnectionId {
+        let id = self.open(peer, process);
         let socket = &mut self.sockets[id.0];
         (socket.local, socket.phase) = (local, Phase::Established);
         id
@@ -996,28 +1071,50 @@ impl Kernel {
         its.expect("a listener stays until its socket is closed")
     }
 
-    /// Epoll hears that a client connected (`tcp_child_process`).
+    /// Every epoll that watches a listener hears that a client connected
+    /// (`tcp_child_process`).
     fn wake_listener(&mut self, id: ListenerId) {
-        let source = Source::Listener(id);
-        if self.listener(id).token.is_some() && !self.woken.contains(&source) {
-            self.woken.push(source);
+        let watching: Vec<ProcessId> = self.listener(id).watches.keys().copied().collect();
+        for process in watching {
+            self.tell(process, Source::Listener(id));
         }
         self.check_invariants();
     }
 
     /// [`Self::unwatch`] for a listener. Its queue stays.
-    fn unwatch_listener(&mut self, id: ListenerId) -> Option<Token> {
-        self.woken.retain(|woken| *woken != Source::Listener(id));
-        self.listener(id).token.take()
+    fn unwatch_listener(&mut self, id: ListenerId, process: ProcessId) -> Option<Token> {
+        self.forget(process, Source::Listener(id));
+        self.listener(id).watches.remove(&process)
     }
 
-    /// The proxy closes a listener. After [`SimNetwork::exit`] there is none.
-    fn close_listener(&mut self, id: ListenerId) {
-        self.woken.retain(|woken| *woken != Source::Listener(id));
+    /// A process closes a listener. After [`SimNetwork::exit`] it has none.
+    fn close_listener(&mut self, id: ListenerId, process: ProcessId) {
+        let Some(listening) = self.listeners.get_mut(&id) else {
+            return;
+        };
+        if !listening.holders.remove(&process) || !listening.holders.is_empty() {
+            return;
+        }
+        for process in (0..self.woken.len()).map(ProcessId) {
+            self.unwatch_listener(id, process);
+        }
         let closed = self.listeners.remove(&id);
         for id in closed.into_iter().flat_map(|listening| listening.queue) {
             self.sockets[id.0].leave_the_queue();
         }
+    }
+
+    /// Add `source` to the ready list of a process (`ep_poll_callback`).
+    fn tell(&mut self, process: ProcessId, source: Source) {
+        let woken = &mut self.woken[process.0];
+        if !woken.contains(&source) {
+            woken.push(source);
+        }
+    }
+
+    /// Take `source` out of the ready list of a process (`ep_remove`).
+    fn forget(&mut self, process: ProcessId, source: Source) {
+        self.woken[process.0].retain(|woken| *woken != source);
     }
 
     /// The proxy closes a connection.
@@ -1026,10 +1123,11 @@ impl Kernel {
         self.sockets[id.0].close();
     }
 
-    /// Epoll hears that the socket changed (`ep_poll_callback`).
+    /// Epoll hears that the socket changed.
     fn wake(&mut self, id: ConnectionId, wake: Wake) {
         self.check_invariants();
-        let Some(Watch { interest, .. }) = self.sockets[id.0].watch else {
+        let socket = &self.sockets[id.0];
+        let (Some(process), Some(Watch { interest, .. })) = (socket.process, socket.watch) else {
             return;
         };
         let asked = match wake {
@@ -1037,9 +1135,8 @@ impl Kernel {
             Wake::Writable => interest.is_writable(),
             Wake::State => true,
         };
-        let source = Source::Connection(id);
-        if asked && !self.woken.contains(&source) {
-            self.woken.push(source);
+        if asked {
+            self.tell(process, Source::Connection(id));
         }
     }
 
@@ -1056,7 +1153,9 @@ impl Kernel {
 
     /// Epoll forgets the socket, and what it had to say about it.
     fn unwatch(&mut self, id: ConnectionId) -> Option<Watch> {
-        self.woken.retain(|woken| *woken != Source::Connection(id));
+        if let Some(process) = self.sockets[id.0].process {
+            self.forget(process, Source::Connection(id));
+        }
         self.sockets[id.0].watch.take()
     }
 
@@ -1074,12 +1173,13 @@ impl Kernel {
         socket
     }
 
-    /// Every token names one socket. A proxy may share one between a connection and
-    /// the next while it replaces the first by the second, as long as it takes no
-    /// event before it is done.
-    fn check_tokens(&self) {
+    /// Every token of a process names one socket. A proxy may share one between a
+    /// connection and the next while it replaces the first by the second, as long as it
+    /// takes no event before it is done.
+    fn check_tokens(&self, process: ProcessId) {
         let mut names = BTreeMap::new();
-        for socket in &self.sockets {
+        let its_own = |socket: &&Socket| socket.process == Some(process);
+        for socket in self.sockets.iter().filter(its_own) {
             let Some(Watch { token, .. }) = socket.watch else {
                 continue;
             };
@@ -1090,9 +1190,10 @@ impl Kernel {
                 );
             }
         }
-        for Listening { token, address, .. } in self.listeners.values() {
-            if let Some(token) = *token
-                && let Some(other) = names.insert(token, *address)
+        for its in self.listeners.values() {
+            let address = its.address;
+            if let Some(token) = its.watches.get(&process).copied()
+                && let Some(other) = names.insert(token, address)
             {
                 panic!("{token:?} names the listener at {address} and the socket of {other}");
             }
@@ -1100,16 +1201,26 @@ impl Kernel {
     }
 
     fn check_invariants(&self) {
-        for source in &self.woken {
-            let watched = match source {
-                Source::Connection(id) => self.sockets[id.0].watch.is_some(),
-                Source::Listener(id) => {
-                    let its = self.listeners.get(id);
-                    its.is_some_and(|listening| listening.token.is_some())
-                }
-            };
-            debug_assert!(watched, "epoll reports {source:?}, which nobody watches");
+        for (process, woken) in self.woken.iter().enumerate() {
+            let process = ProcessId(process);
+            for source in woken {
+                let watched = match source {
+                    Source::Connection(id) => {
+                        let socket = &self.sockets[id.0];
+                        socket.is_held_by(process) && socket.watch.is_some()
+                    }
+                    Source::Listener(id) => {
+                        let its = self.listeners.get(id);
+                        its.is_some_and(|its| its.watches.contains_key(&process))
+                    }
+                };
+                debug_assert!(watched, "epoll reports {source:?}, which nobody watches");
+            }
         }
+        debug_assert!(
+            self.listeners.values().all(|its| !its.holders.is_empty()),
+            "a listener is open, and no process has it"
+        );
         let queued = self.listeners.values().flat_map(|its| &its.queue);
         debug_assert_eq!(
             queued.filter(|id| self.sockets[id.0].queued).count(),
@@ -1121,18 +1232,21 @@ impl Kernel {
 }
 
 impl Listening {
-    fn new(address: SocketAddr, backlog: usize) -> Self {
+    /// The one that `process` just opened.
+    fn new(address: SocketAddr, backlog: usize, process: ProcessId) -> Self {
         Listening {
             address,
-            token: None,
+            holders: BTreeSet::from([process]),
+            watches: BTreeMap::new(),
             queue: VecDeque::new(),
             backlog,
         }
     }
 
     /// [`Socket::event`], for a listener: `inet_csk_listen_poll` knows one thing.
-    fn event(&self) -> Option<(Token, Ready)> {
-        let token = self.token.expect("epoll only looks at what it watches");
+    fn event(&self, process: ProcessId) -> Option<(Token, Ready)> {
+        let token = self.watches.get(&process);
+        let token = *token.expect("epoll only looks at what it watches");
         (!self.queue.is_empty()).then_some((token, Ready::READABLE))
     }
 
@@ -1141,10 +1255,10 @@ impl Listening {
         self.queue.len() > self.backlog
     }
 
-    fn view(&self) -> ListenerView {
+    fn view(&self, process: ProcessId) -> ListenerView {
         ListenerView {
             address: self.address,
-            token: self.token,
+            token: self.watches.get(&process).copied(),
             queue: self.queue.iter().copied().collect(),
             is_full: self.is_full(),
         }
@@ -1153,7 +1267,12 @@ impl Listening {
 
 impl Socket {
     /// The socket of a connection with `peer`, before anything happened on it.
-    fn new(peer: SocketAddr, send_buffer: usize, receive_buffer: usize) -> Self {
+    fn new(
+        peer: SocketAddr,
+        process: Option<ProcessId>,
+        send_buffer: usize,
+        receive_buffer: usize,
+    ) -> Self {
         Socket {
             dialed: false,
             peer,
@@ -1162,6 +1281,7 @@ impl Socket {
             phase: Phase::Connecting,
             queued: false,
             held: true,
+            process,
             watch: None,
             read: 0,
             written: 0,
@@ -1179,6 +1299,10 @@ impl Socket {
             error: None,
             ending: None,
         }
+    }
+
+    fn is_held_by(&self, process: ProcessId) -> bool {
+        self.held && self.process == Some(process)
     }
 
     /// What epoll has to say about a watched socket. Nothing, when what woke it is
@@ -1583,6 +1707,95 @@ mod tests {
         assert_eq!(network.connect(client, front), refused);
         let phase = network.connection(waiting).phase;
         assert_eq!(phase, Phase::Established, "its connections outlive it");
+    }
+
+    /// Each has its own epoll, where a token names what is its own.
+    #[test]
+    fn two_processes_share_a_kernel_and_nothing_else() {
+        let first = SimNetwork::new(64, 64);
+        let second = first.another_process();
+        let (front, client) = (address(1), address(2));
+        let networks = [&first, &second];
+        let mut streams = networks.map(|network| {
+            let (id, mut stream) = network.accept(client, front);
+            network
+                .register(&mut stream, Token(1), Interest::READABLE)
+                .expect("a registration");
+            (id, stream)
+        });
+        for (nth, network) in networks.into_iter().enumerate() {
+            let other = networks[1 - nth];
+            let (id, _) = streams[nth];
+            assert!(network.holds(id) && !other.holds(id));
+            other.send(id, b"hello");
+            assert!(other.is_quiet() && other.epoll_wait().is_empty());
+            assert_eq!(network.epoll_wait(), [(Token(1), Ready::READABLE)]);
+        }
+
+        first.exit();
+        let phases = streams
+            .each_ref()
+            .map(|(id, _)| second.connection(*id).phase);
+        assert_eq!(phases, [Phase::Closed, Phase::Established]);
+        let (id, stream) = &mut streams[1];
+        first.send(*id, b", you");
+        assert_eq!(stream.raw_read(&mut [0; 64]).expect("a read"), 10);
+    }
+
+    /// As with `SO_REUSEPORT`: each worker of Sōzu opens its own.
+    #[test]
+    fn the_port_of_a_client_says_which_listener_of_an_address_it_meets() {
+        let first = SimNetwork::new(64, 64);
+        let second = first.another_process();
+        let front = address(1);
+        let listeners = [&first, &second].map(|network| network.listen(front, None));
+        let [one, other] = listeners.map(|listener| listener.expect("a listener"));
+        let client = |port| SocketAddr::from(([192, 0, 2, 9], port));
+        let queues = || {
+            let views = first.listeners().into_iter();
+            views.map(|its| its.queue.len()).collect::<Vec<_>>()
+        };
+        for port in 4000..4005 {
+            first
+                .connect(client(port), front)
+                .expect("somebody listens");
+        }
+        assert_eq!(queues(), [3, 2]);
+
+        // Nobody accepts there, and it still has its share.
+        drop(one);
+        for port in 4005..4007 {
+            second
+                .connect(client(port), front)
+                .expect("one still listens");
+        }
+        assert_eq!(queues(), [4]);
+        drop(other);
+        let refused = Err(ErrorKind::ConnectionRefused);
+        assert_eq!(first.connect(client(4007), front), refused);
+    }
+
+    /// The end of a process closes its epoll, and what other processes have stays.
+    #[test]
+    fn a_shared_listener_outlives_the_process_that_opened_it() {
+        let first = SimNetwork::new(64, 64);
+        let second = first.another_process();
+        let (front, client) = (address(1), address(2));
+        let mut listener = first.listen(front, None).expect("a listener");
+        first
+            .register_listener(&mut listener, Token(1))
+            .expect("a registration");
+        let heir = second.share(&listener);
+        first.exit();
+        let waiting = first.connect(client, front).expect("somebody has it");
+        assert!(first.is_quiet(), "its epoll is closed");
+
+        drop(listener);
+        assert!(second.connection(waiting).queued);
+        let (stream, _) = Network::accept(&second, &heir).expect("a client waits");
+        assert!(second.holds(stream.id()));
+        second.exit();
+        assert!(first.listeners().is_empty());
     }
 
     #[test]

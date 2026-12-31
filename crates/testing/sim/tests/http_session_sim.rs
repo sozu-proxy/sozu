@@ -64,7 +64,6 @@ use moonpool_sim::{
 };
 use sozu_command_lib::{
     config::{DEFAULT_MAX_CONNECTION_ATTEMPTS, ListenerBuilder},
-    logging::setup_default_logging,
     proto::command::{
         Cluster, Header, HeaderPosition, HttpListenerConfig, PathRule, RequestHttpFrontend,
         RulePosition, SocketAddress,
@@ -4529,10 +4528,6 @@ impl Workload for HttpSessions {
     }
 
     async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
-        if self.run.verbose {
-            // RUST_LOG says how much of what Sōzu logs comes with it.
-            let _ = setup_default_logging(false, "off", "sozu");
-        }
         let mut log = Vec::new();
         let mut left = self.run.steps;
         // One worker after the other. Most of what goes wrong when one ends does not need
@@ -4543,6 +4538,8 @@ impl Workload for HttpSessions {
             left -= steps;
             let mut harness = Harness::new(ctx, self.run, self.logs.is_some());
             if self.run.verbose {
+                // RUST_LOG says how much of what Sōzu logs comes with it.
+                harness.worker.log();
                 let swarm = harness.world.borrow().swarm;
                 let line = swarm.log_line(current_sim_seed(), self.run.swarm);
                 eprintln!("{line}");

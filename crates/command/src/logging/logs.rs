@@ -271,6 +271,15 @@ impl Logger {
     pub fn is_colored(&self) -> bool {
         self.inner.colored
     }
+
+    /// Put this logger in the place of the one of the thread, and take that one: a
+    /// simulation runs several processes on one thread, and each has its own.
+    pub fn swap_with_thread(&mut self) {
+        LOGGER.with_borrow_mut(|of_thread| {
+            std::mem::swap(of_thread, self);
+            LOGGER_COLORED.set(of_thread.is_colored());
+        });
+    }
 }
 
 struct LoggerBuffer(Vec<u8>);

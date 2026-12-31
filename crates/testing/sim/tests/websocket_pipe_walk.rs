@@ -175,7 +175,8 @@ struct Peer {
     tls: Option<TlsClient>,
     /// How many bytes TLS took before this head.
     sealed: usize,
-    /// It put its `close_notify` behind its records.
+    /// It puts nothing more behind its records: its `close_notify` is there, or the proxy
+    /// said that it cannot open one of them.
     closing: bool,
     /// It sent a record that nobody can open.
     damaged: bool,
@@ -332,6 +333,9 @@ impl Peer {
                     self.damaged,
                     "client {who} cannot open what it received: {error}"
                 );
+                // What it heard is the alert of the proxy, and rustls takes nothing more to
+                // send behind one.
+                self.closing = true;
                 Vec::new()
             }),
         };
