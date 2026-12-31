@@ -259,10 +259,16 @@ impl<P: LocalProviders, U: Udp, W: Worker> Stage<'_, P, U, W> {
         let Some(&line) = self.lines.get(&flow) else {
             return;
         };
-        // Another flow may have the port by now.
+        if self.backends[line.backend].is_none() {
+            return;
+        }
+        // Another flow may have the port by now: the system gives it to whom it likes.
         let mut others = self.lines.iter();
         let is_taken = others.any(|(its, at)| *at == line && self.model.is_live(*its));
-        if !is_taken && self.backends[line.backend].is_some() {
+        if is_taken {
+            // It has its number all the same, or the next ones would differ between the runtimes.
+            self.said += 1;
+        } else {
             self.answer(flow, &[LEAST]);
         }
     }
@@ -338,9 +344,8 @@ impl<P: LocalProviders, U: Udp, W: Worker> Stage<'_, P, U, W> {
             let is_whole = answer.starts_with(b"HTTP/1.1 200 ") && answer.ends_with(b"there");
             is_whole.then_some(()).ok_or("another answer".to_owned())
         };
-        let (asked, served): (Result<(), Failure>, Result<(), Failure>) =
-            future::join(asks, serves).await;
-        asked.and(served)
+        // Who is refused says why at once, and does not wait for a backend that nobody asks.
+        future::try_join(asks, serves).await.map(drop)
     }
 
     /// The worker takes in every one of `words`, and does with each what the model says.

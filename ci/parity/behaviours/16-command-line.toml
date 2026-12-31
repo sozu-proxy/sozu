@@ -8,6 +8,7 @@ tests = [
   "sozu::cli::tests::cluster_*",
   "sozu::cli::tests::parse_tags_from_string",
 ]
+core = true
 
 [[behaviour]]
 name = "Listener commands parse forwarding headers, drain timeout, interface, trusted sources and HSTS"
@@ -17,6 +18,7 @@ tests = [
   "sozu::ctl::request_builder::trusted_sources_cli_tests::*",
   "sozu::ctl::request_builder::flag_pair_tests::*",
 ]
+core = true
 
 [[behaviour]]
 name = "The help names every accepted value and no refused one"
@@ -24,10 +26,12 @@ tests = [
   "sozu::cli::tests::load_balancing_policy_help_*",
   "sozu_top_e2e::sozu_top_help_lists_every_flag",
 ]
+core = true
 
 [[behaviour]]
 name = "Frontend commands build answer frontends, header predicates and path rules"
 tests = ["sozu::ctl::request_builder::match_header_cli_tests::*"]
+core = true
 
 [[behaviour]]
 name = "A health check is changed from the configuration the main process holds"
@@ -35,6 +39,7 @@ tests = [
   "sozu::ctl::request_builder::tests::*cluster*",
   "sozu::ctl::request_builder::tests::*worker*",
 ]
+core = true
 
 [[behaviour]]
 name = "Basic-auth entries are hashed by `sozu` and refused when malformed"
@@ -43,40 +48,49 @@ tests = [
   "sozu::ctl::request_builder::tests::rejects_*",
   "sozu::ctl::tests::hash_password_*",
 ]
+core = true
 
 [[behaviour]]
 name = "`--timeout` bounds the wait for an answer, and zero disables it"
 tests = ["sozu::ctl::tests::*timeout*"]
+core = true
 
 [[behaviour]]
 name = "A header value file is opened only after every worker confirmed the feature, and never printed"
 tests = ["health_check_header_cli_e2e::*"]
+core = true
 
 [[behaviour]]
 name = "The main process accepts the arguments an older or newer one starts it with"
 tests = ["sozu::cli::tests::main_upgrade_accepts_*"]
+core = true
 
 [[behaviour]]
 name = "`sozu cluster list` shows under each worker what it has, and marks a cluster that one of them lacks"
 tests = []
 gap = "The initial state left the cell out when a worker had nothing, so the next ones moved to the left, and it compared only the workers that had the cluster. `a_worker_without_a_cluster_keeps_its_column_and_marks_the_row` and `a_frontend_is_marked_under_the_workers_that_have_it` came with the fix."
+core = true
 
 [[behaviour]]
 name = "`sozu listener list` and `sozu frontend list` write an address, a TLS version, a path, a method and a position in the words of the configuration file"
 tests = []
 gap = "The initial state wrote the inside of the program, such as `SocketAddress { ip: IpAddress { inner: Some(V4(2130706433)) }, port: 8443 }`. `a_list_is_written_in_the_words_of_the_configuration` and `a_tls_version_is_written_as_the_configuration_file_takes_it` came with the fix."
+core = true
 
 [[behaviour]]
 name = "`sozu --json metrics get` writes one JSON document and nothing else, and `--refresh` clears nothing but a terminal"
 tests = []
 gap = "The initial state wrote an escape sequence before each answer, wherever it went. `the_metrics_in_json_are_nothing_but_json`, `refreshed_metrics_hold_no_escape_sequence_outside_a_terminal` and `refreshed_metrics_take_the_place_of_the_last_ones_on_a_terminal` came with the fix."
+core = true
 
 [[behaviour]]
 name = "`sozu connection-limit show` and `sozu subnet-connection-limit show` tell the limit that each worker applies"
 tests = []
 gap = "The initial state answered that the order was applied, without the limit. `what_the_workers_answer_to_a_question_reaches_the_client` and `the_connection_limits_of_each_worker_are_shown` came with the fix."
+core = true
 
 [[behaviour]]
 name = "A command that refuses its arguments, or does not find its cluster, says what is wrong"
 tests = []
 gap = "The initial state told every such error as a choice between two arguments. `a_command_that_cannot_be_sent_says_what_is_wrong` came with the fix."
+core = true
