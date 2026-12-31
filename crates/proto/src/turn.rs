@@ -74,6 +74,10 @@ pub fn expire(session: &SharedSession, token: Token) -> AfterRun {
 /// How long a worker waits for events: until `next_deadline`, and `at_most` that
 /// long. `None` waits for an event, however long it takes.
 ///
+/// A deadline that passed since the timers were looked at ends the wait at once. The
+/// turn that follows runs them and reads the next deadline, which is ahead
+/// (`Worker::turn`), so the worker does not spin.
+///
 /// A worker that is `closing` sessions asks them again at every tick, because
 /// nothing else wakes it when their work in flight ends. One that has `work_left`
 /// polls without waiting: no event will announce that work, and the sockets still
@@ -88,9 +92,7 @@ pub fn wait(
     if work_left {
         return Some(Duration::ZERO);
     }
-    let deadline = next_deadline
-        .filter(|deadline| *deadline > now)
-        .map(|deadline| deadline - now);
+    let deadline = next_deadline.map(|deadline| deadline.saturating_duration_since(now));
     let tick = closing.then_some(CLOSING_TICK);
     [deadline, at_most, tick].into_iter().flatten().min()
 }
@@ -253,6 +255,17 @@ mod tests {
             Some(ms(300))
         );
         assert_eq!(wait(now, deadline(3000), second, false, false), second);
+
+        // A deadline that is due does not wait for the next event.
+        let later = now + ms(300);
+        assert_eq!(
+            wait(later, deadline(300), second, false, false),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            wait(later, deadline(299), None, false, false),
+            Some(Duration::ZERO)
+        );
 
         // It asks the sessions that it closes again at every tick.
         assert_eq!(wait(now, None, None, true, false), Some(CLOSING_TICK));
