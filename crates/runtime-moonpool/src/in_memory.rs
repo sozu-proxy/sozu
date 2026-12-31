@@ -32,6 +32,11 @@ impl Runtime for InMemory {
     type Network = SimNetwork;
     type Channel = Socket;
     type Handoff = FirstWorker;
+
+    fn run_aside(_name: &'static str, work: fn()) -> io::Result<()> {
+        work();
+        Ok(())
+    }
 }
 
 /// The hand-off of a worker that replaces nobody, and that nobody replaces: no listening

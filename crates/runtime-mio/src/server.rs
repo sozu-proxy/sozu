@@ -3,8 +3,10 @@
 
 use std::{
     cell::RefCell,
+    io,
     ops::{Deref, DerefMut},
     rc::Rc,
+    thread,
 };
 
 use mio::{Events, Poll, net::UnixStream};
@@ -42,6 +44,12 @@ impl Runtime for Mio {
     type Network = MioNetwork;
     type Channel = UnixStream;
     type Handoff = ScmSocket;
+
+    /// Nobody waits for the thread. The process may exit before it ends.
+    fn run_aside(name: &'static str, work: fn()) -> io::Result<()> {
+        let builder = thread::Builder::new().name(name.to_owned());
+        builder.spawn(work).map(drop)
+    }
 }
 
 /// `Server` runs a [`Worker`] on mio: it waits for the events of the sockets of the

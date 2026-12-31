@@ -9,6 +9,7 @@ Sōzu works with one main process and multiple worker processes. This allows it 
 ### Single thread, shared nothing architecture
 
 Each worker runs a single thread with an epoll based event loop. To avoid synchronization issues, every worker has a copy of the entire routing configuration. Every modification of the routing comes through configuration messages. Logging and metrics are sent by each worker individually, leaving to an external service the work of aggregating and serializing the events.
+There is one exception: a worker that gets its first HTTPS listener starts a second thread, which generates the keys of its default certificates and ends (`Runtime::run_aside`, `crates/proto/src/runtime.rs`). Generating an RSA key takes hundreds of milliseconds, during which the event loop would serve nothing. The two threads share these certificates only, and the event loop never waits for the RSA one. The main process, which forks, starts no thread for this.
 All of the listening TCP sockets are opened with the [SO_REUSEPORT](https://lwn.net/Articles/542629/) option, allowing multiple process to listen on the same address.
 
 ### Configuration

@@ -29,8 +29,9 @@ one branch inside a function, it names the branch in words.
 
 ### 2.1 The mio event loop
 
-A Sōzu worker is a single OS thread that owns one `mio::Poll` (`Server::poll`
-in `crates/runtime-mio/src/server.rs`). On Linux this is `epoll(7)`; on the BSDs and macOS it
+A Sōzu worker is a single OS thread (`doc/architecture.md` has the one, short-lived
+exception) that owns one `mio::Poll` (`Server::poll` in
+`crates/runtime-mio/src/server.rs`). On Linux this is `epoll(7)`; on the BSDs and macOS it
 is `kqueue(2)`. The worker registers every socket — listeners, frontend and
 backend sockets, the metrics socket, the command channel — with that one
 poller, then loops in `Server::run`:
