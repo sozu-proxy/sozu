@@ -140,7 +140,12 @@ pub(crate) fn counters(metrics: WorkerMetrics) -> Counters {
         for (name, metric) in metrics {
             // The pool belongs to the process, which runs other workers. The table of the
             // sessions is counted at the end of a turn, and a query comes before it.
-            let is_of_the_run = ["buffer.", "slab.", names::process::UPTIME_SECONDS];
+            let is_of_the_run = [
+                "buffer.",
+                "slab.",
+                names::process::UPTIME_SECONDS,
+                names::accept_queue::SATURATED_SECONDS,
+            ];
             if is_of_the_run.iter().any(|its| name.starts_with(its)) {
                 continue;
             }

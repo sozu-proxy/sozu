@@ -3,21 +3,24 @@
 use std::{env, net::SocketAddr};
 
 use sozu_command_lib::{
-    config::{ConfigBuilder, FileConfig, ListenerBuilder},
+    config::{BUFFERS_PER_SESSION, ConfigBuilder, FileConfig, ListenerBuilder},
     logging::{LOGGER, setup_default_logging},
     proto::command::{
-        ActivateListener, AddBackend, AddCertificate, Cluster, InitialState, ListenerType,
-        LoadBalancingParams, PathRule, ProxyProtocolConfig, RequestHttpFrontend,
-        RequestTcpFrontend, RulePosition, ServerConfig, request::RequestType,
+        ActivateListener, AddBackend, AddCertificate, CloseSessions, Cluster, DeactivateListener,
+        InitialState, ListenerType, LoadBalancingParams, PathRule, ProxyProtocolConfig,
+        QueryMaxConnectionsPerIp, QueryMaxConnectionsPerSubnet, RemoveBackend, RemoveListener,
+        ReplaceHttpFrontend, RequestHttpFrontend, RequestTcpFrontend, RulePosition, ServerConfig,
+        UpdateHttpListenerConfig, UpdateTcpListenerConfig, request::RequestType,
     },
     state::ConfigState,
 };
 
 use crate::{
     certificates::{self, Certificate},
+    changes::{Changes, Order, Rule, speaks_http},
     conversation::{Front, Refused},
-    play::{Places, SERVED, refused},
-    scenario::{Proxied, Scenario, Traffic},
+    play::{Places, SERVED, Sites, refused},
+    scenario::{Proxied, Scenario, Timeouts, Traffic},
 };
 
 /// The one of TCP.
@@ -28,33 +31,50 @@ pub fn server_config(scenario: &Scenario) -> ServerConfig {
     let file = FileConfig {
         zombie_check_interval: match &scenario.traffic {
             Traffic::Written(its) => its.looks_for_zombies,
-            Traffic::Http(_) | Traffic::Http2(_) | Traffic::Tcp(..) => None,
+            Traffic::Http(_) | Traffic::Http2(_) | Traffic::Tcp(..) | Traffic::Changed(_) => None,
+        },
+        subnet_ipv4_prefix: match &scenario.traffic {
+            Traffic::Changed(_) => Some(24),
+            _ => None,
         },
         ..FileConfig::default()
     };
     let config = ConfigBuilder::new(file, "").into_config();
-    ServerConfig::from(&config.expect("the defaults are valid"))
+    let mut config = ServerConfig::from(&config.expect("the defaults are valid"));
+    if let Traffic::Changed(Changes {
+        room: Some(room), ..
+    }) = &scenario.traffic
+    {
+        config.evict_on_queue_full = Some(room.evicts);
+        match room.is_of_buffers {
+            true => config.max_buffers = BUFFERS_PER_SESSION * room.most as u64,
+            false => config.max_connections = room.most as u64,
+        }
+        config.min_buffers = config.min_buffers.min(config.max_buffers);
+    }
+    config
 }
 
 /// What the worker is told before it starts. `inherits` says that it is given its
 /// listening socket.
 pub fn initial_state(scenario: &Scenario, places: &Places, inherits: bool) -> InitialState {
+    state(scenario, places, inherits).produce_initial_state()
+}
+
+/// The same, as the main process holds it.
+pub fn state(scenario: &Scenario, places: &Places, inherits: bool) -> ConfigState {
     let mut state = ConfigState::new();
     for order in orders(scenario, places, inherits) {
         state.dispatch(&order.into()).expect("a valid order");
     }
-    state.produce_initial_state()
+    state
 }
 
 fn orders(scenario: &Scenario, places: &Places, inherits: bool) -> Vec<RequestType> {
     let front = places.front;
-    let timeouts = scenario.timeouts;
-    let listener = |mut builder: ListenerBuilder| {
-        builder
-            .with_front_timeout(Some(timeouts.front))
-            .with_back_timeout(Some(timeouts.back))
-            .with_request_timeout(Some(timeouts.request))
-            .with_expect_proxy(scenario.traffic.is_proxied());
+    let listener = |builder| {
+        let mut builder = patient(builder, scenario.timeouts);
+        builder.with_expect_proxy(scenario.traffic.is_proxied());
         builder
     };
     let activate = |proxy: ListenerType| {
@@ -170,6 +190,131 @@ fn orders(scenario: &Scenario, places: &Places, inherits: bool) -> Vec<RequestTy
             orders.iter_mut().for_each(conversation.change);
             orders
         }
+        Traffic::Changed(changes) => {
+            let (known, ..) = changes.begin(scenario.seed);
+            let request = |order| request(order, changes, &places.sites, scenario.timeouts);
+            known.into_iter().map(request).collect()
+        }
+    }
+}
+
+fn patient(mut builder: ListenerBuilder, timeouts: Timeouts) -> ListenerBuilder {
+    builder
+        .with_front_timeout(Some(timeouts.front))
+        .with_back_timeout(Some(timeouts.back))
+        .with_request_timeout(Some(timeouts.request));
+    builder
+}
+
+/// How `order` is written for the worker.
+pub fn request(order: Order, changes: &Changes, sites: &Sites, timeouts: Timeouts) -> RequestType {
+    let front = |number: usize| sites.fronts[number].into();
+    let kind = |number: usize| match speaks_http(number) {
+        true => ListenerType::Http,
+        false => ListenerType::Tcp,
+    };
+    let cluster = |number: usize| format!("cluster-{number}");
+    let rule = |rule: Rule, its: usize| RequestHttpFrontend {
+        cluster_id: Some(cluster(its)),
+        address: front(rule.front),
+        hostname: format!("host-{}", rule.host),
+        path: PathRule::prefix(if rule.is_deep { "/deep/" } else { "/" }.to_owned()),
+        position: RulePosition::Tree.into(),
+        ..Default::default()
+    };
+    let line = |number: usize, its: usize| RequestTcpFrontend {
+        cluster_id: cluster(its),
+        address: front(number),
+        ..Default::default()
+    };
+    let name = |backend: usize| format!("backend-{backend}");
+    match order {
+        Order::AddListener(number) => {
+            let address = front(number);
+            let builder = match kind(number) {
+                ListenerType::Http => ListenerBuilder::new_http(address),
+                _ => ListenerBuilder::new_tcp(address),
+            };
+            let mut builder = patient(builder, timeouts);
+            builder.with_expect_proxy(changes.proxied);
+            match kind(number) {
+                ListenerType::Http => {
+                    RequestType::AddHttpListener(builder.to_http(None).expect("a valid listener"))
+                }
+                _ => RequestType::AddTcpListener(builder.to_tcp(None).expect("a valid listener")),
+            }
+        }
+        Order::RemoveListener(number) => RequestType::RemoveListener(RemoveListener {
+            address: front(number),
+            proxy: kind(number).into(),
+            ..Default::default()
+        }),
+        Order::Activate(number) => RequestType::ActivateListener(ActivateListener {
+            address: front(number),
+            proxy: kind(number).into(),
+            from_scm: false,
+            ..Default::default()
+        }),
+        Order::Deactivate(number) => RequestType::DeactivateListener(DeactivateListener {
+            address: front(number),
+            proxy: kind(number).into(),
+            to_scm: false,
+            ..Default::default()
+        }),
+        Order::Patch(number, patch) if speaks_http(number) => {
+            RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
+                address: front(number),
+                sozu_id_header: Some(format!("x-named-{patch}")),
+                ..Default::default()
+            })
+        }
+        Order::Patch(number, patch) => RequestType::UpdateTcpListener(UpdateTcpListenerConfig {
+            address: front(number),
+            drain_timeout_seconds: Some(if patch % 2 == 1 { timeouts.front } else { 0 }),
+            ..Default::default()
+        }),
+        Order::AddCluster(number) => RequestType::AddCluster(Cluster {
+            cluster_id: cluster(number),
+            proxy_protocol: changes
+                .proxied
+                .then_some(ProxyProtocolConfig::ExpectHeader.into()),
+            ..Default::default()
+        }),
+        Order::RemoveCluster(number) => RequestType::RemoveCluster(cluster(number)),
+        Order::AddRule(its, cluster) => RequestType::AddHttpFrontend(rule(its, cluster)),
+        Order::RemoveRule(its, cluster) => RequestType::RemoveHttpFrontend(rule(its, cluster)),
+        Order::MoveRule(its, from, to) => RequestType::ReplaceHttpFrontend(ReplaceHttpFrontend {
+            frontend: rule(its, to),
+            current_cluster_id: Some(cluster(from)),
+        }),
+        Order::AddLine(number, cluster) => RequestType::AddTcpFrontend(line(number, cluster)),
+        Order::RemoveLine(number, cluster) => RequestType::RemoveTcpFrontend(line(number, cluster)),
+        Order::AddBackend(number, backend) => RequestType::AddBackend(AddBackend {
+            cluster_id: cluster(number),
+            backend_id: name(backend),
+            address: sites.backends[backend].into(),
+            load_balancing_parameters: Some(LoadBalancingParams::default()),
+            ..Default::default()
+        }),
+        Order::RemoveBackend(number, backend) => RequestType::RemoveBackend(RemoveBackend {
+            cluster_id: cluster(number),
+            backend_id: name(backend),
+            address: sites.backends[backend].into(),
+        }),
+        Order::LimitSources(most) => RequestType::SetMaxConnectionsPerIp(most),
+        Order::LimitNetworks(most) => RequestType::SetMaxConnectionsPerSubnet(most),
+        Order::AskLimitOfSources => {
+            RequestType::QueryMaxConnectionsPerIp(QueryMaxConnectionsPerIp {})
+        }
+        Order::AskLimitOfNetworks => {
+            RequestType::QueryMaxConnectionsPerSubnet(QueryMaxConnectionsPerSubnet {})
+        }
+        Order::LimitAttempts(most) => RequestType::SetMaxConnectionAttempts(most),
+        Order::CloseSessions(number, backend) => RequestType::CloseSessions(CloseSessions {
+            cluster_id: cluster(number),
+            backend_id: backend.map(name),
+            address: None,
+        }),
     }
 }
 

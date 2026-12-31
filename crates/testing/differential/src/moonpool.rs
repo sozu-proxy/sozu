@@ -27,8 +27,8 @@ use sozu_runtime_moonpool::{MainProcess, MoonpoolNetwork, MoonpoolWorker, Story}
 use crate::{
     Places, Record, Scenario, World,
     orders::{initial_state, server_config, set_logs},
-    play::{self, play},
-    scenario::LEAST_ROOM,
+    play::{self, Sites, play},
+    scenario::{LEAST_ROOM, Traffic},
 };
 
 const WORKER: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
@@ -39,6 +39,10 @@ const PEERS: IpAddr = IpAddr::V4(CLIENTS);
 /// longer, but where a client goes silent: a connection that the worker forgets, and closes
 /// at that deadline, is stuck too.
 const PATIENCE: Duration = Duration::from_secs(50);
+
+/// The same where nothing waits for a deadline. A worker that missed an event wakes within a
+/// second all the same, and nobody would see it.
+const A_MOMENT: Duration = Duration::from_millis(200);
 
 /// How long the main process waits before it asks again whether the worker runs.
 const A_WHILE: Duration = Duration::from_millis(1);
@@ -64,6 +68,10 @@ fn run_here(scenario: &Scenario) -> (Record, Story) {
         backend: SocketAddr::new(PEERS, 8080),
         nobody: SocketAddr::new(PEERS, 8081),
         clients: CLIENTS,
+        sites: Sites {
+            fronts: std::array::from_fn(|number| SocketAddr::new(WORKER, 81 + number as u16)),
+            backends: std::array::from_fn(|number| SocketAddr::new(PEERS, 9001 + number as u16)),
+        },
     };
     let peers = SimProviders::new(world.downgrade(), PEERS);
     let its = SimProviders::new(world.downgrade(), WORKER);
@@ -84,17 +92,28 @@ fn run_here(scenario: &Scenario) -> (Record, Story) {
     let state = initial_state(scenario, &places, false);
     let worker = MoonpoolWorker::new(network, server_config(scenario), state);
     let (worker, process) = worker.expect("a worker");
-    let peers = World::new(peers, places, reset, PATIENCE);
+    let patience = match scenario.traffic {
+        Traffic::Changed(_) => A_MOMENT,
+        _ => PATIENCE,
+    };
+    let peers = World::new(peers, places, reset, patience);
     let plays = async {
         let network = Providers::network(&peers.providers).clone();
-        let backends = LocalNetworkProvider::bind(&network, &places.backend.to_string()).await;
-        let backends = backends.expect("a free address");
+        let listener = async |at: SocketAddr| {
+            let listener = LocalNetworkProvider::bind(&network, &at.to_string()).await;
+            listener.expect("a free address")
+        };
+        let backends = listener(places.backend).await;
+        let [first, second, third] = places.sites.backends;
+        let sites = [
+            listener(first).await,
+            listener(second).await,
+            listener(third).await,
+        ];
         let nobody = places.nobody.to_string();
         let _full = match scenario.has_a_backend_that_never_accepts() {
             true => Some((
-                LocalNetworkProvider::bind(&network, &nobody)
-                    .await
-                    .expect("a free address"),
+                listener(places.nobody).await,
                 LocalNetworkProvider::connect(&network, &nobody)
                     .await
                     .expect("room for one"),
@@ -102,7 +121,7 @@ fn run_here(scenario: &Scenario) -> (Record, Story) {
             false => None,
         };
         let time = Providers::time(&peers.providers).clone();
-        play(&peers, scenario, backends, Main { process, time }).await
+        play(&peers, scenario, backends, sites, Main { process, time }).await
     };
     drive(&world, future::join(plays, worker.run()))
 }

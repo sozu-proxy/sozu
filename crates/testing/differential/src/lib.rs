@@ -20,6 +20,7 @@
 mod calls;
 mod campaign;
 mod certificates;
+mod changes;
 pub mod conversation;
 pub mod mio;
 pub mod moonpool;
@@ -31,6 +32,7 @@ mod scenario;
 pub use calls::{Call, Caller, Calls, Content, Habits, Mishap, Parts, Reply, Speaks};
 pub use campaign::{Campaign, play_conversations};
 pub use certificates::{Certificate, OTHER, SERVED};
+pub use changes::Changes;
 pub use conversation::Conversation;
 use play::{Places, World};
 pub use record::{Counters, Record};

@@ -284,6 +284,6 @@ mod tests {
             assert!(nightly.contains(&line), "no `{line}` in the workflow");
             found += 1;
         }
-        assert_eq!(found, 5);
+        assert_eq!(found, 6);
     }
 }
