@@ -403,7 +403,7 @@ fn tcp_exchange(front: SocketAddr) -> TcpOutcome {
 /// port marks the backends up and the next request is served.
 ///
 /// TO SEE THIS RED: delete the `if !self.fail_open` branch of
-/// `BackendList::select_tiers` (`crates/lib/src/backends.rs`); the requests fail
+/// `BackendList::select_tiers` (`crates/proto/src/backends.rs`); the requests fail
 /// open and reach a backend.
 fn try_http_fail_closed_answers_503_until_a_backend_recovers() -> State {
     let mut setup = Setup::new("FAIL-CLOSED-HTTP", Front::Http, Some(false));
@@ -531,7 +531,7 @@ fn test_tcp_fail_closed_closes_until_a_backend_recovers() {
 /// fail-open — the request reaches a backend — and re-sending it with
 /// `false` refuses again.
 ///
-/// TO SEE THIS RED: in `Worker::add_cluster` (`crates/lib/src/server.rs`), call
+/// TO SEE THIS RED: in `Worker::add_cluster` (`crates/proto/src/server.rs`), call
 /// `set_fail_open_for_cluster` only when the cluster carries `fail_open`;
 /// the re-added cluster then keeps refusing.
 fn try_re_adding_a_cluster_toggles_fail_open() -> State {

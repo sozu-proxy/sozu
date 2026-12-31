@@ -1,8 +1,8 @@
 //! The event loop of a worker, over the network of [`crate::net`].
 //!
-//! `Worker::turn` (`crates/lib/src/server.rs`) does more: it takes orders, accepts
+//! `Worker::turn` (`crates/proto/src/server.rs`) does more: it takes orders, accepts
 //! connections and probes backends. What decides there whether a session sleeps with
-//! work to do is in [`sozu_lib::turn`], and this loop takes the same steps in the same
+//! work to do is in [`sozu_proto::turn`], and this loop takes the same steps in the same
 //! order.
 
 use std::{
@@ -21,7 +21,7 @@ use sozu_command_lib::{
     },
     ready::Ready,
 };
-use sozu_lib::{
+use sozu_proto::{
     Protocol, Token,
     clock::{self, GivenClock},
     metrics::METRICS,

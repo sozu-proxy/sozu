@@ -87,7 +87,7 @@ impl Front {
         let certificate = CertificateDer::from_pem_slice(certificate.as_bytes());
         let key = PrivateKeyDer::from_pem_slice(KEY.as_bytes()).expect("a key");
         let version = if self.is_old { &TLS12 } else { &TLS13 };
-        let provider = Arc::new(sozu_lib::crypto::default_provider());
+        let provider = Arc::new(sozu_proto::crypto::default_provider());
         let mut server = ServerConfig::builder_with_details(provider, Arc::new(Date))
             .with_protocol_versions(&[version])
             .expect("the provider has it")

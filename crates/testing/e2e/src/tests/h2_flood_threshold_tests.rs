@@ -197,7 +197,7 @@ fn try_h2_pre_response_cancels_keep_the_connection() -> State {
 /// `GOAWAY(ENHANCE_YOUR_CALM)`, and the connection keeps serving.
 ///
 /// TO SEE THIS RED: in `H2FloodDetector::record_rst_lifetime`
-/// (`crates/lib/src/protocol/mux/h2_flood_detector.rs`), drop the
+/// (`crates/proto/src/protocol/mux/h2_flood_detector.rs`), drop the
 /// streams-opened ratio from the pre-response test, and set
 /// `DEFAULT_MAX_RST_STREAM_ABUSIVE_LIFETIME` back to 50: the 51st
 /// cancel trips the cap and the probe never gets its 200.
@@ -409,7 +409,7 @@ fn try_h2_per_frame_connection_window_updates_do_not_trip() -> State {
 /// receives downloads a 16 MiB body without a `GOAWAY(ENHANCE_YOUR_CALM)`.
 ///
 /// TO SEE THIS RED: in `H2FloodDetector::record_window_update_stream0`
-/// (`crates/lib/src/protocol/mux/h2_flood_detector.rs`), count every stream-0
+/// (`crates/proto/src/protocol/mux/h2_flood_detector.rs`), count every stream-0
 /// `WINDOW_UPDATE` into the per-window counter instead of spending the
 /// credit DATA frames earn. About a thousand updates then land in a few
 /// seconds and the 101st within one window trips the configured threshold.
@@ -768,7 +768,7 @@ fn try_h2_cancels_past_the_soft_threshold_refuse_new_streams() -> State {
 ///
 /// TO SEE THIS RED: run it without the soft state — set
 /// `DEFAULT_STREAM_REFUSAL_PERCENT` to 0 in
-/// `crates/lib/src/protocol/mux/h2_flood_detector.rs`, or run it against a tree
+/// `crates/proto/src/protocol/mux/h2_flood_detector.rs`, or run it against a tree
 /// without `H2FloodDetector::refuses_new_streams`. The probe stream is then
 /// opened and answered 200 instead of refused.
 #[test]

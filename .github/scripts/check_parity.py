@@ -1921,7 +1921,7 @@ FIXTURE_SURFACES = {
             "proto Cluster.tags = 4 map<string,string>",
         ],
     ),
-    "crates/lib/src/metrics/names.rs": (
+    "crates/proto/src/metrics/names.rs": (
         """
         pub const SENT: &str = "http.sent";
         pub const LOST: &str = "http.lost";

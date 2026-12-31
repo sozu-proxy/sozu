@@ -15,7 +15,7 @@ use crate::{
 
 /// The scheduler, from the file the proxy is built from.
 #[allow(dead_code, unused_imports)]
-#[path = "../../../crates/lib/src/protocol/mux/h2_scheduler.rs"]
+#[path = "../../../crates/proto/src/protocol/mux/h2_scheduler.rs"]
 mod h2_scheduler;
 
 // What that file takes from the module it is in.

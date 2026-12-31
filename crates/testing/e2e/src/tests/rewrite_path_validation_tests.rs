@@ -16,11 +16,11 @@
 //!   serves as `/tenant-b/secret`.
 //!
 //! Every such request is now answered 400 by `Router::route_from_request`
-//! (`crates/lib/src/protocol/mux/router.rs`), counted in
+//! (`crates/proto/src/protocol/mux/router.rs`), counted in
 //! `http.rewritten_path_refused`, and reaches neither the backend nor a
 //! `Location`. A dot segment that a reading of the request path resolves out
 //! of its frontend never gets that far: the divergence check
-//! (`crates/lib/src/router/canonical_path.rs`) refuses it in the lookup, with its
+//! (`crates/proto/src/router/canonical_path.rs`) refuses it in the lookup, with its
 //! own 400 counted in `http.path_divergence`. A `#` or SP the request carries
 //! never reaches the rewrite either: the HTTP/1.1 parser answers 400 to a
 //! target holding a `#`, counted in `http.frontend.request_target_fragment`,
@@ -187,7 +187,7 @@ const DIVERGED: &[&str] = &[
 
 /// Refused over HTTP/1.1 before routing: RFC 9112 §3.2 has no fragment in a
 /// request-target, so the parser answers 400 to a target holding a `#`
-/// (`HttpContext::on_request_headers`, `crates/lib/src/protocol/kawa_h1/editor.rs`)
+/// (`HttpContext::on_request_headers`, `crates/proto/src/protocol/kawa_h1/editor.rs`)
 /// and counts it in [`FRAGMENT_COUNTER`], not in [`REFUSED_COUNTER`]. Without
 /// that refusal frontend (a) turns it into `/tenant-a/x#/../../tenant-b/secret`,
 /// which a backend that keeps the `#` in the path resolves outside
@@ -342,7 +342,7 @@ fn h1_request(front_address: SocketAddr, host: &str, path: &str) -> String {
 // =========================================================================
 
 /// To SEE THIS RED: delete the rewritten-path check that follows the HSTS
-/// hoist in `Router::route_from_request` (`crates/lib/src/protocol/mux/router.rs`).
+/// hoist in `Router::route_from_request` (`crates/proto/src/protocol/mux/router.rs`).
 /// Every [`REFUSED`] (a), (b) and (f) line and the [`REFUSED_ON_ROOT_HOST`]
 /// one are then answered 200 and the backend receives its rewritten target,
 /// and every (c) and (d) one answers 301 with the client-chosen `Location`;
@@ -352,7 +352,7 @@ fn h1_request(front_address: SocketAddr, host: &str, path: &str) -> String {
 /// `/old` and `/old?x=1` into 400s.
 /// Each counter is held to the check that refuses its lines: delete the
 /// request-target clause of `HttpContext::on_request_headers`
-/// (`crates/lib/src/protocol/kawa_h1/editor.rs`) and the [`FRAGMENT_REFUSED`] line is
+/// (`crates/proto/src/protocol/kawa_h1/editor.rs`) and the [`FRAGMENT_REFUSED`] line is
 /// still answered 400, by the rewritten-path check, but it is counted in
 /// [`REFUSED_COUNTER`] and no longer in [`FRAGMENT_COUNTER`], so both counter
 /// comparisons fail. Make `Decoding::writes` keep `%2F` and `%5C` encoded,
@@ -360,10 +360,10 @@ fn h1_request(front_address: SocketAddr, host: &str, path: &str) -> String {
 /// `stage == Stage::AsSent` (`crates/kawa/src/protocol/path.rs`) and, in a
 /// debug build, the worker panics on `/files/..%2Ffiles/x`: the
 /// `debug_assert!` that ends `Router::refuse_divergent_path`
-/// (`crates/lib/src/router/canonical_path.rs`), which asserts that the check made
+/// (`crates/proto/src/router/canonical_path.rs`), which asserts that the check made
 /// between one and `MAX_CHECK_LOOKUPS` lookups, fails, and every request
 /// after it goes unanswered. Make
-/// `separator_len` (`crates/lib/src/protocol/mux/router.rs`) count `/` alone and the
+/// `separator_len` (`crates/proto/src/protocol/mux/router.rs`) count `/` alone and the
 /// six (a) lines that come back through `%2f`, `\` or `%5c` are answered 200
 /// and reach the backend.
 fn try_rewritten_path_is_validated_h1() -> State {
@@ -578,7 +578,7 @@ pub(super) fn collect_until_ended(tls: &mut impl Read, ids: &[u32]) -> Vec<(u8, 
 fn try_rewritten_path_is_validated_h2() -> State {
     /// The stream whose `:path` carries SP. RFC 9113 §8.3.1 makes `:path` an
     /// RFC 3986 `path-absolute [ "?" query ]`, which holds none, so the
-    /// `:path` check of `pkawa::handle_header` (`crates/lib/src/protocol/mux/pkawa.rs`)
+    /// `:path` check of `pkawa::handle_header` (`crates/proto/src/protocol/mux/pkawa.rs`)
     /// resets the stream with `PROTOCOL_ERROR` before routing and counts it in
     /// [`INVALID_PATH_COUNTER`]: it gets no status, is not counted in
     /// [`REFUSED_COUNTER`] and reaches no backend. It is sent last, once every
@@ -587,7 +587,7 @@ fn try_rewritten_path_is_validated_h2() -> State {
     /// stream; the SP rows of that check byte by byte, the query included,
     /// are the unit table
     /// `a_rewritten_path_must_be_absolute_with_no_dot_segment_and_no_forbidden_byte`
-    /// (`crates/lib/src/protocol/mux/router.rs`).
+    /// (`crates/proto/src/protocol/mux/router.rs`).
     const SP_PATH: &str = "/strip/a b";
 
     let (mut worker, front_port, _) = setup_h2_listener_only("REWRITE-PATH-H2");

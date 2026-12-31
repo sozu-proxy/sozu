@@ -13,7 +13,7 @@
 //! too long for Sōzu to hold whole. So the socket buffers are small, and
 //! several clients ask for pages of different sizes.
 //!
-//! `Mux::client_stopped_reading` (`crates/lib/src/protocol/mux/mod.rs`) says
+//! `Mux::client_stopped_reading` (`crates/proto/src/protocol/mux/mod.rs`) says
 //! which client that is. That a client which still reads is kept, however
 //! slowly it does, is shown by the unit tests next to it: here it would depend
 //! on the load of the host. The last test shows what a soft stop owes to a
@@ -314,8 +314,8 @@ fn try_clients_that_stopped_reading(
 ///
 /// TO SEE THIS RED: drop the `client_stopped_reading` close from the
 /// `should_write` tail of `Mux::timeout_inner`
-/// (`crates/lib/src/protocol/mux/mod.rs`), or, over HTTP/1.1, make
-/// `ConnectionH1::reads_ahead` (`crates/lib/src/protocol/mux/h1.rs`) answer
+/// (`crates/proto/src/protocol/mux/mod.rs`), or, over HTTP/1.1, make
+/// `ConnectionH1::reads_ahead` (`crates/proto/src/protocol/mux/h1.rs`) answer
 /// `false`.
 fn front_timeout_closes_a_client_that_stopped_reading(protocol: Protocol) {
     let state = repeat_until_error_or(3, "front_timeout: a client that stopped reading", || {
@@ -393,7 +393,7 @@ fn try_requests_that_end_behind_their_response(protocol: Protocol) -> State {
 /// armed another one.
 ///
 /// TO SEE THIS RED: drop the `bound_client_that_holds_output` call from
-/// `Mux::ready` (`crates/lib/src/protocol/mux/mod.rs`).
+/// `Mux::ready` (`crates/proto/src/protocol/mux/mod.rs`).
 fn front_timeout_closes_a_client_whose_request_ends_late(protocol: Protocol) {
     let state = repeat_until_error_or(3, "front_timeout: a request that ends late", || {
         try_requests_that_end_behind_their_response(protocol)

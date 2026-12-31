@@ -133,7 +133,7 @@ fn try_heads_that_never_end(protocol: Protocol) -> State {
 /// and its connection closed.
 ///
 /// TO SEE THIS RED: make `ConnectionH1::awaits_head`
-/// (`crates/lib/src/protocol/mux/h1.rs`) answer false. For [`Rank::Later`]
+/// (`crates/proto/src/protocol/mux/h1.rs`) answer false. For [`Rank::Later`]
 /// alone, make `between_requests` false in `ConnectionH1::handle_read`; for
 /// [`Rank::Pipelined`] alone, arm the timeout for an `Idle` stream too in
 /// `ConnectionH1::poll_write_target`.
@@ -160,9 +160,9 @@ fn test_a_tls_h1_request_head_that_never_ends_is_answered_408() {
 ///
 /// TO SEE THIS RED: give the frontend `request_timeout` instead of
 /// `configured_frontend_timeout` on the first link of a request, in
-/// `Mux::ready_inner` (`crates/lib/src/protocol/mux/mod.rs`), or drop
+/// `Mux::ready_inner` (`crates/proto/src/protocol/mux/mod.rs`), or drop
 /// `!stream.front.is_main_phase()` from `ConnectionH1::awaits_head`
-/// (`crates/lib/src/protocol/mux/h1.rs`).
+/// (`crates/proto/src/protocol/mux/h1.rs`).
 #[test]
 fn test_a_request_body_may_take_longer_than_both_timeouts() {
     const FRONT_TIMEOUT: u32 = 3;

@@ -163,8 +163,8 @@ is recorded here so the next person does not re-derive it.
   `save_http_status_metric`, `handle_connection_result` and the whole
   `kawa_h1::diagnostics` module were unreachable in **any** binary: no
   session state machine had a variant holding one — `HttpStateMachine` is
-  `Expect | Mux | WebSocket` (`crates/lib/src/http.rs`) and `HttpsStateMachine`
-  is `Expect | Handshake | Mux | WebSocket` (`crates/lib/src/https.rs`) — and
+  `Expect | Mux | WebSocket` (`crates/proto/src/http.rs`) and `HttpsStateMachine`
+  is `Expect | Handshake | Mux | WebSocket` (`crates/proto/src/https.rs`) — and
   `Http::new` had zero code callers under either module spelling
   (`crate::protocol::kawa_h1::` and the `crate::protocol::http::`
   re-export). That was measured, not inferred: an unconditional
@@ -238,7 +238,7 @@ is recorded here so the next person does not re-derive it.
   Second worked example, taking the other branch of cost 1 below:
   `tests::socket_log_context_tests::test_tls_socket_log_peer_is_the_advertised_client`
   pins the `peer=` slot of a `SOCKET` line on the same kind of frontend.
-  Every `log_socket_context!` expansion in `crates/lib/src/socket.rs` is an
+  Every `log_socket_context!` expansion in `crates/proto/src/socket.rs` is an
   `error!`, and each needs an abnormal condition, so a healthy TLS
   session emits no `SOCKET` line at ANY level and raising one cannot
   help. That test therefore stays at plain `"error"` and provokes
@@ -285,7 +285,7 @@ is recorded here so the next person does not re-derive it.
      is the worker thread's thread-local teardown, so read the capture
      only after `Worker::wait_for_server_stop`, which joins it.
   4. *Not the UDP drain.* Do **not** reuse `capture_test_logs_at_level`
-     (`crates/lib/src/lib.rs`): it drains only once the run has finished
+     (`crates/proto/src/lib.rs`): it drains only once the run has finished
      and so depends on the kernel socket buffer having held every
      datagram — true for the handful of lines a unit test emits, false
      under an H2 conversation at `trace`. It drops lines silently and
@@ -358,7 +358,7 @@ gives a soft stop with one idle keep-alive session 300 ms
 the raw time until the worker thread was joined, and failed on a loaded host.
 In 1100 stops measured on 2026-12-29, the worker closed the session on the
 turn that read the order every time, so no stop waited for a 100 ms turn
-(`CLOSING_TICK`, `crates/lib/src/turn.rs`). The time went to about 40 ms of
+(`CLOSING_TICK`, `crates/proto/src/turn.rs`). The time went to about 40 ms of
 CPU work after the stop, and to the wait for a CPU to do it: both ends of the
 command channel erase two buffers of 1 MB when they are dropped, byte by byte
 in a build without optimization. The clock now stops when the worker has
@@ -401,7 +401,7 @@ That question has no negative space: a plain 200 answers yes whenever the
 digits happen to sit side by side anywhere in the field block, and one
 header guarantees they eventually will. Every Sōzu response carries
 `Sozu-Id`, the session's 26-character Crockford base-32 ULID
-(`HttpContext::on_response_headers`, `crates/lib/src/protocol/kawa_h1/editor.rs`),
+(`HttpContext::on_response_headers`, `crates/proto/src/protocol/kawa_h1/editor.rs`),
 whose alphabet is `0-9A-Z`-minus-`ILOU` and which the encoder writes as plain ASCII — a
 captured example is `01M2Z5AGKTYKJM9MFQY89EJMJ9`. Any given 3-digit
 needle hits about once in 1400 ULIDs. The first ten characters are the

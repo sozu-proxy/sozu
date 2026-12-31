@@ -510,7 +510,7 @@ fn h2_post_with_trailers_as_seen_by_h1_backend(name: &str, trailers: &[(&[u8], &
 /// lenient one desynchronizes the keep-alive connection.
 ///
 /// TO SEE THIS RED: remove the `end_body` `Flags` block `handle_trailer`
-/// (`crates/lib/src/protocol/mux/pkawa.rs`) pushes before the trailer fields.
+/// (`crates/proto/src/protocol/mux/pkawa.rs`) pushes before the trailer fields.
 fn try_h2_request_trailers_follow_last_chunk_h1_backend() -> State {
     let cases: [(&str, &[(&[u8], &[u8])], &str); 2] = [
         (
@@ -558,7 +558,7 @@ fn test_h2_request_trailers_follow_last_chunk_h1_backend() {
 /// neither routed nor checked (CWE-444). It stays out, and the others arrive.
 ///
 /// TO SEE THIS RED: drop the `reads_as_request_line` check from the decode
-/// closure of `handle_trailer` (`crates/lib/src/protocol/mux/pkawa.rs`).
+/// closure of `handle_trailer` (`crates/proto/src/protocol/mux/pkawa.rs`).
 fn try_h2_request_trailers_hold_no_request_line_h1_backend() -> State {
     let name = "H2-TRAILER-REQUEST-LINE-H1";
     let received = h2_post_with_trailers_as_seen_by_h1_backend(
@@ -1024,7 +1024,7 @@ fn drain_backend(backend: &mut SyncBackend) -> String {
 /// (RFC 9110 §6.5.1).
 ///
 /// TO SEE THIS RED: make `ConnectionH1::drop_length_framed_trailers`
-/// (`crates/lib/src/protocol/mux/h1.rs`) return `false` without touching the block
+/// (`crates/proto/src/protocol/mux/h1.rs`) return `false` without touching the block
 /// queue.
 fn try_h2_length_framed_request_trailers_keep_h1_backend_framing() -> State {
     let (mut worker, mut backend, front_port) =
@@ -1117,7 +1117,7 @@ fn test_h2_length_framed_request_trailers_keep_h1_backend_framing() {
 // CONNECT is refused (RFC 9113 §8.5)
 // ============================================================================
 
-/// The reason `handle_header` (`crates/lib/src/protocol/mux/pkawa.rs`) counts a
+/// The reason `handle_header` (`crates/proto/src/protocol/mux/pkawa.rs`) counts a
 /// refused CONNECT under.
 const CONNECT_COUNTER: &str = "h2.headers.rejected.connect_method";
 
@@ -1154,7 +1154,7 @@ fn backend_stays_silent(backend: &mut SyncBackend) -> bool {
 /// `RejectReason::ConnectMethod`.
 /// The two CONNECT with four pseudo-headers are then no longer reset: the
 /// CONNECT clause of `HttpContext::on_request_headers`
-/// (`crates/lib/src/protocol/kawa_h1/editor.rs`), which runs as the decoder's
+/// (`crates/proto/src/protocol/kawa_h1/editor.rs`), which runs as the decoder's
 /// callback, errors them and they are answered 503. Delete that clause too,
 /// which is the code before this change, and each opens a backend connection
 /// that carries `CONNECT / HTTP/1.1`. Either way the counter stays at 0: the
@@ -1366,7 +1366,7 @@ fn test_h2_repeated_content_length_reaches_an_h1_backend_once() {
 /// through.
 ///
 /// TO SEE THIS RED: let `ConnectionH2::content_length_exempt`
-/// (`crates/lib/src/protocol/mux/h2.rs`) return true for a 1xx status on the
+/// (`crates/proto/src/protocol/mux/h2.rs`) return true for a 1xx status on the
 /// server side too. The backend then reads `GET /hidden` behind each of the
 /// two long bodies, and no stream is reset.
 fn try_h2_interim_response_keeps_the_request_content_length_check() -> State {
@@ -1721,7 +1721,7 @@ fn test_a_205_with_content_from_an_h2_backend_closes_the_h1_client() {
 /// and no trailer section between them.
 ///
 /// TO SEE THIS RED: make `ConnectionH1::drop_bodiless_response_framing`
-/// (`crates/lib/src/protocol/mux/h1.rs`) return `false` without touching the block
+/// (`crates/proto/src/protocol/mux/h1.rs`) return `false` without touching the block
 /// queue.
 fn try_h2_bodiless_response_trailers_keep_h1_client_framing(method: &str, status: &str) -> State {
     let (mut worker, backend, mut h1_backend, front_addr) =
@@ -1792,7 +1792,7 @@ fn test_h2_bodiless_response_trailers_keep_h1_client_framing() {
 /// response starts right after it.
 ///
 /// TO SEE THIS RED: drop the `no_body` guard of the chunked upgrade in
-/// `pkawa::handle_header` (`crates/lib/src/protocol/mux/pkawa.rs`).
+/// `pkawa::handle_header` (`crates/proto/src/protocol/mux/pkawa.rs`).
 fn try_h2_bodiless_response_head_has_no_transfer_encoding(method: &str, status: &str) -> State {
     let (mut worker, backend, mut h1_backend, front_addr) =
         setup_h1_front_with_raw_h2_backend(&format!("H2-BODILESS-NO-TE-H1-{method}-{status}"));
@@ -2141,7 +2141,7 @@ fn test_h2_bodiless_response_ends_the_h2_client_stream() {
 ///
 /// TO SEE THIS RED: as for `try_h2_bodiless_response_ends_the_h2_client_stream`;
 /// the backend's trailer HEADERS then hits the closed-stream check of
-/// `ConnectionH2::handle_read` (`crates/lib/src/protocol/mux/h2.rs`), which sends
+/// `ConnectionH2::handle_read` (`crates/proto/src/protocol/mux/h2.rs`), which sends
 /// GOAWAY(STREAM_CLOSED).
 fn try_h2_bodiless_response_end_keeps_the_backend_connection(
     method: &str,
@@ -2234,7 +2234,7 @@ fn test_h2_bodiless_response_end_keeps_the_backend_connection() {
 /// DATA ending it, with no reset.
 ///
 /// TO SEE THIS RED: drop the 1xx from the statuses
-/// `pkawa::handle_header` (`crates/lib/src/protocol/mux/pkawa.rs`) marks complete
+/// `pkawa::handle_header` (`crates/proto/src/protocol/mux/pkawa.rs`) marks complete
 /// at their head: the `103` is framed chunked, the H1 client never reads the
 /// `200` and the H2 client stream is reset.
 fn try_h2_backend_interim_response_reaches_the_client(h2_client: bool) -> State {
@@ -2323,7 +2323,7 @@ fn test_h2_backend_interim_response_reaches_the_client() {
 /// whatever the connection carries then.
 ///
 /// TO SEE THIS RED: drop `BackendResponseContent::Premature`
-/// (`crates/lib/src/protocol/mux/h2.rs`): the H2 client gets a stream that ends
+/// (`crates/proto/src/protocol/mux/h2.rs`): the H2 client gets a stream that ends
 /// without a final head, and the H1 client reads the DATA where it expects
 /// the head.
 fn try_h2_backend_data_before_the_final_head_is_a_502(
@@ -2489,7 +2489,7 @@ fn test_h2_backend_101_is_a_bad_gateway() {
 /// for HEAD, so this row pins that it does not reach other responses.
 ///
 /// TO SEE THIS RED: drop the HEAD case from the END_STREAM `content-length`
-/// exemption of `pkawa::handle_header` (`crates/lib/src/protocol/mux/pkawa.rs`), and
+/// exemption of `pkawa::handle_header` (`crates/proto/src/protocol/mux/pkawa.rs`), and
 /// the client gets a 502 (`length` rows); or from the exclusions of its
 /// `Content-Length: 0` injection, and `content-length: 0` is added (other
 /// rows); or exempt every response from that check, and the `get` row
@@ -2684,7 +2684,7 @@ struct BodilessDataCase {
 /// dropped there.
 ///
 /// TO SEE THIS RED: make `ConnectionH2::backend_response_content`
-/// (`crates/lib/src/protocol/mux/h2.rs`) return `BackendResponseContent::Forwarded`
+/// (`crates/proto/src/protocol/mux/h2.rs`) return `BackendResponseContent::Forwarded`
 /// for a 204 and a 304 (their rows) or for a response to HEAD (its rows):
 /// `hello` then reaches the client before the next response.
 fn try_h2_bodiless_response_data_never_reaches_h1_client(case: &BodilessDataCase) -> State {

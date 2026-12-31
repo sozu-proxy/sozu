@@ -7,7 +7,7 @@
 //! points at.
 //!
 //! No Sōzu type is involved: this is the sequence `H1Shell::writable`
-//! (`crates/lib/src/protocol/mux/h1.rs`) runs, reduced to the kawa calls, with the
+//! (`crates/proto/src/protocol/mux/h1.rs`) runs, reduced to the kawa calls, with the
 //! socket replaced by a closure that says how many bytes one write accepted.
 //! Every case compares the bytes that left through partial writes with the
 //! bytes one uncut write produces, so a silent relocation bug fails as loudly

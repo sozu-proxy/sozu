@@ -167,7 +167,7 @@ impl<W: Write> Drop for BufWriter<W> {
 mod tests {
     //! `MultiLineWriter::write` must never index past its own buffer. The
     //! `file://` logger backend (`crates/command/src/logging/logs.rs`) and
-    //! `MetricsWriter` (`crates/lib/src/metrics/writer.rs`) both wrap one of these
+    //! `MetricsWriter` (`crates/proto/src/metrics/writer.rs`) both wrap one of these
     //! around network-influenced records, so a record larger than the 4096-byte
     //! capacity is reachable from traffic — and it panics in RELEASE, where a
     //! slice index is not a `debug_assert!`.

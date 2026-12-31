@@ -5,7 +5,7 @@
 //! went away, as with `sozu | logger` or a supervisor's log pipeline once the
 //! reader restarts. Three bare prints sat on paths a client reaches:
 //!
-//! - `ConnectionH1::handle_read` (`crates/lib/src/protocol/mux/h1.rs`), in its
+//! - `ConnectionH1::handle_read` (`crates/proto/src/protocol/mux/h1.rs`), in its
 //!   "Unexpected malformed request" branch, called `kawa::debug_kawa` for a
 //!   request without a `Host`: an 18-byte request stopped the worker;
 //! - `ConfigState::write_initial_state_to_file` (`crates/command/src/state.rs`)

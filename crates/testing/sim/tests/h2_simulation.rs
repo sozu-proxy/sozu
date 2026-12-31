@@ -1,5 +1,5 @@
 //! Deterministic simulation of the sans-io H2 core
-//! (`sozu_lib::protocol::mux::ConnectionH2`) driven by the [moonpool-sim]
+//! (`sozu_proto::protocol::mux::ConnectionH2`) driven by the [moonpool-sim]
 //! engine, on the pattern [`udp_simulation.rs`] and [`tcp_preread_sim.rs`]
 //! established (`doc/testing.md`, "Recipe: adding a simulator over another
 //! sans-io core"). This is step C4 of the `poll_timeout` series
@@ -40,7 +40,7 @@
 //! bytes the core emitted, on `ConnectionH2::poll_timeout`, or on
 //! `ConnectionH2::stream_count`.
 //!
-//! `crates/lib/` stays async-free — this crate is the only async home for the
+//! `crates/proto/` stays async-free — this crate is the only async home for the
 //! simulation, and nothing links it.
 //!
 //! # The determinism premise, measured
@@ -48,7 +48,7 @@
 //! A simulator over a core that still reads the host clock is *vacuously*
 //! deterministic — trap #1 of the four [`metrics_lease_sim.rs`] names. The
 //! premise here is that the H2 core takes **no** clock sample, and a test holds
-//! it: `h2.rs` is in neither of the clock lists of `crates/lib/tests/sans_io.rs`,
+//! it: `h2.rs` is in neither of the clock lists of `crates/proto/tests/sans_io.rs`,
 //! no more than `h2_drain.rs`, `h2_stream_table.rs` and `h2_flood_detector.rs`.
 //! `ConnectionH2::new` is given the time, and every later decision reads
 //! `ConnectionH2::now`, mirrored from [`Context::now`] at each public entry
@@ -78,7 +78,7 @@
 //!    is built from `Context::now_wall_ms` and `Context::request_id_rng`, both
 //!    supplied by [`H2Harness`]; before that it came from `rusty_ulid`'s own
 //!    `unix_epoch_ms()` and `rand::rng()`, two host reaches no sweep of
-//!    `crates/lib/src/protocol/mux/` for `Instant::now` / `SystemTime::now` / `rand`
+//!    `crates/proto/src/protocol/mux/` for `Instant::now` / `SystemTime::now` / `rand`
 //!    could see (issue #1338, Q8).
 //!
 //! 2. **The wheel's earliness window is not an expiry**
@@ -145,7 +145,7 @@
 //! # Why the adapter's half of the timer is out of scope
 //!
 //! `Mux` — the `SessionState` adapter that owns the `TimeoutContainer` — reads
-//! the worker's clock (`sozu_lib::clock`) in `ready_inner` and `timeout_inner`,
+//! the worker's clock (`sozu_proto::clock`) in `ready_inner` and `timeout_inner`,
 //! and `crate::timer`'s `Timer::poll` derives its target tick from it too. This
 //! harness has no `Mux`: it drives the core, and gives it the time. The adapter's
 //! re-validation is already covered by `mux/mod.rs`'s own tests; what property 2
@@ -203,12 +203,12 @@
 //! # Wire encoding is hand-rolled on purpose
 //!
 //! The frame encoder and decoder below are written from RFC 9113 §4/§6 and RFC
-//! 7541 §6, NOT built on `sozu_lib::protocol::mux::parser` (which is public and
+//! 7541 §6, NOT built on `sozu_proto::protocol::mux::parser` (which is public and
 //! would have served). Feeding the core bytes produced by its own parser's
 //! inverse, and then reading its answers back through that same parser, makes
 //! the oracle a function of the code under test — the third of the four traps
 //! [`metrics_lease_sim.rs`] names. [`tcp_preread_sim.rs`] hand-rolls its
-//! ClientHello encoder for the same reason. The only values shared with `crates/lib/`
+//! ClientHello encoder for the same reason. The only values shared with `crates/proto/`
 //! are RFC-assigned wire constants (frame type bytes, flag bits, error codes),
 //! which are properties of HTTP/2 rather than of Sōzu.
 //!
@@ -216,9 +216,9 @@
 //! [`udp_simulation.rs`]: udp_simulation.rs
 //! [`tcp_preread_sim.rs`]: tcp_preread_sim.rs
 //! [`metrics_lease_sim.rs`]: metrics_lease_sim.rs
-//! [`ConnectionH2`]: sozu_lib::protocol::mux::ConnectionH2
-//! [`SocketHandler`]: sozu_lib::socket::SocketHandler
-//! [`Context::now`]: sozu_lib::protocol::mux::Context::now
+//! [`ConnectionH2`]: sozu_proto::protocol::mux::ConnectionH2
+//! [`SocketHandler`]: sozu_proto::socket::SocketHandler
+//! [`Context::now`]: sozu_proto::protocol::mux::Context::now
 
 use std::{
     cell::RefCell,
@@ -236,8 +236,8 @@ use moonpool_sim::{
 use rand::{SeedableRng, rngs::StdRng};
 use rusty_ulid::Ulid;
 use sozu_command_lib::{logging::CachedTags, ready::Ready};
-use sozu_lib::{
-    FrontendFromRequestError, L7ListenerHandler, ListenerHandler, Protocol, Readiness,
+use sozu_proto::{
+    FrontendFromRequestError, L7ListenerHandler, ListenerHandler, Protocol, Readiness, Token,
     pool::Pool,
     protocol::{
         http::{answers::HttpAnswers, parser::Method},
@@ -250,7 +250,6 @@ use sozu_lib::{
     },
     router::{RequestHeaders, RouteResult},
     socket::SocketResult,
-    testing::Token,
 };
 use sozu_sim::{
     Campaign, Grammar, align_seed_base, campaign_seeds, env_u64, inclusive_seed, parse_u64,
@@ -2598,7 +2597,7 @@ fn h2_campaign_reserves_one_inclusive_seed_per_four() {
 }
 
 /// The hand-rolled encoder and decoder are each other's inverse, and neither
-/// touches `sozu_lib::protocol::mux::parser`. A round-trip guard here is what
+/// touches `sozu_proto::protocol::mux::parser`. A round-trip guard here is what
 /// keeps the oracle trustworthy: every assertion above reads frames through
 /// [`decode_frames`].
 #[test]
@@ -2754,7 +2753,7 @@ impl HpackRng {
 /// boundaries, and every pump reads a seed-chosen 1 to 17 octets at a time.
 ///
 /// The oracle is the wire and the client's own model, written from RFC 7541
-/// and sharing no code with `sozu_lib::protocol::mux::hpack`. A table that
+/// and sharing no code with `sozu_proto::protocol::mux::hpack`. A table that
 /// drifted would make a reference resolve to another entry — a `:path`
 /// without its leading `/`, a missing or duplicated pseudo-header, which the
 /// core refuses with RST_STREAM — or to no entry at all, which is a GOAWAY

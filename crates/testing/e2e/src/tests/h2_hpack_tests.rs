@@ -54,7 +54,7 @@ const H2_ERROR_COMPRESSION_ERROR: u32 = 0x9;
 const SETTINGS_HEADER_TABLE_SIZE: u16 = 0x1;
 
 /// The `SETTINGS_MAX_HEADER_LIST_SIZE` Sōzu advertises
-/// (`MAX_HEADER_LIST_SIZE`, `crates/lib/src/protocol/mux/h2.rs`).
+/// (`MAX_HEADER_LIST_SIZE`, `crates/proto/src/protocol/mux/h2.rs`).
 const MAX_HEADER_LIST_SIZE: usize = 65_536;
 
 /// Per-field overhead of RFC 9113 §6.5.2 and RFC 7541 §4.1.
@@ -605,7 +605,7 @@ fn test_h2_hpack_header_list_at_the_limit() {
 ///
 /// TO SEE THIS RED: delete `settings_max_header_list_size` from the
 /// `local_settings` of `ConnectionH2::new`
-/// (`crates/lib/src/protocol/mux/h2.rs`): both connections then read 65536.
+/// (`crates/proto/src/protocol/mux/h2.rs`): both connections then read 65536.
 fn try_h2_hpack_header_list_limit_is_announced() -> State {
     const LOWERED: u32 = 4096;
     let (mut worker, backends, front_port) = setup_h2_test("H2-HPACK-ANNOUNCED", 1);

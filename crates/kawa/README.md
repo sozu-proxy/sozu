@@ -7,7 +7,7 @@ Kawa ships the parser and the converter of HTTP/1.1, and what an intermediary do
 `Upgrade` and the trailers of a message (`kawa::h1`). For HTTP/2 it ships the converter, reads and
 writes the frames and the HPACK field blocks, and reads the head, the body and the trailers of a
 message (`kawa::h2`). The state of an HTTP/2 connection and of its streams is part of Sōzu, in
-[`crates/lib/src/protocol/mux`](https://github.com/sozu-proxy/sozu/tree/main/crates/lib/src/protocol/mux).
+[`crates/proto/src/protocol/mux`](https://github.com/sozu-proxy/sozu/tree/main/crates/proto/src/protocol/mux).
 
 ## Example
 

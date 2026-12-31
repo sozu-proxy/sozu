@@ -573,7 +573,7 @@ fn e2e_session_tls_client_fin_not_truncated() {
 //
 // We therefore keep a narrow placeholder smoke that is `#[ignore]`d by
 // default. The full "backend transitions to Disconnecting" assertion is
-// deferred to a white-box unit test inside `crates/lib/src/protocol/mux/h2.rs`.
+// deferred to a white-box unit test inside `crates/proto/src/protocol/mux/h2.rs`.
 
 fn try_e2e_session_stream_id_exhaustion_graceful() -> State {
     let (mut worker, mut backend, front_port, _) = setup_h2_backend_cluster("E2E-SESSION-FIX22");

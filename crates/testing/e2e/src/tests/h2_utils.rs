@@ -1502,7 +1502,7 @@ pub(crate) fn contains_headers_response(frames: &[(u8, u8, u32, Vec<u8>)]) -> bo
 /// `H2BlockConverter::emit_pending_size_update_if_new_block`
 /// (`crates/kawa/src/protocol/h2/converter.rs`), armed by
 /// `ConnectionH2::handle_settings_frame`
-/// (`crates/lib/src/protocol/mux/h2.rs`), prepends a `001xxxxx` update when a
+/// (`crates/proto/src/protocol/mux/h2.rs`), prepends a `001xxxxx` update when a
 /// peer changes `SETTINGS_HEADER_TABLE_SIZE`, and three e2e call sites do
 /// send one — `try_h2_hpack_table_size_zero`
 /// (`crates/testing/e2e/src/tests/h2_security_tests.rs`) with value 0, and
@@ -1559,7 +1559,7 @@ pub(crate) fn decode_status(payload: &[u8]) -> Option<u16> {
 ///
 /// A byte scan cannot do this job, and three copies of one used to try.
 /// Every Sōzu response carries a `Sozu-Id` correlation header
-/// (`HttpContext::on_response_headers`, `crates/lib/src/protocol/kawa_h1/editor.rs`)
+/// (`HttpContext::on_response_headers`, `crates/proto/src/protocol/kawa_h1/editor.rs`)
 /// holding the session's
 /// 26-character Crockford base-32 ULID, written with the Huffman bit
 /// clear, so it reaches the field block as plain ASCII over an alphabet

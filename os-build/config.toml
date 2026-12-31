@@ -201,7 +201,7 @@ address = "0.0.0.0:80"
 # public_address = "1.2.3.4:80"
 
 # For details about custom HTTP answers, see `doc/configure.md`,
-# and for defaults, check out `crates/lib/src/protocol/kawa_h1/answers.rs`
+# and for defaults, check out `crates/proto/src/protocol/kawa_h1/answers.rs`
 # a 301 response is sent when a frontend, or the `https_redirect` of its cluster,
 # redirects a request permanently
 # answer_301 = "/absolute/path/to/custom_301.http"
@@ -256,7 +256,7 @@ address = "0.0.0.0:443"
 # public_address = "1.2.3.4:80"
 
 # For details about custom HTTP answers, see `doc/configure.md`,
-# and for defaults, check out `crates/lib/src/protocol/kawa_h1/answers.rs`
+# and for defaults, check out `crates/proto/src/protocol/kawa_h1/answers.rs`
 # a 301 response is sent when a frontend, or the `https_redirect` of its cluster,
 # redirects a request permanently
 # answer_301 = "/absolute/path/to/custom_301.http"

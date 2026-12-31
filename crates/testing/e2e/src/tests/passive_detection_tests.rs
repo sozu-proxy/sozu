@@ -21,7 +21,7 @@
 //! its health check marked down. The verdicts are read both from routing —
 //! which backend answers — and from the worker's cluster-level
 //! `backend.passive.*` counters (`publish_passive_outcome`,
-//! `crates/lib/src/backends.rs`).
+//! `crates/proto/src/backends.rs`).
 
 use std::{
     collections::HashMap,
@@ -71,7 +71,7 @@ const VERDICT_BUDGET: Duration = Duration::from_secs(15);
 /// How long a marked backend must stay out of selection to prove it is
 /// marked rather than merely in backoff: longer than the longest window the
 /// limit of three opens (`ExponentialBackoffPolicy::record_error` in
-/// `crates/lib/src/retry.rs` opens it with exponent 2, so under 4 s).
+/// `crates/proto/src/retry.rs` opens it with exponent 2, so under 4 s).
 const HOLD: Duration = Duration::from_secs(5);
 
 /// Per-response read budget.

@@ -2,8 +2,8 @@
 //! `:authority` is not UTF-8.
 //!
 //! The HTTP/2 request decoder (`handle_header` in
-//! `crates/lib/src/protocol/mux/pkawa.rs`) accepts such bytes, and
-//! `HttpContext::on_request_headers` (`crates/lib/src/protocol/kawa_h1/editor.rs`)
+//! `crates/proto/src/protocol/mux/pkawa.rs`) accepts such bytes, and
+//! `HttpContext::on_request_headers` (`crates/proto/src/protocol/kawa_h1/editor.rs`)
 //! leaves the field unset when it cannot read it as UTF-8. The router then
 //! has no authority or no path, and the mux answered that with a 503 and two
 //! `ERROR` lines ("Malformed request in connect (should be caught at
@@ -168,7 +168,7 @@ fn try_h2_unreadable_path_or_authority_is_a_400() -> State {
 }
 
 /// TO SEE THIS RED: in the `Mux` default-answer dispatch
-/// (`crates/lib/src/protocol/mux/mod.rs`), send the
+/// (`crates/proto/src/protocol/mux/mod.rs`), send the
 /// `RetrieveClusterError::{NoMethod, NoHost, NoPath}` arm to a 503 again, as
 /// the catch-all it replaces did. The three refused cases print
 /// `status Some(503), expected 400` and the test fails.

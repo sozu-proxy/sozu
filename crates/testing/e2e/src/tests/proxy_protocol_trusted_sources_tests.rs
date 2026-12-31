@@ -315,7 +315,7 @@ fn served_as_claimed(attempt: &(Verdict, Option<String>, TcpStream)) -> bool {
 // =========================================================================
 
 /// To SEE THIS RED: drop the `proxy_sources.admits(&peer)` branch of
-/// `ListenSockets::accept` (`crates/lib/src/listen_socket.rs`). The unlisted peer is then
+/// `ListenSockets::accept` (`crates/proto/src/listen_socket.rs`). The unlisted peer is then
 /// served, the backend reads `X-Real-IP: 10.0.0.42` from a connection that
 /// `127.0.0.1` opened, and `unlisted_refused` is false.
 fn try_expect_proxy_http_listener_serves_only_its_trusted_sources() -> State {
@@ -389,7 +389,7 @@ fn test_expect_proxy_http_listener_serves_only_its_trusted_sources() {
 // =========================================================================
 
 /// To SEE THIS RED: drop the `self.proxy_sources = ...` commit of
-/// `HttpListener::update_config` (`crates/lib/src/http.rs`). The worker then
+/// `HttpListener::update_config` (`crates/proto/src/http.rs`). The worker then
 /// acknowledges the patch and goes on serving the unlisted peer, and
 /// `refused_once_listed` is false.
 fn try_trusted_sources_patch_applies_to_the_next_connections() -> State {
@@ -482,7 +482,7 @@ fn test_trusted_sources_patch_applies_to_the_next_connections() {
 // =========================================================================
 
 /// To SEE THIS RED: drop the `listener.proxy_sources.admits(&peer)` branch
-/// of `TcpProxy::accept` (`crates/lib/src/tcp.rs`). The unlisted peer's payload
+/// of `TcpProxy::accept` (`crates/proto/src/tcp.rs`). The unlisted peer's payload
 /// then reaches the backend and `unlisted_refused` is false.
 fn try_expect_proxy_tcp_listener_serves_only_its_trusted_sources() -> State {
     let front_address = create_local_address();

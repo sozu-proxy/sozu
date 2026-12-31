@@ -20,7 +20,7 @@ use sozu_command_lib::{
     ready::Ready,
     scm_socket::{Listeners, ScmSocketError},
 };
-use sozu_lib::{
+use sozu_proto::{
     Token,
     clock::GivenClock,
     runtime::{Handoff, Runtime},
@@ -71,7 +71,7 @@ impl Handoff for Nothing {
 /// A whole worker, the one that `Server` runs on mio in production, over a
 /// [`MoonpoolNetwork`] and the clock of its providers.
 ///
-/// It takes the clock of its thread (`sozu_lib::clock`) for as long as it lives. The
+/// It takes the clock of its thread (`sozu_proto::clock`) for as long as it lives. The
 /// timers and the metrics of a worker belong to its thread too, so give each worker a
 /// thread of its own: what one leaves behind would show in the next.
 pub struct MoonpoolWorker<P: LocalProviders> {

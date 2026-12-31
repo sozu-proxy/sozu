@@ -6,7 +6,7 @@
 //!
 //! - The backend stops reading behind the head, so that the body fills every socket and
 //!   the buffer of Sōzu, then agrees, and reads the rest. `Pipe::from_mux`
-//!   (`crates/lib/src/protocol/pipe.rs`) has to give the tunnel what the mux had parsed
+//!   (`crates/proto/src/protocol/pipe.rs`) has to give the tunnel what the mux had parsed
 //!   and not sent.
 //! - The client pauses in a chunked body, and the backend agrees meanwhile. `kawa` must
 //!   not have written more of the body than what came: the tunnel forwards the rest as
@@ -15,7 +15,7 @@
 //! A backend may also stay in HTTP/1.1, and some then read the body of the request as
 //! another request, which Sōzu never routed nor checked. It tells them that the connection
 //! closes behind such a request (`HttpContext::record_upgrade_request`,
-//! `crates/lib/src/protocol/kawa_h1/editor.rs`), and sends nothing more there.
+//! `crates/proto/src/protocol/kawa_h1/editor.rs`), and sends nothing more there.
 
 use std::{
     io::{Read, Write},
@@ -236,7 +236,7 @@ fn test_upgrade_agreed_between_two_chunks_of_the_request_body() {
 ///
 /// TO SEE THIS RED: in `HttpContext::record_upgrade_request`, skip the merge of the close,
 /// or forward `Proxy-Connection`. Drop `upgrade_closes_backend` from
-/// `ConnectionH1::end_stream` (`crates/lib/src/protocol/mux/h1.rs`), and the next request
+/// `ConnectionH1::end_stream` (`crates/proto/src/protocol/mux/h1.rs`), and the next request
 /// comes behind the first one.
 #[test]
 fn test_a_refused_upgrade_with_a_body_closes_the_backend_connection() {

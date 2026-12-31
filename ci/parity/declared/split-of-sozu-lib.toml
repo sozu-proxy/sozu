@@ -1,0 +1,37 @@
+# `sozu-lib` is split in `sozu-proto`, the core of a worker, and `sozu-runtime-mio`, what
+# production runs it on. The tests follow their module. Those of the runtime run in the
+# test binary of the core, under `kernel` (`crates/proto/src/lib.rs`).
+#
+# The other files that move a test of `sozu_lib` come before this one in the order of the
+# names, and win.
+
+[[moved]]
+from = "sozu_lib::socket::stats::*"
+to = "sozu_proto::kernel::socket::stats::*"
+reason = "`TCP_INFO` is read in `sozu-runtime-mio`"
+
+[[moved]]
+from = "sozu_lib::splice::*"
+to = "sozu_proto::kernel::splice::*"
+reason = "`splice(2)` is in `sozu-runtime-mio`"
+
+[[moved]]
+from = "sozu_lib::*"
+to = "sozu_proto::*"
+reason = "the module is in `sozu-proto`"
+
+[[moved]]
+from = "doc:sozu_lib::crates/lib/src/backends.rs*"
+to = "doc:sozu_proto::crates/proto/src/backends.rs*"
+reason = "the module is in `sozu-proto`"
+
+[[moved]]
+from = "crates/lib/src/protocol/mux/debug.rs::*"
+to = "crates/proto/src/protocol/mux/debug.rs::*"
+reason = "the module is in `sozu-proto`"
+
+# Two assertions tell the author where to look.
+[[renamed]]
+from = "crates/lib/src"
+to = "crates/proto/src"
+reason = "the sources of `sozu-lib` are now those of `sozu-proto`"

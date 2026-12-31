@@ -63,9 +63,9 @@ removed. Three constraints came with it:
   evidence; where they disagree, one of them miscounts.
 - **An `LD_PRELOAD` allocation counter** (malloc, calloc, realloc, memalign and
   bytes requested) on a non-jemalloc build, read before and after the load.
-- **In-process allocation counts** in unit tests: `sozu-lib`'s unit-test binary
+- **In-process allocation counts** in unit tests: `sozu-proto`'s unit-test binary
   has one counting global allocator, `crate::test_allocations`
-  (`crates/lib/src/lib.rs`), thread-local so the other test threads cannot pollute a
+  (`crates/proto/src/lib.rs`), thread-local so the other test threads cannot pollute a
   measurement ([`testing.md`](./testing.md) §2, "Allocation budgets").
 
 ### 2.3 Where the campaign ends
@@ -230,7 +230,7 @@ The access log's `client_rtt` and `server_rtt` are the only consumers of
   H2 5.60 → 1.80.
 - **Once per connection ([#1634](https://github.com/sozu-proxy/sozu/pull/1634)).**
   The operator accepted sampling the RTT once per connection and side.
-  `memoized_rtt` (`crates/lib/src/protocol/mux/mod.rs`) keeps the connection's first
+  `memoized_rtt` (`crates/proto/src/protocol/mux/mod.rs`) keeps the connection's first
   sample, taken at its first logged request, and every later line repeats it; a
   backend connection keeps its sample across keep-alive reuse. The value no
   longer follows the kernel's smoothed RTT during the connection. Measured on H1
@@ -303,7 +303,7 @@ enters `ConfigState` or a proxy.
 ### 3.6 The H1 header editor
 
 `HttpContext::on_request_headers` and `on_response_headers`
-(`crates/lib/src/protocol/kawa_h1/editor.rs`) edit every request and response, H1 and
+(`crates/proto/src/protocol/kawa_h1/editor.rs`) edit every request and response, H1 and
 H2 alike.
 
 - **One scratch, exact-size copies
@@ -377,7 +377,7 @@ response). Both write paths built that vector per pass.
   ([#1625](https://github.com/sozu-proxy/sozu/pull/1625)).** `zero` used to be
   both the frame-header input buffer and the control-frame output buffer, with
   stream frames written from each stream's buffer and serialised against it
-  only by `expect_write`. `H2Output` (`crates/lib/src/protocol/mux/h2_output.rs`) is now
+  only by `expect_write`. `H2Output` (`crates/proto/src/protocol/mux/h2_output.rs`) is now
   the one ordered queue for control frames and for the unsent rest of the one
   stream frame a partial write cut; stream frames stay zero-copy, gathered after
   the queue in the same `writev`. The queue holds 128 bytes inline (the whole
@@ -469,7 +469,7 @@ response). Both write paths built that vector per pass.
 - **A turn no longer goes through every health check.** `HealthChecker::poll` and
   `UdpHealthChecker::poll`, called once per loop turn, looked up the last cycle of
   every cluster that has a check to find those that were due. Both now keep them in
-  the order of their dates (`ProbeSchedule`, `crates/lib/src/probe_schedule.rs`), and
+  the order of their dates (`ProbeSchedule`, `crates/proto/src/probe_schedule.rs`), and
   a turn only looks at those that are due. A turn on which none is due, measured with
   `crates/lib/benches/health_check_turn.rs` on both versions: **66 µs → 21 ns** with
   1 000 clusters under an HTTP or TCP check and 1.3 ms → 34 ns with 10 000; 43 µs →
@@ -479,7 +479,7 @@ response). Both write paths built that vector per pass.
   token of the event loop. To find a free one, both checkers collected the tokens of
   all the probes in flight, again for each new probe, so that a turn that probes N
   clusters cost the square of N. They now remember which tokens are lent
-  (`ProbeTokens`, `crates/lib/src/probe_tokens.rs`). The first turn of a worker, which
+  (`ProbeTokens`, `crates/proto/src/probe_tokens.rs`). The first turn of a worker, which
   probes every cluster, measured with the same bench: **0.75 s → 23 ms** with
   10 000 clusters.
 
@@ -576,7 +576,7 @@ that they compare with each other.
   SAN snapshot for about 5 to 8 (`CertificateResolver::names_for_sni` and
   the `tls_cert_names` snapshot in `HttpsSession::upgrade_handshake`); both
   were left.
-- **The TCP relay** (`crates/lib/src/tcp.rs`) still shuts down both sockets with
+- **The TCP relay** (`crates/proto/src/tcp.rs`) still shuts down both sockets with
   `Shutdown::Both` before closing them
   ([`lifetime_of_a_session.md`](./lifetime_of_a_session.md) §9). Its deregister
   and its `getpeername(2)` went in #1657 (§3.10), and the splice pipes it
@@ -587,7 +587,7 @@ that they compare with each other.
 - **UDP** was traced only for the event-loop fix of §3.10 and for a new flow's
   upstream socket, which `udp_connect` now opens in three system calls instead
   of eight (release, Linux). Its per-datagram costs are read from the code in
-  [`udp/LIFECYCLE.md`](../crates/lib/src/protocol/udp/LIFECYCLE.md) §13.
+  [`udp/LIFECYCLE.md`](../crates/proto/src/protocol/udp/LIFECYCLE.md) §13.
 
 ## 4. Correctness and safety fixes found along the way
 
@@ -626,7 +626,7 @@ under 0.7.2 neither fires on traffic kawa accepts, so their counters
 stay at zero unless kawa regresses, and a non-`1*DIGIT` value is counted in
 `http.frontend_parse_errors` / `http.backend_parse_errors` instead. The
 answers are unchanged (400 on a request, 502 on a response).
-[`kawa_h1/LIFECYCLE.md`](../crates/lib/src/protocol/kawa_h1/LIFECYCLE.md) §2.1–§2.2
+[`kawa_h1/LIFECYCLE.md`](../crates/proto/src/protocol/kawa_h1/LIFECYCLE.md) §2.1–§2.2
 describe both layers and how to reproduce the regression each guard covers.
 
 kawa 0.7.3 fixed three more defects in kawa, only the last of them in the
@@ -750,7 +750,7 @@ were swallowed or reported as read errors
 ## 5. Invariants to preserve
 
 Each property below is held by a test that was seen red before its fix. Run the
-unit tests with `cargo test -p sozu-lib --lib` (the allocation tests are
+unit tests with `cargo test -p sozu-proto --lib` (the allocation tests are
 compiled into that binary, except those of HPACK), `cargo test -p sozu-command-lib`
 and, in a command of its own, `cargo test -p kawa --lib` for HPACK.
 

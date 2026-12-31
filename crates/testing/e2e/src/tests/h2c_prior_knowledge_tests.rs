@@ -3,7 +3,7 @@
 //!
 //! A client that knows the server speaks HTTP/2 opens the TCP connection with
 //! the 24-byte preface (RFC 9113 §3.3). With the listener knob on, the session
-//! peeks at the first bytes (`H2cPrefaceSniff`, `crates/lib/src/protocol/h2c.rs`)
+//! peeks at the first bytes (`H2cPrefaceSniff`, `crates/proto/src/protocol/h2c.rs`)
 //! and builds an H2 frontend for the preface, an H1 frontend for anything
 //! else. With the knob off — the default — nothing changes: the preface is a
 //! malformed HTTP/1.x request and is answered 400.
@@ -501,7 +501,7 @@ fn try_h2c_reset_while_a_response_waits_for_its_window() -> State {
 }
 
 /// TO SEE THIS RED: in `Mux::delay_close_for_frontend_flush`
-/// (`crates/lib/src/protocol/mux/mod.rs`), drop the `Mux::client_is_gone`
+/// (`crates/proto/src/protocol/mux/mod.rs`), drop the `Mux::client_is_gone`
 /// check. The loop of the session reaches its limit once, and the session is
 /// still there two seconds later.
 #[test]

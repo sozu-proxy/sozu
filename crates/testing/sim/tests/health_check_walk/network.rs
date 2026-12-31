@@ -15,7 +15,7 @@ use std::{
 
 use moonpool_walk::Rng;
 use rustls::ServerConfig;
-use sozu_lib::{Interest, Token, transport, udp::UdpProbeNetwork};
+use sozu_proto::{Interest, Token, transport, udp::UdpProbeNetwork};
 use sozu_sim::net::{ConnectionId, SimNetwork, SimStream};
 
 use crate::{

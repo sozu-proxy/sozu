@@ -1,4 +1,4 @@
-//! Deterministic simulation of the sans-io UDP core (`sozu_lib::protocol::udp`)
+//! Deterministic simulation of the sans-io UDP core (`sozu_proto::protocol::udp`)
 //! driven by the [moonpool-sim] engine.
 //!
 //! This is the sole UDP deterministic-sim, driven by moonpool-sim; it replaced
@@ -8,7 +8,7 @@
 //! adversarial workload, the shadow model, and the cross-step invariants that
 //! drive [`UdpManager`] hard across many seeds.
 //!
-//! `crates/lib/` stays async-free — this crate is the only async home for the UDP
+//! `crates/proto/` stays async-free — this crate is the only async home for the UDP
 //! simulation, and nothing links it.
 //!
 //! # Why a `std::time::Instant` base
@@ -73,7 +73,7 @@ use moonpool_sim::{
     RandomProvider, SimContext, SimulationResult, TimeProvider, Workload, buggify_with_prob,
     current_sim_seed,
 };
-use sozu_lib::protocol::udp::{
+use sozu_proto::protocol::udp::{
     BackendSource, CloseReason, ClusterConfig, ConfigEvent, FlowId, ManagerInput, MetricEvent,
     Output, UdpManager,
 };
@@ -1024,7 +1024,7 @@ fn udp_simulation_is_deterministic() {
 /// every new flow, and this guard reads zero displaced flows.
 ///
 /// To SEE THIS RED: in `UdpManager::on_client_datagram`
-/// (`crates/lib/src/protocol/udp/manager.rs`), make the cap branch shed without
+/// (`crates/proto/src/protocol/udp/manager.rs`), make the cap branch shed without
 /// looking for a flow to displace. Invariant (e) of `Model::drain` then
 /// fails first ("a new flow was shed from a full table while FlowId .. was
 /// not a conversation").

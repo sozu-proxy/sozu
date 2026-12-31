@@ -154,7 +154,7 @@ fn stop(mut worker: Worker, backends: Vec<AsyncBackend<SimpleAggregator>>) -> bo
 /// A healthy shard serves every request, and nothing outside it does.
 ///
 /// TO SEE THIS RED: return `false` from `BackendList::compute_shard`
-/// (`crates/lib/src/backends.rs`); round-robin then visits all four backends.
+/// (`crates/proto/src/backends.rs`); round-robin then visits all four backends.
 fn try_a_client_stays_in_its_shard() -> State {
     let (worker, backends, shard, front_port) = setup("SHARD-IN", ShardMode::Fallback, |_, _| true);
     let reached: Vec<String> = (0..8)
@@ -271,7 +271,7 @@ fn test_an_exhausted_shard_answers_503_in_strict() {
 /// refused while the cluster shards, and served by a backend outside its
 /// former shard once the cluster is re-added unsharded.
 ///
-/// TO SEE THIS RED: in `Worker::add_cluster` (`crates/lib/src/server.rs`), call
+/// TO SEE THIS RED: in `Worker::add_cluster` (`crates/proto/src/server.rs`), call
 /// `set_shuffle_sharding_for_cluster` only when the cluster carries
 /// `shard_percent`; the re-added cluster then keeps its old shard and the
 /// second request is refused too.

@@ -1,5 +1,5 @@
 //! Deterministic simulation of the sans-io TCP passthrough SNI-preread core
-//! (`sozu_lib::protocol::tcp_preread::SniPrereadCore`, issue #1279), driven by
+//! (`sozu_proto::protocol::tcp_preread::SniPrereadCore`, issue #1279), driven by
 //! the [moonpool-sim] engine on the same pattern as [`udp_simulation.rs`] (see
 //! `doc/udp_simulation.md` for the general recipe).
 //!
@@ -28,7 +28,7 @@
 //! ClientHello wires are built by a small hand-rolled encoder in this file
 //! (record layer + handshake + `server_name`/`alpn`/GREASE-shaped/ECH
 //! extensions): the core's own wire builders in `tcp_preread/parser.rs` are
-//! `#[cfg(test)] pub(super)` -- compiled only into `sozu-lib`'s own test
+//! `#[cfg(test)] pub(super)` -- compiled only into `sozu-proto`'s own test
 //! build, never visible to this external integration-test crate.
 //!
 //! # Invariants checked per connection
@@ -107,7 +107,7 @@
 //!
 //! [moonpool-sim]: https://crates.io/crates/moonpool-sim
 //! [`udp_simulation.rs`]: udp_simulation.rs
-//! [`UdpManager`]: sozu_lib::protocol::udp::UdpManager
+//! [`UdpManager`]: sozu_proto::protocol::udp::UdpManager
 
 use std::{
     collections::BTreeSet,
@@ -121,7 +121,7 @@ use moonpool_sim::{
     RandomProvider, SimContext, SimulationResult, TimeProvider, Workload, buggify_with_prob,
     current_sim_seed,
 };
-use sozu_lib::{
+use sozu_proto::{
     protocol::{
         proxy_protocol::header::{Command, HeaderV2},
         tcp_preread::{AlpnMatcher, Input, Output, PrereadConfig, RejectReason, SniPrereadCore},
@@ -143,8 +143,8 @@ const CAMPAIGN: Campaign = Campaign {
 // Hand-rolled ClientHello / TLS-record wire encoder.
 //
 // This deliberately duplicates the shape of the `#[cfg(test)] pub(super)`
-// builders in `crates/lib/src/protocol/tcp_preread/parser.rs` -- they compile only
-// into `sozu-lib`'s own test build and are not visible from this external
+// builders in `crates/proto/src/protocol/tcp_preread/parser.rs` -- they compile only
+// into `sozu-proto`'s own test build and are not visible from this external
 // integration-test crate, so the harness carries its own copy.
 // --------------------------------------------------------------------------
 

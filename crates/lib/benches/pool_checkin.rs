@@ -1,6 +1,6 @@
 //! Benchmarks for returning a buffer to the worker's buffer pool.
 //!
-//! `Drop for Checkout` (`crates/lib/src/pool.rs`) clears the whole buffer before it
+//! `Drop for Checkout` (`crates/proto/src/pool.rs`) clears the whole buffer before it
 //! goes back to the pool, so that the next session never finds the bytes of
 //! the previous one. This bench measures one `Pool::checkout` followed by the
 //! drop that hands the buffer back, which is what every session pays twice

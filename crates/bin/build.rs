@@ -66,7 +66,7 @@ fn main() {
     ];
 
     // Crypto-provider features follow the runtime precedence chain
-    // implemented in `crates/lib/src/crypto.rs::default_provider()`:
+    // implemented in `crates/proto/src/crypto.rs::default_provider()`:
     // `fips > ring > aws-lc-rs > openssl`. Several can be active in the
     // same build (the canonical case being `cargo build --features
     // crypto-ring` with the default `crypto-aws-lc-rs` still active, which

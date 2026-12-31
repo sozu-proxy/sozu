@@ -11,7 +11,7 @@ use std::{
     ops::Range,
 };
 
-use sozu_lib::protocol::mux::hpack;
+use sozu_proto::protocol::mux::hpack;
 
 use crate::{
     Text,

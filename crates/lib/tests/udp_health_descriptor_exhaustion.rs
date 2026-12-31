@@ -17,7 +17,7 @@
 //! its own integration-test binary with a single test: no other test can run
 //! concurrently in this process and hit the exhausted table.
 //!
-//! To SEE THIS RED: in `crates/lib/src/udp.rs`, make `health_poll` clone the registry
+//! To SEE THIS RED: in `crates/proto/src/udp.rs`, make `health_poll` clone the registry
 //! again (`if let Ok(registry) = self.registry.try_clone() { self.health.poll(
 //! &self.backends, &registry); }`). The final assertion then reports zero
 //! consecutive failures.

@@ -181,9 +181,9 @@ fn try_a_default_answer_says_what_went_wrong() -> State {
 /// another line, and no octet of a backend.
 ///
 /// TO SEE THIS RED: in `default_answer_for_code`
-/// (`crates/lib/src/protocol/mux/answers.rs`), write an empty `message` in the
+/// (`crates/proto/src/protocol/mux/answers.rs`), write an empty `message` in the
 /// 503 or an empty `duration` in the 504. Or drop the test of `Kind::Request`
-/// in `crates/lib/src/protocol/kawa_h1/diagnostics.rs`.
+/// in `crates/proto/src/protocol/kawa_h1/diagnostics.rs`.
 #[test]
 fn test_a_default_answer_says_what_went_wrong() {
     assert_eq!(

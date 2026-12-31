@@ -269,7 +269,7 @@ fn try_tcp_backends_at_their_cap_refuse_the_next_connection() -> State {
 
     // The first client resets its connection: the worker closes the whole
     // session and releases its backend's slot in the same close
-    // (`TcpSession::remove_backend`, `crates/lib/src/tcp.rs`), so once the backend
+    // (`TcpSession::remove_backend`, `crates/proto/src/tcp.rs`), so once the backend
     // sees the close the next client is served there.
     first.reset();
     let Some(stream) = backends[first_backend].clients.get_mut(&0) else {

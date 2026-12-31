@@ -1,6 +1,6 @@
 //! A whole worker held in memory, that serves one HTTP listener.
 //!
-//! [`Worker`] is `sozu_lib::server::Worker`, the one of production, over the sockets of a
+//! [`Worker`] is `sozu_proto::server::Worker`, the one of production, over the sockets of a
 //! [`SimNetwork`]: its event loop, its accept queue, its proxies, its limits, the timer
 //! wheel and the metrics. This module is what is around it: the clock, the wait for the
 //! events, and a main process that sends it orders and hears the answers.
@@ -25,7 +25,7 @@ use sozu_command_lib::{
     },
     ready::Ready,
 };
-use sozu_lib::{
+use sozu_proto::{
     Protocol, Token,
     admission::{BUFFERS_PER_SESSION, TIME_TO_SPEAK},
     backends::BackendMap,

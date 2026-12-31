@@ -1,6 +1,6 @@
 //! A backend's `101 Switching Protocols` that the request never asked for.
 //!
-//! `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`) turns the session
+//! `ConnectionH1::handle_write` (`crates/proto/src/protocol/mux/h1.rs`) turns the session
 //! into a `Pipe` on the backend's status code alone (`MuxResult::Upgrade`,
 //! then `HttpSession::upgrade_mux` / `HttpsSession::upgrade_mux`). RFC 9110
 //! §7.8 forbids a server to switch to a protocol the client did not list in
@@ -775,7 +775,7 @@ struct SplitObservation {
 /// has read exactly those bytes, then does `then`.
 ///
 /// The wait is what makes the probe discriminate. `ConnectionH1::handle_read`
-/// (`crates/lib/src/protocol/mux/h1.rs`) counts every backend socket read in
+/// (`crates/proto/src/protocol/mux/h1.rs`) counts every backend socket read in
 /// `back_bytes_in` as it happens, partial heads included, so reaching
 /// `baseline + first_write.len()` proves Sōzu parsed the head it holds while
 /// that head was still incomplete. Writing the rest without that gate lets
@@ -890,12 +890,12 @@ fn assert_clean_502_after(label: &str, observation: &SplitObservation, interim: 
 /// A 101 head whose blank line arrives in a later backend write. Sōzu must
 /// not hand the client the head it holds before the head is complete: the
 /// head is judged only once complete (`HttpContext::on_response_headers`,
-/// `crates/lib/src/protocol/kawa_h1/editor.rs`), and a refused 101 whose first
+/// `crates/proto/src/protocol/kawa_h1/editor.rs`), and a refused 101 whose first
 /// bytes already left could not become a 502. The client read the bare
 /// partial head and then the end of the connection.
 ///
 /// TO SEE THIS RED: drop the incomplete-head hold of `ConnectionH1::poll_write_target`
-/// (`crates/lib/src/protocol/mux/h1.rs`); the early 1xx wake of
+/// (`crates/proto/src/protocol/mux/h1.rs`); the early 1xx wake of
 /// `ConnectionH1::handle_read` then writes the partial head. The three
 /// split-head tests below turn red with it.
 #[test]
@@ -1110,7 +1110,7 @@ fn await_next_request(
 /// An upgrade request answered 200, then a plain request on the same client
 /// connection answered 101. The second request asked for nothing, so its
 /// 101 is refused: `HttpContext::reset` clears `upgrade_requested` between
-/// the two requests (`crates/lib/src/protocol/kawa_h1/editor.rs`).
+/// the two requests (`crates/proto/src/protocol/kawa_h1/editor.rs`).
 #[test]
 fn test_a_101_to_a_plain_request_after_an_upgrade_request_answered_200_is_refused() {
     let label = "UNSOLICITED-101-AFTER-UPGRADE-REQUEST-ANSWERED-200";
@@ -1323,7 +1323,7 @@ const H2_TUNNEL_BYTES: &str = "tunnel-bytes-from-backend";
 /// 101 (RFC 9113 §8.6), and an H2 request cannot carry `Upgrade` (§8.2.2),
 /// so the client must never see `:status 101` on its stream. The 101 fails
 /// the backend parse (`HttpContext::on_response_headers`,
-/// `crates/lib/src/protocol/kawa_h1/editor.rs`) before any byte of it is converted,
+/// `crates/proto/src/protocol/kawa_h1/editor.rs`) before any byte of it is converted,
 /// so the request is answered 502.
 #[test]
 fn test_h2_client_never_receives_a_101_from_an_h1_backend() {

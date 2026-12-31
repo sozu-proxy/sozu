@@ -24,11 +24,13 @@ use mio::{Events, Poll};
 use rand::{RngExt, SeedableRng, rngs::StdRng, seq::IndexedRandom};
 use socket2::{Domain, SockRef, Socket, Type};
 use sozu_command_lib::ready::Ready;
-use sozu_lib::{
+use sozu_proto::{
     Interest, Token,
+    transport::{Network, Transport},
+};
+use sozu_runtime_mio::{
     network::MioNetwork,
     socket::{MioStream, stats::socket_snapshot},
-    transport::{Network, Transport},
 };
 
 use super::{ConnectionId, Ending, Phase, SimNetwork, SimStream};

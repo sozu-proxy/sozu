@@ -566,7 +566,7 @@ fn query_proxy_gauge(worker: &mut Worker, metric_name: &str) -> Option<u64> {
 }
 
 /// Per-frame-type RX counter key for HEADERS, from `h2_frame_rx_metric_key`
-/// in `crates/lib/src/protocol/mux/h2.rs`. That table is a bare `&'static str` match
+/// in `crates/proto/src/protocol/mux/h2.rs`. That table is a bare `&'static str` match
 /// with no constant in `sozu_lib::metrics::names::h2` to import, so the
 /// literal is repeated here. A rename upstream makes the poll below time out
 /// and the test fail loudly — never pass quietly.
@@ -886,7 +886,7 @@ fn try_h2_goaway_graceful_drain() -> State {
 /// *mid-`socket_read()`*, its already-read bytes sitting in `zero.storage`
 /// with more still to come — the same shape
 /// `reassembly_property::qc_h2_header_reassembly_survives_interleaved_control_frame_flushes`
-/// (`crates/lib/src/protocol/mux/h2.rs`) covers at the unit level. Since #1604 the
+/// (`crates/proto/src/protocol/mux/h2.rs`) covers at the unit level. Since #1604 the
 /// GOAWAY is queued in the separate output queue and `zero` is input only, so
 /// that window holds by construction; #1637 then removed the deferral itself.
 /// What this test still pins is the absence of corruption: a drain landing on
@@ -1139,7 +1139,7 @@ fn try_h2_continuation_survives_a_graceful_drain_mid_reassembly() -> State {
 
     // Trigger a graceful shutdown WHILE stream 3's CONTINUATION is still
     // half-read — the mid-`socket_read()` window that invariant 24 of
-    // `crates/lib/src/protocol/mux/LIFECYCLE.md` names, and the wire-level twin of the mid-frame interleave
+    // `crates/proto/src/protocol/mux/LIFECYCLE.md` names, and the wire-level twin of the mid-frame interleave
     // `reassembly_property` generates — while stream 1 is still unresolved on the backend holding
     // its response, so the worker actually drains instead of exiting with
     // nothing to wait for. `soft_stop()` only signals the worker; the drain
@@ -1423,7 +1423,7 @@ fn open_stream_one_mid_header_block(
 /// The shape of sozu-proxy/sozu#1647: the connection's only stream is a
 /// HEADERS without END_HEADERS when the worker receives `soft_stop()`. That
 /// stream is still `StreamState::Idle`, and `Mux::shutting_down_inner`
-/// (`crates/lib/src/protocol/mux/mod.rs`) used to wait only for `Linked` and
+/// (`crates/proto/src/protocol/mux/mod.rs`) used to wait only for `Linked` and
 /// non-quiesced `Unlinked` streams, so it closed the session in the drain pass
 /// itself: the CONTINUATION landed on a closed connection, the request was
 /// lost, and no final GOAWAY ever said so. The block must instead be allowed
@@ -11368,7 +11368,7 @@ fn test_h2_active_requests_balances_over_one_request() {
 /// and the test would then compare two connections instead of two streams.
 ///
 /// TO SEE THIS RED: make `Context::next_request_id`
-/// (`crates/lib/src/protocol/mux/mod.rs`) return `self.session_ulid`, one id per
+/// (`crates/proto/src/protocol/mux/mod.rs`) return `self.session_ulid`, one id per
 /// connection. Both responses then carry the same value, which also proves
 /// the two streams share a connection.
 fn try_h2_streams_carry_distinct_request_ids() -> State {

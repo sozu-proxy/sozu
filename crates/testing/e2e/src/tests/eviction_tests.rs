@@ -4,7 +4,7 @@
 //! either drop the queued sockets (default, `evict_on_queue_full = false`)
 //! or evict the least-recently-active sessions to make room
 //! (`evict_on_queue_full = true`, see `Admission::make_room_for_a_session` and
-//! `SessionManager::sessions_to_evict` in `crates/lib/src/admission/`).
+//! `SessionManager::sessions_to_evict` in `crates/proto/src/admission/`).
 //!
 //! The danglers below send part of a request, so they are not silent:
 //! sessions whose client has sent nothing are evicted first whatever the

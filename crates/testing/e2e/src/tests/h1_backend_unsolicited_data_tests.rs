@@ -22,7 +22,7 @@
 //! shared hop (a CDN, another reverse proxy) multiplexes several of them
 //! onto one connection to Sōzu.
 //!
-//! Three places now refuse those bytes, all in `crates/lib/src/protocol/mux/`:
+//! Three places now refuse those bytes, all in `crates/proto/src/protocol/mux/`:
 //! `ConnectionH1::end_stream` does not pool a connection whose response
 //! buffer or socket holds anything past the response,
 //! the dead-backend sweep of `Mux::ready_inner` closes a pooled connection
@@ -603,9 +603,9 @@ fn run_h1(label: &str, first: &'static str) -> Outcome {
 /// by the backend's answer to that request.
 ///
 /// TO SEE THIS RED: drop `|| unsolicited != UnsolicitedInput::Nothing` from
-/// `dead` in `Mux::ready_inner` (`crates/lib/src/protocol/mux/mod.rs`) and
+/// `dead` in `Mux::ready_inner` (`crates/proto/src/protocol/mux/mod.rs`) and
 /// `&& !backend.has_unexamined_input()` from `Router::plan_connect`
-/// (`crates/lib/src/protocol/mux/router.rs`). The worker then leaves the
+/// (`crates/proto/src/protocol/mux/router.rs`). The worker then leaves the
 /// connection in the pool and reuses it: `/second` is answered `POISON`
 /// and `/third` is answered `seen:/second`. With the first removed alone,
 /// the reuse scan still dials `/second` a connection of its own, and the
@@ -621,7 +621,7 @@ fn test_h1_bytes_a_backend_sends_while_idle_never_answer_the_next_request() {
 /// of where its messages end. It is closed instead.
 ///
 /// TO SEE THIS RED: in the `BackendStatus::Connected` arm of
-/// `ConnectionH1::end_stream` (`crates/lib/src/protocol/mux/h1.rs`), drop the
+/// `ConnectionH1::end_stream` (`crates/proto/src/protocol/mux/h1.rs`), drop the
 /// branch that finds unparsed bytes in the response buffer. The worker of
 /// this debug build then stops on the post-condition of
 /// `ConnectionH1::end_exchange` (`a pooled connection must hold no byte past
@@ -644,7 +644,7 @@ fn test_h1_backend_that_writes_past_its_response_is_not_reused() {
 /// the connection without it being examined at all.
 ///
 /// TO SEE THIS RED: drop the `is_request_timeout_status_line` arm of
-/// `H1Shell::probe_unsolicited_input` (`crates/lib/src/protocol/mux/h1.rs`).
+/// `H1Shell::probe_unsolicited_input` (`crates/proto/src/protocol/mux/h1.rs`).
 /// The notice is then counted like a stray response: `counted` is 1.
 #[test]
 fn test_h1_timeout_notice_on_an_idle_connection_is_closed_and_not_counted() {
@@ -679,7 +679,7 @@ fn test_h2_bytes_an_h1_backend_sends_while_idle_never_answer_the_next_stream() {
 /// framing, and nothing is counted: the backend sent nothing out of turn yet.
 ///
 /// TO SEE THIS RED: in the `BackendStatus::Connected` arm of
-/// `ConnectionH1::end_stream` (`crates/lib/src/protocol/mux/h1.rs`), drop
+/// `ConnectionH1::end_stream` (`crates/proto/src/protocol/mux/h1.rs`), drop
 /// `&& !stream_context.response_has_two_framings`. `/second` is then answered
 /// `POISON`.
 #[test]
@@ -707,7 +707,7 @@ fn test_h2_a_response_with_two_framings_is_the_last_of_its_backend_connection() 
 /// written behind: the backend connection is closed rather than used again.
 ///
 /// TO SEE THIS RED: in the `BackendStatus::Connected` arm of
-/// `ConnectionH1::end_stream` (`crates/lib/src/protocol/mux/h1.rs`), drop
+/// `ConnectionH1::end_stream` (`crates/proto/src/protocol/mux/h1.rs`), drop
 /// `&& !stream_context.request_has_trailers`. `/second` is then answered
 /// `POISON`.
 #[test]

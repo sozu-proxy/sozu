@@ -2,7 +2,7 @@
 
 `crates/testing/sim/tests/udp_simulation.rs` (the **`sozu-sim`** crate) is a FoundationDB/VOPR-style
 **deterministic simulation test** for the sans-io UDP load-balancing core
-(`sozu_lib::protocol::udp::UdpManager` + `UdpFlow`, issue #1273), driven by the
+(`sozu_proto::protocol::udp::UdpManager` + `UdpFlow`, issue #1273), driven by the
 [`moonpool-sim`][moonpool] deterministic-simulation engine for Rust (in the spirit
 of [TigerBeetle's VOPR][vopr] and the [FoundationDB simulator][fdb]): a seeded RNG
 drives a randomized, adversarial workload against the pure core across many seeds,
@@ -13,7 +13,7 @@ model, invariants, and replay knobs below carried over essentially unchanged.
 
 > **moonpool engine.** The harness runs as an `async` moonpool `Workload` that
 > draws from moonpool's seeded RNG, advances moonpool's virtual clock, and steps
-> the **synchronous** `UdpManager` between awaits. `crates/lib/` stays async-free:
+> the **synchronous** `UdpManager` between awaits. `crates/proto/` stays async-free:
 > `sozu-sim`, which no published crate depends on, links moonpool and tokio for it.
 
 This page describes that harness. The others, the variables they share, the seeds
@@ -66,7 +66,7 @@ whether it is a conversation, learned from the outputs alone: the source of
 the datagram that preceded the flow's `OpenUpstream`, a `SendToClient` to that
 source (a reply was returned), then a `SendToBackend` for a datagram of that
 source (the client came back). That is the core's own latch
-(`UdpFlow::is_conversation`, `crates/lib/src/protocol/udp/flow.rs`) derived a second
+(`UdpFlow::is_conversation`, `crates/proto/src/protocol/udp/flow.rs`) derived a second
 way, which is what lets the model judge what a full table did. Selection happens inside the core, from the harness's
 `SimBackends` set lent with each `ClientDatagram`, so there is no selection
 request to answer: the retired `SelectBackend` / `BackendResolved` round trip is
@@ -118,7 +118,7 @@ harness adds, after every fully-drained step:
   the outputs.
 
 And, output by output while it drains, the rules of a full table
-(`crates/lib/src/protocol/udp/LIFECYCLE.md` §3.1):
+(`crates/proto/src/protocol/udp/LIFECYCLE.md` §3.1):
 
 - a `FlowShed` from a table at exactly its cap means every flow of the model
   is a conversation: a new flow is never refused while a flow that is not one

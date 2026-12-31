@@ -1,4 +1,4 @@
-//! The UDP pond: the flows of a listener, held by the manager of `sozu-lib`.
+//! The UDP pond: the flows of a listener, held by the manager of `sozu-proto`.
 
 use std::{
     cell::RefCell,

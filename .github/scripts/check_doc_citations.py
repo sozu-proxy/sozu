@@ -843,7 +843,7 @@ def resolve_path(cited, by_suffix, root, doc_dir):
     """Map a cited path to exactly one file, or explain why it cannot.
 
     Order matters. A module `LIFECYCLE.md` cites its own siblings by bare name
-    — `h2.rs:NNN` inside `crates/lib/src/protocol/mux/` means that directory's
+    — `h2.rs:NNN` inside `crates/proto/src/protocol/mux/` means that directory's
     `h2.rs`, not `crates/bin/src/ctl/top/panes/h2.rs` — so the document's own
     directory is tried first. Repo-root-relative is next, and a unique
     tree-wide suffix match last; anything still matching several files is
@@ -1940,7 +1940,7 @@ RUST_COMMENT_LINE = "//"
 # convert. A live pointer into a file this repository still edits has a symbol
 # to name, and naming it is the whole remedy this rule exists to force.
 HISTORICAL_CITATIONS = {
-    ("crates/lib/src/protocol/mux/h2_flood_detector.rs", "h2.rs:6946"):
+    ("crates/proto/src/protocol/mux/h2_flood_detector.rs", "h2.rs:6946"):
         "a position AT THE PRE-EXTRACTION REVISION, which the citing sentence "
         "says out loud. It records where `H2FloodDetector::default()`'s test "
         "call sites were before this module took them — not where anything is "

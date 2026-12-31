@@ -23,7 +23,7 @@ Three public bodies of work shape the doctrine and are cited throughout:
   `moonpool-walk` takes a random walk over a plain state machine. Both are
   dependencies of the **`crates/testing/sim/` (`sozu-sim`)** crate, where the
   simulations of Sōzu live, and of `crates/runtime-moonpool/` and
-  `crates/testing/differential/`, which stand on it: they step the **synchronous** cores of the other crates, so `crates/lib/` stays
+  `crates/testing/differential/`, which stand on it: they step the **synchronous** cores of the other crates, so `crates/proto/` stays
   async-free. See §5.
   <https://crates.io/crates/moonpool-sim>, <https://crates.io/crates/moonpool-walk>
 
@@ -44,7 +44,7 @@ forbids.
 state machine with no socket, no `Instant::now()` on the datapath, and no `rand`
 — time is an injected `now: Instant` and any hashing seed is injected at
 construction. The UDP load-balancing core
-(`crates/lib/src/protocol/udp/{manager,flow}.rs`) is built exactly this way. Purity is
+(`crates/proto/src/protocol/udp/{manager,flow}.rs`) is built exactly this way. Purity is
 what makes *bit-for-bit deterministic replay* possible: the same seed always
 produces the same run, so any failure reproduces exactly.
 
@@ -72,14 +72,14 @@ catching.
 
 | Category | Where it lives | Needs | Gating | Per-PR? |
 |---|---|---|---|---|
-| **Unit** | `#[cfg(test)] mod tests` beside each module in `crates/lib/src/**`, `crates/command/src/**` | nothing beyond `protoc`, a C compiler + toolchain | run by `cargo test -p sozu-lib` | yes |
+| **Unit** | `#[cfg(test)] mod tests` beside each module in `crates/proto/src/**`, `crates/command/src/**` | nothing beyond `protoc`, a C compiler + toolchain | run by `cargo test -p sozu-proto` | yes |
 | **Vendored crates** | `#[cfg(test)] mod tests` in `crates/client/src/**` and the three connectors' `src/**`, their `tests/`, plus the unit tests in `crates/poule/src/`, the integration tests `crates/poule/test/{test,buffer,refused_growth}.rs` and `crates/kawa/{src,tests,examples}/**` | `protoc`, and a C compiler for `aws-lc-sys` (every connector reaches it) | `vendored-crates` CI job: `cargo clippy --all-targets -- -D warnings` and `cargo test`, over `sozu-client`, the three connectors, `poule` and `kawa`, in a default cell and an `--all-features` one. The job also lints `sozu` without the features `connector-pki`, `connector-pulsar`, `exporter-prometheus` and `exporter-pulsar`, which are on by default, then with each alone and with the four together, and runs its unit tests and `documented_commands` with `connector-pki,exporter-prometheus`, then with the four, `connector_pki_log_target` and `exporter_prometheus_log_target` beside them: no other job builds some of these commands without the others. `default-members` leaves the first four out of a bare `cargo test`, so reach them with `-p` locally; reach `kawa` in a command of its own, with `cargo test -p kawa --release`, and with `cargo test -p kawa --lib` for the unit tests that need the debug assertions. `kawa` is also tested without `simd`, and in the `kawa-aarch64` job, on an ARM machine, for its NEON scan. Both jobs set `KAWA_REQUIRE_SIMD` where `simd` is on: the tests that compare the vector scan with the scalar one then fail on a processor that has no vector one, instead of comparing the scalar scan with itself | yes |
 | **Unit (connector)** | `#[cfg(test)] mod tests` in `crates/connectors/prometheus/src/**`; the route-level ones of `svc/http/server/handler.rs` run `/metrics` against a stand-in for Sōzu on a unix socket; and its `tests/`, on where its log goes | nothing beyond `protoc`, a C compiler + toolchain; the crate is outside `default-members`, so name it with `-p` | `connectors` CI job (`cargo test -p sozu-prometheus-connector`) | yes |
 | **Integration / e2e** | `crates/testing/e2e/src/tests/*` (registered in `crates/testing/e2e/src/tests/mod.rs`), mocks in `crates/testing/e2e/src/mock/*` | spawns real workers + mock clients/backends; `h2spec` for one conformance test | `cargo test -p sozu-e2e` | yes |
 | **Real gRPC e2e** | `crates/testing/e2e/src/tests/grpc_tests.rs` + `crates/testing/e2e/proto/lifecycle_grpc.proto` | Tonic client/server; HTTPS frontend negotiates ALPN `h2` to an h2c cluster, or raw TCP carries h2c unchanged; real Tonic deadline and cancellation release their stream resources | dedicated `gRPC E2E` workflow; `grpc-e2e` feature | yes |
 | **Fuzz** | `crates/testing/fuzz/fuzz_targets/*` (out-of-workspace `sozu-fuzz` crate) | nightly toolchain + `cargo-fuzz` | `fuzz` CI job (nightly toolchain, 300 s/target in every full run, see §3); `#[ignore]`-style runtime skip when prereqs absent | no: in the merge queue (300 s/target); daily 900 s sweep in `simulation-sweep.yml` |
 | **Deterministic simulation** | `crates/testing/sim/tests/*.rs` (`sozu-sim`), one file per harness; §5 lists them, `crates/runtime-moonpool/tests/` and `crates/testing/differential/tests/` | nothing beyond `protoc`, a C compiler + toolchain; the three crates are outside `default-members`, so name them with `-p` | `cargo test -p sozu-sim -p sozu-runtime-moonpool -p sozu-differential`: every harness on every PR (`udp-simulation` CI job, seeds `0..n`) and every night (`simulation-sweeps` matrix of `simulation-sweep.yml`, from a fresh seed base) | yes |
-| **Regression guards** | `crates/lib/tests/log_layout.rs`, and `crates/lib/tests/sans_io.rs`: no other file of `crates/lib/src/` may read the clock or name `mio` (§5) | nothing | run in `cargo test -p sozu-lib`; `log_layout.rs` also echoes as `cargo:warning=` from `crates/lib/build.rs` | yes |
+| **Regression guards** | `crates/proto/tests/log_layout.rs`, and `crates/proto/tests/sans_io.rs`: no other file of `crates/proto/src/` may read the clock or name `mio` (§5) | nothing | run in `cargo test -p sozu-proto`; `log_layout.rs` also echoes as `cargo:warning=` from `crates/proto/build.rs` | yes |
 
 Notes:
 
@@ -95,11 +95,11 @@ Notes:
   (`h2_tests`, `h2_security_*`, `mux_tests`, `tls_tests`, `tcp_tests`,
   `tcp_sni_tests` (SNI+ALPN passthrough routing, #1279), `udp_tests`,
   `command_channel_security_tests`, `listener_update_tests`, …).
-- The TCP SNI-preread sans-io core (`crates/lib/src/protocol/tcp_preread/{mod,shell}.rs`)
+- The TCP SNI-preread sans-io core (`crates/proto/src/protocol/tcp_preread/{mod,shell}.rs`)
   follows the same unit-test + assertion-density pattern as the UDP core (§4):
   a `decided`/`deadline` latch, a `check_invariants()` sweep run at both ends of
   `handle_input`, and one unit test per reachable `RejectReason` variant. See
-  `crates/lib/src/protocol/tcp_preread/LIFECYCLE.md` for the full lifecycle.
+  `crates/proto/src/protocol/tcp_preread/LIFECYCLE.md` for the full lifecycle.
 - **Per-PR sweeps are fixed, nightly sweeps explore.** Every per-PR sweep runs
   seeds `0..n`, so a PR's verdict depends on its code alone and a red seed
   there is one the PR moved into that range. The nightly workflow's
@@ -116,34 +116,34 @@ Notes:
   faithful stored order of each bucket. The `BTreeSet<TcpFrontend>` projection
   exists only in the debug replay postcondition of `diff`; it does not reorder
   storage or request emission.
-- **Allocation budgets.** `sozu-lib`'s unit-test binary has exactly one
-  counting global allocator, `test_allocations` in `crates/lib/src/lib.rs`, and every
+- **Allocation budgets.** `sozu-proto`'s unit-test binary has exactly one
+  counting global allocator, `test_allocations` in `crates/proto/src/lib.rs`, and every
   unit test that pins a heap-allocation count uses it: take
   `crate::test_allocations::allocations()` before and after the code under
   test and assert on the difference. The counter is thread-local, so the
   harness's other test threads cannot pollute a measurement. Never add a
-  second `#[global_allocator]` under `#[cfg(test)]` anywhere in `crates/lib/src`: a
+  second `#[global_allocator]` under `#[cfg(test)]` anywhere in `crates/proto/src`: a
   binary accepts one, and the test build fails with "cannot define multiple
   global allocators" even when both changes merge without a textual conflict.
   Current users: `a_redial_of_an_interned_backend_allocates_nothing`
-  (`crates/lib/src/protocol/mux/mod.rs`, [#1564](https://github.com/sozu-proxy/sozu/issues/1564)),
+  (`crates/proto/src/protocol/mux/mod.rs`, [#1564](https://github.com/sozu-proxy/sozu/issues/1564)),
   `a_request_on_a_reused_backend_connection_allocates_nothing` and
-  `stamping_a_dialled_backend_allocates_nothing` (`crates/lib/src/protocol/mux/router.rs`,
+  `stamping_a_dialled_backend_allocates_nothing` (`crates/proto/src/protocol/mux/router.rs`,
   [#1579](https://github.com/sozu-proxy/sozu/issues/1579)),
-  `a_sharded_selection_allocates_nothing` (`crates/lib/src/backends.rs`,
+  `a_sharded_selection_allocates_nothing` (`crates/proto/src/backends.rs`,
   [#524](https://github.com/sozu-proxy/sozu/issues/524)),
-  `deriving_an_affinity_key_allocates_nothing` (`crates/lib/src/protocol/mux/router.rs`,
+  `deriving_an_affinity_key_allocates_nothing` (`crates/proto/src/protocol/mux/router.rs`,
   [#524](https://github.com/sozu-proxy/sozu/issues/524)),
-  `creating_a_debug_history_allocates_nothing` (`crates/lib/src/protocol/mux/debug.rs`,
+  `creating_a_debug_history_allocates_nothing` (`crates/proto/src/protocol/mux/debug.rs`,
   [#1585](https://github.com/sozu-proxy/sozu/issues/1585)), and
-  `steady_state_emission_does_not_allocate` (`crates/lib/src/metrics/local_drain.rs`),
+  `steady_state_emission_does_not_allocate` (`crates/proto/src/metrics/local_drain.rs`),
   all held at zero. When the code under test triggers bookkeeping that
   allocates for reasons of its own, measure that bookkeeping alone as a
   control and assert on the difference, as the reused-connection test does.
   `a_routed_request_on_a_reused_backend_connection_copies_no_cluster_id`
-  (`crates/lib/src/protocol/mux/router.rs`) and
+  (`crates/proto/src/protocol/mux/router.rs`) and
   `a_tree_lookup_allocates_nothing_past_its_route_result`
-  (`crates/lib/src/router/mod.rs`, [#1589](https://github.com/sozu-proxy/sozu/issues/1589))
+  (`crates/proto/src/router/mod.rs`, [#1589](https://github.com/sozu-proxy/sozu/issues/1589))
   are of that kind: the first controls only for the debug build's
   `DebugEvent::Str` history push, so any allocation in routing or in the
   per-(cluster, source-IP) gate fails it; the second only for building the
@@ -151,7 +151,7 @@ Notes:
   `crates/lib/tests/` binary with its own allocator instead, as
   `crates/lib/tests/backend_selection.rs` does.
 - **Router hostname resolution is unit-tested with `quickcheck`**
-  (`crates/lib/src/router/mod.rs`,
+  (`crates/proto/src/router/mod.rs`,
   `qc_router_hostname_resolution_matches_the_documented_semantics`), on top of
   the example-based regression tests pinning individual fixed bugs. The
   property is checked against an ORACLE independent of `pattern_trie` —
@@ -173,11 +173,11 @@ Notes:
   `doc/configure.md`'s own prose because that prose was itself added by the
   sozu#1356 fix, so that half is a shared convention rather than an
   independent spec — the case-folding half is genuinely RFC 9110 §4.2.3
-  derived. `crates/lib/src/router/pattern_trie.rs`'s `qc_insert` is the same
+  derived. `crates/proto/src/router/pattern_trie.rs`'s `qc_insert` is the same
   technique applied to raw trie insert/lookup, independent of routing
   semantics.
 - **H2 HEADERS+CONTINUATION reassembly is unit-tested with `quickcheck`**
-  (`crates/lib/src/protocol/mux/h2.rs`,
+  (`crates/proto/src/protocol/mux/h2.rs`,
   `reassembly_property::qc_h2_header_reassembly_survives_interleaved_control_frame_flushes`),
   on top of three example-based pinning tests for the individual fixed bugs
   (`a_legitimate_continuation_survives_an_unrelated_window_update_flush` #1397,
@@ -208,7 +208,7 @@ Notes:
   `a_refused_stream_keeps_the_hpack_decoder_in_sync` and
   `a_refused_padded_prioritized_stream_keeps_the_hpack_decoder_in_sync`.
 - **The H2 write pass's HPACK encoder is unit-tested with `quickcheck`**
-  (`crates/lib/src/protocol/mux/h2.rs`,
+  (`crates/proto/src/protocol/mux/h2.rs`,
   `write_pass_property::qc_one_write_pass_prefixes_its_first_header_block_only`),
   on top of the example-based
   `one_write_pass_prefixes_its_first_header_block_only_and_shares_one_encoder`.
@@ -230,7 +230,7 @@ Notes:
   second, which a generated table size small enough to evict the dynamic table
   would make untrue.
 - **RFC 9218 §4 incremental scheduler fairness is unit-tested with `quickcheck`**
-  (`crates/lib/src/protocol/mux/h2_scheduler.rs`,
+  (`crates/proto/src/protocol/mux/h2_scheduler.rs`,
   `fairness_property::qc_incremental_leadership_visits_every_peer_once_per_cycle`),
   on top of the example-based
   `incremental_leadership_rotates_one_position_per_pass` and
@@ -375,7 +375,7 @@ the skipped job as passed only on that answer of `plan`.
 
 ```bash
 # Unit + lib-level tests, the regression guards of §8 included:
-cargo test -p sozu-lib --locked
+cargo test -p sozu-proto -p sozu-lib --locked
 
 # A single test module / filter:
 cargo test -p sozu-e2e -- h2_              # all H2 e2e tests
@@ -472,12 +472,12 @@ a state machine, the mux, or the command channel:
 - **Pair assertions (positive + negative space).** Assert what you expect *and*
   what you forbid. A teardown reason is returned **iff** a cap is truly
   exhausted; a flow within both caps must **not** report a cap-driven teardown.
-  See `UdpFlow::teardown_reason` (`crates/lib/src/protocol/udp/flow.rs`), which asserts
+  See `UdpFlow::teardown_reason` (`crates/proto/src/protocol/udp/flow.rs`), which asserts
   both directions of the boundary.
 - **A `check_invariants()` full-sweep post-condition** at the end of every public
   state-machine entry point. `UdpManager` runs `check_invariants()` (via the
   `debug_assert_invariants()` wrapper) at the tail of `handle_input` and
-  `handle_timeout` (`crates/lib/src/protocol/udp/manager.rs`), so the *entire* data
+  `handle_timeout` (`crates/proto/src/protocol/udp/manager.rs`), so the *entire* data
   structure is revalidated after every mutation, not just the field that changed.
 - **`debug_assert!`, not `assert!`, on the datapath.** `debug_assert!` is
   compiled out in release, so it lives in every test/e2e/fuzz/dev build and
@@ -496,10 +496,10 @@ introduce and expensive to debug from a symptom.
 
 ### Worked example: the UDP core
 
-`crates/lib/src/protocol/udp/{manager,flow}.rs` is the reference. Both files
+`crates/proto/src/protocol/udp/{manager,flow}.rs` is the reference. Both files
 are dense in `debug_assert`s, and `manager.rs` has the full
 `check_invariants()` sweep. The invariants `UdpManager::check_invariants`
-enforces (`crates/lib/src/protocol/udp/manager.rs`):
+enforces (`crates/proto/src/protocol/udp/manager.rs`):
 
 1. **Table → slab consistency** — every `FlowId` in the routing table points at a
    live slab slot (no dangling keys).
@@ -555,7 +555,7 @@ Each harness is one file of `crates/testing/sim/tests/`, and one campaign:
 | `timer_walk` | `TIMER` | the wheel that holds every timeout of a worker, `Timer` | 256 × 600 |
 | `command_channel_walk` | `COMMAND_CHANNEL` | the command channel, `Channel`: the sessions of the main process with a worker, a client, the command line or a reader of events, through hot upgrades | 256 × 1500 |
 | `pool_walk` | `POOL` | the buffer pool, `poule::Pool`, and its bookkeeping alone, `poule::slots::Slots` | 256 × 400 |
-| `checkout_walk` | `CHECKOUT` | the buffers of a worker, `Checkout`, and the pool that lends them, `sozu_lib::pool::Pool` | 256 × 400 |
+| `checkout_walk` | `CHECKOUT` | the buffers of a worker, `Checkout`, and the pool that lends them, `sozu_proto::pool::Pool` | 256 × 400 |
 | `kawa_h1_walk` | `KAWA_H1` | the HTTP/1.1 of `kawa`: its parser, its converter, the buffer they share and the fields of a connection, against a reader of whole messages | 1024 × 600 |
 | `kawa_hpack_walk` | `KAWA_HPACK` | the field blocks of HTTP/2 in `kawa`, `Encoder` and `Decoder`, against a codec written from RFC 7541: changes of the table size, blocks that are lost and blocks that are damaged | 1024 × 200 |
 | `kawa_h2_walk` | `KAWA_H2` | the HTTP/2 of `kawa`: its frames, and the messages that a proxy takes from HTTP/2 or HTTP/1.1 and gives to either, or to a client of HTTP/1.0, against a reader of whole connections | 1024 × 400 |
@@ -591,7 +591,7 @@ that Sōzu ships, and once more with `--features simd,tolerant-http1-parser`. Th
 also walks the tolerant parser with its scalar scan. It sets `KAWA_REQUIRE_SIMD` on the
 runs with `simd`, so a machine without a vector scan fails instead of walking the scalar
 one again.
-These features of `sozu-sim` pass on those of `sozu-lib`. A seed that fails says which
+These features of `sozu-sim` pass on those of `sozu-proto`. A seed that fails says which
 parser and which scan it ran, and the features that build them again. A `--workspace`
 command also builds `sozu`, whose default features turn `simd` on for everyone.
 
@@ -600,7 +600,7 @@ state: byte-identical replay of one seed plus divergence across seeds; the
 request ULID the core mints being a pure function of the seed; the stream-idle
 deadline holding through every millisecond of `crate::timer`'s documented
 `(delay_ms + tick_ms/2) mod tick_ms` earliness window (see `duration_to_tick` in
-`crates/lib/src/timer.rs`) and retiring the stream only strictly past it; the
+`crates/proto/src/timer.rs`) and retiring the stream only strictly past it; the
 concurrent-stream ceiling under one-octet reads and one-octet writes; and
 per-stream inbound flow-control credit matching, exactly, the octets the peer
 spent on that stream while frame headers straddle reads.
@@ -634,7 +634,7 @@ the example.
 
 A session that holds its sockets needs a network to run on, and `sozu_sim::net`
 (`crates/testing/sim/src/net.rs`) is one. `SimNetwork` is a `Network` and
-`SimStream` a `Transport` (`crates/lib/src/transport.rs`). The harness plays every
+`SimStream` a `Transport` (`crates/proto/src/transport.rs`). The harness plays every
 peer, and takes the events when it likes.
 
 It must not be kinder than the kernel. A session that misses an event which comes
@@ -654,7 +654,7 @@ The world also moves in the middle of a pass: `SimNetwork::meanwhile` runs a ste
 the harness before each call of the proxy.
 
 `tcp_session_walk.rs` is the example. `EventLoop` (`crates/testing/sim/src/event_loop.rs`)
-serves the events as `Worker::turn` does, with the functions of `sozu_lib::turn`, and
+serves the events as `Worker::turn` does, with the functions of `sozu_proto::turn`, and
 the harness asks two questions that hold for any session. Did each peer get what the
 other one sent? And once no event is left, does every session that stays wait for
 something that only a peer can do?
@@ -676,7 +676,7 @@ handshake, a connect, an upgrade or a tunnel.
 These three harnesses look at a session after every call, so they need a loop of their
 own. `http_session_sim.rs` looks at what the clients and the backends see, and runs the
 worker of production: `Worker` (`crates/testing/sim/src/worker.rs`) holds a
-`sozu_lib::server::Worker` whose runtime is in memory
+`sozu_proto::server::Worker` whose runtime is in memory
 (`crates/testing/sim/src/runtime.rs`). The harness plays its main process, which sends
 the clusters and the backends as orders on the command channel and checks each answer.
 The worker accepts its clients itself, so some wait at the door of a full worker, some are
@@ -707,7 +707,7 @@ send a reset, a peer that closed answers nothing to what still comes, and a rese
 back bytes that had arrived. These tests fail the day it changes, and then the comparison
 can play less by itself.
 
-`MoonpoolWorker` is a whole worker over that network: `sozu_lib::server::Worker`, the one
+`MoonpoolWorker` is a whole worker over that network: `sozu_proto::server::Worker`, the one
 that `Server` runs on mio, with the clock of the providers and a channel held in memory.
 `MainProcess` is the other end of that channel, and gives it orders. Its loop fails when a
 wait ends with neither an event nor its deadline, so the first rule holds in every run.
@@ -913,14 +913,14 @@ once it no longer replays what it found.
 ### Code that can be simulated stays so
 
 A file that reads the clock or names `mio` cannot be simulated.
-`crates/lib/tests/sans_io.rs` lists the files of `crates/lib/src/` that still
+`crates/proto/tests/sans_io.rs` lists the files of `crates/proto/src/` that still
 do, tests set aside, and fails for any other. A new file takes
 its time as an argument (`now: Instant`) and leaves the sockets to its caller. The
 lists only shrink: the test also asks to remove a file that no longer needs its
 entry.
 
 What drives a core, or measures what it did, has no caller to give it the time:
-`Mux`, `SessionMetrics`, the timer wheel. It reads `sozu_lib::clock`, one clock
+`Mux`, `SessionMetrics`, the timer wheel. It reads `sozu_proto::clock`, one clock
 per worker thread. In production it is the system's. A harness holds a
 `clock::GivenClock` for the length of a run and moves it with `advance`, so all of
 them see the same instant. `sans_io.rs` lists these files too.
@@ -966,7 +966,7 @@ that silently keeps drawing fresh ones, a shadow model that never inspects
 the core's actual output, and chaos that is on by default but rarely fires —
 read it before adding another simulator.
 
-The H2 mux (`crates/lib/src/protocol/mux/`) is no longer a stated direction:
+The H2 mux (`crates/proto/src/protocol/mux/`) is no longer a stated direction:
 `crates/testing/sim/tests/h2_simulation.rs` drives `ConnectionH2` under the same recipe, and it
 is now byte-in / byte-out like every other simulator here. It got there the hard
 way, and the transition is the recipe's own promise collected: the harness used
@@ -980,29 +980,29 @@ That is the "swap the driver, keep the scenarios" promise each sub-machine
 extraction makes, and this is the first time it has been collected in full.
 
 **`Pipe`, the three PROXY protocol states and the ClientHello preread**
-(`crates/lib/src/protocol/pipe.rs`, `crates/lib/src/protocol/proxy_protocol/`,
-`crates/lib/src/protocol/tcp_preread/shell.rs`) keep the connection inside them, so they
-ask for less of it instead: any `Transport` (`crates/lib/src/transport.rs`) will do.
-The socket of a worker is one (`MioStream`, `crates/lib/src/socket/kernel.rs`), and so is a
+(`crates/proto/src/protocol/pipe.rs`, `crates/proto/src/protocol/proxy_protocol/`,
+`crates/proto/src/protocol/tcp_preread/shell.rs`) keep the connection inside them, so they
+ask for less of it instead: any `Transport` (`crates/proto/src/transport.rs`) will do.
+The socket of a worker is one (`MioStream`, `crates/runtime-mio/src/socket.rs`), and so is a
 connection held in memory, whose reads, room and events the harness decides. The
 trait's documentation is the contract such a connection has to keep, the
 edge-triggered events first. Their `splice(2)` twins are the exception: they move
 bytes between descriptors, so only real sockets test them.
 
-**`TcpSession` and `TcpProxy`** (`crates/lib/src/tcp.rs`) dial their backends, so they
+**`TcpSession` and `TcpProxy`** (`crates/proto/src/tcp.rs`) dial their backends, so they
 take the `Network` that does it as a parameter, and both connections of a session are
 streams of that network. `TcpProxy::create_session` starts a session on a connection that
 the harness made. What the listeners accept on comes from the same network
-(`Network::listen`), and stays with the proxy (`crates/lib/src/listen_socket.rs`): a
+(`Network::listen`), and stays with the proxy (`crates/proto/src/listen_socket.rs`): a
 network that has none leaves these calls out, and its harness makes the connections of
 the clients itself.
 
-**`HttpSession` and `HttpsSession`** (`crates/lib/src/http.rs`,
-`crates/lib/src/https.rs`), with their proxies, do the same from
+**`HttpSession` and `HttpsSession`** (`crates/proto/src/http.rs`,
+`crates/proto/src/https.rs`), with their proxies, do the same from
 `HttpProxy::create_session` and `HttpsProxy::create_session` on: the PROXY protocol header,
 the preface of HTTP/2 or the TLS handshake, the multiplexer, then the tunnel of an
 upgrade. The network's streams answer two more questions, `HttpStream` and
-`HttpsStream` (`crates/lib/src/transport.rs`): what the multiplexer makes of a
+`HttpsStream` (`crates/proto/src/transport.rs`): what the multiplexer makes of a
 connection, which a worker names after its session for the log, and what carries the
 TLS of a client over one.
 
@@ -1072,7 +1072,7 @@ The out-of-workspace `sozu-fuzz` crate (`crates/testing/fuzz/`) has seven cargo-
 | Target | Surface | Defends against |
 |---|---|---|
 | `fuzz_frame_parser` | H2 frame parser (`protocol::mux::parser`, RFC 9113 §6) | length-confusion / framing CVEs (`ensure_frame_size!`); parser must reject via `H2Error`/`nom::Err`, never panic |
-| `fuzz_hpack_decoder` | HPACK decoder (RFC 7541, `sozu_lib::protocol::mux::hpack`) under three dynamic-table profiles, plus a raw Huffman decode | header-block oversize and incomplete-update flaws; resize/eviction paths; Huffman padding and EOS |
+| `fuzz_hpack_decoder` | HPACK decoder (RFC 7541, `sozu_proto::protocol::mux::hpack`) under three dynamic-table profiles, plus a raw Huffman decode | header-block oversize and incomplete-update flaws; resize/eviction paths; Huffman padding and EOS |
 | `fuzz_hpack_roundtrip` | HPACK encoder → decoder over a script of fields, representations, Huffman flags and size updates | encoder/decoder dynamic-table drift; Huffman encode/decode asymmetry |
 | `fuzz_udp_flow` | the sans-io UDP core + flow-key extraction + PPv2 DGRAM framing | flow-count overrun, gauge underflow, fd/slab leak; reuses the same invariants the simulator asserts |
 | `fuzz_tcp_clienthello` | the sans-io TCP SNI-preread core (`protocol::tcp_preread`, [#1279](https://github.com/sozu-proxy/sozu/issues/1279)) — TLS record/ClientHello parsing, PROXY-v2 stripping, SNI/ALPN routing | the core mutating the fed byte window, a latched terminal verdict (`Routed`/`Reject`) changing on a later call, `NeedMore` reappearing after a terminal, `content_offset` exceeding the fed window, a `NeedMore` deadline regressing across calls |
@@ -1127,11 +1127,11 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   (`crates/testing/e2e/src/tests/tests.rs`), which draws a free localhost port from the
   registry. Hardcoded ports collide under parallel test execution, and so
   do counters that restart at the same value in every process. Unit tests in
-  `crates/lib/` use `sozu_lib::testing::provide_port()`, which hands out ports from
+  `crates/proto/` and `crates/runtime-mio/` use `sozu_runtime_mio::testing::provide_port()`, which hands out ports from
   12000–19999. So does a process-level test in `crates/bin/tests/` for a port that its
   Sōzu binds: a port learnt by binding port 0 and releasing it can be given
   again, to another test or to a backend, before Sōzu binds it. Both allocators pass every port through
-  `sozu_lib::testing::reserve_port()`, which keeps it reserved while the
+  `sozu_runtime_mio::testing::reserve_port()`, which keeps it reserved while the
   process reserves its next 255 ports (a bound kept on the descriptors it
   costs): a non-listening TCP socket, bound exclusively before
   `SO_REUSEADDR` and `SO_REUSEPORT` are set on it, so the test's own
@@ -1207,7 +1207,7 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   a **partial** read moves: a per-frame counter such as
   `h2.frames.rx.headers` ticks only on a frame completed and cannot witness
   one still arriving, whereas `bytes_in` (`ConnectionH2::handle_read`,
-  `crates/lib/src/protocol/mux/h2.rs`) advances on every socket read, and
+  `crates/proto/src/protocol/mux/h2.rs`) advances on every socket read, and
   `read_space` caps each read at exactly the bytes the current frame stage
   expects, so the total is exact rather than approximate. Gate on that total
   — and fail the run on an overshoot, which would mean something else feeds
@@ -1215,7 +1215,7 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   a `sleep`: a second write that lands "usually after" is the same defect in
   a new costume. The second half is sozu#1637: once #1625 (sozu#1604)
   queued every control frame in the separate output queue
-  (`ConnectionH2::output`, `crates/lib/src/protocol/mux/h2.rs`), the
+  (`ConnectionH2::output`, `crates/proto/src/protocol/mux/h2.rs`), the
   GOAWAY could no longer clobber the half-read frame, the same mutation left
   the split test green again, and only unit tests reading the internal flag
   still failed. The re-run mutation was the evidence that the guard protected
@@ -1231,7 +1231,7 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   digits.** An HPACK block is not text. `payload.windows(3).any(|w| w == b"421")`
   matches any three adjacent bytes, and every Sōzu response carries a `Sozu-Id`
   correlation header (`HttpContext::on_response_headers`,
-  `crates/lib/src/protocol/kawa_h1/editor.rs`) whose value is
+  `crates/proto/src/protocol/kawa_h1/editor.rs`) whose value is
   the session's 26-character Crockford base-32 ULID — an alphabet holding every
   decimal digit, emitted with the Huffman bit clear, so it lands in the block as
   plain ASCII. A 3-digit needle therefore matches an ordinary 200 about once in
@@ -1270,7 +1270,7 @@ skipping it produced a real flaky-test or papered-over-bug commit.
 - **`decode_status` returns `None` on a size-update-prefixed block, and whether
   that is fail-closed depends on the call site.** `H2BlockConverter::emit_pending_size_update_if_new_block`
   (`crates/kawa/src/protocol/h2/converter.rs`, armed in
-  `ConnectionH2::handle_settings_frame`, `crates/lib/src/protocol/mux/h2.rs`) prepends a `001xxxxx` HPACK dynamic table
+  `ConnectionH2::handle_settings_frame`, `crates/proto/src/protocol/mux/h2.rs`) prepends a `001xxxxx` HPACK dynamic table
   size update when a peer changes `SETTINGS_HEADER_TABLE_SIZE`, and three e2e
   call sites send one: `h2_security_tests.rs:2451` (value 0) and
   `h2_handshake_chromium_146` (`crates/testing/e2e/src/tests/h2_utils.rs`, value 65 536) from
@@ -1292,9 +1292,9 @@ skipping it produced a real flaky-test or papered-over-bug commit.
 - **A test that only reddens under CI load is not automatically a flake — find
   the production site first.** Before retrying or quarantining, ask whether the
   symptom is reachable at all. #1353's 421 has exactly one emission site
-  (`Mux::ready_inner`, `crates/lib/src/protocol/mux/mod.rs`), reachable only through
+  (`Mux::ready_inner`, `crates/proto/src/protocol/mux/mod.rs`), reachable only through
   `RetrieveClusterError::SniAuthorityMismatch`, which is constructed at exactly
-  one site (`Router::route_from_request`, `crates/lib/src/protocol/mux/router.rs`) immediately after
+  one site (`Router::route_from_request`, `crates/proto/src/protocol/mux/router.rs`) immediately after
   `incr!(names::http::SNI_AUTHORITY_MISMATCH)` — and the failing run reported
   that counter unmoved, alongside a correct backend request count. The proxy was
   innocent by construction, and sixteen serial local reproductions were never
@@ -1344,9 +1344,9 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   quiet path, confirm a session actually gets there — planting a temporary
   unconditional `panic!` in the target function and running the suite settles
   it in one run. The worked example is `protocol::kawa_h1::Http`: neither
-  `HttpStateMachine` (`Expect | Mux | WebSocket`, `crates/lib/src/http.rs`) nor
+  `HttpStateMachine` (`Expect | Mux | WebSocket`, `crates/proto/src/http.rs`) nor
   `HttpsStateMachine` (`Expect | Handshake | Mux | WebSocket`,
-  `crates/lib/src/https.rs`) had a variant holding it and `Http::new` had no code
+  `crates/proto/src/https.rs`) had a variant holding it and `Http::new` had no code
   caller under either module spelling, so H1 runs through `protocol/mux` and
   the whole session — including `kawa_h1::save_http_status_metric` — was dead
   in every binary. It was deleted on 2026-09-20 (sozu#1346); the unit test
@@ -1364,13 +1364,13 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   `error` — every `log_context!` expansion on a clean path is a `trace!` — so
   raise the level, scoped (`"error,sozu_lib::protocol::mux=trace"`), or provoke an
   error path on purpose. And do NOT reuse the UDP drain from
-  `capture_test_logs_at_level` (`crates/lib/src/lib.rs`): it reads only after the run and
+  `capture_test_logs_at_level` (`crates/proto/src/lib.rs`): it reads only after the run and
   silently drops datagrams at H2 volume, which is a load-sensitive flake, whereas
   a file has no loss mode. Worked example for raising the level:
   `tests::h2_log_context_tests::test_h2_proxy_protocol_peer_is_the_advertised_client`.
   Worked example for provoking instead, which is the only option when EVERY
   expansion of a macro is an `error!` — `log_socket_context!` in
-  `crates/lib/src/socket/kernel.rs` is:
+  `crates/runtime-mio/src/socket.rs` is:
   `tests::socket_log_context_tests::test_tls_socket_log_peer_is_the_advertised_client`.
   Full cost and residue in
   `crates/testing/e2e/COVERAGE.md > Out of e2e reach by construction`.
@@ -1474,21 +1474,21 @@ expected to move, and nothing else.
 ## 8. Regression guards
 
 A regression guard is a test that *mechanically enforces a convention* so it
-cannot rot. The model is `crates/lib/tests/log_layout.rs`:
+cannot rot. The model is `crates/proto/tests/log_layout.rs`:
 
-- It walks every `crates/lib/src/**/*.rs` and asserts that every `error!`/`warn!`/
+- It walks every `crates/proto/src/**/*.rs` and asserts that every `error!`/`warn!`/
   `info!`/`debug!`/`trace!` call site carries the canonical log-context envelope
   (a `log_context*!()` macro or `.log_context()` call) within a bidirectional
   window — enforcing the "every protocol log line carries a load-bearing tag"
   rule from `CLAUDE.md > Logging`.
-- The scan logic is shared with `crates/lib/build.rs` via `include!`, so the test gate
+- The scan logic is shared with `crates/proto/build.rs` via `include!`, so the test gate
   and a build-time `cargo:warning=` emitter cannot diverge: drift is *both* a
   failing test and a visible warning on every `cargo build`.
 - It ships a `KNOWN_PREEXISTING_VIOLATIONS` allowlist as a pressure-release valve
   for incremental cleanup. The list is currently empty; new sites must use the
   canonical envelope rather than join the allowlist.
 
-`crates/lib/tests/sans_io.rs` is a second one: a file of `crates/lib/src/` that reads
+`crates/proto/tests/sans_io.rs` is a second one: a file of `crates/proto/src/` that reads
 the clock or names `mio` must be on its list, which only shrinks (§5, "Code that can
 be simulated stays so").
 

@@ -1,0 +1,200 @@
+//! Kawa-adjacent H1 parsing helpers.
+//!
+//! Reads the authority of a request, which a listener with
+//! `tolerant-http1-parser` accepts in more spellings. The method and the
+//! comparison of names are Kawa's own, `kawa::method` and `kawa::field`, so that
+//! Sōzu and the parser read a request the same way. Pure-function module; no
+//! session state.
+
+use std::{cmp::min, fmt::Write};
+
+use nom::{
+    AsChar, Err, IResult, Parser,
+    bytes::{self, complete::take_while},
+    character::complete::digit1,
+    combinator::opt,
+    error::{Error, ErrorKind},
+    sequence::preceded,
+};
+
+pub use kawa::{field::compare_no_case, h1::selected_scanner, method::Method};
+
+#[cfg(feature = "tolerant-http1-parser")]
+fn is_hostname_char(i: u8) -> bool {
+    i.is_alphanum() ||
+  // the domain name should not start with a hyphen or dot
+  // but is it important here, since we will match this to
+  // the list of accepted clusters?
+  // BTW each label between dots has a max of 63 chars,
+  // and the whole domain should not be larger than 253 chars
+  //
+  // this tolerant parser also allows underscore, which is wrong
+  // in domain names but accepted by some proxies and web servers
+  // see https://github.com/sozu-proxy/sozu/issues/480
+  b"-._".contains(&i)
+}
+
+#[cfg(not(feature = "tolerant-http1-parser"))]
+fn is_hostname_char(i: u8) -> bool {
+    i.is_alphanum() ||
+  // the domain name should not start with a hyphen or dot
+  // but is it important here, since we will match this to
+  // the list of accepted clusters?
+  // BTW each label between dots has a max of 63 chars,
+  // and the whole domain should not be larger than 253 chars
+  b"-.".contains(&i)
+}
+
+pub fn hostname_and_port(i: &[u8]) -> IResult<&[u8], (&[u8], Option<u16>)> {
+    let (i, host) = take_while(is_hostname_char)(i)?;
+    if host.is_empty() {
+        return Err(Err::Error(Error::new(i, ErrorKind::Alpha)));
+    }
+    let (i, port_bytes) = opt(preceded(bytes::complete::tag(":"), digit1)).parse(i)?;
+    let port = match port_bytes {
+        // `digit1` guarantees ASCII digits, so the slice is always valid UTF-8;
+        // `parse::<u16>()` rejects values that overflow the 16-bit port space
+        // (RFC 6335 §6) and `Ok(0)` is explicitly rejected because port 0 is
+        // reserved by the same RFC and not a routable authority.
+        Some(bytes) => match std::str::from_utf8(bytes).unwrap().parse::<u16>() {
+            Ok(p) if p != 0 => Some(p),
+            _ => return Err(Err::Error(Error::new(bytes, ErrorKind::Digit))),
+        },
+        None => None,
+    };
+
+    if !i.is_empty() {
+        return Err(Err::Error(Error::new(i, ErrorKind::Eof)));
+    }
+    Ok((i, (host, port)))
+}
+
+pub fn view(buf: &[u8], size: usize, points: &[usize]) -> String {
+    let mut view = format!("{points:?} => ");
+    let mut end = 0;
+    for (i, point) in points.iter().enumerate() {
+        if *point > buf.len() {
+            break;
+        }
+        let start = if end + size < *point {
+            view.push_str("... ");
+            point - size
+        } else {
+            end
+        };
+        let stop = if i + 1 < points.len() {
+            min(buf.len(), points[i + 1])
+        } else {
+            buf.len()
+        };
+        end = if point + size > stop {
+            stop
+        } else {
+            point + size
+        };
+        for element in &buf[start..*point] {
+            let _ = view.write_fmt(format_args!("{element:02X} "));
+        }
+        view.push_str("| ");
+        for element in &buf[*point..end] {
+            let _ = view.write_fmt(format_args!("{element:02X} "));
+        }
+    }
+    if end < buf.len() {
+        view.push_str("...")
+    }
+    view
+}
+
+#[test]
+fn test_view_out_of_bound() {
+    println!(
+        "{}",
+        view(
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+            2,
+            &[5, 5, 8, 9, 9, 13, 80]
+        )
+    );
+}
+
+#[test]
+fn hostname_and_port_rejects_empty_host() {
+    assert!(hostname_and_port(b":80").is_err());
+}
+
+#[test]
+fn hostname_and_port_rejects_out_of_range_port() {
+    assert!(hostname_and_port(b"example.com:65536").is_err());
+}
+
+#[test]
+fn hostname_and_port_rejects_port_zero() {
+    // RFC 6335 §6 reserves port 0; it cannot identify a TCP/UDP service.
+    assert!(hostname_and_port(b"example.com:0").is_err());
+}
+
+#[test]
+fn hostname_and_port_accepts_u16_port() {
+    let (remaining, (host, port)) = hostname_and_port(b"example.com:65535").unwrap();
+
+    assert!(remaining.is_empty());
+    assert_eq!(host, b"example.com");
+    assert_eq!(port, Some(65535));
+}
+
+#[test]
+fn hostname_and_port_returns_no_port_when_absent() {
+    let (remaining, (host, port)) = hostname_and_port(b"example.com").unwrap();
+
+    assert!(remaining.is_empty());
+    assert_eq!(host, b"example.com");
+    assert_eq!(port, None);
+}
+
+/// The ASCII constraint `router::DomainRule::from_str` cites when it
+/// explains why leaving its hostname regexes on the regex crate's
+/// default Unicode case folding is unobservable: no byte outside ASCII
+/// ever reaches `Router::lookup` as part of a hostname.
+///
+/// `is_hostname_char` gates the `take_while`, so a non-ASCII byte ends
+/// the host early and the leftover trips this function's own
+/// `if !i.is_empty()` guard — the whole authority is refused with
+/// `ErrorKind::Eof`, which `frontend_from_request` (`crates/proto/src/http.rs`,
+/// `crates/proto/src/https.rs`) surfaces as `FrontendFromRequestError::HostParse`
+/// and the mux answers 400. Note that it is this guard, not the
+/// `InvalidCharsAfterHost` branch in the callers, that does the refusing:
+/// a successful return always carries an empty remainder.
+///
+/// The byte sweep is exhaustive rather than exemplary: one `é` would only
+/// show that ONE non-ASCII byte is refused.
+///
+/// To SEE THIS RED: make `is_hostname_char` admit non-ASCII — add
+/// `|| i >= 0x80` to it. The sweep reports the first accepted byte above
+/// 0x7F, and `café.example.com` starts parsing instead of erroring.
+#[test]
+fn is_hostname_char_admits_only_ascii() {
+    for byte in u8::MIN..=u8::MAX {
+        assert!(
+            !is_hostname_char(byte) || byte.is_ascii(),
+            "is_hostname_char accepted the non-ASCII byte {byte:#04x}; \
+             DomainRule::from_str's Unicode case folding stops being \
+             unobservable the moment one of these can reach a hostname",
+        );
+    }
+
+    // `café.example.com`: `é` is U+00E9, two UTF-8 bytes, neither ASCII.
+    // The host stops at `caf` and the rest is refused outright.
+    assert!(
+        hostname_and_port("café.example.com".as_bytes()).is_err(),
+        "a non-ASCII byte must fail the whole authority, not truncate it to `caf`",
+    );
+
+    // Control: the same name spelled in ASCII parses whole, so the
+    // rejection above is the non-ASCII byte and not the shape.
+    let (remaining, (host, port)) =
+        hostname_and_port(b"cafe.example.com").expect("the ASCII spelling must parse");
+    assert!(remaining.is_empty());
+    assert_eq!(host, b"cafe.example.com");
+    assert_eq!(port, None);
+}

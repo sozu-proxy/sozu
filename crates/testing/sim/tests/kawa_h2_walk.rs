@@ -482,7 +482,7 @@ impl ParserCallbacks<Memory> for OnHead {
 
 /// Whether the proxy takes this trailer out of a request, as
 /// `HttpContext::filter_request_trailers` does
-/// (`crates/lib/src/protocol/kawa_h1/editor.rs`).
+/// (`crates/proto/src/protocol/kawa_h1/editor.rs`).
 fn is_kept_out(name: &[u8], value: &[u8]) -> bool {
     is_trailer_forbidden_field(name) || reads_as_request_line(value)
 }
@@ -574,7 +574,7 @@ impl Stream {
     }
 
     /// Read the storage as HTTP/1.1, as `ConnectionH1::handle_read` does
-    /// (`crates/lib/src/protocol/mux/h1.rs`).
+    /// (`crates/proto/src/protocol/mux/h1.rs`).
     fn parse(&mut self) {
         let kawa = &mut self.kawa;
         let blocks = kawa.blocks.len();
@@ -594,7 +594,7 @@ impl Stream {
     }
 
     /// Read a field block, as `ConnectionH2::handle_headers_frame` does
-    /// (`crates/lib/src/protocol/mux/h2.rs`).
+    /// (`crates/proto/src/protocol/mux/h2.rs`).
     fn read_block(
         &mut self,
         decoder: &mut Decoder,
@@ -649,7 +649,7 @@ impl Stream {
     /// Change the head that is about to be converted as the operator asks. That
     /// of a request changes once it is routed, as in
     /// `apply_request_rewrites_and_headers`
-    /// (`crates/lib/src/protocol/mux/router.rs`).
+    /// (`crates/proto/src/protocol/mux/router.rs`).
     fn edit(&mut self) {
         let kawa = &mut self.kawa;
         let edits = &mut self.edits_left;
@@ -956,7 +956,7 @@ impl Outbound {
 
     /// Write what the connection has queued, then `stream`, while the socket has
     /// room, as `H2Shell::flush_stream_out` does
-    /// (`crates/lib/src/protocol/mux/h2.rs`). Returns whether nothing is left.
+    /// (`crates/proto/src/protocol/mux/h2.rs`). Returns whether nothing is left.
     fn flush(&mut self, stream: &mut Stream, room: &mut usize) -> bool {
         loop {
             // SAFETY: neither the queue nor the message changes before
@@ -994,7 +994,7 @@ impl Outbound {
     }
 
     /// Drop what `stream` has queued, as `ConnectionH2::remove_dead_stream` does
-    /// (`crates/lib/src/protocol/mux/h2.rs`).
+    /// (`crates/proto/src/protocol/mux/h2.rs`).
     fn forget(&mut self, at: usize, stream: &mut Stream) {
         if self.parked == Some(at) {
             self.parked = None;
@@ -1326,7 +1326,7 @@ impl Proxy {
             self.give_up(at, H2Error::InternalError, cx);
         } else if !end_at_close(kawa) {
             // Only what is not converted goes, as `ConnectionH2::end_stream`
-            // does (`crates/lib/src/protocol/mux/h2.rs`).
+            // does (`crates/proto/src/protocol/mux/h2.rs`).
             kawa.blocks.clear();
             self.fail(at, H2Error::InternalError, cx);
         }
@@ -1380,7 +1380,7 @@ impl Proxy {
     }
 
     /// Read a frame that came whole, as `ConnectionH2::handle_frame` does
-    /// (`crates/lib/src/protocol/mux/h2.rs`).
+    /// (`crates/proto/src/protocol/mux/h2.rs`).
     fn take_frame(&mut self, frame: &Frame, lands: bool, cx: &mut Cx<'_, Self>) {
         let (read, content) = read_frame(frame, 16384).expect("a frame that is right");
         assert_eq!(Ok(content), frame.content(), "{frame:?}");
@@ -1461,7 +1461,7 @@ impl Proxy {
 
     /// The payload of a DATA frame, `length` octets that its message holds behind
     /// what it parsed, as `ConnectionH2::handle_data_frame` reads it
-    /// (`crates/lib/src/protocol/mux/h2.rs`).
+    /// (`crates/proto/src/protocol/mux/h2.rs`).
     fn take_data(&mut self, data: &parser::Data, length: usize, cx: &mut Cx<'_, Self>) {
         let at = place_of(data.stream_id);
         let stream = &mut self.streams[at];
@@ -1509,7 +1509,7 @@ impl Proxy {
 
     /// The proxy ends a message that did not end by itself, as
     /// `forcefully_terminate_answer` does
-    /// (`crates/lib/src/protocol/mux/answers.rs`).
+    /// (`crates/proto/src/protocol/mux/answers.rs`).
     fn give_up(&mut self, at: usize, code: H2Error, cx: &mut Cx<'_, Self>) {
         let stream = &mut self.streams[at];
         if let Sink::Http2(outbound) = &mut self.sink {
@@ -1572,7 +1572,7 @@ impl Proxy {
     }
 
     /// Write some of a message, as `ConnectionH1::poll_write_target` and
-    /// `ConnectionH1::handle_write` do (`crates/lib/src/protocol/mux/h1.rs`).
+    /// `ConnectionH1::handle_write` do (`crates/proto/src/protocol/mux/h1.rs`).
     /// Returns whether something left, or was dropped in place of leaving.
     fn write_http1(&mut self, at: usize, limit: usize, cx: &mut Cx<'_, Self>) -> bool {
         let stream = &mut self.streams[at];
@@ -1618,7 +1618,7 @@ impl Proxy {
     }
 
     /// One pass over the messages, as `H2Shell::write_streams` does
-    /// (`crates/lib/src/protocol/mux/h2.rs`), or as many as something leaves in.
+    /// (`crates/proto/src/protocol/mux/h2.rs`), or as many as something leaves in.
     fn write_http2(&mut self, limit: usize, cx: &mut Cx<'_, Self>) {
         let mut room = limit;
         loop {

@@ -85,7 +85,7 @@ use async_trait::async_trait;
 use moonpool_sim::{RandomProvider, SimContext, SimulationResult, Workload, current_sim_seed};
 use rusty_ulid::Ulid;
 use sozu_command_lib::proto::command::{LoadBalancingAlgorithms, LoadMetric};
-use sozu_lib::{
+use sozu_proto::{
     Protocol,
     backends::{Backend, BackendError, BackendMap, BackendStatus},
     protocol::{
@@ -97,7 +97,7 @@ use sozu_lib::{
     },
     retry::{RetryAction, RetryPolicy},
 };
-use sozu_sim::{Campaign, run_seeds};
+use sozu_sim::{Campaign, net::SimStream, run_seeds};
 
 /// `SOZU_BACKEND_SELECTION_SIM_SEED`, `SOZU_BACKEND_SELECTION_SIM_SEEDS` and
 /// `SOZU_BACKEND_SELECTION_SIM_STEPS`.
@@ -249,7 +249,7 @@ enum DialOutcome {
 struct Harness {
     map: BackendMap,
     slots: Vec<Rc<RefCell<Backend>>>,
-    router: Router,
+    router: Router<SimStream>,
     /// Expected `active_connections` per slot.
     shadow: HashMap<usize, usize>,
     /// Slots of the connections this harness dialled successfully and has

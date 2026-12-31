@@ -4,7 +4,7 @@
 //! RFC 9110 §7.8 has a server that sends 101 send an `Upgrade` field naming
 //! the protocol(s) it switches to, and forbids it to switch to a protocol
 //! the client did not indicate. `HttpContext::on_response_headers`
-//! (`crates/lib/src/protocol/kawa_h1/editor.rs`) therefore honours a 101 to a
+//! (`crates/proto/src/protocol/kawa_h1/editor.rs`) therefore honours a 101 to a
 //! request that asked for an upgrade only when its `Upgrade` names at least
 //! one protocol, and only protocols the forwarded request offered
 //! (`HttpContext::upgrade_offer`). Before, any 101 to such a request opened
@@ -243,7 +243,7 @@ fn assert_refused(label: &str, observation: &Observation) {
 /// reach `/admin` or `/internal` through it.
 ///
 /// TO SEE THIS RED: drop the offered-protocol clause of the 101 check of
-/// `HttpContext::on_response_headers` (`crates/lib/src/protocol/kawa_h1/editor.rs`);
+/// `HttpContext::on_response_headers` (`crates/proto/src/protocol/kawa_h1/editor.rs`);
 /// the client reads the 101 and then the protected body.
 #[test]
 fn test_a_bare_101_to_an_upgrade_request_cannot_reach_protected_paths() {

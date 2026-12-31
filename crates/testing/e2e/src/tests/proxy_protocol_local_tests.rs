@@ -140,7 +140,7 @@ fn accept_within(backend: &mut SyncBackend, client_id: usize, deadline: Duration
 // refused with a graceful FIN, exactly like a plain-TCP repeat offender.
 // =========================================================================
 
-/// To SEE THIS RED: in `crates/lib/src/protocol/proxy_protocol/parser.rs`, make
+/// To SEE THIS RED: in `crates/proto/src/protocol/proxy_protocol/parser.rs`, make
 /// `parse_v2_header`'s `Command::Local` arm keep the parsed block instead of
 /// yielding `ProxyAddr::AfUnspec` (the pre-fix behaviour was a single
 /// `HeaderV2 { command, family, addr }` with no `match` on `command`). Each
@@ -262,7 +262,7 @@ fn test_ppv2_local_cannot_forge_the_tcp_source_address() {
 // what a `LOCAL` header must NOT be able to forge.
 // =========================================================================
 
-/// To SEE THIS RED: in `crates/lib/src/protocol/proxy_protocol/parser.rs`, make
+/// To SEE THIS RED: in `crates/proto/src/protocol/proxy_protocol/parser.rs`, make
 /// `parse_v2_header`'s `Command::Local` arm keep the parsed block instead of
 /// yielding `ProxyAddr::AfUnspec`. The forged session then upgrades, reaches
 /// the backend carrying `X-Real-IP: 10.0.0.42`, and both `local_refused` and

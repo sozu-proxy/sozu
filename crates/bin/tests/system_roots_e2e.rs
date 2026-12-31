@@ -202,7 +202,7 @@ fn said(output: &Output) -> String {
 }
 
 /// TO SEE THIS RED: hand an empty store to `HealthChecker::new` in `Server::new`
-/// (`crates/lib/src/server.rs`).
+/// (`crates/proto/src/server.rs`).
 #[test]
 #[ignore = "process-level: spawns a real master over a unix socket; run from the dedicated CI step or with --ignored (see module docs)"]
 fn a_backend_is_verified_with_the_authorities_that_the_system_trusts() {

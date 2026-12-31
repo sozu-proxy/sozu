@@ -5,7 +5,7 @@
 //! that process. An injection must therefore name its target, such as the
 //! address of the backend whose connection fails
 //! (`__test_force_h2_client_failure`,
-//! `crates/lib/src/protocol/mux/connection.rs`): any other test can reach it
+//! `crates/proto/src/protocol/mux/connection.rs`): any other test can reach it
 //! first otherwise.
 
 #![allow(clippy::clone_on_copy)]

@@ -73,7 +73,7 @@ hostname = { workspace = true, optional = true }
 # feature below. Default `sozu` builds do not pull any of these in, keeping the
 # production binary lean. None of these crates pull in a `tokio` runtime — the
 # TUI is intentionally built on synchronous transport threads + crossterm
-# events to stay aligned with Sōzu's no-`async` crates/lib/ posture.
+# events to stay aligned with Sōzu's no-`async` crates/proto/ posture.
 color-eyre           = { workspace = true, optional = true }
 crossbeam-channel    = { workspace = true, optional = true }
 crossterm            = { workspace = true, optional = true, features = ["events", "bracketed-paste"] }
@@ -116,7 +116,7 @@ jemallocator = { workspace = true, optional = true }
 # key exchanges X25519MLKEM768 and SecP384r1MLKEM1024. For a ring build, replace the provider
 # rather than adding one: `--no-default-features --features
 # jemallocator,simd,crypto-ring`. Adding `--features crypto-ring` on top of the
-# default also selects ring (the precedence chain in `crates/lib/src/crypto.rs`
+# default also selects ring (the precedence chain in `crates/proto/src/crypto.rs`
 # ranks ring above aws-lc-rs) but still compiles aws-lc-rs.
 #
 # `--no-default-features` also drops the four `connector-*` and `exporter-*`

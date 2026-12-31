@@ -22,7 +22,7 @@ use futures::io::{AsyncRead, AsyncWrite};
 use moonpool_core::{NetworkProvider, TimeProvider};
 use moonpool_sim::{NetworkConfiguration, SimNetworkProvider, SimProviders, SimWorld};
 use sozu_command_lib::ready::Ready;
-use sozu_lib::Token;
+use sozu_proto::Token;
 use sozu_runtime_moonpool::MoonpoolNetwork;
 use sozu_sim::net::{ConnectionId, Ending};
 

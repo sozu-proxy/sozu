@@ -75,7 +75,7 @@ ALLOWED_HERE = {"AGPL-3.0", "LGPL-3.0"}
 # Crates of this repository whose manifest has `license-file` and no expression.
 DECLARED = {"kawa": "Apache-2.0", "sozu-client": "Apache-2.0"}
 # Crates of this repository that the licence at its root covers.
-COVERED_BY_ROOT = {"sozu", "sozu-lib"}
+COVERED_BY_ROOT = {"sozu", "sozu-lib", "sozu-proto", "sozu-runtime-mio"}
 
 # Crates published without any text: the licence they declare, or one of those they offer,
 # whose standard text is `os-build/licenses/<licence>.txt`, and the notice that their

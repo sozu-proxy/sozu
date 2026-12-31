@@ -217,7 +217,7 @@ fn try_requests_metric_spreads_held_sessions(policy: LoadBalancingAlgorithms) ->
 /// the two backends instead of all landing on the first.
 ///
 /// TO SEE THIS RED: pass `RequestUnit::Request` to `select_backend` in
-/// `BackendMap::backend_from_cluster_id` (`crates/lib/src/backends.rs`); every
+/// `BackendMap::backend_from_cluster_id` (`crates/proto/src/backends.rs`); every
 /// session then reaches the first backend and the second session fails.
 #[test]
 fn test_tcp_least_loaded_requests_spreads_held_sessions() {

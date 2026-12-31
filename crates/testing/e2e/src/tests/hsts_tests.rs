@@ -502,8 +502,8 @@ fn test_hsts_after_interim_responses() {
 /// encoder's dynamic table without the peer ever receiving the
 /// matching wire frame — silent decoder desync.
 ///
-/// The fix at `crates/lib/src/protocol/mux/h2.rs` and
-/// `crates/lib/src/protocol/mux/h1.rs` drains
+/// The fix at `crates/proto/src/protocol/mux/h2.rs` and
+/// `crates/proto/src/protocol/mux/h1.rs` drains
 /// `parts.context.headers_response` via `mem::take` so the injection
 /// runs exactly once. This test asserts on the wire-level outcome:
 /// a multi-frame H2 body returns intact (status, full content) and
@@ -626,7 +626,7 @@ fn test_hsts_multi_frame_body_no_leak_no_duplicate_sts() {
 /// `redirect = permanent` + `redirect_scheme = use-https` returns the
 /// `Strict-Transport-Security` header on the proxy-generated 301
 /// default answer. Exercises the snapshot-copy hoist in
-/// `crates/lib/src/protocol/mux/router.rs` — without the hoist, the
+/// `crates/proto/src/protocol/mux/router.rs` — without the hoist, the
 /// `set_default_answer_with_retry_after` path bypasses
 /// `apply_response_header_edits` and the 301 ships without HSTS
 /// (RFC 6797 §8.1 violation).
@@ -703,7 +703,7 @@ fn test_hsts_on_https_redirect_301() {
 /// header on the proxy-generated 401 default answer. Same hoist path
 /// as the 301 test above; covers the auth-deny early return — the
 /// `RedirectPolicy::Unauthorized` arm of
-/// `Router::route_from_request` (`crates/lib/src/protocol/mux/router.rs`) —
+/// `Router::route_from_request` (`crates/proto/src/protocol/mux/router.rs`) —
 /// separately because the 301 short-circuit (its
 /// `RedirectPolicy::Permanent` → `HttpsRedirect` arm) lives earlier
 /// in the same function and the snapshot must precede both.

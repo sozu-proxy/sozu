@@ -24,7 +24,7 @@ use std::io::{self, ErrorKind};
 
 use moonpool_core::TcpListenerTrait;
 use sozu_command_lib::ready::Ready;
-use sozu_lib::{
+use sozu_proto::{
     Interest, Token,
     transport::{Network, Transport},
 };

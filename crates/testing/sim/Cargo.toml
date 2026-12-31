@@ -26,7 +26,7 @@ mio = { workspace = true, features = ["os-poll", "net"] }
 # The steps that `src/net/linux.rs` draws. And a request ULID is built from the clock
 # and from a random source: `tests/h2_simulation.rs` supplies both so the ids the core
 # mints are a pure function of the campaign seed, `StdRng::seed_from_u64` instead of the
-# OS-seeded `Context::request_id_rng`. It is no new crate in the graph, `sozu-lib`
+# OS-seeded `Context::request_id_rng`. It is no new crate in the graph, `sozu-proto`
 # already depends on it.
 rand = { workspace = true }
 # moonpool-sim drives the seeded runtime / virtual clock / RNG / fault injection.
@@ -46,13 +46,15 @@ serde = { workspace = true, features = ["derive"] }
 slab = { workspace = true }
 # The readiness words that `src/net.rs` gives, and for the harnesses the proto types
 # (QueryMetricsOptions, ResponseContent, ClusterMetrics, ...) and MetricDetailLevel
-# that tests/metrics_lease_sim.rs reads from sozu-lib's metrics::Aggregator.
+# that tests/metrics_lease_sim.rs reads from sozu-proto's metrics::Aggregator.
 sozu-command-lib = { workspace = true }
 # The cores under test, and the `Network` and `Transport` that `src/net.rs`
 # implements. The TLS provider is the workspace default, `crypto-aws-lc-rs`, so a
 # `--workspace` build, which unifies this dependency's features with the
 # other members', links one rustls provider instead of adding ring to aws-lc-rs.
-sozu-lib = { workspace = true, features = ["crypto-aws-lc-rs"] }
+sozu-proto = { workspace = true, features = ["crypto-aws-lc-rs"] }
+# The sockets of production, which `src/net/linux.rs` compares with the simulated ones.
+sozu-runtime-mio = { workspace = true, features = ["crypto-aws-lc-rs"] }
 toml = { workspace = true }
 
 [dev-dependencies]
@@ -73,7 +75,7 @@ serde_json = { workspace = true }
 poule = { workspace = true }
 # Holds the buffers of the HTTP sessions in `tests/checkout_walk.rs`, and
 # parses and converts what `tests/kawa_{h1,h2,hpack}_walk.rs` write. With the
-# features that `sozu-lib` picks: Cargo builds it once for both.
+# features that `sozu-proto` picks: Cargo builds it once for both.
 kawa = { workspace = true, features = ["rc-alloc"] }
 # The processes of `tests/main_process_simulation.rs`: their pids, the statuses
 # they end with, the errors of the calls that start and kill them.
@@ -87,8 +89,8 @@ tempfile = { workspace = true }
 # `tests/kawa_h1_walk.rs` and `tests/kawa_h2_walk.rs` over the HTTP/1.1 parser that
 # also takes the bytes 0xA0 to 0xFF, a choice made at compile time. Off by default,
 # as in Sōzu.
-tolerant-http1-parser = ["sozu-lib/tolerant-http1-parser"]
+tolerant-http1-parser = ["sozu-proto/tolerant-http1-parser"]
 # The same walks over a parser that scans 16 bytes at a time, where the processor can.
 # On by default in the `sozu` binary, and not here: without it they walk the scan of a
 # processor that cannot.
-simd = ["sozu-lib/simd"]
+simd = ["sozu-proto/simd"]

@@ -28,7 +28,7 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject},
     version::TLS13,
 };
-use sozu_lib::{
+use sozu_proto::{
     socket::{FrontRustls, SocketResult, TransportProtocol},
     transport::{HttpsStream, Transport},
 };
@@ -66,7 +66,7 @@ impl Handshake {
     ///
     /// When `rustls` refuses it: it takes from 27 to 16,384 bytes.
     pub fn new(most: usize) -> Self {
-        let mut provider = sozu_lib::crypto::default_provider();
+        let mut provider = sozu_proto::crypto::default_provider();
         // One group on both sides, so that no provider asks for another round.
         provider.kx_groups.truncate(1);
         let provider = Arc::new(provider);
@@ -208,7 +208,7 @@ impl TlsClient {
     ///
     /// When `rustls` refuses the offer: it wants a version, and a group for it.
     pub fn hello(offer: &Offer) -> Self {
-        let mut provider = sozu_lib::crypto::default_provider();
+        let mut provider = sozu_proto::crypto::default_provider();
         let known = provider.kx_groups;
         let group = |name: &NamedGroup| {
             let group = known.iter().find(|group| group.name() == *name);
@@ -645,7 +645,7 @@ mod tests {
 
     #[test]
     fn a_client_says_what_each_step_of_its_handshake_brings() {
-        let mut provider = sozu_lib::crypto::default_provider();
+        let mut provider = sozu_proto::crypto::default_provider();
         let second = [NamedGroup::X25519, NamedGroup::secp256r1];
         provider.kx_groups.retain(|group| group.name() == second[1]);
         let mut server = server_config(Arc::new(provider.clone()), &[&TLS12, &TLS13]);

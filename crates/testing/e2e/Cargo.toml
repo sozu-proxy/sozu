@@ -63,7 +63,7 @@ tonic-prost-build = { workspace = true, optional = true }
 
 [features]
 # Forward sozu-lib's `splice` feature so the dependency-tree compiles
-# the splice integration in `crates/lib/src/protocol/pipe.rs`. The TCP tests
+# the splice integration in `crates/proto/src/protocol/pipe.rs`. The TCP tests
 # in `tests/tcp_tests.rs` are protocol-level and run identically with
 # or without the feature enabled — CI exercises both configurations.
 splice = ["sozu-lib/splice"]

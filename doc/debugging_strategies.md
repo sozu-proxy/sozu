@@ -70,6 +70,8 @@ logged.
 a level, or filters such as `error,sozu_lib::protocol::mux=debug`. The longest module name that a
 line matches decides, whatever the order of the filters. Two things differ from env_logger: a name
 alone is not a filter (write `sozu_lib=trace`, not `sozu_lib`), and what follows a `/` is not read.
+The modules of `sozu_lib` are now in the crates `sozu_proto` and `sozu_runtime_mio`: a filter may use
+either name, and one on `sozu_lib` covers both crates.
 Moreover, the `RUST_LOG` environment variable can be used to override the log level.
 
 If sozu is built in release mode, the `DEBUG` and `TRACE` log levels are not compiled in,

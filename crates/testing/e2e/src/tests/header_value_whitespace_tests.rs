@@ -7,7 +7,7 @@
 //! reached the backend, which trims the optional whitespace (RFC 9112 §5) and
 //! reads `1`. kawa's HTTP/1.1 parser trims it before the predicate runs, so
 //! the same request was denied over HTTP/1.1. The HTTP/2 value is now stored
-//! trimmed (`write_regular_header`, `crates/lib/src/protocol/mux/pkawa.rs`), and both
+//! trimmed (`write_regular_header`, `crates/proto/src/protocol/mux/pkawa.rs`), and both
 //! protocols select the same frontend. The same untrimmed value made an
 //! HTTP/2 `authorization: Basic <token> ` fail where HTTP/1.1 authenticates.
 //!

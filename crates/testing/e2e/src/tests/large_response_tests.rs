@@ -5,7 +5,7 @@
 //! `alpn_protocols = ["h2", "http/1.1"]`, to an HTTP/1.1 client, ended early
 //! at a random offset ("Premature end of Content-Length delimited message
 //! body"). The cause was the iteration budget of `Mux::ready_inner`
-//! (`crates/lib/src/protocol/mux/mod.rs`): when both peers kept up for
+//! (`crates/proto/src/protocol/mux/mod.rs`): when both peers kept up for
 //! `MAX_LOOP_ITERATIONS` iterations of one `ready()` call (about 160 MiB with
 //! 16 KiB buffers), the session was closed although every iteration had
 //! forwarded bytes. It did not depend on the ALPN list, on TLS, or on the
@@ -14,7 +14,7 @@
 //! transfers run as fast as loopback allows, which is what reaches the budget;
 //! on the unfixed code about one run in ten was cut.
 //! `a_transfer_progressing_at_the_loop_limit_yields_and_resumes_without_a_new_event`
-//! in `crates/lib/src/protocol/mux/mod.rs` reproduces it deterministically.
+//! in `crates/proto/src/protocol/mux/mod.rs` reproduces it deterministically.
 //!
 //! The other scenarios exercise backpressure: a client that reads in bursts
 //! with pauses parks the backend on a full stream buffer, with or without a

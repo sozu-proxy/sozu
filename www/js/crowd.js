@@ -1,5 +1,5 @@
 // How a worker of Sōzu lets connections in: `Admission`
-// (`crates/lib/src/admission/mod.rs`), with its default `evict_on_queue_full`,
+// (`crates/proto/src/admission/mod.rs`), with its default `evict_on_queue_full`,
 // which is false. One guest of this model stands for ten plain HTTP connections.
 
 export const CONNECTIONS_PER_GUEST = 10;

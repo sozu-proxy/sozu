@@ -2052,7 +2052,7 @@ fn test_h1_early_response_survives_the_rest_of_the_upload() {
 /// response, part of which it had not read yet.
 ///
 /// TO SEE THIS RED: in `ConnectionH1::handle_write`
-/// (`crates/lib/src/protocol/mux/h1.rs`), take the `closing-context` exit
+/// (`crates/proto/src/protocol/mux/h1.rs`), take the `closing-context` exit
 /// whenever the stream is closing.
 fn try_h1_early_response_survives_the_rest_of_the_upload_during_a_soft_stop() -> State {
     let label = "EARLY-RESPONSE-DRAIN";
@@ -2130,7 +2130,7 @@ fn test_h1_early_response_survives_the_rest_of_the_upload_during_a_soft_stop() {
 // trimmed reading but forwarded the raw bytes; a backend that did not itself
 // trim then saw no coding it recognised and no length, and read the chunked
 // body as a pipelined request. That gap is what `chunked\t` used to be
-// rejected for.) The guard in `crates/lib/src/protocol/kawa_h1/editor.rs` then
+// rejected for.) The guard in `crates/proto/src/protocol/kawa_h1/editor.rs` then
 // rejects what remains genuinely ambiguous: more than one surviving TE header,
 // or a value whose final coding is not chunked.
 //
@@ -2712,7 +2712,7 @@ fn try_h1_trailer_fields_dropped(kind: &str, trailers: &str, split: TrailerSplit
 
 /// A chunked request pipelined behind a keep-alive `GET` in the same write
 /// is parsed by the keep-alive branch of `ConnectionH1::handle_write`
-/// (`crates/lib/src/protocol/mux/h1.rs`), not by `ConnectionH1::handle_read`, once the
+/// (`crates/proto/src/protocol/mux/h1.rs`), not by `ConnectionH1::handle_read`, once the
 /// first response is written: its trailer section must be filtered there
 /// too.
 fn try_h1_pipelined_trailer_fields_dropped(kind: &str, trailers: &str) -> State {
@@ -2884,7 +2884,7 @@ fn test_h1_trailer_forbidden_fields_dropped_split_inside_trailers() {
 ///
 /// TO SEE THIS RED: drop the `reads_as_request_line` check from
 /// `HttpContext::filter_request_trailers`
-/// (`crates/lib/src/protocol/kawa_h1/editor.rs`).
+/// (`crates/proto/src/protocol/kawa_h1/editor.rs`).
 #[test]
 fn test_h1_trailers_that_read_as_request_lines_dropped() {
     for split in [TrailerSplit::None, TrailerSplit::InsideTrailers] {
@@ -3098,12 +3098,12 @@ fn test_h1_trailer_field_limit_exceeded_rejected_split() {
 // read from that connection (RFC 9112 §6.3, sozu-proxy/sozu#1721). The
 // listener's 400 answer here carries no `Connection: close`, the
 // operator-supported way to keep the client connection alive after a
-// default answer (`set_default_answer`, `crates/lib/src/protocol/mux/answers.rs`),
+// default answer (`set_default_answer`, `crates/proto/src/protocol/mux/answers.rs`),
 // so the close can only come from the incomplete request.
 // =========================================================================
 
 /// This test no longer goes red when the block of `ConnectionH1::handle_read`
-/// (`crates/lib/src/protocol/mux/h1.rs`) that ends the linked backend stream before
+/// (`crates/proto/src/protocol/mux/h1.rs`) that ends the linked backend stream before
 /// the `Position::Server` arm answers 400 is removed: since
 /// sozu-proxy/sozu#1721, the incomplete request closes the client session,
 /// and that close tears the backend connection down too. It still pins the
@@ -3602,7 +3602,7 @@ fn test_h1_valid_framing_still_forwarded() {
 /// Sōzu leaves the field out of these heads (§6.1), and out of no other.
 ///
 /// TO SEE THIS RED: in `ConnectionH1::poll_write_target`
-/// (`crates/lib/src/protocol/mux/h1.rs`), drop the call to
+/// (`crates/proto/src/protocol/mux/h1.rs`), drop the call to
 /// `drop_bodiless_transfer_encoding`.
 #[test]
 fn test_h1_a_response_without_content_says_no_transfer_encoding() {
@@ -3664,7 +3664,7 @@ fn test_h1_a_response_without_content_says_no_transfer_encoding() {
 // request, so the smuggled request never passes through the proxy's
 // per-request auth gate at all. With the CL.TE guard, the outer request
 // is rejected (400) before routing or the auth check ever run — see
-// `crates/lib/src/protocol/mux/h1.rs`'s `kawa.is_error()` short-circuit, which
+// `crates/proto/src/protocol/mux/h1.rs`'s `kawa.is_error()` short-circuit, which
 // fires immediately after `kawa::h1::parse` and before the router/auth
 // check further down the same read event.
 // =========================================================================
@@ -3970,7 +3970,7 @@ fn builtin_404_answer_selected(answer: &str) -> bool {
     status_line.starts_with("HTTP/1.1 404") && !status_line.starts_with("HTTP/1.1 000")
 }
 
-/// To SEE THIS RED: in `crates/lib/src/protocol/kawa_h1/answers.rs`, restore the
+/// To SEE THIS RED: in `crates/proto/src/protocol/kawa_h1/answers.rs`, restore the
 /// deleted post-condition at the end of `Template::new`:
 /// `debug_assert!((100..=999).contains(&resolved_status), "parsed template status must be a 3-digit HTTP code, got {resolved_status}");`
 /// The worker then panics while compiling the listener's answer map, the
@@ -5098,7 +5098,7 @@ fn test_h1_request_target_fragment_refused() {
 // ordinary response. After a framed 2xx the client and the backend each
 // believe they hold a tunnel, while Sōzu parses the next bytes of the client
 // as a new request. `HttpContext::on_request_headers`
-// (`crates/lib/src/protocol/kawa_h1/editor.rs`) refuses the method with a 400,
+// (`crates/proto/src/protocol/kawa_h1/editor.rs`) refuses the method with a 400,
 // before routing. The HTTP/2 side is covered by `test_h2_connect_refused`
 // (`crates/testing/e2e/src/tests/h2_security_header_injection.rs`).
 // =========================================================================
@@ -5107,7 +5107,7 @@ fn test_h1_request_target_fragment_refused() {
 const CONNECT_COUNTER: &str = "http.frontend.connect_method";
 
 /// TO SEE THIS RED: delete the CONNECT clause of
-/// `HttpContext::on_request_headers` (`crates/lib/src/protocol/kawa_h1/editor.rs`).
+/// `HttpContext::on_request_headers` (`crates/proto/src/protocol/kawa_h1/editor.rs`).
 /// Every CONNECT line is then answered `HTTP/1.1 200 OK` and its request
 /// line reaches the backend, the CONNECT behind a served request included,
 /// and the counter stays at 0.

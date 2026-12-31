@@ -1,6 +1,6 @@
 // The router of Sōzu, in JavaScript, for the garden of rules.
 //
-// `Router::lookup_with_headers` (`crates/lib/src/router/mod.rs`) is the
+// `Router::lookup_with_headers` (`crates/proto/src/router/mod.rs`) is the
 // reference. `www/test/router.test.mjs` replays here the cases that
 // `crates/lib/tests/www_router_cases.rs` answers with that very code, so a
 // change of the real router that this file does not follow turns a test red.
@@ -8,7 +8,7 @@
 // Unlike the reference, `lookup` also tells what it read on the way, which is
 // what the drop of the visitor acts out. Two things are left out: the names
 // that need IDNA, and the check of the readings of a path that is not
-// canonical (`crates/lib/src/router/canonical_path.rs`). `isPlainPath` tells
+// canonical (`crates/proto/src/router/canonical_path.rs`). `isPlainPath` tells
 // which paths the garden accepts.
 
 export const POSITIONS = ['PRE', 'TREE', 'POST'];

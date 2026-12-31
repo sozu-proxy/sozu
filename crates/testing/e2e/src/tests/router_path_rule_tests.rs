@@ -1,7 +1,7 @@
 //! End-to-end coverage for the `--path-equals` frontend lifecycle in the
 //! worker's route table.
 //!
-//! `PathRule`'s hand-written `PartialEq` (`crates/lib/src/router/mod.rs`) had arms for
+//! `PathRule`'s hand-written `PartialEq` (`crates/proto/src/router/mod.rs`) had arms for
 //! `Prefix` and `Regex` only, so `(Equals, Equals)` fell into `_ => false` and
 //! two identical `PathRule::Equals` compared unequal. Two live verbs answered
 //! the wrong thing because of it:
@@ -82,7 +82,7 @@ fn request_path(front_address: SocketAddr, path: &str, label: &str) -> Option<St
 // routing on remove
 // =========================================================================
 
-/// To SEE THIS RED: in `crates/lib/src/router/mod.rs`, delete the
+/// To SEE THIS RED: in `crates/proto/src/router/mod.rs`, delete the
 /// `(PathRule::Equals(s1), PathRule::Equals(s2)) => s1 == s2,` arm from
 /// `impl PartialEq for PathRule` so the pair falls back into `_ => false`, and
 /// run with `RUSTFLAGS="-C debug-assertions=off"`. `re_add_refused` turns
@@ -94,7 +94,7 @@ fn request_path(front_address: SocketAddr, path: &str, label: &str) -> Option<St
 /// The flag is load-bearing, and it is what makes this an e2e test rather than
 /// a unit test: `add_tree_rule`'s own post-condition
 /// ("a freshly inserted tree domain must resolve to its inserted rule",
-/// `crates/lib/src/router/mod.rs`) predates the fix and catches the broken `PartialEq`
+/// `crates/proto/src/router/mod.rs`) predates the fix and catches the broken `PartialEq`
 /// at ADD time in any debug build, so a plain `cargo test` under the mutation
 /// fails on a dead worker instead of on the routing assertions below. With the
 /// assertions compiled out, the two verbs answer exactly as they did in a
@@ -223,7 +223,7 @@ const REGEX_PATH_ACCEPT_BUDGET: Duration = Duration::from_secs(3);
 ///   `GET /redir/a?y=2` answers 301 with `Location: http://localhost/new/a?y=2`:
 ///   the capture stops at `?` and the redirect carries the query over too.
 ///
-/// To SEE THIS RED: in `PathRule::matches` (`crates/lib/src/router/mod.rs`) make the
+/// To SEE THIS RED: in `PathRule::matches` (`crates/proto/src/router/mod.rs`) make the
 /// `RegexPath` arm test the whole request-target instead of its `split_query`
 /// path half: `GET /only/?x=1` is routed instead of answering 404, and
 /// `GET /api/v2?x=1` answers 404 instead of reaching the backend. The
@@ -372,7 +372,7 @@ const GUARD_CLUSTER: &str = "path_only_equals_cluster";
 /// * a worker refuses an `EQUALS_PATH` frontend whose value holds a `?`,
 ///   which could never match.
 ///
-/// To SEE THIS RED: in `PathRule::matches` (`crates/lib/src/router/mod.rs`) make the
+/// To SEE THIS RED: in `PathRule::matches` (`crates/proto/src/router/mod.rs`) make the
 /// `EqualsPath` arm compare the whole request-target instead of its
 /// `split_query` path half: `GET /guarded?x=1` reaches the backend.
 fn try_path_only_equals_deny_holds_against_a_query_string() -> State {

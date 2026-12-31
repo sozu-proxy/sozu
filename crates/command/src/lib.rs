@@ -37,7 +37,7 @@ macro_rules! for_each_h2_knob_floor {
         $callback!($config, h2_max_header_table_size, 1);
         $callback!($config, h2_max_header_fields, 1);
         $callback!($config, h2_max_concurrent_streams, 1);
-        // The runtime floor is 2 (`crates/lib/src/protocol/mux/h2.rs`'s `.max(2)`);
+        // The runtime floor is 2 (`crates/proto/src/protocol/mux/h2.rs`'s `.max(2)`);
         // anything lower is silently promoted, so refuse it instead.
         $callback!($config, h2_stream_shrink_ratio, 2);
     };

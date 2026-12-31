@@ -8,7 +8,7 @@
 //! live in `crates/testing/fuzz/README.md`.
 
 use libfuzzer_sys::fuzz_target;
-use sozu_lib::protocol::mux::parser;
+use sozu_proto::protocol::mux::parser;
 
 fuzz_target!(|data: &[u8]| {
     // Try parsing as H2 client connection preface (24 bytes)

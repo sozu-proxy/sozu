@@ -8,7 +8,7 @@ shape an operator runs them, including the per-field "preserved on omit"
 semantics introduced with the `Update*Listener` verbs.
 
 For data-plane internals see
-[`../crates/lib/src/protocol/mux/LIFECYCLE.md`](../crates/lib/src/protocol/mux/LIFECYCLE.md);
+[`../crates/proto/src/protocol/mux/LIFECYCLE.md`](../crates/proto/src/protocol/mux/LIFECYCLE.md);
 for the supervisor side see
 [`../crates/bin/src/command/LIFECYCLE.md`](../crates/bin/src/command/LIFECYCLE.md).
 
@@ -77,7 +77,7 @@ field controls:
   rather than against a per-request capture.
 
 The data-plane statement of the same boundary, with the code that enforces it,
-is `crates/lib/src/protocol/mux/LIFECYCLE.md` §2.5.
+is `crates/proto/src/protocol/mux/LIFECYCLE.md` §2.5.
 
 ---
 
@@ -236,7 +236,7 @@ construction site populates it from `max_command_buffer_size`:
 `crates/bin/src/command/server.rs`, `crates/bin/src/worker.rs`, `crates/bin/src/ctl/mod.rs`
 and `crates/bin/src/upgrade.rs`. No other construction site says anything
 about the shipped bound: the unit tests in `crates/command/src/channel.rs`,
-`crates/lib/src/http.rs`, `crates/lib/src/server.rs` and `crates/lib/src/tcp.rs`, and all
+`crates/proto/src/http.rs`, `crates/proto/src/server.rs` and `crates/proto/src/tcp.rs`, and all
 three example programs under `crates/lib/examples/` — `http.rs`, `https.rs`
 and `tcp.rs` — pass literal sizes, while the end-to-end harness
 (`Worker::create_server` and `Worker::spawn_worker` in
@@ -387,7 +387,7 @@ the bound down with it. A response whose frame is larger than
 drained: `Channel::write_delimited_message` refuses it with `MessageTooLarge`
 before buffering a byte, and the refusal is final. An unfiltered
 `QueryMetrics` on a worker with many clusters and backends is the realistic
-way to produce one. `Worker::send_queue` (`crates/lib/src/server.rs`) logs the
+way to produce one. `Worker::send_queue` (`crates/proto/src/server.rs`) logs the
 refusal and drops that response. If it was a terminal answer (`Ok` or
 `Failure`), the worker answers the same request id with a short `Failure`
 whose message gives the size of the frame and names `max_command_buffer_size`;
@@ -446,7 +446,7 @@ ratebar matches the sum of the labelled buckets.
 
 ### 5.5 `https.alpn.rejected.unsupported` counter
 
-Source: `HttpsSession::upgrade_handshake` (`crates/lib/src/https.rs`), its branch for an
+Source: `HttpsSession::upgrade_handshake` (`crates/proto/src/https.rs`), its branch for an
 ALPN value other than `h2` and `http/1.1`.
 Documented in `doc/configure.md`, in the `https.alpn.rejected.unsupported` row of the ALPN metrics table.
 
@@ -476,7 +476,7 @@ single chokepoint to assert against.
 
 - [`configure.md`](configure.md) — per-field reference for every
   configurable knob (defaults, mutability, validators, metric impact).
-- [`../crates/lib/src/protocol/mux/LIFECYCLE.md`](../crates/lib/src/protocol/mux/LIFECYCLE.md)
+- [`../crates/proto/src/protocol/mux/LIFECYCLE.md`](../crates/proto/src/protocol/mux/LIFECYCLE.md)
   — H2 session and stream lifecycle internals.
 - [`../crates/bin/src/command/LIFECYCLE.md`](../crates/bin/src/command/LIFECYCLE.md)
   — supervisor / command-socket lifecycle.

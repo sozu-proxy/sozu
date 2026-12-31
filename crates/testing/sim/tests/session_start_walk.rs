@@ -72,7 +72,7 @@ use sozu_command_lib::proto::command::{
     AddCertificate, CertificateAndKey, Cluster, HttpListenerConfig, HttpsListenerConfig, PathRule,
     RequestHttpFrontend, TlsVersion,
 };
-use sozu_lib::{
+use sozu_proto::{
     AcceptError, Protocol, ProxyConfiguration, Token,
     backends::{Backend, BackendMap},
     clock,
@@ -115,7 +115,7 @@ const TICK: Duration = Duration::from_millis(100);
 const LONG: Duration = Duration::from_secs(30);
 
 /// How long Sōzu waits for a client of HTTP/2 to acknowledge its settings
-/// (`SETTINGS_ACK_TIMEOUT`, `crates/lib/src/protocol/mux/h2.rs`).
+/// (`SETTINGS_ACK_TIMEOUT`, `crates/proto/src/protocol/mux/h2.rs`).
 const SETTINGS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long it has after that to read what already waits in the socket, where the

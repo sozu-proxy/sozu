@@ -1115,7 +1115,7 @@ the bus — is diagrammed in [architecture.md](architecture.md#events).
   every backend in a cluster, primary and backup, has been marked DOWN by the
   threshold state machine, Sōzu falls back to routing across the `Normal`
   backends whose retry policy allows a try instead of returning 503 — see
-  `BackendList::select_tiers` in `crates/lib/src/backends.rs`. The Amazon health-check
+  `BackendList::select_tiers` in `crates/proto/src/backends.rs`. The Amazon health-check
   paper's reasoning (returning 503 is rarely the right answer when health-check
   signal itself may be wrong) drives this. A `warn!("fail-open: ...")` is logged
   once when fail-open kicks in, each such decision counts `backends.fail_open`,

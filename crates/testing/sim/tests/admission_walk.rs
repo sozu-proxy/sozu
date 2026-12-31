@@ -1,5 +1,5 @@
 //! A random walk ([`moonpool_walk`]) over the admission of a worker
-//! ([`sozu_lib::admission`]): which connections get a session, which sessions
+//! ([`sozu_proto::admission`]): which connections get a session, which sessions
 //! are closed to make room, and how many connections a source may hold.
 //!
 //! # What must hold
@@ -45,8 +45,8 @@
 //!
 //! [`Worker`] stands for `Server` and for the kernel: it does in the same order
 //! what a turn of the event loop does (`Server::run`,
-//! `crates/lib/src/server.rs`), with the pieces that `Server` is made of
-//! ([`sozu_lib::turn`]) and sockets that are numbers. A poll returns everything
+//! `crates/proto/src/server.rs`), with the pieces that `Server` is made of
+//! ([`sozu_proto::turn`]) and sockets that are numbers. A poll returns everything
 //! that happened since the last one, in any order, and a socket that closes
 //! frees a slab key that the next one takes at once. What the worker should do is
 //! judged on [`Client`], which follows each connection from outside.
@@ -70,7 +70,7 @@ use sozu_command_lib::{
     ready::Ready,
     state::ClusterId,
 };
-use sozu_lib::{
+use sozu_proto::{
     AcceptError, Protocol, ProxySession, Token,
     admission::{
         ACCEPT_RETRY_DELAY, Admission, BUFFERS_PER_SESSION, Connection, Evictions, GATE_LOOK_DELAY,

@@ -49,7 +49,7 @@ may have activated is excluded from command fan-out and has no confirmed exit.
 The upgrade reports whether the old worker confirmed it was listening again.
 
 `reversible_listener_handoff_preserves_queued_ingress` in
-`crates/lib/src/server.rs` uses real TCP and UDP sockets and SCM batches. It runs the
+`crates/proto/src/server.rs` uses real TCP and UDP sockets and SCM batches. It runs the
 source commit, closes the staged copies, delivers readiness while ingress is
 paused, and checks both original queues after a correlated resume.
 `replacement_listener_handoff_waits_to_read_its_inherited_queues` drives
@@ -603,5 +603,5 @@ cargo test -p sozu-e2e
 | `crates/testing/e2e/src/mock/sync_backend.rs` | Manually-stepped backend for precise ordering |
 | `crates/testing/e2e/src/mock/async_backend.rs` | Auto-responding backend for throughput tests |
 | `crates/testing/e2e/src/mock/chunked_flush_h1_backend.rs` | Keep-alive H1 backend with TCP_NODELAY + per-chunk `flush()` + sleep for the H2 large-asset repro suite (C1/C2/C3) |
-| `crates/lib/src/server.rs` | `Worker::notify_activate_listener` — SCM FD activation |
+| `crates/proto/src/server.rs` | `Worker::notify_activate_listener` — SCM FD activation |
 | `crates/command/src/state.rs` | `ConfigState::generate_requests` — state replay including listeners |

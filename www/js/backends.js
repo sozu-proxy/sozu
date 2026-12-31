@@ -1,7 +1,7 @@
 // The backends of a cluster as a worker sees them. The choice is made by the
 // code of Sōzu (`sozu.js`); this holds what surrounds it: a backend that does
 // not answer is tried once per request, then put aside for a while
-// (`ExponentialBackoffPolicy`, `crates/lib/src/retry.rs`).
+// (`ExponentialBackoffPolicy`, `crates/proto/src/retry.rs`).
 import { clearing } from './sozu.js';
 
 const ATTEMPTS = 5; // `max_connection_attempts`, by default

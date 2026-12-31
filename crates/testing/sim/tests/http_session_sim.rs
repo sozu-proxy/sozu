@@ -2,7 +2,7 @@
 //!
 //! The worker of `sozu_sim::worker` serves simulated clients and dials simulated
 //! backends. Everything between the two is the code of a real worker, which is
-//! `sozu_lib::server::Worker` itself: its turns, its accept queue and the sessions that it
+//! `sozu_proto::server::Worker` itself: its turns, its accept queue and the sessions that it
 //! closes to make room, the orders that it reads from its main process, then
 //! `HttpSession` from the first byte of a client, `Mux`, its router, its connections and
 //! its deadlines. Only its sockets are simulated, and they give their events as Linux
@@ -70,7 +70,7 @@ use sozu_command_lib::{
         RulePosition, SocketAddress,
     },
 };
-use sozu_lib::admission::GATE_LOOK_DELAY;
+use sozu_proto::admission::GATE_LOOK_DELAY;
 use sozu_sim::{
     Campaign, Grammar, Run, SwarmConfig,
     http1::Kind,

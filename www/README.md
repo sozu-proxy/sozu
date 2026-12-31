@@ -52,7 +52,7 @@ When a release ships, its `dev` lines change.
 
 ## The Sōzu of the page
 
-`wasm/` is a crate outside the workspace. It compiles `crates/kawa`, and three parts of `sozu-lib` as they are:
+`wasm/` is a crate outside the workspace. It compiles `crates/kawa`, and three parts of `sozu-proto` as they are:
 `load_balancing.rs`, `protocol/mux/h2_scheduler.rs` and `protocol/udp/`. The river reads messages with it, the clearing
 chooses its lanterns with it, the pond opens and closes its flows with it, and the moon basin runs a storm over the
 first two, drawn by `moonpool-walk`. After a change of these files or of the crate:

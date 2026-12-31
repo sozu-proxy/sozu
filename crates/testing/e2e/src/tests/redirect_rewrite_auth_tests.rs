@@ -353,7 +353,7 @@ fn test_redirect_temporary_redirect_h1_emits_307() {
 ///
 /// The frontend travels on the verb that its policy calls for, as from the main
 /// process. To SEE THIS RED: drop the arm of `AddHttpFrontendWithExtendedRedirect`
-/// in `HttpProxy::notify` (`crates/lib/src/http.rs`).
+/// in `HttpProxy::notify` (`crates/proto/src/http.rs`).
 fn try_post_redirect_is_counted(
     log_tag: &str,
     client_label: &'static str,
@@ -1329,7 +1329,7 @@ pub fn try_per_cluster_503_template() -> State {
     let mut answers = std::collections::BTreeMap::new();
     // Templates must not declare a literal `Content-Length` — the
     // engine injects it from the rendered body size at fill time
-    // (see `crates/lib/src/protocol/kawa_h1/answers.rs::Template::new`).
+    // (see `crates/proto/src/protocol/kawa_h1/answers.rs::Template::new`).
     // Including a literal `Content-Length` makes kawa parse the
     // template-body as a real HTTP body and the engine rejects it
     // with `TemplateError::InvalidSizeInfo`.

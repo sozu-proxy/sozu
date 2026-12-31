@@ -37,7 +37,7 @@
 //! # Example
 //!
 //! ```
-//! use sozu_lib::{Interest, Token, socket::SocketResult, transport::{Network, Transport}};
+//! use sozu_proto::{Interest, Token, socket::SocketResult, transport::{Network, Transport}};
 //! use sozu_sim::net::SimNetwork;
 //!
 //! let network = SimNetwork::new(64, 64);
@@ -65,7 +65,7 @@ use std::{
 
 use rusty_ulid::Ulid;
 use sozu_command_lib::ready::Ready;
-use sozu_lib::{
+use sozu_proto::{
     Interest, Token,
     socket::{ServerBindError, SocketResult, TransportProtocol},
     transport::{self, HttpStream, Network, Transport},
@@ -173,7 +173,7 @@ pub struct SimNetwork {
     meanwhile: Rc<RefCell<Option<Meanwhile>>>,
 }
 
-/// The backlog that `server_bind` gives to `listen(2)` (`crates/lib/src/socket.rs`).
+/// The backlog that `server_bind` gives to `listen(2)` (`crates/proto/src/socket.rs`).
 const BACKLOG: usize = 1024;
 
 type Meanwhile = Box<dyn FnMut(&SimNetwork)>;
@@ -1593,7 +1593,7 @@ mod tests {
     }
 
     /// As `a_session_stream_tells_a_reset_from_an_end_of_stream` asks of a real
-    /// socket (`crates/lib/src/socket.rs`).
+    /// socket (`crates/proto/src/socket.rs`).
     #[test]
     fn a_stream_tells_a_reset_from_an_end_of_stream() {
         type Call = fn(&mut SimStream) -> (usize, SocketResult);
@@ -1619,7 +1619,7 @@ mod tests {
     }
 
     /// As a TLS client whose alert is in the segment of its last bytes: see
-    /// `FrontRustls::read_plaintext` (`crates/lib/src/socket.rs`).
+    /// `FrontRustls::read_plaintext` (`crates/proto/src/socket.rs`).
     #[test]
     fn an_end_said_inside_the_stream_comes_with_the_last_bytes() {
         let network = SimNetwork::new(64, 64);

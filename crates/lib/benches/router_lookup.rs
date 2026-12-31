@@ -1,7 +1,7 @@
 //! Benchmarks for `Router::lookup`, the per-request routing decision.
 //!
 //! Every request goes through one lookup, so this is the cost the path-rule
-//! divergence check (`crates/lib/src/router/canonical_path.rs`) adds on top of the
+//! divergence check (`crates/proto/src/router/canonical_path.rs`) adds on top of the
 //! historical raw match, and of the scan of the rules of one host. Twenty-eight
 //! cases are measured. Ten of them take a route table holding [`OTHER_HOSTS`]
 //! unrelated hostnames plus five path rules on the host under test:
@@ -67,7 +67,7 @@
 //! request that matches no rule are the hostname and the path its
 //! `RouterError::RouteNotFound` owns. The unit test
 //! `a_lookup_allocates_what_the_raw_lookup_did`
-//! (`crates/lib/src/router/canonical_path.rs`) holds the route table of the
+//! (`crates/proto/src/router/canonical_path.rs`) holds the route table of the
 //! first ten cases to the raw lookup's count, which `cargo test` runs and a
 //! bench does not. Before it counts a case, the bench checks that the request
 //! selects the cluster the case names.

@@ -2,7 +2,7 @@
 //!
 //! The worker selects the sessions holding a backend connection to the
 //! cluster, or to one of its backends, and orders each to close the way a
-//! soft stop does (`Worker::close_sessions`, `crates/lib/src/server.rs`): an idle
+//! soft stop does (`Worker::close_sessions`, `crates/proto/src/server.rs`): an idle
 //! HTTP session and a TCP session close at once, an HTTP session with a
 //! request in flight answers it with `Connection: close` first. The reply
 //! counts both, and a session the filter does not select is left alone.

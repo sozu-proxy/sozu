@@ -13,7 +13,7 @@
 //! `Host: evil.example?.internal` for `GET /p/evil.example?`.
 //!
 //! Every such request is now answered 400 by `Router::route_from_request`
-//! (`crates/lib/src/protocol/mux/router.rs`), counted in
+//! (`crates/proto/src/protocol/mux/router.rs`), counted in
 //! `http.rewritten_host_refused`, and reaches neither the backend nor a
 //! `Location`. A `#` or SP the request carries never reaches the rewrite: the
 //! HTTP/1.1 parser answers 400 to a target holding a `#`, counted in
@@ -122,7 +122,7 @@ const REFUSED: &[&str] = &[
 
 /// Refused over HTTP/1.1 before routing: RFC 9112 §3.2 has no fragment in a
 /// request-target, so the parser answers 400 to a target holding a `#`
-/// (`HttpContext::on_request_headers`, `crates/lib/src/protocol/kawa_h1/editor.rs`)
+/// (`HttpContext::on_request_headers`, `crates/proto/src/protocol/kawa_h1/editor.rs`)
 /// and counts it in [`FRAGMENT_COUNTER`], not in [`REFUSED_COUNTER`]. Without
 /// that refusal frontend (a) turns it into `evil.example#.internal`, which
 /// would redirect to `evil.example`, and the rewritten-host check refuses it.
@@ -136,7 +136,7 @@ const REFUSED_H2_ONLY: &[&str] = &["/f/<x>", "/f/\u{e9}"];
 
 /// Refused over HTTP/2 before routing: RFC 9113 §8.3.1 makes `:path` an
 /// RFC 3986 `path-absolute [ "?" query ]`, which holds no SP, so the `:path`
-/// check of `pkawa::handle_header` (`crates/lib/src/protocol/mux/pkawa.rs`) resets the
+/// check of `pkawa::handle_header` (`crates/proto/src/protocol/mux/pkawa.rs`) resets the
 /// stream with `PROTOCOL_ERROR` and counts it in [`INVALID_PATH_COUNTER`], not
 /// in [`REFUSED_COUNTER`]: it gets no status and reaches no backend. Without
 /// that reset frontend (b) turns it into `a b.internal`, which the
@@ -309,14 +309,14 @@ fn h1_request(front_address: SocketAddr, path: &str) -> String {
 
 /// To SEE THIS RED: delete the rewritten-host check that follows the
 /// rewritten-path check in `Router::route_from_request`
-/// (`crates/lib/src/protocol/mux/router.rs`). Every (a) and (d) line then answers
+/// (`crates/proto/src/protocol/mux/router.rs`). Every (a) and (d) line then answers
 /// 301 with a `Location` whose authority is not `<label>.internal`, every (b)
 /// and (c) line answers 200 and the backend receives its client-chosen
 /// `Host`, and the counter stays at zero. Or make `Frontend::new`
-/// (`crates/lib/src/router/mod.rs`) refuse the literal of (i): `/l/x` then reaches
+/// (`crates/proto/src/router/mod.rs`) refuse the literal of (i): `/l/x` then reaches
 /// (j) and answers 200. Each counter is held to the check that refuses its
 /// lines: delete the request-target clause of `HttpContext::on_request_headers`
-/// (`crates/lib/src/protocol/kawa_h1/editor.rs`) and the [`FRAGMENT_REFUSED`] line is
+/// (`crates/proto/src/protocol/kawa_h1/editor.rs`) and the [`FRAGMENT_REFUSED`] line is
 /// still answered 400, by the rewritten-host check, but it is counted in
 /// [`REFUSED_COUNTER`] and no longer in [`FRAGMENT_COUNTER`], so both counter
 /// comparisons fail.

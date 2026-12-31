@@ -8,8 +8,8 @@
 //! policy (`redirect = "unauthorized"`) run on the selected frontend only,
 //! so they never ran, while the TLS side already treated the two spellings
 //! as one host (`authority_matched_cert_name` in
-//! `crates/lib/src/protocol/mux/router.rs`) and let the request through the SNI
-//! binding. `split_absolute_form` (`crates/lib/src/router/mod.rs`) now removes the
+//! `crates/proto/src/protocol/mux/router.rs`) and let the request through the SNI
+//! binding. `split_absolute_form` (`crates/proto/src/router/mod.rs`) now removes the
 //! dot on lookup and on insert and remove.
 //!
 //! One cluster, three frontends, the same on every leg: plain HTTP/1.1,

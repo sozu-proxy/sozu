@@ -1,5 +1,5 @@
 //! Deterministic simulation of the metrics cardinality-lease core
-//! (`sozu_lib::metrics::Aggregator`'s `lease_apply` / `lease_clear` /
+//! (`sozu_proto::metrics::Aggregator`'s `lease_apply` / `lease_clear` /
 //! `lease_tick` machinery, plus the `remove_cluster` / `add_cluster` /
 //! `remove_backend` tombstone), driven by the [moonpool-sim] engine on the
 //! same pattern as [`udp_simulation.rs`] and [`tcp_preread_sim.rs`] (see
@@ -11,7 +11,7 @@
 //! `Aggregator` stepped through many actions, same shape as the UDP sim:
 //! one moonpool iteration == one seed == one `Aggregator` driven through
 //! `steps` weighted-random actions. `Aggregator::leases` is PRIVATE (unlike
-//! the UDP sim's tests, which live inside `crates/lib/src/metrics/mod.rs` and can
+//! the UDP sim's tests, which live inside `crates/proto/src/metrics/mod.rs` and can
 //! reach in), so this harness can only observe `lease_count()`,
 //! `detail_effective()`, `lease_apply`/`lease_clear`/`lease_tick`'s own
 //! return values, and `query()`'s `WorkerMetrics` — exactly the real
@@ -83,7 +83,7 @@
 //! than its own previous one is withdrawing part of its own request, and
 //! `effective` recomputing downward in response is correct, not a defect.
 //! The assertion was deleted and the comment corrected in
-//! `crates/lib/src/metrics/mod.rs` (#1408); `recompute_effective`'s
+//! `crates/proto/src/metrics/mod.rs` (#1408); `recompute_effective`'s
 //! `max(configured, max over live leases)` already computed the right
 //! answer throughout.
 //!
@@ -102,12 +102,12 @@
 //! # What this harness does NOT cover
 //!
 //! Most notably: `Worker::notify`'s `SetMetricDetail` dispatch arm
-//! (`crates/lib/src/server.rs`) — the actual production code Part 1 touches,
+//! (`crates/proto/src/server.rs`) — the actual production code Part 1 touches,
 //! including ULID/PID peer-binding parsing, the TTL-bound dispatch gate,
 //! `WorkerResponse` encoding, and `push_metric_detail_transition` — has no
 //! test anywhere in this repository, before or after this change. No e2e
 //! test references `SetMetricDetail`, and this simulator, like the
-//! existing 14 unit tests in `crates/lib/src/metrics/mod.rs`, calls
+//! existing 14 unit tests in `crates/proto/src/metrics/mod.rs`, calls
 //! `Aggregator::lease_apply` directly and bypasses `notify` entirely. That
 //! gap is pre-existing and the `now`-threading in Part 1 is a low-risk
 //! mechanical change, so it was not a reason to hold this change — but it
@@ -156,7 +156,7 @@ use sozu_command_lib::{
     config::MetricDetailLevel,
     proto::command::{QueryMetricsOptions, filtered_metrics, response_content::ContentType},
 };
-use sozu_lib::metrics::{
+use sozu_proto::metrics::{
     Aggregator, LEASE_CLIENT_ID_MAX_BYTES, LEASE_TABLE_CAP, LEASE_TTL_MAX, LeaseApplyOutcome,
     LeaseClearOutcome, MetricValue, PeerBinding, Subscriber,
 };
@@ -250,7 +250,7 @@ fn random_ttl(ctx: &SimContext) -> Duration {
     }
 }
 
-/// Mirrors `filter_labels_for_detail` (`crates/lib/src/metrics/mod.rs`), which
+/// Mirrors `filter_labels_for_detail` (`crates/proto/src/metrics/mod.rs`), which
 /// `Aggregator::receive_metric` runs BEFORE either drain ever sees a
 /// metric: at `Process`/`Frontend` both labels are dropped (the metric
 /// becomes proxy-level, out of scope for this harness's cluster/backend

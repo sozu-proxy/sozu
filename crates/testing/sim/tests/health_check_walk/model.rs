@@ -15,7 +15,7 @@ use sozu_command_lib::proto::command::{
     self as proto, BackendTlsConfig, Event, EventKind, HealthCheckAlpn, HealthCheckConfig,
     HealthCheckHeader, HealthCheckMode, OnError, UdpHealthConfig, UdpHealthMode,
 };
-use sozu_lib::metrics::names::{backend, cluster, health_check, udp};
+use sozu_proto::metrics::names::{backend, cluster, health_check, udp};
 
 use crate::{
     exchange::{LIMIT, Request, SEGMENT, Truth, sent},

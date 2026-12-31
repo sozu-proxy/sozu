@@ -4,7 +4,7 @@
 //! large-asset repro suite to characterise the cross-connection edge-triggered
 //! `WRITABLE` wake-gap (see the `StreamState::Linked` /
 //! `interest.insert(Ready::WRITABLE)` flip of `ConnectionH1::handle_read` in
-//! `crates/lib/src/protocol/mux/h1.rs`).
+//! `crates/proto/src/protocol/mux/h1.rs`).
 //!
 //! Divergence from [`CloseDelimitedBackend`] in `crates/testing/e2e/src/tests/h2_tests.rs`:
 //! that backend batches all writes (no `flush()` between chunks, no

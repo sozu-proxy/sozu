@@ -1,7 +1,7 @@
 //! End-to-end coverage for the `peer=` slot of the socket layer's `SOCKET`
 //! log envelope, on a PROXY-protocol v2 TLS frontend.
 //!
-//! `log_socket_context!` (`crates/lib/src/socket.rs`) renders the prefix every
+//! `log_socket_context!` (`crates/proto/src/socket.rs`) renders the prefix every
 //! `SOCKET` error line carries. Its only production caller is
 //! `impl SocketHandler for FrontRustls` — the thirteen expansions between
 //! `socket.rs`'s `FrontRustls::socket_read` and `socket_write_vectored` are all
@@ -21,7 +21,7 @@
 //!
 //! The unit test `socket::tests::log_socket_context_renders_the_cached_peer_
 //! not_a_live_lookup` pins the same slot, but expands the macro against a
-//! `SessionTcpStream` because `crates/lib/src/socket.rs` builds no TLS. This test is
+//! `SessionTcpStream` because `crates/proto/src/socket.rs` builds no TLS. This test is
 //! worth its runtime because it drives the REAL path the operator sees:
 //! PROXY-v2 parse → `upgrade_expect` → TLS handshake → `upgrade_handshake` →
 //! `FrontRustls::configured_peer` → `SocketHandler::peer_addr` → the rendered
@@ -157,7 +157,7 @@ fn undecryptable_tls_record() -> Vec<u8> {
 // macro that rendered `None`.
 // =========================================================================
 
-/// To SEE THIS RED: in `crates/lib/src/socket.rs`, revert the `peer` slot of
+/// To SEE THIS RED: in `crates/proto/src/socket.rs`, revert the `peer` slot of
 /// `log_socket_context!` from
 /// `peer = crate::socket::SocketHandler::peer_addr($self),` to the pre-fix
 /// `peer = $self.socket_ref().peer_addr().ok(),`. Measured on one iteration:

@@ -5660,39 +5660,18 @@ name = "sozu-lib"
 version = "2.3.8"
 dependencies = [
  "anyhow",
- "aws-lc-rs",
  "base64 0.23.1",
  "criterion",
- "hdrhistogram",
- "hex",
- "idna",
  "itoa",
  "kawa",
  "libc",
- "memchr",
- "mio",
- "nom 8.0.0",
- "openssl",
- "poule",
- "proc-macro2",
- "quickcheck",
  "rand 0.10.5",
- "rcgen",
- "regex",
- "ring",
  "rustls",
- "rustls-native-certs",
- "rustls-openssl",
- "rustls-webpki",
  "rusty_ulid",
- "serial_test",
- "sha2 0.11.3",
- "slab",
- "socket2",
  "sozu-command-lib",
- "subtle",
- "thiserror 2.0.21",
- "tiny_http",
+ "sozu-proto",
+ "sozu-runtime-mio",
+ "time",
 ]
 
 [[package]]
@@ -5747,6 +5726,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "sozu-proto"
+version = "2.3.8"
+dependencies = [
+ "anyhow",
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "hdrhistogram",
+ "hex",
+ "idna",
+ "itoa",
+ "kawa",
+ "libc",
+ "memchr",
+ "mio",
+ "nom 8.0.0",
+ "openssl",
+ "poule",
+ "proc-macro2",
+ "quickcheck",
+ "rand 0.10.5",
+ "rcgen",
+ "regex",
+ "ring",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-openssl",
+ "rustls-webpki",
+ "rusty_ulid",
+ "serial_test",
+ "sha2 0.11.3",
+ "slab",
+ "socket2",
+ "sozu-command-lib",
+ "subtle",
+ "thiserror 2.0.21",
+ "tiny_http",
+]
+
+[[package]]
 name = "sozu-pulsar-connector"
 version = "2.3.8"
 dependencies = [
@@ -5776,6 +5794,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "sozu-runtime-mio"
+version = "2.3.8"
+dependencies = [
+ "anyhow",
+ "libc",
+ "mio",
+ "rustls",
+ "rusty_ulid",
+ "slab",
+ "socket2",
+ "sozu-command-lib",
+ "sozu-proto",
+]
+
+[[package]]
 name = "sozu-runtime-moonpool"
 version = "2.3.8"
 dependencies = [
@@ -5784,7 +5817,7 @@ dependencies = [
  "moonpool-sim",
  "moonpool-walk",
  "sozu-command-lib",
- "sozu-lib",
+ "sozu-proto",
  "sozu-sim",
 ]
 
@@ -5813,7 +5846,8 @@ dependencies = [
  "sozu",
  "sozu-client",
  "sozu-command-lib",
- "sozu-lib",
+ "sozu-proto",
+ "sozu-runtime-mio",
  "tempfile",
  "tokio",
  "toml",

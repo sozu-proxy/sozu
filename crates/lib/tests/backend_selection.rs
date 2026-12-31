@@ -1,7 +1,7 @@
 //! Backend selection: allocation budget and per-policy pick sequences.
 //!
 //! Two properties of `BackendList::next_available_backend_with_key`
-//! (`crates/lib/src/backends.rs`), measured through the public API only so the same
+//! (`crates/proto/src/backends.rs`), measured through the public API only so the same
 //! file runs unchanged against any internal shape of the candidate walk:
 //!
 //! 1. **No heap allocation per selection in steady state**, under every
@@ -283,7 +283,7 @@ fn backend_selection_allocates_nothing_in_steady_state() {
 /// Recorded pick sequences over 12 selections.
 ///
 /// `LoadMetric::ConnectionTime` is left out on purpose: `PeakEWMA::get`
-/// (`crates/lib/src/lib.rs`) decays each backend's estimate by the wall-clock time
+/// (`crates/proto/src/lib.rs`) decays each backend's estimate by the wall-clock time
 /// since its last read, so its ties resolve on timing, not on the candidate
 /// walk. It stays covered by the allocation test above.
 const PINNED: &[(Tier, Policy, [usize; 12])] = &[

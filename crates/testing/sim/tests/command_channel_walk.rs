@@ -29,7 +29,7 @@
 //! `CommandHub::run` does (`crates/bin/src/command/server.rs`), through hot
 //! upgrades that commit or abort. `main_process_simulation.rs` holds the real
 //! loop. Their peer drives a real [`Channel`] as its own program does: a worker
-//! (`Server::run`, `crates/lib/src/server.rs`), a client over tokio
+//! (`Server::run`, `crates/proto/src/server.rs`), a client over tokio
 //! (`Connection`, `crates/client/src/channel.rs`), or the command line, whose
 //! calls block.
 //!
@@ -994,7 +994,7 @@ impl NewWorker {
     }
 }
 
-/// A worker, whose event loop is `Server::run` (`crates/lib/src/server.rs`).
+/// A worker, whose event loop is `Server::run` (`crates/proto/src/server.rs`).
 struct Worker {
     channel: Channel<WorkerResponse, WorkerRequest, Socket>,
     sizes: Sizes,

@@ -36,7 +36,7 @@
 //!
 //! # What it does not see
 //!
-//! The `splice(2)` twins of `Pipe` (`crates/lib/src/protocol/pipe.rs`), which need
+//! The `splice(2)` twins of `Pipe` (`crates/proto/src/protocol/pipe.rs`), which need
 //! descriptors, and what a pipe does behind TLS or once a WebSocket upgrade handed it
 //! bytes that it did not read itself.
 //!
@@ -66,7 +66,7 @@ use sozu_command_lib::{
     },
     ready::Ready,
 };
-use sozu_lib::{
+use sozu_proto::{
     Protocol, ProxyConfiguration, Token,
     backends::{Backend, BackendMap, PassiveDetection},
     clock,

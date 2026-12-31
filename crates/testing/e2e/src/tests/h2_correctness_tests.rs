@@ -23,7 +23,7 @@
 //!   that stream's [`expect_write`], opening a new stream recycles the slot and
 //!   may shrink the context streams Vec — the stranded [`expect_write`] must
 //!   not panic on the next `writable()` call — the OOB regression in
-//!   `ConnectionH2::write_streams` (`crates/lib/src/protocol/mux/h2.rs`).
+//!   `ConnectionH2::write_streams` (`crates/proto/src/protocol/mux/h2.rs`).
 //! * [`test_h2_stranded_expect_write_peer_rst_survives_cancellation`][] — same
 //!   invariant as above but triggered via **peer-initiated RST_STREAM**; the
 //!   `handle_rst_stream_frame` eviction path must also invalidate any cached
@@ -829,7 +829,7 @@ fn test_h2_window_stall_wu_drip_reaped() {
 // making >= FC_STALL_CLEAR_FLOOR cumulative progress per idle period clears its
 // deadline and is NOT reaped — is proven DETERMINISTICALLY by the unit tests
 // `test_fc_stall_budget_floor_clears` and `test_fc_stall_budget_wu_drip_ages_until_floor`
-// (crates/lib/src/protocol/mux/h2.rs). A pure-e2e version is intentionally omitted: at
+// (crates/proto/src/protocol/mux/h2.rs). A pure-e2e version is intentionally omitted: at
 // the integration level the PER-STREAM IDLE guard (`stream_last_activity_at`,
 // refreshed only on outbound bytes) reaps any stream whose outbound flow pauses
 // for the idle timeout — so a window-stalled stream that drains in bursts (the
@@ -859,7 +859,7 @@ fn try_h2_window_stall_silent_reaped() -> State {
         .unwrap();
     listener_config.h2_stream_idle_timeout_seconds = Some(2);
     // Frontend timer is armed with `request_timeout` in
-    // `HttpsSession::new` (`crates/lib/src/https.rs`).
+    // `HttpsSession::new` (`crates/proto/src/https.rs`).
     listener_config.request_timeout = 3;
     listener_config.front_timeout = 3;
 
@@ -1034,7 +1034,7 @@ fn try_h2_half_close_behind_a_closed_window() -> State {
 }
 
 /// TO SEE THIS RED: in `Mux::frontend_exchange_in_flight`
-/// (`crates/lib/src/protocol/mux/mod.rs`), drop
+/// (`crates/proto/src/protocol/mux/mod.rs`), drop
 /// `!self.frontend.waits_for_window(stream)`. The connection is still open ten
 /// seconds later.
 #[test]
@@ -1123,8 +1123,8 @@ fn try_h2_half_close_with_the_handshake() -> State {
 }
 
 /// TO SEE THIS RED: do not put READABLE back beside the HUP in
-/// `HttpsSession::upgrade_handshake` (`crates/lib/src/https.rs`), and make
-/// `RecvMemory::after_handshake` (`crates/lib/src/socket.rs`) say that no HUP was
+/// `HttpsSession::upgrade_handshake` (`crates/proto/src/https.rs`), and make
+/// `RecvMemory::after_handshake` (`crates/proto/src/socket.rs`) say that no HUP was
 /// seen. The connection then stays open for five seconds, until the SETTINGS that
 /// sozu sent time out.
 #[cfg(target_os = "linux")]
@@ -1199,7 +1199,7 @@ fn try_h2_half_close_inside_an_upload_that_is_reset() -> State {
 }
 
 /// TO SEE THIS RED: in `ConnectionH2::skip_orphaned_data_payload`
-/// (`crates/lib/src/protocol/mux/h2.rs`), drop the call to
+/// (`crates/proto/src/protocol/mux/h2.rs`), drop the call to
 /// `ConnectionH2::end_discard`.
 #[test]
 fn test_h2_half_close_inside_an_upload_that_is_reset_leaves_the_other_answers() {
@@ -1626,7 +1626,7 @@ fn test_h2_idle_stream_no_data_cancelled() {
 /// The client gets nothing for its request, so the code of the reset is CANCEL.
 ///
 /// TO SEE THIS RED: in `ConnectionH2::cancel_timed_out_streams`
-/// (`crates/lib/src/protocol/mux/h2.rs`), send NO_ERROR whatever the backend
+/// (`crates/proto/src/protocol/mux/h2.rs`), send NO_ERROR whatever the backend
 /// has answered.
 fn try_h2_idle_unanswered_stream_is_cancelled() -> State {
     let name = "H2-COR-IDLE-UNANSWERED";
@@ -1682,7 +1682,7 @@ fn test_h2_idle_unanswered_stream_is_cancelled() {
 // ============================================================================
 
 /// Regression for the OOB panic in `ConnectionH2::write_streams`
-/// (`crates/lib/src/protocol/mux/h2.rs`):
+/// (`crates/proto/src/protocol/mux/h2.rs`):
 /// `index out of bounds: the len is 1 but the index is 1`.
 ///
 /// Reproduction sequence (precise ordering matters):
@@ -1692,21 +1692,21 @@ fn test_h2_idle_unanswered_stream_is_cancelled() {
 ///    kernel send buffer and TLS write queue fill, and sozu's write path
 ///    stalls mid-frame — parking `self.expect_write = Some(H2StreamId::Other
 ///    { id: 1, gid: G })` in the stalled branch of `H2WritePhase::Flush`
-///    in `ConnectionH2::poll_write_target` (`crates/lib/src/protocol/mux/h2.rs`).
+///    in `ConnectionH2::poll_write_target` (`crates/proto/src/protocol/mux/h2.rs`).
 /// 2. Per-stream idle timer fires (>2 s):
 ///    `ConnectionH2::cancel_timed_out_streams`
-///    (`crates/lib/src/protocol/mux/h2.rs`) evicts stream 1.
+///    (`crates/proto/src/protocol/mux/h2.rs`) evicts stream 1.
 ///    `self.streams.remove(&1)` is called and `context.streams[G].state`
 ///    is set to `Recycle`, but `expect_write` still references gid `G`.
 /// 3. Fresh HEADERS opens **stream 3** → `Context::create_stream`
-///    (`crates/lib/src/protocol/mux/mod.rs`) finds the `Recycle` slot at `G`,
+///    (`crates/proto/src/protocol/mux/mod.rs`) finds the `Recycle` slot at `G`,
 ///    reuses it, then runs `Context::shrink_trailing_recycle`
-///    (`crates/lib/src/protocol/mux/mod.rs`). If the recycled slot is the last
+///    (`crates/proto/src/protocol/mux/mod.rs`). If the recycled slot is the last
 ///    element (common in the 1-active-stream case), the shrink may reduce
 ///    `context.streams.len()` — leaving the stranded `expect_write`
 ///    pointing past the end of the Vec.
 /// 4. Next `writable()` → `ConnectionH2::write_streams`
-///    (`crates/lib/src/protocol/mux/h2.rs`) dereferences
+///    (`crates/proto/src/protocol/mux/h2.rs`) dereferences
 ///    `context.streams[global_stream_id]` → OOB panic.
 ///
 /// The fix (see `remove_dead_stream` and the idle-cancellation path) must
@@ -1889,7 +1889,7 @@ fn test_h2_stranded_expect_write_survives_cancellation() {
 // ============================================================================
 // Test 8: Stranded expect_write via peer-initiated RST_STREAM — covers the
 //        `ConnectionH2::handle_rst_stream_frame` eviction path in
-//        `crates/lib/src/protocol/mux/h2.rs`
+//        `crates/proto/src/protocol/mux/h2.rs`
 // ============================================================================
 
 /// Sibling to [`test_h2_stranded_expect_write_survives_cancellation`] — same
@@ -1897,7 +1897,7 @@ fn test_h2_stranded_expect_write_survives_cancellation() {
 /// per-stream idle timer to evict a stream whose gid may still be cached in
 /// `self.expect_write`, this test drives the **peer-initiated RST_STREAM**
 /// path in `ConnectionH2::handle_rst_stream_frame`
-/// (`crates/lib/src/protocol/mux/h2.rs`),
+/// (`crates/proto/src/protocol/mux/h2.rs`),
 /// which was previously an inline `self.streams.remove(...)` that did not
 /// go through `remove_dead_stream` and therefore did not clear
 /// `expect_write`/`expect_read`.
@@ -1912,14 +1912,14 @@ fn test_h2_stranded_expect_write_survives_cancellation() {
 ///    to `Recycle`, and (with the fix) invalidates
 ///    `expect_write`/`expect_read` if they referenced `gid`.
 /// 3. Client opens a new GET stream — `Context::create_stream`
-///    (`crates/lib/src/protocol/mux/mod.rs`) reuses the recycled slot, then runs
-///    `Context::shrink_trailing_recycle` (`crates/lib/src/protocol/mux/mod.rs`),
+///    (`crates/proto/src/protocol/mux/mod.rs`) reuses the recycled slot, then runs
+///    `Context::shrink_trailing_recycle` (`crates/proto/src/protocol/mux/mod.rs`),
 ///    potentially shrinking `context.streams.len()`.
 /// 4. Client drains — sozu runs `writable()`. With the fix, no OOB index.
 ///    Without the fix (pre-refactor of
 ///    `ConnectionH2::handle_rst_stream_frame`), the stranded gid in
 ///    `expect_write` would panic in `ConnectionH2::write_streams`
-///    (`crates/lib/src/protocol/mux/h2.rs`).
+///    (`crates/proto/src/protocol/mux/h2.rs`).
 ///
 /// As with the idle-cancel test, the exact panic conditions depend on
 /// timing (rustls buffering, H2 INITIAL_WINDOW_SIZE, kernel TCP send
@@ -2009,7 +2009,7 @@ fn try_h2_stranded_expect_write_peer_rst_survives() -> State {
 
         // Peer-initiated RST_STREAM(CANCEL = 0x8). Exercises
         // `ConnectionH2::handle_rst_stream_frame`
-        // (`crates/lib/src/protocol/mux/h2.rs`), which now routes through
+        // (`crates/proto/src/protocol/mux/h2.rs`), which now routes through
         // remove_dead_stream and must clear expect_write/expect_read if
         // they reference the evicted gid.
         let rst = H2Frame::rst_stream(victim, 0x8);
@@ -2019,7 +2019,7 @@ fn try_h2_stranded_expect_write_peer_rst_survives() -> State {
 
         // Fresh stream: drives Context::create_stream → recycle +
         // shrink_trailing_recycle. A stranded expect_write would panic
-        // in `ConnectionH2::write_streams` (`crates/lib/src/protocol/mux/h2.rs`)
+        // in `ConnectionH2::write_streams` (`crates/proto/src/protocol/mux/h2.rs`)
         // on the next writable() tick.
         let fresh = next_sid;
         let h_fresh = H2Frame::headers(fresh, get_headers.clone(), true, true);
@@ -2074,7 +2074,7 @@ fn test_h2_stranded_expect_write_peer_rst_survives_cancellation() {
 /// `incremental=true` and `"i=?0"` to explicitly opt out. The priority header
 /// is encoded as a literal-without-indexing field with a new name so sozu's
 /// HPACK decoder takes the `compare_no_case(&k, b"priority")` branch in
-/// `handle_header` (`crates/lib/src/protocol/mux/pkawa.rs`).
+/// `handle_header` (`crates/proto/src/protocol/mux/pkawa.rs`).
 fn build_get_headers_with_priority(urgency: u8, inc_token: &str) -> Vec<u8> {
     let mut block = vec![
         0x82, // :method GET (indexed)
@@ -2760,7 +2760,7 @@ fn test_h2_incremental_round_robin_closes_every_stream() {
 /// With only one stream in the urgency-0 incremental bucket, the round-robin
 /// yield in `H2BlockConverter::call` (`crates/kawa/src/protocol/h2/converter.rs`)
 /// has no peer to rotate to; yielding strands the stream because
-/// `ConnectionH2::finalize_write` (`crates/lib/src/protocol/mux/h2.rs`) removes
+/// `ConnectionH2::finalize_write` (`crates/proto/src/protocol/mux/h2.rs`) removes
 /// `Ready::WRITABLE` on a clean drain when `expect_write.is_none()`.
 /// Edge-triggered epoll never re-fires (kernel TCP buffer barely touched)
 /// and no new peer frame is coming (Chrome's 6 MiB per-stream window is not
@@ -3049,7 +3049,7 @@ fn setup_single_h1_backend_listener(
 /// Firefox shape: no `priority` header, H1 backend with Content-Length,
 /// 80 892 bytes (HAR-exact value from Sébastien Brunat's 2026-04-23 AM
 /// report). Exercises `ConnectionH1::handle_read`
-/// (`crates/lib/src/protocol/mux/h1.rs`) on the write path — the site where C1
+/// (`crates/proto/src/protocol/mux/h1.rs`) on the write path — the site where C1
 /// (`signal_pending_write` missing on `Ready::WRITABLE` insert)
 /// historically parked large asset deliveries.
 ///
@@ -3183,7 +3183,7 @@ fn test_h2_chrome_shape_h1_cl_drains_fully() {
 /// PHP/Apache shape: chunked + per-chunk `flush()` cadence from
 /// [`ChunkedFlushH1Backend`], 312 215 bytes (HAR-exact `big.svg`). Pre-C1
 /// fix this would park because `ConnectionH1::handle_read`
-/// (`crates/lib/src/protocol/mux/h1.rs`) flipped `Ready::WRITABLE` on the peer
+/// (`crates/proto/src/protocol/mux/h1.rs`) flipped `Ready::WRITABLE` on the peer
 /// without `signal_pending_write()` and edge-triggered epoll never
 /// re-fired for the queued bytes. Post-fix the stream drains within 5 s.
 fn try_h2_php_apache_chunked_flush_drains_fully() -> State {
@@ -3274,7 +3274,7 @@ fn test_h2_php_apache_chunked_flush_drains_fully() {
 /// sets `h2_stream_idle_timeout_seconds = 2` (well below the total
 /// delivery time). Pre-C2 fix the per-stream idle timer refreshed only on
 /// inbound DATA/HEADERS (`ConnectionH2::handle_data_frame` and
-/// `ConnectionH2::handle_headers_frame` in `crates/lib/src/protocol/mux/h2.rs`) —
+/// `ConnectionH2::handle_headers_frame` in `crates/proto/src/protocol/mux/h2.rs`) —
 /// a long-running response without any inbound client frames would be
 /// cancelled mid-delivery. Post-fix the outbound write path refreshes the
 /// timer and the response drains to completion.
@@ -3583,7 +3583,7 @@ fn test_h2_coalesced_chrome_firefox_streams_drain() {
 //   count per urgency bucket and looks it up per-stream by urgency —
 //   today `ReadyIncrementalCensus` in `mux/h2_scheduler.rs`.
 // * **Bug 1 (H1→H2 wake-gap)**: `ConnectionH1::handle_read`
-//   (`crates/lib/src/protocol/mux/h1.rs`) wraps the Linked-peer
+//   (`crates/proto/src/protocol/mux/h1.rs`) wraps the Linked-peer
 //   `signal_pending_write()` call inside `if kawa.is_main_phase()`.
 //   kawa 0.6.8 `storage/repr.rs` declares `Terminated` as a main-phase
 //   state (see the `is_main_phase` match arms), so a keep-alive H1
@@ -3744,7 +3744,7 @@ fn test_h2_mixed_urgency_incremental_solo_drains() {
 /// `socket_read` cycle. `kawa::h1::parse` transitions kawa from
 /// `Headers` → `Body` → `Terminated` within one call. At the
 /// `kawa.is_main_phase()` guard of `ConnectionH1::handle_read`
-/// (`crates/lib/src/protocol/mux/h1.rs`), `kawa.is_main_phase() == false` after
+/// (`crates/proto/src/protocol/mux/h1.rs`), `kawa.is_main_phase() == false` after
 /// the transition, so the Linked-peer `signal_pending_write()` call inside
 /// that guard is skipped. The close-delimited fallback in the same method
 /// requires `status == Closed`, which does not fire for keep-alive
@@ -4051,7 +4051,7 @@ fn fill_deterministic_prng(buf: &mut [u8], seed: [u8; 32]) {
 ///   body_bytes=3440640/7763292 elapsed=8.036659064s   (44.32% transferred)
 ///
 /// That is not a stall. Three things rule one out. Every write-queueing site on
-/// this path in `crates/lib/src/protocol/mux/h1.rs` pairs `arm_writable()` /
+/// this path in `crates/proto/src/protocol/mux/h1.rs` pairs `arm_writable()` /
 /// `signal_pending_write()` with an explicit edge-triggered-epoll comment, and
 /// `writable()` asserts the invariant. `h2.rs` has a window-stall reaper with
 /// its own passing e2e test. And decisively: in the SAME CI job and the same
@@ -4148,7 +4148,7 @@ fn try_h2_large_gzipped_chunked_drains_fully() -> State {
     // WINDOW_UPDATE pace can stack late writes past sozu's end-of-stream
     // close. Each post-close WU increments `H2FloodDetector::glitch_count`
     // in `ConnectionH2::handle_window_update_frame`
-    // (`crates/lib/src/protocol/mux/h2.rs`) and a cumulative 100+ trips a
+    // (`crates/proto/src/protocol/mux/h2.rs`) and a cumulative 100+ trips a
     // GOAWAY(ENHANCE_YOUR_CALM) that truncates the tail of the response.
     // The 6 MiB initial stream window (CHROME146_INITIAL_WINDOW_SIZE) plus
     // a single 1 MiB refresh is plenty of credit for a 7.77 MiB body.
@@ -4252,7 +4252,7 @@ fn try_h2_large_chunked_7mb_drains_fully() -> State {
     // WINDOW_UPDATE pace can stack late writes past sozu's end-of-stream
     // close. Each post-close WU increments `H2FloodDetector::glitch_count`
     // in `ConnectionH2::handle_window_update_frame`
-    // (`crates/lib/src/protocol/mux/h2.rs`) and a cumulative 100+ trips a
+    // (`crates/proto/src/protocol/mux/h2.rs`) and a cumulative 100+ trips a
     // GOAWAY(ENHANCE_YOUR_CALM) that truncates the tail of the response.
     // The 6 MiB initial stream window (CHROME146_INITIAL_WINDOW_SIZE) plus
     // a single 1 MiB refresh is plenty of credit for a 7.77 MiB body.
@@ -4995,7 +4995,7 @@ fn test_h2_http10_close_delimited_body_ends_stream_at_backend_close() {
 /// half a file for the whole of it.
 ///
 /// TO SEE THIS RED: in `H1Shell::readable`
-/// (`crates/lib/src/protocol/mux/h1.rs`), pass `false` in place of
+/// (`crates/proto/src/protocol/mux/h1.rs`), pass `false` in place of
 /// `self.socket.was_reset()`.
 fn try_h2_close_delimited_body_cut_by_a_reset_rsts() -> State {
     let name = "H2-CLOSE-DELIM-RESET";

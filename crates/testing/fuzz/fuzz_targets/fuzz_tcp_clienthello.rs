@@ -5,8 +5,8 @@
 //! growing-window byte feeds, deadline timeouts, and front-close events,
 //! against a small route table derived deterministically from the fuzz
 //! input -- all through the PUBLIC API of
-//! `sozu_lib::protocol::tcp_preread` (plus the already-public
-//! `sozu_lib::router::pattern_trie::TrieNode` it reuses for routing).
+//! `sozu_proto::protocol::tcp_preread` (plus the already-public
+//! `sozu_proto::router::pattern_trie::TrieNode` it reuses for routing).
 //!
 //! The core is pure sans-io: no socket, no `Instant::now()` on the datapath
 //! beyond the one seed captured here, no `rand`. To stay deterministic this
@@ -47,7 +47,7 @@ use std::{
 };
 
 use libfuzzer_sys::fuzz_target;
-use sozu_lib::{
+use sozu_proto::{
     protocol::tcp_preread::{AlpnMatcher, Input, Output, PrereadConfig, SniPrereadCore},
     router::pattern_trie::TrieNode,
 };

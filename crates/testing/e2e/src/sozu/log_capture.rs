@@ -19,7 +19,7 @@
 //!    two capture tests need no `serial_test` serialisation.
 //!
 //! `file://` rather than `udp://` is deliberate. `capture_test_logs_at_level`
-//! (`crates/lib/src/lib.rs`) drains its receiver only once the run has finished and
+//! (`crates/proto/src/lib.rs`) drains its receiver only once the run has finished and
 //! therefore depends on the kernel socket buffer having held every datagram.
 //! That is true of the handful of lines a unit test emits and false under an
 //! H2 conversation at `trace`: it drops lines silently and produces a

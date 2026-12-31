@@ -59,7 +59,7 @@ use moonpool_core::{
     LocalNetworkProvider, LocalProviders, LocalTcpListener, LocalTimeProvider, RandomProvider,
 };
 use sozu_command_lib::ready::Ready;
-use sozu_lib::{
+use sozu_proto::{
     Interest, Token,
     runtime::WorkerNetwork,
     socket::ServerBindError,

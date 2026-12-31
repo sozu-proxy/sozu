@@ -26,7 +26,7 @@ moonpool-core = { workspace = true }
 moonpool-walk = { workspace = true }
 sozu-command-lib = { workspace = true }
 # The worker. Its TLS provider is the one of the workspace, as in `sozu-sim`.
-sozu-lib = { workspace = true, features = ["crypto-aws-lc-rs"] }
+sozu-proto = { workspace = true, features = ["crypto-aws-lc-rs"] }
 # The sockets and the epoll that the worker sees (`sozu_sim::net`).
 sozu-sim = { workspace = true }
 

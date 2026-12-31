@@ -47,7 +47,7 @@ use sozu_command_lib::{
     response::HttpFrontend,
     state::ConfigState,
 };
-use sozu_lib::{
+use sozu_proto::{
     protocol::http::parser::Method,
     router::{HstsOrigin, RequestHeaders, Router, RouterError},
 };
@@ -1101,7 +1101,7 @@ impl Default for Worker {
 }
 
 impl Worker {
-    /// `Worker::notify_proxys` (`crates/lib/src/server.rs`).
+    /// `Worker::notify_proxys` (`crates/proto/src/server.rs`).
     fn apply(&mut self, request: &Request) -> Result<(), RouterError> {
         let order = request.request_type.as_ref().expect("an order");
         let owned = match order {
@@ -1132,7 +1132,7 @@ impl Worker {
         let listener = (0..PORTS.len()).find(|listener| address(*listener) == front.address.into());
         let listener = listener.expect("a listener");
         if self.away == Some(listener) {
-            // `HttpProxy::listeners_at` (`crates/lib/src/http.rs`) finds none.
+            // `HttpProxy::listeners_at` (`crates/proto/src/http.rs`) finds none.
             return Err(RouterError::RemoveRoute(format!("{front:?}")));
         }
         let router = &mut self.routers[listener];

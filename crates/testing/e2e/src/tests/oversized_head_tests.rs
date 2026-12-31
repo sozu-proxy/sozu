@@ -234,7 +234,7 @@ fn try_a_request_head_over_the_buffer_is_answered_413() -> State {
 /// page does not ask for it.
 ///
 /// TO SEE THIS RED: drop the call of `refuse_head_over_buffer` in
-/// `ConnectionH1::handle_read` (`crates/lib/src/protocol/mux/h1.rs`): the
+/// `ConnectionH1::handle_read` (`crates/proto/src/protocol/mux/h1.rs`): the
 /// three answers are still awaited when the budget of the test ends.
 #[test]
 fn test_a_request_head_over_the_buffer_is_answered_413() {
@@ -313,7 +313,7 @@ fn try_a_response_head_over_the_buffer_is_answered_507() -> State {
 /// head reaches the client, and the 507 follows it.
 ///
 /// TO SEE THIS RED: as for the request. Or drop the arm of
-/// `end_stream_decision` (`crates/lib/src/protocol/mux/shared.rs`) that
+/// `end_stream_decision` (`crates/proto/src/protocol/mux/shared.rs`) that
 /// answers 507: the first answer is a 502.
 #[test]
 fn test_a_response_head_over_the_buffer_is_answered_507() {

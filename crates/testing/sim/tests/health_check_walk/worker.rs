@@ -1,6 +1,6 @@
 //! A worker, reduced to its health checks: the two checkers, the backends they
-//! judge and the orders that reach them, all from `sozu-lib`. Only the glue is
-//! written here, after `Server` (`crates/lib/src/server.rs`), which cannot be
+//! judge and the orders that reach them, all from `sozu-proto`. Only the glue is
+//! written here, after `Server` (`crates/proto/src/server.rs`), which cannot be
 //! built without real sockets.
 
 use std::{
@@ -22,7 +22,7 @@ use sozu_command_lib::{
     },
     state::ConfigState,
 };
-use sozu_lib::{
+use sozu_proto::{
     Token,
     backends::{Backend, BackendMap, PassiveDetection},
     health_check::HealthChecker,

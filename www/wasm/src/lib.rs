@@ -1,5 +1,5 @@
 //! What the garden runs of Sōzu itself, in WebAssembly: the parser and the
-//! converters of kawa, the balancing of `sozu-lib`, its HTTP/2 scheduler and its
+//! converters of kawa, the balancing of `sozu-proto`, its HTTP/2 scheduler and its
 //! UDP manager, taken from the files the proxy is built from.
 //!
 //! A page and a module share bytes only: JavaScript writes at [`input`], calls
@@ -19,12 +19,12 @@ mod weave;
 
 /// The balancing policies, from the file the proxy is built from.
 #[allow(dead_code)]
-#[path = "../../../crates/lib/src/load_balancing.rs"]
+#[path = "../../../crates/proto/src/load_balancing.rs"]
 mod load_balancing;
 
 /// The UDP manager, whole: it does no input nor output.
 #[allow(dead_code, unused_imports)]
-#[path = "../../../crates/lib/src/protocol/udp/mod.rs"]
+#[path = "../../../crates/proto/src/protocol/udp/mod.rs"]
 mod udp;
 mod protocol {
     pub(crate) use crate::udp;
