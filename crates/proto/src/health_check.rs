@@ -379,8 +379,7 @@ impl<N: Network> HealthChecker<N> {
         token
     }
 
-    /// Number of probes in flight, for tests that must prove none started.
-    #[cfg(test)]
+    /// Number of probes in flight, each with its socket.
     pub(crate) fn in_flight_len(&self) -> usize {
         self.in_flight.len()
     }

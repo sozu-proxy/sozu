@@ -49,6 +49,11 @@
 ### Fixed
 
 - An HTTP/2 stream is no longer reset with `CANCEL` when its client was in time and Sōzu had yet to read it. A worker that had no CPU for a while judged its streams before it read the socket, so an upload whose DATA had arrived, or a response whose window had been opened, was cut. The same went for a stream whose backend had answered. A stream for which nothing came is reset at the same moment as before; one whose client never stops sending, or whose reads are paused, lasts `h2_stream_read_grace_seconds` longer at most.
+<!-- changelog-slot:deadlines-after-the-sockets -->
+
+### Fixed
+
+- A worker that was held up for several seconds, on a machine short of CPU for instance, no longer cuts the peers whose bytes already wait in its sockets. It judged their deadlines first when the pause fell inside a turn of its loop, or when more than 1024 sockets were ready at once. Clients that had spoken in time were answered 408, 503 or 504, or closed without an answer; TCP tunnels were cut, and a backend whose connection was established was counted as failed. All the deadlines that a timer holds are concerned: `request_timeout`, `front_timeout`, `back_timeout`, `connect_timeout`, and those of the TLS handshake, of the PROXY protocol and of the h2c preface. The idle flows of a UDP listener are concerned too. A silent peer is still cut once its deadline has elapsed, by the first turn of the loop whose wait for events began after it. It is cut later while more than 1024 sockets are ready at every turn of the loop: once the worker has gone round all its sockets, less than a second and a half later, plus what two of these turns last beyond half a second. A silent UDP flow is cut later while its listener has more datagrams to read than one turn takes, with about the same limit.
 
 <!-- changelog-slot:draining-worker-keeps-its-listeners -->
 

@@ -221,6 +221,17 @@ by the main process and workers (like the log level):
 | `subnet_ipv4_prefix`          | IPv4 prefix length, in bits, that defines a "subnet" for `max_connections_per_subnet`. Valid range `0`-`32`; a value outside it is **rejected at config-load time**, never silently clamped. Defaults to `32`, which masks nothing — so enabling only `max_connections_per_subnet` yields a per-address counter rather than a surprising aggregation. **`24` is the recommended starting point** for a public-facing listener. Boot-time only: changing a mask would re-key every live counter, so it takes a restart and there is no runtime setter for it. | integer (0-32, default 32)                |
 | `subnet_ipv6_prefix`          | IPv6 prefix length, in bits, for the same counter. Valid range `0`-`128`, rejected outside it. Defaults to `128`, which masks nothing. **`56` is the recommended starting point** — it is what the reporter of [#1270](https://github.com/sozu-proxy/sozu/issues/1270) recommends in the equivalent Caddy module's documentation, and it groups a residential allocation without merging unrelated subscribers the way a shorter prefix would. An IPv4-mapped IPv6 source (`::ffff:a.b.c.d`, what a dual-stack `[::]` listener reports for an IPv4 client) is canonicalised to its IPv4 form **first** and masked with `subnet_ipv4_prefix` instead, so IPv4 clients are not all collapsed into a single `::/56` bucket. Boot-time only, as above. | integer (0-128, default 128)              |
 
+A worker reads what its peers sent before it judges their `front_timeout`,
+`back_timeout`, `connect_timeout` and `request_timeout`, so a pause of the worker does
+not cut a peer that spoke in time. A silent peer is cut by the first turn of the loop
+whose wait for events began after that date. It is cut later only while more than 1024
+sockets of the worker are ready at every turn of its loop, which serves 1024 of them:
+the worker then goes round all its sockets before it judges, for less than a second and
+a half, plus what two of these turns last beyond half a second. The idle timeout of a
+UDP flow is put off in the same way while its listener has more datagrams to read than
+one turn takes. See "A deadline is judged after a wait" in [the lifetime of a
+session](./lifetime_of_a_session.md).
+
 _Example:_
 
 ```toml

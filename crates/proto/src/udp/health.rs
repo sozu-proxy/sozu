@@ -257,6 +257,11 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
         Self::default()
     }
 
+    /// Number of probes in flight, each with its socket.
+    pub(crate) fn in_flight_len(&self) -> usize {
+        self.in_flight.len()
+    }
+
     /// Register (or replace) a cluster's health settings. `None` removes them
     /// (health disabled for that cluster). When removing, in-flight probes for
     /// the cluster are **deregistered from the network before being

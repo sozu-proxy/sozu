@@ -505,6 +505,8 @@ pub struct Worker<R: Runtime> {
     scm: R::Handoff,
     sessions: Rc<RefCell<SessionManager>>,
     should_poll_at: Option<Instant>,
+    /// Up to when it has heard its peers, which it judges their deadlines by.
+    heard: turn::Heard,
     shutting_down: Option<String>,
     /// When the worker received its `SoftStop`. Every drain deadline counts
     /// from it (`SoftStopDrain::for_pipe`, `crates/proto/src/lib.rs`), whichever pass
@@ -748,6 +750,7 @@ impl<R: Runtime> Worker<R> {
             scm,
             sessions,
             should_poll_at: None,
+            heard: turn::Heard::default(),
             shutting_down: None,
             soft_stop_at: None,
             drain_announced: false,
@@ -969,6 +972,13 @@ impl<R: Runtime> Worker<R> {
         self.loop_start = clock::now();
     }
 
+    /// How many sockets can have an event, at most.
+    fn sockets(&self) -> usize {
+        self.sessions.borrow().slab.len()
+            + self.health_checker.in_flight_len()
+            + self.udp.borrow().health_in_flight_len()
+    }
+
     /// Serve what happened during the wait, then do the rest of the work of one
     /// iteration of the loop: the sessions that have work left, the deadlines that
     /// elapsed, the connections that wait, the health checks, the metrics.
@@ -998,7 +1008,10 @@ impl<R: Runtime> Worker<R> {
 
         self.send_queue();
 
+        let sockets = self.sockets();
+        let mut told = 0;
         for (token, ready) in events {
+            told += 1;
             match token {
                 // this is the command channel
                 Token(0) => {
@@ -1072,10 +1085,12 @@ impl<R: Runtime> Worker<R> {
         self.run_starved_sessions();
         self.resume_yielded_sessions(yielded);
 
-        if let Some(t) = self.should_poll_at.as_ref()
-            && *t <= clock::now()
+        let heard_until = self.heard.serve(after_epoll, clock::now(), told, sockets);
+        if let Some(deadline) = self.should_poll_at
+            && let Some(heard_until) = heard_until
+            && deadline <= heard_until
         {
-            while let Some(t) = TIMER.with(|timer| timer.borrow_mut().poll()) {
+            while let Some(t) = TIMER.with(|timer| timer.borrow_mut().poll_at(heard_until)) {
                 //info!("polled for timeout: {:?}", t);
                 self.timeout(t);
             }
@@ -1238,6 +1253,7 @@ impl<R: Runtime> Worker<R> {
         }
 
         self.loop_start = now;
+        self.heard.ask(now);
         timeout
     }
 
@@ -10112,7 +10128,8 @@ mod health_probe_deadline_tests {
     use super::*;
 
     /// To SEE THIS RED: leave `HealthChecker::next_deadline` or
-    /// `UdpProxy::next_health_deadline` out of `Worker::before_wait`.
+    /// `UdpProxy::next_health_deadline` out of `Worker::before_wait`, or the probes of
+    /// either out of `Worker::sockets`.
     #[test]
     fn a_worker_wakes_at_the_deadline_of_its_probes() {
         let seconds = 40;
@@ -10162,13 +10179,224 @@ mod health_probe_deadline_tests {
                 });
             }
             let before = Instant::now();
+            let without_probe = server.sockets();
             assert_eq!(server.turn([]), AfterTurn::Wait);
+            assert_eq!(server.sockets(), without_probe + 1, "{case}");
             let wait = server.before_wait().expect("a probe is in flight");
             let timeout = Duration::from_secs(seconds.into());
             assert!(
                 wait <= timeout && wait >= timeout.saturating_sub(before.elapsed()),
                 "{case}: it waits {wait:?}"
             );
+        }
+    }
+}
+
+/// A worker that was held up reads what its peers sent before it judges their
+/// deadlines.
+#[cfg(test)]
+mod held_up_worker_tests {
+    use std::time::SystemTime;
+
+    use super::listener_lifecycle_tests::bare_server;
+    use super::*;
+    use crate::{clock::GivenClock, timer::TimeoutContainer, turn::EVENTS_PER_TURN};
+
+    const TIMEOUT: Duration = Duration::from_secs(3);
+    const HOLD_UP: Duration = Duration::from_secs(5);
+    const TURN: Duration = Duration::from_millis(100);
+
+    /// Each run of it takes `costs`. A client that has a deadline moves it when it is
+    /// read.
+    struct Client {
+        token: Token,
+        costs: Duration,
+        deadline: Option<TimeoutContainer>,
+        clock: Rc<GivenClock>,
+        said: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl ProxySession for Client {
+        fn protocol(&self) -> Protocol {
+            Protocol::HTTP
+        }
+        fn ready(&mut self, _session: Rc<RefCell<dyn ProxySession>>) -> SessionIsToBeClosed {
+            self.clock.advance(self.costs);
+            if let Some(deadline) = &mut self.deadline {
+                deadline.reset();
+                self.said.borrow_mut().push("read");
+            }
+            false
+        }
+        fn shutting_down(&mut self) -> SessionIsToBeClosed {
+            true
+        }
+        fn update_readiness(&mut self, _token: Token, _events: Ready) {}
+        fn close(&mut self) {}
+        fn timeout(&mut self, _token: Token) -> SessionIsToBeClosed {
+            self.said.borrow_mut().push("timeout");
+            if let Some(deadline) = &mut self.deadline {
+                deadline.triggered();
+            }
+            false
+        }
+        fn last_event(&self) -> Instant {
+            clock::now()
+        }
+        fn print_session(&self) {}
+        fn frontend_token(&self) -> Token {
+            self.token
+        }
+    }
+
+    struct Scene {
+        server: Server,
+        clock: Rc<GivenClock>,
+        /// What the client with a deadline lived.
+        said: Rc<RefCell<Vec<&'static str>>>,
+        client: Token,
+    }
+
+    impl Scene {
+        /// A worker with one client that has [`TIMEOUT`] to say something.
+        fn new() -> Self {
+            let start = Instant::now();
+            let clock = Rc::new(GivenClock::new(start, SystemTime::now()));
+            TIMER.set(crate::timer::Builder::default().build_at(start));
+            let mut server = bare_server();
+            server.sessions.borrow_mut().max_connections = 4 * EVENTS_PER_TURN;
+            server.start();
+            let mut scene = Scene {
+                server,
+                clock,
+                said: Rc::default(),
+                client: Token(0),
+            };
+            scene.client = scene.insert(Duration::ZERO, true);
+            scene.turn([]);
+            scene
+        }
+
+        fn insert(&mut self, costs: Duration, has_deadline: bool) -> Token {
+            let mut sessions = self.server.sessions.borrow_mut();
+            let entry = sessions.slab.vacant_entry();
+            let token = Token(entry.key());
+            entry.insert(Rc::new(RefCell::new(Client {
+                token,
+                costs,
+                deadline: has_deadline.then(|| TimeoutContainer::new(TIMEOUT, token)),
+                clock: self.clock.clone(),
+                said: self.said.clone(),
+            })));
+            sessions.incr();
+            token
+        }
+
+        fn insert_many(&mut self, clients: usize) -> Vec<Token> {
+            let insert = |_| self.insert(Duration::ZERO, false);
+            (0..clients).map(insert).collect()
+        }
+
+        fn turn(&mut self, readable: impl IntoIterator<Item = Token>) {
+            let events = readable.into_iter().map(|token| (token, Ready::READABLE));
+            assert_eq!(self.server.turn(events), AfterTurn::Wait);
+        }
+
+        /// The client was held up, and its bytes are in the events of the next wait.
+        fn assert_reads_first(mut self, case: &str) {
+            assert_eq!(*self.said.borrow(), [""; 0], "{case}: judged unread");
+            assert_eq!(
+                self.server.before_wait(),
+                Some(Duration::ZERO),
+                "{case}: a deadline that elapsed is not slept on"
+            );
+            self.turn([self.client]);
+            self.server.before_wait();
+            self.turn([]);
+            assert_eq!(*self.said.borrow(), ["read"], "{case}");
+        }
+    }
+
+    /// To SEE THIS RED: judge deadlines as of `clock::now()` in `Worker::turn`, or only
+    /// those behind the first, leave the count of the events out of it, or filter out of
+    /// `turn::wait` a deadline that elapsed.
+    #[test]
+    fn a_client_that_spoke_in_time_is_read_before_its_deadline_is_judged() {
+        let case = "another session took all the turn";
+        let mut scene = Scene::new();
+        let slow = scene.insert(HOLD_UP, false);
+        scene.server.before_wait();
+        scene.turn([slow]);
+        scene.assert_reads_first(case);
+
+        let case = "no CPU when the wait ends";
+        let mut scene = Scene::new();
+        scene.server.before_wait();
+        scene.clock.advance(HOLD_UP);
+        scene.turn([]);
+        scene.assert_reads_first(case);
+
+        let case = "the worker judges another client meanwhile";
+        let mut scene = Scene::new();
+        let silent = scene.insert(Duration::ZERO, false);
+        TIMER.with_borrow_mut(|timer| {
+            timer.set_timeout_from(clock::now(), TIMEOUT / 3, silent);
+        });
+        scene.server.before_wait();
+        scene.turn([]);
+        scene.clock.advance(TIMEOUT / 2);
+        scene.server.before_wait();
+        scene.clock.advance(HOLD_UP);
+        scene.turn([]);
+        let said = scene.said.take();
+        assert_eq!(said, ["timeout"], "{case}: only the silent one is");
+        scene.assert_reads_first(case);
+
+        let case = "more sockets are ready than one wait reports";
+        let mut scene = Scene::new();
+        let others = scene.insert_many(3 * EVENTS_PER_TURN);
+        scene.clock.advance(HOLD_UP);
+        for others in others.chunks(EVENTS_PER_TURN) {
+            scene.server.before_wait();
+            scene.turn(others.iter().copied());
+            // It takes the worker a while to come to the client.
+            scene.clock.advance(TURN);
+        }
+        scene.assert_reads_first(case);
+    }
+
+    /// The protection against a silent client holds: it is judged by the first turn that
+    /// can tell. When the others keep more sockets ready than one wait reports, the worker
+    /// goes round all of them once before that, or has two turns if these are long.
+    ///
+    /// To SEE THIS RED: leave the count of the sockets out of `Heard::serve`, or give it no
+    /// time for the turn.
+    #[test]
+    fn a_silent_client_is_judged_however_busy_the_others_are() {
+        let mut scene = Scene::new();
+        scene.clock.advance(TIMEOUT);
+        scene.server.before_wait();
+        scene.turn([]);
+        assert_eq!(*scene.said.borrow(), ["timeout"]);
+        drop(scene);
+
+        // The deadline elapses in one turn, and is judged that many after it.
+        for (turn, turns_after) in [(TURN, 4), (6 * TURN, 2)] {
+            let mut scene = Scene::new();
+            let others = scene.insert_many(3 * EVENTS_PER_TURN);
+            let slow = scene.insert(turn, false);
+            let start = clock::now();
+            let mut ready = others.iter().copied().cycle();
+            while scene.said.borrow().is_empty() {
+                assert!(clock::now() - start < 2 * TIMEOUT, "it is never judged");
+                scene.server.before_wait();
+                let others = ready.by_ref().take(EVENTS_PER_TURN - 1);
+                scene.turn(std::iter::once(slow).chain(others));
+            }
+            let late = clock::now() - start - TIMEOUT;
+            assert!(late > TURN, "the others never left the worker behind");
+            assert!(late <= (turns_after + 1) * turn, "{late:?} late");
+            assert_eq!(*scene.said.borrow(), ["timeout"]);
         }
     }
 }

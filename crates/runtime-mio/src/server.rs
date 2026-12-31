@@ -24,7 +24,7 @@ use sozu_proto::{
     pool::Pool,
     runtime::Runtime,
     server::{ServerError, SessionManager, Worker, WorkerChannel},
-    turn::AfterTurn,
+    turn::{AfterTurn, EVENTS_PER_TURN},
 };
 
 use crate::{
@@ -162,7 +162,7 @@ impl Server {
 
     /// The server runs in a loop until a shutdown is ordered
     pub fn run(&mut self) {
-        let mut events = Events::with_capacity(1024); // TODO: make event capacity configurable?
+        let mut events = Events::with_capacity(EVENTS_PER_TURN);
         self.start();
 
         loop {
@@ -213,5 +213,88 @@ impl Deref for Server {
 impl DerefMut for Server {
     fn deref_mut(&mut self) -> &mut Worker<Mio> {
         &mut self.worker
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::{collections::HashSet, net::UdpSocket, time::Instant};
+
+    use sozu_proto::{
+        turn::Heard,
+        udp::{UdpNetwork, UdpProbeNetwork},
+    };
+
+    use super::*;
+
+    /// The kernel reports its sockets in turn: epoll takes them from the head of its
+    /// ready list and puts one that gets something at the tail, once however much it
+    /// gets (`ep_send_events` and `ep_poll_callback`, `fs/eventpoll.c`). So the worker
+    /// has heard who spoke before it asked, though others never stop.
+    ///
+    /// To SEE THIS RED: leave the count of the sockets out of `Heard::serve`
+    /// (`crates/proto/src/turn.rs`).
+    #[test]
+    fn who_spoke_first_is_heard_however_noisy_the_others_are() {
+        const EACH: usize = EVENTS_PER_TURN + 76;
+        // It takes more descriptors than a session of a shell often has.
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: both calls only access `limit`, which lives longer than they do.
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+            limit.rlim_cur = limit.rlim_max;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+        }
+        let mut poll = Poll::new().expect("a poll");
+        let network = MioNetwork::of(&poll).expect("the network of the poll");
+        // An address of its own: it takes thousands of ports, and other tests need some.
+        let any_port = ([127, 0, 0, 2], 0).into();
+        let sockets: Vec<_> = (0..2 * EACH)
+            .map(|token| {
+                let mut socket = network.bind_datagram(any_port, None).expect("a socket");
+                let registered = network.register_datagram(&mut socket, Token(token));
+                registered.expect("the poll watches it");
+                socket
+            })
+            .collect();
+        let peer = UdpSocket::bind("127.0.0.1:0").expect("the socket of the peers");
+        let speak = |token: usize| {
+            let address = network.datagram_address(&sockets[token]).expect("bound");
+            peer.send_to(b"here", address).expect("the peer speaks");
+        };
+
+        // The noisy ones are ahead of the others too.
+        let mut unheard: HashSet<usize> = (EACH..2 * EACH).collect();
+        (0..2 * EACH).for_each(speak);
+        let spoke_by = Instant::now();
+
+        let mut heard = Heard::default();
+        let mut events = Events::with_capacity(EVENTS_PER_TURN);
+        let mut waits = 0;
+        loop {
+            heard.ask(Instant::now());
+            let polled = poll.poll(&mut events, Some(std::time::Duration::ZERO));
+            polled.expect("the poll reports");
+            waits += 1;
+            let told = events.iter().count();
+            assert_eq!(told, EVENTS_PER_TURN, "wait {waits}: others are left");
+            for token in events.iter().map(|event| event.token().0) {
+                if !unheard.remove(&token) {
+                    let read = network.recv_from(&sockets[token], &mut [0; 8]);
+                    read.expect("it was reported for a datagram");
+                    speak(token);
+                }
+            }
+            let now = Instant::now();
+            let until = heard.serve(now, now, told, sockets.len());
+            if until.is_some_and(|until| until >= spoke_by) {
+                break;
+            }
+        }
+        assert_eq!(unheard.len(), 0, "judged unread after {waits} waits");
+        assert_eq!(waits, 3, "as many events as sockets are enough");
     }
 }
