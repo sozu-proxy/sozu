@@ -4,6 +4,7 @@ note = "The bytes sent, and the copies and system calls they cost."
 [[behaviour]]
 name = "A message received whole or in pieces, with cookies, a body, chunks or trailers, is parsed and written out without a crash"
 tests = ["integration::tests"]
+core = true
 
 [[behaviour]]
 name = "A request head with several Cookie headers leaves with the same bytes, wherever the writes are cut"
@@ -18,6 +19,7 @@ tests = [
   "out_of_order_consume::two_cookie_fields_every_write_size",
   "out_of_order_consume::two_cookie_fields_under_short_writes",
 ]
+core = true
 
 [[behaviour]]
 name = "A request head whose Host comes after other headers leaves with the same bytes, wherever the writes are cut"
@@ -25,6 +27,7 @@ tests = [
   "kawa_out_of_order_consume::host_after_other_headers_every_write_size",
   "out_of_order_consume::host_after_other_headers_every_write_size",
 ]
+core = true
 
 [[behaviour]]
 name = "A message head that waits in the buffer keeps its bytes when the buffer is compacted"
@@ -32,6 +35,7 @@ tests = [
   "shift_with_queued_blocks::early_stops_and_short_writes_never_change_the_bytes",
   "shift_with_queued_blocks::push_left_moves_every_store_that_reads_from_the_buffer",
 ]
+core = true
 
 [[behaviour]]
 name = "A body held back by a flow-control window leaves with the same bytes after the buffer is compacted"
@@ -39,10 +43,12 @@ tests = [
   "shift_with_queued_blocks::a_chunk_held_back_by_a_window_follows_the_shift",
   "shift_with_queued_blocks::early_stops_and_short_writes_never_change_the_bytes",
 ]
+core = true
 
 [[behaviour]]
 name = "Buffer space that a waiting part of the message still reads is not released"
 tests = ["shift_with_queued_blocks::the_buffer_is_not_released_under_a_queued_block"]
+core = true
 
 [[behaviour]]
 name = "Bytes held outside the buffer are released correctly when a write stops in the middle of them"
@@ -50,10 +56,12 @@ tests = [
   "edge_cases::consume_alloc_store_with_index",
   "edge_cases::consume_shared_store_with_index",
 ]
+core = true
 
 [[behaviour]]
 name = "The library's optional block queue keeps its elements in order when it wraps or grows"
 tests = ["kawa::storage::vecdeque::custom_vecdeque"]
+core = true
 
 [[behaviour]]
 name = "A 256 MiB Content-Length response between two fast peers is delivered whole, cleartext or TLS"
@@ -62,6 +70,7 @@ tests = [
   "sozu_e2e::tests::large_response_tests::test_large_download_eager_client_tls_h1_alpn",
   "sozu_e2e::tests::large_response_tests::test_large_download_eager_client_tls_h2_alpn",
 ]
+runtimes = ["large_answer"]
 
 [[behaviour]]
 name = "A 256 MiB Content-Length upload reaches the backend whole, cleartext or TLS"
@@ -69,6 +78,7 @@ tests = [
   "sozu_e2e::tests::large_response_tests::test_large_upload_plain",
   "sozu_e2e::tests::large_response_tests::test_large_upload_tls_h2_alpn",
 ]
+runtimes = ["large_upload"]
 
 [[behaviour]]
 name = "A client that reads a large response in bursts with pauses receives it whole"
@@ -76,25 +86,30 @@ tests = [
   "sozu_e2e::tests::large_response_tests::test_large_download_bursty_client_plain",
   "sozu_e2e::tests::large_response_tests::test_large_download_bursty_client_tls_h2_alpn",
 ]
+runtimes = ["client_that_reads_in_bursts"]
 
 [[behaviour]]
 name = "A response the backend follows with an immediate close is flushed whole to the client, small or larger than a buffer"
 tests = ["sozu_e2e::tests::mux_tests::test_h1_close_delimited_response_fully_delivered"]
+runtimes = ["backend_that_ends_behind_a_small_answer", "client_that_reads_in_bursts"]
 
 [[behaviour]]
 name = "A client that has sent its next request already gets the end of the responses before it when a backend cuts one"
 tests = []
 gap = "The initial state closed on that request, and the reset could destroy what the client had yet to read. `a_close_lingers_when_another_request_waits_behind_a_cut_response` came with the fix, and the simulation `http_session_sim` after it."
+runtimes = ["answer_cut_behind_a_whole_one"]
 
 [[behaviour]]
 name = "An HTTP/1.1 client over TLS that stops reading a large response does not make the event loop spin, and gets the whole body once it reads again"
 tests = ["sozu_e2e::tests::h2_tests::test_tls_h1_stalled_reader_does_not_exhaust_loop_budget"]
+one_runtime = "It is about TLS, which is the next step of the second runtime."
 
 [[behaviour]]
 name = "A TLS flush the socket refuses waits for the socket to become writable instead of retrying in a loop"
 tests = [
   "sozu_lib::protocol::mux::h1::tests::a_tls_flush_that_did_not_continue_leaves_writable_to_the_kernel",
 ]
+one_runtime = "It is about TLS, which is the next step of the second runtime."
 
 [[behaviour]]
 name = "An HTTP/1.1 write pass allocates once on a new connection and nothing afterwards"
@@ -103,6 +118,7 @@ tests = [
   "sozu_lib::protocol::mux::h1::tests::a_warm_h1_request_write_pass_allocates_nothing",
   "sozu_lib::protocol::mux::h1::tests::a_warm_h1_response_write_pass_allocates_nothing",
 ]
+core = true
 
 [[behaviour]]
 name = "Adding or extending the forwarding headers of a request costs a fixed number of allocations"
@@ -110,12 +126,14 @@ tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::a_bare_request_costs_one_scratch_and_one_copy_per_forwarding_header",
   "sozu_lib::protocol::kawa_h1::editor::tests::a_client_chain_costs_one_exact_copy_per_extended_header",
 ]
+core = true
 
 [[behaviour]]
 name = "Later requests of a connection reuse the forwarding values of the first one without new allocations"
 tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::keep_alive_requests_reuse_the_connection_forwarding_hop",
 ]
+core = true
 
 [[behaviour]]
 name = "Adding the correlation header and recording a standard reason phrase cost a response no allocation"
@@ -123,6 +141,7 @@ tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::a_response_reason_is_borrowed_when_standard_and_copied_otherwise",
   "sozu_lib::protocol::kawa_h1::editor::tests::a_response_shares_the_request_id_rendering",
 ]
+core = true
 
 [[behaviour]]
 name = "The allocations of a request do not grow with the number of options in its Connection header"
@@ -130,7 +149,9 @@ tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::a_connection_of_own_options_adds_no_allocation",
   "sozu_lib::protocol::kawa_h1::editor::tests::a_long_nomination_list_allocates_what_a_short_one_does",
 ]
+core = true
 
 [[behaviour]]
 name = "A request head with one Cookie header of hundreds of cookies leaves with the same bytes when it takes several writes"
 tests = ["kawa_out_of_order_consume::single_cookie_field_control"]
+core = true

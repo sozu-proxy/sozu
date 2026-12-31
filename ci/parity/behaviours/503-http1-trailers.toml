@@ -13,6 +13,7 @@ tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::a_trailer_section_parsed_after_the_last_chunk_was_forwarded_is_filtered",
   "sozu_lib::protocol::kawa_h1::editor::tests::a_trailer_section_split_across_reads_is_filtered_in_each_part",
 ]
+core = true
 
 [[behaviour]]
 name = "Framing, routing, authentication and connection fields sent in the trailers of a chunked request do not reach the backend"
@@ -25,6 +26,7 @@ tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::a_chunked_request_trailer_section_loses_its_forbidden_fields",
   "sozu_lib::protocol::kawa_h1::editor::tests::trailer_forbidden_fields_are_matched_without_case_and_disjoint_from_spoof_vectors",
 ]
+core = true
 
 [[behaviour]]
 name = "Legitimate trailers of a chunked request reach the backend with valid chunk framing after their forbidden neighbours are dropped"
@@ -42,6 +44,7 @@ tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::a_trailer_section_parsed_after_the_last_chunk_was_forwarded_is_filtered",
   "sozu_lib::protocol::kawa_h1::editor::tests::a_trailer_section_split_across_reads_is_filtered_in_each_part",
 ]
+runtimes = ["trailers_that_come_late"]
 
 [[behaviour]]
 name = "Request trailers that arrive late or in several parts are filtered like the others"
@@ -53,6 +56,7 @@ tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::a_trailer_section_parsed_after_the_last_chunk_was_forwarded_is_filtered",
   "sozu_lib::protocol::kawa_h1::editor::tests::a_trailer_section_split_across_reads_is_filtered_in_each_part",
 ]
+runtimes = ["trailers_that_come_late"]
 
 [[behaviour]]
 name = "The trailers of a pipelined chunked request are filtered like those of the first request"
@@ -60,16 +64,19 @@ tests = [
   "sozu_e2e::tests::h1_security_tests::test_h1_pipelined_trailer_forbidden_fields_dropped",
   "sozu_e2e::tests::h1_security_tests::test_h1_pipelined_trailer_spoof_headers_dropped",
 ]
+core = true
 
 [[behaviour]]
 name = "The filter on request trailers leaves request headers and response trailers alone"
 tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::trailer_elision_leaves_headers_and_responses_alone",
 ]
+core = true
 
 [[behaviour]]
 name = "A request with exactly as many trailer fields as h2_max_header_fields has all of them forwarded"
 tests = ["sozu_e2e::tests::h1_security_tests::test_h1_trailer_field_limit_at_bound_forwarded"]
+core = true
 
 [[behaviour]]
 name = "A request with more trailer fields than h2_max_header_fields is answered 400, counting removed fields and earlier reads, and each request has its own count"
@@ -79,22 +86,26 @@ tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::a_trailer_section_over_the_field_bound_is_an_error",
   "sozu_lib::protocol::kawa_h1::editor::tests::the_trailer_field_bound_spans_reads_and_resets_per_request",
 ]
+core = true
 
 [[behaviour]]
 name = "Trailers sent one line at a time cost work in proportion to their number, since each line is examined once"
 tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::a_trailer_walk_stops_at_the_blocks_queued_before_the_parse",
 ]
+core = true
 
 [[behaviour]]
 name = "The trailers of a chunked backend response, and their Trailer announcement, reach an HTTP/1.1 client"
 tests = ["sozu_e2e::tests::mux_tests::test_h1_chunked_trailer_forwarded"]
+core = true
 
 [[behaviour]]
 name = "Trailers of a message framed by Content-Length are dropped towards an HTTP/1.1 peer"
 tests = [
   "sozu_lib::protocol::mux::h1::tests::a_length_framed_message_writes_no_trailer_to_an_h1_peer",
 ]
+core = true
 
 [[behaviour]]
 name = "A message framed by Content-Length that has no body keeps its whole header section"
@@ -103,3 +114,4 @@ tests = [
   "sozu_lib::protocol::mux::h1::tests::a_length_framed_header_section_ending_with_cookies_is_not_taken_for_trailers",
   "sozu_lib::protocol::mux::h1::tests::a_length_framed_header_section_is_not_taken_for_trailers",
 ]
+core = true

@@ -7,6 +7,7 @@ tests = [
   "sozu_lib::protocol::proxy_protocol::parser::test::*",
   "sozu_lib::protocol::proxy_protocol::expect::expect_test::*",
 ]
+runtimes = ["proxy_header_cut", "proxy_header_with_the_payload", "proxy_header_invalid"]
 
 [[behaviour]]
 name = "A header is written byte for byte as the protocol says"
@@ -14,6 +15,7 @@ tests = [
   "sozu_lib::protocol::proxy_protocol::header::test_v2::*",
   "sozu_lib::protocol::proxy_protocol::send::send_test::*",
 ]
+runtimes = ["proxy_header_to_the_backend"]
 
 [[behaviour]]
 name = "A relayed header reaches the backend unchanged, before the payload behind it"
@@ -21,6 +23,7 @@ tests = [
   "sozu_lib::protocol::proxy_protocol::relay::relay_test::*",
   "sozu_e2e::tests::proxy_protocol_payload_tests::*",
 ]
+runtimes = ["proxy_header_relayed"]
 
 [[behaviour]]
 name = "A `LOCAL` header gives no source address"
@@ -28,6 +31,7 @@ tests = [
   "sozu_lib::protocol::proxy_protocol::*local_command*",
   "sozu_e2e::tests::proxy_protocol_local_tests::*",
 ]
+runtimes = ["proxy_header_that_is_local", "request_behind_a_local_proxy_header"]
 
 [[behaviour]]
 name = "Only a trusted source may send a header"
@@ -36,8 +40,10 @@ tests = [
   "sozu_lib::*trusted_sources*",
   "sozu_e2e::tests::proxy_protocol_trusted_sources_tests::*",
 ]
+runtimes = ["proxy_header_from_a_source_that_is_trusted", "proxy_header_from_a_source_that_is_not"]
 
 [[behaviour]]
 name = "The text header of version 1 is written as the protocol says"
 tests = []
 gap = "The two tests of the initial state were commented out. `it_should_write_the_text_of_version_1_with_ipv4` and `it_should_write_the_text_of_version_1_with_ipv6` take their place. No code path sends or accepts version 1."
+core = true

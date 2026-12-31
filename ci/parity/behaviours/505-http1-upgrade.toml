@@ -8,6 +8,7 @@ tests = [
   "sozu_e2e::tests::h1_upgrade_offered_protocol_tests::test_a_101_naming_the_offered_protocol_still_tunnels_and_echoes",
   "sozu_e2e::tests::mux_tests::test_websocket_upgrade",
 ]
+runtimes = ["tunnel", "tunnel_that_its_backend_ends"]
 
 [[behaviour]]
 name = "A requested WebSocket upgrade tunnels bytes on an HTTPS listener"
@@ -15,16 +16,19 @@ tests = [
   "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_requested_upgrade_over_tls_still_tunnels",
   "sozu_e2e::tests::h1_upgrade_offered_protocol_tests::test_a_101_naming_the_offered_protocol_still_tunnels_and_echoes",
 ]
+one_runtime = "It is about TLS, which is the next step of the second runtime."
 
 [[behaviour]]
 name = "A WebSocket upgrade behind a PROXY protocol v2 header tunnels bytes both ways"
 tests = ["sozu_e2e::tests::mux_tests::test_proxy_protocol_websocket_upgrade"]
+runtimes = ["tunnel_behind_a_proxy_header"]
 
 [[behaviour]]
 name = "A WebSocket upgrade pipelined behind a plain request still tunnels once the first is answered"
 tests = [
   "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_a_websocket_upgrade_pipelined_behind_a_plain_request_still_tunnels",
 ]
+runtimes = ["tunnel_pipelined_behind_a_request"]
 
 [[behaviour]]
 name = "Bytes the backend sends first after its 101 reach the client before the client writes anything"
@@ -32,10 +36,12 @@ tests = [
   "sozu_e2e::tests::mux_tests::test_websocket_server_speaks_first_after_upgrade",
   "sozu_e2e::tests::tests::test_http_behaviors",
 ]
+runtimes = ["tunnel_whose_backend_speaks_first"]
 
 [[behaviour]]
 name = "Bytes the backend sends in the same write as its 101 reach the client"
 tests = ["sozu_e2e::tests::mux_tests::test_websocket_backend_frame_in_same_read_as_101"]
+runtimes = ["tunnel_whose_first_bytes_come_with_the_101"]
 
 [[behaviour]]
 name = "A WebSocket upgrade request reaches the backend with its Upgrade and Connection: Upgrade headers"
@@ -43,6 +49,7 @@ tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::a_websocket_upgrade_is_forwarded_untouched",
   "sozu_lib::protocol::kawa_h1::editor::tests::an_upgrade_option_survives_beside_a_dropped_one",
 ]
+runtimes = ["tunnel"]
 
 [[behaviour]]
 name = "A WebSocket upgrade still tunnels when its Connection also names a hop-by-hop field, which is dropped"
@@ -50,6 +57,7 @@ tests = [
   "sozu_e2e::tests::h1_connection_nomination_tests::test_h1_websocket_upgrade_survives_a_dropped_connection_option",
   "sozu_lib::protocol::kawa_h1::editor::tests::an_upgrade_option_survives_beside_a_dropped_one",
 ]
+core = true
 
 [[behaviour]]
 name = "An upgrade is recognised whatever the case, position, spacing or number of lines of the Connection option, and its 101 is forwarded"
@@ -59,6 +67,7 @@ tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::a_101_not_naming_h2c_still_answers_an_upgrade_request",
   "sozu_lib::protocol::kawa_h1::editor::tests::a_101_to_a_request_that_asked_for_an_upgrade_is_forwarded",
 ]
+core = true
 
 [[behaviour]]
 name = "A request asks for an upgrade only with both an Upgrade field and a Connection option naming it, otherwise its 101 is refused"
@@ -67,6 +76,7 @@ tests = [
   "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_101_to_an_upgrade_field_not_nominated_by_connection_is_refused",
   "sozu_lib::protocol::kawa_h1::editor::tests::a_101_to_a_request_that_did_not_ask_for_an_upgrade_is_refused",
 ]
+core = true
 
 [[behaviour]]
 name = "A 101 to a request that did not ask for an upgrade is answered 502 on an HTTP listener, and the client's next request never reaches that backend"
@@ -77,6 +87,7 @@ tests = [
   "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_unsolicited_101_path_routed_single_write_does_not_capture_the_connection",
   "sozu_lib::protocol::kawa_h1::editor::tests::a_101_to_a_request_that_did_not_ask_for_an_upgrade_is_refused",
 ]
+runtimes = ["switch_nobody_asked_for"]
 
 [[behaviour]]
 name = "A 101 to a request that did not ask for an upgrade is answered 502 on an HTTPS listener, and the client's next request never reaches that backend"
@@ -84,6 +95,7 @@ tests = [
   "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_unsolicited_101_over_tls_does_not_capture_the_connection",
   "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_unsolicited_101_over_tls_single_write_does_not_capture_the_connection",
 ]
+one_runtime = "It is about TLS, which is the next step of the second runtime."
 
 [[behaviour]]
 name = "A request pipelined in the same write as one answered by an unsolicited 101 is never piped to that backend"
@@ -93,12 +105,14 @@ tests = [
   "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_unsolicited_101_over_tls_single_write_does_not_capture_the_connection",
   "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_unsolicited_101_path_routed_single_write_does_not_capture_the_connection",
 ]
+runtimes = ["switch_nobody_asked_for_and_a_pipelined_request"]
 
 [[behaviour]]
 name = "An upgrade request answered 200 does not license a 101 to the next request on the connection"
 tests = [
   "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_a_101_to_a_plain_request_after_an_upgrade_request_answered_200_is_refused",
 ]
+runtimes = ["switch_behind_an_upgrade_that_was_answered"]
 
 [[behaviour]]
 name = "An unsolicited 101 that follows a forwarded interim response is answered by one final 502"
@@ -106,6 +120,7 @@ tests = [
   "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_a_101_head_split_behind_an_interim_response_never_reaches_the_client",
   "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_an_unsolicited_101_after_an_interim_response_is_answered_502",
 ]
+runtimes = ["switch_nobody_asked_for_behind_hints"]
 
 [[behaviour]]
 name = "The backend connection that sent a refused 101 is closed, never kept for reuse"
@@ -133,6 +148,7 @@ tests = [
   "sozu_e2e::tests::h1_upgrade_offered_protocol_tests::test_a_101_naming_a_protocol_not_offered_cannot_reach_protected_paths",
   "sozu_e2e::tests::h1_upgrade_offered_protocol_tests::test_a_bare_101_to_an_upgrade_request_cannot_reach_protected_paths",
 ]
+runtimes = ["switch_nobody_asked_for"]
 
 [[behaviour]]
 name = "A 101 naming a protocol the request offered is forwarded; protocols are compared by name, without case or version"
@@ -141,6 +157,7 @@ tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::a_101_not_naming_h2c_still_answers_an_upgrade_request",
   "sozu_lib::protocol::kawa_h1::editor::tests::a_101_switching_to_an_offered_protocol_is_forwarded",
 ]
+core = true
 
 [[behaviour]]
 name = "A 101 that names no protocol is answered 502 and opens no tunnel, even when the request asked for an upgrade"
@@ -148,6 +165,7 @@ tests = [
   "sozu_e2e::tests::h1_upgrade_offered_protocol_tests::test_a_bare_101_to_an_upgrade_request_cannot_reach_protected_paths",
   "sozu_lib::protocol::kawa_h1::editor::tests::a_101_switching_to_no_offered_protocol_is_refused",
 ]
+core = true
 
 [[behaviour]]
 name = "A 101 naming a malformed protocol or one the request did not offer is answered 502 and opens no tunnel"
@@ -155,6 +173,7 @@ tests = [
   "sozu_e2e::tests::h1_upgrade_offered_protocol_tests::test_a_101_naming_a_protocol_not_offered_cannot_reach_protected_paths",
   "sozu_lib::protocol::kawa_h1::editor::tests::a_101_switching_to_no_offered_protocol_is_refused",
 ]
+core = true
 
 [[behaviour]]
 name = "At most eight distinct offered protocols are remembered per upgrade request, and a 101 naming a later one is refused"
@@ -163,10 +182,12 @@ tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::a_101_switching_to_no_offered_protocol_is_refused",
   "sozu_lib::protocol::kawa_h1::editor::tests::only_an_upgrade_request_records_the_protocols_it_offers",
 ]
+core = true
 
 [[behaviour]]
 name = "An HTTP/2 request never counts as asking for an HTTP/1.1 upgrade"
 tests = ["sozu_lib::protocol::kawa_h1::editor::tests::an_h2_request_never_asks_for_an_upgrade"]
+core = true
 
 [[behaviour]]
 name = "The upgrade a backend may accept is the one in the forwarded request, operator header edits included"
@@ -174,10 +195,12 @@ tests = [
   "sozu_lib::protocol::mux::router::upgrade_request_tests::an_operator_edit_that_replaces_the_offer_decides_which_101_is_forwarded",
   "sozu_lib::protocol::mux::router::upgrade_request_tests::operator_request_edits_decide_whether_an_upgrade_was_requested",
 ]
+core = true
 
 [[behaviour]]
 name = "An h2c upgrade request is answered in HTTP/1.1 and the client's next request is routed as usual"
 tests = ["sozu_e2e::tests::h1_h2c_upgrade_tests::test_an_h2c_upgrade_is_answered_in_http11"]
+runtimes = ["h2c_upgrade_and_the_next_request"]
 
 [[behaviour]]
 name = "An h2c offer, its HTTP2-Settings field and the Connection options naming them never reach the backend"
@@ -190,6 +213,7 @@ tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::a_connection_http2_settings_option_is_dropped_by_the_h2c_strip_alone",
   "sozu_lib::protocol::kawa_h1::editor::tests::an_h2c_upgrade_is_stripped_from_the_forwarded_request",
 ]
+core = true
 
 [[behaviour]]
 name = "An h2c offer is recognised and removed whatever its case or surrounding whitespace"
@@ -198,6 +222,7 @@ tests = [
   "sozu_e2e::tests::h1_h2c_upgrade_tests::test_a_101_to_an_upper_case_h2c_upgrade_is_refused",
   "sozu_lib::protocol::kawa_h1::editor::tests::an_h2c_upgrade_is_stripped_from_the_forwarded_request",
 ]
+core = true
 
 [[behaviour]]
 name = "An h2c offer that Connection does not name is removed too"
@@ -205,6 +230,7 @@ tests = [
   "sozu_e2e::tests::h1_h2c_upgrade_tests::test_an_h2c_upgrade_not_nominated_by_connection_is_stripped",
   "sozu_lib::protocol::kawa_h1::editor::tests::an_h2c_upgrade_is_stripped_from_the_forwarded_request",
 ]
+core = true
 
 [[behaviour]]
 name = "An HTTP2-Settings field sent without Upgrade is removed"
@@ -213,6 +239,7 @@ tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::a_connection_http2_settings_option_is_dropped_by_the_h2c_strip_alone",
   "sozu_lib::protocol::kawa_h1::editor::tests::an_h2c_upgrade_is_stripped_from_the_forwarded_request",
 ]
+core = true
 
 [[behaviour]]
 name = "A request that offers only h2c does not count as asking for an upgrade: a 101 to it is answered 502 and opens no tunnel"
@@ -228,6 +255,7 @@ tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::an_upgrade_offering_only_h2c_asks_for_nothing",
   "sozu_lib::protocol::kawa_h1::editor::tests::only_an_upgrade_request_records_the_protocols_it_offers",
 ]
+core = true
 
 [[behaviour]]
 name = "A 101 naming h2c is answered 502 even when the forwarded request asked for an upgrade"
@@ -236,6 +264,7 @@ tests = [
   "sozu_e2e::tests::h1_h2c_upgrade_tests::test_an_operator_edit_offering_h2c_beside_websocket_cannot_open_an_h2c_tunnel",
   "sozu_lib::protocol::kawa_h1::editor::tests::a_101_naming_h2c_is_refused_even_to_an_upgrade_request",
 ]
+core = true
 
 [[behaviour]]
 name = "An h2c upgrade added by an operator's header edit cannot open a tunnel"
@@ -244,6 +273,7 @@ tests = [
   "sozu_e2e::tests::h1_h2c_upgrade_tests::test_an_operator_edit_that_adds_an_h2c_upgrade_cannot_open_a_tunnel",
   "sozu_lib::protocol::mux::router::upgrade_request_tests::an_operator_edit_that_adds_an_h2c_upgrade_does_not_ask_for_one",
 ]
+core = true
 
 [[behaviour]]
 name = "A WebSocket offered beside h2c is offered alone to the backend and still tunnels"
@@ -253,21 +283,26 @@ tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::an_h2c_upgrade_is_stripped_from_the_forwarded_request",
   "sozu_lib::protocol::kawa_h1::editor::tests::only_an_upgrade_request_records_the_protocols_it_offers",
 ]
+core = true
 
 [[behaviour]]
 name = "A 101 from an HTTP/1.0 backend is forwarded as HTTP/1.1 and keeps its Connection: Upgrade"
 tests = ["sozu_lib::protocol::kawa_h1::editor::tests::an_http10_101_keeps_its_connection_upgrade"]
+core = true
 
 [[behaviour]]
 name = "A WebSocket upgrade gives back the other kept backend connections of the session, not its own"
 tests = [
   "sozu_lib::protocol::mux::tests::a_websocket_upgrade_releases_the_pooled_connections_but_not_the_kept_one",
 ]
+runtimes = ["tunnel_beside_a_kept_connection"]
 
 [[behaviour]]
 name = "A backend that disconnects in the middle of an upgrade never takes the worker down"
 tests = ["sozu_e2e::tests::h2_security_session::e2e_session_upgrade_backend_disconnect_no_panic"]
+runtimes = ["backend_that_leaves_before_its_101"]
 
 [[behaviour]]
 name = "A 101 that carries a Transfer-Encoding is forwarded and still opens its tunnel"
 tests = ["sozu_e2e::tests::tests::test_http_behaviors"]
+core = true

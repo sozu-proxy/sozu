@@ -729,6 +729,34 @@ SOZU_HTTP1_ON_BOTH_SIM_SEED=0x40 cargo test -p sozu-differential \
   --test http1_on_both seed_sweep -- --nocapture  # both records; RUST_LOG=debug for the logs
 ```
 
+**A conversation is a scenario that is written.** A seed may never draw the one case that
+matters, such as a backend that closes a kept connection as a request leaves for it.
+`crates/testing/differential/tests/conversations/` writes these cases down, step by step:
+
+```rust
+http(
+    "kept_connection_that_ends_behind_a_byte",
+    [
+        exchange(client(0), backend(0)),
+        asks(client(0), backend(0)),
+        vec![backend(0).sends("H"), wait(A_MOMENT), backend(0).ends()],
+        is_told(client(0), "HTTP/1.1 502 Bad Gateway\r\n"),
+    ]
+    .concat(),
+)
+```
+
+A step starts once the one before is over, and a peer that hears something else than its
+step says fails the run, on either runtime. `backend(1)` is the second connection that the
+worker opens, so a conversation also says which connection carries a request. Each is played
+once on mio, and over five networks on Moonpool. The [parity matrix](parity-matrix.md) names
+them: [the column of the second runtime](#parity-with-the-initial-state) says how.
+
+```bash
+SOZU_CONVERSATION=tunnel cargo test -p sozu-differential \
+  --test conversations seed_sweep -- --nocapture  # that one alone, and what everybody heard
+```
+
 ### Worked example: the UDP simulation
 
 `crates/testing/sim/tests/udp_simulation.rs` is a VOPR/FoundationDB-style
@@ -1503,6 +1531,20 @@ A new behaviour, or a better description of one, goes to `ci/parity/behaviours/*
 python3 .github/scripts/check_parity.py matrix --write         # regenerate doc/parity-matrix.md
 python3 .github/scripts/check_parity.py source --base main     # what `Parity (source)` runs, 5 seconds
 ```
+
+**The column of the second runtime.** In tests a worker also runs on Moonpool, and must do there what it
+does on mio. A family says of each of its behaviours, or of none, whether it holds on both:
+
+```toml
+runtimes = ["tunnel"]              # conversations of `sozu-differential` that show it on both
+core = true                        # the runtime has no part in it: the same code decides once the bytes are there
+one_runtime = "why"                # Moonpool cannot play it, or not yet
+```
+
+When in doubt between the first two, write the conversation: what the runtime says matters as soon as the
+behaviour depends on how bytes are cut, on an end or a reset, on room in a socket, on a deadline, or on the
+order of two events. The check fails when a behaviour has no answer in a family that gives some, when a name
+is not one of a conversation, and when no behaviour names a conversation.
 
 What it cannot see is listed in the header of the script. The main one: a test weakened outside its
 verdicts, by fewer iterations, a shorter payload or a longer timeout. Reviewing the diff of a test stays

@@ -12,6 +12,7 @@ tests = [
   "sozu_e2e::tests::tests::test_keep_alive_rotates_request_id",
   "sozu_e2e::tests::tests::test_sync",
 ]
+runtimes = ["both_connections_are_kept"]
 
 [[behaviour]]
 name = "The next request on a client connection starts with an id of its own and nothing left from the previous request or response"
@@ -20,6 +21,7 @@ tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::test_reset_clears_request_response_state",
   "sozu_lib::protocol::kawa_h1::editor::tests::test_reset_preserves_connection_state",
 ]
+core = true
 
 [[behaviour]]
 name = "The addresses, protocol and TLS details of a client connection are kept for every request on it, so each access log carries them"
@@ -27,22 +29,30 @@ tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::test_reset_preserves_connection_state",
   "sozu_lib::protocol::kawa_h1::editor::tests::test_reset_preserves_tls_metadata",
 ]
+core = true
 
 [[behaviour]]
 name = "A request pipelined behind one that its backend answered early, after a 100 Continue, is read at once"
 tests = []
 gap = "The initial state left the rest of that request unread until a timeout. `a_request_behind_one_answered_before_its_backend_took_it_is_read` came with the fix."
+runtimes = ["request_pipelined_behind_an_early_answer"]
 
 [[behaviour]]
 name = "A request pipelined behind a close-delimited response is never processed, so nothing follows that body"
 tests = [
   "sozu_e2e::tests::mux_tests::test_h1_close_delimited_body_is_not_followed_by_a_pipelined_response",
 ]
+runtimes = ["request_pipelined_behind_an_answer_until_the_end"]
 
 [[behaviour]]
 name = "A response with a length, or with no body by definition, keeps its backend connection, and a close-delimited one does not"
 tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::an_unframed_http11_response_is_close_delimited_and_a_framed_one_is_not",
+]
+runtimes = [
+  "answer_without_a_body_keeps_its_connection",
+  "both_connections_are_kept",
+  "answer_until_the_end_of_the_stream",
 ]
 
 [[behaviour]]
@@ -50,6 +60,7 @@ name = "An HTTP/1.0 response with a length and keep-alive keeps its backend conn
 tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::an_http10_keep_alive_response_is_forwarded_as_http11",
 ]
+runtimes = ["http10_answer_that_is_kept"]
 
 [[behaviour]]
 name = "A non-persistent HTTP/1.0 response is forwarded with a single Connection: close, then its backend and client connections close"
@@ -60,18 +71,21 @@ tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::a_non_persistent_http10_response_announces_only_the_close",
   "sozu_lib::protocol::kawa_h1::editor::tests::an_http10_response_without_keep_alive_is_forwarded_as_http11_with_close",
 ]
+runtimes = ["http10_answer_that_is_not"]
 
 [[behaviour]]
 name = "A chunked HTTP/1.0 response closes its backend connection, even with keep-alive"
 tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::a_chunked_http10_response_closes_the_backend",
 ]
+runtimes = ["http10_answer_in_chunks"]
 
 [[behaviour]]
 name = "A 100 from an HTTP/1.0 backend does not decide whether the connection is kept; the final response does"
 tests = [
   "sozu_lib::protocol::kawa_h1::editor::tests::an_http10_100_leaves_persistence_to_the_final_response",
 ]
+runtimes = ["http10_continue_decides_nothing"]
 
 [[behaviour]]
 name = "A backend connection that answered before receiving the whole request carries no further request"
@@ -80,6 +94,7 @@ tests = [
   "sozu_e2e::tests::h1_security_tests::test_h1_early_response_mid_content_length_upload",
   "sozu_lib::protocol::mux::h1::tests::a_backend_that_answered_before_the_whole_request_is_not_pooled",
 ]
+runtimes = ["backend_that_answers_before_the_whole_request"]
 
 [[behaviour]]
 name = "A backend connection that carried bytes past the end of its response is closed instead of reused"
@@ -88,6 +103,7 @@ tests = [
   "sozu_lib::protocol::mux::h1::tests::a_backend_that_sent_bytes_past_its_response_is_not_pooled",
   "sozu_lib::protocol::mux::h1::tests::the_probe_reads_a_unix_domain_backend_socket_like_a_tcp_one",
 ]
+runtimes = ["backend_that_writes_past_its_answer"]
 
 [[behaviour]]
 name = "A backend connection holding part of a rejected request is disconnected, not reused"
@@ -95,6 +111,7 @@ tests = [
   "sozu_lib::protocol::mux::h1::tests::a_request_error_after_a_linked_response_started_ends_the_backend_stream",
   "sozu_lib::protocol::mux::h1::tests::a_request_error_answered_400_after_linking_ends_the_backend_stream",
 ]
+runtimes = ["request_malformed_once_forwarded"]
 
 [[behaviour]]
 name = "An idle kept backend connection on which bytes or an EOF arrive is closed, and the next request opens a new one"
@@ -106,12 +123,14 @@ tests = [
   "sozu_lib::protocol::mux::h1::tests::the_probe_reads_a_unix_domain_backend_socket_like_a_tcp_one",
   "sozu_lib::protocol::mux::tests::an_idle_backend_that_sends_bytes_is_closed_before_a_request_can_read_them",
 ]
+runtimes = ["idle_backend_that_speaks", "idle_backend_that_ends", "idle_backend_that_resets"]
 
 [[behaviour]]
 name = "A request is never placed on an idle HTTP/1.1 backend connection that has unread input"
 tests = [
   "sozu_lib::protocol::mux::router::backend_selection_order_tests::a_pooled_connection_with_unexamined_input_is_never_reused",
 ]
+runtimes = ["idle_backend_that_speaks"]
 
 [[behaviour]]
 name = "Bytes an idle HTTP/1.1 backend sends out of turn never answer the next HTTP/1.1 request"
@@ -119,22 +138,29 @@ tests = [
   "sozu_e2e::tests::h1_backend_unsolicited_data_tests::test_h1_bytes_a_backend_sends_while_idle_never_answer_the_next_request",
   "sozu_e2e::tests::h1_backend_unsolicited_data_tests::test_h1_timeout_notice_on_an_idle_connection_is_closed_and_not_counted",
 ]
+runtimes = ["idle_backend_that_speaks"]
 
 [[behaviour]]
 name = "Bytes an idle HTTP/1.1 backend sends out of turn never answer the next HTTP/2 stream"
 tests = [
   "sozu_e2e::tests::h1_backend_unsolicited_data_tests::test_h2_bytes_an_h1_backend_sends_while_idle_never_answer_the_next_stream",
 ]
+one_runtime = "It is about HTTP/2, which is the next step of the second runtime."
 
 [[behaviour]]
 name = "A request sent on a kept-alive HTTP/1.1 backend connection counts as in flight until it ends"
 tests = ["sozu_lib::protocol::mux::h2::tests::invariant_14_an_h1_keep_alive_reuse_is_charged"]
+core = true
 
 [[behaviour]]
 name = "A request sent on a kept backend connection that had already closed is sent again on a new one, not answered 502"
 tests = [
   "sozu_e2e::tests::tests::test_issue_806",
   "sozu_lib::protocol::mux::tests::a_stale_pooled_upstream_that_never_answered_is_replayed_not_502",
+]
+runtimes = [
+  "kept_connection_that_ends_as_the_request_leaves",
+  "kept_connection_that_ends_under_a_request",
 ]
 
 [[behaviour]]
@@ -143,6 +169,7 @@ tests = [
   "sozu_lib::protocol::mux::tests::a_buffered_response_byte_forecloses_the_replay",
   "sozu_lib::protocol::mux::tests::a_forwarded_response_byte_forecloses_the_replay",
 ]
+runtimes = ["kept_connection_that_ends_behind_a_byte"]
 
 [[behaviour]]
 name = "A request with a non-idempotent or unknown method is never sent again"
@@ -150,12 +177,14 @@ tests = [
   "sozu_lib::protocol::mux::tests::a_non_idempotent_request_is_never_replayed_on_a_stale_upstream",
   "sozu_lib::protocol::mux::tests::an_unknown_method_is_never_replayed_on_a_stale_upstream",
 ]
+runtimes = ["kept_connection_that_ends_under_a_post"]
 
 [[behaviour]]
 name = "A request sent on a newly opened backend connection is never sent again"
 tests = [
   "sozu_lib::protocol::mux::tests::a_request_written_to_a_freshly_dialled_upstream_is_not_replayed",
 ]
+runtimes = ["new_connection_that_ends_under_a_request"]
 
 [[behaviour]]
 name = "A request sent again reaches the new backend whole, once and in order"
@@ -163,18 +192,21 @@ tests = [
   "sozu_lib::protocol::mux::tests::a_replay_is_queued_ahead_of_the_unwritten_tail",
   "sozu_lib::protocol::mux::tests::queueing_a_replay_moves_the_captured_bytes_into_the_front_buffer",
 ]
+runtimes = ["request_with_a_body_that_is_sent_again"]
 
 [[behaviour]]
 name = "A request that reuses a kept connection is held for replay only when its method is idempotent"
 tests = [
   "sozu_lib::protocol::mux::stream::tests::a_non_idempotent_request_is_never_charged_to_the_capture_budget",
 ]
+core = true
 
 [[behaviour]]
 name = "Beyond the limit of requests held for replay, a request is still forwarded, and is answered 502 if its reused connection fails"
 tests = [
   "sozu_lib::protocol::mux::stream::tests::past_the_ceiling_a_pooled_request_is_armed_with_no_buffer_and_still_completes",
 ]
+core = true
 
 [[behaviour]]
 name = "A request held for replay gives its place back once it is replayed or its stream ends"
@@ -182,11 +214,13 @@ tests = [
   "sozu_lib::protocol::mux::stream::tests::a_stream_dropped_with_a_capture_armed_releases_its_charge",
   "sozu_lib::protocol::mux::stream::tests::queueing_a_replay_releases_the_capture_charge",
 ]
+core = true
 
 [[behaviour]]
 name = "A request sent again is answered 502 when its cluster switched to HTTP/2 between the attempts, or when its routing did not survive the first one"
 tests = []
 gap = "No test of the initial state. `http::tests::a_request_that_cannot_be_sent_again_is_answered_502` proves it since."
+core = true
 
 [[behaviour]]
 name = "Several clients that each send a hundred requests on a kept-alive connection get an answer to every one"
@@ -194,10 +228,12 @@ tests = [
   "sozu_e2e::tests::tests::test_async",
   "sozu_e2e::tests::tests::test_sync",
 ]
+runtimes = ["many_requests_of_two_clients"]
 
 [[behaviour]]
 name = "Requests pipelined on one HTTP/1.1 connection are all answered"
 tests = ["sozu_e2e::tests::tests::test_h1_pipelining"]
+runtimes = ["requests_pipelined"]
 
 [[behaviour]]
 name = "After interim responses and a final one, the same client and backend connections serve the next request"
@@ -208,7 +244,9 @@ tests = [
   "sozu_e2e::tests::tests::test_h1_interim_150_before_final",
   "sozu_e2e::tests::tests::test_h1_several_interims_and_final_in_one_write",
 ]
+runtimes = ["hints_before_the_answer"]
 
 [[behaviour]]
 name = "When the client asks to close, the backend connection is closed with the client connection, even if the backend would keep it"
 tests = ["sozu_e2e::tests::tests::test_keep_alive"]
+runtimes = ["client_that_asks_to_close"]
