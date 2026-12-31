@@ -154,6 +154,7 @@ mod h2_scheduler;
 mod h2_stream_table;
 mod h2_write_pass;
 mod hpack_state;
+pub mod idle_pool;
 pub mod parser;
 mod pkawa;
 pub mod router;
