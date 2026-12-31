@@ -1,0 +1,22 @@
+[Unit]
+Description = This application obtains certificates from an ACME server and loads them into Sōzu
+Documentation = https://github.com/sozu-proxy/sozu/tree/main/crates/connectors/acme
+After = network-online.target local-fs.target remote-fs.target time-sync.target sozu.service
+Requires = network-online.target local-fs.target remote-fs.target time-sync.target sozu.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/sozu-acme-connector --config /etc/sozu/connector/acme.toml
+# `state-directory` of the configuration: /var/lib/sozu-acme
+StateDirectory=sozu-acme
+StateDirectoryMode=0700
+# The connector removes the DNS records of an order before it stops.
+TimeoutStopSec=90
+Restart=on-failure
+# Since systemd 229, should be in [Unit] but in order to support systemd <229,
+# it is also supported to have it here.
+StartLimitInterval=10
+StartLimitBurst=5
+
+[Install]
+WantedBy = multi-user.target

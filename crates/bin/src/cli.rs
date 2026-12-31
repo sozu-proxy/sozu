@@ -292,9 +292,13 @@ pub enum SubCmd {
         cmd: ConnectionAttemptsCmd,
     },
     /// Run a companion connector from this binary. Each connector has its
-    /// Cargo feature, on by default; without the feature the subcommand does
-    /// not exist.
-    #[cfg(any(feature = "connector-pulsar", feature = "connector-pki"))]
+    /// Cargo feature, on by default except `connector-acme`; without the
+    /// feature the subcommand does not exist.
+    #[cfg(any(
+        feature = "connector-acme",
+        feature = "connector-pki",
+        feature = "connector-pulsar"
+    ))]
     #[clap(
         name = "connector",
         about = "run a companion connector from this binary"
@@ -3906,14 +3910,15 @@ mod tests {
         for (group, services) in [
             (
                 "connector",
-                [
-                    ("pulsar", cfg!(feature = "connector-pulsar")),
+                &[
+                    ("acme", cfg!(feature = "connector-acme")),
                     ("pki", cfg!(feature = "connector-pki")),
-                ],
+                    ("pulsar", cfg!(feature = "connector-pulsar")),
+                ][..],
             ),
             (
                 "exporter",
-                [
+                &[
                     ("pulsar", cfg!(feature = "exporter-pulsar")),
                     ("prometheus", cfg!(feature = "exporter-prometheus")),
                 ],
@@ -3929,7 +3934,7 @@ mod tests {
             for (name, built) in services {
                 assert_eq!(
                     found.is_some_and(|group| group.find_subcommand(name).is_some()),
-                    built,
+                    *built,
                     "`sozu {group} {name}`"
                 );
             }
@@ -3939,8 +3944,9 @@ mod tests {
     /// `--config` is the file of Sōzu: the help of the exporter named it for
     /// the exporter's own.
     #[cfg(any(
-        feature = "connector-pulsar",
+        feature = "connector-acme",
         feature = "connector-pki",
+        feature = "connector-pulsar",
         feature = "exporter-pulsar",
         feature = "exporter-prometheus"
     ))]
@@ -3971,6 +3977,12 @@ mod tests {
                 cfg!(feature = "connector-pki"),
                 "connector",
                 "pki",
+                "--connector-config",
+            ),
+            (
+                cfg!(feature = "connector-acme"),
+                "connector",
+                "acme",
                 "--connector-config",
             ),
         ] {
@@ -4041,7 +4053,11 @@ pub enum ExporterCmd {
 }
 
 /// Connectors available in this build. One variant per `connector-*` feature.
-#[cfg(any(feature = "connector-pulsar", feature = "connector-pki"))]
+#[cfg(any(
+    feature = "connector-acme",
+    feature = "connector-pki",
+    feature = "connector-pulsar"
+))]
 #[derive(Subcommand, PartialEq, Eq, Clone, Debug)]
 pub enum ConnectorCmd {
     /// Consume a Pulsar topic and apply the requests it carries to Sōzu.
@@ -4069,6 +4085,23 @@ pub enum ConnectorCmd {
     #[cfg(feature = "connector-pki")]
     #[clap(name = "pki", about = "load the certificates of a directory into Sōzu")]
     Pki {
+        /// Path to the connector's configuration file. Omitted, the connector
+        /// searches its usual locations, as the standalone binary does.
+        //
+        // The names of the option and of the field: see `Pulsar` above.
+        #[clap(short = 'n', long = "connector-config")]
+        connector_config: Option<PathBuf>,
+    },
+    /// Obtain certificates from an ACME server, such as Let's Encrypt, renew
+    /// them and load them into Sōzu.
+    ///
+    /// `-c` and `-n` are those of `sozu connector pki`.
+    #[cfg(feature = "connector-acme")]
+    #[clap(
+        name = "acme",
+        about = "obtain certificates from an ACME server and load them into Sōzu"
+    )]
+    Acme {
         /// Path to the connector's configuration file. Omitted, the connector
         /// searches its usual locations, as the standalone binary does.
         //
