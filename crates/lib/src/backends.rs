@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mio::{Interest, Registry, Token, net::TcpStream};
+use mio::{Registry, net::TcpStream};
 use rand::{
     Rng, SeedableRng,
     rngs::{StdRng, SysRng},
@@ -23,7 +23,7 @@ use sozu_command::{
 
 use crate::metrics::names;
 use crate::{
-    PeakEWMA, clock,
+    Interest, PeakEWMA, Token, clock,
     load_balancing::{
         Candidates, LeastLoaded, LoadBalancingAlgorithm, Maglev, PowerOfTwo, Random, Rendezvous,
         RequestUnit, RoundRobin, ShuffleSharding, count_sibling_step, hrw_score,
@@ -31,6 +31,7 @@ use crate::{
     },
     retry::{self, RetryPolicy},
     server::{self, push_event},
+    socket::register,
     transport::Network,
 };
 
@@ -531,7 +532,7 @@ impl Network for Registry {
         token: Token,
         interest: Interest,
     ) -> std::io::Result<()> {
-        Registry::register(self, stream, token, interest)
+        register(self, stream, token, interest)
     }
 
     fn deregister(&self, stream: &mut TcpStream) -> std::io::Result<()> {
@@ -3792,7 +3793,9 @@ mod network_tests {
             let both = Interest::READABLE | Interest::WRITABLE;
             Network::register(&network, &mut stream, Token(7), both).expect("watch the connection");
 
-            let connected = one_event(&mut poll, |event| (event.token(), event.is_writable()));
+            let connected = one_event(&mut poll, |event| {
+                (Token(event.token().0), event.is_writable())
+            });
             assert_eq!(connected, (Token(7), true), "{unix_path:?}");
             assert!(
                 matches!(stream.connect_outcome(), Ok(true)),
@@ -3803,7 +3806,9 @@ mod network_tests {
             let accepted = socket2::SockRef::from(&listener).accept();
             let (peer, _) = accepted.expect("the dial reached its listener");
             (&peer).write_all(b"x").expect("send a byte");
-            let readable = one_event(&mut poll, |event| (event.token(), event.is_readable()));
+            let readable = one_event(&mut poll, |event| {
+                (Token(event.token().0), event.is_readable())
+            });
             assert_eq!(readable, (Token(7), true), "{unix_path:?}");
 
             Network::deregister(&network, &mut stream).expect("watch it no more");
@@ -3831,7 +3836,9 @@ mod network_tests {
         };
         let both = Interest::READABLE | Interest::WRITABLE;
         Network::register(&network, &mut stream, Token(3), both).expect("watch the connection");
-        let ended = one_event(&mut poll, |event| (event.token(), event.is_error()));
+        let ended = one_event(&mut poll, |event| {
+            (Token(event.token().0), event.is_error())
+        });
         assert_eq!(ended, (Token(3), true));
         assert_eq!(
             stream.connect_outcome().map_err(|error| error.kind()),

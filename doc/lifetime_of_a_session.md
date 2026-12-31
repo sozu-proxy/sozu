@@ -163,7 +163,8 @@ interrupted `read_tls`, and `plain_socket_read`, `plain_socket_write` and
 
 ### 2.4 Tokens, the SessionManager, and the slab
 
-Every mio registration carries a `Token` (a `usize`). The `SessionManager`
+Every registered socket has a `Token` (a `usize`, `crates/lib/src/event.rs`),
+and its events come back under it. The `SessionManager`
 (`crates/lib/src/admission/sessions.rs`) owns a `Slab<Rc<RefCell<dyn ProxySession>>>`
 (`SessionManager::slab`) that maps each token back to the session that owns
 the registration. This slab is also the unit of bookkeeping that enforces

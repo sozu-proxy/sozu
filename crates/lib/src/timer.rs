@@ -8,10 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mio::Token;
 use slab::Slab;
 
-use crate::{clock, server::TIMER};
+use crate::{Token, clock, server::TIMER};
 
 // Conversion utilities
 mod convert {

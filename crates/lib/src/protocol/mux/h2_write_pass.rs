@@ -67,6 +67,8 @@
 //! call. Resumption ACROSS calls is already expressed by
 //! `H2StreamTable::expect_write`.
 
+use crate::Token;
+
 use super::{
     GlobalStreamId, StreamId, StreamState, converter::H2ConverterPass,
     h2_scheduler::ReadyIncrementalCensus, parser::H2Error,
@@ -196,7 +198,7 @@ pub struct H2WritePass {
     /// connection overhead pool, and retiring inline would let a later
     /// completer of the same pass see that count while other streams are still
     /// live.
-    pub(super) completed_streams: Vec<(StreamId, GlobalStreamId, Option<mio::Token>)>,
+    pub(super) completed_streams: Vec<(StreamId, GlobalStreamId, Option<Token>)>,
     /// Whether any scheduler-loop flush reached the socket at all. Set by the
     /// MAIN LOOP only — the resume path passes `None` for this flag — and read
     /// by `finalize_write` to decide whether it owes its own flush.

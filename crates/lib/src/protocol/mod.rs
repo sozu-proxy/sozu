@@ -20,14 +20,13 @@ pub mod udp;
 
 use std::{cell::RefCell, rc::Rc};
 
-use mio::Token;
 use sozu_command::ready::Ready;
 
 pub use crate::protocol::{
     kawa_h1 as http, pipe::Pipe, proxy_protocol::send::SendProxyProtocol, rustls::TlsHandshake,
 };
 use crate::{
-    L7Proxy, ProxySession, SessionIsToBeClosed, SessionMetrics, SessionResult, StateResult,
+    L7Proxy, ProxySession, SessionIsToBeClosed, SessionMetrics, SessionResult, StateResult, Token,
     socket::SessionTcpStream,
 };
 

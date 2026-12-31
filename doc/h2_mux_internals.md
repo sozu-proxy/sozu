@@ -2073,7 +2073,7 @@ and `tracestate` headers are extracted from inbound requests:
 At access log emission time (`Stream::generate_access_log`, in
 `crates/lib/src/protocol/mux/stream.rs`):
 
-```rust crates/lib/src/protocol/mux/stream.rs:928-931
+```rust crates/lib/src/protocol/mux/stream.rs:927-930
 #[cfg(feature = "opentelemetry")]
 otel: context.otel.as_ref(),
 #[cfg(not(feature = "opentelemetry"))]

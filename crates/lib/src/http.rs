@@ -10,7 +10,7 @@ use std::{
 };
 
 use mio::{
-    Interest, Registry, Token,
+    Registry,
     net::{TcpListener as MioTcpListener, TcpStream},
 };
 use rusty_ulid::Ulid;
@@ -34,9 +34,9 @@ use sozu_command::{
 
 use crate::metrics::names;
 use crate::{
-    AcceptError, FrontendFromRequestError, FrontendSilence, L7ListenerHandler, L7Proxy,
+    AcceptError, FrontendFromRequestError, FrontendSilence, Interest, L7ListenerHandler, L7Proxy,
     ListenerError, ListenerHandler, Protocol, ProxyConfiguration, ProxyError, ProxySession,
-    SessionIsToBeClosed, SessionMetrics, SessionResult, StateMachineBuilder, StateResult,
+    SessionIsToBeClosed, SessionMetrics, SessionResult, StateMachineBuilder, StateResult, Token,
     backends::BackendMap,
     clock,
     pool::Pool,
@@ -52,7 +52,7 @@ use crate::{
     },
     router::{HstsOrigin, RequestHeaders, RouteResult, Router, RouterError},
     server::{ListenToken, SessionManager},
-    socket::server_bind,
+    socket::{register, server_bind},
     timer::TimeoutContainer,
     transport::{HttpStream, Named, Network},
 };
@@ -1761,8 +1761,7 @@ impl HttpListener {
             );
         }
 
-        let registration = registry
-            .register(&mut listener, self.token, Interest::READABLE)
+        let registration = register(registry, &mut listener, self.token, Interest::READABLE)
             .map_err(ListenerError::SocketRegistration);
         if let Err(error) = registration {
             // Park the socket instead of letting the `?` drop it. `register`

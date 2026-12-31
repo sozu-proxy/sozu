@@ -346,6 +346,7 @@ pub mod admission;
 pub mod backends;
 pub mod clock;
 pub mod crypto;
+mod event;
 pub mod features;
 pub mod health_check;
 pub mod http;
@@ -387,9 +388,9 @@ use std::{
 };
 
 use backends::BackendError;
+pub use event::{Interest, Token};
 use hex::FromHexError;
 use mio::net::TcpStream;
-pub use mio::{Interest, Token};
 use protocol::http::{answers::HttpAnswers, answers::TemplateError, parser::Method};
 use router::RouterError;
 use rusty_ulid::Ulid;
@@ -2378,7 +2379,7 @@ pub mod testing {
     pub use std::{cell::RefCell, os::fd::IntoRawFd, rc::Rc};
 
     pub use anyhow::Context;
-    pub use mio::{Poll, Registry, Token, net::UnixStream};
+    pub use mio::{Poll, Registry, net::UnixStream};
     pub use slab::Slab;
     pub use sozu_command::{
         proto::command::{
@@ -2388,7 +2389,7 @@ pub mod testing {
     };
 
     pub use crate::{
-        Protocol, ProxySession,
+        Protocol, ProxySession, Token,
         backends::BackendMap,
         http::HttpProxy,
         https::HttpsProxy,

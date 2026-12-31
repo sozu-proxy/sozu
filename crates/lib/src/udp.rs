@@ -39,7 +39,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mio::{Interest, Registry, Token, net::UdpSocket, unix::SourceFd};
+use mio::{Registry, net::UdpSocket, unix::SourceFd};
 use sozu_command::{
     listener_key::ListenerKey,
     logging::ansi_palette,
@@ -52,8 +52,8 @@ use sozu_command::{
 
 use crate::metrics::names;
 use crate::{
-    CachedTags, ListenerError, ListenerHandler, Protocol, ProxyError, ProxySession,
-    SessionIsToBeClosed,
+    CachedTags, Interest, ListenerError, ListenerHandler, Protocol, ProxyError, ProxySession,
+    SessionIsToBeClosed, Token,
     backends::{Backend, BackendMap},
     clock,
     pool::Pool,
@@ -65,7 +65,7 @@ use crate::{
         },
     },
     server::{SessionManager, TIMER},
-    socket::{udp_bind, udp_connect},
+    socket::{register, reregister, udp_bind, udp_connect},
     sozu_command::{ready::Ready, state::ClusterId},
 };
 
@@ -495,8 +495,7 @@ impl UdpListener {
             ),
         };
 
-        let registration = registry
-            .register(&mut socket, self.token, Interest::READABLE)
+        let registration = register(registry, &mut socket, self.token, Interest::READABLE)
             .map_err(ProxyError::RegisterListener);
         if let Err(error) = registration {
             // Park the socket instead of letting the `?` drop it. `register`
@@ -616,7 +615,7 @@ impl UdpProbeNetwork for Registry {
     }
 
     fn register_datagram(&self, socket: &mut UdpSocket, token: Token) -> io::Result<()> {
-        self.register(socket, token, Interest::READABLE)
+        register(self, socket, token, Interest::READABLE)
     }
 
     fn deregister_datagram(&self, socket: &mut UdpSocket) -> io::Result<()> {
@@ -1966,10 +1965,12 @@ impl UdpListenerSession {
             entry.insert(listener_session);
             token
         };
-        if let Err(e) = self
-            .registry
-            .register(&mut socket, upstream_token, Interest::READABLE)
-        {
+        if let Err(e) = register(
+            &self.registry,
+            &mut socket,
+            upstream_token,
+            Interest::READABLE,
+        ) {
             error!(
                 "{} could not register upstream socket: {}",
                 log_context!(self),
@@ -2112,9 +2113,12 @@ impl UdpListenerSession {
     /// repeated interest set.
     fn arm_upstream_writable(&mut self, token: Token) {
         if let Some(socket) = self.upstream_sockets.get_mut(&token)
-            && let Err(e) =
-                self.registry
-                    .reregister(socket, token, Interest::READABLE | Interest::WRITABLE)
+            && let Err(e) = reregister(
+                &self.registry,
+                socket,
+                token,
+                Interest::READABLE | Interest::WRITABLE,
+            )
         {
             debug!(
                 "{} could not arm WRITABLE on upstream socket: {}",
@@ -2129,7 +2133,7 @@ impl UdpListenerSession {
     /// writable edge (a permanently-WRITABLE UDP socket would busy-loop).
     fn disarm_upstream_writable(&mut self, token: Token) {
         if let Some(socket) = self.upstream_sockets.get_mut(&token)
-            && let Err(e) = self.registry.reregister(socket, token, Interest::READABLE)
+            && let Err(e) = reregister(&self.registry, socket, token, Interest::READABLE)
         {
             debug!(
                 "{} could not disarm WRITABLE on upstream socket: {}",
@@ -2213,7 +2217,8 @@ impl UdpListenerSession {
             Some(socket) => socket.as_raw_fd(),
             None => return,
         };
-        if let Err(e) = self.registry.reregister(
+        if let Err(e) = reregister(
+            &self.registry,
             &mut SourceFd(&fd),
             self.listener_token,
             Interest::READABLE | Interest::WRITABLE,
@@ -2234,10 +2239,12 @@ impl UdpListenerSession {
             Some(socket) => socket.as_raw_fd(),
             None => return,
         };
-        if let Err(e) =
-            self.registry
-                .reregister(&mut SourceFd(&fd), self.listener_token, Interest::READABLE)
-        {
+        if let Err(e) = reregister(
+            &self.registry,
+            &mut SourceFd(&fd),
+            self.listener_token,
+            Interest::READABLE,
+        ) {
             debug!(
                 "{} could not disarm WRITABLE on listener socket: {}",
                 log_context!(self),
@@ -3217,11 +3224,13 @@ mod tests {
         wait_for_pending_socket_error(&socket);
 
         let token = Token(usize::MAX - 1);
-        session
-            .borrow()
-            .registry
-            .register(&mut socket, token, Interest::READABLE)
-            .expect("could not register the upstream socket");
+        register(
+            &session.borrow().registry,
+            &mut socket,
+            token,
+            Interest::READABLE,
+        )
+        .expect("could not register the upstream socket");
         let mut queue = WriteQueue::new(UPSTREAM_WRITE_QUEUE_CAP);
         assert!(
             queue.push(backend, b"queued".to_vec()),
@@ -4620,10 +4629,11 @@ mod tests {
             poll.poll(&mut events, Some(Duration::from_millis(20)))
                 .expect("could not poll the test event loop");
             for event in events.iter() {
-                if event.token() == listener_token {
+                let token = Token(event.token().0);
+                if token == listener_token {
                     session
                         .borrow_mut()
-                        .update_readiness(event.token(), Ready::from(event));
+                        .update_readiness(token, Ready::from(event));
                 }
             }
             while let Ok((length, _)) = client.recv_from(&mut buffer) {

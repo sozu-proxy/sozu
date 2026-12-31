@@ -8761,11 +8761,11 @@ mod listener_validation_tests {
     /// `ConfigState::update_https_listener`.
     #[test]
     fn listener_patches_are_refused_by_the_main_process_exactly_when_a_worker_refuses_them() {
-        use mio::Token;
         use sozu_command_lib::proto::command::{
             AlpnProtocols, HstsConfig, ProxyProtocolTrustedSources, UpdateHttpListenerConfig,
             UpdateHttpsListenerConfig,
         };
+        use sozu_lib::Token;
 
         const BAD: &str = "not a valid http response";
         const GOOD: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";

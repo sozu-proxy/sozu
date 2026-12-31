@@ -29,7 +29,7 @@ use std::{
 use kawa::response::{
     holds_bytes_behind_interim_head, holds_protocol_switch, holds_whole_response,
 };
-use mio::{Interest, Token, net::TcpStream};
+use mio::net::TcpStream;
 use rand::rngs::StdRng;
 use rusty_ulid::Ulid;
 use sozu_command::{
@@ -163,9 +163,9 @@ pub mod stream;
 
 use crate::metrics::names;
 use crate::{
-    BackendConnectionError, FrontendFromRequestError, L7ListenerHandler, L7Proxy, ListenerHandler,
-    Protocol, ProxySession, Readiness, RetrieveClusterError, SessionIsToBeClosed, SessionMetrics,
-    SessionResult, StateResult,
+    BackendConnectionError, FrontendFromRequestError, Interest, L7ListenerHandler, L7Proxy,
+    ListenerHandler, Protocol, ProxySession, Readiness, RetrieveClusterError, SessionIsToBeClosed,
+    SessionMetrics, SessionResult, StateResult, Token,
     backends::{
         Backend, BackendError, BackendMap, PassiveError, PassiveOutcome, PassiveTransition,
         publish_passive_outcome,
@@ -15013,10 +15013,8 @@ mod tests {
     fn close_leaves_backend_sockets_to_their_last_close() {
         use std::os::fd::AsRawFd;
 
-        use mio::Interest;
-
         use super::test_support::epoll_watches;
-        use crate::{backends::Backend, http::HttpProxy, socket::SessionTcpStream};
+        use crate::{Interest, backends::Backend, http::HttpProxy, socket::SessionTcpStream};
 
         let pool = Rc::new(RefCell::new(Pool::with_capacity(2, 4, 16384)));
         let (mut mux, _front_peer) = h1_mux_with_idle_stream(&pool, Duration::from_secs(30));
@@ -15051,13 +15049,13 @@ mod tests {
             Duration::from_secs(30),
         );
         let back_fd = connection.socket().as_raw_fd();
-        registry
-            .register(
-                connection.socket_mut(),
-                Token(7),
-                Interest::READABLE | Interest::WRITABLE,
-            )
-            .expect("the backend socket must register");
+        crate::socket::register(
+            &registry,
+            connection.socket_mut(),
+            Token(7),
+            Interest::READABLE | Interest::WRITABLE,
+        )
+        .expect("the backend socket must register");
         mux.router.backends.insert(Token(7), connection);
         assert!(
             epoll_watches(&registry, back_fd),
@@ -15667,13 +15665,13 @@ mod tests {
         let Connection::H1(h1) = &mut connection else {
             unreachable!("new_h1_client builds an H1 connection")
         };
-        poll.registry()
-            .register(
-                &mut h1.socket.stream,
-                backend_token,
-                mio::Interest::READABLE,
-            )
-            .expect("the backend socket must register");
+        crate::socket::register(
+            poll.registry(),
+            &mut h1.socket.stream,
+            backend_token,
+            crate::Interest::READABLE,
+        )
+        .expect("the backend socket must register");
         h1.stream = Some(0);
         if let Position::Client(_, _, status) = &mut h1.position {
             *status = BackendStatus::Connected;
@@ -15688,7 +15686,7 @@ mod tests {
             .expect("poll must succeed");
         let event = events
             .iter()
-            .find(|event| event.token() == backend_token)
+            .find(|event| Token(event.token().0) == backend_token)
             .expect("the response must raise an edge");
         assert!(
             event.is_readable() && !event.is_read_closed(),
@@ -15733,7 +15731,7 @@ mod tests {
             .expect("poll must succeed");
         let event = events
             .iter()
-            .find(|event| event.token() == backend_token)
+            .find(|event| Token(event.token().0) == backend_token)
             .expect("the FIN's edge must already be pending when the pass ends");
         assert!(event.is_read_closed(), "the pending edge is the FIN");
         mux.update_readiness(backend_token, Ready::from(event));

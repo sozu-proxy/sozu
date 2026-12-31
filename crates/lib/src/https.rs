@@ -22,7 +22,7 @@ use std::{
 };
 
 use mio::{
-    Interest, Registry, Token,
+    Registry,
     net::{TcpListener as MioTcpListener, TcpStream as MioTcpStream},
 };
 use rustls::{
@@ -57,9 +57,10 @@ use sozu_command::{
 
 use crate::metrics::names;
 use crate::{
-    AcceptError, CachedTags, FrontendFromRequestError, FrontendSilence, L7ListenerHandler, L7Proxy,
-    ListenerError, ListenerHandler, Protocol, ProxyConfiguration, ProxyError, ProxySession,
-    SessionIsToBeClosed, SessionMetrics, SessionResult, StateMachineBuilder, StateResult,
+    AcceptError, CachedTags, FrontendFromRequestError, FrontendSilence, Interest,
+    L7ListenerHandler, L7Proxy, ListenerError, ListenerHandler, Protocol, ProxyConfiguration,
+    ProxyError, ProxySession, SessionIsToBeClosed, SessionMetrics, SessionResult,
+    StateMachineBuilder, StateResult, Token,
     backends::BackendMap,
     clock,
     crypto::{PROVIDER_FEATURE, cipher_suite_by_name, default_provider, kx_group_by_name},
@@ -74,7 +75,7 @@ use crate::{
     },
     router::{RequestHeaders, RouteResult, Router, RouterError},
     server::{ListenToken, SessionManager},
-    socket::{FrontRustls, RecvMemory, server_bind},
+    socket::{FrontRustls, RecvMemory, register, server_bind},
     timer::TimeoutContainer,
     tls::MutexCertificateResolver,
     transport::{HttpStream, HttpsStream, Named, Network, Secured},
@@ -1747,8 +1748,7 @@ impl HttpsListener {
             );
         }
 
-        let registration = registry
-            .register(&mut listener, self.token, Interest::READABLE)
+        let registration = register(registry, &mut listener, self.token, Interest::READABLE)
             .map_err(ListenerError::SocketRegistration);
         if let Err(error) = registration {
             // Park the socket instead of letting the `?` drop it. `register`
@@ -6079,7 +6079,7 @@ mod tests {
     fn a_client_that_ends_its_stream_with_its_handshake_is_not_waited_for() {
         use std::io::{Read, Write};
 
-        use mio::{Events, Interest, Poll};
+        use mio::{Events, Poll};
         use rustls::{ClientConfig, ClientConnection, NamedGroup, version::TLS13};
 
         use crate::{
@@ -6124,8 +6124,7 @@ mod tests {
             };
             let mut poll = Poll::new().expect("the test needs a poll");
             let both = Interest::READABLE | Interest::WRITABLE;
-            poll.registry()
-                .register(&mut handshake.stream, Token(0), both)
+            register(poll.registry(), &mut handshake.stream, Token(0), both)
                 .expect("the poll must watch the client");
             let shared: SharedSession = Rc::new(RefCell::new(session));
             let mut run = |is_awaited| {
