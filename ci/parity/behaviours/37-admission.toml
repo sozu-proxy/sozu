@@ -9,6 +9,7 @@ tests = [
   "sozu_lib::http::tests::an_accept_refused_for_buffers_*",
   "sozu_e2e::tests::tests::test_max_connections",
 ]
+runtimes = ["worker_that_is_full", "worker_without_a_buffer"]
 
 [[behaviour]]
 name = "At the connection cap or with a dry pool, silent connections make room, oldest first"
@@ -19,16 +20,19 @@ tests = [
   "sozu_e2e::tests::silent_connection_tests::*",
   "sozu_e2e::tests::eviction_tests::*",
 ]
+runtimes = ["silent_connections_that_make_room", "connection_that_rests_and_makes_room"]
 
 [[behaviour]]
 name = "Nobody waits while a worker has room, or may close sessions to make some"
 tests = []
 gap = "No test of the initial state. The simulation `admission_walk` proves it since."
+runtimes = ["clients_that_wait_outside_a_full_worker"]
 
 [[behaviour]]
 name = "A client already accepted finds the buffers it needs while silent connections hold some"
 tests = []
 gap = "No test of the initial state. `silent_connection_tests::*` came with the fix, and the simulation `admission_walk` after it."
+runtimes = ["clients_that_give_their_buffers"]
 
 [[behaviour]]
 name = "A source holds no more connections to a cluster than its limit, and is told so"
@@ -37,10 +41,12 @@ tests = [
   "sozu_e2e::tests::cluster_ip_limit_tests::*",
   "sozu_e2e::tests::tcp_sni_tests::test_tcp_sni_per_ip_limiter_*",
 ]
+runtimes = ["source_that_has_its_connection", "tcp_source_that_has_its_connection"]
 
 [[behaviour]]
 name = "The timer wheel fires each deadline once, up to half a tick early, never for a successor"
 tests = ["sozu_lib::timer::test::*"]
+runtimes = ["client_that_sends_nothing", "back_timeout_between_two_requests"]
 
 [[behaviour]]
 name = "An event reaches the session it was meant for, and a yielded session is resumed without one"
@@ -49,7 +55,9 @@ tests = [
   "sozu_lib::server::event_owner_tests::*",
   "sozu_lib::server::yielded_sessions_tests::*",
 ]
+runtimes = ["sessions_that_take_the_place_of_others", "clients_that_connect_and_leave"]
 
 [[behaviour]]
 name = "Accepted connections are counted per source network, within a fixed number of buckets"
 tests = ["sozu_lib::server::accept_telemetry_tests::*"]
+core = true

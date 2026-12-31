@@ -740,11 +740,13 @@ the traits of `moonpool-core`, and run on tokio in the first case. Then it compa
 
 - what each client and each backend received, message by message, and how each connection
   ended;
-- every counter and every gauge of the worker, but those of the process and of the buffers.
+- every counter and every gauge of the worker, but those of the process, of the buffers and
+  of the seconds that go by.
 
-No model says what a worker has to answer, so a bug that both runs show alike passes, unless
-a peer waits for nothing, receives a wrong byte, the answer to another request, or no HTTP
-at all: each of these fails a run by itself. The harnesses of `sozu-sim` are for the rest.
+But for `orders_on_both`, no model says what a worker has to answer, so a bug that both runs
+show alike passes, unless a peer waits for nothing, receives a wrong byte, the answer to
+another request, or no HTTP at all: each of these fails a run by itself. The harnesses of
+`sozu-sim` are for the rest.
 
 **A scenario leaves nothing to chance.** Two right workers can differ when who is faster
 decides, and such a difference would teach us to look away. `Scenario` lists the cases, and
@@ -768,11 +770,25 @@ PROXY header comes from the client, goes to the backend, or both: handed over, o
 another one that has to name the same client. Two times in three the listener chooses the
 cluster by the name in a ClientHello. The peers then have a session of TLS, of which the
 worker opens nothing, or the client goes on behind that message without a wait. In the three
-other comparisons, one time in four the clients come through a proxy that sends such a header.
+comparisons of HTTP, one time in four the clients come through a proxy that sends such a
+header.
 
-Each of the four also checks that a seed tells one story: another process plays the same
-seeds on Moonpool, and each worker gets the same events at the same times. The keys of TLS are
-drawn from the system, and nothing that the worker sees depends on them.
+`orders_on_both` changes the worker while it serves. A seed draws up to a hundred acts, and
+each is over before the next one starts: an order of the main process, or what one of six
+clients does over HTTP/1 or TCP. Listeners, clusters, frontends and backends come, change and
+go, sources have limits, sessions are closed, and the worker stops in the end, with clients or
+without. In half of the seeds it has less room than there are clients, of connections or of
+buffers, so it closes who rests, refuses who comes, or leaves who waits outside. Here a model
+does say what has to come of each act (`crates/testing/differential/src/changes/model.rs`),
+and the comparison is with it as much as between the two runs. After each order the worker
+has to hold the state that its main process holds, by the hash of each cluster.
+
+Each of the five also checks that a seed tells one story: another process plays the same
+seeds on Moonpool, from the last to the first, and each worker gets the same events at the same
+times. The keys of TLS are drawn from the system, and nothing that the worker sees depends on
+them. A harness that waits for two things at once does so with `select_biased!`:
+`futures::select!` looks first at a branch that depends on the other threads of the process, so
+clippy refuses it (`clippy.toml`).
 
 ```bash
 cargo test -p sozu-differential
@@ -801,6 +817,10 @@ http(
 HTTP/2, and `served_in_http2` gives them such backends: a step is then about a stream,
 `client(0).on(3)`. A client goes through a handshake before its first step, unless this step
 is about the handshake (`greets`, `greets_in_vain`, `connects`).
+
+The main process takes a step too: an order that the worker follows (`order`), answers with
+something (`order_that_tells`) or refuses (`order_in_vain`), or a stop. The limits of the
+worker, which no order gives, are in `where_the_worker_has`.
 
 A step starts once the one before is over, and a peer that hears something else than its
 step says fails the run, on either runtime. `backend(1)` is the second connection that the

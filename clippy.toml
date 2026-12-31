@@ -4,3 +4,8 @@ disallowed-methods = [
     # output fails. Log what is needed through the logging macros instead.
     { path = "kawa::debug_kawa", reason = "prints a whole HTTP message on the standard output and panics when that write fails; use the logging macros" },
 ]
+disallowed-macros = [
+    # Which branch it looks at first comes from a number that every thread of the process
+    # moves, so a simulation that uses it does something else beside other tests.
+    { path = "futures::select", reason = "its order depends on the other threads, so a seed does not replay; use futures::select_biased" },
+]

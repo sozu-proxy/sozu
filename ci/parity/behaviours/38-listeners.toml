@@ -7,6 +7,11 @@ tests = [
   "sozu_lib::server::listener_lifecycle_tests::*",
   "sozu_e2e::tests::listener_reactivation_tests::*",
 ]
+runtimes = [
+  "listener_that_stops_and_listens_again",
+  "listener_that_is_removed_and_comes_back",
+  "listener_that_stops_twice",
+]
 
 [[behaviour]]
 name = "A listener added next to another takes over its frontends, answers and certificates"
@@ -15,6 +20,7 @@ tests = [
   "sozu_lib::https::listener_sibling_tests::*",
   "sozu_e2e::tests::tests::test_listener_added_on_an_interface_serves_existing_frontends",
 ]
+core = true
 
 [[behaviour]]
 name = "A patch changes the fields it names, on a live listener, or changes nothing"
@@ -24,6 +30,7 @@ tests = [
   "sozu_lib::https::listener_sibling_tests::*patch*",
   "sozu_e2e::tests::listener_update_tests::*",
 ]
+runtimes = ["patch_of_a_live_listener", "patch_that_is_refused", "tcp_session_that_drains_when_its_listener_is_told"]
 
 [[behaviour]]
 name = "A listener rejects a setting it does not know, and maps every knob to its own effect"
@@ -31,6 +38,7 @@ tests = [
   "sozu_lib::http::tests::*",
   "sozu_lib::https::tests::*",
 ]
+core = true
 
 [[behaviour]]
 name = "A soft stop lets sessions finish until the deadline, a hard stop does not"
@@ -42,11 +50,20 @@ tests = [
   "sozu_e2e::tests::tests::test_soft_stop",
   "sozu_e2e::tests::tests::test_hard_stop",
 ]
+runtimes = [
+  "tcp_session_that_drains",
+  "tcp_session_that_drains_too_long",
+  "answer_once_the_worker_stops",
+  "idle_connection_when_the_worker_stops",
+  "hard_stop",
+  "hard_stop_in_a_drain",
+]
 
 [[behaviour]]
 name = "A worker that drains applies the orders about its listeners, and never listens again"
 tests = []
 gap = "The initial state forgot the listeners of a worker at its soft stop, so an order about one was reported as failed though the new workers had applied it. The tests of `draining_listener_tests`, `a_worker_that_leaves_is_not_asked_to_listen_nor_to_stop_listening`, `test_a_frontend_added_during_an_upgrade_is_taken_by_both_workers` and `test_h2_request_during_the_drain_follows_a_frontend_added_meanwhile` came with the fix. The simulation `main_process_simulation` asks for it since."
+runtimes = ["tcp_session_that_drains_longer_than_it_had_to", "listener_that_goes_in_a_drain"]
 
 [[behaviour]]
 name = "`close sessions` closes what its target names, and nothing else"
@@ -54,7 +71,13 @@ tests = [
   "sozu_lib::session_target_tests::*",
   "sozu_e2e::tests::close_sessions_tests::*",
 ]
+runtimes = [
+  "sessions_of_a_cluster_that_are_closed",
+  "sessions_of_a_backend_that_are_closed",
+  "tcp_sessions_that_are_closed",
+]
 
 [[behaviour]]
 name = "A worker answers each order once, however large the answer or short the channel"
 tests = ["sozu_lib::server::send_queue_tests::*"]
+runtimes = ["answer_that_the_channel_cannot_hold"]

@@ -27,7 +27,7 @@ const CONVERSATIONS_AT_ONCE: usize = 16;
 const ENOUGH_FAILURES: usize = 10;
 
 /// How many seeds [`Campaign::tells_one_story`] plays again.
-const REPLAYED: usize = 20;
+const REPLAYED: usize = 100;
 
 /// The variable that has a test print its stories instead.
 const TELLS: &str = "SOZU_TELLS_ITS_STORIES";
@@ -77,9 +77,9 @@ impl Campaign {
     }
 
     /// A seed that fails is worth something if it fails again: in another process, with other
-    /// addresses in memory and other hash keys, the worker on Moonpool is told the same
-    /// things at the same times, and does the same. `test` is the name of the test that
-    /// calls this, which plays the seeds again.
+    /// addresses in memory, other hash keys and other seeds before it, the worker on Moonpool
+    /// is told the same things at the same times, and does the same. `test` is the name of the
+    /// test that calls this, which plays the seeds again, from the last to the first.
     ///
     /// # Panics
     ///
@@ -89,24 +89,24 @@ impl Campaign {
             let (record, story) = moonpool::run(&(self.draw)(seed));
             format!("STORY {seed}: {story:?} {record:?}\n")
         };
-        let tell_all = || -> String {
-            let seeds = campaign_seeds(seed_base(), REPLAYED);
-            seeds.into_iter().map(tell).collect()
-        };
+        let mut seeds = campaign_seeds(seed_base(), REPLAYED);
         if env::var_os(TELLS).is_some() {
-            return print!("\n{}", tell_all());
+            seeds.reverse();
+            let stories: String = seeds.into_iter().map(tell).collect();
+            return print!("\n{stories}");
         }
         let mut other = Command::new(env::current_exe().expect("a test is a program"));
         other.args(["--exact", test, "--nocapture"]).env(TELLS, "1");
         let (mine, again) = thread::scope(|scope| {
             let again = scope.spawn(|| other.output().expect("a test runs twice"));
-            (tell_all(), again.join().expect("no panic"))
+            let mine: Vec<String> = seeds.into_iter().map(tell).collect();
+            (mine, again.join().expect("no panic"))
         });
         let again = String::from_utf8(again.stdout).expect("text");
         let again: Vec<&str> = again.lines().filter(|l| l.starts_with("STORY")).collect();
-        assert_eq!(again.len(), mine.lines().count());
-        for (mine, again) in mine.lines().zip(again) {
-            assert_eq!(mine, again);
+        assert_eq!(again.len(), mine.len());
+        for (mine, again) in mine.iter().zip(again.into_iter().rev()) {
+            assert_eq!(mine.trim_end(), again);
         }
     }
 
@@ -284,6 +284,6 @@ mod tests {
             assert!(nightly.contains(&line), "no `{line}` in the workflow");
             found += 1;
         }
-        assert_eq!(found, 5);
+        assert_eq!(found, 6);
     }
 }

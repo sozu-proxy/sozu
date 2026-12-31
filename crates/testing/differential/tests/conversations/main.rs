@@ -5,8 +5,11 @@
 
 mod closing;
 mod http2;
+mod listeners;
+mod main_process;
 mod messages;
 mod reuse;
+mod room;
 mod stops;
 mod tcp;
 mod tls;
@@ -36,6 +39,9 @@ fn seed_sweep() {
         reuse::all(),
         closing::all(),
         stops::all(),
+        room::all(),
+        listeners::all(),
+        main_process::all(),
         tls::all(),
         http2::all(),
     ]

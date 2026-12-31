@@ -24,13 +24,14 @@ use sozu_command_lib::{
 use sozu_lib::server::Server;
 
 use crate::{
-    Places, Record, Scenario, World,
+    Places, Record, Scenario, Traffic, World,
+    changes::{BACKENDS, FRONTS},
     orders::{initial_state, server_config, set_logs},
-    play::{self, Stream, play},
+    play::{self, Sites, Stream, play},
 };
 
 const WORKER: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
-const BACKENDS: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
+const BACKENDS_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
 /// Where Linux connects from, to any address of the loopback.
 const CLIENTS: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
@@ -49,21 +50,35 @@ pub fn run(scenario: &Scenario) -> Record {
     runtime.block_on(async {
         let providers = TokioProviders::new();
         let network = Providers::network(&providers).clone();
-        let any_port = SocketAddr::new(BACKENDS, 0).to_string();
-        let backends = LocalNetworkProvider::bind(&network, &any_port).await;
-        let backends = backends.expect("a free port");
-        let at = LocalTcpListener::local_addr(&backends).expect("an address");
+        let listener = async || {
+            let any_port = SocketAddr::new(BACKENDS_IP, 0).to_string();
+            let listener = LocalNetworkProvider::bind(&network, &any_port).await;
+            listener.expect("a free port")
+        };
+        let backends = listener().await;
+        let backend = LocalTcpListener::local_addr(&backends).expect("an address");
+        let sites: [_; BACKENDS] = [listener().await, listener().await, listener().await];
 
         // The worker inherits its socket, so nobody can take its port meanwhile.
         let front = StdListener::bind((WORKER, 0)).expect("a free port");
         front.set_nonblocking(true).expect("a socket of its own");
         // A port that is taken and that nobody listens on refuses connections. One whose queue
         // is full ignores them.
-        let nobody = Socket::new(Domain::IPV4, Type::STREAM, None).expect("a socket");
-        let any_port = SocketAddr::new(BACKENDS, 0);
-        nobody.bind(&any_port.into()).expect("a free port");
-        let nobody_at = nobody.local_addr().expect("an address").as_socket();
-        let nobody_at = nobody_at.expect("an address");
+        let take = |ip| {
+            let socket = Socket::new(Domain::IPV4, Type::STREAM, None).expect("a socket");
+            // The worker listens there too, when it is told to.
+            socket.set_reuse_port(true).expect("a socket of its own");
+            let any_port = SocketAddr::new(ip, 0);
+            socket.bind(&any_port.into()).expect("a free port");
+            socket
+        };
+        let at = |socket: &Socket| {
+            let address = socket.local_addr().expect("an address").as_socket();
+            address.expect("an address")
+        };
+        let nobody = take(BACKENDS_IP);
+        let nobody_at = at(&nobody);
+        let ports: [_; FRONTS] = std::array::from_fn(|_| take(WORKER));
         let _who_fills_its_queue = scenario.has_a_backend_that_never_accepts().then(|| {
             nobody.listen(0).expect("a bound socket");
             StdStream::connect(nobody_at).expect("room for one")
@@ -71,13 +86,20 @@ pub fn run(scenario: &Scenario) -> Record {
 
         let places = Places {
             front: front.local_addr().expect("an address"),
-            backend: at.parse().expect("an address"),
+            backend: backend.parse().expect("an address"),
             nobody: nobody_at,
             clients: CLIENTS,
+            sites: Sites {
+                fronts: ports.each_ref().map(at),
+                backends: sites.each_ref().map(|its| {
+                    let at = LocalTcpListener::local_addr(its).expect("an address");
+                    at.parse().expect("an address")
+                }),
+            },
         };
         let worker = Worker::start(scenario, &places, front);
         let world = World::new(providers, places, Rc::new(reset), PATIENCE);
-        play(&world, scenario, backends, worker).await
+        play(&world, scenario, backends, sites, worker).await
     })
 }
 
@@ -107,7 +129,11 @@ impl Worker {
         let scm = ScmSocket::new(scm.into_raw_fd()).expect("a socket");
         let its_scm = ScmSocket::new(its_scm.into_raw_fd()).expect("a socket");
         let mut listeners = Listeners::default();
-        let inherited = vec![(places.front.into(), front.as_raw_fd())];
+        let inherited = match &scenario.traffic {
+            // It opens its sockets when it is told to.
+            Traffic::Changed(_) => Vec::new(),
+            _ => vec![(places.front.into(), front.as_raw_fd())],
+        };
         match scenario.traffic.listener() {
             ListenerType::Http => listeners.http = inherited,
             ListenerType::Https => listeners.tls = inherited,

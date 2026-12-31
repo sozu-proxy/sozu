@@ -182,8 +182,12 @@ pub fn close(sessions: &RefCell<SessionManager>, tokens: &HashSet<Token>) -> usi
         return 0;
     }
 
-    // close the sessions associated with the tokens
-    for token in tokens {
+    // Close the sessions associated with the tokens, in the order of their slots. A set
+    // has another order in each process, and it would decide which client is told first,
+    // and which slots the next sessions get.
+    let mut in_order: Vec<Token> = tokens.iter().copied().collect();
+    in_order.sort_unstable();
+    for token in in_order {
         if sessions.borrow().slab.contains(token.0) {
             let slab_before = sessions.borrow().slab.len();
             let session = { sessions.borrow_mut().slab.remove(token.0) };
@@ -205,10 +209,10 @@ pub fn close(sessions: &RefCell<SessionManager>, tokens: &HashSet<Token>) -> usi
     }
 
     // find the entries of closed sessions in the session manager (they should not be there)
-    let mut dangling_entries = HashSet::new();
+    let mut dangling_entries = Vec::new();
     for (entry_key, session) in sessions.borrow().slab.iter() {
         if tokens.contains(&session.borrow().frontend_token()) {
-            dangling_entries.insert(entry_key);
+            dangling_entries.push(entry_key);
         }
     }
 

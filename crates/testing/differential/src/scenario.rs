@@ -12,6 +12,7 @@ use sozu_sim::tls::Offer;
 
 use crate::{
     calls::{self, Calls},
+    changes::Changes,
     conversation::{Conversation, Does, Front, Refused},
 };
 
@@ -63,6 +64,8 @@ pub enum Traffic {
     Tcp(Proxied, Vec<Relay>),
     /// No seed drew it. It only draws the network.
     Written(Conversation),
+    /// Orders come while clients are there.
+    Changed(Changes),
 }
 
 impl Traffic {
@@ -71,7 +74,7 @@ impl Traffic {
         match self {
             Traffic::Http2(_) => true,
             Traffic::Written(its) => its.speaks_http2 || its.is_served_in_http2,
-            Traffic::Http(_) | Traffic::Tcp(..) => false,
+            Traffic::Http(_) | Traffic::Tcp(..) | Traffic::Changed(_) => false,
         }
     }
 
@@ -80,7 +83,7 @@ impl Traffic {
         match self {
             Traffic::Http(clients) => clients.iter().any(|its| its.header.is_some()),
             Traffic::Http2(calls) => calls.callers.iter().any(|its| its.header.is_some()),
-            Traffic::Tcp(..) | Traffic::Written(_) => false,
+            Traffic::Tcp(..) | Traffic::Written(_) | Traffic::Changed(_) => false,
         }
     }
 
@@ -93,7 +96,8 @@ impl Traffic {
             Traffic::Http2(calls) if calls.callers.iter().any(|its| its.tls.is_some()) => {
                 ListenerType::Https
             }
-            Traffic::Http(_) | Traffic::Http2(_) => ListenerType::Http,
+            // Its first listeners speak HTTP.
+            Traffic::Http(_) | Traffic::Http2(_) | Traffic::Changed(_) => ListenerType::Http,
             Traffic::Tcp(..) => ListenerType::Tcp,
             Traffic::Written(conversation) => match conversation.front {
                 Front::Http => ListenerType::Http,
@@ -432,10 +436,25 @@ impl Scenario {
         }
     }
 
+    /// Orders of every kind while clients speak HTTP/1.1 and TCP, as `seed` says.
+    pub fn changed(seed: u64) -> Self {
+        // Nobody waits so long: a connection that the worker forgets is stuck.
+        let patience = 60;
+        Scenario {
+            seed,
+            timeouts: Timeouts {
+                front: patience,
+                back: patience,
+                request: patience,
+            },
+            traffic: Traffic::Changed(Changes::draw(&mut Rng::new(seed))),
+        }
+    }
+
     fn clients(&self) -> &[Client] {
         match &self.traffic {
             Traffic::Http(clients) => clients,
-            Traffic::Http2(_) | Traffic::Tcp(..) | Traffic::Written(_) => &[],
+            Traffic::Http2(_) | Traffic::Tcp(..) | Traffic::Written(_) | Traffic::Changed(_) => &[],
         }
     }
 

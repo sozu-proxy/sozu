@@ -1,6 +1,7 @@
 //! The peers of a worker, on any runtime that gives the traits of `moonpool-core`.
 
 mod calls;
+mod changes;
 mod frames;
 mod http;
 mod talk;
@@ -20,7 +21,7 @@ use std::{
 use futures::{
     FutureExt, StreamExt,
     future::{self, join_all},
-    select,
+    select_biased,
     stream::FuturesUnordered,
 };
 use moonpool_core::{LocalNetworkProvider, LocalProviders, LocalTcpListener, LocalTimeProvider};
@@ -31,6 +32,7 @@ use sozu_command_lib::proto::command::{
 use sozu_lib::metrics::names;
 
 use crate::{
+    changes::{BACKENDS, FRONTS},
     record::{self, Counters, Log, Record, plain},
     scenario::{Scenario, Traffic},
 };
@@ -81,6 +83,15 @@ pub struct Places {
     /// Where the clients come from. Moonpool shows a worker another address of the same
     /// /24 for each connection.
     pub clients: Ipv4Addr,
+    pub sites: Sites,
+}
+
+/// The other places of a run whose worker is told where to listen and whom to serve.
+#[derive(Clone, Copy, Debug)]
+pub struct Sites {
+    /// Nobody listens there, unless the worker does.
+    pub fronts: [SocketAddr; FRONTS],
+    pub backends: [SocketAddr; BACKENDS],
 }
 
 impl Places {
@@ -151,12 +162,7 @@ async fn stop<P: LocalProviders>(world: &World<P>, mut worker: impl Worker) -> C
 async fn last_counters<P: LocalProviders>(world: &World<P>, worker: &mut impl Worker) -> Counters {
     let mut counters = Counters::default();
     for _ in 0..500 {
-        let query = RequestType::QueryMetrics(QueryMetricsOptions::default());
-        let answer = worker.ask(query).await.content;
-        counters = match answer.and_then(|content| content.content_type) {
-            Some(ContentType::WorkerMetrics(metrics)) => record::counters(metrics),
-            _ => panic!("a worker answers with its metrics"),
-        };
+        counters = metrics(worker).await;
         if is_quiet(&counters) {
             break;
         }
@@ -165,11 +171,22 @@ async fn last_counters<P: LocalProviders>(world: &World<P>, worker: &mut impl Wo
     counters
 }
 
-/// Play `scenario`. The backends accept on `listener`.
+/// What `worker` counts.
+async fn metrics(worker: &mut impl Worker) -> Counters {
+    let query = RequestType::QueryMetrics(QueryMetricsOptions::default());
+    let answer = worker.ask(query).await.content;
+    match answer.and_then(|content| content.content_type) {
+        Some(ContentType::WorkerMetrics(metrics)) => record::counters(metrics),
+        _ => panic!("a worker answers with its metrics"),
+    }
+}
+
+/// Play `scenario`. The backends accept on `listener`, or on the ones of the [`Sites`].
 pub async fn play<P: LocalProviders>(
     world: &World<P>,
     scenario: &Scenario,
     listener: Listener<P>,
+    sites: [Listener<P>; BACKENDS],
     worker: impl Worker,
 ) -> Record {
     let over = Shared::<bool>::default();
@@ -196,13 +213,16 @@ pub async fn play<P: LocalProviders>(
                     None => Counters::default(),
                 };
             }
+            Traffic::Changed(changes) => {
+                return changes::play(world, scenario, changes, &sites, worker).await;
+            }
         }
         let counters = stop(world, worker).await;
         over.change(|over| *over = true);
         counters
     };
     let mut counters = match &scenario.traffic {
-        Traffic::Written(_) => clients.await,
+        Traffic::Written(_) | Traffic::Changed(_) => clients.await,
         _ => {
             let serve = accept(world, scenario, &listener, &over);
             future::join(clients, serve).await.0
@@ -295,7 +315,9 @@ async fn accept<P: LocalProviders>(
     );
     loop {
         let mut next = pin!(listener.accept().fuse());
-        select! {
+        // `select!` starts where a number says that all the threads of the process share, so a
+        // seed would tell another story beside other tests.
+        select_biased! {
             accepted = next => {
                 let (stream, _) = accepted.expect("a listener accepts");
                 serving.push(async {
@@ -305,7 +327,9 @@ async fn accept<P: LocalProviders>(
                         Traffic::Tcp(proxied, relays) => {
                             talk::backend(world, *proxied, relays, stream).await;
                         }
-                        Traffic::Written(_) => unreachable!("its steps accept"),
+                        Traffic::Written(_) | Traffic::Changed(_) => {
+                            unreachable!("their steps accept")
+                        }
                     }
                 });
             }
