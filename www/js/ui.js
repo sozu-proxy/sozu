@@ -2,12 +2,15 @@
 // the places, the labels of the objects, and the dialogs.
 import { V, clamp } from './kit.js';
 import { h, icon, rich } from './dom.js';
+import { feature, find } from './features.js';
 import { PLACES, TRIP } from './places/land.js';
 import { METHODS, address, readRequest, summary } from './request.js';
 import { language, t } from './text.js';
 
 const $ = id => document.getElementById(id);
 const at = V(0, 0, 0);
+/** How far down the bar at the top goes, in pixels. */
+const BAR = 56;
 
 export class Ui {
   /** `world` holds the state and what one can ask for: see `main.js`. */
@@ -127,12 +130,10 @@ export class Ui {
       body.append(h('p', { class: 'text' }, t(matchMedia('(pointer: coarse)').matches ? 'walkHintTouch' : 'walkHintKeys')));
       return;
     }
-    if (world.places[place.id]?.intro !== false) body.append(h('p', { class: 'lead' }, ...rich(t(`${place.id}.lead`))));
+    if (world.places[place.id].intro) body.append(h('p', { class: 'lead' }, ...rich(t(`${place.id}.lead`))));
     const content = h('div', { class: 'stack', style: 'display:grid;gap:12px' });
-    if (world.places[place.id]) {
-      world.places[place.id].panel(content);
-      body.append(content);
-    } else body.append(h('p', { class: 'text' }, t('notReady')));
+    world.places[place.id].panel(content);
+    body.append(content);
     const n = world.features(place.id).length;
     body.append(
       h(
@@ -168,11 +169,7 @@ export class Ui {
         () => world.places[id].play(),
       );
     }
-    const others = [...PLACES.slice(place.n), ...PLACES.slice(0, place.n)];
-    return go(
-      'next',
-      others.find(p => world.places[p.id]),
-    );
+    return go('next', PLACES[place.n % PLACES.length]);
   }
   /** What became of the request changed: so did where it goes. */
   follow() {
@@ -183,17 +180,7 @@ export class Ui {
   #places() {
     const { world } = this;
     const one = place =>
-      h(
-        'li',
-        {},
-        h(
-          'button',
-          { type: 'button', onclick: () => world.visit(place) },
-          h('i', {}, place.n),
-          t(`${place.id}.name`),
-          !world.places[place.id] && h('small', {}, t('soon')),
-        ),
-      );
+      h('li', {}, h('button', { type: 'button', onclick: () => world.visit(place) }, h('i', {}, place.n), t(`${place.id}.name`)));
     return h('ul', { class: 'places' }, PLACES.map(one));
   }
 
@@ -282,11 +269,7 @@ export class Ui {
     this.dialog(t(`${place.id}.name`), body => {
       const items = h('ul', { class: 'features' });
       const fill = words => {
-        const wanted = words.toLowerCase().split(/\s+/).filter(Boolean);
-        const kept = list.filter(f => {
-          const text = `${f[language()].n} ${f[language()].w} ${f[language()].k ?? f.k}`.toLowerCase();
-          return wanted.every(w => text.includes(w));
-        });
+        const kept = find(list, words);
         items.replaceChildren(...kept.map(feature));
         if (!kept.length) items.append(h('li', {}, t('feature.none')));
       };
@@ -302,6 +285,8 @@ export class Ui {
       body.append(items);
       fill('');
     });
+    // From the hill, the list of everything lights nothing.
+    if (place.id !== 'hill') world.discover(list);
   }
 
   /* ---------- over the picture ---------- */
@@ -363,6 +348,7 @@ export class Ui {
         this.labels.delete(label);
       }
     const taken = [];
+    const left = view.width * this.covered.left;
     for (const label of garden.shared.labels) {
       let node = this.labels.get(label);
       let into = label.into;
@@ -372,7 +358,7 @@ export class Ui {
         into = into.parent;
       }
       const spot = shown && this.#project([label.at.x, label.at.y, label.at.z], view);
-      if (!spot || spot.y > view.height * (1 - this.covered.bottom)) {
+      if (!spot || spot.x < left || spot.y > view.height * (1 - this.covered.bottom)) {
         if (node) node.hidden = true;
         continue;
       }
@@ -388,16 +374,34 @@ export class Ui {
         [node.dataset.width, node.dataset.height] = [node.offsetWidth, node.offsetHeight];
       }
       const [w, tall] = [+node.dataset.width, +node.dataset.height];
-      const x = spot.x - w * { left: 1, right: 0, mid: 0.5 }[label.side];
-      let y = spot.y - tall / 2;
-      // Two names that would cover each other: the second one goes above.
-      const under = () => taken.find(o => x < o.x + o.w + 6 && x + w + 6 > o.x && y < o.y + o.tall && y + tall > o.y);
-      for (let other = under(), tries = 0; other && tries < 4; other = under(), tries++) y = other.y - tall;
+      const most = view.width - w - 6;
+      const wanted = [
+        clamp(spot.x - w * { left: 1, right: 0, mid: 0.5 }[label.side], left + 6, most),
+        Math.max(spot.y - tall / 2, BAR),
+      ];
+      const [x, y] = nearest(wanted, [w, tall], taken, [left + 6, BAR, most]);
       taken.push({ x, y, w, tall });
-      node.style.opacity = label.shown;
+      // Too far from what it names, a name would mislead.
+      node.style.opacity = Math.hypot(x - wanted[0], y - wanted[1]) > 90 ? 0 : label.shown;
       node.style.transform = `translate(${x.toFixed(1)}px,${y.toFixed(1)}px)`;
     }
   }
+}
+
+/** The free place nearest to `wanted` for a name of this size, so that no name covers another. */
+function nearest([x0, y0], [w, tall], taken, [left, top, right]) {
+  const free = (x, y) => !taken.some(o => x < o.x + o.w + 6 && x + w + 6 > o.x && y < o.y + o.tall && y + tall > o.y);
+  if (free(x0, y0)) return [x0, y0];
+  const xs = [x0, ...taken.flatMap(o => [o.x - w - 6, o.x + o.w + 6])].filter(x => x >= left && x <= right);
+  const ys = [y0, ...taken.flatMap(o => [o.y - tall, o.y + o.tall])].filter(y => y >= top);
+  let best = [x0, y0];
+  let least = Infinity;
+  for (const x of xs)
+    for (const y of ys) {
+      const far = Math.hypot(x - x0, y - y0);
+      if (far < least && free(x, y)) [best, least] = [[x, y], far];
+    }
+  return best;
 }
 
 /** The licence, the code and who publishes the site. */
@@ -413,20 +417,6 @@ const about = () => {
     '.',
   );
 };
-
-/** One line of the inventory. */
-export function feature(f) {
-  const { n, w, k = f.k } = f[language()];
-  const mark = { coming: 'feature.coming', dev: 'feature.next', cargo: 'feature.build' }[f.st];
-  return h(
-    'li',
-    { class: f.st === 'coming' ? 'coming' : '' },
-    h('h3', {}, n, mark && h('em', {}, t(mark))),
-    h('p', {}, w),
-    k && h('code', {}, k),
-    f.u && h('a', { href: f.u, target: '_blank', rel: 'noopener' }, t('feature.issue')),
-  );
-}
 
 /** The page of a browser without WebGL: the places and what each one does. */
 export function flatPage(features) {

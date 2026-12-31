@@ -4,11 +4,17 @@ import { h, rich } from './dom.js';
 import { LINES, PLACES, buildLand } from './places/land.js';
 import { Arcade } from './places/arcade.js';
 import { Gate } from './places/gate.js';
+import { Hill } from './places/hill.js';
 import { Lanterns } from './places/lanterns.js';
 import { Moon } from './places/moon.js';
 import { River } from './places/river.js';
 import { Pavilion } from './places/pavilion.js';
 import { Rules } from './places/rules.js';
+import { Quay } from './places/quay.js';
+import { Stone } from './places/stone.js';
+import { Workshop } from './places/workshop.js';
+import { Tomorrow } from './places/tomorrow.js';
+import { Waters } from './places/waters.js';
 import * as sozu from './sozu.js';
 import { Sound } from './sound.js';
 import { Ui, flatPage } from './ui.js';
@@ -41,6 +47,7 @@ const world = {
   place: PLACES[0],
   places: {},
   features,
+  discovered: new Set(), // the features that the visitor has read
   still,
   map: false,
   moving: false,
@@ -48,6 +55,9 @@ const world = {
 
   get tall() {
     return view.tall;
+  },
+  discover(list) {
+    for (const f of list) world.discovered.add(f);
   },
   setRequest(request) {
     Object.assign(world, { request, cluster: 'garden', answer: null });
@@ -108,8 +118,7 @@ const stopOf = place => (view.tall > 0.5 && place.tall) || place.stop;
 
 /* ---------- the loop ---------- */
 
-const pose = { sky: 0, own: 0, hero: 1, left: 0, bottom: 0, last: null };
-let drawLand = null;
+const pose = { sky: 0, clear: 0, own: 0, hero: 1, left: 0, bottom: 0, last: null };
 let hero = null;
 const heroAt = V(0, 0, 0);
 let clock = 0;
@@ -156,8 +165,11 @@ function update(dt) {
   let eye = { position: visitor.at, direction: visitor.direction, fov: 50 };
   if (pose.last) eye = mix(eye, pose.last, pose.own);
   eye = mix(eye, sky(view.tall), pose.sky);
-  setFog(lerp(0.62, 0.16, pose.sky));
-  garden.sand.uniforms.amp.value = garden.sand.uniforms.pulse.value = 1 - 0.7 * pose.sky;
+  // Seen from high above, the air is clear.
+  pose.clear = still ? +!!own?.clear : ease(pose.clear, own?.clear ? 1 : 0, dt, 0.45);
+  const above = Math.max(pose.sky, pose.clear);
+  setFog(lerp(0.62, 0.16, above));
+  garden.sand.uniforms.amp.value = garden.sand.uniforms.pulse.value = 1 - 0.7 * above;
   view.aim(eye, pose);
 
   // The request goes ahead of the visitor, unless a place leads it.
@@ -177,7 +189,6 @@ function update(dt) {
   const life = led ? (place.life ?? 1) : 1;
   hero.go(heroAt, clock, pose.hero * (1 - pose.sky) * life, led ? 0.16 : 0.13);
 
-  drawLand(clock, () => true);
   garden.tick(clock, view.camera);
 }
 
@@ -364,7 +375,7 @@ async function start() {
       .map(s => ({ x: s.at[0], z: s.at[1] })),
   );
   visitor.still = still;
-  drawLand = buildLand(garden);
+  buildLand(garden);
   ui = new Ui(world);
   for (const [id, Place] of Object.entries({
     gate: Gate,
@@ -372,6 +383,12 @@ async function start() {
     rules: Rules,
     arcade: Arcade,
     lanterns: Lanterns,
+    waters: Waters,
+    quay: Quay,
+    stone: Stone,
+    workshop: Workshop,
+    tomorrow: Tomorrow,
+    hill: Hill,
     pavilion: Pavilion,
     moon: Moon,
   }))
@@ -407,6 +424,9 @@ globalThis.garden = {
   },
   get view() {
     return view;
+  },
+  get garden() {
+    return garden;
   },
   get visitor() {
     return visitor;

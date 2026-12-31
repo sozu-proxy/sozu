@@ -1,15 +1,15 @@
 // The lie of the land: the thirteen places, the paths between them, and what
-// stands in the places whose experience is not built yet.
+// belongs to none of them.
 import { C, THREE, V, curve, fuse, hash, lerp, lineMat, placed } from '../kit.js';
+
+/** The way of a request, from the gate to the line that tells it. */
+export const TRIP = ['gate', 'river', 'rules', 'arcade', 'lanterns', 'pavilion'];
 
 /**
  * The places, in the order of the visit. `sign` is where the name hangs, `map`
  * where its number goes on the map, `stop` where the visitor stands (`tall`:
- * on a phone held upright), `ready` whether there is something to do there.
+ * on a phone held upright).
  */
-/** The way of a request, from the gate to the line that tells it. */
-export const TRIP = ['gate', 'river', 'rules', 'arcade', 'lanterns', 'pavilion'];
-
 export const PLACES = [
   {
     id: 'gate',
@@ -17,14 +17,12 @@ export const PLACES = [
     map: [5.6, 35.4],
     stop: { at: [-1.1, 38.6], y: 2.6, look: [-1, 2.2, 26] },
     tall: { at: [-1.1, 41.5], y: 3, look: [-1.1, 2.1, 26] },
-    ready: true,
   },
   {
     id: 'river',
     sign: [-13.4, 4.2, 10.2],
     map: [-14, 9.4],
     stop: { at: [-4.4, 19.8], y: 2.6, look: [-12.6, 1.2, 11] },
-    ready: true,
   },
   {
     id: 'rules',
@@ -32,24 +30,26 @@ export const PLACES = [
     map: [17, 14.8],
     stop: { at: [3.6, 16.4], y: 3.5, look: [16.4, 1, 14.6] },
     tall: { at: [3.4, 16.2], y: 5, look: [15.6, 1.5, 14.6] },
-    ready: true,
   },
-  { id: 'arcade', sign: [6.6, 4.8, -6], map: [12.6, -7.4], stop: { at: [10.9, 3.6], y: 2.4, look: [6.6, 1.6, -7] }, ready: true },
+  { id: 'arcade', sign: [6.6, 4.8, -6], map: [12.6, -7.4], stop: { at: [10.9, 3.6], y: 2.4, look: [6.6, 1.6, -7] } },
   {
     id: 'lanterns',
     sign: [8.2, 5.2, -36],
     map: [17.5, -39.4],
     stop: { at: [-1.6, -26], y: 2.4, look: [8, 1, -35.4] },
-    ready: true,
   },
-  { id: 'waters', sign: [-27.5, 4.8, 14.5], map: [-31, 6], stop: { at: [-20.6, 15.2], y: 2.6, look: [-28, 0.9, 13.8] } },
+  {
+    id: 'waters',
+    sign: [-27.5, 4.8, 14.5],
+    map: [-31, 6],
+    stop: { at: [-20.6, 15.2], y: 2.6, look: [-28, 0.9, 13.8] },
+  },
   {
     id: 'pavilion',
     sign: [27.2, 9.2, 0.9],
     map: [31.6, 8.8],
     stop: { at: [20.4, 2.8], y: 2.4, look: [27.2, 2.8, 0.9] },
     tall: { at: [19.2, 3], y: 2.6, look: [27.2, 2.8, 0.9] },
-    ready: true,
   },
   { id: 'quay', sign: [24, 4.4, -18], map: [31, -26], stop: { at: [23.2, -9.4], y: 2.8, look: [24.6, 0.7, -19] } },
   {
@@ -59,13 +59,17 @@ export const PLACES = [
     stop: { at: [9.6, 9.4], y: 2.6, look: [1.6, 1.4, 5] },
     tall: { at: [10.7, 7.6], y: 2.8, look: [1.6, 1.5, 5] },
   },
-  { id: 'workshop', sign: [-22, 6.6, -28], map: [-31, -27], stop: { at: [-13.4, -25.2], y: 2.4, look: [-22, 1.8, -28] } },
+  {
+    id: 'workshop',
+    sign: [-22, 6.6, -28],
+    map: [-31, -27],
+    stop: { at: [-13.4, -25.2], y: 2.4, look: [-22, 1.8, -28] },
+  },
   {
     id: 'moon',
     sign: [-25, 5, -52],
     map: [-33.5, -52],
     stop: { at: [-23.4, -41.4], y: 3, look: [-25.2, 0.7, -52] },
-    ready: true,
   },
   { id: 'tomorrow', sign: [3, 7.4, -58], map: [12.5, -58], stop: { at: [2, -43.4], y: 2.6, look: [2.6, 2.2, -57] } },
   {
@@ -233,120 +237,25 @@ function bridge(k, x, z, rot, length) {
   k.add(m);
 }
 
-const DECOR = {
-  waters(k) {
-    k.river(
-      [
-        [-130, 0],
-        [-52, 1],
-        [-39, 3.6],
-        [-31, 0.4],
-        [-27.5, -8],
-        [-32, -17],
-        [-46, -23],
-        [-130, -36],
-      ],
-      { w: 1.5, op: 0.8 },
-    );
-    k.basin(-27.5, 14.5, 3.6, { h: 0.5, fill: 0.9 });
-    k.lantern(-32.6, 10.4, { s: 1.1 });
-    const rain = k.drops(22, { k: 1.1 });
-    return t => {
-      for (let i = 0; i < 22; i++) {
-        const u = (t * 0.16 + hash(i, 2)) % 1;
-        rain.set(
-          i,
-          -27.5 + (hash(i) - 0.5) * 5.2,
-          0.5 + 5.5 * (1 - u),
-          14.5 + (hash(i, 3) - 0.5) * 5.2,
-          0.11,
-          undefined,
-          Math.min(1, u * 5),
-        );
-      }
-    };
-  },
-  quay(k) {
-    const deck = new THREE.Mesh(
-      new THREE.BoxGeometry(1.7, 0.12, 6.4),
-      lineMat({ step: 0.3, k: 0.4, rim: 1.2, axis: V(0, 0, 1) }),
-    );
-    deck.position.set(24, 0.22, -17);
-    k.add(deck);
-    k.river(
-      [
-        [130, -30],
-        [46, -21],
-        [30, -19.6],
-        [27, -14],
-        [40, -8],
-        [130, 2],
-      ],
-      { w: 1.7, op: 0.55 },
-    );
-    for (const [x, z, seed] of [
-      [29.6, -24.4, 5],
-      [33.4, -13.4, 3],
-      [21, -25, 6],
-    ])
-      k.stone(x, z, 1.05, { seed });
-  },
-  stone(k) {
-    k.stone(1.6, 5.4, 2.5, { step: 0.075 });
-    for (const [x, z, seed] of [
-      [-2.8, 3.2, 1],
-      [-1.4, 9.2, 3],
-      [5.4, 9.4, 2],
-      [6, 3, 4],
-    ])
-      k.stone(x, z, 0.95, { seed });
-  },
-  workshop(k) {
-    pavilion(k, -22, -28, 1.05, 0.45);
-    k.stone(-17, -23.4, 1.1, { seed: 7 });
-    k.stone(-15, -29.4, 1.1, { seed: 7, ghost: true, ring: false });
-    const crystal = k.crystal(-26.6, 1.2, -23.6, { s: 0.6 });
-    return t => (crystal.rotation.y = t * 0.2);
-  },
-  tomorrow(k) {
-    const z = -56;
-    k.gate(2, z + 7, { rot: Math.PI / 2, w: 4, h: 4.2, ghost: true, curtain: 0 });
-    k.stone(-3.5, z - 3, 3, { seed: 5, ghost: true, ring: false, step: 0.16 });
-    k.crystal(9, 3.2, z - 1, { s: 1.5, floors: 4, ghost: true }).open(1);
-    for (const x of [0.6, 3, 5.4])
-      k.river(
-        [
-          [x, z + 4],
-          [x - 1, z - 3],
-          [x + 1, z - 12],
-        ],
-        { w: 0.5, ghost: true },
-      );
-  },
-  hill(k) {
-    k.stone(20, 29, 4.6, { seed: 8, flat: 0.5, step: 0.11 });
-    const star = i => {
-      const [a, r] = [hash(i) * 6.283, Math.sqrt(hash(i, 2)) * 4.6];
-      return [20 + Math.cos(a) * r, 4 + 2.8 * hash(i, 3), 29 + Math.sin(a) * r, 0.6 + hash(i, 5)];
-    };
-    k.points(240, star, { size: 0.1, op: 0.95, color: '#cfeedd' });
-  },
-};
-
-/** Build what is common to the whole garden. Returns its `update`. */
+/** Build what is common to the whole garden. */
 export function buildLand(garden) {
   const k = garden.zone('land');
-  for (const [line, n, size] of WAYS) {
+  // The stones of the paths, in three bands: only those in the picture are drawn.
+  const flat = WAYS.flatMap(([line, n, size]) => {
     const path = curve(line.map(([x, z]) => V(x, 0, z)));
-    k.steps(
-      Array.from({ length: n }, (_, i) => {
-        const p = path.getPointAt(i / (n - 1));
-        const d = path.getTangentAt(i / (n - 1));
-        const off = i % 2 ? 0.2 : -0.2;
-        return { x: p.x + d.z * off, z: p.z - d.x * off, r: size * (0.86 + 0.3 * hash(i, n)) };
-      }),
-    );
-  }
+    return Array.from({ length: n }, (_, i) => {
+      const p = path.getPointAt(i / (n - 1));
+      const d = path.getTangentAt(i / (n - 1));
+      const off = i % 2 ? 0.2 : -0.2;
+      return { x: p.x + d.z * off, z: p.z - d.x * off, r: size * (0.86 + 0.3 * hash(i, n)) };
+    });
+  });
+  for (const [from, to] of [
+    [-99, -24],
+    [-24, 6],
+    [6, 99],
+  ])
+    k.steps(flat.filter(({ z }) => z >= from && z < to));
   // The river, from the gate to the lanterns.
   k.river(
     [
@@ -362,7 +271,7 @@ export function buildLand(garden) {
     { w: 2.3, op: 0.9 },
   );
   bridge(k, -7.2, 19.1, 0.24, 5);
-  for (const [x, z, r, seed] of [
+  k.stones([
     [-46, -40, 5, 2],
     [42, -46, 6, 4],
     [-44, 34, 4.4, 1],
@@ -371,21 +280,10 @@ export function buildLand(garden) {
     [27, -72, 6, 8],
     [38, 44, 3.4, 5],
     [-52, -8, 4, 7],
-  ])
-    k.stone(x, z, r, { seed, ring: false });
+  ]);
   k.points(700, (i, r) => [(r() - 0.5) * 100, 0.3 + r() * 9, 40 - r() * 104, 0.3 + r() * r() * 1.4], {
     size: 0.05,
     op: 0.3,
     move: 0.35,
   });
-  const lives = PLACES.filter(p => DECOR[p.id] && !p.ready).map(p => {
-    const zone = garden.zone(p.id);
-    return { place: p, zone: zone.into, live: DECOR[p.id](zone) };
-  });
-  return (t, seen) => {
-    for (const { place, zone, live } of lives) {
-      zone.visible = seen(place);
-      if (zone.visible) live?.(t);
-    }
-  };
 }

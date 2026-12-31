@@ -88,6 +88,9 @@ export function weave(streams) {
 /** The numbers of `LoadBalancingAlgorithms`, in `command.proto`. */
 export const ALGORITHMS = ['ROUND_ROBIN', 'RANDOM', 'LEAST_LOADED', 'POWER_OF_TWO', 'HRW', 'MAGLEV'];
 
+/** One bit for each backend that is lit. */
+const mask = lit => lit.reduce((bits, on, i) => bits | (on ? 1 << i : 0), 0);
+
 /** The balancing of Sōzu, over backends of these weights. */
 export const clearing = {
   start(algorithm, weights, seed = 1) {
@@ -97,11 +100,23 @@ export const clearing = {
   load: (backend, connections) => x.clearing_load(backend, connections),
   /** The backend of the client at `address`, among those `lit`, or null. */
   pick(lit, address) {
-    const mask = lit.reduce((bits, on, i) => bits | (on ? 1 << i : 0), 0);
     const number = address.split('.').reduce((n, part) => n * 256 + +part, 0);
-    const chosen = x.clearing_pick(mask, number);
+    const chosen = x.clearing_pick(mask(lit), number);
     return chosen < 0 ? null : chosen;
   },
+};
+
+/**
+ * The flows of a UDP listener. Each call takes the time, in milliseconds since
+ * `start`, and returns what the manager asks for (`events`: `['open', flow]`,
+ * `['sent']`, `['back', client]`, `['close', flow, why]`, `['drop', why]`) and
+ * the `flows` it holds: `{id, client, backend, left, talk}`.
+ */
+export const pond = {
+  start: ({ flows, backends, idle, responses }) => x.pond_new(flows, backends, idle, responses),
+  send: (client, lit, ms) => read(x.pond_send(client, mask(lit), ms)),
+  reply: (flow, ms) => read(x.pond_reply(flow, ms)),
+  tick: ms => read(x.pond_tick(ms)),
 };
 
 /** The storm of a seed: `right`, and `[what, lantern, bytes]` for each event. */

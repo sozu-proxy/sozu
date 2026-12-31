@@ -1,6 +1,6 @@
 //! What the garden runs of Sōzu itself, in WebAssembly: the parser and the
-//! converters of kawa, the balancing of `sozu-lib` and its HTTP/2 scheduler,
-//! taken from the files the proxy is built from.
+//! converters of kawa, the balancing of `sozu-lib`, its HTTP/2 scheduler and its
+//! UDP manager, taken from the files the proxy is built from.
 //!
 //! A page and a module share bytes only: JavaScript writes at [`input`], calls
 //! a function, and reads its answer, JSON, at [`output`]. The number returned is
@@ -12,6 +12,7 @@ macro_rules! trace {
 }
 
 mod clearing;
+mod pond;
 mod river;
 mod storm;
 mod weave;
@@ -21,8 +22,16 @@ mod weave;
 #[path = "../../../crates/lib/src/load_balancing.rs"]
 mod load_balancing;
 
-// That file names three things of the proxy, which are given here: the crate
-// `sozu_command`, `crate::sozu_command` and `crate::backends`.
+/// The UDP manager, whole: it does no input nor output.
+#[allow(dead_code, unused_imports)]
+#[path = "../../../crates/lib/src/protocol/udp/mod.rs"]
+mod udp;
+mod protocol {
+    pub(crate) use crate::udp;
+}
+
+// These files name a few things of the proxy, which are given here: the crate
+// `sozu_command`, `crate::sozu_command`, `crate::backends` and `crate::server`.
 extern crate self as sozu_command;
 
 /// What `load_balancing.rs` reads of a backend, and nothing else: the real one
@@ -52,6 +61,21 @@ mod backends {
 
 pub mod config {
     pub const DEFAULT_SHARD_MIN_BACKENDS: u32 = 8;
+    pub const DEFAULT_SUBNET_IPV4_PREFIX: u32 = 32;
+    pub const DEFAULT_SUBNET_IPV6_PREFIX: u32 = 128;
+}
+
+pub mod state {
+    pub type ClusterId = String;
+}
+
+mod server {
+    use std::net::IpAddr;
+
+    /// The key of the limit of flows per subnet, which the garden does not set.
+    pub fn subnet_key(address: &IpAddr, _ipv4: u32, _ipv6: u32) -> IpAddr {
+        *address
+    }
 }
 
 pub mod logging {

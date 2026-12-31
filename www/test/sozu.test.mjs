@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
-import { ALGORITHMS, clearing, firstWrong, open, readMessage, storm, weave } from '../js/sozu.js';
+import { ALGORITHMS, clearing, firstWrong, open, pond, readMessage, storm, weave } from '../js/sozu.js';
 
 await open(await readFile(process.env.GARDEN_WASM ?? new URL('../lib/garden.wasm', import.meta.url)));
 
@@ -94,4 +94,39 @@ test('the licences name every crate of the module', async () => {
     if (others.includes(name)) continue;
     assert.ok(texts.includes(name === 'kawa' ? '\nkawa ' : `\n${name} ${version}\n`), `${name} ${version}`);
   }
+});
+
+test('the pond opens a flow for each client, and closes it', () => {
+  const all = [true, true, true];
+  const kinds = ({ events }) => events.map(([kind]) => kind);
+  pond.start({ flows: 3, backends: 3, idle: 5, responses: 0 });
+  const first = pond.send(1, all, 0);
+  assert.equal(first.flows.length, 1);
+  const { id, backend, talk } = first.flows[0];
+  assert.equal(talk, false, 'one datagram is not a conversation');
+  assert.equal(pond.reply(id, 100).flows.length, 1);
+  // The same client keeps its flow, and its backend.
+  const again = pond.send(1, all, 200);
+  assert.deepEqual(
+    again.flows.map(f => [f.id, f.backend, f.talk]),
+    [[id, backend, true]],
+  );
+  // Silence ends it, and nothing else does.
+  assert.equal(pond.tick(5100).flows.length, 1);
+  assert.equal(pond.tick(5300).flows.length, 0);
+
+  pond.start({ flows: 3, backends: 3, idle: 5, responses: 1 });
+  const [only] = pond.send(1, all, 0).flows;
+  assert.equal(pond.reply(only.id, 50).flows.length, 0, 'one response was all it waited for');
+
+  pond.start({ flows: 3, backends: 3, idle: 5, responses: 0 });
+  for (let client = 1; client <= 3; client++) pond.send(client, all, client);
+  const full = pond.send(4, all, 10);
+  assert.equal(full.flows.length, 3, 'the table never holds more than its size');
+  assert.ok(kinds(full).length > 0);
+  assert.equal(
+    pond.send(5, [false, false, false], 20).flows.some(f => f.client === 5),
+    false,
+    'no backend, no flow',
+  );
 });

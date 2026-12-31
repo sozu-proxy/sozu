@@ -571,6 +571,25 @@ select {
   grid-template-columns: repeat(5, 1fr);
   gap: 6px;
 }
+.lamps.four {
+  grid-template-columns: repeat(4, 1fr);
+}
+.shelves {
+  display: grid;
+  grid-template-columns: auto repeat(4, 1fr);
+  align-items: center;
+  gap: 6px;
+  color: var(--soft);
+}
+.part small {
+  display: block;
+  color: var(--mute);
+}
+.four .lamp,
+.shelves .lamp {
+  grid-template-columns: auto;
+  justify-content: center;
+}
 .lamps > div {
   display: grid;
   gap: 6px;
@@ -666,6 +685,12 @@ select {
 .places small {
   margin-left: auto;
   color: var(--mute);
+}
+.cert {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  align-items: center;
+  gap: 8px;
 }
 .trace {
   display: grid;
@@ -765,9 +790,14 @@ dialog > header button {
   place-items: center;
 }
 dialog form,
-dialog .stack {
+.stack {
   display: grid;
   gap: 14px;
+}
+.where {
+  margin: 6px 0 10px;
+  font-weight: 500;
+  color: var(--ivory);
 }
 .features li {
   padding: 14px 0;
@@ -798,6 +828,9 @@ dialog .stack {
   font-size: 14px;
   color: var(--aqua);
 }
+.features button {
+  margin-top: 10px;
+}
 .features a {
   display: inline-block;
   margin-top: 6px;
@@ -817,6 +850,10 @@ pre.sent {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   color: var(--mute);
+}
+pre.sent span {
+  display: inline-block;
+  max-width: 100%;
 }
 mark {
   background: #cfeedd26;

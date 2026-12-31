@@ -3,7 +3,7 @@
 // are those of a real Sōzu, headers included.
 import { REQUEST_ID, provenance } from './request.js';
 
-export const REDIRECTS = {
+const REDIRECTS = {
   permanent: '301 Moved Permanently',
   found: '302 Found',
   permanent_redirect: '308 Permanent Redirect',

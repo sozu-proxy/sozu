@@ -17,7 +17,7 @@ const TEXT = [38, 14];
 const TERMINAL = [50, 20];
 const MARGIN = 0.02;
 
-export const PANES = ['overview', 'clusters', 'backends', 'listeners', 'certs', 'h2', 'events'];
+const PANES = ['overview', 'clusters', 'backends', 'listeners', 'certs', 'h2', 'events'];
 const FRAME = 0.5; // seconds between two pictures of the recording
 
 const seenFrom = (far, up) => ({
