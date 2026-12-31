@@ -3581,6 +3581,8 @@ memory bound:
   memory pressure, and why they are not pooled. The charge is owned by the
   `ReplayCapture` newtype and released by its `impl Drop`, so it is released
   wherever the capture is, including the `Stream` simply being dropped.
+  `Stream::recycle` drops it with the request: an HTTP/2 connection can keep a
+  recycled slot for as long as it stays open.
   `doc/configure.md`'s "Capture budget" carries the operator-facing version.
 
 The copy belongs to the attempt that armed it: `Router::plan_connect` drops

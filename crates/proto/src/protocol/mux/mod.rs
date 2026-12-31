@@ -3302,7 +3302,7 @@ impl<
                 {
                     crate::protocol::mux::h2::record_metric(event);
                 }
-                stream.state = StreamState::Recycle;
+                stream.recycle();
             }
         }
     }
