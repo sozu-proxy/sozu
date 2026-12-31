@@ -2108,6 +2108,36 @@ fn connect_outcome<S: transport::Transport>(socket: &S) -> ConnectOutcome {
     }
 }
 
+/// Whether the first event of a dial carries an answer and its end: the backend
+/// took the connection, sent some bytes and closed it before Sōzu saw it open,
+/// as one that refuses work at once does.
+///
+/// Nothing is written to a connection that its peer closed, so the WRITABLE
+/// edge that marks a dial established does not count then. The bytes prove as
+/// much: a dial that failed holds none. Without any, the close is a failed dial,
+/// and the request goes to another backend.
+fn answered_and_closed_while_connecting<S: transport::Transport + std::fmt::Debug>(
+    client: &mut Connection<S>,
+) -> bool {
+    let event = client.readiness().event;
+    if !matches!(
+        client.position(),
+        Position::Client(_, _, BackendStatus::Connecting(_))
+    ) || !event.is_hup()
+        || event.is_error()
+        || !event.is_readable()
+    {
+        return false;
+    }
+    let socket = client.socket_handler_mut();
+    loop {
+        match socket.peek(&mut [0; 1]) {
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            peeked => return peeked.is_ok_and(|size| size > 0),
+        }
+    }
+}
+
 pub(super) fn remove_backend_stream(
     index: &mut InlineTokenMap<LinkedStreams>,
     token: Token,
@@ -3302,7 +3332,7 @@ impl<
                 {
                     crate::protocol::mux::h2::record_metric(event);
                 }
-                stream.state = StreamState::Recycle;
+                stream.recycle();
             }
         }
     }
@@ -3831,7 +3861,7 @@ impl<
                 // nothing to release. Emitting the release explicitly, under
                 // the same guard the charge uses, makes the pair hold however
                 // the status is reached rather than by accident.
-                connection.release_start_stream_charge(context);
+                connection.release_start_stream_charge(stream_id, context);
                 proxy.borrow().remove_session(token);
                 return Err(BackendConnectionError::MaxSessionsMemory);
             }
@@ -4007,6 +4037,7 @@ impl<
                     // connection that has no input edge recorded and for
                     // every connection that is not idle in the pool.
                     let unsolicited = client.unsolicited_input();
+                    let answered_and_closed = answered_and_closed_while_connecting(client);
                     let readiness = client.readiness_mut();
                     if unsolicited == UnsolicitedInput::Closed {
                         // The probe read the EOF itself; record it the way a
@@ -4035,7 +4066,8 @@ impl<
                         client.drop_output();
                     }
 
-                    if client.readiness().filter_interest().is_writable() {
+                    let writable = client.readiness().filter_interest().is_writable();
+                    if writable || answered_and_closed {
                         let position = client.position_mut();
                         match position {
                             Position::Client(
@@ -4132,6 +4164,8 @@ impl<
                                 );
                             }
                         }
+                    }
+                    if writable {
                         let res = {
                             let context = &mut self.context;
                             let res = client.writable(context, EndpointServer(&mut self.frontend));
@@ -6647,6 +6681,36 @@ mod tests {
             }
             assert_eq!(backend.borrow().active_connections, 0, "fits: {fits}");
         }
+    }
+
+    /// The session of an upgrade whose backend connection cannot carry a tunnel
+    /// ends without a pipe, and that connection is given back as the others are.
+    ///
+    /// TO SEE THIS RED: in `Pipe::from_mux`
+    /// (`crates/proto/src/protocol/pipe.rs`), keep the linked connection whatever
+    /// its status.
+    #[test]
+    fn an_upgrade_that_gets_no_pipe_gives_its_backend_back() {
+        use crate::protocol::pipe::{Pipe, UpgradeError};
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 4096)));
+        let (mut mux, _client) = h1_mux_with_idle_stream(&pool, Duration::from_secs(60));
+        // `Connecting`, as a dial starts.
+        let (connection, _peer) = test_backend_connection(&mut mux, Duration::from_secs(30));
+        let Position::Client(_, backend_id, _) = connection.position() else {
+            unreachable!("new_h1_client builds a client connection")
+        };
+        let backend = mux.backend_registry.handle(backend_id).cloned();
+        let backend = backend.expect("test_backend_connection mints its id");
+        assert_eq!(backend.borrow_mut().inc_connections(), Some(1));
+        mux.router.backends.insert(Token(1), connection);
+        mux.context.link_stream(0, Token(1));
+
+        let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+            Rc::new(RefCell::new(RemoveOnlyProxy));
+        let pipe = Pipe::<_, _, MioStream>::from_mux(mux, Protocol::HTTP, &proxy);
+        assert!(matches!(pipe, Err(UpgradeError::BackendGone)));
+        assert_eq!(backend.borrow().active_connections, 0);
     }
 
     /// A TLS frontend whose final GOAWAY carries an error code and leaves a
@@ -16004,6 +16068,86 @@ mod tests {
             "the request's StreamsStarted charge must be paid back by a StreamsEnded \
              once the session is closed"
         );
+    }
+
+    /// A backend that refuses work takes the connection, sends its answer and
+    /// closes, all before the worker looks: the first event of the dial carries
+    /// the three. It was connected, and it answered: the client gets the answer,
+    /// and the counters of the backend say so. It used to count as a failed dial,
+    /// and the backend was avoided as one that does not listen. A backend that
+    /// closes without a byte still fails its dial, and so does one that resets.
+    ///
+    /// TO SEE THIS RED: have `answered_and_closed_while_connecting` answer `false`,
+    /// and the first case is a failed dial; or not look at the bytes, and the
+    /// second is a success; or at the error, and the third is.
+    #[test]
+    fn a_backend_that_answers_and_closes_in_its_first_event_was_connected() {
+        use std::io::Write;
+
+        use crate::transport::Transport;
+
+        const ANSWER: &[u8] = b"HTTP/1.1 503 Busy\r\nContent-Length: 4\r\n\r\nbusy";
+        const BACKEND: Token = Token(1);
+
+        for (answer, error, connected) in [
+            (ANSWER, Ready::EMPTY, true),
+            (b"".as_slice(), Ready::EMPTY, false),
+            (ANSWER, Ready::ERROR, false),
+        ] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, mut client) = h1_mux_with_idle_stream(&pool, Duration::from_secs(60));
+            let (mut connection, mut peer) =
+                test_backend_connection(&mut mux, Duration::from_secs(30));
+            let Position::Client(_, backend_id, _) = connection.position() else {
+                unreachable!("new_h1_client builds a client connection")
+            };
+            let backend = mux.backend_registry.handle(backend_id).cloned();
+            let backend = backend.expect("test_backend_connection mints its id");
+            assert_eq!(backend.borrow_mut().inc_connections(), Some(1));
+            assert!(connection.start_stream(0, &mut mux.context));
+            peer.write_all(answer).expect("the backend answers");
+            drop(peer);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while connection.socket_handler_mut().peek(&mut [0; 1]).is_err() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the end of the backend must come"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            connection.readiness_mut().event =
+                Ready::READABLE | Ready::WRITABLE | Ready::HUP | error;
+            mux.router.backends.insert(BACKEND, connection);
+            mux.context.link_stream(0, BACKEND);
+            mux.context.streams[0].front.parsing_phase = kawa::ParsingPhase::Terminated;
+            // This test has no router to give the request of a failed dial to.
+            mux.context.streams[0].front.consumed = !connected;
+            mux.context.streams[0].metrics.mark_request_start();
+            mux.frontend.readiness_mut().event = Ready::EMPTY;
+
+            let proxy: Rc<RefCell<dyn L7Proxy<SessionTcpStream>>> =
+                Rc::new(RefCell::new(RemoveOnlyProxy));
+            mux.ready(
+                Rc::new(RefCell::new(NoDialSession)),
+                proxy.clone(),
+                &mut SessionMetrics::new(None),
+            );
+            let case = format!("{answer:?} {error:?}");
+            assert_eq!(backend.borrow().failures == 0, connected, "{case}");
+            if connected {
+                let (received, _) = drain_peer(&mut client, b"busy");
+                assert!(received.ends_with(b"busy"), "{case}: {received:?}");
+            }
+            mux.close(proxy, &mut SessionMetrics::new(None));
+            assert_eq!(
+                (
+                    backend.borrow().active_connections,
+                    backend.borrow().active_requests
+                ),
+                (0, 0),
+                "{case}"
+            );
+        }
     }
 
     /// A request whose head does not fit in the buffer is answered as soon as

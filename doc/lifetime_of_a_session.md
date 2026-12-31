@@ -200,6 +200,13 @@ the reactivated socket registered under a token the slab no longer knows, and
 `Worker::ready` silently drops an event whose token has no slab entry.
 `Worker::reserve_listen_token` (`crates/proto/src/server.rs`) holds this invariant.
 
+The flows of a UDP listener have slots there too, one for each upstream socket,
+from its opening to the end of the flow (`SessionManager::insert_flow_slot` and
+`SessionManager::remove_flow_slot`). They are charged to neither of the two
+either: `max_flows` bounds them, and anyone can open one with a single datagram
+from an address that nothing proves. Charged to the gate, they would close it to
+the clients of HTTP and TCP.
+
 In `Worker::notify_activate_listener` (`crates/proto/src/server.rs`), a repeated activation
 of a live HTTP, HTTPS, or TCP listener acknowledges the request and leaves the
 socket's backlog to normal readiness handling. A newly activated stream
@@ -398,8 +405,8 @@ count cannot be below.
 That reopening has a blind spot, because nothing else reopens the gate: a gate
 closed while no counted session is alive has no session left to close. The slab
 test of `check_limits` (`10 + 2 * max_connections` entries) counts every slab
-entry but the listener slots, UDP flows included, which take a slot without
-consulting it, and the buffer pool can run dry with no counted session left
+entry but the slots of listeners and of UDP flows, so also what is not a
+counted session, and the buffer pool can run dry with no counted session left
 to hand buffers back. Every turn,
 `Worker::handle_remaining_readiness` therefore calls
 `SessionManager::reopen_accept_gate`, whose first half
@@ -1145,12 +1152,20 @@ refused (at most 64 KiB) stays inside rustls: `Pipe::check_connections` counts
 flushes rustls on a WRITABLE edge that finds `backend_buffer` empty
 (`Pipe::flush_frontend_records`, then the same `check_connections` gate as any
 other drain), and `Pipe::backend_hup` keeps the session for the next WRITABLE
-edge instead of closing over those records. `Pipe::close` then queues the TLS
-`close_notify` and flushes it, and whatever rustls still held, with
-`drain_tls_close_notify` (`crates/proto/src/protocol/mux/shared.rs`, bounded to 16 empty
-writes), before `HttpsSession::close` shuts the write side down: a client sees
-`Ok(0)` and not an `UnexpectedEof`. A plaintext frontend has neither a
-`close_notify` nor records to flush, so `ws://` and TCP are unchanged.
+edge instead of closing over those records.
+
+A `wss://` tunnel with nothing left to carry (`Pipe::end`) then tells its client so:
+`Pipe::say_goodbye` queues the TLS `close_notify` and flushes it, before
+`HttpsSession::close` shuts the write side down. A client sees `Ok(0)` and not an
+`UnexpectedEof`. The last bytes of the backend can fill the client's socket, which then
+refuses the `close_notify`. The session waits for the next WRITABLE edge, and carries
+nothing more in the meantime. The timeouts of the tunnel run on and bound this wait. The
+access log line comes when the session closes, and is a success whatever ended the wait.
+A tunnel that Sōzu ends itself, at a timeout or a stop, does not wait: `Pipe::close`
+queues the `close_notify` and offers the socket what rustls holds, once
+(`drain_tls_close_notify`, `crates/proto/src/protocol/mux/shared.rs`, bounded to 16 empty
+writes). A plaintext frontend has neither a `close_notify` nor records to flush, so
+`ws://` and TCP make no call for it.
 
 Measured on the same rig as §6.7, `curl` through a TCP listener to the same
 backend, one connection per request. The `c086b456` column is the closing

@@ -185,10 +185,14 @@ pub struct Pipe<Front: transport::Transport, L: ListenerHandler, Back: transport
     pub container_backend_timeout: Option<TimeoutContainer>,
     pub container_frontend_timeout: Option<TimeoutContainer>,
     frontend_buffer: Checkout,
-    /// Set once `SessionState::close` has queued the frontend's TLS
-    /// `close_notify`: a second alert would corrupt the TLS stream
-    /// (`drain_tls_close_notify`, `crates/proto/src/protocol/mux/shared.rs`).
+    /// Set once the frontend's TLS `close_notify` is queued ([`Self::say_goodbye`], or
+    /// `SessionState::close` for a session that did not end by itself): a second alert
+    /// would corrupt the TLS stream (`drain_tls_close_notify`,
+    /// `crates/proto/src/protocol/mux/shared.rs`).
     close_notify_sent: bool,
+    /// Whether nothing is left to carry ([`Self::end`]). The session may still wait for
+    /// its client to have room for the goodbye.
+    is_over: bool,
     /// Whether [`Self::log_request`] wrote the access log line: a session has one.
     is_logged: bool,
     pub frontend_readiness: Readiness,
@@ -295,6 +299,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
             container_frontend_timeout,
             frontend_buffer,
             close_notify_sent: false,
+            is_over: false,
             is_logged: false,
             frontend_readiness: Readiness {
                 interest: Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR,
@@ -356,12 +361,22 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         // `active_connections` reservation and its three backend gauges held.
         // Release them now, while the mux is whole and before any error below, each
         // of which ends the session. The connection of the upgrading stream is the
-        // one exception: it moves into the pipe, whose `close` releases it. An error
-        // below drops it unreleased, as no pipe takes it.
+        // one exception: it moves into the pipe, whose `close` releases it. One that
+        // no pipe can take is released with the others.
         let kept = match &handed {
             Ok((mux::StreamState::Linked(back_token), ..)) => Some(*back_token),
             _ => None,
-        };
+        }
+        .filter(|back_token| {
+            matches!(mux.frontend, mux::Connection::H1(_))
+                && mux.router.backends.get(back_token).is_some_and(|backend| {
+                    matches!(backend, mux::Connection::H1(_))
+                        && matches!(
+                            backend.position(),
+                            mux::Position::Client(_, _, mux::BackendStatus::Connected)
+                        )
+                })
+        });
         mux.release_backend_connections_except(kept, proxy);
 
         let (state, context, (frontend_buffer, backend_buffer)) = handed?;
@@ -637,6 +652,11 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         if std::mem::replace(&mut self.is_logged, true) {
             return;
         }
+        // Whatever ends the wait for a last `close_notify`, both sides had everything.
+        let (error, message) = match self.is_over {
+            true => (false, None),
+            false => (error, message),
+        };
         let listener = self.listener.borrow();
         let context = self.log_context();
         let endpoint = self.log_endpoint();
@@ -804,6 +824,53 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         );
     }
 
+    /// End the session, which has nothing left to carry. A session that fails, or whose
+    /// time is over, does not come here.
+    ///
+    /// A client over TLS is still owed a goodbye: `SessionState::ready` calls
+    /// [`Self::say_goodbye`] behind this, which logs the session once it closes.
+    fn end(&mut self, metrics: &SessionMetrics) -> SessionResult {
+        self.reset_readiness_for_close();
+        self.is_over = true;
+        if self.frontend.protocol() == TransportProtocol::Tcp {
+            self.log_request_success(metrics);
+        }
+        SessionResult::Close
+    }
+
+    /// Tell a client over TLS that the stream ends here, once: without a `close_notify`,
+    /// it cannot tell this end from a cut (RFC 8446 section 6.1). A client in the clear is
+    /// owed nothing.
+    ///
+    /// The last bytes of the backend can fill the socket, which then refuses the
+    /// `close_notify`. So the session waits until the client has read some of them. It
+    /// carries nothing more in the meantime, and its timeouts, which nothing resets any
+    /// more, bound the wait.
+    fn say_goodbye(&mut self, metrics: &SessionMetrics) -> SessionResult {
+        debug_assert!(self.is_over, "nothing may follow a close_notify");
+        if !self.close_notify_sent {
+            self.frontend.socket_close();
+            self.close_notify_sent = true;
+        }
+        self.reset_readiness_for_close();
+        if self.flush_frontend_records() != SocketResult::WouldBlock {
+            self.log_request_success(metrics);
+            return SessionResult::Close;
+        }
+        // The interest alone, as in `backend_hup`: the kernel gives the event once there is
+        // room.
+        self.frontend_readiness.interest = Ready::WRITABLE;
+        debug_assert!(
+            self.frontend.socket_wants_write(),
+            "a session without a record to write must close"
+        );
+        debug!(
+            "{} Pipe::say_goodbye: the client has no room for the close_notify, keeping alive until it has.",
+            log_context!(self)
+        );
+        SessionResult::Continue
+    }
+
     /// Wether the session should be kept open, depending on endpoints status
     /// and buffer usage (both in memory and in kernel)
     pub fn check_connections(&self) -> bool {
@@ -922,8 +989,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
                 self.backend_socket.is_none() || self.frontend_buffer.available_data() == 0,
                 "close branch entered with backend present but request bytes still queued"
             );
-            self.log_request_success(metrics);
-            SessionResult::Close
+            self.end(metrics)
         }
     }
 
@@ -974,10 +1040,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
                         self.log_request_error(metrics, "front socket write error");
                         SessionResult::Close
                     }
-                    SocketResult::Continue | SocketResult::Closed => {
-                        self.log_request_success(metrics);
-                        SessionResult::Close
-                    }
+                    SocketResult::Continue | SocketResult::Closed => self.end(metrics),
                 }
             }
         } else {
@@ -1050,9 +1113,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
             self.backend_readiness.arm_writable();
         }
         if !self.check_connections() {
-            self.reset_readiness_for_close();
-            self.log_request_success(metrics);
-            return SessionResult::Close;
+            return self.end(metrics);
         }
         SessionResult::Continue
     }
@@ -1145,9 +1206,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         }
 
         if !self.check_connections() {
-            self.reset_readiness_for_close();
-            self.log_request_success(metrics);
-            return SessionResult::Close;
+            return self.end(metrics);
         }
 
         match res {
@@ -1220,11 +1279,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
                     self.log_request_error(metrics, "front socket write error");
                     return SessionResult::Close;
                 }
-                SocketResult::Closed => {
-                    self.reset_readiness_for_close();
-                    self.log_request_success(metrics);
-                    return SessionResult::Close;
-                }
+                SocketResult::Closed => return self.end(metrics),
                 SocketResult::Continue => {}
             }
             self.backend_readiness.interest.insert(Ready::READABLE);
@@ -1233,9 +1288,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
             // (`check_connections`), and no later event is guaranteed to end
             // a half-closed session: run the gate every drain runs.
             if records_pending && !self.check_connections() {
-                self.reset_readiness_for_close();
-                self.log_request_success(metrics);
-                return SessionResult::Close;
+                return self.end(metrics);
             }
             return SessionResult::Continue;
         }
@@ -1286,9 +1339,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
             if !self.check_connections() {
                 metrics.bout += sz;
                 count!(names::backend::BYTES_OUT, sz as i64);
-                self.reset_readiness_for_close();
-                self.log_request_success(metrics);
-                return SessionResult::Close;
+                return self.end(metrics);
             }
         }
 
@@ -1311,11 +1362,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
                 self.log_request_error(metrics, "front socket write error");
                 return SessionResult::Close;
             }
-            SocketResult::Closed => {
-                self.reset_readiness_for_close();
-                self.log_request_success(metrics);
-                return SessionResult::Close;
-            }
+            SocketResult::Closed => return self.end(metrics),
             SocketResult::WouldBlock => {
                 self.frontend_readiness.event.remove(Ready::WRITABLE);
             }
@@ -1421,9 +1468,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
                 ConnectionStatus::WriteOpen | ConnectionStatus::Closed
             ) && !self.check_connections()
             {
-                self.reset_readiness_for_close();
-                self.log_request_success(metrics);
-                return SessionResult::Close;
+                return self.end(metrics);
             }
             return SessionResult::Continue;
         }
@@ -1439,9 +1484,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         );
 
         if !self.check_connections() {
-            self.reset_readiness_for_close();
-            self.log_request_success(metrics);
-            return SessionResult::Close;
+            return self.end(metrics);
         }
 
         debug!(
@@ -1531,9 +1574,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
                 };
 
                 if !self.check_connections() {
-                    self.reset_readiness_for_close();
-                    self.log_request_success(metrics);
-                    return SessionResult::Close;
+                    return self.end(metrics);
                 }
             }
 
@@ -1545,9 +1586,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
                 }
                 SocketResult::Closed => {
                     if !self.check_connections() {
-                        self.reset_readiness_for_close();
-                        self.log_request_success(metrics);
-                        return SessionResult::Close;
+                        return self.end(metrics);
                     }
                 }
                 SocketResult::WouldBlock => {
@@ -1656,9 +1695,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         }
 
         if !self.check_connections() {
-            self.reset_readiness_for_close();
-            self.log_request_success(metrics);
-            return SessionResult::Close;
+            return self.end(metrics);
         }
 
         match res {
@@ -1755,9 +1792,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
             if !self.check_connections() {
                 metrics.bout += sz;
                 count!(names::backend::BYTES_OUT, sz as i64);
-                self.reset_readiness_for_close();
-                self.log_request_success(metrics);
-                return SessionResult::Close;
+                return self.end(metrics);
             }
         }
 
@@ -1780,11 +1815,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
                 self.log_request_error(metrics, "splice front socket write error");
                 return SessionResult::Close;
             }
-            SocketResult::Closed => {
-                self.reset_readiness_for_close();
-                self.log_request_success(metrics);
-                return SessionResult::Close;
-            }
+            SocketResult::Closed => return self.end(metrics),
             SocketResult::WouldBlock => {
                 self.frontend_readiness.event.remove(Ready::WRITABLE);
             }
@@ -1841,9 +1872,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
                     ConnectionStatus::WriteOpen | ConnectionStatus::Closed
                 ) && !self.check_connections()
                 {
-                    self.reset_readiness_for_close();
-                    self.log_request_success(metrics);
-                    return SessionResult::Close;
+                    return self.end(metrics);
                 }
                 return SessionResult::Continue;
             }
@@ -1895,9 +1924,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         }
 
         if !self.check_connections() {
-            self.reset_readiness_for_close();
-            self.log_request_success(metrics);
-            return SessionResult::Close;
+            return self.end(metrics);
         }
 
         debug!(
@@ -2018,9 +2045,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
             };
 
             if !self.check_connections() {
-                self.reset_readiness_for_close();
-                self.log_request_success(metrics);
-                return SessionResult::Close;
+                return self.end(metrics);
             }
         }
 
@@ -2032,9 +2057,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
             }
             SocketResult::Closed => {
                 if !self.check_connections() {
-                    self.reset_readiness_for_close();
-                    self.log_request_success(metrics);
-                    return SessionResult::Close;
+                    return self.end(metrics);
                 }
             }
             SocketResult::WouldBlock => {
@@ -2073,17 +2096,9 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
             WebSocketContext::Tcp => EndpointRecord::Tcp,
         }
     }
-}
 
-impl<Front: transport::Transport, L: ListenerHandler, Back: transport::HttpStream>
-    SessionState<Back::Named> for Pipe<Front, L, Back>
-{
-    fn ready(
-        &mut self,
-        _session: Rc<RefCell<dyn crate::ProxySession>>,
-        _proxy: Rc<RefCell<dyn crate::L7Proxy<Back::Named>>>,
-        metrics: &mut SessionMetrics,
-    ) -> SessionResult {
+    /// Carry what there is to carry, in both directions, until an event is missing.
+    fn relay(&mut self, metrics: &mut SessionMetrics) -> SessionResult {
         let mut counter = 0;
 
         // A client that sends its last frame and half-closes can deliver both
@@ -2185,13 +2200,32 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::HttpStrea
             );
 
             incr!(names::http::INFINITE_LOOP_ERROR);
-            self.print_state(self.protocol_string());
+            self.dump_state(self.protocol_string());
             self.log_request(metrics, true, Some("session loop limit reached"));
 
             return SessionResult::Close;
         }
 
         SessionResult::Continue
+    }
+}
+
+impl<Front: transport::Transport, L: ListenerHandler, Back: transport::HttpStream>
+    SessionState<Back::Named> for Pipe<Front, L, Back>
+{
+    fn ready(
+        &mut self,
+        _session: Rc<RefCell<dyn crate::ProxySession>>,
+        _proxy: Rc<RefCell<dyn crate::L7Proxy<Back::Named>>>,
+        metrics: &mut SessionMetrics,
+    ) -> SessionResult {
+        if !self.is_over {
+            let result = self.relay(metrics);
+            if !self.is_over {
+                return result;
+            }
+        }
+        self.say_goodbye(metrics)
     }
 
     fn update_readiness(&mut self, token: Token, events: Ready) {
@@ -2266,15 +2300,14 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::HttpStrea
             );
         }
 
-        // The TLS teardown the session's own `close` expects from its state
-        // (`HttpsSession::close` in `crates/proto/src/https.rs` shuts the TCP write
-        // side right after): RFC 8446 section 6.1 wants a `close_notify`
-        // before it, and the alert and the records still inside rustls only
-        // leave through a flush, as the mux does on close. Bounded, because
-        // this runs inside the single-threaded event loop; whatever the
-        // kernel still refuses is reported. A plaintext frontend (TCP,
-        // `ws://`) has neither a close nor a record to flush, so this is a
-        // flag write for it.
+        // A tunnel that is over said goodbye already (`Self::say_goodbye`). This is
+        // for one that Sōzu ends itself, at a timeout or a stop, or that failed: it
+        // does not wait. `HttpsSession::close` (`crates/proto/src/https.rs`) shuts the
+        // TCP write side right after, so the `close_notify` and the records still
+        // inside rustls leave now, as the mux does on close. Bounded, because this
+        // runs inside the single-threaded event loop; whatever the kernel still
+        // refuses is reported. A plaintext frontend (TCP, `ws://`) has neither a
+        // close nor a record to flush, so this is a flag write for it.
         let (records_pending, drain_rounds) =
             drain_tls_close_notify(&mut self.frontend, &mut self.close_notify_sent);
         if records_pending {
@@ -4948,6 +4981,175 @@ mod tests {
             fixture.received, fixture.loaded,
             "every plaintext byte must reach the WSS client before the session closes"
         );
+    }
+
+    /// A tunnel over TLS between two connections held in memory, and its client.
+    struct WssInMemory {
+        pipe:
+            super::Pipe<crate::socket::FrontRustls<MemoryTransport>, TestListener, MemoryTransport>,
+        client: rustls::ClientConnection,
+        metrics: SessionMetrics,
+        _pool: Pool,
+    }
+
+    impl WssInMemory {
+        /// The socket of the client is full, and nothing else is left to write.
+        fn new() -> Self {
+            let (session, client) = crate::socket::rustls_read_tests::handshaken_pair();
+            let mut pool = Pool::with_capacity(2, 2, 4096);
+            let front = crate::socket::FrontRustls {
+                stream: MemoryTransport::default(),
+                session,
+                peer_disconnected: false,
+                peer_reset: false,
+                tls_fatal: false,
+                session_ulid: Ulid::generate(),
+                configured_peer: None,
+                recv_memory: crate::socket::RecvMemory::default(),
+                bytes_sent: 0,
+            };
+            let back = MemoryTransport::default();
+            let mut pipe = pipe_between(&mut pool, Protocol::HTTPS, front, back);
+            pipe.container_frontend_timeout = Some(TimeoutContainer::new(A_MINUTE, Token(0)));
+            pipe.container_backend_timeout = Some(TimeoutContainer::new(A_MINUTE, Token(1)));
+            pipe.update_readiness(Token(0), Ready::WRITABLE);
+            Self {
+                pipe,
+                client,
+                metrics: SessionMetrics::new(Some(Duration::ZERO)),
+                _pool: pool,
+            }
+        }
+
+        fn ready(&mut self, token: Token, event: Ready) -> SessionResult {
+            self.pipe.update_readiness(token, event);
+            let (session, proxy) = unused_handles();
+            self.pipe.ready(session, proxy, &mut self.metrics)
+        }
+
+        /// What the client reads once the session is closed: how many bytes, and whether
+        /// its stream ends with a `close_notify`.
+        fn received(mut self) -> (usize, bool) {
+            use std::io::Read;
+
+            SessionState::close(&mut self.pipe, unused_handles().1, &mut self.metrics);
+            let mut wire = self.pipe.frontend.stream.sent.as_slice();
+            while !wire.is_empty() {
+                self.client.read_tls(&mut wire).expect("a slice reads");
+                self.client.process_new_packets().expect("whole records");
+            }
+            self.client.read_tls(&mut wire).expect("the end");
+            let mut received = Vec::new();
+            let end = self.client.reader().read_to_end(&mut received);
+            (received.len(), end.is_ok())
+        }
+    }
+
+    const A_MINUTE: Duration = Duration::from_secs(60);
+
+    /// The last bytes of a tunnel over TLS leave no room for its `close_notify`. The session
+    /// waits for the client to read, whoever ends the tunnel, and carries nothing more. Its
+    /// client then knows that it has everything.
+    ///
+    /// To SEE THIS RED: return `SessionResult::Close` from every arm of `Pipe::say_goodbye`.
+    /// The client then reads `UnexpectedEof`.
+    #[test]
+    fn a_client_without_room_for_the_goodbye_gets_it_once_it_has_read() {
+        let [client, backend] = [Token(0), Token(1)];
+        let ends = [
+            (client, Ready::HUP),
+            (client, Ready::READABLE),
+            (client, Ready::READABLE | Ready::HUP),
+            (backend, Ready::HUP),
+            (backend, Ready::READABLE),
+            (backend, Ready::READABLE | Ready::HUP),
+        ];
+        let access_logs = || crate::socket::tests::proxy_count(names::access_logs::COUNT);
+        for (token, event) in ends {
+            for room in [0, 1, 23] {
+                let case = format!("{token:?} says {event:?}, with room for {room} bytes");
+                let logged = access_logs();
+                let mut tunnel = WssInMemory::new();
+                tunnel.pipe.frontend.stream.room = room;
+                match token == client {
+                    true => tunnel.pipe.frontend.stream.ended = true,
+                    false => tunnel.pipe.back_socket_mut().expect("a backend").ended = true,
+                }
+
+                assert_eq!(
+                    tunnel.ready(token, event),
+                    SessionResult::Continue,
+                    "{case}"
+                );
+
+                // The other side goes on, and nobody listens.
+                tunnel.pipe.frontend.stream.arrived = b"no record".to_vec();
+                let other = tunnel.pipe.back_socket_mut().expect("a backend");
+                other.arrived = b"too late".to_vec();
+                for token in [client, backend] {
+                    let late = Ready::READABLE | Ready::HUP;
+                    assert_eq!(tunnel.ready(token, late), SessionResult::Continue, "{case}");
+                }
+                assert_eq!(tunnel.metrics.backend_bin, 0, "{case}");
+                assert_eq!(access_logs(), logged, "{case}");
+
+                tunnel.pipe.frontend.stream.room = 100;
+                assert_eq!(
+                    tunnel.ready(client, Ready::WRITABLE),
+                    SessionResult::Close,
+                    "{case}"
+                );
+                assert_eq!(tunnel.received(), (0, true), "{case}");
+                assert_eq!(access_logs() - logged, 1, "{case}");
+            }
+        }
+        let loops = crate::socket::tests::proxy_count(names::http::INFINITE_LOOP_ERROR);
+        assert_eq!(loops, 0);
+    }
+
+    /// The deadlines of the tunnel bound that wait, and run since its last byte. A client
+    /// that is gone ends it at once. Either way the tunnel carried everything, and its line
+    /// of the access log is no error.
+    ///
+    /// To SEE THIS RED: delete the `match` of `Pipe::log_request`.
+    #[test]
+    fn a_client_that_never_reads_the_goodbye_keeps_the_session_until_its_deadline() {
+        fn deadlines(tunnel: &WssInMemory) -> [Option<std::time::Instant>; 2] {
+            let pipe = &tunnel.pipe;
+            [
+                &pipe.container_frontend_timeout,
+                &pipe.container_backend_timeout,
+            ]
+            .map(|timeout| timeout.as_ref().and_then(TimeoutContainer::deadline))
+        }
+
+        for ends in ["its deadline", "that of its backend", "a reset"] {
+            let output = crate::capture_test_logs(move || {
+                let mut tunnel = WssInMemory::new();
+                let armed = deadlines(&tunnel);
+                assert!(armed.iter().all(Option::is_some), "premise: both are armed");
+
+                let waits = tunnel.ready(Token(1), Ready::HUP);
+                assert_eq!(waits, SessionResult::Continue);
+                assert_eq!(deadlines(&tunnel), armed);
+
+                if ends == "a reset" {
+                    tunnel.pipe.frontend.stream.reset = true;
+                    let gone = tunnel.ready(Token(0), Ready::HUP | Ready::ERROR);
+                    assert_eq!(gone, SessionResult::Close);
+                } else {
+                    let token = Token(usize::from(ends != "its deadline"));
+                    let over = tunnel.pipe.timeout(token, &mut tunnel.metrics);
+                    assert_eq!(over, StateResult::CloseSession);
+                }
+                assert_eq!(tunnel.received(), (0, false));
+            });
+            let lines: Vec<&str> = output.lines().filter(|l| l.contains("ACCESS")).collect();
+            assert!(
+                matches!(lines[..], [line] if !line.contains("ERROR-ACCESS")),
+                "{lines:?}, when the wait ends with {ends}"
+            );
+        }
     }
 
     /// A frontend socket error ends a WebSocket session too, and that exit

@@ -4771,7 +4771,7 @@ impl ConnectionH2 {
                 stream.back.clear();
                 stream.back.storage.clear();
                 stream.metrics.reset();
-                stream.state = StreamState::Recycle;
+                stream.recycle();
             }
             self.remove_dead_stream(stream_id, global_stream_id);
         }
@@ -5420,7 +5420,7 @@ impl ConnectionH2 {
                 // `Self::reset_stream` recycles its slot itself. Retire the
                 // stream once its RST is flushed.
                 if stream.metrics.start.is_none() {
-                    let state = std::mem::replace(&mut stream.state, StreamState::Recycle);
+                    let state = stream.recycle();
                     return match state {
                         StreamState::Linked(token) => Some((stream_id, Some(token))),
                         _ => Some((stream_id, None)),
@@ -5507,7 +5507,7 @@ impl ConnectionH2 {
             server_rtt,
         );
         stream.metrics.reset();
-        let state = std::mem::replace(&mut stream.state, StreamState::Recycle);
+        let state = stream.recycle();
         let token = if let StreamState::Linked(token) = state {
             Some(token)
         } else {
@@ -5898,7 +5898,7 @@ impl ConnectionH2 {
                             server_rtt,
                         );
                         self.metric_events.extend(events.into_iter().flatten());
-                        stream.state = StreamState::Recycle;
+                        stream.recycle();
                     }
                 }
                 // Retire sid from streams/prioriser/stream_last_activity_at and
@@ -6935,6 +6935,14 @@ impl ConnectionH2 {
     /// connection with the fewest active streams).
     pub fn stream_count(&self) -> usize {
         self.stream_table.len()
+    }
+
+    /// Whether `stream` is one of the streams of this connection.
+    pub(super) fn carries(&self, stream: GlobalStreamId) -> bool {
+        self.stream_table
+            .streams()
+            .values()
+            .any(|&carried| carried == stream)
     }
 
     pub fn create_stream<L>(
@@ -8158,7 +8166,7 @@ impl ConnectionH2 {
                         server_rtt,
                     );
                     self.metric_events.extend(events.into_iter().flatten());
-                    stream.state = StreamState::Recycle;
+                    stream.recycle();
                 }
             }
             // Retire from streams/prioriser/stream_last_activity_at and
@@ -9119,7 +9127,7 @@ impl ConnectionH2 {
             // Recycled after the backend's `end_stream`, which writes
             // `Unlinked` over any state but `Recycle`: the slot leaves here
             // reusable however it was linked.
-            stream.state = StreamState::Recycle;
+            stream.recycle();
             // Post: what `Context::create_stream` assumes of a `Recycle`
             // slot — logged (`SessionMetrics::start` reset by the log) and
             // un-counted, the half the `Recycle` arm of
@@ -28036,6 +28044,37 @@ pub(super) mod tests {
         );
     }
 
+    /// A stream that ends while its connection is being dropped gives its charge
+    /// back, as the client side does when it writes the last byte of a response
+    /// between the failure of the backend and the sweep that removes it. That sweep
+    /// counts the streams that are still linked, and misses this one. A stream that
+    /// the connection does not carry owes nothing.
+    ///
+    /// TO SEE THIS RED: in `Connection::pre_end_stream_client_bookkeeping`
+    /// (`crates/proto/src/protocol/mux/connection.rs`), answer `false` for a
+    /// connection that is `Disconnecting`; or `true` whatever it carries.
+    #[test]
+    fn a_stream_that_ends_on_a_connection_being_dropped_gives_its_charge_back() {
+        let pool = make_pool_for_invariant_16();
+        let mut context = test_context(&pool);
+        let mut fixture = ledger_fixture(&pool);
+        let gids = open_streams(&mut fixture, &mut context, 2);
+        let elsewhere = context
+            .create_stream(Ulid::generate(), 65_535)
+            .expect("the test pool must hand out stream buffers");
+
+        fixture.connection.force_disconnect();
+        fixture.connection.end_stream(gids[0], &mut context);
+        assert_eq!(
+            reconcile(&context.backend_deltas),
+            (1, 0),
+            "one stream is left to the sweep"
+        );
+        fixture.connection.end_stream(elsewhere, &mut context);
+        assert_eq!(reconcile(&context.backend_deltas), (1, 0));
+        assert_eq!(settle(&mut fixture, &mut context), 1);
+    }
+
     /// A backend says how many streams it takes at once after the router gave
     /// its connection some: in its first SETTINGS, or later when it lowers the
     /// limit. The requests past that limit of which it has nothing go back to
@@ -28422,6 +28461,30 @@ pub(super) mod tests {
                 n + 1
             );
         }
+    }
+
+    /// A request sent on a pooled HTTP/1.1 connection keeps a copy of itself until
+    /// the backend answers. One that its client cancels before that lets the copy
+    /// go with its slot: every session of the worker shares the budget of these
+    /// copies, and this connection may stay open for hours without another request.
+    ///
+    /// TO SEE THIS RED: drop the call of `Stream::forget_upstream_replay` from
+    /// `Stream::recycle` (`crates/proto/src/protocol/mux/stream.rs`). The sweep of
+    /// `Stream::check_invariants` stops it as well.
+    #[test]
+    fn a_cancelled_request_lets_its_replay_copy_go() {
+        let (_pool, mut connection, _peer, mut context, mut router) = frontend_rst_fixture(4);
+        open_routed_frontend_stream(&mut connection, &mut context, 1, false);
+        context.streams[0].context.method = Some(crate::protocol::http::parser::Method::Get);
+        context.streams[0].arm_upstream_replay();
+        assert!(context.streams[0].retry_buffer.is_some(), "premise");
+
+        client_cancels(&mut connection, &mut context, &mut router, 1);
+
+        assert_eq!(context.streams[0].state, StreamState::Recycle);
+        assert!(context.streams[0].retry_buffer.is_none());
+        #[cfg(debug_assertions)]
+        context.streams[0].check_invariants();
     }
 
     /// A frontend connection whose pre-response cap has the floor `floor`,

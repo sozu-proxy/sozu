@@ -1563,13 +1563,17 @@ impl Worker {
         // The answer comes behind that end, where nobody reads.
         let left_midway = peer.left_midway(session.body);
         let is_answered = since.filter(|_| !left_midway);
+        // A pipe that carried everything waits until its client has room to be told so.
+        let has_carried_all = [RESPONDED, DRAINED].contains(&because);
         cx.record(Event::Closed { client, because });
         self.closed.push(Closed {
             client,
             was_pipe: since.is_some(),
             owes_a_pipe: !left_midway && !matches!(cause, Cause::Kill),
             handed: is_answered.map(|passed| passed.front_written),
-            tells_the_end: !holds_records && !gave_up && !matches!(session.state, State::Between),
+            tells_the_end: (has_carried_all || !holds_records)
+                && !gave_up
+                && !matches!(session.state, State::Between),
         });
     }
 

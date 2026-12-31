@@ -26,6 +26,12 @@
 
 - A timeout that elapses while the worker ends a turn of its event loop is served at once. The worker left it out of its next wait, so an idle worker served it up to one second late.
 
+<!-- changelog-slot:wss-goodbye-waits-for-room -->
+
+### Fixed
+
+- The client of a WebSocket over TLS (`wss://`) is always told that the tunnel ends, once it has read what came before. When the last bytes filled its connection, Sōzu dropped the TLS `close_notify` behind them. The client had every byte, but it could not tell this end from a cut, and some libraries report an error (`UnexpectedEof`). The session now waits until the client has room for it, no longer than its timeouts allow. `ws://` and TCP are not concerned.
+
 <!-- changelog-slot:core-and-runtime-crates -->
 
 ### Changed
@@ -302,6 +308,15 @@
 - A connection to an HTTP/2 backend that sent `GOAWAY` closes once its last response has come. When the backend waited for Sōzu to close it, the connection stayed open, without any use, for as long as its client.
 - An HTTP/2 connection that has used its 2^30 stream ids does the same, and its last requests leave the count of requests in flight of its backend. They stayed in it for ever, so a load balancing that reads this count gave that backend less than its share.
 
+<!-- changelog-slot:backend-accounting -->
+
+### Fixed
+
+- A backend that takes a connection, answers and closes it before the worker looks, as one that is too busy does with a `503`, no longer counts as one that refuses its connections. Its answer reached the client, but each one added a failure to the backend, which was then avoided and could be marked down. When it answered `101`, its count of connections and the gauges `backend.connections`, `backend.pool.size` and `connections_per_backend` kept one more for ever.
+- A request that ends while its HTTP/2 backend connection is being dropped after a protocol error leaves the count of requests in flight of that backend. It stayed there for ever, so a load balancing that reads this count gave that backend less than its share.
+- A request over HTTP/2 that its client cancels before the backend answers gives back the copy kept to send it again. The connection held that copy until its next request, and the 512 copies of a worker (`backend.retry.captures_armed`) are shared by all its connections.
+- The tags of a removed HTTP or HTTPS frontend are forgotten when a broader frontend in `PRE` or `POST` position, `*` for example, still serves its hostname. A worker kept them, for each hostname that came and went. The ones of a frontend in `PRE` or `POST` position whose hostname is a regex are no longer dropped while another of its paths is served. An HTTPS frontend that is refused no longer replaces the tags of the one in place.
+
 <!-- changelog-slot:log-filters -->
 
 ### Fixed
@@ -360,6 +375,18 @@
 ### Fixed
 
 - An HTTP/1.1 client that is slow to take a long interim head, such as a `103 Early Hints`, gets the response that its HTTP/2 backend sends right behind it, whatever its length. The two had to fit in one buffer together (`buffer_size`, 16,393 octets by default). When they did not, the client lost the response: its connection closed behind the interim head, or it got a 502.
+
+<!-- changelog-slot:udp-flows-and-accept-gate -->
+
+### Security
+
+- The flows of the UDP listeners no longer keep a worker from accepting HTTP, HTTPS and TCP connections. Each flow took one of the places that the worker keeps for connections, `10 + 2 * max_connections`, and once they were all taken it refused every new connection until flows ended. A flow takes one datagram, whose source address can be forged. Three UDP listeners with the default `max_flows` were enough, and so was one with a `max_flows` larger than that number, or fewer flows on a worker that already served connections. A flow now takes none of these places.
+
+  Releases 2.1.0 to 2.3.8 are affected. Without the upgrade, set `max_flows` on every UDP listener, so that their sum stays well below `2 * max_connections`.
+
+### Changed
+
+- `slab.usage_percent` and `slab.accept_threshold_percent` leave out the UDP flows, as they do the listeners. An alert on them no longer says that a worker is short of room because of its flows: read `udp.active_flows`, against the sum of `max_flows`. Flows and connections still share the file descriptors: [A full UDP flow table](doc/configure.md#a-full-udp-flow-table) says how many a worker needs.
 
 <!-- changelog-slot:served-client-that-leaves -->
 

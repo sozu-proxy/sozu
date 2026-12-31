@@ -5,7 +5,7 @@
 //! # What must hold
 //!
 //! 1. The sessions the worker counts are the ones that are open, never more
-//!    than `max_connections`, and listeners take none of the room.
+//!    than `max_connections`, and listeners and UDP flows take none of the room.
 //! 2. A connection the worker accepted gets its session in the same turn, as
 //!    long as the worker has what a session takes. When it has not, the
 //!    connection is refused, or waits for a later turn, `accept_queue_timeout`
@@ -181,7 +181,8 @@ enum Action {
     Answer,
     /// A backend closes a connection to the worker, or all of them.
     LoseBackend,
-    /// A UDP flow starts or ends: it takes a slab slot and is no connection.
+    /// UDP flows start or end: they take slab slots, and none of the room that
+    /// connections have.
     Flow,
     /// Descriptors run out, or what `epoll` can watch, or the pool lends less
     /// than it said, or a client gives up before it is accepted.
@@ -549,7 +550,7 @@ struct Worker {
     /// The pool does not lend the next session the buffers it said it had.
     next_buffers_fail: bool,
     udp_listener: Token,
-    flows: Vec<usize>,
+    flows: Vec<Token>,
     closed: Rc<RefCell<Vec<Id>>>,
 
     // What happens outside.
@@ -611,10 +612,10 @@ impl Worker {
 
     // ── What the operator reads in the documentation ─────────────────────
 
-    /// The slab slots that are not listeners.
+    /// The slab slots that are not those of listeners nor of UDP flows.
     fn slots(&self) -> usize {
         let sessions: usize = self.served().map(|(_, s)| s.slots()).sum();
-        SYSTEM_SLOTS + self.flows.len() + sessions
+        SYSTEM_SLOTS + sessions
     }
 
     /// Whether one more session fits, under every cap.
@@ -1223,14 +1224,22 @@ impl Worker {
         self.dial(client, cluster, promise, cx);
     }
 
-    /// A session connects to a backend: a second slab slot, that holds the
-    /// same session.
+    /// A session connects to a backend: one more slab slot, that holds the same
+    /// session.
     fn dial(&mut self, client: Id, cluster: usize, promise: &mut Promise, cx: &mut Cx<'_, Self>) {
+        let http2_backend = self.http2_backends[cluster];
         let session = self.session(client).expect("a session");
-        if session.backends.iter().any(|b| b.cluster == cluster) {
+        let http2 = session.stage != Stage::Tcp && http2_backend;
+        // An HTTP/1.1 backend takes one request at a time: each stream of an
+        // HTTP/2 client may need a connection of its own.
+        let useful = match session.stage {
+            Stage::Http2 { open, .. } if !http2 => open.max(1),
+            _ => 1,
+        };
+        let to_the_cluster = |backend: &&Backend| backend.cluster == cluster;
+        if session.backends.iter().filter(to_the_cluster).count() >= useful {
             return;
         }
-        let http2 = session.stage != Stage::Tcp && self.http2_backends[cluster];
         if http2 && !self.take_buffers(client, 1, promise, cx) {
             // The client gets a 503.
             return;
@@ -1931,8 +1940,8 @@ impl Worker {
                     let burst = 1 + cx.rng().below(2 * self.settings.max_connections as u64);
                     let mut sessions = self.sessions.borrow_mut();
                     for _ in 0..burst {
-                        let listener = Rc::clone(&sessions.slab[self.udp_listener.0]);
-                        self.flows.push(sessions.slab.insert(listener));
+                        let flow = sessions.insert_flow_slot(self.udp_listener);
+                        self.flows.push(flow.expect("the UDP listener has a slot"));
                     }
                 } else {
                     self.end_flows();
@@ -2008,8 +2017,8 @@ impl Worker {
     }
 
     fn end_flows(&mut self) {
-        for key in std::mem::take(&mut self.flows) {
-            self.sessions.borrow_mut().slab.remove(key);
+        for flow in std::mem::take(&mut self.flows) {
+            assert!(self.sessions.borrow_mut().remove_flow_slot(flow));
         }
     }
 
@@ -2452,6 +2461,11 @@ impl Model for Worker {
             sessions.listener_slots(),
             1 + self.listeners.len(),
             "the slab slots of listeners"
+        );
+        assert_eq!(
+            sessions.flow_slots(),
+            self.flows.len(),
+            "the slab slots of UDP flows"
         );
         assert_eq!(
             self.admission.queued(),

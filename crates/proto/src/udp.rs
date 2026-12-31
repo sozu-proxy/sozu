@@ -685,8 +685,8 @@ pub struct UdpProxy<N: UdpNetwork> {
     /// [`crate::load_balancing::DEFAULT_HASH_SEED`]).
     hash_seed: u64,
     /// Global `max_connections` (from `ServerConfig`). Used to clamp a UDP
-    /// listener's auto `max_flows` so a single listener cannot inflate the
-    /// shared `SessionManager` slab and starve HTTP/TCP.
+    /// listener's auto `max_flows`, so that a single listener cannot take most of
+    /// the file descriptors of the worker.
     max_connections: usize,
     /// Global `buffer_size` (from `ServerConfig`). Used to clamp a listener's
     /// `max_rx_datagram_size` so a hostile `AddUdpListener` cannot allocate a
@@ -1595,12 +1595,15 @@ const DEFAULT_AUTO_MAX_FLOWS: usize = 1024;
 /// flow). Falls back to a conservative constant when the limit can't be read.
 ///
 /// The auto derivation is clamped to `slab_headroom` (the global
-/// `max_connections`): every admitted flow consumes one shared `SessionManager`
-/// slab slot, so an unclamped ~70%-of-RLIMIT value on a host with a very large
-/// fd limit could try to inflate the slab to hundreds of thousands of entries
-/// and starve HTTP/TCP. An *explicitly configured* `max_flows` is honoured as-is
-/// (the operator opted in); only the auto value is capped. A `slab_headroom` of
-/// 0 (no connection budget configured) disables the clamp.
+/// `max_connections`): every admitted flow consumes one descriptor and one slot
+/// of the shared `SessionManager` slab, so an unclamped ~70%-of-RLIMIT value on a
+/// host with a very large fd limit could inflate the slab to hundreds of
+/// thousands of entries. These slots are not charged to the accept gate
+/// (`SessionManager::insert_flow_slot`). The descriptors are shared with HTTP and
+/// TCP, and the cap is that of one listener. An *explicitly configured*
+/// `max_flows` is honoured as-is (the operator opted in); only the auto value is
+/// capped. A `slab_headroom` of 0 (no connection budget configured) disables the
+/// clamp.
 fn effective_max_flows(configured: u32, slab_headroom: usize) -> usize {
     if configured != 0 {
         return configured as usize;
@@ -2041,41 +2044,35 @@ impl<N: UdpNetwork> UdpListenerSession<N> {
         // `update_readiness`. The flow-table cap (`max_flows`) already bounds
         // how many upstream sockets/slots can exist, so the slab cannot grow
         // unbounded here.
-        let upstream_token = {
-            let mut s = self.sessions.borrow_mut();
-            // The listener token indexes a slab slot this session does not
-            // own: `RemoveListener` frees it (`server.rs`'s `slab.try_remove`)
-            // without this session ever being told. A deactivate does NOT —
-            // it re-arms the slot with the inert `ListenSession` placeholder
-            // (`Worker::reserve_listen_token`) — so `RemoveListener` is the
-            // only path that empties the key under us. Indexing a freed key
-            // panics the whole worker, so read it fallibly and shed the flow
-            // instead — an upstream socket registered under a slot nothing
-            // can demux back is unusable anyway.
-            let Some(listener_session) = s.slab.get(self.listener_token.0).cloned() else {
-                drop(s);
-                error!(
-                    "{} listener token {:?} is no longer in the slab; shedding flow {}",
-                    log_context!(self),
-                    self.listener_token,
-                    flow
-                );
-                // No `udp.flows.shed`: that counter documents new flows
-                // dropped at the `max_flows` cap or under fd pressure
-                // (doc/configure.md), which this is not. Same choice as the
-                // registration-failure path just below, which also aborts
-                // without touching it. Like it, abort the flow the manager
-                // already counted so its `max_flows` slot frees now
-                // (FlowEvicted balances the gauge).
-                self.manager
-                    .borrow_mut()
-                    .abort_flow(flow, now, CloseReason::Aborted);
-                return;
-            };
-            let entry = s.slab.vacant_entry();
-            let token = Token(entry.key());
-            entry.insert(listener_session);
-            token
+        //
+        // The listener token indexes a slab slot this session does not own:
+        // `RemoveListener` frees it (`SessionManager::remove_listener_slot`)
+        // without this session ever being told. A deactivate does NOT: it
+        // re-arms the slot with the inert `ListenSession` placeholder
+        // (`Worker::reserve_listen_token`), so `RemoveListener` is the only path
+        // that empties the key under us. The flow is then shed: an upstream
+        // socket registered under a slot nothing can demux back is unusable.
+        let flow_slot = self
+            .sessions
+            .borrow_mut()
+            .insert_flow_slot(self.listener_token);
+        let Some(upstream_token) = flow_slot else {
+            error!(
+                "{} listener token {:?} is no longer in the slab; shedding flow {}",
+                log_context!(self),
+                self.listener_token,
+                flow
+            );
+            // No `udp.flows.shed`: that counter documents new flows dropped at
+            // the `max_flows` cap or under fd pressure (doc/configure.md), which
+            // this is not. Same choice as the registration-failure path just
+            // below, which also aborts without touching it. Like it, abort the
+            // flow the manager already counted so its `max_flows` slot frees now
+            // (FlowEvicted balances the gauge).
+            self.manager
+                .borrow_mut()
+                .abort_flow(flow, now, CloseReason::Aborted);
+            return;
         };
         if let Err(e) = self.network.register_datagram(&mut socket, upstream_token) {
             error!(
@@ -2083,7 +2080,7 @@ impl<N: UdpNetwork> UdpListenerSession<N> {
                 log_context!(self),
                 e
             );
-            self.sessions.borrow_mut().slab.try_remove(upstream_token.0);
+            self.sessions.borrow_mut().remove_flow_slot(upstream_token);
             // The flow is Established in the manager but has no usable upstream
             // socket: abort it so its `max_flows` slot frees now (FlowEvicted
             // balances the gauge) rather than squatting until idle timeout.
@@ -2459,7 +2456,7 @@ impl<N: UdpNetwork> UdpListenerSession<N> {
             }
             self.upstream_to_flow.remove(&token);
             self.unread.forget_upstream(token);
-            self.sessions.borrow_mut().slab.try_remove(token.0);
+            self.sessions.borrow_mut().remove_flow_slot(token);
             // On close, all per-flow maps drop the flow together: neither
             // direction of the upstream-token map may still reference it.
             debug_assert!(
@@ -4258,8 +4255,58 @@ mod tests {
         }
     }
 
-    /// Whatever ends a flow, the backend it was given stops counting it.
-    /// Three clients hold a flow each over two backends, then one event of the
+    /// Anyone can open a UDP flow, and nothing proves the source address of a
+    /// datagram. So the flows of the UDP listeners must not close the accept gate
+    /// to the clients of the HTTP, HTTPS and TCP listeners, whatever their
+    /// number, and each gives its slab slot back when it ends.
+    ///
+    /// To SEE THIS RED: in `SessionManager::insert_flow_slot`, do not count the
+    /// slot in `flow_slots`. `check_limits` then answers that there is no room.
+    #[test]
+    fn udp_flows_leave_the_accept_gate_open() {
+        const CLUSTER: &str = "udp-accept-gate";
+
+        let (mut proxy, session) = loopback_listener_session();
+        route_to(
+            &mut proxy,
+            &session,
+            least_loaded_cluster(CLUSTER, Default::default()),
+        );
+        let _backend = add_loopback_backend(&session, CLUSTER, "backend-0");
+        let sessions = session.borrow().sessions.clone();
+        sessions.borrow_mut().max_connections = 1;
+        let gate = sessions.borrow().accept_slab_threshold();
+        let (slab_len, session_slots) = {
+            let sessions = sessions.borrow();
+            (sessions.slab.len(), sessions.session_slots())
+        };
+
+        let clients: Vec<_> = (0..gate).map(|_| loopback_client()).collect();
+        for client in &clients {
+            send_through(&session, client);
+        }
+
+        assert_eq!(
+            sessions.borrow().slab.len(),
+            slab_len + gate,
+            "precondition: each client holds a slab slot"
+        );
+        assert_eq!(sessions.borrow().flow_slots(), gate);
+        assert_eq!(sessions.borrow().session_slots(), session_slots);
+        assert!(
+            sessions.borrow_mut().check_limits(),
+            "a worker that serves no connection must admit one, whatever its UDP flows"
+        );
+
+        session.borrow_mut().close_all_flows(Instant::now());
+
+        assert_eq!(sessions.borrow().flow_slots(), 0);
+        assert_eq!(sessions.borrow().slab.len(), slab_len);
+        assert_eq!(sessions.borrow().session_slots(), session_slots);
+    }
+
+    /// Whatever ends a flow, the backend it was given stops counting it, and its
+    /// slab slot is given back. Three clients hold a flow each over two backends, then one event of the
     /// control plane or of the clock ends them all.
     #[test]
     fn every_end_of_a_flow_takes_it_off_its_backend() {
@@ -4312,10 +4359,13 @@ mod tests {
                 send_through(&session, client);
             }
             assert_eq!(counted_flows(&session, CLUSTER), [2, 1], "before {ending}");
+            let sessions = session.borrow().sessions.clone();
+            assert_eq!(sessions.borrow().flow_slots(), 3, "before {ending}");
 
             end(&mut proxy, &session);
 
             assert_eq!(counted_flows(&session, CLUSTER), [0, 0], "after {ending}");
+            assert_eq!(sessions.borrow().flow_slots(), 0, "after {ending}");
             assert_eq!(
                 session.borrow().manager.borrow().flow_count(),
                 0,
