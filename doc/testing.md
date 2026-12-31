@@ -639,7 +639,7 @@ The world also moves in the middle of a pass: `SimNetwork::meanwhile` runs a ste
 the harness before each call of the proxy.
 
 `tcp_session_walk.rs` is the example. `EventLoop` (`crates/testing/sim/src/event_loop.rs`)
-serves the events as `Server::run` does, with the functions of `sozu_lib::turn`, and
+serves the events as `Worker::turn` does, with the functions of `sozu_lib::turn`, and
 the harness asks two questions that hold for any session. Did each peer get what the
 other one sent? And once no event is left, does every session that stays wait for
 something that only a peer can do?

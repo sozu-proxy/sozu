@@ -14,7 +14,7 @@ use std::{
     collections::{BTreeMap, HashMap, hash_map::Entry},
     io::ErrorKind,
     net::SocketAddr as StdSocketAddr,
-    os::unix::io::{AsRawFd, RawFd},
+    os::fd::RawFd,
     rc::{Rc, Weak},
     str::{from_utf8, from_utf8_unchecked},
     sync::Arc,
@@ -71,6 +71,7 @@ use crate::{
         rustls::TlsHandshake,
     },
     router::{RequestHeaders, RouteResult, Router, RouterError},
+    runtime::WorkerNetwork,
     server::{ListenToken, SessionManager},
     socket::{FrontRustls, RecvMemory},
     timer::TimeoutContainer,
@@ -2610,7 +2611,7 @@ impl<N: Network> HttpsProxy<N> {
     ///
     /// A listener owns exactly one slab slot for its whole `AddListener` ->
     /// `RemoveListener` lifetime, and no `remove_listener` implementation
-    /// touches the session slab. `Server` therefore reads the token here
+    /// touches the session slab. `Worker` therefore reads the token here
     /// BEFORE dropping the listener, so that reserved slot is released exactly
     /// once, at the end of the lifetime.
     pub fn listener_token(&self, address: &ListenerKey) -> Option<Token> {
@@ -2947,11 +2948,11 @@ impl<N: Network> HttpsProxy<N> {
 }
 
 /// What another worker is handed of the sockets.
-impl<N: Network<Listener: AsRawFd>> HttpsProxy<N> {
+impl<N: WorkerNetwork> HttpsProxy<N> {
     pub(crate) fn listener_fds(&self) -> Vec<(ListenerKey, RawFd)> {
         self.sockets
             .serving()
-            .map(|(key, socket)| (key.clone(), socket.as_raw_fd()))
+            .map(|(key, socket)| (key.clone(), self.registry.listener_fd(socket)))
             .collect()
     }
 }

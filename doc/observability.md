@@ -149,7 +149,7 @@ HashSet<String>`) so subsequent emissions for the removed cluster are
 dropped on the floor rather than resurrecting the row via
 `entry().or_default()`. This matters in production: the per-proxy
 `remove_cluster` paths in `crates/lib/src/http.rs` / `https.rs` / `tcp.rs`
-drop cluster config, and `Server::notify_proxys` drops the cluster's
+drop cluster config, and `Worker::notify_proxys` drops the cluster's
 frontends and backends, but none of them closes in-flight sessions, so long-lived
 H2 / WebSocket / TCP sessions continue emitting access-log /
 response-time / gauge metrics for the removed cluster. Without the

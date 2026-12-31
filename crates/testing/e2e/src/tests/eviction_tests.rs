@@ -25,7 +25,7 @@
 //!   `listener.connection_capped` MUST count that one dropped socket
 //!   exactly once.
 //!
-//! NOT covered here: the soft-stop short-circuit. `Server::create_sessions`
+//! NOT covered here: the soft-stop short-circuit. `Worker::create_sessions`
 //! breaks out of the eviction branch while `shutting_down.is_some()`, so
 //! shutdown semantics dominate over admission, and no test in this module
 //! exercises it. An earlier draft of this preamble announced a

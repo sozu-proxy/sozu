@@ -18,7 +18,7 @@
 //! `Worker::upgrade` builds the next worker from
 //! `ConfigState::produce_initial_state`, the replay every one of the main
 //! process paths uses. A listener added back is replayed by
-//! `Server::notify_add_http_listener` and `Server::notify_add_https_listener`
+//! `Worker::notify_add_http_listener` and `Worker::notify_add_https_listener`
 //! (`crates/lib/src/server.rs`) from the worker's own state.
 //!
 //! ## Test list

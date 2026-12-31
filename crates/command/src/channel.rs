@@ -1023,7 +1023,7 @@ impl<Tx: Debug + ProstMessage + Default, Rx: Debug + ProstMessage + Default, S: 
                     _ => {
                         // Same as the read side: keep the channel marked for
                         // closing instead of wiping HUP and ERROR. WRITABLE
-                        // must go: the worker's `Server::send_queue` keeps
+                        // must go: the worker's `Worker::send_queue` keeps
                         // looping while it is set and data is pending.
                         self.interest = Ready::EMPTY;
                         self.readiness = Ready::HUP | Ready::ERROR;
@@ -1206,11 +1206,11 @@ impl<Tx: Debug + ProstMessage + Default, Rx: Debug + ProstMessage + Default, S: 
             // (`crates/lib/src/server.rs`) `interest` carries only READABLE and
             // WRITABLE, so `readiness()` masks ERROR away and nothing there
             // reads `is_error()`. An assignment's only effect on that side
-            // would be clearing WRITABLE, and `Server::send_queue` gates on
+            // would be clearing WRITABLE, and `Worker::send_queue` gates on
             // `channel.readiness.is_writable()`, so already-queued worker
             // responses would stall until the next edge-triggered writability
             // event. What ends the worker is the error returned below
-            // (`Server::read_channel_messages_and_notify`).
+            // (`Worker::read_channel_messages_and_notify`).
             if message_len > self.max_buffer_size {
                 error!(
                     "peer declared a {}-byte frame, above this end's {}-byte ceiling; closing \
@@ -2633,7 +2633,7 @@ mod tests {
         // own channel (`crates/lib/src/server.rs`) `interest` carries only READABLE
         // and WRITABLE, so `readiness()` masks ERROR away and nothing there
         // reads `is_error()`: an assignment's only effect on that side is
-        // clearing WRITABLE, and `Server::send_queue` gates on
+        // clearing WRITABLE, and `Worker::send_queue` gates on
         // `channel.readiness.is_writable()`, so responses already queued for
         // the supervisor would stall until the next edge-triggered writability
         // event.

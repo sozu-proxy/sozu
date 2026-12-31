@@ -1305,7 +1305,7 @@ mod tests {
     fn remove_cluster_drops_all_cluster_metrics() {
         // RemoveCluster IPC must wipe every per-cluster + per-backend entry
         // for the cluster, including gauges. Mirrors the worker dispatch arm
-        // wired into `Server::notify_proxys` in `crates/lib/src/server.rs`.
+        // wired into `Worker::notify_proxys` in `crates/lib/src/server.rs`.
         let mut local_drain = LocalDrain::new("prefix".to_string());
 
         local_drain.receive_metric(

@@ -481,7 +481,7 @@ impl Worker {
     }
 
     /// Give the listening sockets to the main process, as
-    /// `Server::return_listen_sockets` does (`crates/lib/src/server.rs`), or do so
+    /// `Worker::return_listen_sockets` does (`crates/lib/src/server.rs`), or do so
     /// twice.
     pub fn return_sockets(&mut self, is_repeated: bool) -> Result<(), String> {
         if self.paused.is_some() {
@@ -506,7 +506,7 @@ impl Worker {
     }
 
     /// Take one `step` of a handoff in several messages, as
-    /// `Server::handle_listener_handoff` does (`crates/lib/src/server.rs`), or send the
+    /// `Worker::handle_listener_handoff` does (`crates/lib/src/server.rs`), or send the
     /// message of this step twice.
     pub fn hand_over(&mut self, step: &ListenerHandoff, is_repeated: bool) -> Result<(), String> {
         let id = &step.transfer_id;
@@ -556,7 +556,7 @@ impl Worker {
         Ok(())
     }
 
-    /// Apply a change as a worker does (`Server::notify_proxys`,
+    /// Apply a change as a worker does (`Worker::notify_proxys`,
     /// `crates/lib/src/server.rs`), or say why not.
     pub fn apply(&mut self, request: &Request) -> Result<(), String> {
         let order = request.request_type.as_ref().expect("an order");

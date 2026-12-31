@@ -603,5 +603,5 @@ cargo test -p sozu-e2e
 | `crates/testing/e2e/src/mock/sync_backend.rs` | Manually-stepped backend for precise ordering |
 | `crates/testing/e2e/src/mock/async_backend.rs` | Auto-responding backend for throughput tests |
 | `crates/testing/e2e/src/mock/chunked_flush_h1_backend.rs` | Keep-alive H1 backend with TCP_NODELAY + per-chunk `flush()` + sleep for the H2 large-asset repro suite (C1/C2/C3) |
-| `crates/lib/src/server.rs` | `Server::notify_activate_listener` — SCM FD activation |
+| `crates/lib/src/server.rs` | `Worker::notify_activate_listener` — SCM FD activation |
 | `crates/command/src/state.rs` | `ConfigState::generate_requests` — state replay including listeners |

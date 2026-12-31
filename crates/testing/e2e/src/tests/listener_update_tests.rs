@@ -1175,7 +1175,7 @@ fn test_timeout_patch() {
 ///
 /// Guards against the `active` flag stale-state fragility noted in
 /// `HttpProxy::activate_listener` and `HttpProxy::hard_stop`
-/// (`crates/lib/src/http.rs`) and `Server::notify_activate_listener`
+/// (`crates/lib/src/http.rs`) and `Worker::notify_activate_listener`
 /// (`crates/lib/src/server.rs`).
 ///
 /// Steps:

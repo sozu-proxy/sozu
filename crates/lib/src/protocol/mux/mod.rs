@@ -1389,7 +1389,7 @@ pub struct Context<L: ListenerHandler + L7ListenerHandler> {
     /// Set when the last `Mux::ready_inner` call yielded at
     /// `MAX_LOOP_ITERATIONS` with its readiness left as it was. The session
     /// reports it through `ProxySession::yielded`, which takes it, and
-    /// `Server::resume_yielded_sessions` runs `ready` again on the next turn
+    /// `Worker::resume_yielded_sessions` runs `ready` again on the next turn
     /// of the event loop: no socket edge would come back for work the loop
     /// left unread.
     pub(super) loop_budget_yielded: bool,
@@ -2687,7 +2687,7 @@ impl<
     /// timeout answered, whose frames still hold the frontend back, a linger that
     /// it started behind a GOAWAY, or a session to close, whose time is over or
     /// whose client ended its stream and waits for nothing more. The session answers
-    /// `ProxySession::needs_ready_pass` with this, and `Server::timeout` then runs the
+    /// `ProxySession::needs_ready_pass` with this, and `Worker::timeout` then runs the
     /// pass.
     pub fn needs_ready_pass(&self) -> bool {
         self.has_pending_backend_failure()
@@ -4538,7 +4538,7 @@ impl<
                     // (sozu-proxy/sozu#1906); running on would hold the
                     // single-threaded worker for the whole transfer. Leave
                     // every readiness bit as it is and yield:
-                    // `Server::resume_yielded_sessions` calls `ready` again
+                    // `Worker::resume_yielded_sessions` calls `ready` again
                     // after the next poll, which serves the other sessions
                     // first.
                     if progressed_through_loop_budget(
@@ -5284,7 +5284,7 @@ impl<
             // choosing the dead backend (sozu-proxy/sozu#1800).
             //
             // The pass that does this runs right after this timeout:
-            // `Mux::needs_ready_pass` reports the flag and `Server::timeout`
+            // `Mux::needs_ready_pass` reports the flag and `Worker::timeout`
             // calls `ready` on it (`ProxySession::needs_ready_pass`). Nothing
             // is re-armed for this backend: that pass removes it.
             if matches!(
@@ -11545,7 +11545,7 @@ mod tests {
     const SETTINGS_ACK: [u8; 9] = [0, 0, 0, 4, 1, 0, 0, 0, 0];
 
     /// Fire the frontend timer of `mux`, then run the pass that the timeout asks for,
-    /// as `Server::timeout` does. Whether the session goes on, and the GOAWAYs that
+    /// as `Worker::timeout` does. Whether the session goes on, and the GOAWAYs that
     /// left.
     fn fire_front_timer(mux: &mut MemoryMux) -> (bool, Vec<(u32, u32)>) {
         let already_sent = mux.frontend.socket_handler_mut().sent.len();
@@ -12152,7 +12152,7 @@ mod tests {
         assert_eq!(mux.timeouts.frontend_mark, armed);
     }
 
-    /// `Server::shut_down_sessions` offers a draining session its output every
+    /// `Worker::shut_down_sessions` offers a draining session its output every
     /// 100 ms. A pass the client takes nothing from leaves the deadline where
     /// it was, or `front_timeout` would never elapse and the worker never
     /// stop. One it takes a byte from pushes it, as an event does.
@@ -16918,7 +16918,7 @@ mod tests {
     /// close and, on 2.2.1, no log at the default level.
     ///
     /// The passes after the first are driven exactly as
-    /// `Server::resume_yielded_sessions` drives them: `ready` again, with no
+    /// `Worker::resume_yielded_sessions` drives them: `ready` again, with no
     /// `update_readiness` call. Re-arming the readiness by hand would hide a
     /// pass that yields with an event consumed, which edge-triggered epoll
     /// would never deliver again.
@@ -17033,7 +17033,7 @@ mod tests {
                 break;
             }
             assert!(passes < 10, "the transfer must end in a few passes");
-            // What `Server::resume_yielded_sessions` does: no new event.
+            // What `Worker::resume_yielded_sessions` does: no new event.
             result = mux.ready(session.clone(), proxy.clone(), &mut metrics);
             yielded = mux.take_loop_budget_yield();
             passes += 1;
@@ -18375,7 +18375,7 @@ mod tests {
             mux.take_loop_budget_yield(),
             "the frames must be more than one pass reads, or this test proves nothing"
         );
-        // What `Server::resume_yielded_sessions` does: no new event.
+        // What `Worker::resume_yielded_sessions` does: no new event.
         ready_pass(&mut mux);
         assert!(
             !mux.take_loop_budget_yield(),

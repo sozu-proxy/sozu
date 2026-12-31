@@ -9,7 +9,7 @@
 //! Nothing between them is written again here, but for what `Server`
 //! (`crates/lib/src/server.rs`) does of the orders it receives, and one step is left out.
 //! A worker short of buffers first closes sessions whose clients say nothing
-//! (`Server::make_room_to_serve`). This one serves a session with the buffers that are
+//! (`Worker::make_room_to_serve`). This one serves a session with the buffers that are
 //! left, as `Server` does when it has nobody to close.
 
 use std::{
@@ -112,7 +112,7 @@ impl Worker {
         &self.event_loop
     }
 
-    /// `Server::add_cluster`, for what a session looks at.
+    /// `Worker::add_cluster`, for what a session looks at.
     pub fn add_cluster(&mut self, cluster: Cluster) {
         let mut backends = self.backends.borrow_mut();
         backends.set_load_balancing_policy_for_cluster(
@@ -142,7 +142,7 @@ impl Worker {
         backends.remove_backend(cluster, id, &address);
     }
 
-    /// A client connects from `peer` (`Server::create_sessions`). `None` when the worker
+    /// A client connects from `peer` (`Worker::create_sessions`). `None` when the worker
     /// has no room for it.
     pub fn accept(&mut self, peer: SocketAddr) -> Option<ConnectionId> {
         let sessions = &self.event_loop.sessions;
@@ -216,7 +216,7 @@ impl Worker {
 
     /// How many the session of a client says that it holds. A worker short of buffers
     /// relies on that to choose the sessions that it closes
-    /// (`Server::make_room_to_serve`).
+    /// (`Worker::make_room_to_serve`).
     pub fn buffers_of(&self, client: ConnectionId) -> usize {
         let token = self.network.connection(client).token;
         let sessions = self.event_loop.sessions.borrow();

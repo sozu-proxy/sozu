@@ -1,5 +1,5 @@
 //! Which connections a worker serves, and which it closes to serve others: the
-//! decisions of `Server` (`crates/lib/src/server.rs`), without its sockets.
+//! decisions of `Worker` (`crates/lib/src/server.rs`), without its sockets.
 //!
 //! A worker accepts connections and queues them. It then gives each one a
 //! session if there is room under every cap (connections, slab, buffer pool),
@@ -10,7 +10,7 @@
 //!
 //! This module takes those decisions from what it is told: the time, the
 //! sessions, the buffers the pool can lend, the outcome of an `accept(2)`. It
-//! owns no descriptor and reads no clock. `Server` does the I/O and applies
+//! owns no descriptor and reads no clock. `Worker` does the I/O and applies
 //! what it answers, so a simulator can stand in for it and drive the same
 //! decisions through any sequence of events.
 //!
@@ -404,7 +404,7 @@ impl<S> Admission<S> {
             // A listen token parked while the gate was closed can outlive its
             // slab entry. Deactivating a listener does not free that entry (it
             // re-arms the slot with an inert placeholder, see
-            // `Server::reserve_listen_token`), so the lookup below still
+            // `Worker::reserve_listen_token`), so the lookup below still
             // succeeds and it is `unpark` that keeps a socket-less listener out
             // of this pass. `RemoveListener` is the sole release point of the
             // slot, and it forgets the token too, so a token with no slab entry
@@ -864,7 +864,7 @@ mod tests {
         fn print_session(&self) {}
     }
 
-    /// What `Server` does around the decisions, without a socket: a connection
+    /// What `Worker` does around the decisions, without a socket: a connection
     /// is a number.
     struct Worker {
         admission: Admission<u32>,

@@ -1,7 +1,7 @@
 //! End-to-end tests for `RemoveCluster` on a live worker.
 //!
 //! Removing a cluster removes, in the same order, the frontends and backends
-//! that name it (`Server::notify_proxys`, `crates/lib/src/server.rs`): a request for
+//! that name it (`Worker::notify_proxys`, `crates/lib/src/server.rs`): a request for
 //! its hostname stops routing, a new connection on its TCP listener is closed
 //! instead of forwarded, and a session established before the removal drains
 //! on the backend connection it already holds.

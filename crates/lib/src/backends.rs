@@ -4,6 +4,7 @@ use std::{
     io,
     net::SocketAddr,
     ops::Deref,
+    os::fd::{AsRawFd, FromRawFd, RawFd},
     rc::{Rc, Weak},
     time::{Duration, Instant},
 };
@@ -34,6 +35,7 @@ use crate::{
         outranks_at_address,
     },
     retry::{self, RetryPolicy},
+    runtime::WorkerNetwork,
     server::{self, push_event},
     socket::{ServerBindError, register, reregister, server_bind, udp_bind, udp_connect},
     transport::Network,
@@ -632,6 +634,27 @@ impl UdpNetwork for Registry {
 
     fn try_clone(&self) -> io::Result<Registry> {
         Registry::try_clone(self)
+    }
+}
+
+impl WorkerNetwork for Registry {
+    fn listener_fd(&self, listener: &TcpListener) -> RawFd {
+        listener.as_raw_fd()
+    }
+
+    fn datagram_fd(&self, datagram: &UdpSocket) -> RawFd {
+        datagram.as_raw_fd()
+    }
+
+    unsafe fn listener_from_fd(&self, fd: RawFd) -> TcpListener {
+        // SAFETY: the caller vouches that `fd` is a listening socket that nothing else
+        // owns. It is closed when the `TcpListener` is dropped.
+        unsafe { TcpListener::from_raw_fd(fd) }
+    }
+
+    unsafe fn datagram_from_fd(&self, fd: RawFd) -> UdpSocket {
+        // SAFETY: as for `listener_from_fd`, of a UDP socket.
+        unsafe { UdpSocket::from_raw_fd(fd) }
     }
 }
 
@@ -2406,7 +2429,7 @@ pub struct BackendList {
     /// can take a connection, `true` routes to the `Normal` backends whose
     /// retry policy allows a try, health ignored, and `false` selects
     /// nothing. `true` until [`Self::set_fail_open`] says otherwise, which
-    /// `Server::add_cluster` (`crates/lib/src/server.rs`) does on every `AddCluster`
+    /// `Worker::add_cluster` (`crates/lib/src/server.rs`) does on every `AddCluster`
     /// from `Cluster::effective_fail_open` (`crates/command/src/proto/mod.rs`).
     fail_open: bool,
     /// Latches the fail-closed `warn!` as `fail_open_warned` latches the

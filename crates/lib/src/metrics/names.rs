@@ -666,7 +666,7 @@ pub mod rustls {
 }
 
 /// Worker liveness gauge, emitted by the server tick, and the soft-stop drain
-/// gauges, emitted by `Server::shut_down_sessions` on every pass of a soft
+/// gauges, emitted by `Worker::shut_down_sessions` on every pass of a soft
 /// stop.
 pub mod server {
     pub const LIVE: &str = "server.live";

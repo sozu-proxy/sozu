@@ -22,7 +22,7 @@ use crate::{
 /// backend buffers (`TcpProxy::create_session`, `crates/lib/src/tcp.rs`). A plain
 /// HTTP or TCP session takes them when it is accepted; an HTTPS session, or
 /// an HTTP one that expects a PROXY header or sniffs an h2c preface, takes
-/// them when its first stage ends. `Server::create_sessions` admits a
+/// them when its first stage ends. `Worker::create_sessions` admits a
 /// connection only while the pool can back one more session: a session the
 /// pool cannot back serves nothing, before or after its TLS handshake. The
 /// configuration refuses a pool that is too small for one of them.
@@ -975,7 +975,7 @@ impl SessionManager {
     }
 
     /// Give a listener its slab slot, for its whole `AddListener` ->
-    /// `RemoveListener` lifetime (`Server::reserve_listen_token`).
+    /// `RemoveListener` lifetime (`Worker::reserve_listen_token`).
     ///
     /// `add` registers the listener with its proxy under the slab's next
     /// vacant key; the slot is taken only when `add` succeeds, so a refused
@@ -1070,7 +1070,7 @@ impl SessionManager {
     }
 
     /// Release the slab slot of a removed listener (`RemoveListener` in
-    /// `Server::notify_proxys`, the sole release point). Returns whether the
+    /// `Worker::notify_proxys`, the sole release point). Returns whether the
     /// slot was there to release. The count saturates at zero: a test fixture
     /// that inserts its listener slot directly into the slab, bypassing
     /// [`Self::insert_listener_slot`], never had it counted.
@@ -1512,7 +1512,7 @@ impl SessionManager {
 
     /// Reopen a closed accept gate once there is room again under every
     /// admission gate, whatever brought it back. Called every turn by
-    /// `Server::handle_remaining_readiness`, before it re-drives the listeners
+    /// `Worker::handle_remaining_readiness`, before it re-drives the listeners
     /// parked behind the gate.
     ///
     /// [`Self::decr`] reopens the gate when a counted session closes. Two

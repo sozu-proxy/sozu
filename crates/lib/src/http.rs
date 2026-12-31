@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeMap, HashMap, hash_map::Entry},
     io::ErrorKind,
     net::SocketAddr,
-    os::unix::io::{AsRawFd, RawFd},
+    os::fd::RawFd,
     rc::{Rc, Weak},
     str::from_utf8_unchecked,
     time::{Duration, Instant},
@@ -48,6 +48,7 @@ use crate::{
         proxy_protocol::{expect::ExpectProxyProtocol, source::ProxySourceGate},
     },
     router::{HstsOrigin, RequestHeaders, RouteResult, Router, RouterError},
+    runtime::WorkerNetwork,
     server::{ListenToken, SessionManager},
     timer::TimeoutContainer,
     transport::{HttpStream, Named, Network},
@@ -1210,7 +1211,7 @@ impl<N: Network> HttpProxy<N> {
     ///
     /// A listener owns exactly one slab slot for its whole `AddListener` ->
     /// `RemoveListener` lifetime, and no `remove_listener` implementation
-    /// touches the session slab. `Server` therefore reads the token here
+    /// touches the session slab. `Worker` therefore reads the token here
     /// BEFORE dropping the listener, so that reserved slot is released exactly
     /// once, at the end of the lifetime.
     pub fn listener_token(&self, address: &ListenerKey) -> Option<Token> {
@@ -1430,11 +1431,11 @@ impl<N: Network> HttpProxy<N> {
 }
 
 /// What another worker is handed of the sockets.
-impl<N: Network<Listener: AsRawFd>> HttpProxy<N> {
+impl<N: WorkerNetwork> HttpProxy<N> {
     pub(crate) fn listener_fds(&self) -> Vec<(ListenerKey, RawFd)> {
         self.sockets
             .serving()
-            .map(|(key, socket)| (key.clone(), socket.as_raw_fd()))
+            .map(|(key, socket)| (key.clone(), self.registry.listener_fd(socket)))
             .collect()
     }
 }
@@ -4210,7 +4211,7 @@ mod tests {
             "precondition: the front socket is in the epoll set"
         );
 
-        // What `Server::shut_down_sessions_by_frontend_tokens` does.
+        // What `Worker::shut_down_sessions_by_frontend_tokens` does.
         let session = sessions.borrow_mut().slab.remove(session_token);
         session.borrow_mut().close();
         assert!(

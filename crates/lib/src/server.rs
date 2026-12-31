@@ -5,17 +5,15 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io::Error as IoError,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    os::unix::io::{AsRawFd, FromRawFd, RawFd},
+    ops::{Deref, DerefMut},
+    os::fd::RawFd,
     rc::Rc,
     str::FromStr,
     sync::LazyLock,
     time::{Duration, Instant},
 };
 
-use mio::{
-    Events, Poll, Registry,
-    net::{TcpListener as MioTcpListener, TcpStream, UdpSocket as MioUdpSocket},
-};
+use mio::{Events, Poll, Registry, net::UnixStream};
 use slab::Slab;
 use sozu_command::{
     channel::{Channel, ChannelError},
@@ -55,11 +53,13 @@ use crate::{
     metrics::{METRICS, MetricSocket},
     pool::Pool,
     protected_health_check::ProtectedWorker,
+    runtime::{Handoff, Runtime, WorkerNetwork},
     socket::register,
     system_roots, tcp,
     timer::Timer,
+    transport::Network,
     turn::{self, AfterRun, AfterTurn, SessionQueue, SharedSession},
-    udp,
+    udp::{self, UdpProbeNetwork},
 };
 
 /// Number of bounded buckets for the per-source connect-rate counter.
@@ -122,7 +122,14 @@ fn per_source_bucket(peer: &SocketAddr) -> &'static str {
 /// — the binary `accept_queue.backpressure` gauge collapses that duration.
 const ACCEPT_SATURATION_TICK: Duration = Duration::from_secs(1);
 
-pub type ProxyChannel = Channel<WorkerResponse, WorkerRequest>;
+/// The channel of a worker to the main process.
+pub type ProxyChannel<S = UnixStream> = Channel<WorkerResponse, WorkerRequest, S>;
+
+/// A connection on the network of the runtime `R`.
+type StreamOf<R> = <<R as Runtime>::Network as Network>::Stream;
+
+/// A listening socket on the network of the runtime `R`.
+type ListenerOf<R> = <<R as Runtime>::Network as Network>::Listener;
 
 thread_local! {
   pub static QUEUE: RefCell<VecDeque<WorkerResponse>> = const { RefCell::new(VecDeque::new()) };
@@ -222,9 +229,9 @@ fn push_metric_detail_transition(
 
 /// Polled lease-expiry janitor: `SetMetricDetail` leases self-expire after
 /// their TTL so a crashed `sozu top` cannot permanently elevate metrics
-/// cardinality. Called once per event-loop iteration from [`Server::run`],
+/// cardinality. Called once per event-loop iteration from [`Worker::turn`],
 /// which wakes at least once per `poll_timeout` (1 s) even with no traffic
-/// and no command, and from [`Server::notify`]. `lease_tick_due` gates the
+/// and no command, and from [`Worker::notify`]. `lease_tick_due` gates the
 /// HashMap walk to once per `LEASE_TICK_INTERVAL` (5 s), so an abandoned
 /// lease is retired within TTL + 5 s + one poll timeout (#1831).
 fn tick_metric_detail_leases(now: Instant) {
@@ -297,7 +304,7 @@ struct BootstrapStep {
 
 impl BootstrapStage {
     /// The step `request` is, when this stage accepts it. `Status` is not a
-    /// step: `Server::await_initial_status` ends the handshake with it.
+    /// step: `Worker::await_initial_status` ends the handshake with it.
     fn step(&self, request: &RequestType) -> Option<BootstrapStep> {
         use ProtectedHealthCheckPhase as Phase;
         match request {
@@ -378,8 +385,26 @@ impl BootstrapStep {
     }
 }
 
-/// `Server` handles the event loop, the listeners, the sessions and
-/// communication with the configuration channel.
+/// The runtime of production: mio, over the sockets of the kernel.
+pub struct Mio;
+
+impl Runtime for Mio {
+    type Network = Registry;
+    type Channel = UnixStream;
+    type Handoff = ScmSocket;
+}
+
+/// `Server` runs a [`Worker`] on mio: it waits for the events of the sockets of the
+/// kernel, and gives them to the worker. It gives access to all that the worker can do.
+pub struct Server {
+    pub poll: Poll,
+    worker: Worker<Mio>,
+    current_poll_errors: i32,
+    max_poll_errors: i32, // TODO: make this configurable? this defaults to 10000 for now
+}
+
+/// `Worker` handles what an event loop is for, whatever waits for the events: the
+/// listeners, the sessions and communication with the configuration channel.
 ///
 /// A listener wraps a listen socket, the associated proxying protocols
 /// (HTTP, HTTPS and TCP) and the routing configuration for clusters.
@@ -389,29 +414,30 @@ impl BootstrapStep {
 /// of the associated data (back socket, protocol state machine, buffers,
 /// metrics...).
 ///
-/// `Server` gets configuration updates from the channel (domIN/path routes,
+/// `Worker` gets configuration updates from the channel (domIN/path routes,
 /// backend server address...).
 ///
 /// Listeners and sessions are all stored in a slab structure to index them
 /// by a [Token], they all have to implement the [ProxySession] trait.
-pub struct Server {
+///
+/// What a [`Runtime`] has to do around it is at the head of `crates/lib/src/runtime.rs`.
+pub struct Worker<R: Runtime> {
     /// The connections that wait for a session, the listeners that wait for the
     /// accept gate, and what becomes of both.
-    admission: Admission<TcpStream>,
+    admission: Admission<StreamOf<R>>,
     backends: Rc<RefCell<BackendMap>>,
     base_sessions_count: usize,
-    channel: ProxyChannel,
+    channel: ProxyChannel<R::Channel>,
     config_state: ConfigState,
-    current_poll_errors: i32,
-    health_checker: HealthChecker<Registry>,
-    http: Rc<RefCell<http::HttpProxy>>,
-    https: Rc<RefCell<https::HttpsProxy>>,
+    health_checker: HealthChecker<R::Network>,
+    http: Rc<RefCell<http::HttpProxy<R::Network>>>,
+    https: Rc<RefCell<https::HttpsProxy<R::Network>>>,
     last_sessions_len: usize,
     last_shutting_down_message: Option<Instant>,
     last_zombie_check: Instant,
     loop_start: Instant,
     /// Wall-clock anchor for the `process.uptime_seconds` gauge. Captured once
-    /// in [`Server::new`]; never reset on hot upgrades (the new worker that
+    /// in [`Worker::new`]; never reset on hot upgrades (the new worker that
     /// inherits FDs is a fresh process and starts its own counter).
     started_at: Instant,
     /// Last time the 1Hz `accept_queue.saturated_seconds` ticker fired. The
@@ -419,14 +445,13 @@ pub struct Server {
     /// `SessionManager::can_accept` is `false`, so dashboards can plot the
     /// time spent saturated rather than just whether saturation occurred.
     last_saturation_tick: Instant,
-    max_poll_errors: i32, // TODO: make this configurable? this defaults to 10000 for now
     /// Shared reference to the buffer pool the protocol stacks check buffers
     /// in and out of. Held here so the run loop can sample
     /// `buffer.in_use` / `buffer.capacity` / `buffer.usage_percent` once per
     /// iteration without requiring each protocol module to expose its own
     /// snapshot.
     pool: Rc<RefCell<Pool>>,
-    pub poll: Poll,
+    network: R::Network,
     /// Protected health-check headers staged, applied or kept for an abort.
     protected_health_check: ProtectedWorker,
     poll_timeout: Option<Duration>, // TODO: make this configurable? this defaults to 1000 milliseconds for now
@@ -440,7 +465,7 @@ pub struct Server {
     paused_listener_transfer: Option<String>,
     rearm_udp_ingress: bool,
     scm_listeners: Option<Listeners>,
-    scm: ScmSocket,
+    scm: R::Handoff,
     sessions: Rc<RefCell<SessionManager>>,
     should_poll_at: Option<Instant>,
     shutting_down: Option<String>,
@@ -448,25 +473,25 @@ pub struct Server {
     /// from it (`SoftStopDrain::for_pipe`, `crates/lib/src/lib.rs`), whichever pass
     /// first sees the session.
     soft_stop_at: Option<Instant>,
-    /// Whether `Server::shut_down_sessions` logged the start of the TCP and
+    /// Whether `Worker::shut_down_sessions` logged the start of the TCP and
     /// WebSocket drain, which it does once, on the first pass that finds a
     /// session draining.
     drain_announced: bool,
     /// Sessions a `CloseSessions` request ordered to close that are still
-    /// finishing their in-flight HTTP work. `Server::drive_closing_sessions` asks
+    /// finishing their in-flight HTTP work. `Worker::drive_closing_sessions` asks
     /// them again.
     closing_sessions: SessionQueue,
     /// Sessions whose last `ready` pass yielded at its iteration budget while
     /// forwarding bytes (`ProxySession::yielded`).
-    /// `Server::resume_yielded_sessions` runs them again after the next poll.
+    /// `Worker::resume_yielded_sessions` runs them again after the next poll.
     yielded_sessions: SessionQueue,
     /// Sessions that got an event when the pool had fewer buffers left than
     /// serving their client may take, keyed by frontend token.
-    /// `Server::run_starved_sessions` runs them once every event of the same poll
+    /// `Worker::run_starved_sessions` runs them once every event of the same poll
     /// has been delivered.
     starved_sessions: SessionQueue,
-    tcp: Rc<RefCell<tcp::TcpProxy>>,
-    udp: Rc<RefCell<udp::UdpProxy>>,
+    tcp: Rc<RefCell<tcp::TcpProxy<R::Network>>>,
+    udp: Rc<RefCell<udp::UdpProxy<R::Network>>>,
     zombie_check_interval: Duration,
 }
 
@@ -484,13 +509,162 @@ struct ListenerHandoffTransfer {
 
 impl Server {
     pub fn try_new_from_config(
-        worker_to_main_channel: ProxyChannel,
+        mut worker_to_main_channel: ProxyChannel,
         worker_to_main_scm: ScmSocket,
         config: ServerConfig,
         initial_state: InitialState,
         expects_initial_status: bool,
     ) -> Result<Self, ServerError> {
-        let event_loop = Poll::new().map_err(ServerError::CreatePoll)?;
+        let poll = Poll::new().map_err(ServerError::CreatePoll)?;
+        let network = Self::watch(&poll, &mut worker_to_main_channel)?;
+        let worker = Worker::try_new_from_config(
+            network,
+            worker_to_main_channel,
+            worker_to_main_scm,
+            config,
+            initial_state,
+            expects_initial_status,
+        )?;
+        Ok(Self::around(poll, worker))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        poll: Poll,
+        mut channel: ProxyChannel,
+        scm: ScmSocket,
+        sessions: Rc<RefCell<SessionManager>>,
+        pool: Rc<RefCell<Pool>>,
+        backends: Rc<RefCell<BackendMap>>,
+        http: Option<http::HttpProxy>,
+        https: Option<https::HttpsProxy>,
+        tcp: Option<tcp::TcpProxy>,
+        server_config: ServerConfig,
+        initial_state: Option<InitialState>,
+        expects_initial_status: bool,
+    ) -> Result<Self, ServerError> {
+        let network = Self::watch(&poll, &mut channel)?;
+        let worker = Worker::new(
+            network,
+            channel,
+            scm,
+            sessions,
+            pool,
+            backends,
+            http,
+            https,
+            tcp,
+            server_config,
+            initial_state,
+            expects_initial_status,
+        )?;
+        Ok(Self::around(poll, worker))
+    }
+
+    /// Have `poll` report the events of what the network of a worker does not watch: the
+    /// channel to the main process, and the statsd socket. Answers that network.
+    fn watch(poll: &Poll, channel: &mut ProxyChannel) -> Result<Registry, ServerError> {
+        register(
+            poll.registry(),
+            channel,
+            Token(0),
+            Interest::READABLE | Interest::WRITABLE,
+        )
+        .map_err(ServerError::RegisterChannel)?;
+
+        METRICS.with(|metrics| {
+            if let Some(statsd) = (*metrics.borrow_mut()).socket_mut::<MetricSocket>() {
+                register(
+                    poll.registry(),
+                    &mut statsd.socket,
+                    Token(2),
+                    Interest::WRITABLE,
+                )
+                .expect("should register the metrics socket");
+            }
+        });
+
+        poll.registry()
+            .try_clone()
+            .map_err(ServerError::CloneRegistry)
+    }
+
+    fn around(poll: Poll, worker: Worker<Mio>) -> Self {
+        Server {
+            poll,
+            worker,
+            current_poll_errors: 0,
+            max_poll_errors: 10000, // TODO: make it configurable?
+        }
+    }
+
+    /// The server runs in a loop until a shutdown is ordered
+    pub fn run(&mut self) {
+        let mut events = Events::with_capacity(1024); // TODO: make event capacity configurable?
+        self.start();
+
+        loop {
+            self.check_for_poll_errors();
+
+            let timeout = self.before_wait();
+
+            match self.poll.poll(&mut events, timeout) {
+                Ok(_) => self.current_poll_errors = 0,
+                Err(error) => {
+                    error!("Error while polling events: {:?}", error);
+                    self.current_poll_errors += 1;
+                    continue;
+                }
+            }
+
+            let events = events.iter();
+            let events = events.map(|event| (Token(event.token().0), Ready::from(event)));
+            match self.turn(events) {
+                AfterTurn::Wait => {}
+                AfterTurn::Stop => return,
+            }
+        }
+    }
+
+    fn check_for_poll_errors(&mut self) {
+        if self.current_poll_errors >= self.max_poll_errors {
+            error!(
+                "Something is going very wrong. Last {} poll() calls failed, crashing..",
+                self.current_poll_errors
+            );
+            panic!(
+                "poll() calls failed {} times in a row",
+                self.current_poll_errors
+            );
+        }
+    }
+}
+
+impl Deref for Server {
+    type Target = Worker<Mio>;
+
+    fn deref(&self) -> &Worker<Mio> {
+        &self.worker
+    }
+}
+
+impl DerefMut for Server {
+    fn deref_mut(&mut self) -> &mut Worker<Mio> {
+        &mut self.worker
+    }
+}
+
+impl<R: Runtime> Worker<R> {
+    /// A worker that has what `config` and `initial_state` say. `channel` leads to the
+    /// main process, and `scm` gives it the listening sockets of the worker it replaces.
+    pub fn try_new_from_config(
+        network: R::Network,
+        channel: ProxyChannel<R::Channel>,
+        scm: R::Handoff,
+        config: ServerConfig,
+        initial_state: InitialState,
+        expects_initial_status: bool,
+    ) -> Result<Self, ServerError> {
         // Commit the operator-configured Basic-auth credential cap (or
         // keep the built-in default) once per worker process. The
         // `OnceLock` rejects any later attempt to change the value, so
@@ -584,10 +758,10 @@ impl Server {
             })));
         }
 
-        Server::new(
-            event_loop,
-            worker_to_main_channel,
-            worker_to_main_scm,
+        Worker::new(
+            network,
+            channel,
+            scm,
             sessions,
             pool,
             backends,
@@ -600,17 +774,19 @@ impl Server {
         )
     }
 
+    /// A worker over these parts. `http`, `https` and `tcp` are its proxies, made here when
+    /// they are not given.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        poll: Poll,
-        mut channel: ProxyChannel,
-        scm: ScmSocket,
+        network: R::Network,
+        channel: ProxyChannel<R::Channel>,
+        scm: R::Handoff,
         sessions: Rc<RefCell<SessionManager>>,
         pool: Rc<RefCell<Pool>>,
         backends: Rc<RefCell<BackendMap>>,
-        http: Option<http::HttpProxy>,
-        https: Option<https::HttpsProxy>,
-        tcp: Option<tcp::TcpProxy>,
+        http: Option<http::HttpProxy<R::Network>>,
+        https: Option<https::HttpsProxy<R::Network>>,
+        tcp: Option<tcp::TcpProxy<R::Network>>,
         server_config: ServerConfig,
         initial_state: Option<InitialState>,
         expects_initial_status: bool,
@@ -619,84 +795,51 @@ impl Server {
             // initializing feature flags
         });
 
-        register(
-            poll.registry(),
-            &mut channel,
-            Token(0),
-            Interest::READABLE | Interest::WRITABLE,
-        )
-        .map_err(ServerError::RegisterChannel)?;
-
-        METRICS.with(|metrics| {
-            if let Some(statsd) = (*metrics.borrow_mut()).socket_mut::<MetricSocket>() {
-                register(
-                    poll.registry(),
-                    &mut statsd.socket,
-                    Token(2),
-                    Interest::WRITABLE,
-                )
-                .expect("should register the metrics socket");
-            }
-        });
-
         let base_sessions_count = sessions.borrow().slab.len();
 
         let http = Rc::new(RefCell::new(match http {
             Some(http) => http,
-            None => {
-                let registry = poll
-                    .registry()
-                    .try_clone()
-                    .map_err(ServerError::CloneRegistry)?;
-
-                http::HttpProxy::new(registry, sessions.clone(), pool.clone(), backends.clone())
-            }
+            None => http::HttpProxy::new(
+                clone_network(&network)?,
+                sessions.clone(),
+                pool.clone(),
+                backends.clone(),
+            ),
         }));
 
         let https = Rc::new(RefCell::new(match https {
             Some(https) => https,
-            None => {
-                let registry = poll
-                    .registry()
-                    .try_clone()
-                    .map_err(ServerError::CloneRegistry)?;
-
-                https::HttpsProxy::new(registry, sessions.clone(), pool.clone(), backends.clone())
-            }
+            None => https::HttpsProxy::new(
+                clone_network(&network)?,
+                sessions.clone(),
+                pool.clone(),
+                backends.clone(),
+            ),
         }));
 
         let tcp = Rc::new(RefCell::new(match tcp {
             Some(tcp) => tcp,
-            None => {
-                let registry = poll
-                    .registry()
-                    .try_clone()
-                    .map_err(ServerError::CloneRegistry)?;
-
-                tcp::TcpProxy::new(registry, sessions.clone(), pool.clone(), backends.clone())
-            }
+            None => tcp::TcpProxy::new(
+                clone_network(&network)?,
+                sessions.clone(),
+                pool.clone(),
+                backends.clone(),
+            ),
         }));
 
         // UDP proxy is constructed internally (no constructor parameter) so the
         // public `Server::new` / `try_new_from_config` signatures stay
         // unchanged — crates/bin/ is not forced to change for construction.
-        let udp = Rc::new(RefCell::new({
-            let registry = poll
-                .registry()
-                .try_clone()
-                .map_err(ServerError::CloneRegistry)?;
+        let udp = Rc::new(RefCell::new(udp::UdpProxy::new(
+            clone_network(&network)?,
+            sessions.clone(),
+            pool.clone(),
+            backends.clone(),
+            server_config.max_connections as usize,
+            server_config.buffer_size as usize,
+        )));
 
-            udp::UdpProxy::new(
-                registry,
-                sessions.clone(),
-                pool.clone(),
-                backends.clone(),
-                server_config.max_connections as usize,
-                server_config.buffer_size as usize,
-            )
-        }));
-
-        let mut server = Server {
+        let mut worker: Self = Worker {
             admission: Admission::new(
                 Duration::from_secs(u64::from(server_config.accept_queue_timeout)),
                 server_config.evict_on_queue_full.unwrap_or(false),
@@ -705,20 +848,18 @@ impl Server {
             base_sessions_count,
             channel,
             config_state: ConfigState::new(),
-            current_poll_errors: 0,
             health_checker: HealthChecker::new(clock::tls_time(), system_roots::shared()),
             http,
             https,
-            last_sessions_len: 0, // to be reset on server run
+            last_sessions_len: 0, // to be reset by `Worker::start`
             last_shutting_down_message: None,
-            last_zombie_check: clock::now(), // to be reset on server run
-            loop_start: clock::now(),        // to be reset on server run
+            last_zombie_check: clock::now(), // to be reset by `Worker::start`
+            loop_start: clock::now(),        // to be reset by `Worker::start`
             started_at: clock::now(),        // captured once, never reset
             last_saturation_tick: clock::now(), // 1Hz saturation ticker anchor
-            max_poll_errors: 10000,          // TODO: make it configurable?
             pool,
+            network,
             poll_timeout: Some(Duration::from_millis(1000)), // TODO: make it configurable?
-            poll,
             listener_handoff: None,
             paused_listener_transfer: server_config.paused_listener_transfer.to_owned(),
             rearm_udp_ingress: false,
@@ -761,7 +902,7 @@ impl Server {
         // one empty manifest and binds each configured listener during
         // activation.
         info!("will try to receive listeners");
-        server
+        worker
             .scm
             .set_blocking(true)
             .map_err(|scm_err| ServerError::ScmSocket {
@@ -769,15 +910,15 @@ impl Server {
                 scm_err,
             })?;
         let received = if server_config.listener_scm_batches() {
-            server.scm.receive_listener_batches()
+            worker.scm.receive_listener_batches()
         } else {
-            server.scm.receive_listeners()
+            worker.scm.receive_listeners()
         };
         let listeners = received.map_err(|scm_err| ServerError::ScmSocket {
             msg: "could not receive listeners from the scm socket".to_string(),
             scm_err,
         })?;
-        server
+        worker
             .scm
             .set_blocking(false)
             .map_err(|scm_err| ServerError::ScmSocket {
@@ -785,29 +926,29 @@ impl Server {
                 scm_err,
             })?;
         info!("received listeners: {:?}", listeners);
-        server.scm_listeners = Some(listeners);
+        worker.scm_listeners = Some(listeners);
 
         if let Some(state) = initial_state
-            && let Err(error) = server.replay_initial_state(state)
+            && let Err(error) = worker.replay_initial_state(state)
         {
-            if let Some(listeners) = server.scm_listeners.take() {
-                listeners.close();
+            if let Some(listeners) = worker.scm_listeners.take() {
+                worker.close_inherited_sockets(listeners);
             }
             return Err(error);
         }
 
-        server.report_unclaimed_inherited_sockets();
+        worker.report_unclaimed_inherited_sockets();
 
         if expects_initial_status {
             // the main process sends a Status message, so we can notify it
             // when the initial state is loaded; a protected health check
-            // bootstrap may come first, see `Server::await_initial_status`
-            server.block_channel();
-            server.await_initial_status()?;
-            server.unblock_channel();
+            // bootstrap may come first, see `Worker::await_initial_status`
+            worker.block_channel();
+            worker.await_initial_status()?;
+            worker.unblock_channel();
         }
 
-        Ok(server)
+        Ok(worker)
     }
 
     /// Have the health checks trust these authorities instead of the ones the system
@@ -905,37 +1046,9 @@ impl Server {
             .map_err(ServerError::WriteInitialAnswer)
     }
 
-    /// The server runs in a loop until a shutdown is ordered
-    pub fn run(&mut self) {
-        let mut events = Events::with_capacity(1024); // TODO: make event capacity configurable?
-        self.start();
-
-        loop {
-            self.check_for_poll_errors();
-
-            let timeout = self.reset_loop_time_and_get_timeout();
-
-            match self.poll.poll(&mut events, timeout) {
-                Ok(_) => self.current_poll_errors = 0,
-                Err(error) => {
-                    error!("Error while polling events: {:?}", error);
-                    self.current_poll_errors += 1;
-                    continue;
-                }
-            }
-
-            let events = events.iter();
-            let events = events.map(|event| (Token(event.token().0), Ready::from(event)));
-            match self.turn(events) {
-                AfterTurn::Wait => {}
-                AfterTurn::Stop => return,
-            }
-        }
-    }
-
     /// Start the clocks of the loop. To be called once, before the first
-    /// [`Self::reset_loop_time_and_get_timeout`].
-    fn start(&mut self) {
+    /// [`Self::before_wait`].
+    pub fn start(&mut self) {
         self.last_sessions_len = self.sessions.borrow().slab.len();
 
         self.last_zombie_check = clock::now();
@@ -949,9 +1062,9 @@ impl Server {
     /// `events` has what the sockets reported since the last turn, by the token of their
     /// registration. The runtime that waited makes it, and gives an empty one when the
     /// wait only ran out.
-    fn turn(&mut self, events: impl IntoIterator<Item = (Token, Ready)>) -> AfterTurn {
+    pub fn turn(&mut self, events: impl IntoIterator<Item = (Token, Ready)>) -> AfterTurn {
         // Before anything can open a socket, see
-        // `Server::ready_if_same_socket`.
+        // `Worker::ready_if_same_socket`.
         self.sessions.borrow_mut().slab.begin_turn();
 
         // Taken before this turn's events are dispatched, so a session
@@ -1062,7 +1175,7 @@ impl Server {
         // The clock is read only for a worker that has a health check.
         if !self.health_checker.is_idle(&self.backends) {
             self.health_checker
-                .poll(&self.backends, self.poll.registry(), clock::now());
+                .poll(&self.backends, &self.network, clock::now());
         }
         // Drive the UDP endpoint health prober (TCP-probe + hysteresis +
         // fail-open). Non-blocking; no-op when no UDP cluster has health
@@ -1170,22 +1283,13 @@ impl Server {
         AfterTurn::Wait
     }
 
-    fn check_for_poll_errors(&mut self) {
-        if self.current_poll_errors >= self.max_poll_errors {
-            error!(
-                "Something is going very wrong. Last {} poll() calls failed, crashing..",
-                self.current_poll_errors
-            );
-            panic!(
-                "poll() calls failed {} times in a row",
-                self.current_poll_errors
-            );
-        }
-    }
-
     /// End an iteration of the loop, and say how long to wait for the next event at
     /// most. `None` waits for as long as it takes. To be called before every wait, even
     /// after one that failed.
+    pub fn before_wait(&mut self) -> Option<Duration> {
+        self.reset_loop_time_and_get_timeout()
+    }
+
     fn reset_loop_time_and_get_timeout(&mut self) -> Option<Duration> {
         let now = clock::now();
         time!(
@@ -1523,7 +1627,7 @@ impl Server {
     /// Order every session `target` selects to close, the way a soft stop
     /// orders all of them: `ProxySession::shutting_down` closes it now when it
     /// is idle (or TCP, or WebSocket), and otherwise lets it finish its
-    /// in-flight HTTP work, which `Server::drive_closing_sessions` then
+    /// in-flight HTTP work, which `Worker::drive_closing_sessions` then
     /// watches.
     fn close_sessions(&mut self, target: &SessionTarget) -> ClosedSessions {
         // One slab entry per token: a session appears under its frontend
@@ -2871,7 +2975,7 @@ impl Server {
 
         let wire_address = listener.address;
         let address: SocketAddr = wire_address.into();
-        // In the order the router got them, as in `Server::notify_add_http_listener`.
+        // In the order the router got them, as in `Worker::notify_add_http_listener`.
         let retained_frontends = self
             .config_state
             .https_fronts_in_replay_order(Some(address))
@@ -3049,7 +3153,7 @@ impl Server {
     /// Reserving the slot is what makes the retained token honest, and it
     /// closes both halves of the defect at once:
     ///
-    /// * the slot is never vacant, so `Server::ready` keeps dispatching the
+    /// * the slot is never vacant, so `Worker::ready` keeps dispatching the
     ///   listen token after a deactivate/activate cycle. Freeing it left the
     ///   socket re-registered under a token with no slab entry — `ready()`
     ///   silently drops the event, and the reactivated listener was deaf
@@ -3142,6 +3246,48 @@ impl Server {
         }
     }
 
+    /// The listening socket that the retiring worker handed over for `address`, out of
+    /// the table that `take` looks into. It keeps its queue, and the flags that belong
+    /// to its open file description: `O_NONBLOCK` and `SO_REUSE*`.
+    fn take_inherited_listener(
+        &mut self,
+        address: &ListenerKey,
+        take: fn(&mut Listeners, &ListenerKey) -> Option<RawFd>,
+    ) -> Option<ListenerOf<R>> {
+        let fd = take(self.scm_listeners.as_mut()?, address)?;
+        // SAFETY: `fd` was received through the hand-off and nothing else owns it: `take`
+        // removed it from the only table that had it.
+        Some(unsafe { self.network.listener_from_fd(fd) })
+    }
+
+    /// [`Self::take_inherited_listener`], for the socket of a UDP listener.
+    fn take_inherited_datagram(
+        &mut self,
+        address: &ListenerKey,
+    ) -> Option<<R::Network as UdpProbeNetwork>::Datagram> {
+        let fd = self.scm_listeners.as_mut()?.get_udp(address)?;
+        // SAFETY: as in `take_inherited_listener`, `get_udp` removed it from the table.
+        Some(unsafe { self.network.datagram_from_fd(fd) })
+    }
+
+    /// Close every socket of `listeners`: nothing will take them.
+    fn close_inherited_sockets(&self, listeners: Listeners) {
+        let Listeners {
+            http,
+            tls,
+            tcp,
+            udp,
+        } = listeners;
+        for (_, fd) in http.into_iter().chain(tls).chain(tcp) {
+            // SAFETY: `listeners` owned it, and it is consumed here.
+            drop(unsafe { self.network.listener_from_fd(fd) });
+        }
+        for (_, fd) in udp {
+            // SAFETY: as above.
+            drop(unsafe { self.network.datagram_from_fd(fd) });
+        }
+    }
+
     fn notify_activate_listener(
         &mut self,
         req_id: &str,
@@ -3179,21 +3325,14 @@ impl Server {
 
         match ListenerType::try_from(activate.proxy) {
             Ok(ListenerType::Http) => {
-                let listener = match self.http.borrow().inherited_socket_fate(&address) {
-                    InheritedSocketFate::Adopted => self
-                        .scm_listeners
-                        .as_mut()
-                        .and_then(|listeners| listeners.get_http(&address))
-                        // SAFETY: `fd` was just received from the supervisor via SCM_RIGHTS
-                        // (see `crates/command/src/scm_socket.rs`) and is not owned elsewhere — the
-                        // `Listeners` table removes it on `get_http`. Ownership transfers to
-                        // the mio wrapper, whose `Drop` closes the descriptor.
-                        .map(|fd| unsafe { MioTcpListener::from_raw_fd(fd) }),
+                let fate = self.http.borrow().inherited_socket_fate(&address);
+                let listener = match fate {
+                    InheritedSocketFate::Adopted => {
+                        self.take_inherited_listener(&address, Listeners::get_http)
+                    }
                     InheritedSocketFate::Refused => {
-                        discard_inherited_socket::<MioTcpListener>(
-                            self.scm_listeners
-                                .as_mut()
-                                .and_then(|listeners| listeners.get_http(&address)),
+                        discard_inherited_socket(
+                            self.take_inherited_listener(&address, Listeners::get_http),
                             &address,
                             "HTTP",
                         );
@@ -3217,21 +3356,14 @@ impl Server {
                 }
             }
             Ok(ListenerType::Https) => {
-                let listener = match self.https.borrow().inherited_socket_fate(&address) {
-                    InheritedSocketFate::Adopted => self
-                        .scm_listeners
-                        .as_mut()
-                        .and_then(|listeners| listeners.get_https(&address))
-                        // SAFETY: `fd` was just received from the supervisor via SCM_RIGHTS
-                        // (see `crates/command/src/scm_socket.rs`) and is not owned elsewhere — the
-                        // `Listeners` table removes it on `get_https`. Ownership transfers to
-                        // the mio wrapper, whose `Drop` closes the descriptor.
-                        .map(|fd| unsafe { MioTcpListener::from_raw_fd(fd) }),
+                let fate = self.https.borrow().inherited_socket_fate(&address);
+                let listener = match fate {
+                    InheritedSocketFate::Adopted => {
+                        self.take_inherited_listener(&address, Listeners::get_https)
+                    }
                     InheritedSocketFate::Refused => {
-                        discard_inherited_socket::<MioTcpListener>(
-                            self.scm_listeners
-                                .as_mut()
-                                .and_then(|listeners| listeners.get_https(&address)),
+                        discard_inherited_socket(
+                            self.take_inherited_listener(&address, Listeners::get_https),
                             &address,
                             "HTTPS",
                         );
@@ -3258,21 +3390,14 @@ impl Server {
                 }
             }
             Ok(ListenerType::Tcp) => {
-                let listener = match self.tcp.borrow().inherited_socket_fate(&address) {
-                    InheritedSocketFate::Adopted => self
-                        .scm_listeners
-                        .as_mut()
-                        .and_then(|listeners| listeners.get_tcp(&address))
-                        // SAFETY: `fd` was just received from the supervisor via SCM_RIGHTS
-                        // (see `crates/command/src/scm_socket.rs`) and is not owned elsewhere — the
-                        // `Listeners` table removes it on `get_tcp`. Ownership transfers to
-                        // the mio wrapper, whose `Drop` closes the descriptor.
-                        .map(|fd| unsafe { MioTcpListener::from_raw_fd(fd) }),
+                let fate = self.tcp.borrow().inherited_socket_fate(&address);
+                let listener = match fate {
+                    InheritedSocketFate::Adopted => {
+                        self.take_inherited_listener(&address, Listeners::get_tcp)
+                    }
                     InheritedSocketFate::Refused => {
-                        discard_inherited_socket::<MioTcpListener>(
-                            self.scm_listeners
-                                .as_mut()
-                                .and_then(|listeners| listeners.get_tcp(&address)),
+                        discard_inherited_socket(
+                            self.take_inherited_listener(&address, Listeners::get_tcp),
                             &address,
                             "TCP",
                         );
@@ -3296,24 +3421,12 @@ impl Server {
                 }
             }
             Ok(ListenerType::Udp) => {
-                let socket = match self.udp.borrow().inherited_socket_fate(&address) {
-                    InheritedSocketFate::Adopted => self
-                        .scm_listeners
-                        .as_mut()
-                        .and_then(|listeners| listeners.get_udp(&address))
-                        // SAFETY: `fd` was just received from the supervisor via
-                        // SCM_RIGHTS (see `crates/command/src/scm_socket.rs`) and is not
-                        // owned elsewhere — `Listeners::get_udp` removes it from
-                        // the table. Ownership transfers to the mio `UdpSocket`
-                        // wrapper, whose `Drop` closes the descriptor. `O_NONBLOCK`
-                        // + `SO_REUSE*` are file-description flags preserved across
-                        // SCM + exec.
-                        .map(|fd| unsafe { MioUdpSocket::from_raw_fd(fd) }),
+                let fate = self.udp.borrow().inherited_socket_fate(&address);
+                let socket = match fate {
+                    InheritedSocketFate::Adopted => self.take_inherited_datagram(&address),
                     InheritedSocketFate::Refused => {
-                        discard_inherited_socket::<MioUdpSocket>(
-                            self.scm_listeners
-                                .as_mut()
-                                .and_then(|listeners| listeners.get_udp(&address)),
+                        discard_inherited_socket(
+                            self.take_inherited_datagram(&address),
                             &address,
                             "UDP",
                         );
@@ -3330,7 +3443,7 @@ impl Server {
                         // UDP never uses accept()/create_session: replace the
                         // `ListenSession` placeholder at the listener token with
                         // the real `UdpListenerSession` so the READABLE
-                        // registration drives `Server::ready`'s generic path
+                        // registration drives `Worker::ready`'s generic path
                         // into `UdpListenerSession::update_readiness`.
                         //
                         // Install it once per ACTIVATION, not once per request.
@@ -3383,7 +3496,7 @@ impl Server {
                             // lifetime (`reserve_listen_token`), so the second
                             // failure below is an invariant break; report both
                             // instead of returning `ok` for a listener whose
-                            // socket is registered under a token `Server::ready`
+                            // socket is registered under a token `Worker::ready`
                             // would ignore.
                             //
                             // Reporting is not enough: `activate_listener` has
@@ -3485,7 +3598,7 @@ impl Server {
                         }
                     };
 
-                if let Err(e) = self.poll.registry().deregister(&mut listener) {
+                if let Err(e) = self.network.deregister_listener(&mut listener) {
                     error!(
                         "error deregistering HTTP listen socket({:?}): {:?}",
                         deactivate, e
@@ -3507,7 +3620,7 @@ impl Server {
                 if deactivate.to_scm {
                     self.unblock_scm_socket();
                     let listeners = Listeners {
-                        http: vec![(address.clone(), listener.as_raw_fd())],
+                        http: vec![(address.clone(), self.network.listener_fd(&listener))],
                         tls: vec![],
                         tcp: vec![],
                         udp: vec![],
@@ -3532,7 +3645,7 @@ impl Server {
                             );
                         }
                     };
-                if let Err(e) = self.poll.registry().deregister(&mut listener) {
+                if let Err(e) = self.network.deregister_listener(&mut listener) {
                     error!(
                         "error deregistering HTTPS listen socket({:?}): {:?}",
                         deactivate, e
@@ -3547,7 +3660,7 @@ impl Server {
                     self.unblock_scm_socket();
                     let listeners = Listeners {
                         http: vec![],
-                        tls: vec![(address.clone(), listener.as_raw_fd())],
+                        tls: vec![(address.clone(), self.network.listener_fd(&listener))],
                         tcp: vec![],
                         udp: vec![],
                     };
@@ -3572,7 +3685,7 @@ impl Server {
                     }
                 };
 
-                if let Err(e) = self.poll.registry().deregister(&mut listener) {
+                if let Err(e) = self.network.deregister_listener(&mut listener) {
                     error!(
                         "error deregistering TCP listen socket({:?}): {:?}",
                         deactivate, e
@@ -3588,7 +3701,7 @@ impl Server {
                     let listeners = Listeners {
                         http: vec![],
                         tls: vec![],
-                        tcp: vec![(address.clone(), listener.as_raw_fd())],
+                        tcp: vec![(address.clone(), self.network.listener_fd(&listener))],
                         udp: vec![],
                     };
                     info!("sending TCP listener: {:?}", listeners);
@@ -3612,7 +3725,7 @@ impl Server {
                     }
                 };
 
-                if let Err(e) = self.poll.registry().deregister(&mut listener) {
+                if let Err(e) = self.network.deregister_datagram(&mut listener) {
                     error!(
                         "error deregistering UDP listen socket({:?}): {:?}",
                         deactivate, e
@@ -3634,7 +3747,7 @@ impl Server {
                         http: vec![],
                         tls: vec![],
                         tcp: vec![],
-                        udp: vec![(address.clone(), listener.as_raw_fd())],
+                        udp: vec![(address.clone(), self.network.datagram_fd(&listener))],
                     };
                     info!("sending UDP listener: {:?}", listeners);
                     let res = self.scm.send_listeners(&listeners);
@@ -3868,7 +3981,7 @@ impl Server {
 
         let mut http_listeners = self.http.borrow_mut().give_back_listeners();
         for &mut (_, ref mut sock) in http_listeners.iter_mut() {
-            if let Err(e) = self.poll.registry().deregister(sock) {
+            if let Err(e) = self.network.deregister_listener(sock) {
                 error!(
                     "error deregistering HTTP listen socket({:?}): {:?}",
                     sock, e
@@ -3878,7 +3991,7 @@ impl Server {
 
         let mut https_listeners = self.https.borrow_mut().give_back_listeners();
         for &mut (_, ref mut sock) in https_listeners.iter_mut() {
-            if let Err(e) = self.poll.registry().deregister(sock) {
+            if let Err(e) = self.network.deregister_listener(sock) {
                 error!(
                     "error deregistering HTTPS listen socket({:?}): {:?}",
                     sock, e
@@ -3888,14 +4001,14 @@ impl Server {
 
         let mut tcp_listeners = self.tcp.borrow_mut().give_back_listeners();
         for &mut (_, ref mut sock) in tcp_listeners.iter_mut() {
-            if let Err(e) = self.poll.registry().deregister(sock) {
+            if let Err(e) = self.network.deregister_listener(sock) {
                 error!("error deregistering TCP listen socket({:?}): {:?}", sock, e);
             }
         }
 
         let mut udp_listeners = self.udp.borrow_mut().give_back_listeners();
         for &mut (_, ref mut sock) in udp_listeners.iter_mut() {
-            if let Err(e) = self.poll.registry().deregister(sock) {
+            if let Err(e) = self.network.deregister_datagram(sock) {
                 error!("error deregistering UDP listen socket({:?}): {:?}", sock, e);
             }
         }
@@ -4125,7 +4238,7 @@ impl Server {
     }
 
     /// What to do next with the accept queue, given the time and the room left.
-    fn next_admission_step(&mut self) -> Option<Step<TcpStream>> {
+    fn next_admission_step(&mut self) -> Option<Step<StreamOf<R>>> {
         // Most turns have nothing queued: spare them the clock.
         if self.admission.pass_is_over() {
             return None;
@@ -4147,7 +4260,7 @@ impl Server {
         }
     }
 
-    /// Dispatch `events` through `Server::ready` only if `token` still names
+    /// Dispatch `events` through `Worker::ready` only if `token` still names
     /// the socket they are for, the one it named when `epoll_wait` returned.
     ///
     /// A session frees the slab slot of a socket as it closes it, and the slab
@@ -4399,12 +4512,8 @@ impl Server {
 /// The close is explicit rather than a dropped wrapper falling out of scope: it
 /// is the same syscall either way, but this one is deliberate, attributable and
 /// logged, which is precisely what sozu#1342 was missing.
-fn discard_inherited_socket<T: FromRawFd>(
-    fd: Option<RawFd>,
-    address: &ListenerKey,
-    protocol: &str,
-) {
-    let Some(fd) = fd else {
+fn discard_inherited_socket<T>(socket: Option<T>, address: &ListenerKey, protocol: &str) {
+    let Some(socket) = socket else {
         return;
     };
     warn!(
@@ -4415,10 +4524,12 @@ fn discard_inherited_socket<T: FromRawFd>(
          measured here)",
         protocol, address
     );
-    // SAFETY: `fd` was just removed from the SCM table by `Listeners::get_*`,
-    // which hands over ownership, so no other owner survives. The wrapper is
-    // built only to be dropped: `Drop` is what performs the close.
-    drop(unsafe { T::from_raw_fd(fd) });
+    drop(socket);
+}
+
+/// One more hold on `network`, for a proxy.
+fn clone_network<N: udp::UdpNetwork>(network: &N) -> Result<N, ServerError> {
+    network.try_clone().map_err(ServerError::CloneRegistry)
 }
 
 /// The refusal of a request the initial handshake does not admit now.
@@ -4435,7 +4546,7 @@ fn worker_response_error<S: ToString, T: ToString>(request_id: S, error: T) -> W
     WorkerResponse::error(request_id, error)
 }
 
-/// What one pass of a soft stop's drain found (`Server::shut_down_sessions`):
+/// What one pass of a soft stop's drain found (`Worker::shut_down_sessions`):
 /// the TCP and WebSocket sessions still draining under their listener's
 /// `drain_timeout_seconds`, and those whose deadline elapsed on this pass,
 /// each session counted once.
@@ -4693,6 +4804,7 @@ mod eviction_tests {
 mod unservable_connection_tests {
     use std::{io::Read, net::TcpStream as StdTcpStream};
 
+    use mio::net::TcpStream;
     use sozu_command::{
         config::ListenerBuilder,
         proto::command::{ActivateListener, ListenerType, SocketAddress},
@@ -4841,7 +4953,7 @@ mod unservable_connection_tests {
 
 #[cfg(test)]
 mod accept_ready_tests {
-    use std::os::unix::net::UnixStream;
+    use std::os::{fd::AsRawFd, unix::net::UnixStream};
 
     use sozu_command::{
         config::ListenerBuilder,
@@ -5350,7 +5462,7 @@ mod accept_ready_tests {
     ///
     /// The listener is edge-triggered: the connections queued in its backlog
     /// raise no further event, so once the `Err(other)` arm of
-    /// `Server::accept` has removed the token from `accept_ready` nothing
+    /// `Worker::accept` has removed the token from `accept_ready` nothing
     /// ever drives that listener again, until a NEW connection produces a
     /// new edge. On a quiet listener that is for ever, and the clients wait
     /// in the kernel until their own timeout.
@@ -5364,7 +5476,7 @@ mod accept_ready_tests {
     /// is thus transient, as `EMFILE` is, and the listener is healthy
     /// again when the later turns run.
     ///
-    /// A "later turn" is driven the way `Server::run` drives it, minus the
+    /// A "later turn" is driven the way `Worker::turn` drives it, minus the
     /// `epoll_wait` that has nothing to report: expired timers, then
     /// `handle_remaining_readiness`, repeated until a deadline. The test
     /// asserts the outcome (the three queued clients are accepted), never
@@ -5464,7 +5576,7 @@ mod accept_ready_tests {
     /// out, and every HTTP/HTTPS/TCP listener stays deaf for ever.
     ///
     /// A "turn" is `handle_remaining_readiness`, the per-turn hook of
-    /// `Server::run` that re-drives parked listeners, repeated until a
+    /// `Worker::turn` that re-drives parked listeners, repeated until a
     /// deadline. The outcome is read from `accept_queue`: the test listener has
     /// no cluster, so `create_sessions` could not turn the socket into a
     /// session whatever the gate does.
@@ -5697,7 +5809,7 @@ mod accept_ready_tests {
         );
     }
 
-    /// The pause `Server::accept` sets after a failed `accept(2)` holds the
+    /// The pause `Worker::accept` sets after a failed `accept(2)` holds the
     /// deferred pass, and the pass resumes once it has elapsed. Without the
     /// pause a failure that persists is retried on every turn of the loop,
     /// with two `error!` lines each.
@@ -5801,7 +5913,7 @@ mod accept_ready_tests {
 }
 /// One `epoll_wait` result can hold events for a socket that closes while the
 /// loop walks it, after another socket took its slab key, in another session
-/// (sozu-proxy/sozu#1877) or in the same one. `Server::ready_if_same_socket`
+/// (sozu-proxy/sozu#1877) or in the same one. `Worker::ready_if_same_socket`
 /// must deliver such an event to nobody.
 #[cfg(test)]
 mod event_owner_tests {
@@ -5884,7 +5996,7 @@ mod event_owner_tests {
     /// session's frontend, the first readiness of the second session, then
     /// the HUP of the first session's backend socket, in that order.
     ///
-    /// To SEE THIS RED: make `Server::ready_if_same_socket` call
+    /// To SEE THIS RED: make `Worker::ready_if_same_socket` call
     /// `self.ready(token, events)` unconditionally — the dialing session then
     /// receives the closed backend's HUP under its own backend token.
     #[test]
@@ -6053,7 +6165,7 @@ mod event_owner_tests {
     }
 }
 /// A session a `CloseSessions` request left draining can close on its own
-/// before `Server::drive_closing_sessions` revisits it, and another session
+/// before `Worker::drive_closing_sessions` revisits it, and another session
 /// then takes its slab key. The watcher must leave the new tenant alone.
 #[cfg(test)]
 mod closing_sessions_tests {
@@ -6253,7 +6365,8 @@ mod soft_stop_drain_tests {
     fn soft_stopped_server(ago: Duration) -> Server {
         let mut server = super::listener_lifecycle_tests::bare_server();
         server.shutting_down = Some("test-soft-stop".to_owned());
-        server.last_sessions_len = server.sessions.borrow().slab.len();
+        let entries = server.sessions.borrow().slab.len();
+        server.last_sessions_len = entries;
         server.soft_stop_at = Some(
             Instant::now()
                 .checked_sub(ago)
@@ -6282,7 +6395,7 @@ mod soft_stop_drain_tests {
     /// are closed. Once 60 s have passed the last one is closed too, and the
     /// worker finishes its soft stop.
     ///
-    /// To SEE THIS RED: in `Server::shut_down_sessions`, ask
+    /// To SEE THIS RED: in `Worker::shut_down_sessions`, ask
     /// `ProxySession::shutting_down` again instead of
     /// `ProxySession::soft_stop_drain`; the draining session is then closed on
     /// the first pass.
@@ -6384,7 +6497,7 @@ mod soft_stop_drain_tests {
     }
 }
 /// A session whose `ready` pass yielded at its iteration budget is resumed
-/// after the next poll by `Server::resume_yielded_sessions`, unless it closed
+/// after the next poll by `Worker::resume_yielded_sessions`, unless it closed
 /// in between, possibly leaving its slab key to another session
 /// (sozu-proxy/sozu#1906).
 #[cfg(test)]
@@ -6569,7 +6682,7 @@ mod yielded_sessions_tests {
     /// waits for the next one: it would run another budget before the worker looks at
     /// its sockets again.
     ///
-    /// To SEE THIS RED: in `Server::turn`, take `yielded_sessions` after the events are
+    /// To SEE THIS RED: in `Worker::turn`, take `yielded_sessions` after the events are
     /// served, or resume them before.
     #[test]
     fn a_turn_resumes_who_yielded_before_it_behind_its_events() {
@@ -6834,7 +6947,7 @@ mod listener_lifecycle_tests {
     ///
     /// The proxies retain the listener's token across a deactivate
     /// (`give_back_listener` and `activate_listener` both hand back the same one),
-    /// and `Server::ready` ignores any token the slab does not contain. Freeing the
+    /// and `Worker::ready` ignores any token the slab does not contain. Freeing the
     /// slot on deactivate therefore left `ActivateListener` re-registering the
     /// socket under a dead token: the request answered `ok` and the listener
     /// never saw another readiness event.
@@ -7057,7 +7170,7 @@ mod listener_lifecycle_tests {
     }
 
     /// Send one datagram from `client` to the listener and drive a single
-    /// READABLE event through `Server::ready`, exactly as the event loop does.
+    /// READABLE event through `Worker::ready`, exactly as the event loop does.
     /// Returns what reached the backend within its read timeout, or `None` when
     /// nothing was forwarded. Loopback `send_to` has already queued the datagram
     /// on the listener socket by the time it returns, so one pass is enough.
@@ -7536,7 +7649,7 @@ mod listener_lifecycle_tests {
     /// worker refused to add, or one a soft stop already dropped from the
     /// proxy's map) releases no slot, and must leave the count where it was.
     ///
-    /// To SEE THIS RED: in the `RemoveListener` arm of `Server::notify_proxys`,
+    /// To SEE THIS RED: in the `RemoveListener` arm of `Worker::notify_proxys`,
     /// move `self.base_sessions_count -= 1;` out of the
     /// `if let Some(token) = listen_token` block to just before
     /// `let address = remove.listener_key();`, as it was before the fix. The
@@ -7579,7 +7692,7 @@ mod listener_lifecycle_tests {
     /// slots that are still there: the worker would then never answer the
     /// `SoftStop` it was given.
     ///
-    /// To SEE THIS RED: in the `RemoveListener` arm of `Server::notify_proxys`,
+    /// To SEE THIS RED: in the `RemoveListener` arm of `Worker::notify_proxys`,
     /// move `self.base_sessions_count -= 1;` out of the
     /// `if let Some(token) = listen_token` block to just before
     /// `let address = remove.listener_key();`, as it was before the fix. The
@@ -7593,7 +7706,8 @@ mod listener_lifecycle_tests {
         activate(&mut server, address, ListenerType::Udp);
 
         server.shutting_down = Some("test-soft-stop".to_owned());
-        server.last_sessions_len = server.sessions.borrow().slab.len();
+        let entries = server.sessions.borrow().slab.len();
+        server.last_sessions_len = entries;
         server.notify_proxys(WorkerRequest {
             id: "test-soft-stop".to_owned(),
             content: RequestType::SoftStop(SoftStop {}).into(),
@@ -7628,7 +7742,7 @@ mod listener_lifecycle_tests {
     /// read. A draining worker must refuse to bring a listener back, so the
     /// address must not be reachable afterwards.
     ///
-    /// Both orders go through `Server::notify_proxys`, the worker's entry
+    /// Both orders go through `Worker::notify_proxys`, the worker's entry
     /// point, so a refusal anywhere on the worker side passes, and so does
     /// either answer to the orders (a refusal, or an ok that binds nothing):
     /// the defect is the bound socket, not the answer. The kernel completes a
@@ -7636,7 +7750,7 @@ mod listener_lifecycle_tests {
     /// connect proves the socket was bound and listening; the port
     /// reservation of `provide_port` never listens.
     ///
-    /// To SEE THIS RED: in `Server::notify_activate_listener`, delete the
+    /// To SEE THIS RED: in `Worker::notify_activate_listener`, delete the
     /// `if self.shutting_down.is_some() { … }` guard that answers "Could not
     /// activate listener …: the worker is shutting down". The activation is
     /// then answered ok and the assertion fails with "a draining worker must
@@ -7645,7 +7759,8 @@ mod listener_lifecycle_tests {
     fn a_listener_ordered_after_a_soft_stop_is_not_brought_back() {
         let mut server = bare_server();
         server.shutting_down = Some("test-soft-stop".to_owned());
-        server.last_sessions_len = server.sessions.borrow().slab.len();
+        let entries = server.sessions.borrow().slab.len();
+        server.last_sessions_len = entries;
         server.notify_proxys(WorkerRequest {
             id: "test-soft-stop".to_owned(),
             content: RequestType::SoftStop(SoftStop {}).into(),
@@ -7699,13 +7814,14 @@ mod listener_lifecycle_tests {
     /// `base_sessions_count` counts, so `shut_down_sessions` still finishes.
     ///
     /// To SEE THIS RED: remove the `shutting_down` guard of
-    /// `Server::notify_activate_listener`; the first assertion fails, the
+    /// `Worker::notify_activate_listener`; the first assertion fails, the
     /// activation having answered ok.
     #[test]
     fn a_refused_activation_after_a_soft_stop_names_the_address_and_keeps_the_drain_finishable() {
         let mut server = bare_server();
         server.shutting_down = Some("test-soft-stop".to_owned());
-        server.last_sessions_len = server.sessions.borrow().slab.len();
+        let entries = server.sessions.borrow().slab.len();
+        server.last_sessions_len = entries;
         server.notify_proxys(WorkerRequest {
             id: "test-soft-stop".to_owned(),
             content: RequestType::SoftStop(SoftStop {}).into(),
@@ -8471,7 +8587,7 @@ mod listener_lifecycle_tests {
     /// listener leaves the gate where it was.
     ///
     /// To SEE THIS RED: put the former refusal back at the top of
-    /// `Server::notify_add_tcp_listener`
+    /// `Worker::notify_add_tcp_listener`
     /// (`if self.sessions.borrow().at_capacity() { return worker_response_error(req_id, "session list is full, cannot add a listener"); }`).
     /// The test then fails with "a worker at its accept gate must still take a
     /// listener".
@@ -8548,7 +8664,7 @@ mod send_queue_tests {
     /// for the remaining lifetime of the test process; it is left behind on
     /// purpose, there is no way to interrupt it.
     ///
-    /// To SEE THIS RED: in `Server::send_queue`, replace
+    /// To SEE THIS RED: in `Worker::send_queue`, replace
     /// `self.refuse_oversized_response(&resp, message_len, max, &mut queue);`
     /// in the `MessageTooLarge` arm with `queue.push_front(resp);`, as it was
     /// before the fix. The loop then retries the response for good and the
@@ -8824,7 +8940,7 @@ mod command_channel_read_tests {
     /// worker any more: no event would ever come for it. It goes on in every other case,
     /// also when the channel only has room for an answer.
     ///
-    /// To SEE THIS RED: in `Server::turn`, answer `AfterTurn::Wait` in one of these
+    /// To SEE THIS RED: in `Worker::turn`, answer `AfterTurn::Wait` in one of these
     /// cases.
     #[test]
     fn a_turn_ends_the_loop_with_a_stop_or_with_the_channel() {
@@ -8853,7 +8969,32 @@ mod command_channel_read_tests {
         }
     }
 
-    /// To SEE THIS RED: in `Server::read_channel_messages_and_notify`, remove
+    /// The network of a worker watches neither its channel nor its statsd socket: who
+    /// runs it does, under the tokens that `Worker::turn` knows.
+    ///
+    /// To SEE THIS RED: in `Server::watch`, leave out one of the two registrations.
+    #[test]
+    fn a_server_waits_for_its_channel_and_for_its_statsd_socket() {
+        // The metrics belong to the thread.
+        let waits = std::thread::spawn(|| {
+            let collector = std::net::UdpSocket::bind("127.0.0.1:0").expect("a free port");
+            let collector = collector.local_addr().expect("a bound socket");
+            let detail = MetricDetailLevel::Cluster;
+            crate::metrics::setup(&collector, "test", false, None, detail).expect("a collector");
+
+            let (mut server, _main) = bare_server_with_command_channel(1000, 10000);
+            let mut events = Events::with_capacity(8);
+            let patience = Some(Duration::from_secs(5));
+            server.poll.poll(&mut events, patience).expect("a wait");
+            let events = events.iter().filter(|event| event.is_writable());
+            let mut tokens: Vec<usize> = events.map(|event| event.token().0).collect();
+            tokens.sort_unstable();
+            tokens
+        });
+        assert_eq!(waits.join().expect("no panic"), [0, 2]);
+    }
+
+    /// To SEE THIS RED: in `Worker::read_channel_messages_and_notify`, remove
     /// the branch that goes on after a refused frame. The order then stays in
     /// the front buffer, and no event comes for it.
     #[test]
@@ -8911,7 +9052,7 @@ mod command_channel_read_tests {
     /// and no later order can be read. The worker leaves, so that the main
     /// process replaces it.
     ///
-    /// To SEE THIS RED: in `Server::read_channel_messages_and_notify`, remove
+    /// To SEE THIS RED: in `Worker::read_channel_messages_and_notify`, remove
     /// the arm of `ChannelError::MessageTooLarge`.
     #[test]
     fn a_length_over_the_ceiling_ends_the_worker() {
@@ -8925,8 +9066,8 @@ mod command_channel_read_tests {
     /// Nothing sends the queue once the worker has left its event loop.
     ///
     /// To SEE THIS RED: in the arm of `ChannelError::MessageTooLarge` of
-    /// `Server::read_channel_messages_and_notify`, remove the call to
-    /// `Server::send_queue`.
+    /// `Worker::read_channel_messages_and_notify`, remove the call to
+    /// `Worker::send_queue`.
     #[test]
     fn the_orders_ahead_of_a_length_over_the_ceiling_are_answered() {
         let (mut server, mut main) = bare_server_with_command_channel(1000, 10000);
@@ -8983,7 +9124,7 @@ mod add_cluster_validation_tests {
     /// unsharded.
     ///
     /// TO SEE THIS RED: delete the `validate_shuffle_sharding` check from the
-    /// `AddCluster` arm of `Server::notify_proxys`; the worker then answers
+    /// `AddCluster` arm of `Worker::notify_proxys`; the worker then answers
     /// `Ok` and arms a shard of two over the four backends.
     #[test]
     fn an_add_cluster_with_an_invalid_shard_percent_is_refused_and_unsharded() {
@@ -9078,9 +9219,9 @@ mod add_cluster_validation_tests {
     /// cluster already has.
     ///
     /// TO SEE THIS RED: delete the `validate_passive_detection` check from
-    /// the `AddCluster` arm of `Server::notify_proxys` (the worker answers
+    /// the `AddCluster` arm of `Worker::notify_proxys` (the worker answers
     /// `Ok`), or the `set_passive_detection_for_cluster` call from
-    /// `Server::add_cluster` (the backend keeps the default detection).
+    /// `Worker::add_cluster` (the backend keeps the default detection).
     #[test]
     fn an_add_cluster_applies_or_refuses_its_passive_detection() {
         use crate::backends::PassiveDetection;
@@ -9387,7 +9528,7 @@ mod remove_health_check_tests {
     /// An `AddCluster` upsert without a health check clears it the same way.
     ///
     /// TO SEE THIS RED: delete the `set_health_check_config` call from
-    /// `Server::add_cluster`; the backend stays DOWN. The in-flight probes the
+    /// `Worker::add_cluster`; the backend stays DOWN. The in-flight probes the
     /// `AddCluster` arm drops are not covered: that needs a live probe socket.
     #[test]
     fn add_cluster_without_health_check_resets_a_backend_marked_down() {
@@ -9411,7 +9552,7 @@ mod remove_health_check_tests {
     /// `port` included) and the same `AddBackend`: the DOWN backend and its
     /// failure counters must survive, only a `None` health check resets them.
     ///
-    /// TO SEE THIS RED: make `Server::add_cluster` pass `None` to
+    /// TO SEE THIS RED: make `Worker::add_cluster` pass `None` to
     /// `set_health_check_config`; the counters are cleared.
     #[test]
     fn an_idempotent_reload_keeps_a_backend_marked_down_and_its_counters() {
@@ -9479,7 +9620,7 @@ mod remove_health_check_tests {
     /// DOWN turns healthy again, with zeroed counters, without a single
     /// successful probe.
     ///
-    /// To SEE THIS RED: in `Server::add_cluster`, pass `false` instead of
+    /// To SEE THIS RED: in `Worker::add_cluster`, pass `false` instead of
     /// `crate::udp::udp_health_settings(cluster).is_some()` to
     /// `set_udp_health_prober`, so that the reset of the upsert applies; the
     /// assertion fails with "re-sending an AddCluster must not reset a backend
@@ -9623,7 +9764,7 @@ mod remove_health_check_tests {
     /// the reset of an upsert without a
     /// `health_check` applies as it does for any other cluster.
     ///
-    /// To SEE THIS RED: in `Server::add_cluster`, pass
+    /// To SEE THIS RED: in `Worker::add_cluster`, pass
     /// `cluster.udp.as_ref().is_some_and(|udp| udp.health.is_some())` instead
     /// of `udp_health_settings(cluster).is_some()` to `set_udp_health_prober`;
     /// the backend stays DOWN.
@@ -9766,7 +9907,7 @@ mod fail_open_tests {
     /// down, and an upsert that drops the field restores fail-open.
     ///
     /// TO SEE THIS RED: delete the `set_fail_open_for_cluster` call from
-    /// `Server::add_cluster`; the first assertion fails.
+    /// `Worker::add_cluster`; the first assertion fails.
     #[test]
     fn add_cluster_sets_fail_open_and_an_upsert_without_it_restores_the_default() {
         let mut server = bare_server();
@@ -9834,7 +9975,7 @@ mod fail_open_tests {
     /// from the main process's `InitialState`: the field rides in its
     /// `AddCluster`.
     ///
-    /// TO SEE THIS RED: drop the field in `Server::add_cluster` (pass `true`
+    /// TO SEE THIS RED: drop the field in `Worker::add_cluster` (pass `true`
     /// to `set_fail_open_for_cluster`); the replayed worker fails open.
     #[test]
     fn a_new_worker_replays_fail_open_from_the_initial_state() {
@@ -9922,7 +10063,7 @@ mod max_connections_tests {
     }
 
     /// TO SEE THIS RED: drop the `set_max_connections_per_backend_for_cluster`
-    /// call from `Server::add_cluster`.
+    /// call from `Worker::add_cluster`.
     #[test]
     fn add_cluster_sets_the_default_and_an_upsert_without_it_restores_unlimited() {
         let mut server = bare_server();
@@ -10214,7 +10355,7 @@ mod remove_cluster_cascade_tests {
     /// state, and the first `PRE` rule that matches answers. The worker refuses to remove
     /// the first one while the listener is away: that rule stays ahead of the other one.
     ///
-    /// TO SEE THIS RED: in `Server::finish_proxy_order`, give the inverse alone to the
+    /// TO SEE THIS RED: in `Worker::finish_proxy_order`, give the inverse alone to the
     /// state: `self.config_state.dispatch(&rollback.request)`.
     #[test]
     fn a_refused_frontend_removal_keeps_the_order_of_the_rules() {
@@ -10259,9 +10400,9 @@ mod remove_cluster_cascade_tests {
     /// refuses (this worker has no listener) leaves the frontend and its place as they
     /// were (sozu-proxy/sozu#2181).
     ///
-    /// TO SEE THIS RED: in `Server::notify_proxys_inner`, drop the early answer to a
+    /// TO SEE THIS RED: in `Worker::notify_proxys_inner`, drop the early answer to a
     /// refused replacement: the proxy answers in its place. Or in
-    /// `Server::finish_proxy_order`, do not undo.
+    /// `Worker::finish_proxy_order`, do not undo.
     #[test]
     fn a_refused_frontend_replacement_stops_at_the_state_or_is_undone() {
         let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
@@ -10558,9 +10699,9 @@ mod remove_cluster_cascade_tests {
     /// refuses, for its cluster, or that the router refuses, for its rewrite, changes
     /// neither, place in the state included (sozu-proxy/sozu#2181).
     ///
-    /// TO SEE THIS RED: in `Server::notify_proxys_inner`, drop the early answer to a
+    /// TO SEE THIS RED: in `Worker::notify_proxys_inner`, drop the early answer to a
     /// refused replacement: the listener takes the frontend of another cluster. Or in
-    /// `Server::finish_proxy_order`, do not undo. Or drop the replacement from
+    /// `Worker::finish_proxy_order`, do not undo. Or drop the replacement from
     /// `HttpProxy::notify` or `HttpsProxy::notify`.
     #[test]
     fn a_frontend_replacement_changes_the_state_and_the_listener_or_neither() {
@@ -11044,7 +11185,7 @@ mod remove_cluster_cascade_tests {
 mod scm_listener_handoff_tests {
     use std::{
         net::{TcpStream as StdTcpStream, UdpSocket as StdUdpSocket},
-        os::fd::{IntoRawFd, RawFd},
+        os::fd::{AsRawFd, IntoRawFd, RawFd},
     };
 
     use sozu_command::{config::ListenerBuilder, proto::command::SocketAddress};
@@ -11148,6 +11289,76 @@ mod scm_listener_handoff_tests {
                 .kind(),
             std::io::ErrorKind::WouldBlock,
         );
+    }
+
+    /// A worker that refuses its initial state owns the sockets it was given, of every
+    /// protocol, and closes them. Its process then ends, but the sockets of a runtime
+    /// that shares one with others would stay open behind it.
+    ///
+    /// TO SEE THIS RED: leave one of the two loops out of
+    /// `Worker::close_inherited_sockets`.
+    #[test]
+    fn a_refused_initial_state_closes_the_sockets_that_came_with_it() {
+        let ServerParts {
+            event_loop,
+            sessions,
+            pool,
+            backends,
+            client_scm_socket,
+            server_scm_socket,
+            server_config,
+            ..
+        } = prebuild_server(16, 16384, false).expect("prebuild replacement");
+        let (_command, proxy_channel) =
+            Channel::generate(1000, 10000).expect("replacement command channel");
+        let addresses: [SocketAddress; 4] =
+            std::array::from_fn(|_| SocketAddress::new_v4(127, 0, 0, 1, provide_port()));
+        let [http, https, tcp, udp] = addresses;
+        // Without `SO_REUSEPORT`: nobody binds these addresses while one copy is open.
+        let bind = |address: SocketAddress| std::net::TcpListener::bind(SocketAddr::from(address));
+        let bind_udp = || StdUdpSocket::bind(SocketAddr::from(udp));
+        let listening = [http, https, tcp].map(|address| bind(address).expect("a free port"));
+        let datagrams = bind_udp().expect("a free port");
+        let [http_fd, https_fd, tcp_fd] =
+            [0, 1, 2].map(|index: usize| listening[index].as_raw_fd());
+        client_scm_socket
+            .send_listeners(&Listeners {
+                http: vec![(http.into(), http_fd)],
+                tls: vec![(https.into(), https_fd)],
+                tcp: vec![(tcp.into(), tcp_fd)],
+                udp: vec![(udp.into(), datagrams.as_raw_fd())],
+            })
+            .expect("copy listeners");
+        drop((listening, datagrams));
+
+        let refused = Server::new(
+            event_loop,
+            proxy_channel,
+            server_scm_socket,
+            sessions,
+            pool,
+            backends,
+            None,
+            None,
+            None,
+            server_config,
+            Some(InitialState {
+                requests: vec![WorkerRequest {
+                    id: "empty-order".to_owned(),
+                    content: Request::default(),
+                }],
+            }),
+            false,
+        );
+        assert!(matches!(
+            refused,
+            Err(ServerError::InitialStateReplay { .. })
+        ));
+
+        for address in [http, https, tcp] {
+            assert!(bind(address).is_ok(), "{address:?} is still open");
+        }
+        assert!(bind_udp().is_ok(), "{udp:?} is still open");
     }
 
     /// A `ConfigState` holding one ACTIVE listener per protocol, i.e. what the
@@ -11282,7 +11493,7 @@ mod scm_listener_handoff_tests {
     /// the receive buffer (UDP) the hand-off exists to preserve.
     ///
     /// The three TCP-family assertions read `accept_queue`, which
-    /// `notify_activate_listener` fills through `Server::accept` right after a
+    /// `notify_activate_listener` fills through `Worker::accept` right after a
     /// successful activation; the UDP assertion reads the listener's own
     /// socket, since UDP has no accept path.
     ///
@@ -12898,9 +13109,10 @@ mod initial_protected_bootstrap_tests {
         let mut server = running_worker_with_a_committed_first_check(
             silent.local_addr().expect("the silent backend's address"),
         );
-        server
+        let worker = &mut *server;
+        worker
             .health_checker
-            .poll(&server.backends, server.poll.registry(), Instant::now());
+            .poll(&worker.backends, &worker.network, Instant::now());
         assert_eq!(
             server.health_checker.in_flight_len(),
             1,
@@ -13085,12 +13297,12 @@ mod initial_protected_bootstrap_tests {
     /// they serve again once it is added back. A worker that starts from such a state
     /// holds them the same way, for each type of listener.
     ///
-    /// TO SEE THIS RED: in `Server::notify_proxys_inner`, drop the return for the orders
+    /// TO SEE THIS RED: in `Worker::notify_proxys_inner`, drop the return for the orders
     /// that `ConfigState::waits_for_its_listener` (`crates/command/src/state.rs`) names.
     /// The worker then refuses its state, as every worker that follows it.
-    /// Or empty `retained_frontends` in one of `Server::notify_add_http_listener`,
-    /// `Server::notify_add_https_listener`, `Server::notify_add_tcp_listener` and
-    /// `Server::notify_add_udp_listener`: the listener comes back without its frontend.
+    /// Or empty `retained_frontends` in one of `Worker::notify_add_http_listener`,
+    /// `Worker::notify_add_https_listener`, `Worker::notify_add_tcp_listener` and
+    /// `Worker::notify_add_udp_listener`: the listener comes back without its frontend.
     #[test]
     fn a_worker_starts_from_a_state_that_lost_a_listener() {
         let address = SocketAddr::from(([127, 0, 0, 1], 8443));
@@ -13272,9 +13484,9 @@ mod initial_protected_bootstrap_tests {
 }
 
 /// Connections that hold a worker's slots and pool buffers without sending a
-/// byte (sozu-proxy/sozu#1960), driven through the same `Server::accept` and
-/// `Server::create_sessions` passes the event loop runs. Each test sets
-/// `Server::loop_start` itself to say which sessions were accepted on an
+/// byte (sozu-proxy/sozu#1960), driven through the same `Worker::accept` and
+/// `Worker::create_sessions` passes the event loop runs. Each test sets
+/// `Worker::loop_start` itself to say which sessions were accepted on an
 /// earlier turn.
 #[cfg(test)]
 mod silent_connection_tests {
@@ -13786,8 +13998,10 @@ mod silent_connection_tests {
                 .expect("the new client has a session, the only silent one");
             // The next turn starts one millisecond after it was accepted.
             let accepted_at = session.borrow().silent_since();
+            let token = Token(key);
+            drop(sessions);
             server.loop_start = accepted_at.expect("it is silent") + Duration::from_millis(1);
-            (client, Token(key))
+            (client, token)
         };
         let _next = connect(&mut server, listen, address);
 
@@ -13987,7 +14201,7 @@ mod silent_connection_tests {
     /// next client is served, at once.
     ///
     /// To SEE THIS RED: drop the `look_behind_the_gate` call from
-    /// `Server::handle_remaining_readiness`; the client stays in the kernel
+    /// `Worker::handle_remaining_readiness`; the client stays in the kernel
     /// backlog until both silent sessions have timed out.
     #[test]
     fn a_gate_closed_by_a_deferral_reopens_for_the_next_client() {
@@ -14268,7 +14482,7 @@ mod silent_connection_tests {
     /// PROXY header stands for a TLS handshake here: neither holds a buffer, and
     /// both sessions take theirs when that stage ends.
     ///
-    /// To SEE THIS RED: in `Server::ready`, never hold a session back; the
+    /// To SEE THIS RED: in `Worker::ready`, never hold a session back; the
     /// client is closed when it has sent its header.
     #[test]
     fn a_client_admitted_without_buffers_gets_those_of_silent_sessions() {
@@ -14556,7 +14770,7 @@ mod silent_connection_tests {
     /// A session held back until the end of the poll finds its buffers although
     /// its backend has an event in the same poll too.
     ///
-    /// To SEE THIS RED: in `Server::ready`, run a session held back for the
+    /// To SEE THIS RED: in `Worker::ready`, run a session held back for the
     /// event of its backend; the stream is refused.
     #[test]
     fn an_event_of_its_backend_does_not_run_a_session_held_back() {
@@ -14605,7 +14819,7 @@ mod silent_connection_tests {
     /// was waiting behind an upload finds its buffers then too, although
     /// the client sends nothing more.
     ///
-    /// To SEE THIS RED: in `Server::ready`, hold a session back only for what its
+    /// To SEE THIS RED: in `Worker::ready`, hold a session back only for what its
     /// client has just sent; the second stream is refused.
     #[test]
     fn a_stream_behind_an_upload_gets_the_buffers_of_silent_sessions() {
@@ -14660,8 +14874,8 @@ mod silent_connection_tests {
     /// Whatever makes a session run, the pool has the buffers that what its
     /// client sent may take, for as long as silent sessions hold some.
     ///
-    /// To SEE THIS RED: call `turn::run` in place of `Server::serve`, in
-    /// `Server::resume` or in `Server::settle`.
+    /// To SEE THIS RED: call `turn::run` in place of `Worker::serve`, in
+    /// `Worker::resume` or in `Worker::settle`.
     #[test]
     fn a_session_finds_its_buffers_whatever_makes_it_run() {
         /// A session whose client opened a stream that it has not read yet. It

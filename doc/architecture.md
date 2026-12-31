@@ -532,7 +532,7 @@ WORKER (one per process, single-threaded mio loop)
                                                  content: Event }
                                          │
                                          │ drained on writability by
-                                         │ Server::send_queue
+                                         │ Worker::send_queue
                                          ▼
                         ═══ master↔worker Channel ═══
                                          │

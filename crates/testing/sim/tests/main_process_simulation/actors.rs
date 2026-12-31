@@ -326,7 +326,7 @@ impl World {
         }
         let mut rng = self.machine.rng.borrow_mut();
         // A real worker loses the answers that it did not send before it reads that
-        // it must stop at once (`Server::read_channel_messages_and_notify`,
+        // it must stop at once (`Worker::read_channel_messages_and_notify`,
         // `crates/lib/src/server.rs`).
         if worker.inbox.iter().any(is_hard_stop) && rng.chance(1, 2) {
             return Some(Fault::KeepsQuiet);

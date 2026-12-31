@@ -101,7 +101,7 @@
 //!
 //! # What this harness does NOT cover
 //!
-//! Most notably: `Server::notify`'s `SetMetricDetail` dispatch arm
+//! Most notably: `Worker::notify`'s `SetMetricDetail` dispatch arm
 //! (`crates/lib/src/server.rs`) — the actual production code Part 1 touches,
 //! including ULID/PID peer-binding parsing, the TTL-bound dispatch gate,
 //! `WorkerResponse` encoding, and `push_metric_detail_transition` — has no

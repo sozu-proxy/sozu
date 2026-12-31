@@ -43,6 +43,7 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
+    fmt,
     io::{self, ErrorKind},
     net::SocketAddr,
     rc::{Rc, Weak},
@@ -72,8 +73,8 @@ macro_rules! log_context {
 /// datagrams of `UDP_PROBE`.
 pub trait UdpProbeNetwork: Network {
     /// A socket that only exchanges datagrams with one backend. Dropping it
-    /// closes it.
-    type Datagram;
+    /// closes it. The logs name it by its `Debug`.
+    type Datagram: fmt::Debug;
 
     /// Open a socket towards `address`. Nothing is sent, so this says nothing
     /// about the backend.
@@ -128,7 +129,7 @@ impl UdpHealthSettings {
     /// no probe can work with is replaced: see `unusable_values`.
     ///
     /// `fail_open` is not a probing setting and is not kept here: it decides
-    /// selection, so `Server::add_cluster` (`crates/lib/src/server.rs`) hands it to
+    /// selection, so `Worker::add_cluster` (`crates/lib/src/server.rs`) hands it to
     /// the cluster's `BackendList` through `Cluster::effective_fail_open`
     /// (`crates/command/src/proto/mod.rs`).
     pub fn from_proto(cfg: &UdpHealthConfig) -> Self {

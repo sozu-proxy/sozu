@@ -88,7 +88,7 @@ pub use tls::{TlsClientError, validate_tls_client};
 /// sockets. Tokens are allocated in the range
 /// `[HEALTH_CHECK_TOKEN_BASE, HEALTH_CHECK_TOKEN_BASE + HEALTH_CHECK_TOKEN_CAPACITY)`
 /// so they never collide with slab-allocated session tokens (capped well
-/// below `1 << 24` by `Server::sessions::max_connections`) nor with the
+/// below `1 << 24` by `Worker::sessions::max_connections`) nor with the
 /// mux GOAWAY sentinel `Token(usize::MAX)`.
 const HEALTH_CHECK_TOKEN_BASE: usize = 1 << 24;
 /// Maximum number of concurrent in-flight health-check sockets. The

@@ -227,7 +227,7 @@ systemd does for a unit without `ExecStop=`, leaves the workers to the main
 process's soft stop. A worker whose main process dies still leaves: its channel
 closes and its event loop returns. So does a worker that receives a frame longer
 than its channel can take, since it can read no order behind it
-(`Server::read_channel_messages_and_notify`, `crates/lib/src/server.rs`): it answers
+(`Worker::read_channel_messages_and_notify`, `crates/lib/src/server.rs`): it answers
 the orders ahead of that frame as far as the channel has room, cuts its connections,
 and with `worker_automatic_restart` the main process replaces it as any worker that
 dies (§1.1).
@@ -660,7 +660,7 @@ The place of an HTTP or HTTPS frontend among the others decides which rule answe
 request, and an add puts it last. The inverse of a removal or of a replacement
 therefore comes with the place that the frontend had (`Undo`,
 `crates/command/src/state.rs`), and `ConfigState::undo` gives it back. A worker does
-the same with its own state when it refuses the order (`Server::finish_proxy_order`,
+the same with its own state when it refuses the order (`Worker::finish_proxy_order`,
 `crates/lib/src/server.rs`).
 
 An inverse is the exact undo of its order only while that order is the newest
